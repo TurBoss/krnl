@@ -96,9 +96,9 @@ uint32_t pictures(uint8_t* out) {
 }
 
 void screenshot(uint8_t* out, size_t bytes) {
-    const int fd = open("/dev/fb0/data", O_RDONLY);
+    const int fd = open(fb_node("data"), O_RDONLY);
     if (fd < 0) return;
-    bench("screen, all of /dev/fb0/data", 1, [&] {
+    bench("screen, all of the framebuffer data", 1, [&] {
         for (size_t at = 0; at < bytes;) {
             const auto n = pread(fd, out + at, bytes - at < 65536u ? bytes - at : 65536u, static_cast<off_t>(at));
             if (n <= 0) break;

@@ -1,9 +1,10 @@
-// libvk transport: /dev/dri/card0 requests through shared memory windows, one per concurrent caller
+// libvk transport: /dev/dri/card$GPU_CARD requests through shared memory windows, one per concurrent caller
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "vk/vk_int.h"
 #include "abi/endian.h"
+#include "common/gpu_card.h"
 #include "common/mem.h"
 #include "common/ring_client.h"
 #include "usr/usr.h"
@@ -172,8 +173,9 @@ void log_fail(abi::IoRing& ring, const char* what, int32_t code) {
 }
 
 int32_t open_card(abi::IoRing& ring) {
-    int32_t fd = usr::p9_open(ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
-    while (fd == abi::kErrAgain) fd = usr::p9_open(ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
+    const usr::GpuPaths paths(usr::gpu_card(ring));
+    int32_t fd = usr::p9_open(ring, paths.drm, abi::kOpenRead | abi::kOpenWrite);
+    while (fd == abi::kErrAgain) fd = usr::p9_open(ring, paths.drm, abi::kOpenRead | abi::kOpenWrite);
     return fd;
 }
 
@@ -261,7 +263,7 @@ bool drm_open(Conn& c) {
     Slot* s = slot_get();
     if (!s) return log_fail(g_tp.ring, "shared memory window failed:", 0), false;
     const int32_t fd = open_card(s->ring);
-    if (fd < 0) return log_fail(s->ring, "open /dev/dri/card0 failed:", fd), teardown(s), false;
+    if (fd < 0) return log_fail(s->ring, "open of the DRM device failed:", fd), teardown(s), false;
     g_tp.file.fd = fd;
 
     Conn n;

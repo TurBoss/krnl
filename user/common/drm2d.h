@@ -6,6 +6,7 @@
 
 #include "abi/drm.h"
 #include "abi/endian.h"
+#include "gpu_card.h"
 #include "ring_client.h"
 #include "shm_map.h"
 
@@ -37,7 +38,8 @@ public:
         shm_ = ring_call(ring_, make_sqe(abi::OpCode::kShmCreate, 0, 0, abi::kDrmShmMaxBytes, 0, 1));
         buf_ = shm_ > 0 ? reinterpret_cast<uint8_t*>(shm_map(ring_, static_cast<uint32_t>(shm_), abi::kDrmShmMaxBytes)) : nullptr;
         if (!buf_) return false;
-        do fd_ = p9_open(ring_, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
+        const GpuPaths paths(gpu_card(ring_));
+        do fd_ = p9_open(ring_, paths.drm, abi::kOpenRead | abi::kOpenWrite);
         while (fd_ == abi::kErrAgain);
         abi::DrmReq q{};
         q.op = static_cast<uint32_t>(abi::DrmOp::kGetResources);

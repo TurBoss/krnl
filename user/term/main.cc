@@ -6,6 +6,7 @@
 #include "abi/endian.h"
 #include "abi/input.h"
 #include "abi/tty.h"
+#include "common/gpu_card.h"
 #include "common/psf_font.h"
 #include "common/ring_client.h"
 #include "common/terminal_input.h"
@@ -200,8 +201,8 @@ bool drm_submit_cs(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const uint
 }
 
 // Opens the status of the display server, which tells when it ends.
-int32_t watch_display_server(abi::IoRing& ring, uint32_t shm_id, const char* text) {
-    const int32_t fd = usr::p9_open(ring, "/dev/fb0/ctl", abi::kOpenRead);
+int32_t watch_display_server(abi::IoRing& ring, uint32_t shm_id, const char* text, const char* ctl) {
+    const int32_t fd = usr::p9_open(ring, ctl, abi::kOpenRead);
     if (fd < 0) return -1;
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 1024u, 0, 38);
     rd.flags = abi::kSqeFlagShm;
@@ -600,16 +601,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         return fd;
     };
 
-    const int32_t cfd = open_wait("/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite, 200);
-    const int32_t dfd = open_wait("/dev/fb0/data", abi::kOpenRead | abi::kOpenWrite, 200);
-    g_drm_fd = open_wait("/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite, 200);
+    const usr::GpuPaths card(usr::gpu_card(ring));
+    char fb_ctl[40], fb_data[40];
+    const int32_t cfd = open_wait(card.fb_node(fb_ctl, "ctl"), abi::kOpenRead | abi::kOpenWrite, 200);
+    const int32_t dfd = open_wait(card.fb_node(fb_data, "data"), abi::kOpenRead | abi::kOpenWrite, 200);
+    g_drm_fd = open_wait(card.drm, abi::kOpenRead | abi::kOpenWrite, 200);
     if (cfd < 0 || dfd < 0 || g_drm_fd < 0) {
         usr::queue_exit(ring, 2);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }
 
-    // Query display resources & bind primary scanout GEM BO via /dev/dri/card0.
+    // Query display resources & bind primary scanout GEM BO via the DRM device.
     uint32_t width = 320, height = 200, pitch = 1280, depth = 32, screen_fmt = 0;
     bool drm_ok = false;
     bool watch_modes = false;
@@ -1128,15 +1131,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (;;) {}
     }
 
-    int32_t gpu_status = watch_display_server(ring, static_cast<uint32_t>(shm_id), shm_buf);
+    int32_t gpu_status = watch_display_server(ring, static_cast<uint32_t>(shm_id), shm_buf, fb_ctl);
     bool gpu_gone = false;
     // The successor of a display server knows neither surface nor font: creates both and draws the cells again.
     auto reconnect = [&] {
         close_fd(ring, g_drm_fd);
-        g_drm_fd = usr::p9_open(ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
+        g_drm_fd = usr::p9_open(ring, card.drm, abi::kOpenRead | abi::kOpenWrite);
         if (g_drm_fd < 0) return;
         gpu_gone = false;
-        gpu_status = watch_display_server(ring, static_cast<uint32_t>(shm_id), shm_buf);
+        gpu_status = watch_display_server(ring, static_cast<uint32_t>(shm_id), shm_buf, fb_ctl);
         show_surface();
         // Refresh the banner only if the first row still contains it and survives the resize.
         const uint32_t rows = height / g_font_h;

@@ -12,6 +12,8 @@ namespace glbench {
 constexpr uint32_t kMinTime = 300000; // us per measurement
 
 uint32_t now_us();
+// "/dev/fb<GPU_CARD>/<node>", the framebuffer of the card libGL draws on
+const char* fb_node(const char* node);
 
 // Repeats f until kMinTime has passed; reports the time of one call
 template <class F> void bench(const char* name, uint32_t per_call, const F& f) {

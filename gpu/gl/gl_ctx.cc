@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gl/gl_ctx_int.h"
+#include "common/gpu_card.h"
 
 extern "C" [[gnu::weak]] char* getenv(const char* name);
 
@@ -577,8 +578,10 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     usr::init_heap(&g.ring);
     if (!shm_reserve(kGlShmBytes)) return false;
 
-    int32_t fd = usr::p9_open(g.ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
-    while (fd == abi::kErrAgain) fd = usr::p9_open(g.ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
+    const uint32_t card = usr::gpu_card(g.ring);
+    const usr::GpuPaths paths(card);
+    int32_t fd = usr::p9_open(g.ring, paths.drm, abi::kOpenRead | abi::kOpenWrite);
+    while (fd == abi::kErrAgain) fd = usr::p9_open(g.ring, paths.drm, abi::kOpenRead | abi::kOpenWrite);
     if (fd < 0) return false;
     g.drm_fd = fd;
 
@@ -587,8 +590,8 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     abi::DrmResp res{};
     if (!drm_call(q, &res)) return false;
 
-    // Detect running desktop compositor (/wm/session) unless fullscreen override is requested.
-    bool want_wm = true;
+    // Detect running desktop compositor (/wm/session) unless fullscreen override is requested. It composes on card 0.
+    bool want_wm = card == 0;
     if (getenv) {
         if (const char* fs = getenv("KRNL_GL_FULLSCREEN"))
             if (fs[0] == '1' && fs[1] == '\0') want_wm = false;

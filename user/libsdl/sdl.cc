@@ -170,10 +170,18 @@ SDL_Keycode translate_krnl_key(const abi::InputEvent& ev) {
     }
 }
 
-// Of the current mode; /dev/fb0/ctl begins with <width>x<height>
+// /dev/fb<GPU_CARD>/ctl, of the card libGL draws on
+const char* fb_ctl() {
+    static char path[40];
+    const char* card = getenv("GPU_CARD");
+    snprintf(path, sizeof(path), "/dev/fb%u/ctl", card ? static_cast<unsigned>(atoi(card)) : 0u);
+    return path;
+}
+
+// Of the current mode; the framebuffer's ctl begins with <width>x<height>
 Size screen_size() {
     char text[32]{};
-    const int fd = open("/dev/fb0/ctl", O_RDONLY);
+    const int fd = open(fb_ctl(), O_RDONLY);
     const ssize_t n = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1;
     if (fd >= 0) close(fd);
     char* end = text;
@@ -187,7 +195,7 @@ bool set_screen_mode(int w, int h) {
     char cmd[32]{};
     const int len = snprintf(cmd, sizeof(cmd), "mode %d %d", w, h);
     if (len <= 0) return false;
-    const int fd = open("/dev/fb0/ctl", O_WRONLY);
+    const int fd = open(fb_ctl(), O_WRONLY);
     if (fd < 0) return false;
     const ssize_t wr = write(fd, cmd, static_cast<size_t>(len));
     close(fd);

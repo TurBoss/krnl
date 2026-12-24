@@ -36,7 +36,7 @@ void area_quad(float w, float h) {
 // Clock and limits of the GPU as the driver reports them, read while the last work is recent
 void gpu_status(const char* when) {
     char buf[1024];
-    const int fd = open("/dev/fb0/ctl", O_RDONLY);
+    const int fd = open(fb_node("ctl"), O_RDONLY);
     const int n = fd < 0 ? 0 : static_cast<int>(read(fd, buf, sizeof(buf) - 1));
     if (fd >= 0) close(fd);
     for (int i = 0; i + 3 < n; ++i) {
@@ -50,6 +50,13 @@ void gpu_status(const char* when) {
 }
 
 } // namespace
+
+const char* glbench::fb_node(const char* node) {
+    static char path[40];
+    const char* card = getenv("GPU_CARD");
+    snprintf(path, sizeof(path), "/dev/fb%u/%s", card ? static_cast<unsigned>(atoi(card)) : 0u, node);
+    return path;
+}
 
 uint32_t glbench::now_us() {
     struct timespec ts{};
