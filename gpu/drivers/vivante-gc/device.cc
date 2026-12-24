@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/vivante-gc/device.h"
+#include "drivers/fb_drv.h"
 #include "common/klog.h"
 #include "common/ring_client.h"
 
@@ -245,8 +246,14 @@ bool wait(Device& d, uint64_t seq, uint64_t timeout_us) {
 bool recover(Device& d, const char* why) {
     usr::KlogLine(*d.ring).s("vivante-gc: reset after ").s(why).s(" at FE 0x").x(d.rd(fe::kDmaAddress), 8)
         .s(" idle 0x").x(d.rd(hi::kIdleState), 8);
+    const uint64_t hung = d.done_seq + 1, last = d.next_seq - 1;
     d.done_seq = d.next_seq - 1;
     d.lost = !(reset(d) && (hw_init(d), start(d)));
+    // gpu-srv learns which submits the reset took; without a working ring the driver gives it up
+    if (d.fbdev) {
+        d.fbdev->hw_lost = d.lost;
+        if (d.fbdev->gpu_reset) d.fbdev->gpu_reset(d.fbdev, {!d.lost, true, 0u, static_cast<uint32_t>(hung), static_cast<uint32_t>(last)});
+    }
     return !d.lost;
 }
 

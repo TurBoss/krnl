@@ -45,6 +45,7 @@ struct Device {
     Ring fe;
     uint32_t ring_gpu = 0;
     bool tlb_dirty = false; // mappings changed since the last submit
+    FbDev* fbdev = nullptr; // told of resets (FbDev::gpu_reset) once the pipe hooks are attached
 
     // Submits are numbered from 1; event i belongs to submit ev_seq[i]
     uint64_t next_seq = 1, done_seq = 0;

@@ -533,7 +533,7 @@ void display_sync(FbDev* self) {
 }
 
 bool attach_pipe(FbDev& fb, Device& d) {
-    g_pipe.dev = &d, g_pipe.fb = &fb;
+    g_pipe.dev = &d, g_pipe.fb = &fb, d.fbdev = &fb;
     // Display memory at the lowest free GPU address, sys BOs above it: their offsets follow vram_bytes
     g_pipe.display_bytes = align_up64(fb.vram_bytes, kPage);
     const uint64_t span = g_pipe.display_bytes ? g_pipe.display_bytes : kPage;

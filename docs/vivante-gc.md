@@ -38,7 +38,9 @@ The FE loops on WAIT + LINK in the ring. A submit:
 When mappings changed, a TLB flush (GL_FLUSH_MMU, or the MMUv2 configuration flush) goes ahead of the commands.
 
 Submit n raises event n % 30, so at most 30 submits are in flight. INTR_ACKNOWLEDGE is read-to-clear. When the FE
-address stops moving for 5 s while work is queued, the core is reset and restarted.
+address stops moving for 5 s while work is queued, or on an MMU fault, the core is reset and restarted. The queued
+submits count as done; FbDev::gpu_reset tells gpu-srv the first lost and the last queued submit, and hw_lost is set
+while the core does not run again.
 
 ## Memory
 
