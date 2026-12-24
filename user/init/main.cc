@@ -7,6 +7,7 @@
 #include "../common/read_all.h"
 #include "../common/volume.h"
 #include "../common/ring_client.h"
+#include "gpu_plan.h"
 
 namespace {
 
@@ -206,13 +207,17 @@ struct GpuInstance {
 constexpr uint32_t kGpuCaps = abi::kCapConsole | abi::kCapServer;
 constexpr char kGpuName[] = "gpu-srv";
 
-// Display class, or a 3D add-on of another class beside a VGA card (3dfx Voodoo Graphics, Voodoo2)
+// A 3D add-on of another class beside a VGA card, without VGA decode (3dfx Voodoo Graphics, Voodoo2)
+bool addon_3d(const usr::PciRow& r) {
+    return r.vendor == abi::kPciVend3dfx && (r.device == abi::kPciDev3dfxVoodoo1 || r.device == abi::kPciDev3dfxVoodoo2);
+}
+
+// Display class or a 3D add-on
 bool gpu_device(const usr::PciRow& r, bool& vga_class) {
     if (r.len < 27 || r.line[18] != 'c' || r.line[21] != '=') return false;
     const uint32_t cls = usr::pci_parse_hex(r.line + 22, 2), sub = usr::pci_parse_hex(r.line + 25, 2);
     vga_class = cls == abi::kPciClassDisplay && sub == 0u;
-    return cls == abi::kPciClassDisplay ||
-           (r.vendor == abi::kPciVend3dfx && (r.device == abi::kPciDev3dfxVoodoo1 || r.device == abi::kPciDev3dfxVoodoo2));
+    return cls == abi::kPciClassDisplay || addon_3d(r);
 }
 
 // Legacy VGA reaches the device: it decodes I/O and memory, and every bridge above it forwards VGA
@@ -241,28 +246,30 @@ bool vga_routed(abi::IoRing& ring, const char* pci, uint32_t bdf) {
     return true;
 }
 
-// card0 gets its arguments; nothing changes with fewer than two devices
+// card0 gets its arguments, the other devices instances of their own (gpu_plan.h)
 void plan_gpus(abi::IoRing& ring, ManagedSvc& card0, char (&card0_args)[48], usr::Vec<GpuInstance>& more) {
     usr::Vec<char> pci;
     usr::Vec<uint32_t> found;
-    size_t console = ~size_t{0};
+    usr::Vec<init::GpuCand> cand;
     if (!usr::read_all(ring, "/dev/pci", pci)) return;
     usr::for_each_pci_row(pci.data(), [&](const usr::PciRow& r) {
-        bool vga = false;
-        if (!gpu_device(r, vga)) return true;
-        if (vga && console == ~size_t{0} && vga_routed(ring, pci.data(), r.bdf)) console = found.size();
-        return found.push(r.bdf);
+        init::GpuCand c;
+        if (!gpu_device(r, c.vga_class)) return true;
+        c.addon = addon_3d(r), c.routed = c.vga_class && vga_routed(ring, pci.data(), r.bdf);
+        return found.push(r.bdf) && cand.push(c);
     });
-    if (found.size() < 2u) return;
-    if (console == ~size_t{0}) console = 0;
+    const init::GpuPlan plan = init::plan_gpu_cards(cand.data(), cand.size());
+    if (!plan.split) return;
     char bdf[8];
-    usr::pci_format_bdf(bdf, found[console]);
-    // The program name first: a reload from a file names the task after the first word
-    usr::fmt_append(card0_args, 0, "%s pci=%s card=0 console", kGpuName, bdf);
-    card0.args = card0_args;
-    usr::KlogLine(ring).s("[init] gpu-srv card0 pci=").s(bdf).s(" console");
-    for (size_t i = 0; i < found.size(); ++i) {
-        if (i == console) continue;
+    if (plan.card0 != init::GpuPlan::kNone) {
+        usr::pci_format_bdf(bdf, found[plan.card0]);
+        // The program name first: a reload from a file names the task after the first word
+        usr::fmt_append(card0_args, 0, "%s pci=%s card=0 console", kGpuName, bdf);
+        card0.args = card0_args;
+        usr::KlogLine(ring).s("[init] gpu-srv card0 pci=").s(bdf).s(" console");
+    }
+    for (size_t i = 0; i < cand.size(); ++i) {
+        if (!plan.own_instance(i)) continue;
         GpuInstance g{{kGpuName, kGpuCaps, -1}, {}};
         usr::pci_format_bdf(bdf, found[i]);
         usr::fmt_append(g.args, 0, "%s pci=%s card=%u", kGpuName, bdf, static_cast<unsigned>(more.size() + 1u));
