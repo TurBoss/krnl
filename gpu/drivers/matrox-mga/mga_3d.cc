@@ -196,26 +196,32 @@ bool mga_surface(const MgaDev* m, const pipe::Surface& s, uint32_t& off, uint32_
 bool mga_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     const bool all = c.mask & abi::kPipeClearNoMasks;
+    const pipe::Surface &cs = st.color[0], &zs = st.zs;
+    const bool color = (c.mask & abi::kPipeClearColor) && st.ncolor && cs.valid();
+    const bool depth = (c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil)) && zs.valid();
+    const bool z = (c.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write), z16 = zs.fmt == PipeFmt::kZ16Unorm;
+    const uint32_t sten = !z16 && (c.mask & abi::kPipeClearStencil) ? (all ? 255u : st.ds.front.writemask) : 0u;
+    const uint32_t cplanes = color ? plane_mask(cs.fmt, all ? 15u : st.blend[0].color_mask) : 0u;
+    const uint32_t zplanes = depth ? (z ? z16 ? ~0u : 0xffffff00u : 0u) | sten : 0u;
+    if (!mga_plane_mask(m) && (cplanes + 1u > 1u || zplanes + 1u > 1u)) return pipe_decline(*self, "clear: write mask without a plane mask");
     uint32_t off, pitch;
     pipe::Rect r;
-    if (const pipe::Surface& s = st.color[0]; (c.mask & abi::kPipeClearColor) && st.ncolor && s.valid()) {
-        if (!mga_surface(m, s, off, pitch)) return pipe_decline(*self, "clear: colour pitch", s.width);
-        const uint32_t cpp = pipe::fmt_info(s.fmt).bytes, v = pack_constant(c.color);
+    if (color) {
+        if (!mga_surface(m, cs, off, pitch)) return pipe_decline(*self, "clear: colour pitch", cs.width);
+        const uint32_t cpp = pipe::fmt_info(cs.fmt).bytes, v = pack_constant(c.color);
         uint32_t px = v;
         if (cpp == 2) {
             auto field = [&c](uint32_t i, uint32_t max) { return static_cast<uint32_t>(fm::iround(fm::clamp(c.color[i], 0.0f, 1.0f) * static_cast<float>(max))); };
             px = field(0, 31) << 11 | field(1, 63) << 5 | field(2, 31), px |= px << 16;
         }
-        if (clip_rect(st, s.width, s.height, r)) mga_fill(m, off, pitch, cpp, r, px, plane_mask(s.fmt, all ? 15u : st.blend[0].color_mask));
+        if (clip_rect(st, cs.width, cs.height, r)) mga_fill(m, off, pitch, cpp, r, px, cplanes);
     }
-    if (const pipe::Surface& s = st.zs; (c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil)) && s.valid()) {
-        if (!mga_surface(m, s, off, pitch)) return pipe_decline(*self, "clear: depth pitch", s.width);
-        const bool z = (c.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write), z16 = s.fmt == PipeFmt::kZ16Unorm;
+    if (depth) {
+        if (!mga_surface(m, zs, off, pitch)) return pipe_decline(*self, "clear: depth pitch", zs.width);
         const double d = static_cast<double>(fm::clamp(c.depth, 0.0f, 1.0f));
-        const uint32_t sten = !z16 && (c.mask & abi::kPipeClearStencil) ? (all ? 255u : st.ds.front.writemask) : 0u;
         uint32_t px = static_cast<uint32_t>(static_cast<int32_t>(d * (z16 ? 65535.0 : 16777215.0) + 0.5));
         px = z16 ? px | px << 16 : px << 8 | uint32_t{c.stencil}; // Z 31:8, S 7:0 (Mesa 7.0 mgaspan.c:143, :157)
-        if (clip_rect(st, s.width, s.height, r)) mga_fill(m, off, pitch, z16 ? 2 : 4, r, px, (z ? z16 ? ~0u : 0xffffff00u : 0u) | sten);
+        if (clip_rect(st, zs.width, zs.height, r)) mga_fill(m, off, pitch, z16 ? 2 : 4, r, px, zplanes);
     }
     return true;
 }
@@ -243,8 +249,12 @@ bool mga_prepare_uncached(MgaDev* m, const pipe::State& st, const tnl::Batch& b,
     if (!dwgctl(dev, st, stencil, stipple, d.dwgctl)) return false;
     if (stencil) stencil_regs(dev, st, d.stencil, d.stencilctl);
     if (has_color) d.planes = plane_mask(color.fmt, st.blend[0].color_mask);
+    if (!mga_plane_mask(m) && d.planes != ~0u) {
+        if (!d.planes) return note(dev, "depth only without a plane mask"), false; // ZI takes bop 1100 only (2164W manual 4.5.5.4)
+        note(dev, "colour write mask"), d.planes = ~0u;
+    }
     d.use_z = zs.valid(), d.zscale = z24 ? 16777215.0f / 16777216.0f : 65535.0f / 65536.0f;
-    d.maccess = (pipe::fmt_info(has_color ? color.fmt : zs.fmt).bytes == 2 ? 1u : 2u) | (z24 ? kMgaMaZWidth24 : 0u);
+    d.maccess = (pipe::fmt_info(has_color ? color.fmt : zs.fmt).bytes == 2 ? 1u : 2u) | (z24 ? kMgaMaZWidth24 : 0u) | (mga_is_g100(m) ? kMgaMaG100 : 0u);
     if (mga_is_storm(m) && d.use_z) { // ZORG counts from YDSTORG in units of the depth (2164W manual ZORG)
         d.z = (d.z - mga_storm_org(m, d.dst, d.maccess & 2u ? 4u : 2u) * 2u) & 0xFFFFFFu;
         if (d.z & 511u) return failed = true, pipe_decline(*dev, "draw: depth offset", d.z);

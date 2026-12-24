@@ -51,8 +51,8 @@ using abi::PipeEnvOperand;
 using abi::PipeEnvSrc;
 using fb::g_mga;
 
-enum CardKind { kG400, kG200, kTrapDma, kTrapMmio, kStorm, kMill };
-const char* const kName[] = {"G400", "G200", "G200 trapezoids, DMA", "G200 trapezoids, MMIO", "Storm trapezoids", "2064W, no texture unit"};
+enum CardKind { kG400, kG200, kTrapDma, kTrapMmio, kStorm, kMill, kG100 };
+const char* const kName[] = {"G400", "G200", "G200 trapezoids, DMA", "G200 trapezoids, MMIO", "Storm trapezoids", "2064W, no texture unit", "G100, no plane mask"};
 
 std::set<std::string> g_notes;
 void on_missing(const fb::FbDev*, const char* mode) { g_notes.insert(mode); }
@@ -63,7 +63,7 @@ alignas(4096) uint8_t g_dma[kDmaBytes];
 void open_card(CardKind k) {
     g_emu.run();
     g_emu = emu::Card{};
-    const bool storm = k == kStorm || k == kMill;
+    const bool storm = k == kStorm || k == kMill || k == kG100;
     g_emu.chip = k == kG400 ? emu::Card::kG400 : storm ? emu::Card::kStorm : emu::Card::kG200;
     g_emu.tw_add = k == kG400 ? 11 : k == kG200 ? 28 : 4;
     g_emu.vram.assign(16u << 20, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
@@ -74,7 +74,8 @@ void open_card(CardKind k) {
     m = fb::MgaDev{};
     m.mmio = 0x1000, m.chipset = k == kG400 ? fb::MgaChipset::kG400 : storm ? fb::MgaChipset::kStorm1064 : fb::MgaChipset::kG200;
     if (storm) { // the chip table: pitches the engine linearizes, the texture unit
-        m.info = fb::mga::mga_chip(k == kMill ? abi::kPciDevMatrox2064W : abi::kPciDevMatrox1064SG), m.chipset = m.info->chipset;
+        m.info = fb::mga::mga_chip(k == kMill ? abi::kPciDevMatrox2064W : k == kG100 ? abi::kPciDevMatroxG100 : abi::kPciDevMatrox1064SG), m.chipset = m.info->chipset;
+        g_emu.g100 = k == kG100;
         for (const uint16_t* p = m.info->pitches; *p; ++p) g_emu.lin_pitches.push_back(*p);
         g_emu.has_tmu = !(m.info->flags & fb::mga::kMgaNoTmu);
     }
@@ -397,7 +398,11 @@ uint32_t distance(PipeFmt f, uint32_t a, uint32_t b) { // largest difference of 
 const uint8_t* ref_bytes() { return reinterpret_cast<const uint8_t*>(g_vram.data()); }
 
 bool clear_both(P::State& st, const P::Clear& c) {
-    const bool ok = g_mga.base.pipe_clear(&g_mga.base, st, c);
+    bool ok = g_mga.base.pipe_clear(&g_mga.base, st, c);
+    if (!ok && !fb::mga_plane_mask(&g_mga)) { // as gpu-srv: masked clears in software
+        fb::mga_wait_idle(&g_mga.base);
+        ok = gpu::sw::sw_pipe_clear(g_emu.vram.data(), g_emu.vram.size(), st, c);
+    }
     card_clear(nullptr, st, c);
     return ok;
 }
@@ -758,7 +763,7 @@ int main(int argc, char** argv) {
     test_small_submissions();
     test_env(20);
     test_pattern();
-    for (const CardKind k : {kG400, kG200, kTrapDma, kTrapMmio, kStorm, kMill}) test_2d(k, rounds), test_pictures(k, rounds);
+    for (const CardKind k : {kG400, kG200, kTrapDma, kTrapMmio, kStorm, kMill, kG100}) test_2d(k, rounds), test_pictures(k, rounds);
     g_emu.run();
     printf("MGA TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);

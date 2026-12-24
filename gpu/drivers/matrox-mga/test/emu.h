@@ -76,6 +76,7 @@ struct Card {
     enum Chip { kStorm, kG200, kG400 } chip = kG400;
     std::vector<uint32_t> lin_pitches; // Storm: PITCH values the engine linearizes, empty: all
     bool has_tmu = true;
+    bool g100 = false; // the Storm engine without a plane mask, MACCESS bit 14 of the X driver
     std::vector<uint8_t> vram;
     uint8_t* dma = nullptr; // system memory at bus address dma_pa
     uint32_t dma_pa = 0, dma_bytes = 0;
@@ -145,6 +146,9 @@ struct Card {
         if (!has_tmu && ((off >= 0x2c00 && off < 0x2c40) || off == 0x2c58 || off == 0x2c5c || (off >= 0x2ca4 && off < 0x2cb4)))
             return fail("texture register %x without a texture unit", off);
         if (off == 0x1c88 && ylin()) return fail("YDSTLEN with a linear y");
+        if (off == 0x1c1c && g100 && v != ~0u) return fail("plane mask %x on the G100", v);
+        if (off == 0x1c04 && !g100 && (v & 1u << 14)) return fail("reserved MACCESS bit 14 in %x", v);
+        if (off == 0x1c04 && g100 && !(v & 1u << 14)) return fail("MACCESS %x without the X driver's bit 14 on the G100", v);
         reg[off / 4] = v;
         Tmu& t = tmu[R(0x2c3c) >> 31];
         switch (off) {

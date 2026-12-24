@@ -463,7 +463,7 @@ bool mga_srv_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t dep
     // The X driver's cure for a black screen of the G200eW: a blit of one pixel with XOR after the engine setup
     if (m->srv->sync_bmc) {
         mga_fifo(mmio, 7);
-        w32(mmio, kMgaMAccess, mga_maccess(cpp));
+        w32(mmio, kMgaMAccess, mga_maccess(m, cpp));
         w32(mmio, kMgaDwgCtl, 0x00060000u | kDwgShiftZero | kDwgBitBlt | kDwgBfCol | 0x10u);
         w32(mmio, kMgaSgn, 0u);
         w32(mmio, kMgaAr5, 1u);

@@ -54,7 +54,9 @@ void mga_end(MgaDev* m, uint32_t planes, uint32_t org) {
 }
 
 // MACCESS pwidth of a pixel size: PW8, PW16, PW24, PW32
-uint32_t mga_maccess(uint32_t cpp) { return cpp == 1 ? 0u : cpp == 2 ? 1u : cpp == 3 ? 3u : 2u; }
+uint32_t mga_maccess(const MgaDev* m, uint32_t cpp) {
+    return (cpp == 1 ? 0u : cpp == 2 ? 1u : cpp == 3 ? 3u : 2u) | (mga_is_g100(m) ? kMgaMaG100 : 0u);
+}
 
 // A colour of the screen's format for FCOL and BCOL, replicated over the register as the X driver does (REPLICATE_*)
 static uint32_t screen_pixel(const FbDev* self, uint32_t v) {
@@ -68,7 +70,7 @@ void mga_fill(MgaDev* m, uint32_t off, uint32_t pitch, uint32_t cpp, const pipe:
     mga_warp_suspend(m);
     const uint32_t org = mga_storm_org(m, off, cpp);
     mga_set_clip(m, 0, 0, r.x + r.w, r.y + r.h, pitch, org);
-    mga_set_reg(m, m->last_maccess, kMgaMAccess, mga_maccess(cpp));
+    mga_set_reg(m, m->last_maccess, kMgaMAccess, mga_maccess(m, cpp));
     mga_set_reg(m, m->last_pitch, kMgaPitch, mga_pitch_reg(m, pitch));
     mga_set_reg(m, m->last_dst_off, kMgaDstOrg, off);
     mga_set_reg(m, m->last_dwgctl, kMgaDwgCtl, kDwgTrap | kDwgSolid | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace);
@@ -88,7 +90,7 @@ void mga_copy(MgaDev* m, uint32_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy
     const uint32_t org = mga_storm_org(m, dst, cpp);
     mga_warp_suspend(m);
     mga_set_clip(m, 0, 0, dx + w, dy + h, dpitch, org);
-    mga_set_reg(m, m->last_maccess, kMgaMAccess, mga_maccess(cpp));
+    mga_set_reg(m, m->last_maccess, kMgaMAccess, mga_maccess(m, cpp));
     mga_set_reg(m, m->last_pitch, kMgaPitch, mga_pitch_reg(m, dpitch));
     mga_set_reg(m, m->last_src_off, kMgaSrcOrg, src);
     mga_set_reg(m, m->last_dst_off, kMgaDstOrg, dst);
@@ -139,7 +141,7 @@ bool mga_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint3
     w32(mmio, kMgaCxBndry, ((tex_w - 1u) << 16) | 0u);
     w32(mmio, kMgaYTop, org);
     w32(mmio, kMgaYBot, (tex_h - 1u) * tex_w + org);
-    w32(mmio, kMgaMAccess, 0x00000002u); // PW32
+    w32(mmio, kMgaMAccess, mga_maccess(m, 4u));
     w32(mmio, kMgaPitch, mga_pitch_reg(m, tex_w));
     w32(mmio, kMgaDstOrg, tex_vram_off);
     w32(mmio, kMgaYDstOrg, org);
@@ -300,7 +302,7 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
 
     // Hardware 1-bpp monochrome expansion via ILOAD (32x less PCI bus traffic than 32-bpp writes).
     mga_fifo(mmio, 11);
-    w32(mmio, kMgaMAccess, mga_maccess(cpp));
+    w32(mmio, kMgaMAccess, mga_maccess(m, cpp));
     w32(mmio, kMgaPitch, mga_pitch_reg(m, pitch_px));
     w32(mmio, kMgaDstOrg, dst_vram_off);
     w32(mmio, kMgaYDstOrg, org);

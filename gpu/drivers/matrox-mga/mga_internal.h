@@ -122,6 +122,7 @@ constexpr uint32_t  kMgaSoftReset       = 1u << 0;
 constexpr uint32_t  kMgaStatusDwgBusy   = 1u << 16;
 constexpr uint32_t  kMgaStatusEndPrDma  = 1u << 17;
 constexpr uint32_t  kMgaMaZWidth24      = 3u << 3;
+constexpr uint32_t  kMgaMaG100          = 1u << 14; // set on the G100 by the X driver (mga_storm.c:300-302), undocumented
 constexpr uint32_t  kMgaMaFogEn         = 1u << 26;
 constexpr uint32_t  kMgaWarpPipeT1      = 2u;     // MGA_WARP_TGZA  (1 TMU, Gouraud, Z, Alpha)
 constexpr uint32_t  kMgaWarpPipeT1F     = 3u;     // MGA_WARP_TGZAF (1 TMU, Gouraud, Z, Alpha, Fog)
@@ -138,6 +139,7 @@ enum class MgaChipset : uint8_t {
     kG400      = 3, // Millennium G400 / G450 (2 TMUs, G400 WARP)
     kG550      = 4, // Millennium G550 (2 TMUs, G400 WARP)
     kStorm2064 = 5, // Millennium 2064W (no texture unit)
+    kG100      = 6, // MGA-G100: the Storm drawing engine, the G200 DAC and pixel PLL
 };
 
 // What differs between the PCI chips of the native path (driver.cc kMgaChips)
@@ -484,7 +486,7 @@ void mga_crtc_regs(uintptr_t mmio, uint32_t hdisplay, uint32_t hsync_start, uint
                    uint32_t vsync_start, uint32_t vsync_end, uint32_t vtotal, bool vidrst);
 void mga_set_startadd(uintptr_t mmio, uint32_t vram_off);
 uint32_t mga_lut(uint32_t depth, uint32_t i);
-uint32_t mga_maccess(uint32_t cpp);
+uint32_t mga_maccess(const MgaDev* m, uint32_t cpp);
 uint32_t mga_g200_ref_khz(uintptr_t mmio);
 const MgaServerChip* mga_srv_chip(uint16_t device);
 bool mga_srv_init(MgaDev* m, size_t bar_bytes);
@@ -601,8 +603,16 @@ inline uint8_t mga_dmareg(uintptr_t reg) {
 }
 
 inline bool mga_is_storm(const MgaDev* m) {
-    return m->chipset == MgaChipset::kStorm1064 || m->chipset == MgaChipset::kStorm2164 || m->chipset == MgaChipset::kStorm2064;
+    return m->chipset == MgaChipset::kStorm1064 || m->chipset == MgaChipset::kStorm2164 || m->chipset == MgaChipset::kStorm2064 ||
+           m->chipset == MgaChipset::kG100;
 }
+inline bool mga_is_g100(const MgaDev* m) { return m->chipset == MgaChipset::kG100; }
+// The G200 pixel PLL and its reference clock detection
+inline bool mga_g200_pll(const MgaDev* m) { return m->chipset == MgaChipset::kG200 || m->chipset == MgaChipset::kG100; }
+// The DAC of the G-series: DDC on XGENIO, XVREFCTRL
+inline bool mga_g_dac(const MgaDev* m) { return !mga_is_storm(m) || mga_is_g100(m); }
+// Writes all planes only: the X driver's MGA_NO_PLANEMASK (mga_driver.c:212,228), no PLNWT in its engine setup
+inline bool mga_plane_mask(const MgaDev* m) { return !mga_is_g100(m); }
 inline bool mga_flag(const MgaDev* m, uint8_t f) { return m->info && (m->info->flags & f); }
 inline bool mga_has_tmu(const MgaDev* m) { return !mga_flag(m, kMgaNoTmu); }
 

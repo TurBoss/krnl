@@ -224,7 +224,7 @@ void mga_dma_kick(MgaDev* m) {
     if (m->prim_tail == m->prim_start || !mga_dma_wait(m)) return;
     mga_flip_wait(m);
     if (mga_flag(m, kMgaIdleFix)) {
-        const uint32_t ma = mga_maccess(m->base.bpp / 8u);
+        const uint32_t ma = mga_maccess(m, m->base.bpp / 8u);
         for (uint32_t b = 0; b < 2u; ++b) {
             for (uint32_t i = 0; i < 4u; ++i) m->pend_reg[i] = kMgaMAccess, m->pend_val[i] = ma;
             mga_dma_pack_block(m);
@@ -300,7 +300,7 @@ void mga_wait_idle_mmio(uintptr_t mmio) {
 // (mesa-remeber tools/mystemu/NOTES.md, 15 sites in mgaxdd32.dll)
 void mga_idle_fix(MgaDev* m) {
     if (!mga_flag(m, kMgaIdleFix)) return;
-    const uint32_t ma = mga_maccess(m->base.bpp / 8u);
+    const uint32_t ma = mga_maccess(m, m->base.bpp / 8u);
     mga_fifo(m->mmio, 8);
     for (uint32_t i = 0; i < 8u; ++i) w32(m->mmio, kMgaMAccess, ma);
     m->last_maccess = ma;
@@ -336,7 +336,7 @@ void mga_init_2d(MgaDev* m) {
     w32(mmio, kMgaCxBndry, (max_x << 16) | 0u);
     w32(mmio, kMgaYTop, 0u);
     w32(mmio, kMgaYBot, max_y);
-    w32(mmio, kMgaMAccess, mga_maccess(m->base.bpp / 8u));
+    w32(mmio, kMgaMAccess, mga_maccess(m, m->base.bpp / 8u));
     w32(mmio, kMgaFogCol, 0u);
     w32(mmio, kMgaWFlag, 0u);
     if (mga_is_g400(m)) {
@@ -516,7 +516,7 @@ void mga_agp_probe(MgaDev* m, const abi::PciDevInfo& pinfo) {
         m->agp_aper_size = static_cast<uint32_t>(m->agp_bridge.aper_size);
     }
     if (mga_is_storm(m)) {
-        m->agp_capable = (pinfo.device == abi::kPciDevMatrox2164W_AGP);
+        m->agp_capable = pinfo.device == abi::kPciDevMatrox2164W_AGP || pinfo.device == abi::kPciDevMatroxG100;
         return;
     }
     // G200 AGP (0x0521) and G400/G450/G550 AGP boards have AGP capability; G200 PCI (0x0520) is PCI-only.
@@ -601,6 +601,8 @@ constexpr MgaChip kMgaChips[] = {
     {abi::kPciDevMatrox1064SG_2, MgaChipset::kStorm1064, "matrox-1064sg", 0, kPitchesStorm, 8 * kMiB, 0},
     {abi::kPciDevMatrox2164W, MgaChipset::kStorm2164, "matrox-2164w", kMgaTvp3026 | kMgaIdleFix, kPitchesStorm, 16 * kMiB, 220000},
     {abi::kPciDevMatrox2164W_AGP, MgaChipset::kStorm2164, "matrox-2164w", kMgaTvp3026, kPitchesStorm, 16 * kMiB, 220000},
+    {abi::kPciDevMatroxG100_PCI, MgaChipset::kG100, "matrox-g100", 0, kPitchesStorm, 8 * kMiB, 0},
+    {abi::kPciDevMatroxG100, MgaChipset::kG100, "matrox-g100", 0, kPitchesStorm, 8 * kMiB, 0},
     {abi::kPciDevMatroxG200_PCI, MgaChipset::kG200, "matrox-g200", 0, nullptr, 16 * kMiB, 0},
     {abi::kPciDevMatroxG200, MgaChipset::kG200, "matrox-g200", 0, nullptr, 16 * kMiB, 0},
     {abi::kPciDevMatroxG400, MgaChipset::kG400, "matrox-g400", 0, nullptr, 32 * kMiB, 0},
@@ -660,7 +662,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
                     (m.device_id == abi::kPciDevMatroxG400 && m.pci_rev >= 0x80u);
 
     mga_take_over(&m);
-    if (m.chipset == MgaChipset::kG200) m.pll_ref = mga_g200_ref_khz(m.mmio);
+    if (mga_g200_pll(&m)) m.pll_ref = mga_g200_ref_khz(m.mmio);
     mga_agp_probe(&m, pinfo);
 
     // Claim PCI IRQ for MGA_SOFTRAP DMA fence completion (falls back gracefully to MMIO polling).
@@ -761,7 +763,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (chip->flags & kMgaTvp3026) return mga_first_mode(&m) ? &m.base : nullptr;
     // No VBE/GOP mode active: probe monitor EDID over DDC2B (G200/G400/G450/G550) and natively modeset.
     uint32_t pref_w = 1024u, pref_h = 768u;
-    if (!mga_is_storm(&m)) {
+    if (mga_g_dac(&m)) {
         i2c::BitBang ddc;
         edid_ddc_init(ddc, &kMgaDdcOps, &m, "mga DDC");
         static EdidModeInfo s_mga_edid{};

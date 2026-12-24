@@ -469,6 +469,48 @@ void test_ddc_g400() {
     check(fb::edid_read_all(ddc.ad, raw) && raw.size() == 128 && !memcmp(raw.data(), g_disp.ddc.edid.data(), 128), "G400: EDID through DDC (%zu bytes)", raw.size());
 }
 
+// The G100: the G200 DAC, pixel PLL and DDC in front of the Storm drawing engine without a plane mask
+void test_g100() {
+    for (const uint16_t dev : {abi::kPciDevMatroxG100_PCI, abi::kPciDevMatroxG100}) {
+        const fb::mga::MgaChip* chip = fb::mga::mga_chip(dev);
+        char what[48];
+        snprintf(what, sizeof(what), "G100 %04x", dev);
+        g_where = what;
+        check(chip && chip->chipset == fb::MgaChipset::kG100 && chip->max_vram == (8u << 20) && chip->pitches, "%s: chip table", what);
+        if (!chip) continue;
+        g_disp = emu::Display{};
+        g_disp.pll = MgaPll::kG200, g_disp.ddc_sda = 0x02, g_disp.ddc_scl = 0x08;
+        g_disp.card.chip = emu::Card::kStorm, g_disp.card.g100 = true;
+        for (const uint16_t* p = chip->pitches; *p; ++p) g_disp.card.lin_pitches.push_back(*p);
+        g_disp.card.vram.assign(8u << 20, 0);
+        g_disp.card.reg[0x1c1c / 4] = ~0u;
+        g_disp.card.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
+        g_disp.error = [](const std::string& s) { check(false, "display: %s (%s)", s.c_str(), g_where.c_str()); };
+        g_disp.ddc.edid = edid_with(kDtd1024);
+        g_disp.dac[0x44] = 0x15, g_disp.dac[0x45] = 0x28, g_disp.dac[0x46] = 0x01; // reset values of set A
+        g_disp.dac[0x18] = kSentinel, g_disp.ecrt[6] = kSentinel;
+        fb::MgaDev& m = fb::g_mga;
+        m = fb::MgaDev{};
+        m.mmio = 0x1000, m.info = chip, m.chipset = chip->chipset, m.device_id = dev;
+        m.base.pixels = reinterpret_cast<volatile uint32_t*>(g_disp.card.vram.data()), m.base.vram_bytes = g_disp.card.vram.size();
+        m.base.hw_fill_rect = fb::mga_hw_fill_rect, m.base.hw_blit_2d = fb::mga_hw_blit_2d, m.base.hw_blit_mono1bpp = fb::mga_hw_blit_mono1bpp;
+        m.base.hw_wait_idle = fb::mga_wait_idle;
+        check(fb::mga_g200_pll(&m) && fb::mga_g_dac(&m) && fb::mga_is_storm(&m) && !fb::mga_plane_mask(&m), "%s: G200 PLL and DAC, Storm engine", what);
+        m.pll_ref = fb::mga::mga_g200_ref_khz(m.mmio);
+        check(m.pll_ref == 27050, "%s: reference %u kHz", what, m.pll_ref);
+        i2c::BitBang ddc;
+        fb::edid_ddc_init(ddc, &fb::mga::kMgaDdcOps, &m, "mga DDC");
+        gpu::Vec<uint8_t> raw;
+        check(fb::edid_read_all(ddc.ad, raw) && raw.size() == 128 && !memcmp(raw.data(), g_disp.ddc.edid.data(), 128), "%s: EDID through DDC", what);
+        check(fb::mga_hw_set_mode(&m.base, 1024, 768, 32), "%s: 1024x768", what);
+        const emu::PllOut c = g_disp.clock(m.pll_ref);
+        check(c.ok && std::fabs(c.hz - 65e6) <= 65e6 * 0.005, "%s: pixel clock %.0f Hz", what, c.hz);
+        check(g_disp.dac[0x18] == 0x03 && g_disp.ecrt[6] == 0, "%s: XVREFCTRL %x, CRTCEXT6 %x", what, g_disp.dac[0x18], g_disp.ecrt[6]);
+        check(m.base.width == 1024 && m.base.pitch == 4096 && m.cur_pitch_px == 1024, "%s: pitch", what);
+        check_2d(m, what);
+    }
+}
+
 } // namespace
 
 // The TVP3026 PLL for every clock from 14 to 220 MHz: the closest setting of the X driver's ranges (65 - N to 25, 65 - M
@@ -697,6 +739,7 @@ void test_probe_vram() {
 int main() {
     test_ddc_g400();
     test_g200_ref();
+    test_g100();
     test_pll_linux();
     test_pll_dmt();
     test_pll_sweep();

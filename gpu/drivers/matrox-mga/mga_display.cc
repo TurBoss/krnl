@@ -210,7 +210,7 @@ void mga_program_pixpllc(MgaDev* m, uint32_t clock_khz) {
         mga_g450_program_pixpllc(m, clock_khz);
         return;
     }
-    if (mga_is_g200(m)) {
+    if (mga_g200_pll(m)) {
         (void)mga_g200_program_pixpllc(m, clock_khz);
         return;
     }
@@ -281,8 +281,9 @@ void mga_graphics_mode(MgaDev* m) {
     for (uint8_t i = 0x0A; i < 0x10u; ++i) w_crtc(mmio, i, 0u);
     w_ecrt(mmio, 0x04, 0u);
     if (mga_flag(m, kMgaTvp3026)) return; // the TVP3026 has other registers at these indexes
-    if (!mga_is_storm(m)) w_ecrt(mmio, 0x06, 0x24u); // the display fetches with priority before its FIFO is nearly empty
-    if (!mga_is_storm(m)) w_dac(mmio, kDacXVrefCtrl, 0x03u);
+    // The display fetches with priority before its FIFO is nearly empty; 0 on the G100 as matroxfb (matroxfb_DAC1064.c MGAG100_reset)
+    if (mga_g_dac(m)) w_ecrt(mmio, 0x06, mga_is_g100(m) ? 0u : 0x24u);
+    if (mga_g_dac(m)) w_dac(mmio, kDacXVrefCtrl, 0x03u);
     w_dac(mmio, kDacXGenCtrl, 0x20u); // no sync on green
     w_dac(mmio, kDacXZoomCtrl, 0u);
     w_dac(mmio, kDacXMiscCtrl, m->is_g450_dac ? 0x19u : 0x1Fu); // DAC and palette on, 8 bits; no feature connector
@@ -472,7 +473,7 @@ bool mga_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
     }
     const VesaModeTiming* mode = find_vesa_mode(width, height);
     MgaPllRegs pll;
-    if (!mode || (mga_is_g200(m) && !mga_pll_calc(MgaPll::kG200, mode->dotclk_khz, m->pll_ref, pll))) return false;
+    if (!mode || (mga_g200_pll(m) && !mga_pll_calc(MgaPll::kG200, mode->dotclk_khz, m->pll_ref, pll))) return false;
 
     const uintptr_t mmio = m->mmio;
     mga_wait_idle(self);
