@@ -139,6 +139,9 @@ extern bool g_fixed_exact_sw;
 
 // FbDev::draw_tris of a batch, or the software pipe for state the driver would draw in a closest mode (fixed_exact)
 bool pipe_fixed_tris(fb::FbDev* dev, const gpu::pipe::State& st, const fb::tnl::Batch& b, const fb::ColorSurf& color);
+// The software draw of programs on a vintage card (FbDev::sw_layouts) with targets and textures in the driver's layouts,
+// as a draw gets it (driver tests); colors: the ColorSurf of tiled colour targets. why: the reason of a refusal
+int32_t pipe_sw_layout_draw(fb::FbDev* dev, const gpu::pipe::State& st, const gpu::pipe::Draw& d, const fb::ColorSurf* colors, const char*& why);
 
 // Appends " pipe_sw[<op>:<reason>[:<value>]]=<count>" per software stand-in reason of a hardware driver and
 // " pipe_fail[...]=<count>" per reason of driver draws that failed

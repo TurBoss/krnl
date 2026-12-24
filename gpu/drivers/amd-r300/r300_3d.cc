@@ -853,6 +853,46 @@ void color_cpu_end(FbDev* self, const ColorSurf&, const pipe::Rect&, bool writte
     if (written) d->pipe->valid = false;
 }
 
+// FbDev::cpu_tex_view: levels in rows, macro tiled ones through HDP surfaces 1 to 7 until cpu_views_end
+struct CpuViews {
+    uint32_t lower[kSurfaces] = {}, upper[kSurfaces] = {}; // 0, 0: free
+} g_cpu_views;
+bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    if (!t.driver_layout || t.driver_zs || level >= (t.levels ? t.levels : 1u)) return false;
+    const Layout l = layout_of(d, t);
+    const uint64_t start = t.mem.vram + l.offset(level), span = uint64_t{l.face_size(level)} * l.faces;
+    if (start + span > self->vram_bytes) return false;
+    v.off = start, v.slice = l.face_size(level), v.pitch = l.pitch(level), v.fmt = t.fmt;
+    v.width = Layout::dim(t.width, level), v.height = Layout::dim(t.height, level), v.texel = nullptr;
+    if (!l.macro(level)) return true;
+    CpuViews& c = g_cpu_views;
+    const uint32_t lo = static_cast<uint32_t>(start), hi = static_cast<uint32_t>(start + span - 1u);
+    uint32_t free = 0;
+    for (uint32_t i = kSurfaces; i-- > kCpuSurface + 1u;) {
+        if (c.lower[i] == lo && c.upper[i] == hi) return true;
+        if (c.upper[i] && c.lower[i] <= hi && lo <= c.upper[i]) return false; // the surfaces must not overlap
+        if (!c.upper[i]) free = i;
+    }
+    if (!free) return false;
+    const uintptr_t s = kSurfStride * free;
+    w32(d, kRegSurfaceLower0 + s, lo), w32(d, kRegSurfaceUpper0 + s, hi);
+    w32(d, kRegSurfaceInfo0 + s, kSurfMacro | (l.tiled_micro(level) ? kSurfMicro : 0u) | l.pitch(level) / 8u);
+    c.lower[free] = lo, c.upper[free] = hi;
+    return true;
+}
+void cpu_views_end(FbDev* self) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    r300_mb();
+    for (uint32_t i = kCpuSurface + 1u; i < kSurfaces; ++i) {
+        if (!g_cpu_views.upper[i]) continue;
+        (void)r32(d, kRegSurfaceInfo0 + kSurfStride * i); // the writes are through
+        w32(d, kRegSurfaceInfo0 + kSurfStride * i, 0u);
+        g_cpu_views.lower[i] = g_cpu_views.upper[i] = 0;
+    }
+    d->pipe->valid = false; // the texture cache forgets what the CPU wrote to targets in place
+}
+
 void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     const auto* d = reinterpret_cast<const R300Dev*>(self);
     c.features = abi::kPipeFeatHw | abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexCompressed | abi::kPipeFeatTex3d;
@@ -955,6 +995,7 @@ bool r300_init_pipe(R300Dev* d) {
     b.pipe_query_end = query_end, b.pipe_query_result = query_result;
     r300_init_programmable(d);
     b.color_layout = color_layout, b.color_show = color_show, b.color_cpu_begin = color_cpu_begin, b.color_cpu_end = color_cpu_end;
+    b.cpu_tex_view = cpu_tex_view, b.cpu_views_end = cpu_views_end, b.sw_layouts = true; // derivatives of the R3xx/R4xx in software
     b.tnl_coord_min = -1024.0f, b.tnl_coord_max = 4096.0f; // UNVERIFIED: the SC range around its offset of 1440
     return true;
 }

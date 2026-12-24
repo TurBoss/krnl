@@ -423,13 +423,19 @@ struct FbDev {
     // true and set fixed_batch_check.
     bool (*fixed_batch_exact)(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch) = nullptr;
     mutable bool fixed_batch_check = false;
-    // Optional, for those software draws: level `level` of a texture or colour target in the driver's layout as the CPU
-    // reads it in place, offsets from pixels. False: the CPU cannot (no CPU mapping); the draw stays with draw_tris.
+    // Optional, for those software draws and those of sw_layouts: level `level` of a texture or colour target in the
+    // driver's layout as the CPU reads it in place, offsets from pixels. False: the CPU cannot (no CPU mapping); the draw
+    // stays with draw_tris.
     bool (*cpu_tex_view)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, gpu::pipe::TexelView& out) = nullptr;
     // Optional: rows [y, y + h) of a driver_zs depth target from the top as w words each in the driver's encoding, read
     // into or written from words (the software draw's copy of its box); returns the encoding, null when it cannot
     const gpu::pipe::DepthCodec* (*pipe_zs_words)(FbDev* self, const gpu::pipe::Texture& zs, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                                                   uint32_t* words, bool write) = nullptr;
+    // Optional: closes the apertures cpu_tex_view opened for its views (HDP surfaces); gpu-srv calls it after each series
+    void (*cpu_views_end)(FbDev* self) = nullptr;
+    // Vintage cards only: software draws of programs beyond the hardware reach the driver's layouts as above, through
+    // cpu_tex_view, color_cpu_begin and pipe_tex_read/write. Modern drivers convert in the driver instead.
+    bool sw_layouts = false;
     // Screen coordinates the rasterizer takes, in pixels of the target (e.g. 12.4 fixed point): tnl cuts triangles,
     // lines and points to them, within its guard band. Points and lines whose centre lies beyond are dropped: keep a margin.
     float tnl_coord_min = -1e30f, tnl_coord_max = 1e30f;

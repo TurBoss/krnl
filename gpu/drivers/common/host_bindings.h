@@ -31,18 +31,28 @@ struct HostBindings {
         return translate(dev, st, nullptr, true);
     }
 
+    // out becomes st in CPU addresses, also without system memory in use
+    static bool resolve_into(const FbDev& dev, const gpu::pipe::State& st, gpu::pipe::State& out) {
+        out = st;
+        return address_all(dev, st, &out, nullptr, false);
+    }
+
 private:
     bool translate(const FbDev& dev, const gpu::pipe::State& st, gpu::pipe::Dispatch* dispatch, bool geometry) {
-        namespace P = gpu::pipe;
         if (!dev.hw_sys_cpu || !dev.sys_used) return true;
-        copy = gpu::make<P::State>();
+        copy = gpu::make<gpu::pipe::State>();
         if (!copy) return false;
         *copy = st;
+        return address_all(dev, st, copy, dispatch, geometry);
+    }
+
+    static bool address_all(const FbDev& dev, const gpu::pipe::State& st, gpu::pipe::State* copy, gpu::pipe::Dispatch* dispatch, bool geometry) {
+        namespace P = gpu::pipe;
         auto address = [&](P::Mem& m) {
             if (!m.size) return true;
             if (m.vram < dev.vram_bytes && m.size <= dev.vram_bytes - m.vram)
                 m.vram += reinterpret_cast<uintptr_t>(dev.pixels);
-            else if (auto* p = dev.hw_sys_cpu(&dev, m.vram, m.size))
+            else if (auto* p = dev.hw_sys_cpu ? dev.hw_sys_cpu(&dev, m.vram, m.size) : nullptr)
                 m.vram = reinterpret_cast<uintptr_t>(p);
             else return false;
             return true;

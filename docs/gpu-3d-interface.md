@@ -29,7 +29,7 @@ What the hardware lacks is not drawn by a software rasterizer. The CPU only does
 vertex work, texture format conversion, mipmap reduction. A mode outside the caps uses the closest one of the hardware
 and is logged once, with its name. The exception are rare combinations of state within the caps that a vintage
 fixed-function card cannot draw: gpu-srv draws the card's closest mode by default, in software with `set fixed_sw 1` (see
-"Software draws of fixed-function state" below).
+"Software draws on vintage cards" below).
 Modern GPUs convert such cases in their driver.
 
 ### OpenGL 4 extensions
@@ -438,13 +438,17 @@ in the middle of a draw.
 Render targets are textures, or the older VRAM surfaces. The driver places the textures. Vertex and index data is read
 when the draw runs.
 
-## Software draws of fixed-function state
+## Software draws on vintage cards
 
-A fixed-function card offers a mode in its caps when the hardware draws it, but some combinations of state within the caps
-are beyond it (the R100 cannot scale DOT3_RGBA when the next unit samples a texture). By default gpu-srv draws them in the
-closest mode and logs the mode once (`mode_missing`): on these early cards a fast approximation is worth more than an exact
-picture at the speed of the CPU (docs/coding-style.md, "Standards Conformance"). `set fixed_sw 1` (gpu-srv's control file,
-`fixed_sw=` in its statistics) draws them with the software pipe instead, one draw at a time:
+Vintage cards cannot draw everything their caps promise. gpu-srv can draw those draws with the software pipe instead,
+one draw at a time, for vintage cards only. Modern GPUs convert such cases in their driver.
+
+**Fixed-function state.** A fixed-function card offers a mode in its caps when the hardware draws it, but some
+combinations of state within the caps are beyond it (the R100 cannot scale DOT3_RGBA when the next unit samples a
+texture). By default gpu-srv draws them in the closest mode and logs the mode once (`mode_missing`): on these early cards
+a fast approximation is worth more than an exact picture at the speed of the CPU (docs/coding-style.md, "Standards
+Conformance"). `set fixed_sw 1` (gpu-srv's control file, `fixed_sw=` in its statistics) draws them with the software pipe
+instead:
 
 - The host rigs run with the switch on, so that the exact path stays tested; `FIXED_CLOSEST=1` runs them with the
   default, where a noted scene is drawn in the closest mode, not compared, and must have logged its notes.
@@ -461,30 +465,50 @@ picture at the speed of the CPU (docs/coding-style.md, "Standards Conformance").
 - `core/util/sw_pipe_fixed.cc` makes an IR program of `State::ff`: the texture environments of GL 2.1 3.8.13 (all
   combiner modes, crossbar, DOT3 with `ALPHA_SCALE` on its alpha), colour sum, fog and the alpha test. A vertex program
   passes the window coordinates, 1/w, both colours, fog and texture coordinates of the batch on. The programs are kept for
-  32 states. The software pipe does polygon stipple, depth, stencil, blending, logic op, colour masks and scissor; the
-  stipple pattern is turned to the origin of the box.
+  32 states. The software pipe does polygon stipple, depth, stencil, blending, logic op, colour masks and scissor.
 - `soft_card.h` stays the independent reference: it draws the same state through GLSL.
 
-**Memory, zero copy.** Software works where the hardware has its data, in the hardware's layout:
+**Programs beyond the hardware.** A programmable vintage card declines programs it cannot run (the R3xx/R4xx fragment
+unit has no derivatives, docs/R300.md); gpu-srv then draws with the software programs (`PipeClient::sw_draw`), and so for
+draws the driver declines in `pipe_draw_supported`. With `FbDev::sw_layouts` set, `sw_layout_draw` reaches the targets
+and textures in the driver's layouts as the fixed-function draws do. Without it, a draw into a driver layout fails with
+"software draw into driver layouts", so that no modern driver gets software draws without notice. Refused, with the
+reason, are multisampled or layered targets in a driver layout, images in a driver layout, depth textures in the
+driver's depth layout and memory without a CPU mapping.
+
+**Memory, zero copy.** Software works where the hardware has its data, in the hardware's layout. `SwLayouts` in gpu-srv
+is the one access layer of both kinds of draws:
 
 | Target or texture | Access |
 |---|---|
 | linear colour or depth in VRAM or system memory | in place |
 | colour or depth target in a driver layout with rows (`cpu_tex_view`) | in place |
-| tiled colour (`ColorSurf`) | the driver's CPU view, `color_cpu_begin`/`end`, of the box only |
-| depth in the driver's layout without rows (`driver_zs`) | `pipe_tex_read` of the box before, `pipe_tex_write` after when depth or stencil is written |
+| tiled colour (`ColorSurf`) | the driver's CPU view, `color_cpu_begin`/`end`, of the box only; further tiled targets of the draw copied through it, the box both ways |
+| depth or stencil in the driver's layout without rows (`driver_zs`) | `pipe_tex_read` of the box before, `pipe_tex_write` after when depth or stencil is written |
 | depth in rows of the driver's own encoding (`TexelView::codec`) | in place: the software pipe rounds the fragment depth with the driver's `pipe::DepthCodec`, compares and writes its words |
 | depth the CPU reaches only through the driver, in its own encoding (`FbDev::pipe_zs_words`) | the box as words of the driver's `pipe::DepthCodec`, read before and written after; untouched words come back unchanged |
 | texture in the driver's layout | `FbDev::cpu_tex_view`: the level in place, as rows (`TexelView::pitch`) or as texels the driver decodes (`TexelView::texel`, for swizzled or packed layouts) |
 | linear texture | in place |
 
-The box is the bounding box of the batch within the scissor and the targets. Copies of the box are temporary, made for one
-batch and dropped after it; nothing is kept per texture or target. Memory without a CPU mapping (high heaps of the
-Wildcat, Glint, FFB) keeps the draw on the hardware in its closest mode.
+The targets keep their size and coordinates (FragCoord, stipple and viewport stay as they are): a staged or viewed box is
+addressed from where pixel (0, 0) would be, and the scissor keeps the draw within the box. Staged rows reach from the
+left edge of the target to the end of the box, since the software pipe takes no more of a target than its pitch holds; a
+copy in video memory of the driver's view with shorter rows is staged too. The box is in whole quads,
+since the software pipe reads the 2x2 pixels of a quad at once. For fixed-function batches it is the bounding box of
+their vertices; for programs it is, per viewport, the scissor within the targets and the viewport with a margin for wide
+lines, without the viewport when points may be drawn. Staged boxes are read before the driver's view of the held target
+opens and written after it closes, since a driver has one CPU view at a time.
 
-**Cost of a software batch.** One `gpu_wait_idle` (the queue drains), the CPU raster of the box, and for tiled colour or
-`driver_zs` depth the transfer of the box both ways. The first draw of a state builds two IR programs and a software
-shader. Draws the hardware does exactly cost one cached comparison.
+Copies of the box are temporary, made for one draw and dropped after it; nothing is kept per texture or target.
+`cpu_tex_view` may open apertures for its views (the HDP surfaces of the R300, which show macro tiles as rows);
+`FbDev::cpu_views_end` closes them after each series of views. Memory without a CPU mapping (high heaps of the Wildcat,
+Glint, FFB) keeps a fixed-function draw on the hardware in its closest mode and refuses a draw of programs.
+
+**Cost of a software draw.** One `gpu_wait_idle` (the queue drains), the CPU raster of the box, and for tiled colour or
+`driver_zs` depth the transfer of the box both ways. The first draw of a fixed-function state builds two IR programs and
+a software shader; a program builds its software shader at its first software draw. Draws the hardware does exactly cost
+one cached comparison. On the R300 the box of a program's draw is mostly the viewport, so a full-window draw with
+derivatives copies the window's depth twice and draws it on the CPU.
 
 **Not covered.** Wide and smooth lines, smooth points and depth clamp are turned into triangles by tnl before the batch,
 so software draws them as tnl made them. Batches are in host byte order and the software pipe reads them as
@@ -515,6 +539,7 @@ random scenes through `gpusrv::pipe_fixed_tris`, as gpu-srv does, and count the 
 | gpu-srv test card (`fixed_test`, `FIXED_SW=1`, `FIXED_TEXEL=1`) | linear, tiled | linear, `driver_zs` | rows or texels | both |
 | ati-radeon R100 to RV280 | linear | `driver_zs` (RV100 linear) | rows (`Layout`) | both; R100 dot products with a scale and the next unit textured |
 | ati-mach64 | linear | linear | packed levels in rows | both; keeps the closest modes below |
+| amd-r300 R300 to R4xx | tiled (macro and micro tiles) | `driver_zs` (`pipe_tex_read`) | rows, macro tiled levels through HDP surfaces 1 to 7 until `cpu_views_end` | `cpu_tex_view` and `sw_layouts`, no `fixed_exact`: programs with derivatives (`r300_test`, "derivatives in software") |
 | number9-i128, sis-300, via-unichrome, matrox-mga | linear | linear | rows | both |
 | rendition-verite | linear | linear | rows at the aperture's pixel size, else the engine's word order as `texel` | both |
 | intel-i915 | linear | linear | linear rows | candidate, pure state function (Intel work paused) |

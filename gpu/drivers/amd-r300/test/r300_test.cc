@@ -779,6 +779,95 @@ void test_queries(CardKind kind) {
     check(g_emu.zpass_writes - writes == 2 * qs.size() * g_emu.pipes(), "%s: counts of every pipe", g_where.c_str());
 }
 
+// Derivatives, which the R3xx/R4xx US lacks: gpu-srv draws the program in software into the tiled colour buffer and the
+// depth layout, sampling a texture with macro tiled levels (FbDev::sw_layouts); the RV515 has them in hardware
+void test_sw_derivatives(CardKind kind) {
+    open_card(kind);
+    fb::r300::r300_init_programmable(&g_r300);
+    g_where = std::string(kCard[kind].name) + ", derivatives in software";
+    const std::unique_ptr<soft::Prog> pr = soft::build(kProgVs, "uniform sampler2D t0; varying vec4 v0, v1;\n"
+        "void main() { vec4 c = texture2D(t0, v0.xy); gl_FragColor = c * 0.5 + vec4(dFdx(v1.x) * 8.0 + 0.25, dFdy(v1.y) * 8.0 + 0.25, fwidth(v1.z) * 4.0, 0.5); }");
+    P::Shader* hw = dev()->pipe_shader_create(dev(), pr->p.fs);
+    const bool r5xx = kind == kRv515 || kind == kR520;
+    check(!hw == !r5xx, "%s: the program %s", g_where.c_str(), r5xx ? "on the card" : "declined by the card");
+    if (hw) dev()->pipe_shader_destroy(dev(), hw);
+    if (r5xx) return; // gpu-srv draws it with the card (test_programs, "derivatives")
+    void* sw[2] = {gpusrv::g_sw_backend.shader_create(pr->p.vs), gpusrv::g_sw_backend.shader_create(pr->p.fs)};
+    if (!check(sw[0] && sw[1] && pr->unit[0] >= 0, "%s: shaders", g_where.c_str())) return;
+    constexpr uint32_t kVbAt = 10u << 20, kF = 16, kTris = 24;
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ff = nullptr;
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
+    check(st->color[0].tiling && st->zs.driver_zs, "%s: tiled colour and depth", g_where.c_str());
+    st->vp = {0, 0, kW, kH, 0, 1};
+    st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = abi::PipeCompare::kLess;
+    P::Clear c;
+    c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = 1.0f, c.color[0] = 0.25f, c.color[3] = 1.0f;
+    clear_both(*st, c);
+    // 128 x 64: the larger levels in macro tiles, the smaller in rows
+    P::TexBinding& b = st->tex[1][pr->unit[0]];
+    b.tex = make_texture(PipeTexTarget::k2D, 128, 64, PipeFmt::kB8G8R8A8Unorm, 7, kTexAt);
+    b.samp.min = b.samp.mag = abi::PipeFilter::kLinear, b.samp.mip = abi::PipeMipFilter::kLinear;
+    // level 0 in place through an HDP surface, as the texels were written
+    P::TexelView v;
+    const bool view = dev()->cpu_tex_view(dev(), b.tex, 0, v) && v.pitch >= 128 * 4 && g_emu.mapped(v.off, v.off + v.slice);
+    bool same = view;
+    for (uint32_t y = 0; same && y < 64; ++y)
+        same = !memcmp(g_emu.vram.data() + v.off + size_t{y} * v.pitch, g_mem + soft::texels_at(b.tex.mem.vram) + size_t{y} * 128 * 4, 128 * 4);
+    dev()->cpu_views_end(dev());
+    check(view && same && !g_emu.mapped(0, kVram), "%s: level 0 through a CPU surface%s", g_where.c_str(), view && !same ? ", other texels" : "");
+    std::vector<float> vk(8);
+    for (float& x : vk) x = frnd(0.5f, 3.0f);
+    st->cb[0][pr->p.vs.cbufs.empty() ? 0 : pr->p.vs.cbufs[0].binding] = {reinterpret_cast<const uint8_t*>(vk.data()), {}, 32};
+    st->nattrib = 4;
+    for (uint32_t a = 0; a < 4; ++a) st->attrib[a] = {static_cast<uint8_t>(a == 0 ? 0 : a == 1 ? 3 : 6 + a), 0, PipeFmt::kR32G32B32A32Float, 16u * a};
+    st->vs = static_cast<P::Shader*>(sw[0]), st->fs = static_cast<P::Shader*>(sw[1]), st->vs_ir = &pr->p.vs, st->fs_ir = &pr->p.fs;
+    const fb::ColorSurf colors[P::kMaxTargets] = {color_surf(st->color[0])};
+    const uint64_t sw_before = gpusrv::g_pipe_sw_draws;
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        std::vector<float> data(size_t{kTris} * 3 * kF);
+        for (uint32_t i = 0; i < kTris * 3; ++i) {
+            float* o = &data[size_t{i} * kF];
+            const float w = static_cast<float>(1u << rnd(3)) * 0.5f;
+            o[0] = (grid(0.0f, kW) / (kW * 0.5f) - 1.0f) * w, o[1] = (grid(0.0f, kH) / (kH * 0.5f) - 1.0f) * w, o[2] = frnd(-0.9f, 0.9f) * w, o[3] = w;
+            for (int k = 4; k < 16; ++k) o[k] = frnd(0.0f, 1.0f);
+        }
+        memcpy(g_emu.vram.data() + kVbAt, data.data(), data.size() * 4);
+        st->vb[0] = {{kVbAt, data.size() * 4}, kF * 4, 0};
+        // the second pass within a scissor
+        st->scissor_en = pass == 1, st->scissor = {37, 21, 151, 97};
+        P::Draw d;
+        d.prim = PipePrim::kTriangles, d.count = kTris * 3;
+        const char* why = nullptr;
+        const int32_t r = gpusrv::pipe_sw_layout_draw(dev(), *st, d, colors, why);
+        check(r == 0, "%s: software draw: %d %s", g_where.c_str(), r, r ? why : "");
+        auto rs = std::make_unique<P::State>(*st);
+        const auto base = reinterpret_cast<uintptr_t>(g_mem);
+        rs->color[0] = soft::tight(st->color[0]), rs->zs = soft::tight(st->zs);
+        rs->color[0].mem.vram += base, rs->zs.mem.vram += base;
+        rs->vb[0] = {{reinterpret_cast<uintptr_t>(data.data()), data.size() * 4}, kF * 4, 0};
+        P::TexBinding& t = rs->tex[1][pr->unit[0]];
+        t.tex.driver_layout = false, t.tex.mem.vram = soft::texels_at(t.tex.mem.vram) + base;
+        check(gpusrv::g_sw_backend.draw(nullptr, ~uint64_t{0}, *rs, d, nullptr, nullptr), "%s: reference", g_where.c_str());
+    }
+    g_rig.finish();
+    check(gpusrv::g_pipe_sw_draws == sw_before + 2, "%s: software draws", g_where.c_str());
+    check(!g_emu.mapped(0, kVram), "%s: CPU surfaces closed", g_where.c_str());
+    const std::vector<uint32_t> got = pixels(st->color[0], true), want = pixels(st->color[0], false);
+    const std::vector<uint32_t> gz = pixels(st->zs, true), wz = pixels(st->zs, false);
+    uint32_t bad = 0, zbad = 0, drawn = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        drawn += (wz[i] & 0xffffffu) != 0xffffffu;
+        bad += distance(PipeFmt::kB8G8R8A8Unorm, got[i], want[i]) > 1;
+        zbad += distance(st->zs.fmt, gz[i], wz[i]) > 0;
+    }
+    printf("%-10s derivatives in software: %u pixels drawn, %u differ, depth of %u\n", kCard[kind].name, drawn, bad, zbad);
+    check(drawn > got.size() / 8, "%s: %u pixels drawn", g_where.c_str(), drawn);
+    check(bad == 0 && zbad == 0, "%s: %u pixels and the depth of %u differ", g_where.c_str(), bad, zbad);
+    for (void* p : sw) gpusrv::g_sw_backend.shader_destroy(p);
+}
+
 // The family of each ID (Linux include/drm/drm_pciids.h, lines in the comments)
 void test_probe() {
     using F = R300Family;
@@ -915,6 +1004,7 @@ int main(int argc, char** argv) {
     for (const CardKind k : {kR300, kR420, kR520}) open_card(k), test_env(argc > 3 ? static_cast<uint32_t>(atoi(argv[3])) : 4);
     test_notes(), test_fixed_units(rounds * 250);
     for (const CardKind k : {kR300, kR420, kRv515, kRs480}) test_programs(k, rounds / 8 + 2); // RS480: the CPU's vertex stage
+    for (const CardKind k : {kR300, kR420, kRv515}) test_sw_derivatives(k);
     const int only = argc > 4 ? atoi(argv[4]) : -1;
     for (int i = 0; i < kCards; ++i) {
         const auto k = static_cast<CardKind>(i);
