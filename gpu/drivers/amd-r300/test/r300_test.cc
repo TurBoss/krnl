@@ -699,8 +699,25 @@ void test_programs(CardKind kind, uint32_t rounds) {
         }
         st->vs = hw[0], st->fs = hw[1], st->vs_ir = &pr->p.vs, st->fs_ir = &pr->p.fs;
         st->vb[0] = {{kVbAt, data.size() * 4}, kF * 4, 0};
-        const uint64_t tcl_before = g_emu.tcl_vertices;
         const bool no_fbuf = strstr(pc.name, "(fbufxy 0)"); // the debug switch
+        // the PVS runs the vertex stage of every draw on chips with vertex engines, but FragCoord on lines
+        const bool edges_stipple = (pc.rs & abi::kPipeRsLineStipple) && pc.front == abi::PipePolyMode::kLine;
+        // offset the SU cannot do (clamped, or with depth clamp): R5xx in the program from derivatives, else the CPU
+        const bool r5xx = kind == kRv515 || kind == kR520;
+        const bool fs_offset = pc.offset && ((pc.rs & abi::kPipeRsDepthClamp) || pc.offset_clamp != 0.0f);
+        const bool strip_stipple = (pc.rs & abi::kPipeRsLineStipple) && (pc.prim == PipePrim::kLineStrip || pc.prim == PipePrim::kLineLoop);
+        const bool flat_tex = strstr(pc.fs, "flat in") && !r5xx; // R3xx/R4xx shade colours flat only
+        // gl_FragCoord.xy of lines: R5xx from the RS's pixel position, else the CPU (points: the stuffed coordinates)
+        const bool frag_xy = strstr(pc.fs, "gl_FragCoord") && pc.prim == PipePrim::kLines && (!r5xx || no_fbuf);
+        // the R3xx/R4xx stencil reference of each face, of the facing the CPU's vertex stage gives (face_refs)
+        const P::Stencil &sf = st->ds.front, &sb = st->ds.back;
+        const bool face_refs = (pc.draw & kDrawStencil) && !r5xx && pc.prim != PipePrim::kLines &&
+                               (sf.ref != sb.ref || sf.mask != sb.mask || sf.writemask != sb.writemask);
+        const bool tcl = kind != kRs480 && !frag_xy && !edges_stipple && !flat_tex &&
+                         !(fs_offset && !r5xx) && !strip_stipple && !face_refs;
+        // the CPU's vertex stage puts what the SU draws on its 1/16 grid after clipping, the PVS before (not modelled)
+        st->rs.subpixel_bits = tcl ? 0 : 4;
+        const uint64_t tcl_before = g_emu.tcl_vertices;
         if (no_fbuf) check(dev()->hw_set(dev(), "fbufxy", 6, 0), "%s: set fbufxy", g_where.c_str());
         const bool ok = dev()->pipe_draw(dev(), *st, d);
         if (no_fbuf) dev()->hw_set(dev(), "fbufxy", 6, 1);
@@ -726,21 +743,6 @@ void test_programs(CardKind kind, uint32_t rounds) {
         }
         check(gpusrv::g_sw_backend.draw(nullptr, ~uint64_t{0}, *rs, d, nullptr, nullptr), "%s: reference", g_where.c_str());
         g_rig.finish();
-        // the PVS runs the vertex stage of every draw on chips with vertex engines, but FragCoord on lines
-        const bool edges_stipple = (pc.rs & abi::kPipeRsLineStipple) && pc.front == abi::PipePolyMode::kLine;
-        // offset the SU cannot do (clamped, or with depth clamp): R5xx in the program from derivatives, else the CPU
-        const bool r5xx = kind == kRv515 || kind == kR520;
-        const bool fs_offset = pc.offset && ((pc.rs & abi::kPipeRsDepthClamp) || pc.offset_clamp != 0.0f);
-        const bool strip_stipple = (pc.rs & abi::kPipeRsLineStipple) && (pc.prim == PipePrim::kLineStrip || pc.prim == PipePrim::kLineLoop);
-        const bool flat_tex = strstr(pc.fs, "flat in") && !r5xx; // R3xx/R4xx shade colours flat only
-        // gl_FragCoord.xy of lines: R5xx from the RS's pixel position, else the CPU (points: the stuffed coordinates)
-        const bool frag_xy = strstr(pc.fs, "gl_FragCoord") && pc.prim == PipePrim::kLines && (!r5xx || no_fbuf);
-        // the R3xx/R4xx stencil reference of each face, of the facing the CPU's vertex stage gives (face_refs)
-        const P::Stencil &sf = st->ds.front, &sb = st->ds.back;
-        const bool face_refs = (pc.draw & kDrawStencil) && !r5xx && pc.prim != PipePrim::kLines &&
-                               (sf.ref != sb.ref || sf.mask != sb.mask || sf.writemask != sb.writemask);
-        const bool tcl = kind != kRs480 && !frag_xy && !edges_stipple && !flat_tex &&
-                         !(fs_offset && !r5xx) && !strip_stipple && !face_refs;
         check((g_emu.tcl_vertices > tcl_before) == tcl, "%s: vertex stage on the %s", g_where.c_str(), tcl ? "PVS" : "CPU");
         const std::vector<uint32_t> got = pixels(st->color[0], true), want = pixels(st->color[0], false);
         // clip distances: the reference interpolates at the clipped vertices, the card the whole primitive (one more step)
