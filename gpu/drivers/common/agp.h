@@ -16,7 +16,7 @@ constexpr uint8_t kCapCmd    = 0x08u;
 // AGP Status / Command bits
 constexpr uint32_t kRate1x    = 1u << 0; // AGP 2.0 1x (or AGP 3.0 4x when kMode30 set)
 constexpr uint32_t kRate2x    = 1u << 1; // AGP 2.0 2x (or AGP 3.0 8x when kMode30 set)
-constexpr uint32_t kRate4x    = 1u << 2; // AGP 2.0 4x
+constexpr uint32_t kRate4x    = 1u << 2; // AGP 2.0 4x (reserved when kMode30 set)
 constexpr uint32_t kMode30    = 1u << 3; // AGP 3.0 mode
 constexpr uint32_t kFastWrite = 1u << 4;
 constexpr uint32_t kEnable    = 1u << 8;
@@ -39,7 +39,7 @@ struct AgpBridge {
     uint32_t    bdf = 0;
     uint16_t    vendor = 0;
     uint16_t    device = 0;
-    uint64_t    aper_pa = 0;
+    uint64_t    aper_pa = 0;   // probe: BAR0; enable: the aperture's bus address, 0 = no CPU view, bus addresses only
     uint64_t    aper_size = 0;
     // Set by enable: the kernel holds the GART for the display device dev_bdf
     bool        on = false;
@@ -51,7 +51,8 @@ struct AgpBridge {
 bool probe(abi::IoRing& ring, AgpBridge* out);
 
 // The kernel's GART for the bound display device dev_bdf: translation on, AGP enabled with the best mode both ends
-// support within `mode` (AGP command bits, 0 = any). Fills aper_pa, aper_size and command.
+// support within `mode` (AGP command bits, 0 = any; with both ends in AGP 3.0 mode kRate1x is 4x and kRate2x 8x).
+// Fills aper_pa, aper_size and command. No probe needed: the kernel finds the chipset.
 bool enable(abi::IoRing& ring, AgpBridge* b, uint32_t dev_bdf, uint32_t mode = 0);
 
 // Aperture pages [page, page + count) to pages of shared memory shm from shm_page on, which the caller pinned for DMA

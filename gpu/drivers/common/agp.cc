@@ -138,12 +138,12 @@ bool probe(abi::IoRing& ring, AgpBridge* out) {
 }
 
 bool enable(abi::IoRing& ring, AgpBridge* b, uint32_t dev_bdf, uint32_t mode) {
-    if (!b || !b->present) return false;
+    if (!b) return false;
     if (b->on) return b->dev_bdf == dev_bdf;
     abi::AgpGart a{};
     a.action = abi::kAgpGartEnable, a.mode = mode;
     if (gart_op(ring, dev_bdf, a) != 0) return false;
-    b->on = true, b->dev_bdf = dev_bdf, b->command = a.command, b->aper_pa = a.aper_pa, b->aper_size = a.aper_size;
+    b->present = b->on = true, b->dev_bdf = dev_bdf, b->command = a.command, b->aper_pa = a.aper_pa, b->aper_size = a.aper_size;
     return true;
 }
 
