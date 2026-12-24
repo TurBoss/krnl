@@ -402,7 +402,7 @@ inline TexRegs texture_regs(const FbDev* dev, const pipe::TexBinding& b, const C
     const uint32_t w = level_dim(t.width, first), h = level_dim(t.height, first), lw = log2_floor(w), lh = log2_floor(h);
 
     bool border = false, edge = false;
-    auto wrap = [&](abi::PipeWrap m, uint32_t bit) {
+    auto wrap = [&](abi::PipeWrap m, uint32_t bit) -> uint32_t {
         if (m == abi::PipeWrap::kRepeat) return 0u;
         if (m == abi::PipeWrap::kMirroredRepeat) return note(dev, "mirrored repeat"), 0u;
         if (m != abi::PipeWrap::kClamp && m != abi::PipeWrap::kClampToEdge) note(dev, "texture wrap mode");
