@@ -8,6 +8,10 @@
 #include "libc/string.h"
 #include "common/ring_client.h"
 #include "common/shm_map.h"
+#if defined(__powerpc64__)
+#include "abi/endian.h"
+#include "hw/ppc_radix.h"
+#endif
 
 namespace {
 
@@ -24,6 +28,8 @@ int32_t vm_op(abi::IoRing& ring, int32_t vm_fd, abi::VmOp op, void* ptr = nullpt
 #include "guest_riscv.h"
 #elif defined(__aarch64__)
 #include "guest_arm64.h"
+#elif defined(__powerpc64__)
+#include "guest_ppc64.h"
 #else
 constexpr uint32_t kGuestCap = 0;
 constexpr uint64_t kGuestBase = 0;

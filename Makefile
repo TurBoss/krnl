@@ -121,6 +121,10 @@ else ifeq ($(ARCH),ppc64)
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
+    # NESTED=1: a POWER10 whose hypervisor has the nested PAPR interface, for guests (docs/vm.md)
+    ifeq ($(NESTED),1)
+      QEMUFLAGS += -machine pseries,cap-nested-papr=on -cpu power10
+    endif
   else ifeq ($(PLATFORM),ps3)
     # Cell PPE; clang has no cell CPU, the 970 subset runs on it. No QEMU model: real hardware only
     PPC64_CPU := 970

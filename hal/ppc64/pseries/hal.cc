@@ -8,6 +8,7 @@
 #include "../common/ppc64_hal.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
+#include "../../common/papr_nested.h"
 #include "../../common/soft_page_table.h"
 
 extern "C" {
@@ -31,25 +32,11 @@ constexpr uint64_t kHCede         = 0xE0u;
 constexpr uint64_t kHSetMode      = 0x31Cu;
 
 constexpr int64_t  kHSuccess      = 0;
-constexpr int64_t  kHBusy         = -2;
+constexpr int64_t  kHBusy         = 1;
 constexpr int64_t  kHPtegFull     = -6;
 constexpr uint64_t kHAvpn         = 1ULL << 61;
 
-inline int64_t hcall(uint64_t op, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0, uint64_t a4 = 0,
-                     uint64_t* out1 = nullptr, uint64_t* out2 = nullptr) {
-    register uint64_t r3 asm("r3") = op;
-    register uint64_t r4 asm("r4") = a1;
-    register uint64_t r5 asm("r5") = a2;
-    register uint64_t r6 asm("r6") = a3;
-    register uint64_t r7 asm("r7") = a4;
-    asm volatile("sc 1"
-                 : "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7)
-                 :
-                 : "r0", "r8", "r9", "r10", "r11", "r12", "cr0", "ctr", "xer", "memory");
-    if (out1) *out1 = r4;
-    if (out2) *out2 = r5;
-    return static_cast<int64_t>(r3);
-}
+using hal::papr::hcall;
 
 void console_write(const char* s, size_t n) {
     size_t i = 0;
@@ -199,6 +186,48 @@ void wait_for_interrupt() {
 uint32_t pci_read32(uint8_t, uint8_t, uint8_t, uint16_t) { return 0xFFFFFFFFu; }
 void pci_write32(uint8_t, uint8_t, uint8_t, uint16_t, uint32_t) {}
 
+// --- Virtual machines (nested PAPR) ---
+
+hal::papr::Nested g_nested;
+
+hal::papr::Nested::Vcpu& nested_vcpu(hal::Vcpu& v) { return static_cast<hal::papr::Nested::Vcpu&>(v); }
+
+bool vm_query_op(abi::VmCaps* out) {
+    *out = abi::VmCaps{};
+    if (!g_nested.available) return true;
+    out->backend = abi::kVmBackendPaprNested;
+    out->caps = abi::kVmCapNative | abi::kVmCapNestedPaging | abi::kVmCapIrqInject;
+    out->max_vcpus = hw::papr::kGuestMaxVcpus;
+    out->max_gpa = hal::papr::Nested::kMaxGpa;
+    out->counter_hz = g_timebase_hz;
+    return true;
+}
+
+hal::Vm* vm_create_op(uint32_t flags) { return flags ? nullptr : g_nested.create_vm(); }
+void vm_destroy_op(hal::Vm& vm) { g_nested.destroy_vm(static_cast<hal::papr::Nested::Vm&>(vm)); }
+
+bool vm_map_op(hal::Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool writable) {
+    return g_nested.map(static_cast<hal::papr::Nested::Vm&>(vm), gpa, hpa, pages, writable, hpa == 0 && writable);
+}
+
+hal::Vcpu* vcpu_create_op(hal::Vm& vm) {
+    return g_nested.create_vcpu(static_cast<hal::papr::Nested::Vm&>(vm));
+}
+
+bool vcpu_get_regs_op(hal::Vcpu& v, abi::VmRegs* out) { return g_nested.get_regs(nested_vcpu(v), out); }
+bool vcpu_set_regs_op(hal::Vcpu& v, const abi::VmRegs& in) { return g_nested.set_regs(nested_vcpu(v), in); }
+
+// The hypervisor above keeps the host's registers; the host's decrementer, which it stops meanwhile, limits the run.
+// It is set again, since QEMU 11 gives it back negated.
+bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
+    uint32_t dec = 0;
+    asm volatile("mfspr %0, 22" : "=r"(dec));
+    const uint64_t now = hal::ppc64::timer_now(), deadline = now + (static_cast<int32_t>(dec) > 0 ? dec : 0);
+    const bool ok = g_nested.run(nested_vcpu(v), now, deadline, run);
+    hal::ppc64::timer_set_next(deadline);
+    return ok;
+}
+
 } // namespace
 
 extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
@@ -220,6 +249,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
     hal::ppc64::g_state.has_altivec = true;
 
     hal::ppc64::install_vectors();
+    g_nested.callbacks = &hal::ppc64::g_state.callbacks;
+    g_nested.phys_ptr = phys_ptr;
 
     // Probe the exact hypervisor-allocated HPT size via H_READ (works with or without FDT).
     uint64_t hpt_ptes = 1ULL << 14; // 256 KiB minimum (16384 PTEs)
@@ -257,6 +288,9 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
     };
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
+
+    g_nested.millisecond = g_timebase_hz / 1000u;
+    g_nested.probe();
 
     const hal::HalOps ops{
         .console_putc = console_putc,
@@ -301,6 +335,14 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = wait_for_interrupt,
+        .vm_query = vm_query_op,
+        .vm_create = vm_create_op,
+        .vm_destroy = vm_destroy_op,
+        .vm_map = vm_map_op,
+        .vcpu_create = vcpu_create_op,
+        .vcpu_get_regs = vcpu_get_regs_op,
+        .vcpu_set_regs = vcpu_set_regs_op,
+        .vcpu_run = vcpu_run_op,
     };
 
     const hal::BootInfo boot{

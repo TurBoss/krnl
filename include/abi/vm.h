@@ -1,5 +1,5 @@
 // Unified hardware virtualization userspace ABI: what all architectures share; the registers, exits and kVmRun block
-// of a guest are those of the host's architecture (vm_x86.h, vm_riscv.h, vm_arm64.h)
+// of a guest are those of the host's architecture (vm_x86.h, vm_riscv.h, vm_arm64.h, vm_ppc64.h)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -30,6 +30,7 @@ enum VmBackend : uint32_t {
     kVmBackendIntelVtx = 3, // Intel VT-x (VMX) + EPT, on x86-32 also with shadow page tables
     kVmBackendRiscvH   = 4, // RISC-V hypervisor extension (HS mode), two-stage translation
     kVmBackendArmEl2   = 5, // AArch64 EL2 (the kernel stays in EL1), two-stage translation
+    kVmBackendPaprNested = 6, // 64-bit PowerPC: guests of a pseries partition (H_GUEST_* hypercalls), radix tables
 };
 
 // Capability bitmask in VmCaps::caps
@@ -58,7 +59,7 @@ enum VmExitReason : uint32_t {
     kVmExitMsr      = 6, // Guest executed RDMSR/WRMSR: io_is_in = 1 for RDMSR, mmio_gpa = MSR; AArch64: a system register that traps
     kVmExitIntr     = 7, // Host interrupt, limit_us over, or the guest can take an interrupt now
     kVmExitShutdown = 8, // Triple fault / shutdown
-    kVmExitVmmcall  = 9, // Hypercall (VMMCALL / VMCALL, an ecall of a RISC-V supervisor, HVC and SMC of AArch64)
+    kVmExitVmmcall  = 9, // Hypercall (VMMCALL / VMCALL, an ecall of a RISC-V supervisor, HVC and SMC of AArch64, sc 1 of PowerPC)
     kVmExitVendor   = 10, // Unabstracted backend-specific exit (see vendor_code/vendor_info*)
     kVmExitFpu      = 11, // An x87 instruction waits with an error pending and CR0.NE = 0: a PC raises IRQ 13
     kVmExitFault    = 12, // kVmCapUser32: an exception at rip: mmio_gpa = vector, vendor_info1 = error code
@@ -71,6 +72,7 @@ inline const char* vm_backend_name(uint32_t backend) {
     case kVmBackendIntelVtx: return "intel-vtx";
     case kVmBackendRiscvH:   return "riscv-h";
     case kVmBackendArmEl2:   return "arm-el2";
+    case kVmBackendPaprNested: return "papr-nested";
     default:                 return "none";
     }
 }
@@ -83,7 +85,7 @@ struct VmCaps {
     uint64_t max_gpa;      // Maximum guest physical address (e.g. 1 MiB for VM86, 256 TiB for SVM/VT-x)
     uint32_t iommu_units;  // Active IOMMU hardware units
     uint32_t iommu_faults; // Recorded IOMMU fault count
-    uint64_t counter_hz;   // of the counter that guests read without an exit (RISC-V time); 0: none, or not known
+    uint64_t counter_hz;   // of the counter that guests read without an exit (RISC-V time, PowerPC timebase); 0: none, or not known
 };
 
 struct VmMapReq {
@@ -111,6 +113,8 @@ constexpr uint32_t kVmMapNone     = 1u << 1; // takes size bytes at gpa away: ac
 #include "abi/vm_riscv.h"
 #elif defined(__aarch64__)
 #include "abi/vm_arm64.h"
+#elif defined(__powerpc64__)
+#include "abi/vm_ppc64.h"
 #else
 #include "abi/vm_none.h"
 #endif

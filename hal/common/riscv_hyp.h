@@ -31,6 +31,7 @@ namespace hal::riscv {
 // A PTE of Sv39x4, for the second-stage tables
 struct GuestPte {
     static constexpr uint64_t kV = 1, kR = 2, kW = 4, kX = 8, kU = 16, kA = 64, kD = 128;
+    static constexpr unsigned kLevels = 3;
     static bool valid(uint64_t e) { return e & kV; }
     static bool is_leaf(uint64_t e) { return (e & kV) && (e & (kR | kW | kX)); }
     static PhysAddr phys(uint64_t e) { return (e >> 10) << 12; }

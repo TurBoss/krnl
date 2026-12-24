@@ -39,6 +39,7 @@ namespace hal::arm {
 
 // A descriptor of the second stage (DDI 0487, "Translation table descriptor formats"). Pages are not executable until the guest executes them.
 struct GuestDesc {
+    static constexpr unsigned kLevels = 3;
     static bool valid(uint64_t e) { return e & hw::arm::kS2Valid; }
     static bool is_leaf(uint64_t e) { return (e & (hw::arm::kS2Valid | hw::arm::kS2Table)) == hw::arm::kS2Valid; }
     static PhysAddr phys(uint64_t e) { return e & hw::arm::kS2Address; }

@@ -8,7 +8,7 @@ its capabilities.
 
 The registers (`VmRegs`), the exits (`VmExit`) and the block of `kVmRun` (`VmRun`) are those of the host's architecture
 alone: a guest is of the architecture of its host, and no structure describes another one's registers.
-`vm_x86.h`, `vm_riscv.h` and `vm_arm64.h` define them. The kernel's common code (`kern/ipc.cc`) uses of them only the reason, the
+`vm_x86.h`, `vm_riscv.h`, `vm_arm64.h` and `vm_ppc64.h` define them. The kernel's common code (`kern/ipc.cc`) uses of them only the reason, the
 address of an access to absent memory and whether it writes.
 
 | Architecture | Backend | Guests | Tables |
@@ -17,6 +17,7 @@ address of an access to absent memory and whether it writes.
 | `x86_64` | AMD SVM, VT-x | real, protected and long mode | NPT, EPT |
 | `riscv64` | H extension | supervisor and user mode (VS, VU) | Sv39x4 |
 | `aarch64` | EL2 | EL1 and EL0 | stage 2, 4 KiB granule |
+| `ppc64` (`pseries`) | nested PAPR | privileged and problem state, real mode or radix | partition-scoped radix tree |
 
 `vmtest` runs a small guest of the host's architecture through all of it and prints `PASS` or, without a backend, `SKIP`.
 
@@ -125,3 +126,77 @@ machine with up to four vCPUs on GICv2 only). QEMU has no caches and no TLB conf
 stub and for executed pages, the answer to a TLB conflict abort (flush and run again) after a page of 2 MiB became a
 table, and the start of a secondary CPU in EL2 through the Raspberry Pi 4 spin table. The boot code now also sets up
 `ICC_SRE_EL2`, `MDCR_EL2`, `HSTR_EL2`, `SCTLR_EL2` and `VTTBR_EL2` when it starts in EL2, which QEMU does not need.
+
+## PowerPC
+
+On `pseries` the kernel is a guest itself, in privileged state without MSR[HV]. Where its hypervisor offers the nested
+PAPR interface (the `H_GUEST_*` hypercalls, "API v2" of Linux' `Documentation/arch/powerpc/kvm-nested.rst`), the kernel
+runs guests through it ([hal/common/papr_nested.h](../hal/common/papr_nested.h)): at boot it asks with
+`H_GUEST_GET_CAPABILITIES` and takes the processor modes both sides have with `H_GUEST_SET_CAPABILITIES`. The hypervisor
+above keeps the registers of a vCPU and switches the world in `H_GUEST_RUN_VCPU`; the kernel passes registers in guest
+state buffers, which it builds element by element (`kVmGetRegs` and `kVmSetRegs` are one hypercall for all of
+`VmRegs`, an exit returns the few registers of its kind).
+
+A guest has a partition-scoped radix tree of the kernel, in the layout of Power ISA 3.0 Book III: 52 bits of guest
+real address, a root of 2^13 entries and three levels of 2^9, leaves of 4 KiB and 2 MiB, entries big endian.
+[hal/common/ppc_radix_guest.h](../hal/common/ppc_radix_guest.h) has the tree, the walk of a guest's own
+process-scoped tree, the decoder and the classification of exits, without any hypercall: a world switch by `hrfid` on
+PowerNV can use it as it is. The guest starts in real mode at address 0 with the registers of `kVmSetRegs`; with
+`VmRegs::process_table` (the value a guest passes to `H_REGISTER_PROC_TBL`) it turns its translation on.
+
+| Exit | When | What the caller does |
+|---|---|---|
+| `kVmExitVmmcall` | `sc 1` (trap 0xc00), with `r[]` = r3 .. r12 | the hypercall of the guest; results in `r[]` with `kVmRunGprs`. `nia` is behind the instruction already |
+| `kVmExitMmio` | a load or store where nothing is mapped, or a store to read-only memory (0xe00); an instruction fetch there (0xe20, size 0) | `mmio_size`, `mmio_write`, `mmio_data` tell it; `kVmRunMmio` completes it (`load` for a load) and steps over the instruction |
+| `kVmExitIntr` | the hypervisor's decrementer (0x980): a host interrupt, `limit_us`, `kVmKick` | runs again |
+| `kVmExitVendor` | all else, as an instruction the hypervisor has to emulate (0xe40, `heir`) or a facility that is off (0xf80, `hfscr`) | `trap`, `nia`, `msr`, `hdar`, `hdsisr`, `asdr` |
+
+No hypercall reads the memory of a guest (QEMU answers `H_GUEST_CAPABILITIES_COPY_MEM` with "not supported"), so for an
+access the kernel reads the instruction itself: it walks the guest's process table and tree for the address in `nia`
+(or takes it as real with MSR[IR] off), reads the word through the partition-scoped tree, and decodes the integer
+loads and stores of the D, DS and X forms: `lbz` .. `ld`, `stb` .. `std`, the algebraic `lha` and `lwa`, the forms with
+update and the byte-reversed ones. `mmio_data` is the value of the register (reversed for a byte-reversed store) and
+`load` the value read, as numbers: MSR[LE] of the guest tells the order of their bytes in memory. The kernel completes
+the access with the update of the base register and the sign extension. Other instructions that reach a device
+(floating point, vector, `lmw`, string and atomic ones) and an access whose address does not match the decoded one exit
+with `mmio_size` 0.
+
+Interrupts are levels, changed by `irq_set` and `irq_clear` with `kVmRunIrqs`. `kVmIrqExt` is the external interrupt:
+the kernel delivers it itself, as the CPU would (SRR0, SRR1, MSR and the vector at 0x500 by LPCR[AIL]), when a run
+starts with MSR[EE] on. While the guest has it masked, LPCR[MER] asks the hypervisor for it, and since QEMU never
+delivers a mediated interrupt, such a run also ends after a millisecond for another look. `kVmIrqDec` is the guest's
+own decrementer: set makes it negative, which interrupts the guest as long as it does not load DEC again (ISA 3.0: a
+level), clear loads its largest value. The guest's DEC runs by itself otherwise, also while the vCPU does not run:
+`VmRegs::dec_expiry` is the timebase value at which it becomes negative, for the wait of an idle guest, and
+`tb_offset` the difference of the guest's timebase to the host's (`VmCaps::counter_hz` is its rate).
+
+There is no instruction of an idle guest that exits: a guest calls its hypervisor (`H_CEDE`), which is the caller.
+
+Test it in QEMU with `make ARCH=ppc64 PLATFORM=pseries NESTED=1 run` (`-machine pseries,cap-nested-papr=on -cpu
+power10`); without it (`-cpu power8`) `vmtest` prints `SKIP`. The test guest
+([tests/vmtest/guest_ppc64.h](../tests/vmtest/guest_ppc64.h)) prints through a hypercall, stores to its RAM, to a device
+and to read-only memory with `stw`, `std`, `stwu` and `sthbrx`, loads with `lbz`, `lha`, `lwbrx` and `lhz`, adds
+floating-point numbers, takes an external interrupt that was raised while it had it masked, its own decrementer and an
+injected one, turns its translation on (a process table and tree which the test builds) and reaches a device at 4 GiB
+through it, and spins until `limit_us` ends the run.
+
+What QEMU 11.1 does, as read in its source and seen in the test:
+
+- Its nested PAPR needs `-cpu power9` or later with TCG. The partition table must have 52 bits and the process table
+  4 KiB or 16 MiB, vCPU ids must be consecutive, the run buffers at most 16 KiB; some other values end QEMU with an
+  assertion. The size of the output buffer (element 0x0002) is guest-wide but answered for an existing vCPU only.
+- At an exit it stores the timebase minus DEC as the expiry of DEC, for the guest and for the host, so both come back
+  with DEC negated. The kernel finds that out with one run of a guest of its own (ended by the hypervisor's decrementer
+  at once) and then keeps the guest's expiry itself, read after each exit and set before each run; the host's
+  decrementer is loaded again after each run.
+- It forgets all translations at each entry and exit and refuses `H_RPT_INVALIDATE` ("no support in TCG").
+
+Not there yet: a hypercall that invalidates the translations of a guest after its tree changed (its arguments could not
+be checked against a specification, and QEMU needs none: on another hypervisor a page that was unmapped or made
+read-only may stay usable), more than one CPU (the `pseries` port starts one), an interrupt controller for guests
+(XICS or XIVE are the caller's hypercalls), transactional memory, hashed page tables in guests, prefixed loads and
+stores to devices, and the deletion of guests a kernel before `kexec` left. PowerNV (`hrfid`, PTCR, LPIDR) has no
+backend yet. Book3E hypervisors (e5500, e6500) are not planned as long as nothing emulates them: QEMU has none of the
+guest registers (LPIDR, MSRP, GSRR0, GIVPR are invalid SPRs there) and `ehpriv` is an illegal instruction. Tested in
+QEMU (TCG) only, with `-cpu power9` and `-cpu power10`, big endian, one vCPU; which real hypervisors offer the
+interface has not been verified.
