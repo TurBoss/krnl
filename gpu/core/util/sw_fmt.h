@@ -27,7 +27,9 @@ inline uint32_t ld32(const uint8_t* p) {
     return abi::le32_to_cpu(v);
 }
 inline VU le32(VU v) {
-    if constexpr (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__) v = v >> 24 | (v >> 8 & 0xff00u) | (v << 8 & 0xff0000u) | v << 24;
+    // Per lane: LLVM's 32-bit SPARC backend runs out of memory legalizing a vector bswap
+    if constexpr (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+        for (int l = 0; l < 4; ++l) v[l] = __builtin_bswap32(v[l]);
     return v;
 }
 inline float ldf(const uint8_t* p) { return fmath::from_bits(ld32(p)); }
