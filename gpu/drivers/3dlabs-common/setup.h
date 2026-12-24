@@ -32,11 +32,12 @@ struct TriSetup {
     uint32_t c[4][3], zu[3], zl[3], f[3];
 };
 
-// Truncation towards zero into frac fraction bits, saturated to bits wide (FloatToCoordinate, FloatToColor)
+// Nearest value of frac fraction bits, saturated to bits wide: appendix F's FloatToCoordinate and FloatToColor
+// truncate, which walks the edges and parameters away in one direction over long triangles
 inline int64_t setup_fixed(double v, uint32_t frac, uint32_t bits) {
-    const double s = v * static_cast<double>(1ull << frac), lim = static_cast<double>((1ull << (bits - 1)) - 1);
+    const double s = v * static_cast<double>(1ull << frac) + 0.5, lim = static_cast<double>((1ull << (bits - 1)) - 1);
     if (!(s == s)) return 0;
-    return s >= lim ? static_cast<int64_t>(lim) : s <= -lim - 1 ? -static_cast<int64_t>(lim) - 1 : static_cast<int64_t>(s);
+    return s >= lim ? static_cast<int64_t>(lim) : s <= -lim - 1 ? -static_cast<int64_t>(lim) - 1 : static_cast<int64_t>(__builtin_floor(s));
 }
 inline uint32_t setup_word(double v, uint32_t frac, uint32_t bits) { return static_cast<uint32_t>(setup_fixed(v, frac, bits)); }
 // 32.16 depth: U the integer part, L the fraction in bits 16-31 (FloatToDepth)
