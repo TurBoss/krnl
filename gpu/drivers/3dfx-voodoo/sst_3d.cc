@@ -160,7 +160,7 @@ bool zs_rows(VoodooDev* d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8
 // The download state of one level and rows of it, a packet 5 per row and TMU (Glide grTexDownloadMipMapLevelPartial)
 struct Download {
     VoodooDev* d;
-    uint32_t lod = 0, mode = 0, tlod = 0, base = 0;
+    uint32_t lod = 0, mode = 0, tlod = 0, base = 0, s_shift = 2; // s_shift: of the word in the address, 3 for 8-bit texels in even words
     bool state(uint32_t t) {
         const uint32_t c[4] = {pkt4(kTextureMode, 0xb, kChipOf[kTmu0 + t]), mode, tlod, base};
         if (!ring_begin(d, Engine::k3d, 4)) return false;
@@ -170,9 +170,17 @@ struct Download {
     }
     // Words first .. first + n - 1 of row T; byte disables of the first and the last word
     bool row(uint32_t t, uint32_t T, uint32_t first, const uint32_t* w, uint32_t n, uint32_t off_first, uint32_t off_last) {
+        if (s_shift != 2) { // words at every other address: one packet each
+            for (uint32_t i = 0; i < n; ++i)
+                if (!row2(t, T, first + i, w + i, 1, 0, 0)) return false;
+            return true;
+        }
+        return row2(t, T, first, w, n, off_first, off_last);
+    }
+    bool row2(uint32_t t, uint32_t T, uint32_t first, const uint32_t* w, uint32_t n, uint32_t off_first, uint32_t off_last) {
         if (n == 1) off_first = off_last = off_first | off_last;
         const uint32_t h[2] = {kCvgPkt5Tex | n << kCvgPkt5WordsShift | kCvgPkt5 | off_first << kCvgPkt5FirstOffShift | off_last << kCvgPkt5LastOffShift,
-                               t << kSstTexTmuShift | lod << kSstTexLodShift | T << kSstTexTShift | first << 2};
+                               t << kSstTexTmuShift | lod << kSstTexLodShift | T << kSstTexTShift | first << s_shift};
         if (!ring_begin(d, Engine::k3d, 2 + n)) return false;
         ring_write(d, h, 2);
         ring_write(d, w, n);
@@ -194,9 +202,10 @@ bool tex_upload(VoodooDev* d, const pipe::Texture& t, uint32_t level, uint32_t x
     const LevelGeom g = level_geom(t, o, level);
     if (!w || !h || (x + w) * g.rep_x > g.width || (y + h) * g.rep_y > g.height) return false;
     const uint32_t cpp = o.cpp, per = 4u / cpp, l = o.large - level;
+    const bool seq8 = cpp == 1 && is_cvg(d); // Voodoo Graphics: 8-bit texels at even word addresses (spec 10)
     Download dl{d};
-    dl.lod = 8u - l;
-    dl.mode = tex_format(t.fmt, false) << kTmFmtShift | (cpp == 1 ? kSstTmSeq8 : 0u);
+    dl.lod = 8u - l, dl.s_shift = cpp == 1 && !seq8 ? 3u : 2u;
+    dl.mode = tex_format(t.fmt, false) << kTmFmtShift | (seq8 ? kSstTmSeq8 : 0u);
     dl.tlod = dl.lod << 2 | 32u << kLodMaxShift | o.aspect << kLodAspectShift | (o.s_wider ? kLodSWider : 0u);
     dl.base = static_cast<uint32_t>((static_cast<int64_t>(at) + o.base) >> 3) & kSstTexBaseMask;
     const uint32_t s0 = x * g.rep_x, s1 = (x + w) * g.rep_x, first = s0 / per, last = (s1 - 1u) / per, n = last - first + 1u;
@@ -209,6 +218,9 @@ bool tex_upload(VoodooDev* d, const pipe::Texture& t, uint32_t level, uint32_t x
         if (first * per + k < s0) off_first |= lanes;
         if (last * per + k >= s1) off_last |= lanes;
     }
+    // Voodoo Graphics writes whole words only; texels beyond a narrow level's width are inhibited (spec 10)
+    if (!is_cvg(d) && (off_first || (off_last && s1 < g.width))) return false;
+    if (!is_cvg(d)) off_first = off_last = 0;
     for (uint32_t tmu = 0; tmu < d->tmus; ++tmu)
         if (!dl.state(tmu)) return false;
     for (uint32_t row = 0; row < h; ++row) {
@@ -367,7 +379,7 @@ TmuRegs sst_idle_tmu(const VoodooDev*) {
 bool sst_show(VoodooDev* d, uint32_t buf, bool vsync) {
     SstState& s = d->sst;
     if (buf == s.front) return true;
-    if (!is_cvg(d) || d->base.hw_lost) return false;
+    if (d->base.hw_lost) return false;
     const uint32_t c[2] = {pkt1(kSwapbufferCmd, 1, kChipFbi), vsync ? kSwapVsync : 0u};
     if (!ring_begin(d, Engine::k3d, 2)) return false;
     ring_write(d, c, 2);

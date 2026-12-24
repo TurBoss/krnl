@@ -67,11 +67,6 @@ bool set_scanout(FbDev* self, uint32_t off, bool) {
 
 void last_client(FbDev* self) { sst_relay_release(dev_of(self)); }
 
-void wait_idle(FbDev* self) {
-    VoodooDev* d = dev_of(self);
-    for (uint32_t i = 0; i < 10000000 && !sst_idle(d); ++i) {}
-}
-
 // gpu-srv ends: the VGA card gets the monitor back
 void stop(FbDev* self) {
     if (!self->hw_lost) self->hw_wait_idle(self);
@@ -106,14 +101,15 @@ FbDev* sst_open(VoodooDev& d) {
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(d.mmio + kSstLfb);
     d.base.depths = kDepth16;
     d.base.hw_set_mode = set_mode, d.base.hw_get_modes = get_modes, d.base.hw_set_scanout = set_scanout;
-    d.base.hw_wait_idle = wait_idle, d.base.hw_stop = stop, d.base.hw_status = status, d.base.hw_last_client = last_client;
-    if (is_cvg(&d)) { // the command FIFO and the blitter
+    d.base.hw_stop = stop, d.base.hw_status = status, d.base.hw_last_client = last_client;
+    // batches through the command FIFO, on Voodoo Graphics written as registers at once (sst_direct_put)
+    d.base.hw_wait_idle = vd_wait_idle, d.base.hw_flush = vd_flush, d.base.hw_fence = vd_fence, d.base.hw_fence_passed = vd_fence_passed;
+    d.base.hw_work = vd_work;
+    if (is_cvg(&d)) { // the blitter
         d.base.hw_2d_accel = true;
-        d.base.hw_wait_idle = vd_wait_idle, d.base.hw_flush = vd_flush, d.base.hw_fence = vd_fence, d.base.hw_fence_passed = vd_fence_passed;
-        d.base.hw_work = vd_work;
         d.base.hw_fill_rect = sst_fill, d.base.hw_blit_2d = sst_blit, d.base.hw_fill_area = sst_fill_area, d.base.hw_copy_area = sst_copy_area;
-        init_pipe(&d);
     }
+    init_pipe(&d);
     if (d.ring)
         usr::KlogLine(*d.ring).s("[3dfx] ").s(d.base.name).s(", ").u(d.sst.fb_size >> 10).s(" KiB frame buffer, ").u(d.tmus).s(d.tmus > 1 ? " TMUs of " : " TMU of ")
             .u(d.sst.tmu_size[0] >> 10).s(d.tmus > 1 ? " + " : "").u(d.tmus > 1 ? d.sst.tmu_size[1] >> 10 : 0).s(" KiB; the kernel log stays on the VGA card");

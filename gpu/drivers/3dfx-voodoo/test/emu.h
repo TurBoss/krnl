@@ -308,6 +308,8 @@ struct Card {
     }
     virtual void aux_set(uint32_t x, uint32_t y, uint32_t v, uint32_t cpp) { store(buffer_at(0x7d, x, y, cpp, "aux buffer"), v, cpp); }
     // fbzMode bits the driver never sets on this chip
+    // the drivers of the chip always iterate s/w, t/w and clamp w (Glide on Voodoo Graphics draws without them too)
+    virtual bool persp_only() const { return true; }
     virtual uint32_t fbz_rejected() const {
         return 1u << 3 | 1u << 8 | 1u << 11 | 3u << 14 | 1u << 16 | 1u << 17 | 1u << 18 | 1u << 19 | 1u << 20 | 0xffe00000u | 1u << 1 | 1u << 13;
     }
@@ -503,7 +505,7 @@ struct Card {
     Color tmu(uint32_t t, const double* c, double rho, const Color& other) {
         const uint32_t* R = r3d[1 + t];
         const uint32_t mode = R[0xc0], lod = R[0xc1];
-        if (!(mode & 1) || !(mode & 8)) fail("textureMode %x without perspective", mode);
+        if (persp_only() && (!(mode & 1) || !(mode & 8))) fail("textureMode %x without perspective", mode);
         if (mode & (1u << 30 | 1u << 4 | 1u << 5)) fail("textureMode %x", mode);
         if (lod & (1u << 18 | 1u << 19 | 1u << 23 | 1u << 24 | 3u << 25)) fail("tLOD %x", lod);
         if (R[0xc2]) fail("tDetail %x", R[0xc2]);

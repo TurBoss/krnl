@@ -1,6 +1,6 @@
 // Host test of the 3dfx Voodoo driver: the command FIFO it writes drives a model of Banshee, Voodoo3 and VSA-100, whose
-// pictures are compared with the software pipe drawing the same state and triangles; Voodoo Graphics and Voodoo2 setup
-// against their model
+// pictures are compared with the software pipe drawing the same state and triangles; Voodoo Graphics and Voodoo2 setup,
+// 2D and 3D against their model
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -684,15 +684,18 @@ void test_sst_board(const SstBoard& b) {
            static_cast<unsigned long>(g_sst.triangles));
 }
 
-// --- Voodoo2 3D ---
+// --- Voodoo Graphics and Voodoo2 3D ---
 
-std::vector<uint8_t> g_scratch; // the rig's linear memory: the Voodoo2 has none outside its buffers
+std::vector<uint8_t> g_scratch; // the rig's linear memory: the cards have none outside their buffers
 
-// A 4 MiB Voodoo2 at 640x480 with TMUs of 4 MiB, the rig on it: windows on the buffers of the mode, textures in TMU memory
-void open_cvg(uint32_t tmus, bool console = true) {
-    static const SstBoard kOne{"Voodoo2 3D, 1 TMU", emu::Card::kCvg, emu::SstCard::kTi, 4, 1, {4, 0}, 640};
-    static const SstBoard kTwo{"Voodoo2 3D, 2 TMUs", emu::Card::kCvg, emu::SstCard::kTi, 4, 2, {4, 4}, 640};
-    const SstBoard& b = tmus > 1 ? kTwo : kOne;
+// At 640x480, the rig on it: windows on the buffers of the mode, textures in TMU memory. A Voodoo2 of 4 MiB with TMUs of
+// 4 MiB, a Voodoo Graphics of 2 MiB with TMUs of 2 MiB
+void open_sst3d(bool cvg, uint32_t tmus, bool console = true) {
+    static const SstBoard kBoards[2][2] = {
+        {{"Voodoo Graphics 3D, 1 TMU", emu::Card::kSst1, emu::SstCard::kAtt, 2, 1, {2, 0}, 640},
+         {"Voodoo Graphics 3D, 2 TMUs", emu::Card::kSst1, emu::SstCard::kAtt, 2, 2, {2, 2}, 640}},
+        {{"Voodoo2 3D, 1 TMU", emu::Card::kCvg, emu::SstCard::kTi, 4, 1, {4, 0}, 640}, {"Voodoo2 3D, 2 TMUs", emu::Card::kCvg, emu::SstCard::kTi, 4, 2, {4, 4}, 640}}};
+    const SstBoard& b = kBoards[cvg][tmus > 1];
     sst_power_on(b);
     V::VoodooDev& d = sst_dev(b);
     d.sst.console = console;
@@ -710,6 +713,7 @@ void open_cvg(uint32_t tmus, bool console = true) {
     g_rig.color_fmts = {PipeFmt::kB5G6R5Unorm};
     g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ16Unorm; };
     g_rig.tex_at = static_cast<uint32_t>(V::kSstTexBase) + kTexRoom;
+    g_rig.second_at = static_cast<uint32_t>(V::sst_slot(2)); // aux is the one depth buffer: copies stay in it
     g_rig.trunc8 = true;
     // the window's colour on the back buffer, its depth on aux, as gpu-srv's BOs are placed
     g_rig.place = [](P::Surface& s) {
@@ -746,7 +750,7 @@ void open_cvg(uint32_t tmus, bool console = true) {
         return same && gh;
     };
     g_rig.scene = scene;
-    g_rig.open = [tmus] { open_cvg(tmus); };
+    g_rig.open = [cvg, tmus] { open_sst3d(cvg, tmus); };
     g_rig.finish = [] { V::vd_wait_idle(dev()); };
     g_rig.counts = [] {
         char t[160];
@@ -784,9 +788,9 @@ bool cvg_clear(const fb::ColorSurf& c, float r, float g, float b) {
 
 // GL's double buffering on the buffers: two BOs of the screen, the second drawn and shown by a swap, the first next;
 // the screen (the LFB at 0) stays buffer 0, the console's view
-void test_cvg_buffers() {
-    open_cvg(2);
-    g_where = "Voodoo2 buffers";
+void test_sst3d_buffers(bool cvg) {
+    open_sst3d(cvg, 2);
+    g_where = std::string(cvg ? "Voodoo2" : "Voodoo Graphics") + " buffers";
     fb::FbDev* dv = dev();
     V::VoodooDev& d = g_voodoo;
     fb::ColorSurf c[2];
@@ -820,10 +824,10 @@ void test_cvg_buffers() {
 
 // One gpu-srv per GPU: the monitor goes to the Voodoo at a client's first show or draw and back to the VGA card when
 // it shows the framebuffer again, gives its buffers back or closes its last file; with voodoo=1 the Voodoo keeps it
-void test_cvg_relay() {
-    g_where = "Voodoo2 relay";
+void test_sst3d_relay(bool cvg) {
+    g_where = std::string(cvg ? "Voodoo2" : "Voodoo Graphics") + " relay";
     for (bool console : {false, true}) {
-        open_cvg(1, console);
+        open_sst3d(cvg, 1, console);
         fb::FbDev* dv = dev();
         V::VoodooDev& d = g_voodoo;
         auto on = [&] { return d.sst.relay && g_sst.shown(); };
@@ -842,7 +846,8 @@ void test_cvg_relay() {
         check(on(), "%s, %s: one buffer given back", g_where.c_str(), how);
         dv->hw_bo_unplace(dv, off[0], c[0].bytes);
         check(console ? on() : off_vga(), "%s, %s: the last buffer given back", g_where.c_str(), how);
-        check(dv->hw_fill_rect(dv, 0, 1024, 8, 8, 16, 16, 0xffff) && on(), "%s, %s: 2D of a client", g_where.c_str(), how);
+        if (cvg) check(dv->hw_fill_rect(dv, 0, 1024, 8, 8, 16, 16, 0xffff) && on(), "%s, %s: 2D of a client", g_where.c_str(), how);
+        else check(cvg_clear(c[0], 0, 0, 1) && on(), "%s, %s: a draw", g_where.c_str(), how);
         dv->hw_last_client(dv);
         check(console ? on() : off_vga(), "%s, %s: the last file closed", g_where.c_str(), how);
         fb::ColorSurf screen;
@@ -853,11 +858,12 @@ void test_cvg_relay() {
     }
 }
 
-// Texture writes of parts of levels at any texel (byte disables) land in every TMU where the spec's level table puts
-// them; the GPU-only heap clears ranges
-void test_cvg_upload() {
-    open_cvg(2);
-    g_where = "Voodoo2 texture writes";
+// Texture writes of parts of levels land in every TMU where the spec's level table puts them, on the Voodoo2 at any texel
+// (byte disables), on Voodoo Graphics in whole words; the GPU-only heap clears ranges
+void test_sst3d_upload(bool cvg) {
+    open_sst3d(cvg, 2);
+    g_where = std::string(cvg ? "Voodoo2" : "Voodoo Graphics") + " texture writes";
+    const uint32_t tmu_bytes = cvg ? 4u << 20 : 2u << 20;
     fb::FbDev* dv = dev();
     for (PipeFmt f : {PipeFmt::kB5G6R5Unorm, PipeFmt::kB2G3R3Unorm}) {
         const uint32_t cpp = P::fmt_info(f).bytes;
@@ -867,32 +873,35 @@ void test_cvg_upload() {
         t.mem = {V::kSstTexBase + (1u << 20), size};
         check(size && dv->high_write(dv, t.mem.vram, nullptr, 64u << 10), "%s: size %lu", g_where.c_str(), static_cast<unsigned long>(size));
         // the GL levels and what the card stores: 64x8 is 8:1, its smaller levels stretched to 8:1
-        uint32_t wrong = 0, writes = 0;
+        uint32_t wrong = 0, writes = 0, refused = 0, expected = 0;
         for (uint32_t level = 0; level < 7; ++level) {
             const uint32_t gw = std::max(64u >> level, 1u), gh = std::max(8u >> level, 1u);
+            // the level as stored: 2^l by 2^(l-3)
+            const uint32_t l = 6 - level, sw = 1u << l, sh = 1u << (l > 3 ? l - 3 : 0), rx = sw / gw, ry = sh / gh, per = 4 / cpp;
             std::vector<uint8_t> want(size_t{gw} * gh * cpp);
             for (uint32_t k = 0; k < 6; ++k) {
                 const uint32_t w = 1 + rnd(gw), h = 1 + rnd(gh), x = rnd(gw - w + 1), y = rnd(gh - h + 1);
+                const bool whole = x * rx % per == 0 && ((x + w) * rx % per == 0 || (x + w) * rx >= sw);
                 std::vector<uint8_t> px(size_t{w} * h * cpp);
                 for (uint8_t& b : px) b = static_cast<uint8_t>(rnd(256));
-                writes += dv->pipe_tex_write(dv, t, level, 0, x, y, w, h, px.data());
-                for (uint32_t j = 0; j < h; ++j) memcpy(&want[((y + j) * gw + x) * cpp], &px[j * w * cpp], w * cpp);
+                const bool ok = dv->pipe_tex_write(dv, t, level, 0, x, y, w, h, px.data());
+                writes += ok, refused += !ok, expected += cvg || whole;
+                if (ok) for (uint32_t j = 0; j < h; ++j) memcpy(&want[((y + j) * gw + x) * cpp], &px[j * w * cpp], w * cpp);
             }
             dv->hw_wait_idle(dv);
-            // the level as stored: 2^l by 2^(l-3)
-            const uint32_t l = 6 - level, sw = 1u << l, sh = 1u << (l > 3 ? l - 3 : 0), rx = sw / gw, ry = sh / gh;
             for (uint32_t tmu = 0; tmu < 2; ++tmu)
                 for (uint32_t y = 0; y < sh; ++y)
                     for (uint32_t x = 0; x < sw; ++x) {
                         const uint32_t base = static_cast<uint32_t>(g_sst.r3d[1 + tmu][0xc3] & 0x7ffff) * 8u;
-                        const uint32_t a = (base + emu::SstCard::level_offset(8 - l, 3, cpp == 1) + (y * sw + x) * cpp) & ((4u << 20) - 1u);
+                        const uint32_t a = (base + emu::SstCard::level_offset(8 - l, 3, cpp == 1) + (y * sw + x) * cpp) & (tmu_bytes - 1u);
                         uint32_t got = 0, exp = 0;
                         for (uint32_t i = 0; i < cpp; ++i) got |= uint32_t{g_sst.tmem[tmu][a + i]} << 8 * i;
                         memcpy(&exp, &want[((y / ry) * gw + x / rx) * cpp], cpp);
                         wrong += got != exp;
                     }
         }
-        check(writes == 42 && !wrong, "%s: format %u, %u writes, %u texels wrong", g_where.c_str(), static_cast<uint32_t>(f), writes, wrong);
+        check(writes == expected && writes + refused == 42 && !wrong, "%s: format %u, %u writes of %u, %u refused, %u texels wrong", g_where.c_str(),
+              static_cast<uint32_t>(f), writes, expected, refused, wrong);
     }
     // a heap range cleared, its neighbours kept
     for (uint32_t tmu = 0; tmu < 2; ++tmu) std::fill(g_sst.tmem[tmu].begin(), g_sst.tmem[tmu].end(), 0x5a);
@@ -934,11 +943,13 @@ void test_sst() {
     test_sst_lost();
 }
 
-void test_cvg(uint32_t rounds) {
-    test_cvg_buffers(), test_cvg_relay(), test_cvg_upload();
-    for (uint32_t tmus = 1; tmus <= 2; ++tmus) {
-        open_cvg(tmus);
-        test_pictures(rounds);
+void test_sst3d(uint32_t rounds) {
+    for (bool cvg : {true, false}) {
+        test_sst3d_buffers(cvg), test_sst3d_relay(cvg), test_sst3d_upload(cvg);
+        for (uint32_t tmus = 1; tmus <= 2; ++tmus) {
+            open_sst3d(cvg, tmus);
+            test_pictures(rounds);
+        }
     }
 }
 
@@ -957,7 +968,7 @@ int main(int argc, char** argv) {
         g_linear = true, test_pictures(rounds / 4 + 1), g_linear = false; // the fallback in linear rows
         if (k == kVsa100) test_upload(), test_levels(), test_render_to_texture(rounds), test_max_lod(); // they draw to ARGB8888
     }
-    test_sst(), test_cvg(rounds); // after the others, which keep their random scenes
+    test_sst(), test_sst3d(rounds); // after the others, which keep their random scenes
     printf("VOODOO TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

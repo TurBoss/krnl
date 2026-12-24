@@ -300,6 +300,54 @@ uint32_t* put_vertex(const Draw3d& p, const tnl::Batch& b, uint32_t i, uint32_t*
     return o;
 }
 
+// Voodoo Graphics has no setup unit: the host makes the plane of each packet 3 parameter (Glide's triangle setup) at the
+// vertices sorted by y on the 12.4 grid and writes the floating point triangle registers (spec 5.3 to 5.16)
+bool sst1_triangle(VoodooDev* d, const Draw3d& p, const tnl::Batch& b, uint32_t i) {
+    uint32_t w[3][11] = {};
+    for (uint32_t k = 0; k < 3; ++k) put_vertex(p, b, i + k, w[k]);
+    uint32_t o[3] = {0, 1, 2};
+    auto y_of = [&](uint32_t k) { return fm::floor(__builtin_bit_cast(float, w[k][1]) * 16.0f + 0.5f); };
+    for (uint32_t a = 0; a < 2; ++a)
+        for (uint32_t c = 0; c + 1 < 3 - a; ++c)
+            if (y_of(o[c]) > y_of(o[c + 1])) { const uint32_t t = o[c]; o[c] = o[c + 1], o[c + 1] = t; }
+    float x[3], y[3];
+    for (uint32_t k = 0; k < 3; ++k) x[k] = fm::floor(__builtin_bit_cast(float, w[o[k]][0]) * 16.0f + 0.5f) / 16.0f, y[k] = y_of(o[k]) / 16.0f;
+    const float dxab = x[0] - x[1], dxbc = x[1] - x[2], dyab = y[0] - y[1], dybc = y[1] - y[2], area = dxab * dybc - dxbc * dyab;
+    if (area == 0.0f) return true;
+    const float inv = 1.0f / area;
+    // start at vertex A, d/dx, d/dy of parameter values va, vb, vc
+    auto plane = [&](float va, float vb, float vc, uint32_t* s, uint32_t* dx, uint32_t* dy) {
+        *s = f2u(va), *dx = f2u(((va - vb) * dybc - (vb - vc) * dyab) * inv), *dy = f2u(((vb - vc) * dxab - (va - vb) * dxbc) * inv);
+    };
+    auto byte = [&](uint32_t k, uint32_t shift) { return static_cast<float>(w[o[k]][2] >> shift & 255u); };
+    auto par = [&](uint32_t k, uint32_t at) { return __builtin_bit_cast(float, w[o[k]][at]); };
+    uint32_t buf[7 + 3 * 9 + 2 * 3 * 4 + 2], n = 0;
+    buf[n++] = pkt1(kSstFvertexAx / 4u, 6);
+    for (uint32_t k = 0; k < 3; ++k) buf[n++] = f2u(x[k]), buf[n++] = f2u(y[k]);
+    // FBI: r, g, b, z, a, s, t, w (Wfbi)
+    uint32_t* rows[3];
+    for (uint32_t r = 0; r < 3; ++r) buf[n] = pkt1((kSstFstartR + 0x20u * r) / 4u, 8, kChipFbi), rows[r] = &buf[n + 1], n += 9;
+    static constexpr uint32_t kShift[3] = {16, 8, 0};
+    for (uint32_t c = 0; c < 3; ++c) plane(byte(0, kShift[c]), byte(1, kShift[c]), byte(2, kShift[c]), &rows[0][c], &rows[1][c], &rows[2][c]);
+    plane(par(0, 3), par(1, 3), par(2, 3), &rows[0][3], &rows[1][3], &rows[2][3]);
+    plane(byte(0, 24), byte(1, 24), byte(2, 24), &rows[0][4], &rows[1][4], &rows[2][4]);
+    for (uint32_t r = 0; r < 3; ++r) rows[r][5] = rows[r][6] = 0;
+    plane(par(0, 4), par(1, 4), par(2, 4), &rows[0][7], &rows[1][7], &rows[2][7]);
+    // TMU t: s, t, w of its packet 3 parameters W, S, T
+    for (uint32_t t = 0; t < 2 && (p.setup & (t ? kSetupSt1 : kSetupSt0)); ++t) {
+        const uint32_t at = 5u + 3u * t;
+        for (uint32_t r = 0; r < 3; ++r) buf[n] = pkt1((kSstFstartR + 0x20u * r) / 4u + kSstParS, 3, kChipTmu0 << t), rows[r] = &buf[n + 1], n += 4;
+        plane(par(0, at + 1), par(1, at + 1), par(2, at + 1), &rows[0][0], &rows[1][0], &rows[2][0]);
+        plane(par(0, at + 2), par(1, at + 2), par(2, at + 2), &rows[0][1], &rows[1][1], &rows[2][1]);
+        plane(par(0, at), par(1, at), par(2, at), &rows[0][2], &rows[1][2], &rows[2][2]);
+    }
+    // the sign of the area as the chip measures it (spec 5.16)
+    buf[n++] = pkt1(kSstFtriangleCmd / 4u, 1), buf[n++] = (dxab * dybc - dxbc * dyab) < 0.0f ? 1u << 31 : 0u;
+    if (!ring_begin(d, Engine::k3d, n)) return false;
+    ring_write(d, buf, n);
+    return true;
+}
+
 // The colour sum at a vertex beyond 1: the card iterates the clamped sum, not the two colours
 bool sum_clamps(const tnl::Vertex& v) {
     for (uint32_t s = 0; s < 24; s += 8)
@@ -363,6 +411,16 @@ bool vd_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     const Draw3d& p = d->prep;
     if (is_sst(d)) sst_relay_take(d);
     if (!emit_draw(d, st, p)) return pipe_decline(*self, "draw: engine reset");
+    if (d->chip == Chip::kSst1) {
+        bool clamps = false;
+        for (uint32_t i = 0; i + 3 <= b.verts; i += 3) {
+            if (!drawable(b, i)) continue;
+            for (uint32_t k = 0; k < 3; ++k) clamps = clamps || (p.sum && sum_clamps(b.vertex(i + k)));
+            if (!sst1_triangle(d, p, b, i)) return pipe_decline(*self, "draw: engine reset");
+        }
+        if (clamps) note(self, "colour sum beyond full intensity");
+        return true;
+    }
     const uint32_t hdr = kPkt3 | kPkt3Independent | p.setup << 10 | kPkt3PackedColor | kPkt3PingPongOff;
     gpu::Vec<uint32_t>& buf = d->vtx_buf;
     if (buf.size() < 1 + kPkt3MaxVerts * p.vdw && !buf.resize(1 + kPkt3MaxVerts * p.vdw)) return pipe_decline(*self, "draw: out of memory");

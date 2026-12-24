@@ -26,6 +26,7 @@ inline constexpr uint32_t kSstInitWrEn = 1u << 0, kSstInitFifoWrEn = 1u << 1, kS
 
 // --- FBI ---
 inline constexpr uint32_t kSstStatus = 0x000;
+inline constexpr uint32_t kSstStFifoFree = 0x3f; // free entries of the PCI FIFO, 0x3f: 63 or more
 inline constexpr uint32_t kSstStFbiBusy = 1u << 7, kSstStTmuBusy = 1u << 8, kSstStBusy = 1u << 9, kSstStSwapsPending = 7u << 28;
 // standard map: vertices, then start, d/dx and d/dy of r, g, b, z, a, s, t, w
 inline constexpr uint32_t kSstVertexAx = 0x008, kSstStartR = 0x020, kSstDrDx = 0x040, kSstDrDy = 0x060, kSstTriangleCmd = 0x080;

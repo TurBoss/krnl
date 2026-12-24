@@ -113,6 +113,7 @@ void engine_reset(VoodooDev* d) {
 }
 
 void ring_put(VoodooDev* d, uint32_t v) {
+    if (d->chip == Chip::kSst1) return sst_direct_put(d, v);
     if (is_cvg(d)) { // through the FIFO window, which the chip counts
         w32(d->mmio, kSstFifoWindow + d->wptr++ * 4u, v);
         return;
@@ -129,6 +130,7 @@ void ring_write(VoodooDev* d, const uint32_t* v, uint32_t n) {
 // Room for ndw contiguous dwords in a batch of engine e
 bool ring_begin(VoodooDev* d, Engine e, uint32_t ndw) {
     if (d->base.hw_lost) return false;
+    if (d->chip == Chip::kSst1) return d->engine = e, true; // written at once (sst_direct_put)
     if (d->engine != e && d->batch_ndw && !ring_kick(d)) return false;
     ndw += kMarkerDw; // the end of the batch stays reserved
     const uint32_t jmp = jmp_dw(d);
@@ -163,6 +165,10 @@ bool ring_kick(VoodooDev* d) {
     ring_put(d, 0);
     d->batch_ndw += 2;
     vd_mb();
+    if (d->chip == Chip::kSst1) {
+        ++d->seq_queued, d->batch_ndw = 0, d->engine = Engine::kNone;
+        return (void)ring_poll(d), true;
+    }
     if (is_cvg(d)) (void)r32(d->mmio, kSstStatus); // the FIFO window reads undefined data, a register read posts the writes
     if (!d->queue.push({d->batch_start, d->wptr, d->batch_ndw})) return false;
     ++d->seq_queued;
@@ -197,7 +203,18 @@ bool cvg_poll(VoodooDev* d) {
     return d->seq_retired == d->seq_queued;
 }
 
+// Voodoo Graphics: the batches are written already; done once the PCI FIFO is drained and the chip idle
+bool sst1_poll(VoodooDev* d) {
+    if (d->seq_retired == d->seq_queued) return true;
+    const uint64_t now = clock_us(d);
+    if (d->seq_emitted != d->seq_queued) d->seq_emitted = d->seq_queued, d->progress_us = now;
+    if (sst_idle(d)) d->seq_retired = d->seq_queued;
+    else if (d->ring && now - d->progress_us > kStallUs) engine_reset(d);
+    return d->seq_retired == d->seq_queued;
+}
+
 bool ring_poll(VoodooDev* d) {
+    if (d->chip == Chip::kSst1) return sst1_poll(d);
     if (is_cvg(d)) return cvg_poll(d);
     if (d->seq_retired != d->seq_emitted && d->fifo_installed) {
         const uint32_t rdptr = r32(d->mmio, fifo_reg(kFifoRdPtrL));

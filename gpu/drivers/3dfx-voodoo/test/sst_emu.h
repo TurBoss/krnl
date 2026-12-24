@@ -169,6 +169,7 @@ struct SstCard : Card {
     uint32_t color_cpp() const override { return 2; }
     uint32_t channel_masks() const override { return 15; }
     void target_check() override {}
+    bool persp_only() const override { return false; }
     // tLOD bits 24 and up (mirror and tBig on Banshee, direct writes, swizzles) and split levels are not drawn with
     void combine_check() override {
         for (uint32_t t = 0; t < tmus; ++t) {
@@ -303,8 +304,9 @@ struct SstCard : Card {
         for (uint32_t i = 0; i < cpp; ++i) px |= uint32_t{tmem[t][(a + i) & (tmu_size[t] - 1u)]} << 8 * i;
         return px;
     }
-    // A 32-bit write of the texture port: TMU [22:21], LOD [20:17], T [16:9], S[7:1] [8:2] of 16-bit texels, S[7:2]
-    // [7:2] of 8-bit texels with seq_8_downld; disabled bytes (packet 5) are kept, texels beyond the level's width too
+    // A 32-bit write of the texture port: TMU [22:21], LOD [20:17], T [16:9], S[7:1] [8:2] of 16-bit texels and of 8-bit
+    // ones with S[1] 0, S[7:2] [7:2] of 8-bit texels with seq_8_downld (Voodoo2); disabled bytes (packet 5) are kept,
+    // texels beyond the level's width too
     void tex_write(uint32_t o, uint32_t v, uint32_t off = 0) {
         const uint32_t t = o >> 21 & 3, lod = o >> 17 & 15, tt = o >> 9 & 255;
         if (o & 3) return fail("texture write at %x", o);
@@ -314,9 +316,10 @@ struct SstCard : Card {
         if (lod > 8) return fail("texture write of LOD %u", lod);
         if (fmt == 15 || (fmt >= 5 && fmt <= 7) || fmt == 14) return fail("texture write of format %u", fmt);
         const uint32_t cpp = fmt < 8 ? 1 : 2;
-        if (cpp == 1 && (!(mode >> 31) || (o & 1u << 8))) return fail("8-bit texture write at %x without seq_8_downld", o);
-        if (cpp == 2 && (mode >> 31)) return fail("16-bit texture write with seq_8_downld");
-        const uint32_t s = cpp == 1 ? (o >> 2 & 63) << 2 : (o >> 2 & 127) << 1;
+        const bool seq8 = mode >> 31;
+        if (seq8 && (cpp == 2 || chip != kCvg)) return fail("texture write with seq_8_downld: %u-bit texels on chip %d", cpp * 8, static_cast<int>(chip));
+        if (cpp == 1 && (seq8 ? (o & 1u << 8) : (o & 1u << 2))) return fail("8-bit texture write at %x", o);
+        const uint32_t s = cpp == 1 && seq8 ? (o >> 2 & 63) << 2 : (o >> 2 & 127) << 1;
         const uint32_t l = 8 - lod, lw = wide ? l : (l > aspect ? l - aspect : 0), lh = wide ? (l > aspect ? l - aspect : 0) : l;
         const uint32_t w = 1u << lw, h = 1u << lh;
         if (tt >= h || s >= w) return fail("texel %u,%u outside of the level", s, tt);
@@ -560,7 +563,7 @@ struct SstCard : Card {
         return {fixed(R[8 + p]), fixed(R[16 + p]), fixed(R[24 + p])};
     }
     void triangle_grad(uint32_t cmd, bool f) {
-        ++triangles;
+        ++triangles, target_check(), combine_check();
         double vx[3], vy[3];
         for (int i = 0; i < 3; ++i) {
             if (f) vx[i] = fbits(reg(0x88 + 8u * i)), vy[i] = fbits(reg(0x8c + 8u * i));
@@ -586,6 +589,11 @@ struct SstCard : Card {
             for (uint32_t k = 0; k < 3; ++k) tg[t][k] = grad(1 + t, 5 + k, f);
         const double ax = vx[0], ay = vy[0];
         auto at = [&](const Grad& q, double x, double y) { return q.start + (x - ax) * q.dx + (y - ay) * q.dy; };
+        // s and t of TMU t over its w at a point, in texels of the 256 map
+        auto coord = [&](uint32_t t, double x, double y, double* o) {
+            const double w = r3d[1 + t][0xc0] & 1 ? at(tg[t][2], x, y) : 1.0;
+            o[0] = at(tg[t][0], x, y) / w, o[1] = at(tg[t][1], x, y) / w;
+        };
         const bool textured = reg(0x104) & 1u << 27;
         for (int y = y0; y <= y1; ++y)
             for (int x = x0; x <= x1; ++x) {
@@ -602,34 +610,27 @@ struct SstCard : Card {
                 Color tex{};
                 if (textured) {
                     Color up{};
-                    for (int t = static_cast<int>(tmus) - 1; t >= 0; --t) up = tmu_grad(static_cast<uint32_t>(t), tg[t], px, py, ax, ay, up);
+                    for (int t = static_cast<int>(tmus) - 1; t >= 0; --t) {
+                        const auto u = static_cast<uint32_t>(t);
+                        if (r3d[1 + u][0x320 / 4] & 1u << 18) { // the TMU sends its configuration (Glide getTmuConfigData)
+                            const uint32_t sel = r3d[1 + u][0x320 / 4] >> 23 & 7;
+                            const uint32_t v = sel == 5 ? tmu_rev | tmu_rev << 8 : sel == 0 ? tmu_rev | (tmus > 1 ? 1u << 6 | tmu_rev << 7 : 0u) : 0u;
+                            if (u == 0) up = unpack(v);
+                            continue;
+                        }
+                        // one level of detail for 2x2 pixels, as Card::triangle has it
+                        double c[2], q[2][2], p[2][2];
+                        const int qx = x & ~1, qy = y & ~1;
+                        coord(u, px, py, c);
+                        coord(u, qx + 0.5, qy + 0.5, q[0]), coord(u, qx + 1.5, qy + 0.5, q[1]);
+                        coord(u, qx + 0.5, qy + 0.5, p[0]), coord(u, qx + 0.5, qy + 1.5, p[1]);
+                        const double rho = std::max(std::hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]), std::hypot(p[1][0] - p[0][0], p[1][1] - p[0][1]));
+                        up = tmu(u, c, rho, up);
+                    }
                     tex = up;
                 }
                 shade(x, y, nullptr, at(g[3], px, py), at(g[7], px, py), iter, tex);
             }
-    }
-    // One TMU at a pixel: s/w and t/w over w when textureMode asks for perspective, in texels of the 256 map
-    Color tmu_grad(uint32_t t, const Grad* q, double px, double py, double ax, double ay, const Color& other) {
-        const uint32_t* R = r3d[1 + t];
-        const uint32_t mode = R[0xc0], lod = R[0xc1];
-        if (r3d[1 + t][0x320 / 4] & 1u << 18) { // the TMU sends its configuration (Glide getTmuConfigData)
-            const uint32_t sel = r3d[1 + t][0x320 / 4] >> 23 & 7;
-            const uint32_t v = sel == 5 ? tmu_rev | tmu_rev << 8 : sel == 0 ? tmu_rev | (tmus > 1 ? 1u << 6 | tmu_rev << 7 : 0u) : 0u;
-            return t == 0 ? unpack(v) : other;
-        }
-        auto st = [&](double x, double y, double* o) {
-            const double s = q[0].start + (x - ax) * q[0].dx + (y - ay) * q[0].dy, v = q[1].start + (x - ax) * q[1].dx + (y - ay) * q[1].dy;
-            const double w = q[2].start + (x - ax) * q[2].dx + (y - ay) * q[2].dy;
-            const bool persp = mode & 1;
-            o[0] = persp ? s / w : s, o[1] = persp ? v / w : v;
-        };
-        double c[2], cx[2], cy[2];
-        st(px, py, c), st(px + 1, py, cx), st(px, py + 1, cy);
-        const double rho = std::max(std::hypot(cx[0] - c[0], cx[1] - c[1]), std::hypot(cy[0] - c[0], cy[1] - c[1]));
-        const double lodmin = (lod & 63) / 4.0, lodmax = std::min((lod >> 6 & 63) / 4.0, 8.0);
-        const double raw = std::log2(std::max(rho, 1e-9)), l = std::clamp(raw, lodmin, lodmax);
-        const bool mag = raw <= lodmin;
-        return tmu_combine(t, filtered(t, static_cast<uint32_t>(std::floor(l)), c[0], c[1], mag ? mode >> 2 & 1 : mode >> 1 & 1), other);
     }
 };
 

@@ -663,7 +663,7 @@ bool sst_reset(VoodooDev* d) {
         clr_bits(d, kSstFbiInit7, kSstI7CmdFifo);
         stall(d, 3);
     }
-    d->fifo_installed = false;
+    d->fifo_installed = false, d->sst.direct = SstDirect{};
     const modes::ModeTiming m = d->sst.mode;
     return sst_apply_mode(d, m.hdisplay ? &m : nullptr);
 }
@@ -726,6 +726,50 @@ void sst_relay(VoodooDev* d, bool voodoo) {
     d->sst.relay = voodoo;
 }
 
+// One write through the PCI FIFO once it has room; a full FIFO beyond the idle loops drops it, the engine counts as
+// locked up then (sst1_poll)
+void direct_w(VoodooDev* d, uint32_t off, uint32_t v) {
+    SstDirect& x = d->sst.direct;
+    for (uint32_t i = 0; !x.free; ++i) {
+        if (i > kIdleLoops) return;
+        x.free = R(d, kSstStatus) & kSstStFifoFree;
+    }
+    --x.free;
+    W(d, off, v);
+}
+
+// Voodoo Graphics has no command FIFO: packets 1, 4 and 5 (texture port, all bytes) in the Voodoo2 format (spec 11.3)
+// become register writes at the chip field of the address and texture port writes
+void sst_direct_put(VoodooDev* d, uint32_t v) {
+    SstDirect& x = d->sst.direct;
+    if (!x.left) {
+        x.kind = v & 7u, x.reg = v >> 3 & 0xffu, x.chip = v >> 11 & 15u;
+        if (x.kind == kPkt1) {
+            x.left = v >> 16, x.inc = v & kPkt1Inc;
+        } else if (x.kind == kPkt4) {
+            x.mask = v >> 15 & 0x3fffu, x.left = static_cast<uint32_t>(__builtin_popcount(x.mask));
+        } else if (x.kind == kCvgPkt5 && (v & 3u << 30) == kCvgPkt5Tex && !(v >> 22 & 0xffu)) {
+            x.left = (v >> kCvgPkt5WordsShift & 0x7ffffu) + 1u, x.base = true;
+        } else if (d->ring) {
+            usr::KlogLine(*d->ring).s("[3dfx] Voodoo Graphics: packet ").x(v).s(" without a direct form");
+        }
+        return;
+    }
+    --x.left;
+    if (x.kind == kPkt1) {
+        direct_w(d, x.chip << 10 | x.reg << 2, v);
+        x.reg += x.inc ? 1u : 0u;
+    } else if (x.kind == kPkt4) {
+        direct_w(d, x.chip << 10 | (x.reg + static_cast<uint32_t>(__builtin_ctz(x.mask))) << 2, v);
+        x.mask &= x.mask - 1u;
+    } else if (x.base) {
+        x.addr = v & 0x7ffffcu, x.base = false;
+    } else {
+        direct_w(d, kSstTex + x.addr, v);
+        x.addr += 4u;
+    }
+}
+
 // A client shows or draws: the monitor to the Voodoo
 void sst_relay_take(VoodooDev* d) {
     if (!d->sst.relay && d->sst.mode.hdisplay && !d->base.hw_lost) sst_relay(d, true);
@@ -745,7 +789,8 @@ void sst_lfb_mode(VoodooDev* d, uint32_t mode, bool wait) {
         ring_write(d, c, 2);
         if (wait) vd_wait_idle(&d->base);
     } else {
-        W(d, kSstLfbMode, mode);
+        direct_w(d, kSstLfbMode, mode);
+        if (wait) (void)idle(d, false); // the LFB does not wait for the PCI FIFO (Glide grLfbLock idles)
     }
     d->sst.lfbmode = mode;
 }

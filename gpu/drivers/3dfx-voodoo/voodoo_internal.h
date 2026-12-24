@@ -30,6 +30,13 @@ inline constexpr uint32_t kSstTexReserve = 4096; // the texture idle TMUs sample
 inline constexpr uint32_t kSstTiling = 2;        // ColorSurf::tiling of a colour buffer of the mode
 inline constexpr uint64_t sst_slot(uint32_t b) { return kSstSlotBase + uint64_t{b} * kSstSlotSpan; }
 
+// Voodoo Graphics: the packet the shared code writes, executed as register and texture port writes
+struct SstDirect {
+    uint32_t left = 0, kind = 0, reg = 0, chip = 0, mask = 0, addr = 0;
+    uint32_t free = 0; // PCI FIFO entries known free
+    bool inc = false, base = false;
+};
+
 // Voodoo Graphics and Voodoo2: the chip set up by the driver, three fixed buffers of the mode in frame buffer memory
 struct SstState {
     uint32_t bdf = 0;
@@ -49,6 +56,7 @@ struct SstState {
     bool relay = false;     // the Voodoo drives the monitor, not the VGA card passed through
     bool console = false;   // voodoo=1: the monitor from the first mode set on, else from a client's first show or draw
     uint32_t placed = 0;    // bit b: buffer b is a BO of gpu-srv
+    SstDirect direct;
 };
 
 // A run of the ring the engine executes after one bump
@@ -231,6 +239,7 @@ void sst_lfb_mode(VoodooDev* d, uint32_t mode, bool wait = true);
 
 void sst_lfb_view(VoodooDev* d, uint32_t buf, bool wait);
 void sst_relay_take(VoodooDev* d);
+void sst_direct_put(VoodooDev* d, uint32_t v);
 void sst_relay_release(VoodooDev* d);
 uint32_t sst_role(const VoodooDev* d, uint32_t buf);
 
