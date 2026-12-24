@@ -15,6 +15,7 @@
 namespace gpusrv {
 
 uint64_t g_pipe_hw_draws = 0, g_pipe_sw_draws = 0, g_pipe_hw_dispatches = 0, g_pipe_sw_dispatches = 0;
+bool g_fixed_exact_sw = false;
 static uint64_t g_bo_gen = 1;
 
 void pipe_bo_invalidated() { ++g_bo_gen; }
@@ -1716,7 +1717,8 @@ FixedSwDraw* g_fixed_sw = nullptr;
 // Whether a draw of st goes to the software pipe: the driver draws it in a closest mode and software reaches all memory
 bool fixed_sw_check(fb::FbDev* dev, const pipe::State& st, const fb::ColorSurf& color, const char*& why) {
     // batches are in host order, the software pipe reads little-endian
-    if (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__ || !dev->fixed_exact || !dev->pixels || !g_sw_backend.draw) return false;
+    if (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__ || !g_fixed_exact_sw || !dev->fixed_exact || !dev->pixels || !g_sw_backend.draw)
+        return false;
     reason_clear(dev);
     if (dev->fixed_exact(dev, st)) return false;
     why = driver_why(dev);
@@ -1732,7 +1734,7 @@ bool fixed_sw_check(fb::FbDev* dev, const pipe::State& st, const fb::ColorSurf& 
 // fixed_sw_check for pc's draw, kept per render state
 bool fixed_sw(fb::FbDev* dev, PipeClient& pc, FileId file) {
     pipe::State& st = pc.st;
-    if (!dev->fixed_exact) return false;
+    if (!dev->fixed_exact || !g_fixed_exact_sw) return false;
     if (pc.exact_gen == st.gen_render && pc.exact_fs == st.fs_ir) return pc.exact_sw;
     pc.exact_gen = st.gen_render, pc.exact_fs = st.fs_ir;
     const fb::ColorSurf color = st.ncolor ? bo_color(dev, file, pc.color_h[0]) : fb::ColorSurf{};

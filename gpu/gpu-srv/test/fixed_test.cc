@@ -192,6 +192,8 @@ static void keyed_unplace(fb::FbDev*, uint64_t off, uint64_t) {
 }
 static void keyed_vram_free(fb::FbDev*, uint64_t off, uint64_t) { g_key_freed += off >= kKeyBase; }
 
+// The rigs draw with `set fixed_sw 1`; FIXED_CLOSEST=1 keeps gpu-srv's default, the closest modes
+static const bool g_fixed_closest = [] { return !(gpusrv::g_fixed_exact_sw = getenv("FIXED_CLOSEST") == nullptr); }();
 // FIXED_SW=1: the card reports the state of every picture as one it lacks: gpu-srv draws them in software
 static const bool g_force_sw = getenv("FIXED_SW") != nullptr;
 static bool card_exact(fb::FbDev* d, const P::State&) {

@@ -28,7 +28,8 @@ A client gets this level only when it asks with `kPipeCapsFixed` in `DrmOp::kPip
 What the hardware lacks is not drawn by a software rasterizer. The CPU only does the small things programs rely on:
 vertex work, texture format conversion, mipmap reduction. A mode outside the caps uses the closest one of the hardware
 and is logged once, with its name. The exception are rare combinations of state within the caps that a vintage
-fixed-function card cannot draw: gpu-srv draws these in software (see "Software draws of fixed-function state" below).
+fixed-function card cannot draw: gpu-srv draws the card's closest mode by default, in software with `set fixed_sw 1` (see
+"Software draws of fixed-function state" below).
 Modern GPUs convert such cases in their driver.
 
 ### OpenGL 4 extensions
@@ -440,10 +441,13 @@ when the draw runs.
 ## Software draws of fixed-function state
 
 A fixed-function card offers a mode in its caps when the hardware draws it, but some combinations of state within the caps
-are beyond it (the R100 cannot scale DOT3_RGBA when the next unit samples a texture). Drawing them in the closest mode
-breaks the rule that rare paths are conformant (docs/coding-style.md, "Standards Conformance"). gpu-srv draws them with the
-software pipe instead, for vintage cards only, one draw at a time:
+are beyond it (the R100 cannot scale DOT3_RGBA when the next unit samples a texture). By default gpu-srv draws them in the
+closest mode and logs the mode once (`mode_missing`): on these early cards a fast approximation is worth more than an exact
+picture at the speed of the CPU (docs/coding-style.md, "Standards Conformance"). `set fixed_sw 1` (gpu-srv's control file,
+`fixed_sw=` in its statistics) draws them with the software pipe instead, one draw at a time:
 
+- The host rigs run with the switch on, so that the exact path stays tested; `FIXED_CLOSEST=1` runs them with the
+  default, where a noted scene is drawn in the closest mode, not compared, and must have logged its notes.
 - `FbDev::fixed_exact(dev, st)` is false when `draw_tris` would draw `st` in a closest mode, with the mode as
   `pipe_reason`. A driver runs its state translation with `mode_missing` noted and does not touch the hardware. gpu-srv asks
   once per render state (`State::gen_render` and the fragment program) and keeps the answer.
@@ -517,7 +521,8 @@ random scenes through `gpusrv::pipe_fixed_tris`, as gpu-srv does, and count the 
 | 3dlabs-glint, 3dlabs-wildcat, sun-ffb | | | | memory without CPU mapping: closest mode |
 | trident-3dimage, powervr-pcx | | | | lossy at draw time or no depth buffer: closest mode |
 
-Closest modes a driver keeps on common paths, where a software draw would cost too much (documented deviations):
+Closest modes a driver keeps on common paths also with `fixed_sw` on, where a software draw would cost too much
+(documented deviations):
 
 - ati-mach64: fog with blending, fog on a target with alpha, texture alpha with fog, the alpha of a texture without
   alpha, the filters of two textures (no blend between levels, no nearest minification, no levels of the second one),

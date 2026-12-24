@@ -665,7 +665,7 @@ void test_2d(uint32_t rounds) {
 }
 
 struct Totals {
-    uint64_t scenes = 0, drawn = 0, differ = 0, software = 0;
+    uint64_t scenes = 0, drawn = 0, differ = 0, software = 0, closest = 0;
 };
 
 void random_sampler(P::Sampler& s, P::Texture& t) {
@@ -919,6 +919,13 @@ void test_pictures(uint32_t rounds) {
         if (soft) ++t.software, inexact = false;
         if (caps.stencil_ops != 0xff && st->ds.stencil) check(g_notes.count("stencil operation") == inexact, "%s: note of the stencil operation", g_where.c_str());
         g_notes.erase("stencil operation");
+        if (!gpusrv::g_fixed_exact_sw && dev()->fixed_exact) { // FIXED_CLOSEST: a closest mode is drawn and logged, not compared
+            check(!g_notes.empty() || dev()->fixed_exact(dev(), *st), "%s: closest mode without a note", g_where.c_str());
+            if (!g_notes.empty()) {
+                ++t.closest;
+                continue;
+            }
+        }
         for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
         // the card compares alpha in alpha_bits: thresholds between two steps make the software do the same
         if (!soft && f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
@@ -1079,8 +1086,9 @@ void test_pictures(uint32_t rounds) {
         fflush(stdout);
         _Exit(g_fail ? 1 : 0);
     }
-    printf("%-18s %lu scenes (%lu in software), %lu pixels drawn, %lu differ; %s\n", g_rig.name.c_str(), static_cast<unsigned long>(t.scenes),
-           static_cast<unsigned long>(t.software), static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ), g_rig.counts().c_str());
+    printf("%-18s %lu scenes (%lu in software, %lu closest), %lu pixels drawn, %lu differ; %s\n", g_rig.name.c_str(), static_cast<unsigned long>(t.scenes),
+           static_cast<unsigned long>(t.software), static_cast<unsigned long>(t.closest), static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),
+           g_rig.counts().c_str());
 }
 
 // Two triangles from (x0, 0) to (x1, h), the corners with the coordinates tc for unit 0

@@ -759,6 +759,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         app_s(" overlap="), app_u(g_overlap), app_s(" two_frames="), app_u(g_two_frames);
                     }
                     if (dev->linear_tex) app_s(" tile_tex="), app_u(g_tile_tex);
+                    if (dev->fixed_exact) app_s(" fixed_sw="), app_u(gpusrv::g_fixed_exact_sw);
                     if (dev->color_layout) {
                         app_s(" tile_scanout="), app_u(g_tile_scanout), app_s(" tile_rt="), app_u(g_tile_rt);
                         uint64_t tiled = 0;
@@ -1029,7 +1030,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const auto key = [&](const char* k) { return starts_with(buf + 4, end - 4, k) && end - 4 == usr::cstr_len(k); };
                     bool* const tile = dev->linear_tex && key("tile_tex") ? &g_tile_tex : !dev->color_layout ? nullptr : key("tile_scanout") ? &g_tile_scanout : key("tile_rt") ? &g_tile_rt : nullptr;
                     if (tile) *tile = v != 0u;
-                    const bool ok = tile || (dev->hw_set && dev->hw_set(dev, buf + 4, end - 4, v));
+                    const bool exact = dev->fixed_exact && key("fixed_sw");
+                    if (exact) gpusrv::g_fixed_exact_sw = v != 0u;
+                    const bool ok = tile || exact || (dev->hw_set && dev->hw_set(dev, buf + 4, end - 4, v));
                     reply_code = ok ? static_cast<int32_t>(msg.len) : abi::kErrInval;
                 } else if (starts_with(buf, msg.len, "clear ")) {
                     size_t pos = 6;

@@ -105,6 +105,7 @@ Decided by the maintainer on 2026-12-23, for libGL, libvk, the shader compilers,
 - **Follow the specification wherever that performs well**: Results should be what the specification defines, including the rarely used paths (feedback, selection, raster position, edge cases of formats and rounding). Cite the section in the code where the behaviour is not obvious.
 - **Performance is the only reason to deviate**: A deviation is acceptable only where the conformant way would cost noticeably on a common path, and only within what the specification leaves open or what real applications do not observe. Write down each deviation, its reason and what it costs to fix, in the component's document.
 - **Rare paths have no excuse**: Paths that are not performance critical (state queries, feedback, error checks) are always conformant; there is no "close enough" there.
+- **Early fixed-function cards prefer speed** (maintainer, 2026-12-24): Where an early-generation fixed-function card cannot draw a state exactly, its driver draws the closest mode in hardware and names it; exact software draws of such state are opt-in (`set fixed_sw 1`, docs/gpu-3d-interface.md). Missing features of programmable cards, which would otherwise fail, still go to software.
 - **Tests check the specification, not the implementation**: Expected values come from the specification or a reference, not from what the code happens to produce.
 
 ## Git Workflow

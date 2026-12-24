@@ -133,6 +133,10 @@ const char* pipe_take_notice();
 // Pipe draws the GPU executed and those run in software (no driver tier, or state it refused); dispatches likewise
 extern uint64_t g_pipe_hw_draws, g_pipe_sw_draws, g_pipe_hw_dispatches, g_pipe_sw_dispatches;
 
+// `set fixed_sw 1`: fixed-function state the card would draw in a closest mode (FbDev::fixed_exact) goes to the software
+// pipe. Off by default: early cards draw the closest mode, faster (docs/coding-style.md, "Standards Conformance").
+extern bool g_fixed_exact_sw;
+
 // FbDev::draw_tris of a batch, or the software pipe for state the driver would draw in a closest mode (fixed_exact)
 bool pipe_fixed_tris(fb::FbDev* dev, const gpu::pipe::State& st, const fb::tnl::Batch& b, const fb::ColorSurf& color);
 
