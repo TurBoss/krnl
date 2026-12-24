@@ -479,7 +479,8 @@ draws the driver declines in `pipe_draw_supported`. With `FbDev::sw_layouts` set
 and textures in the driver's layouts as the fixed-function draws do. Without it, a draw into a driver layout fails with
 "software draw into driver layouts", so that no modern driver gets software draws without notice. Refused, with the
 reason, are multisampled or layered targets in a driver layout, images in a driver layout, depth textures in the
-driver's depth layout and memory without a CPU mapping.
+driver's depth layout and memory without a CPU mapping. The textures of every stage a draw runs (vertex, tessellation,
+geometry, fragment) and those of a dispatch take this path; `sw_linear` checks them all.
 
 **Every software stand-in.** Whatever gpu-srv does in software for a driver that has the feature in its caps reaches the
 driver's native layouts through the same layer, or the feature is not offered:
@@ -490,7 +491,7 @@ driver's native layouts through the same layer, or the feature is not offered:
 | samples queries without driver queries (counted by software draws) | `sw_layout_draw` counts them | no `samples_bits`, `kSamplesPassed` refused |
 | clears the driver declines | `sw_layout_clear`: the scissor box | refused with the driver's reason |
 | blits the driver declines (scaling, conversion, mirroring, depth aspects) | `cpu_blit`: boxes of both surfaces staged, as for fixed-function clients | refused with the driver's reason |
-| compute without driver compute | `sw_layout_dispatch`: textures in place, images in a driver layout refused | no software compute in the caps |
+| compute without driver compute | `sw_layout_dispatch`: textures in place, images in a driver layout and depth textures in the driver's depth layout refused | no software compute in the caps |
 | time and compute invocation queries | the CPU clock and count, no memory | the same |
 
 `sw_reaches()` is true for vintage cards and for drivers without layouts of their own (no `color_layout`,
@@ -561,6 +562,7 @@ random scenes through `gpusrv::pipe_fixed_tris`, as gpu-srv does, and count the 
 | Driver | Colour | Depth | Textures | Hooks |
 |---|---|---|---|---|
 | gpu-srv test card (`fixed_test`, `FIXED_SW=1`, `FIXED_TEXEL=1`) | linear, tiled | linear, `driver_zs` | rows or texels | both |
+| gpu-srv programmable test card (`swlay_test`) | tiled | Z24S8 words (`pipe_zs_words`) | tiles as `texel` or padded rows | `sw_layouts`: dispatches, declined clears, geometry stage textures, feedback loops, all through the command path |
 | ati-radeon R100 to RV280 | linear | `driver_zs` (RV100 linear) | rows (`Layout`) | both; R100 dot products with a scale and the next unit textured |
 | ati-mach64 | linear | linear | packed levels in rows | both; keeps the closest modes below |
 | amd-r300 R300 to R4xx | tiled (macro and micro tiles) | `driver_zs` (`pipe_tex_read`) | rows, macro tiled levels through HDP surfaces 1 to 7 until `cpu_views_end` | `cpu_tex_view` and `sw_layouts`, no `fixed_exact`: programs with derivatives (`r300_test`, "derivatives in software") |

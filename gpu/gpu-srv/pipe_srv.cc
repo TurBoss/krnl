@@ -371,14 +371,16 @@ bool sw_targets_linear(const fb::FbDev* dev, const pipe::State& st) {
         if (!sw_linear(dev, st.color[i])) return false;
     return sw_linear(dev, st.zs) && sw_linear(dev, st.stencil);
 }
+bool sw_linear(const fb::FbDev* dev, const pipe::Texture& t) {
+    return !t.driver_layout && !t.driver_zs && !t.tiling && sw_binding(dev, t.mem);
+}
+// Targets, and textures and images of every stage the draw runs
 bool sw_linear(const fb::FbDev* dev, const pipe::State& st) {
     if (!sw_targets_linear(dev, st)) return false;
-    for (uint32_t s = 0; s < pipe::kGfxStages; ++s)
-        for (uint32_t u = 0; u < pipe::kMaxUnits; ++u)
-            if (const pipe::Texture& t = st.tex[s][u].tex; t.driver_layout || t.driver_zs || t.tiling || !sw_binding(dev, t.mem))
-                return false;
     for (uint32_t s = 0; s < pipe::kStages; ++s) {
         if (!fb::active_graphics_stage(st, s)) continue;
+        for (const pipe::TexBinding& b : st.tex[s])
+            if (!sw_linear(dev, b.tex)) return false;
         for (const pipe::Image& im : st.gfx_img[s])
             if (im.tex.driver_layout || !sw_binding(dev, im.tex.mem)) return false;
     }
@@ -2461,8 +2463,8 @@ int32_t resolve_compute(fb::FbDev* dev, PipeClient& pc, FileId file, bool force_
 }
 
 bool sw_linear_compute(const fb::FbDev* dev, const pipe::State& st) {
-    for (uint32_t u = 0; u < pipe::kMaxUnits; ++u)
-        if (const auto& t = st.tex[2][u].tex; t.driver_layout || !sw_binding(dev, t.mem)) return false;
+    for (const pipe::TexBinding& b : st.tex[pipe::kStageCs])
+        if (!sw_linear(dev, b.tex)) return false;
     for (const pipe::Image& im : st.img)
         if (im.tex.driver_layout || !sw_binding(dev, im.tex.mem)) return false;
     return true;
