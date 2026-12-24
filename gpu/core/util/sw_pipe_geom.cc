@@ -666,12 +666,13 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
     uint8_t fl[3] = {uint8_t(2 | (edges & 1)), uint8_t(2 | (edges >> 1 & 1)), uint8_t(2 | (edges >> 2 & 1))};
     if (!co) return stat(abi::PipeQueryType::kClipPrims), polygon(v, fl, 3, prov);
 
-    // Sutherland-Hodgman; w-related planes first, each edge interpolated from its inside end.
+    // Sutherland-Hodgman, each edge interpolated from its inside end. x and y first: they keep w > 0 but at x = y = 0,
+    // while a vertex at w ~ 0 leaves noperspective values no precision; near and far put z exactly on their plane.
     Vtx** in = poly[0].data();
     uint8_t* fin = pflag[0].data();
     uint32_t n = 3;
     for (uint32_t i = 0; i < 3; ++i) in[i] = v[i], fin[i] = fl[i];
-    constexpr uint8_t kOrder[] = {6, 4, 5, 0, 1, 2, 3};
+    constexpr uint8_t kOrder[] = {0, 1, 2, 3, 4, 5, 6};
     for (uint32_t pi = 0; pi < 7 + ncd && n >= 3; ++pi) {
         const uint32_t p = pi < 7 ? kOrder[pi] : pi + 1;
         if (!(co >> p & 1)) continue;
@@ -687,6 +688,8 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
             if (ia != ib_) {
                 Vtx* x = ia ? lerp_vtx(a, b, gr::clip_t(da, db)) : lerp_vtx(b, a, gr::clip_t(db, da));
                 if (!x) return;
+                if (p == 4) x->clip[2] = half_z ? 0.0f : -x->clip[3];
+                else if (p == 5) x->clip[2] = x->clip[3];
                 out[m] = x, fout[m++] = ia ? 0 : (fin[i] & 1);
             }
         }

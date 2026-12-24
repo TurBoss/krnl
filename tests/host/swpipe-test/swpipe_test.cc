@@ -1125,6 +1125,38 @@ static void test_poly_mode_clip() {
     CHECKM(out == 0 && n == 9, "point mode: %d of %d pixels outside the viewport", out, n);
 }
 
+// A triangle through w = 0 with depth clamping: noperspective values that are an affine function of the window position
+// at the vertices are that function at every pixel (GL 4.6 section 13.7.1), also where the view volume clips the polygon
+static void test_clip_noperspective() {
+    Scene sc(64, 64, PipeFmt::kR32G32B32A32Float);
+    sc.shaders(vs_pass(1), fs_vary(0, Interp::kNoPerspective));
+    sc.st.rs.flags |= abi::kPipeRsDepthClamp;
+    const float clip[3][4] = {{-0.5f, -0.6f, 0.2f, 1}, {0.7f, -0.4f, 0.3f, 1}, {0.3f, 0.9f, 0.1f, -0.5f}};
+    std::vector<float> v;
+    for (const auto& c : clip) { // the varying: (window x, window y) of the projected position, w < 0 included
+        const float wx = 32.0f + 32.0f * c[0] / c[3], wy = 32.0f + 32.0f * c[1] / c[3];
+        v.insert(v.end(), {c[0], c[1], c[2], c[3], wx, wy, 0, 1});
+    }
+    sc.verts(v, 2);
+    for (const auto mode : {abi::PipePolyMode::kFill, abi::PipePolyMode::kLine}) {
+        sc.clear(0, 0, 0, 0);
+        sc.st.rs.poly_front = sc.st.rs.poly_back = mode;
+        sc.draw(abi::PipePrim::kTriangles, 3);
+        int n = 0, bad = 0;
+        for (uint32_t y = 0; y < 64; ++y)
+            for (uint32_t x = 0; x < 64; ++x) {
+                float o[4];
+                sc.c(x, y, o);
+                if (o[3] != 1) continue;
+                ++n;
+                // fill: float steps of values at guard-band vertices; lines: along the line, not at the pixel centre
+                const float tol = mode == abi::PipePolyMode::kFill ? 0.125f : 1.0f;
+                bad += !(std::fabs(o[0] - (static_cast<float>(x) + 0.5f)) <= tol && std::fabs(o[1] - (static_cast<float>(y) + 0.5f)) <= tol);
+            }
+        CHECKM(n > 20 && bad == 0, "noperspective through w = 0, mode %u: %d of %d pixels wrong", static_cast<uint32_t>(mode), bad, n);
+    }
+}
+
 static void test_poly_mode_offset() {
     Scene sc(64, 64, PipeFmt::kR32G32B32A32Float, PipeFmt::kZ24UnormS8Uint);
     sc.shaders(vs_pass(0), fs_const(1, 1, 1, 1));
@@ -2767,6 +2799,7 @@ int main(int argc, char** argv) {
     test_mrt();
     test_points_lines();
     test_poly_mode_clip();
+    test_clip_noperspective();
     test_poly_mode_offset();
     test_offset_paths();
     test_clip_paths();
