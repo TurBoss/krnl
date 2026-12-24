@@ -9,6 +9,7 @@
 
 #include "abi/endian.h"
 #include "abi/pci.h"
+#include "abi/platform.h"
 #include "abi/ring.h"
 #include "common/ring_client.h"
 #include "common/pci_client.h"
@@ -317,5 +318,8 @@ UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 UsbHcd* probe_ehci_mmio(abi::IoRing& ring, uintptr_t mmio, uint64_t size, const abi::PciDevInfo* pci = nullptr);
 UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+UsbHcd* probe_xhci_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint64_t mmio_phys, uint32_t irq,
+                        const char* name = "xhci-usb", uint64_t mmio_size = 0x10000u);
+UsbHcd* probe_dwc3_mmio(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 
 } // namespace usb

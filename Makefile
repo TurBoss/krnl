@@ -385,6 +385,11 @@ ifeq ($(ARCH):$(PLATFORM),aarch64:rk3326-r36s)
 HAL_DIR := hal/aarch64/qemu-virt
 HAL_PLATFORM_FLAGS := -DKRNL_RK3326_R36S
 endif
+ifeq ($(ARCH):$(PLATFORM),aarch64:apple-silicon)
+# Apple Silicon (M1/M2 t8103/t6000/t8112/t6020) uses the ARM64 HAL with AIC/DART/S5L/PCIe.
+HAL_DIR := hal/aarch64/qemu-virt
+HAL_PLATFORM_FLAGS := -DKRNL_APPLE_SILICON
+endif
 ifeq ($(ARCH),aarch64)
 KRNL_BASE := $(if $(filter raspi4b rk3326-r36s,$(PLATFORM)),0x00080000,0x40200000)
 endif
@@ -670,6 +675,14 @@ ISA_DRVS :=
 ifneq ($(filter x86 x86_64,$(ARCH)),)
 ISA_DRVS := parport-drv
 EXT2_DRV_ELFS += $(ISA_DRVS:%=$(USER_DIR)/%.elf)
+endif
+
+# Apple Silicon MacSMC hwmon and power/battery servers (spawned by devmgr on dt=apple,smc)
+APPLE_SMC_DRVS :=
+ifeq ($(ARCH),aarch64)
+APPLE_SMC_DRVS := apple-smc-hwmon-drv apple-smc-power-drv
+EXT2_DRV_ELFS += $(APPLE_SMC_DRVS:%=$(USER_DIR)/%.elf)
+USER_ELFS += $(APPLE_SMC_DRVS:%=$(USER_DIR)/%.elf)
 endif
 
 # Keep the disk and boot versions of each command identical.
@@ -1149,7 +1162,7 @@ endif
 	@cp $(USER_DIR)/virtio-input-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-input-drv
 	@cp $(USER_DIR)/bochs-vbe-drv.elf $(IMAGE_DIR)/ext2root/drv/bochs-vbe-drv
 	@cp $(USER_DIR)/virtio-gpu-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-gpu-drv
-	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS) $(ISA_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
+	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS) $(ISA_DRVS) $(APPLE_SMC_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
 	@cp assets/font8x16.psf $(IMAGE_DIR)/ext2root/etc/font8x16.psf
 	@cp assets/font8x8.psf $(IMAGE_DIR)/ext2root/etc/font8x8.psf
 	@/sbin/mke2fs -q -t ext2 -b 4096 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
@@ -1437,7 +1450,7 @@ $(USER_DIR)/parport-drv.elf: srv/parport-drv/main.cc srv/parport-drv/parport.h i
 # Class drivers reach their devices through the USB service
 USB_CLIENT_OBJS := $(USER_DIR)/usb_client.o $(USER_DIR)/usb_desc.o $(USER_DIR)/usb_pipe.o
 USB_SRV_OBJS := $(USER_DIR)/usb_srv.o $(USER_DIR)/usb_bus.o $(USER_DIR)/usb_pipe.o \
-	$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o $(USER_DIR)/usb_dwc2.o
+	$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o $(USER_DIR)/usb_dwc2.o $(USER_DIR)/usb_dwc3.o
 USB_HDRS := user/common/klog.h usb/core/usb.h usb/core/usb_client.h usb/usb-srv/bus.h $(ABI_HDRS) \
 	user/common/vec.h user/common/mem.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
 PCI_CLIENT_H := user/common/pci_client.h user/common/klog.h user/common/ring_client.h
@@ -1452,6 +1465,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_virtio.o \
 	$(USER_DIR)/blk_ahci.o \
 	$(USER_DIR)/blk_nvme.o \
+	$(USER_DIR)/blk_apple_ans.o \
 	$(USER_DIR)/blk_sunxi_mmc.o \
 	$(USER_DIR)/blk_sdhci.o \
 	$(USER_DIR)/blk_dw_mmc.o \
@@ -1509,6 +1523,10 @@ $(USER_DIR)/blk_ahci.o: blk/drivers/ahci/driver.cc $(BLK_DRV_H) user/common/ring
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/blk_nvme.o: blk/drivers/nvme/driver.cc $(BLK_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_apple_ans.o: blk/drivers/apple-ans/driver.cc user/common/apple_rtkit.h user/common/apple_sart.h $(BLK_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -2190,6 +2208,7 @@ I2C_SRV_OBJS := \
 	$(USER_DIR)/i2c_probe.o \
 	$(USER_DIR)/i2c_bcm_bsc.o \
 	$(USER_DIR)/i2c_sunxi_twi.o \
+	$(USER_DIR)/i2c_apple_i2c.o \
 	$(USER_DIR)/i2c_ec_smbus.o \
 	$(USER_DIR)/i2c_acpi_ec.o \
 	$(USER_DIR)/acpi_client_client.o \
@@ -2237,6 +2256,16 @@ $(HWMON_CPU_DRVS:%=$(USER_DIR)/%.elf): $(USER_DIR)/%-drv.elf: hwmon/drivers/%/ma
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/$*-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/$*-drv.o $(USER_DIR)/hwmon_cpu_$(subst -,_,$*).o $(HWMON_CPU_OBJS) $(USER_LIB)
+
+$(USER_DIR)/apple-smc-hwmon-drv.elf: hwmon/drivers/apple-smc/main.cc user/common/apple_rtkit.h user/common/apple_smc.h hwmon/core/hwmon.h $(HWMON_OBJS) $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/apple-smc-hwmon-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/apple-smc-hwmon-drv.o $(HWMON_OBJS) $(USER_LIB)
+
+$(USER_DIR)/apple-smc-power-drv.elf: power/drivers/apple-smc/main.cc user/common/apple_rtkit.h user/common/apple_smc.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/apple-smc-power-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/apple-smc-power-drv.o $(USER_LIB)
 
 # ACPI: interpreter and event core, service, client library and drivers. Objects are named by their directory.
 ACPI_HDRS := $(wildcard acpi/*/*.h power/cpu/*.h) user/common/vec.h user/common/read_all.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
@@ -2455,6 +2484,8 @@ HID_DRV_OBJS := \
 	$(USER_DIR)/hid_ipc.o \
 	$(USER_DIR)/hid_ps2.o \
 	$(USER_DIR)/hid_i2c.o \
+	$(USER_DIR)/apple_spi.o \
+	$(USER_DIR)/hid_apple_spi.o \
 	$(USER_DIR)/acpi_client_client.o \
 	$(USER_DIR)/hid_ioc3_ps2.o \
 	$(USER_DIR)/hid_rk_gamepad.o \
@@ -2470,7 +2501,7 @@ $(USER_DIR)/usb_hid.o: usb/core/usb_hid.cc usb/core/usb_hid.h $(USB_HDRS) $(HID_
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -Ihid -c $< -o $@
 
-$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o $(USER_DIR)/usb_dwc2.o: $(USER_DIR)/usb_%.o: usb/hcd/%.cc $(USB_HDRS)
+$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o $(USER_DIR)/usb_dwc2.o $(USER_DIR)/usb_dwc3.o: $(USER_DIR)/usb_%.o: usb/hcd/%.cc $(USB_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 
@@ -2509,6 +2540,10 @@ $(USER_DIR)/hid_i2c.o: hid/drivers/i2c-hid/driver.cc $(HID_CORE_HDRS) i2c/client
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -I. -c $< -o $@
 
+$(USER_DIR)/hid_apple_spi.o: hid/drivers/apple-spi-hid/driver.cc spi/apple_spi.h $(HID_CORE_HDRS) $(HID_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihid -I. -c $< -o $@
+
 $(USER_DIR)/hid_ioc3_ps2.o: hid/drivers/ioc3-ps2/driver.cc $(HID_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
@@ -2542,6 +2577,7 @@ SND_DRV_OBJS := \
 	$(USER_DIR)/snd_a64_audio.o \
 	$(USER_DIR)/snd_bcm_pwm.o \
 	$(USER_DIR)/snd_rk817.o \
+	$(USER_DIR)/snd_apple_mca.o \
 	$(USER_DIR)/snd_hda.o \
 	$(USER_DIR)/snd_ac97.o \
 	$(USER_DIR)/snd_rad1.o \
@@ -2564,6 +2600,10 @@ $(USER_DIR)/snd_bcm_pwm.o: snd/drivers/bcm-pwm/driver.cc $(SND_DRV_H) $(ABI_HDRS
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
 $(USER_DIR)/snd_rk817.o: snd/drivers/rk817/driver.cc $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_apple_mca.o: snd/drivers/apple-mca/driver.cc $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
@@ -2884,6 +2924,8 @@ NVIDIA_TEGRA_OBJS := $(patsubst %,$(USER_DIR)/fb_nvidia_tegra_%.o,$(NVIDIA_TEGRA
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
+	$(USER_DIR)/fb_apple_dcp.o \
+	$(USER_DIR)/fb_apple_agx.o \
 	$(USER_DIR)/fb_bcm_vc4.o \
 	$(BCM_V3D_OBJS) \
 	$(NVIDIA_TEGRA_OBJS) \
@@ -3210,6 +3252,18 @@ $(USER_DIR)/fb_rk_vop.o: gpu/drivers/rockchip-vop/driver.cc $(FB_DRV_H) user/com
 $(USER_DIR)/bcm_spi.o: spi/bcm_spi.cc spi/bcm_spi.h user/common/hwio.h user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ispi -c $< -o $@
+
+$(USER_DIR)/apple_spi.o: spi/apple_spi.cc spi/apple_spi.h user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ispi -c $< -o $@
+
+$(USER_DIR)/fb_apple_dcp.o: gpu/drivers/apple-dcp/driver.cc gpu/drivers/apple-dcp/dcp.h $(FB_DRV_H) user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_apple_agx.o: gpu/drivers/apple-agx/driver.cc gpu/drivers/apple-agx/regs.h gpu/drivers/apple-agx/uat.h $(FB_DRV_H) user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/bcm-ctl.elf: user/bcm-ctl/main.cc user/common/hwio.h user/common/klog.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

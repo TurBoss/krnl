@@ -85,6 +85,7 @@ size_t   probe_rad1_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, SndDev*
 SndDev*  probe_a64_audio(abi::IoRing& ring);
 SndDev*  probe_bcm_pwm_audio(abi::IoRing& ring);
 SndDev*  probe_rk817_audio(abi::IoRing& ring);
+SndDev*  probe_apple_mca(abi::IoRing& ring);
 size_t   probe_usb_audio(abi::IoRing& ring, SndDev** out, size_t max); // cards of the USB service
 SndDev*  probe_sb16_isa(abi::IoRing& ring);
 Opl3Dev* probe_opl3_isa(abi::IoRing& ring);

@@ -161,6 +161,7 @@ bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
             else if (dev.kind == abi::kPlatformMagicst2Scsi) (void)f.add(scsi::probe_magicst2_wd33c93(ring, dev), kNoPci);
             else if (dev.kind == abi::kPlatformMagicst2Fdc) (void)f.add(probe_floppy_magicst2(ring, dev), kNoPci);
             else if (dev.kind == abi::kPlatformF108Ata) (void)f.add(probe_f108_ata(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformAppleAns) (void)f.add(probe_apple_ans(ring, dev, i), kNoPci);
             return true;
         });
         // 0. Prefer a standalone isolated raw-block driver server (/dev/rawblk0) if present.

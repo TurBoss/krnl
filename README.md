@@ -59,4 +59,4 @@ make ARCH=aarch64 PLATFORM=pine-a64-plus  # Board-specific image build
 
 - **Core:** [Memory Management](docs/memory-management.md) · [Scheduling](docs/scheduling.md) · [Poll / Multiplexed I/O](docs/poll.md) · [Power Management](docs/power-management.md) · [ACPI](docs/acpi.md) · [Debugging](docs/debugging.md) · [Coding Style](docs/coding-style.md)
 - **Subsystems:** [Device Model](docs/device-model.md) · [Virtual Machines](docs/vrtl.md) · [Networking](docs/networking.md) · [GPU 3D Interface](docs/gpu-3d-interface.md) · [GPU Shared Memory](docs/gpu-shared-memory.md) · [Rivr Utilities](docs/rivr-utilities.md)
-- **Boards:** [VisionFive 2](docs/visionfive2.md) · [PINE A64+](docs/pine-a64-plus.md) · [Hardware Testing](docs/hardware-testing.md)
+- **Boards:** [VisionFive 2](docs/visionfive2.md) · [PINE A64+](docs/pine-a64-plus.md) · [Apple Silicon](docs/apple-silicon.md) · [Hardware Testing](docs/hardware-testing.md)

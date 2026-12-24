@@ -16,7 +16,8 @@ struct CompositeHidDev {
     HidDev* secondary = nullptr;
 };
 
-CompositeHidDev g_composite{};
+CompositeHidDev g_composites[2]{};
+size_t g_composite_count = 0;
 
 uint32_t composite_arm(HidDev* self) {
     auto* c = reinterpret_cast<CompositeHidDev*>(self);
@@ -42,25 +43,27 @@ void composite_feed_mouse_byte(HidDev* self, uint8_t b, const EventSink& sink) {
 HidDev* wrap_with_secondary(HidDev* primary, HidDev* secondary) {
     if (!secondary) return primary;
     if (!primary) return secondary;
-    g_composite = CompositeHidDev{};
-    g_composite.primary = primary;
-    g_composite.secondary = secondary;
-    g_composite.base.ps2_aux         = primary->ps2_aux;
-    g_composite.base.name            = primary->name;
-    g_composite.base.hw_present      = primary->hw_present || secondary->hw_present;
-    g_composite.base.kbd_irq         = primary->kbd_irq;
-    g_composite.base.mouse_irq       = primary->mouse_irq;
+    if (g_composite_count >= sizeof(g_composites) / sizeof(g_composites[0])) return primary;
+    CompositeHidDev& comp = g_composites[g_composite_count++];
+    comp = CompositeHidDev{};
+    comp.primary = primary;
+    comp.secondary = secondary;
+    comp.base.ps2_aux         = primary->ps2_aux;
+    comp.base.name            = primary->name;
+    comp.base.hw_present      = primary->hw_present || secondary->hw_present;
+    comp.base.kbd_irq         = primary->kbd_irq ? primary->kbd_irq : secondary->kbd_irq;
+    comp.base.mouse_irq       = primary->mouse_irq ? primary->mouse_irq : secondary->mouse_irq;
     if (primary->poll_ms && secondary->poll_ms) {
-        g_composite.base.poll_ms = primary->poll_ms < secondary->poll_ms ? primary->poll_ms : secondary->poll_ms;
+        comp.base.poll_ms = primary->poll_ms < secondary->poll_ms ? primary->poll_ms : secondary->poll_ms;
     } else {
-        g_composite.base.poll_ms = primary->poll_ms ? primary->poll_ms : secondary->poll_ms;
+        comp.base.poll_ms = primary->poll_ms ? primary->poll_ms : secondary->poll_ms;
     }
-    g_composite.base.event           = primary->event;
-    g_composite.base.arm             = primary->arm ? composite_arm : nullptr;
-    g_composite.base.poll_hw         = composite_poll_hw;
-    g_composite.base.feed_scancode   = composite_feed_scancode;
-    g_composite.base.feed_mouse_byte = composite_feed_mouse_byte;
-    return &g_composite.base;
+    comp.base.event           = primary->event;
+    comp.base.arm             = primary->arm ? composite_arm : nullptr;
+    comp.base.poll_hw         = composite_poll_hw;
+    comp.base.feed_scancode   = composite_feed_scancode;
+    comp.base.feed_mouse_byte = composite_feed_mouse_byte;
+    return &comp.base;
 }
 
 } // namespace
@@ -94,9 +97,12 @@ HidDev* probe_hid(abi::IoRing& ring) {
     if (!primary) primary = usb::probe_usb_hid(ring);
     if (!primary) primary = probe_ps2(ring);
 
-    // 3. Also attach HID-over-I2C devices (modern laptop Precision Touchpads) alongside keyboard/USB/PS/2.
-    HidDev* i2c_hid = probe_i2c_hid(ring);
-    return wrap_with_secondary(primary, i2c_hid);
+    g_composite_count = 0;
+
+    // 3. Also attach HID-over-I2C (Precision Touchpads) and Apple SPI HID (MacBook keyboard/trackpad).
+    primary = wrap_with_secondary(primary, probe_i2c_hid(ring));
+    primary = wrap_with_secondary(primary, probe_apple_spi_hid(ring));
+    return primary;
 }
 
 } // namespace hid

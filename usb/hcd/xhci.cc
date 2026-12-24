@@ -584,6 +584,7 @@ bool xhci_irq_ack(UsbHcd* hcd) {
 
 bool xhci_irq_enable(UsbHcd* hcd, uint32_t irq) {
     auto* x = self(hcd);
+    if (irq && hcd->irq_id == irq) return true;
     if (!usb_claim_irq(hcd, irq)) return false;
     w32(x->rt + 0x20u, 3u);                // IMAN.IE, clear IP
     w32(x->op, mm32(x->op) | (1u << 2));   // USBCMD.INTE
@@ -671,12 +672,9 @@ void walk_capabilities(XhciHcd* x, uintptr_t mmio, uint32_t hccparams1, uint64_t
     }
 }
 
-} // namespace
-
-UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    const uintptr_t mmio = abi::pci_bar_va(pinfo, 0);
-    if (mmio == 0 || pinfo.prog_if != kProgIfXhci) return nullptr;
-    const uint64_t limit = pinfo.bar[0].map_size;
+UsbHcd* init_xhci_common(abi::IoRing& ring, uintptr_t mmio, uint64_t limit,
+                         const char* name, const abi::PciDevInfo* pci) {
+    if (mmio == 0 || limit < 0x420u) return nullptr;
     const uint8_t  caplen = mm8(mmio);
     const uint32_t hcsparams1 = mm32(mmio + 0x04u), hcsparams2 = mm32(mmio + 0x08u), hccparams1 = mm32(mmio + 0x10u);
     const uint32_t dboff = mm32(mmio + 0x14u) & ~0x3u, rtsoff = mm32(mmio + 0x18u) & ~0x1Fu;
@@ -716,7 +714,7 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return nullptr;
     }
 
-    usr::pci_dma_on(ring, pinfo);
+    if (pci) usr::pci_dma_on(ring, *pci);
     w32(x->op + 0x38u, max_slots);
     w64(x->op + 0x30u, x->pa + XhciHcd::kDcbaa);
     w64(x->op + 0x18u, (x->pa + XhciHcd::kCmd) | 1u);
@@ -737,7 +735,7 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         if (!(mm32(reg) & kPortPp)) w32(reg, (mm32(reg) & kPortKeep) | kPortPp);
     }
 
-    b.name = "xhci-usb";
+    b.name = name ? name : "xhci-usb";
     b.gone = [](UsbHcd* hcd) { return self(hcd)->gone(); };
     b.port_sc = [](UsbHcd* hcd, uint8_t port, uint8_t* major) -> uint32_t {
         if (port >= hcd->num_ports) {
@@ -764,6 +762,21 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     b.irq_ack = xhci_irq_ack;
     b.stop = xhci_stop;
     return &b;
+}
+
+} // namespace
+
+UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    const uintptr_t mmio = abi::pci_bar_va(pinfo, 0);
+    if (mmio == 0 || pinfo.prog_if != kProgIfXhci) return nullptr;
+    return init_xhci_common(ring, mmio, pinfo.bar[0].map_size, "xhci-usb", &pinfo);
+}
+
+UsbHcd* probe_xhci_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint64_t mmio_phys, uint32_t irq,
+                        const char* name, uint64_t mmio_size) {
+    (void)mmio_phys;
+    (void)irq;
+    return init_xhci_common(ring, mmio_va, mmio_size, name, nullptr);
 }
 
 } // namespace usb

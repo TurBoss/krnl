@@ -34,11 +34,21 @@
 #ifdef KRNL_RK3326_R36S
 #include "../rk3326-r36s/platform.h"
 #endif
+#ifdef KRNL_APPLE_SILICON
+#include "../../common/apple_s5l_uart.h"
+#include "../../common/apple_aic.h"
+#include "../../common/apple_dart.h"
+#include "../apple-silicon/platform.h"
+#include "../apple-silicon/pcie.h"
+#endif
 
 extern "C" {
 
 extern char _kernel_end[];
 void hal_vectors();
+#ifdef KRNL_APPLE_SILICON
+void hal_apple_vectors();
+#endif
 extern "C" const uint64_t hal_secondary_start_pa;
 #ifdef KRNL_RASPI4B
 extern "C" const uint64_t hal_raspi4_spin_entry_pa;
@@ -80,7 +90,7 @@ void boot_report(void (*put)(const char*, size_t)) {
 }
 #else
 constexpr bool kPine = false;
-#if defined(KRNL_RASPI4B) || defined(KRNL_RK3326_R36S)
+#if defined(KRNL_RASPI4B) || defined(KRNL_RK3326_R36S) || defined(KRNL_APPLE_SILICON)
 void boot_report(void (*put)(const char*, size_t)) {
     if (!hal::fdt::g_platform_dropped) return;
     hal::Report{put}.s("[hal] WARNING: platform device table full, devices dropped: ").u(
@@ -101,6 +111,94 @@ constexpr bool kRk3326 = true;
 #else
 constexpr bool kRk3326 = false;
 #endif
+#ifdef KRNL_APPLE_SILICON
+constexpr bool kAppleSilicon = true;
+apple_silicon::PlatformInfo g_apple_plat{};
+hal::apple::AppleAic g_apple_aic{};
+apple_silicon::PcieRc g_apple_pcie{};
+bool g_use_apple_aic = false;
+bool g_apple_s5l_uart = false;
+
+// Dedicated vector table for Apple Silicon: routes EL0/EL1 FIQ (kind 4/5) for timer and fast IPI.
+asm(
+    ".pushsection .text, \"ax\"\n"
+    ".macro APL_SAVE_REGS\n"
+    "  sub  sp, sp, #272\n"
+    "  stp  x0,  x1,  [sp, #0]\n"
+    "  stp  x2,  x3,  [sp, #16]\n"
+    "  stp  x4,  x5,  [sp, #32]\n"
+    "  stp  x6,  x7,  [sp, #48]\n"
+    "  stp  x8,  x9,  [sp, #64]\n"
+    "  stp  x10, x11, [sp, #80]\n"
+    "  stp  x12, x13, [sp, #96]\n"
+    "  stp  x14, x15, [sp, #112]\n"
+    "  stp  x16, x17, [sp, #128]\n"
+    "  stp  x18, x19, [sp, #144]\n"
+    "  stp  x20, x21, [sp, #160]\n"
+    "  stp  x22, x23, [sp, #176]\n"
+    "  stp  x24, x25, [sp, #192]\n"
+    "  stp  x26, x27, [sp, #208]\n"
+    "  stp  x28, x29, [sp, #224]\n"
+    "  mrs  x0,  sp_el0\n"
+    "  stp  x30, x0,  [sp, #240]\n"
+    "  mrs  x0,  elr_el1\n"
+    "  mrs  x1,  spsr_el1\n"
+    "  stp  x0,  x1,  [sp, #256]\n"
+    ".endm\n"
+    ".macro APL_RESTORE_REGS\n"
+    "  ldp  x0,  x1,  [sp, #256]\n"
+    "  msr  elr_el1,  x0\n"
+    "  msr  spsr_el1, x1\n"
+    "  ldp  x30, x0,  [sp, #240]\n"
+    "  msr  sp_el0,   x0\n"
+    "  ldp  x28, x29, [sp, #224]\n"
+    "  ldp  x26, x27, [sp, #208]\n"
+    "  ldp  x24, x25, [sp, #192]\n"
+    "  ldp  x22, x23, [sp, #176]\n"
+    "  ldp  x20, x21, [sp, #160]\n"
+    "  ldp  x18, x19, [sp, #144]\n"
+    "  ldp  x16, x17, [sp, #128]\n"
+    "  ldp  x14, x15, [sp, #112]\n"
+    "  ldp  x12, x13, [sp, #96]\n"
+    "  ldp  x10, x11, [sp, #80]\n"
+    "  ldp  x8,  x9,  [sp, #64]\n"
+    "  ldp  x6,  x7,  [sp, #48]\n"
+    "  ldp  x4,  x5,  [sp, #32]\n"
+    "  ldp  x2,  x3,  [sp, #16]\n"
+    "  ldp  x0,  x1,  [sp, #0]\n"
+    "  add  sp,  sp,  #272\n"
+    "  eret\n"
+    ".endm\n"
+    ".balign 2048\n"
+    ".global hal_apple_vectors\n"
+    "hal_apple_vectors:\n"
+    "  .balign 128\n  b .Lapl_el1_sync\n"
+    "  .balign 128\n  b .Lapl_el1_irq\n"
+    "  .balign 128\n  b .Lapl_el1_fiq\n"
+    "  .balign 128\n  b .Lapl_el1_sync\n"
+    "  .balign 128\n  b .Lapl_el1_sync\n"
+    "  .balign 128\n  b .Lapl_el1_irq\n"
+    "  .balign 128\n  b .Lapl_el1_fiq\n"
+    "  .balign 128\n  b .Lapl_el1_sync\n"
+    "  .balign 128\n  b .Lapl_el0_sync\n"
+    "  .balign 128\n  b .Lapl_el0_irq\n"
+    "  .balign 128\n  b .Lapl_el0_fiq\n"
+    "  .balign 128\n  b .Lapl_el0_sync\n"
+    "  .balign 128\n  b .Lapl_el0_sync\n"
+    "  .balign 128\n  b .Lapl_el0_irq\n"
+    "  .balign 128\n  b .Lapl_el0_fiq\n"
+    "  .balign 128\n  b .Lapl_el0_sync\n"
+    ".Lapl_el0_sync:\n  APL_SAVE_REGS\n  mov x0, sp\n  mov x1, #0\n  bl hal_trap_handler\n  APL_RESTORE_REGS\n"
+    ".Lapl_el0_irq:\n   APL_SAVE_REGS\n  mov x0, sp\n  mov x1, #1\n  bl hal_trap_handler\n  APL_RESTORE_REGS\n"
+    ".Lapl_el1_sync:\n  APL_SAVE_REGS\n  mov x0, sp\n  mov x1, #2\n  bl hal_trap_handler\n  APL_RESTORE_REGS\n"
+    ".Lapl_el1_irq:\n   APL_SAVE_REGS\n  mov x0, sp\n  mov x1, #3\n  bl hal_trap_handler\n  APL_RESTORE_REGS\n"
+    ".Lapl_el0_fiq:\n   APL_SAVE_REGS\n  mov x0, sp\n  mov x1, #4\n  bl hal_trap_handler\n  APL_RESTORE_REGS\n"
+    ".Lapl_el1_fiq:\n   APL_SAVE_REGS\n  mov x0, sp\n  mov x1, #5\n  bl hal_trap_handler\n  APL_RESTORE_REGS\n"
+    ".popsection\n"
+);
+#else
+constexpr bool kAppleSilicon = false;
+#endif
 constexpr uint64_t kDirectBase  = 0xFFFF000000000000ULL;
 constexpr uintptr_t kUartBase = kDirectBase + (kPine ? 0x01c28000 : kRaspi4 ? 0xfe201000 : kRk3326 ? 0xff160000 : 0x09000000);
 
@@ -112,10 +210,12 @@ constexpr uint32_t kUartIrq = kPine ? 32 : kRaspi4 ? 153 : kRk3326 ? 49 : 33;
 hal::arm::Gic g_gic;
 uintptr_t g_uart_base = kUartBase;
 uint32_t g_uart_irq = kUartIrq;
-[[maybe_unused]] uint32_t g_console_kind = kRk3326 ? abi::kConsoleDwApbMmio : abi::kConsolePl011Mmio;
-uint32_t g_ecam_buses = (kPine || kRaspi4 || kRk3326) ? 0 : 256;
-uintptr_t g_ecam_base = (kPine || kRaspi4 || kRk3326) ? 0 : 0x4010000000ULL;
-uintptr_t g_virtio_mmio_base = (kPine || kRaspi4 || kRk3326) ? 0 : 0x0a000000ULL;
+[[maybe_unused]] uint32_t g_console_kind = kRk3326 ? abi::kConsoleDwApbMmio
+                                         : kAppleSilicon ? abi::kConsoleAppleS5lMmio
+                                         : abi::kConsolePl011Mmio;
+uint32_t g_ecam_buses = (kPine || kRaspi4 || kRk3326 || kAppleSilicon) ? 0 : 256;
+uintptr_t g_ecam_base = (kPine || kRaspi4 || kRk3326 || kAppleSilicon) ? 0 : 0x4010000000ULL;
+uintptr_t g_virtio_mmio_base = (kPine || kRaspi4 || kRk3326 || kAppleSilicon) ? 0 : 0x0a000000ULL;
 hal::PlatformDevice g_fdt_devs[32]{};
 size_t g_fdt_dev_count = 0;
 hal::fdt::DiscoveredSimpleFb g_fdt_fb{};
@@ -178,6 +278,12 @@ inline void mmio_write32(uintptr_t addr, uint32_t val) {
 }
 
 void uart_putc_raw(char c) {
+#ifdef KRNL_APPLE_SILICON
+    if (g_apple_s5l_uart) {
+        hal::apple_s5l::putc(g_uart_base, c);
+        return;
+    }
+#endif
 #if defined(KRNL_PINE_A64_PLUS) || defined(KRNL_RK3326_R36S)
 #ifdef KRNL_PINE_A64_PLUS
     if (g_dw_apb_uart) {
@@ -243,6 +349,14 @@ hal::MemMap g_mem{(kRaspi4 || kRk3326) ? 0x08000000ULL : 0x48000000ULL, kDirectB
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
+#ifdef KRNL_APPLE_SILICON
+    if (g_use_apple_aic) {
+        if (irq >= g_apple_aic.total_irqs()) return false;
+        g_apple_aic.set_target_cpu(irq, 0u);
+        g_apple_aic.enable_irq(irq);
+        return true;
+    }
+#endif
     if (irq >= g_gic.lines()) return false;
     g_gic.enable(irq, g_cpu[0].gic);
     return true;
@@ -270,18 +384,28 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
             g_mem.add(base, size);
         });
         hal::fdt::DiscoveredEcam ecam{};
-        if (!kPine && !kRaspi4 && !kRk3326 && hal::fdt::discover_ecam(fdt, ecam)) {
+        if (!kPine && !kRaspi4 && !kRk3326 && !kAppleSilicon && hal::fdt::discover_ecam(fdt, ecam)) {
             g_ecam_base = static_cast<uintptr_t>(ecam.base);
             g_ecam_buses = ecam.buses;
         }
         hal::fdt::DiscoveredUart uart{};
-        if (hal::fdt::discover_stdout_uart(fdt, uart) && uart.kind == hal::fdt::UartKind::kPl011) {
-            g_uart_base = kDirectBase + static_cast<uintptr_t>(uart.base);
-            g_console_kind = abi::kConsolePl011Mmio;
+        if (hal::fdt::discover_stdout_uart(fdt, uart)) {
+            if (uart.kind == hal::fdt::UartKind::kPl011) {
+                g_uart_base = kDirectBase + static_cast<uintptr_t>(uart.base);
+                g_console_kind = abi::kConsolePl011Mmio;
 #ifdef KRNL_PINE_A64_PLUS
-            g_dw_apb_uart = false;
+                g_dw_apb_uart = false;
 #endif
-            if (uart.irq != 0) g_uart_irq = uart.irq;
+                if (uart.irq != 0) g_uart_irq = uart.irq;
+            }
+#ifdef KRNL_APPLE_SILICON
+            else if (uart.kind == hal::fdt::UartKind::kAppleS5l) {
+                g_uart_base = kDirectBase + static_cast<uintptr_t>(uart.base);
+                g_console_kind = abi::kConsoleAppleS5lMmio;
+                g_apple_s5l_uart = true;
+                if (uart.irq != 0) g_uart_irq = uart.irq;
+            }
+#endif
         }
         hal::fdt::DiscoveredIntc intc{};
         if (hal::fdt::discover_intc(fdt, intc) && intc.kind == hal::fdt::IntcKind::kGicV2 &&
@@ -299,7 +423,7 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
                 for (uint32_t i = 1; i <= n.redist_regions && n.get_reg_phys(i, addr, size); ++i) {
                     (void)g_gic.add_redist_region(kDirectBase + static_cast<uintptr_t>(addr), size);
                 }
-            } else if (!kPine && !kRaspi4 && !kRk3326 && n.has_compatible("virtio,mmio")) {
+            } else if (!kPine && !kRaspi4 && !kRk3326 && !kAppleSilicon && n.has_compatible("virtio,mmio")) {
                 uint64_t addr = 0, sz = 0;
                 if (n.get_reg_phys(0, addr, sz) && addr != 0) {
                     if (!found_virtio || static_cast<uintptr_t>(addr) < g_virtio_mmio_base) {
@@ -488,6 +612,45 @@ void map_ram() {
         }
         g_ecam_base += kDirectBase;
     }
+#ifdef KRNL_APPLE_SILICON
+    auto map_dev_range = [&](uint64_t phys, uint64_t size) {
+        if (!phys || phys >= kDirectMax) return;
+        const uint64_t span = size ? size : 0x1000u;
+        const uint64_t range_end = (phys + span <= kDirectMax) ? (phys + span) : kDirectMax;
+        for (uint64_t pa = phys & ~(kGiB - 1u); pa < range_end; pa += kGiB) {
+            if (pa < kGiB) continue; // [0..1 GiB) already mapped as Device in g_direct_l1[0]
+            uint64_t& root = g_direct_l0[pa >> 39];
+            if (root == 0) {
+                void* t = g_mem.alloc(4096, end);
+                if (!t) break;
+                root = PageFmt{}.table(ptr_phys(t));
+            }
+            uint64_t& entry = PageFmt{}.next(root)[(pa >> 30) & 511u];
+            if (entry == 0) entry = pa | kDevice;
+        }
+    };
+    if (g_apple_plat.intc.found) {
+        map_dev_range(g_apple_plat.intc.base0, g_apple_plat.intc.size0);
+        map_dev_range(g_apple_plat.intc.base1, g_apple_plat.intc.size1);
+    }
+    if (g_apple_plat.uart.kind != hal::fdt::UartKind::kNone) {
+        map_dev_range(g_apple_plat.uart.base, g_apple_plat.uart.size);
+    }
+    map_dev_range(g_apple_plat.wdt_phys, g_apple_plat.wdt_size);
+    if (g_apple_plat.pcie.found) {
+        map_dev_range(g_apple_plat.pcie.base, g_apple_plat.pcie.size);
+    }
+    map_dev_range(g_apple_plat.pcie_rc.phys, g_apple_plat.pcie_rc.size);
+    for (size_t i = 0; i < g_apple_plat.pcie_port_count; ++i) {
+        map_dev_range(g_apple_plat.pcie_ports[i].phys, g_apple_plat.pcie_ports[i].size);
+    }
+    for (size_t i = 0; i < g_apple_plat.pmgr_count; ++i) {
+        map_dev_range(g_apple_plat.pmgrs[i].phys, g_apple_plat.pmgrs[i].size);
+    }
+    for (size_t i = 0; i < g_apple_plat.dart_count; ++i) {
+        map_dev_range(g_apple_plat.darts[i].phys, g_apple_plat.darts[i].size);
+    }
+#endif
     asm volatile("dsb ishst; isb" ::: "memory");
 }
 
@@ -825,7 +988,7 @@ uint64_t rtc_read_epoch() {
         const uint64_t sec = hal::sunxi_rtc_unix_secs(kDirectBase + 0x01F00000ULL, false);
         return (sec >= 1577836800ULL) ? sec : 1767225600ULL;
     }
-    if (kRaspi4) return 1767225600ULL;
+    if (kRaspi4 || kAppleSilicon) return 1767225600ULL;
     // ARM PL031 RTC at 0x09010000 on QEMU virt: RTCDR (+0x00) gives Unix epoch seconds.
     const uint32_t sec = *reinterpret_cast<const volatile uint32_t*>(kDirectBase + 0x09010000UL);
     return (sec >= 1577836800u) ? static_cast<uint64_t>(sec) : 1767225600ULL;
@@ -997,6 +1160,9 @@ uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
 #ifdef KRNL_RASPI4B
     if (g_raspi_pcie.link_up) return g_raspi_pcie.cfg_read32(bus, slot, func, offset);
 #endif
+#ifdef KRNL_APPLE_SILICON
+    if (g_apple_pcie.ready()) return g_apple_pcie.cfg_read32(bus, slot, func, offset);
+#endif
     if (bus >= g_ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return 0xFFFFFFFFu;
     const uintptr_t addr = g_ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
@@ -1009,6 +1175,12 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint3
 #ifdef KRNL_RASPI4B
     if (g_raspi_pcie.link_up) {
         g_raspi_pcie.cfg_write32(bus, slot, func, offset, val);
+        return;
+    }
+#endif
+#ifdef KRNL_APPLE_SILICON
+    if (g_apple_pcie.ready()) {
+        g_apple_pcie.cfg_write32(bus, slot, func, offset, val);
         return;
     }
 #endif
@@ -1043,18 +1215,37 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
 }
 
 void ipi_send(hal::CpuId target_cpu) {
+#ifdef KRNL_APPLE_SILICON
+    if (g_use_apple_aic) {
+        if (g_cpu.has(target_cpu)) {
+            g_apple_aic.send_ipi(target_cpu, g_cpu[target_cpu].hw_id, this_cpu().hw_id);
+        }
+        return;
+    }
+#endif
     if (g_cpu.has(target_cpu)) g_gic.send_sgi(g_cpu[target_cpu].gic, kIpiSgi);
 }
 
 [[noreturn]] void halt() { for (;;) asm volatile("wfe"); }
 
 [[noreturn]] void cpu_idle() {
+#ifdef KRNL_APPLE_SILICON
+    if (g_use_apple_aic) asm volatile("msr daifclr, #3; isb"); // Unmask IRQ + FIQ
+    else asm volatile("msr daifclr, #2; isb");
+#else
     asm volatile("msr daifclr, #2; isb"); // Unmask IRQ
+#endif
     for (;;) asm volatile("wfi");
 }
 
 void wait_for_interrupt() {
-    // A pending IRQ wakes WFI even when masked. Unmask only after waking.
+    // A pending IRQ/FIQ wakes WFI even when masked. Unmask only after waking.
+#ifdef KRNL_APPLE_SILICON
+    if (g_use_apple_aic) {
+        asm volatile("dsb sy; wfi; msr daifclr, #3; isb; msr daifset, #3; isb" ::: "memory");
+        return;
+    }
+#endif
     asm volatile("dsb sy; wfi; msr daifclr, #2; isb; msr daifset, #2; isb" ::: "memory");
 }
 
@@ -1072,7 +1263,12 @@ int64_t suspend_powered_down(uint32_t param) {
     ctx_store(me.ctx);
     const int64_t rc = hal_psci_suspend(hal::psci::kCpuSuspend, param, me.suspend, g_psci.smc);
     asm volatile("msr cntp_cval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(cval), "r"(ctl & 1u));
+#ifdef KRNL_APPLE_SILICON
+    if (g_use_apple_aic) g_apple_aic.init_cpu();
+    else (void)g_gic.init_cpu(me.gic, kLocalIrqs);
+#else
     (void)g_gic.init_cpu(me.gic, kLocalIrqs);
+#endif
     ctx_load(me.ctx);
     return rc;
 }
@@ -1085,6 +1281,9 @@ void idle_enter(uint32_t idx, const volatile uint32_t*) {
         rc = s.power_down ? suspend_powered_down(s.param) : g_psci.call(hal::psci::kCpuSuspend, s.param);
     }
     if (rc != 0) wait_for_interrupt(); // also when the firmware refuses the state
+#ifdef KRNL_APPLE_SILICON
+    else if (g_use_apple_aic) asm volatile("msr daifclr, #3; isb; msr daifset, #3; isb" ::: "memory");
+#endif
     else asm volatile("msr daifclr, #2; isb; msr daifset, #2; isb" ::: "memory");
 }
 
@@ -1105,6 +1304,11 @@ void idle_enter(uint32_t idx, const volatile uint32_t*) {
 #endif
 #ifdef KRNL_RASPI4B
     raspi4b::reboot(kDirectBase);
+#endif
+#ifdef KRNL_APPLE_SILICON
+    if (g_apple_plat.wdt_phys != 0) {
+        apple_silicon::reboot(kDirectBase + static_cast<uintptr_t>(g_apple_plat.wdt_phys));
+    }
 #endif
     halt();
 }
@@ -1183,9 +1387,38 @@ bool kexec(uint32_t source, hal::PhysAddr scratch, bool execute) {
 
 static void handle_trap(TrapFrame* frame, uint64_t kind) {
     Cpu& me = this_cpu();
-    const bool from_user = (kind == 0 || kind == 1) && ((frame->spsr_el1 & 0xFu) == 0);
+    const bool from_user = (kind == 0 || kind == 1 || kind == 4) && ((frame->spsr_el1 & 0xFu) == 0);
     if (from_user && me.task) *me.task = *frame;
     TrapFrame* caller = from_user ? me.task : nullptr;
+
+#ifdef KRNL_APPLE_SILICON
+    if (g_use_apple_aic && (kind == 4 || kind == 5)) {
+        // Apple Silicon delivers ARM Generic Timer and Fast IPIs as FIQs.
+        const auto src = g_apple_aic.classify_fiq();
+        if (src == hal::apple::AppleAic::FiqSource::kTimer || src == hal::apple::AppleAic::FiqSource::kBoth) {
+            asm volatile("msr cntp_ctl_el0, xzr; isb" ::: "memory");
+            if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        }
+        if (src == hal::apple::AppleAic::FiqSource::kFastIpi || src == hal::apple::AppleAic::FiqSource::kBoth) {
+            g_apple_aic.ack_fast_ipi();
+            if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
+        }
+        if (caller && me.task) *frame = *me.task;
+        return;
+    }
+    if (g_use_apple_aic && (kind == 1 || kind == 3)) {
+        const auto ev = g_apple_aic.ack_event();
+        if (ev.type == hal::apple::AppleAic::EventType::kHw) {
+            // AIC hardware already masked ev.irq on EVENT read; user driver unmasks via irq_enable().
+            if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(ev.irq);
+        } else if (ev.type == hal::apple::AppleAic::EventType::kIpi) {
+            g_apple_aic.ack_ipi(ev.data);
+            if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
+        }
+        if (caller && me.task) *frame = *me.task;
+        return;
+    }
+#endif
 
     if (kind == 1 || kind == 3) {
         const uint32_t iar = g_gic.ack(), irq = g_gic.irq_id(iar);
@@ -1263,9 +1496,21 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
     const uint64_t cpacr = (3ULL << 20); // FPEN = 0b11: enable EL0/EL1 hardware FP/SIMD
     asm volatile("msr cpacr_el1, %0; isb" : : "r"(cpacr) : "memory");
 
+#ifdef KRNL_APPLE_SILICON
+    const uint64_t vbar = g_use_apple_aic ? reinterpret_cast<uint64_t>(&hal_apple_vectors)
+                                          : reinterpret_cast<uint64_t>(&hal_vectors);
+    asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(vbar));
+    asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
+    if (g_use_apple_aic) {
+        g_apple_aic.init_cpu();
+    } else if (!g_gic.init_cpu(cpu->gic, kLocalIrqs)) {
+        halt(); // stays offline
+    }
+#else
     asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
     asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
     if (!g_gic.init_cpu(cpu->gic, kLocalIrqs)) halt(); // stays offline
+#endif
     cpu->entry(cpu->id);
     cpu_idle();
 }
@@ -1307,14 +1552,22 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
             if (uart.irq) g_uart_irq = uart.irq;
             if (uart.kind == hal::fdt::UartKind::kDwApb) g_console_kind = abi::kConsoleDwApbMmio;
             else if (uart.kind == hal::fdt::UartKind::kNs16550) g_console_kind = abi::kConsole16550Mmio;
-            else g_console_kind = abi::kConsolePl011Mmio;
+            else if (uart.kind == hal::fdt::UartKind::kAppleS5l) {
+                g_console_kind = abi::kConsoleAppleS5lMmio;
+#ifdef KRNL_APPLE_SILICON
+                g_apple_s5l_uart = true;
+#endif
+            } else g_console_kind = abi::kConsolePl011Mmio;
         }
         if (!kPine && !kRaspi4) {
             if (hal::fdt::discover_simple_fb(fdt, g_fdt_fb) && g_fdt_fb.base && g_fdt_fb.size) {
                 g_mem.reserve(g_fdt_fb.base, (g_fdt_fb.size + 4095u) & ~4095ULL);
             }
-            if (!kRk3326) (void)hal::fdt::discover_platform_devices(fdt, g_fdt_devs, 32u, g_fdt_dev_count);
+            if (!kRk3326 && !kAppleSilicon) (void)hal::fdt::discover_platform_devices(fdt, g_fdt_devs, 32u, g_fdt_dev_count);
         }
+#ifdef KRNL_APPLE_SILICON
+        apple_silicon::discover_platform(fdt, g_apple_plat);
+#endif
     }
 #ifdef KRNL_RASPI4B
     if (!have_dtb) {
@@ -1369,6 +1622,47 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     g_mem.clip(rk3326::kMmioStart);
 #endif
     map_ram();
+#ifdef KRNL_APPLE_SILICON
+    if (g_apple_plat.uart.kind == hal::fdt::UartKind::kAppleS5l && g_apple_plat.uart.base != 0u) {
+        g_uart_base = kDirectBase + static_cast<uintptr_t>(g_apple_plat.uart.base);
+        g_console_kind = abi::kConsoleAppleS5lMmio;
+        g_apple_s5l_uart = true;
+        if (g_apple_plat.uart.irq != 0u) g_uart_irq = g_apple_plat.uart.irq;
+    }
+    if (g_apple_plat.intc.found &&
+        (g_apple_plat.intc.kind == hal::fdt::IntcKind::kAppleAic ||
+         g_apple_plat.intc.kind == hal::fdt::IntcKind::kAppleAic2)) {
+        const uintptr_t aic_base = kDirectBase + static_cast<uintptr_t>(g_apple_plat.intc.base0);
+        if (g_apple_plat.intc.kind == hal::fdt::IntcKind::kAppleAic2) {
+            const uintptr_t ev_base = g_apple_plat.intc.base1
+                ? (kDirectBase + static_cast<uintptr_t>(g_apple_plat.intc.base1))
+                : 0u;
+            g_apple_aic.init_v2(aic_base, ev_base, true);
+        } else {
+            g_apple_aic.init_v1(aic_base, true);
+        }
+        g_use_apple_aic = true;
+    }
+    // Configure discovered DARTs in bypass/identity mode for early DMA devices.
+    for (size_t i = 0; i < g_apple_plat.dart_count; ++i) {
+        hal::apple::AppleDart dart{};
+        dart.init(kDirectBase + static_cast<uintptr_t>(g_apple_plat.darts[i].phys), g_apple_plat.darts[i].type);
+        dart.enable_bypass_all();
+    }
+    // Bring up Apple PCIe Root Complex ECAM and ports if present in FDT.
+    if (g_apple_plat.pcie.found && g_apple_plat.pcie.base != 0u) {
+        const uintptr_t rc_va = g_apple_plat.pcie_rc.phys
+            ? (kDirectBase + static_cast<uintptr_t>(g_apple_plat.pcie_rc.phys))
+            : 0u;
+        g_apple_pcie.init(kDirectBase + static_cast<uintptr_t>(g_apple_plat.pcie.base),
+                          g_apple_plat.pcie.buses, rc_va);
+        for (size_t i = 0; i < g_apple_plat.pcie_port_count; ++i) {
+            if (g_apple_pcie.add_port(kDirectBase + static_cast<uintptr_t>(g_apple_plat.pcie_ports[i].phys))) {
+                (void)g_apple_pcie.bring_up_port(i, 10000u);
+            }
+        }
+    }
+#endif
 #ifdef KRNL_RK3326_R36S
     rk3326::init_clocks_and_devices(kDirectBase, have_dtb ? &fdt : nullptr);
 #endif
@@ -1389,7 +1683,13 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     g_platform.discover(fdt, fel, g_audio_status == pine::audio::Status::ready, mali);
     g_platform.enable();
 #endif
+#ifdef KRNL_APPLE_SILICON
+    const uint64_t boot_vbar = g_use_apple_aic ? reinterpret_cast<uint64_t>(&hal_apple_vectors)
+                                               : reinterpret_cast<uint64_t>(&hal_vectors);
+    asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(boot_vbar));
+#else
     asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
+#endif
     if (have_dtb) {
         g_psci.init(fdt, g_mem, g_ram_end);
         if (g_psci.available() || kRaspi4) init_cpu_records(fdt);
@@ -1407,8 +1707,17 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         });
     }
 #endif
+#ifdef KRNL_APPLE_SILICON
+    if (g_use_apple_aic) {
+        g_apple_aic.init_cpu();
+    } else {
+        (void)g_gic.init_cpu(g_cpu[0].gic, kLocalIrqs);
+        g_gic.init_distributor(g_cpu[0].gic);
+    }
+#else
     (void)g_gic.init_cpu(g_cpu[0].gic, kLocalIrqs);
     g_gic.init_distributor(g_cpu[0].gic);
+#endif
 
     asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
 
@@ -1458,11 +1767,15 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
-        .reboot = (kPine || kRaspi4 || g_psci.available()) ? reboot : nullptr,
+        .reboot = (kPine || kRaspi4 || g_psci.available()
+#ifdef KRNL_APPLE_SILICON
+                   || g_apple_plat.wdt_phys != 0
+#endif
+                  ) ? reboot : nullptr,
         .kexec = kexec,
         .reboot_poll = reboot_poll,
         .aspace_query_page = aspace_query_page,
-        .rtc_unix_secs = (kRaspi4 || kRk3326) ? nullptr
+        .rtc_unix_secs = (kRaspi4 || kRk3326 || kAppleSilicon) ? nullptr
                        : kPine   ? +[]() -> uint64_t {
                              return hal::sunxi_rtc_unix_secs(kDirectBase + 0x01F00000ULL, false);
                          }
@@ -1473,7 +1786,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .idle_state = idle_state,
         .idle_enter = idle_enter,
         .cpu_topology = cpu_topology,
-#if defined(KRNL_PINE_A64_PLUS) || defined(KRNL_RASPI4B) || defined(KRNL_RK3326_R36S)
+#if defined(KRNL_PINE_A64_PLUS) || defined(KRNL_RASPI4B) || defined(KRNL_RK3326_R36S) || defined(KRNL_APPLE_SILICON)
         .boot_report = boot_report,
 #endif
     };
@@ -1513,7 +1826,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .blk_irq = blk_irq,
         .net_irq = net_irq,
         .arch_name = "aarch64",
-        .platform_name = kPine ? "pine-a64-plus" : kRaspi4 ? "raspi4b" : kRk3326 ? "rk3326-r36s" : "qemu-virt",
+        .platform_name = kPine ? "pine-a64-plus" : kRaspi4 ? "raspi4b" : kRk3326 ? "rk3326-r36s"
+#ifdef KRNL_APPLE_SILICON
+                       : (g_apple_plat.soc_name[0] ? g_apple_plat.soc_name : "apple-silicon"),
+#else
+                       : "qemu-virt",
+#endif
 #ifdef KRNL_PINE_A64_PLUS
         .fb_phys = graphical ? g_screen.phys : 0,
         // This DRAM range was removed from the allocator before map_ram.
@@ -1542,6 +1860,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .dev_vsize = kDevVirtSize,
 #ifdef KRNL_RASPI4B
         .pci_mem_phys = g_raspi_pcie.link_up ? (raspi4b::kPcieCpuWindow - raspi4b::kPcieBusWindow) : 0,
+#elif defined(KRNL_APPLE_SILICON)
+        .pci_mem_phys = (g_apple_plat.pcie.found && g_apple_plat.pcie.mem_size)
+                            ? (g_apple_plat.pcie.mem_cpu - g_apple_plat.pcie.mem_bus)
+                            : 0,
 #endif
         .phys_map_base = kDirectBase,
         .acpi_ecam_base = g_have_acpi ? static_cast<hal::PhysAddr>(g_acpi.ecam_base) : 0,
@@ -1565,6 +1887,9 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .platform_devices = rk3326::g_devices,
         .platform_device_count = static_cast<uint32_t>(rk3326::g_device_count),
         .dma_limit = g_dma_end,
+#elif defined(KRNL_APPLE_SILICON)
+        .platform_devices = g_apple_plat.device_count ? g_apple_plat.devices : nullptr,
+        .platform_device_count = static_cast<uint32_t>(g_apple_plat.device_count),
 #else
         .platform_devices = g_fdt_dev_count ? g_fdt_devs : nullptr,
         .platform_device_count = static_cast<uint32_t>(g_fdt_dev_count),

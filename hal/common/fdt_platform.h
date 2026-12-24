@@ -16,6 +16,7 @@ enum class UartKind : uint8_t {
     kNs16550,
     kDwApb,
     kBcmAux,
+    kAppleS5l,
 };
 
 struct DiscoveredUart {
@@ -45,6 +46,8 @@ enum class IntcKind : uint8_t {
     kPlic,
     kC900Plic,
     kMpic,
+    kAppleAic,
+    kAppleAic2,
 };
 
 struct DiscoveredIntc {
@@ -105,6 +108,9 @@ inline UartKind classify_uart(const Node& n) {
     }
     if (n.has_compatible("ns16550a") || n.has_compatible("ns16550") || n.has_compatible("ns16550d")) {
         return UartKind::kNs16550;
+    }
+    if (n.has_compatible("apple,s5l-uart")) {
+        return UartKind::kAppleS5l;
     }
     return UartKind::kNone;
 }
@@ -186,6 +192,10 @@ inline bool discover_intc(const FdtView& fdt, DiscoveredIntc& out) {
             kind = IntcKind::kPlic;
         } else if (n.has_compatible("fsl,mpic") || n.has_compatible("chrp,open-pic")) {
             kind = IntcKind::kMpic;
+        } else if (n.has_compatible("apple,aic2")) {
+            kind = IntcKind::kAppleAic2;
+        } else if (n.has_compatible("apple,aic")) {
+            kind = IntcKind::kAppleAic;
         } else {
             return;
         }
@@ -209,7 +219,10 @@ inline bool discover_intc(const FdtView& fdt, DiscoveredIntc& out) {
 inline bool discover_ecam(const FdtView& fdt, DiscoveredEcam& out) {
     out = DiscoveredEcam{};
     fdt.walk([&](const Node& n) {
-        if (out.found || !n.is_okay() || !n.has_compatible("pci-host-ecam-generic")) return;
+        if (out.found || !n.is_okay() ||
+            !(n.has_compatible("pci-host-ecam-generic") || n.has_compatible("apple,pcie"))) {
+            return;
+        }
         uint64_t base = 0, size = 0;
         if (!n.get_reg_phys(0, base, size) || !base || !size) return;
         out.base = base;
@@ -314,6 +327,37 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"rockchip,rk3066-saradc",        abi::kPlatformRkGamepad},
     {"SUNW,esp",                      abi::kPlatformEspScsi},
     {"sunw,esp",                      abi::kPlatformEspScsi},
+
+    // Apple Silicon (M1 / M1 Pro/Max/Ultra / M2 / M2 Pro/Max/Ultra)
+    {"apple,nvme-ans2",               abi::kPlatformAppleAns},
+    {"apple,t8112-sart",              abi::kPlatformAppleSart},
+    {"apple,t6000-sart",              abi::kPlatformAppleSart},
+    {"apple,asc-mailbox-v4",          abi::kPlatformAppleMbox},
+    {"apple,m3-mailbox-v2",           abi::kPlatformAppleMbox},
+    {"apple,smc",                     abi::kPlatformAppleSmc},
+    {"apple,t8103-i2c",               abi::kPlatformAppleI2c},
+    {"apple,i2c",                     abi::kPlatformAppleI2c},
+    {"apple,t8103-spi",               abi::kPlatformAppleSpi},
+    {"apple,spi",                     abi::kPlatformAppleSpi},
+    {"apple,t8103-dwc3",              abi::kPlatformAppleDwc3},
+    {"snps,dwc3",                     abi::kPlatformAppleDwc3},
+    {"apple,t8103-mca",               abi::kPlatformAppleMca},
+    {"apple,mca",                     abi::kPlatformAppleMca},
+    {"apple,t8103-admac",             abi::kPlatformAppleAdmac},
+    {"apple,admac",                   abi::kPlatformAppleAdmac},
+    {"apple,dcp",                     abi::kPlatformAppleDcp},
+    {"apple,agx-t8103",               abi::kPlatformAppleAgx},
+    {"apple,agx-t6000",               abi::kPlatformAppleAgx},
+    {"apple,agx-t6001",               abi::kPlatformAppleAgx},
+    {"apple,agx-t6002",               abi::kPlatformAppleAgx},
+    {"apple,agx-t8112",               abi::kPlatformAppleAgx},
+    {"apple,agx-t6020",               abi::kPlatformAppleAgx},
+    {"apple,agx-t6021",               abi::kPlatformAppleAgx},
+    {"apple,agx-t6022",               abi::kPlatformAppleAgx},
+    {"apple,t8110-dart",              abi::kPlatformAppleDart},
+    {"apple,t6000-dart",              abi::kPlatformAppleDart},
+    {"apple,t8103-dart",              abi::kPlatformAppleDart},
+    {"apple,pmgr",                    abi::kPlatformApplePmgr},
 };
 
 // Match in Devicetree `compatible` list order (most-specific first), optionally returning the matched string.

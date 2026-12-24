@@ -302,6 +302,8 @@ NicDev* probe_atl1c_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_ath9k_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 bool    intel_wifi_claims(uint16_t vendor_id, uint16_t device_id);
 NicDev* probe_intel_wifi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+bool    brcmfmac_pci_claims(uint16_t vendor_id, uint16_t device_id);
+NicDev* probe_brcmfmac_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_orinoco_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_airport_macio(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_orinoco_pcmcia(abi::IoRing& ring, const abi::PciDevInfo& bridge);

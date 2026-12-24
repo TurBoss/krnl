@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/modinfo.h"
+#include "common/pci_client.h"
 #include "pnv_profile.h"
 #include "srv_internal.h"
 #include "drivers/common/tnl.h"
@@ -17,6 +18,15 @@ KRNL_MATCH_DT("brcm,bcm2711-vc5");
 KRNL_MATCH_DT("sunxi-de2");
 KRNL_MATCH_DT("rk-vop");
 KRNL_MATCH_DT("bcm-vc4-disp");
+KRNL_MATCH_DT("apple,dcp");
+KRNL_MATCH_DT("apple,agx-t8103");
+KRNL_MATCH_DT("apple,agx-t6000");
+KRNL_MATCH_DT("apple,agx-t6001");
+KRNL_MATCH_DT("apple,agx-t6002");
+KRNL_MATCH_DT("apple,agx-t8112");
+KRNL_MATCH_DT("apple,agx-t6020");
+KRNL_MATCH_DT("apple,agx-t6021");
+KRNL_MATCH_DT("apple,agx-t6022");
 namespace fb::i915 {
 bool pineview_options(FbDev*, bool, bool, bool);
 extern bool pnv_upload;
@@ -545,7 +555,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::init_heap(&ring); // drivers allocate dynamic state during probe
     i2c::clock_init(ring);  // calibrated delays for DDC bit-banging
 
-    fb::FbDev* dev = fb::probe_fb(ring);
+    fb::FbDev* dev = nullptr;
+    if (auto* dcp_probe = &fb::probe_apple_dcp) {
+        abi::PlatformDevInfo dcp_dev{};
+        if (usr::find_platform_dev(ring, abi::kPlatformAppleDcp, dcp_dev)) {
+            dev = dcp_probe(ring, dcp_dev);
+        }
+    }
+    if (!dev) dev = fb::probe_fb(ring);
+    if (auto* agx_probe = &fb::probe_apple_agx) {
+        abi::PlatformDevInfo agx_dev{};
+        if (usr::find_platform_dev(ring, abi::kPlatformAppleAgx, agx_dev)) {
+            fb::FbDev* agx_fb = agx_probe(ring, agx_dev, dev);
+            if (!dev && agx_fb) dev = agx_fb;
+        }
+    }
     if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give, dev->mode_missing = gpusrv::mode_missing;
     if (dev) g_tile_scanout = dev->tile_scanout;
     if (dev && (!dev->depth() || gpu::fmt2d(dev->fmt).bpp != dev->bpp) && !dev->set_depth(dev->bpp)) dev = nullptr;

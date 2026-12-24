@@ -81,6 +81,19 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformMagicst2Kbd = 73,  // Samsung MAGIC Station II i8042: data at +0, status and command at +8, keyboard port only
     kPlatformMagicst2Dma = 74,  // Samsung MAGIC Station II 82380 DMA registers and DMA buffer SRAM: compat names the part
     kPlatformMagicst2Fdc = 75,  // Samsung MAGIC Station II Intel 82077 floppy disk controller: register n at 8 * n
+    kPlatformAppleAns = 76,     // Apple Silicon ANS2 NVMe storage controller (apple,nvme-ans2)
+    kPlatformAppleSart = 77,    // Apple Silicon SART DMA address range translator (apple,t6000-sart / t8112-sart)
+    kPlatformAppleMbox = 78,    // Apple Silicon ASC/M3 RTKit mailbox (apple,asc-mailbox-v4 / m3-mailbox-v2)
+    kPlatformAppleSmc = 79,     // Apple Silicon MacSMC system management controller (apple,smc)
+    kPlatformAppleI2c = 80,     // Apple Silicon PASemi-derived I2C master (apple,t8103-i2c / apple,i2c)
+    kPlatformAppleSpi = 81,     // Apple Silicon SPI master (apple,t8103-spi / apple,spi)
+    kPlatformAppleDwc3 = 82,    // Apple Silicon / Synopsys DWC3 USB 3.x xHCI controller (apple,t8103-dwc3 / snps,dwc3)
+    kPlatformAppleMca = 83,     // Apple Silicon Multi-Channel Audio controller (apple,t8103-mca / apple,mca)
+    kPlatformAppleAdmac = 84,   // Apple Silicon Audio DMA controller (apple,t8103-admac / apple,admac)
+    kPlatformAppleDcp = 85,     // Apple Silicon Display Coprocessor (apple,dcp)
+    kPlatformAppleAgx = 86,     // Apple Silicon AGX G13/G14 GPU (apple,agx-*)
+    kPlatformAppleDart = 87,    // Apple Silicon DART IOMMU (apple,t8103-dart / t6000-dart / t8110-dart)
+    kPlatformApplePmgr = 88,    // Apple Silicon PMGR power-domain controller (apple,pmgr)
 };
 
 struct PlatformDevInfo {

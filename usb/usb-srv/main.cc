@@ -12,9 +12,11 @@
 KRNL_MOD_NAME("usb-srv");
 KRNL_MOD_ROLE("usb");
 KRNL_MATCH_PCI_CLASS("0c:03");
+KRNL_MATCH_DT("apple,t8103-dwc3");
 KRNL_MATCH_DT("brcm,bcm2835-usb");
 KRNL_MATCH_DT("generic-ehci");
 KRNL_MATCH_DT("generic-ohci");
+KRNL_MATCH_DT("snps,dwc3");
 KRNL_MATCH_DT("usb-dwc2");
 KRNL_MATCH_DT("usb-ehci");
 KRNL_MATCH_DT("usb-ohci");
@@ -756,6 +758,34 @@ void device_pipes_gone(Device* d) {
     }
 }
 
+void probe_dwc3_hosts() {
+    bool added = false;
+    usr::for_each_platform_dev(g_ring, [&](uint32_t, const abi::PlatformDevInfo& info) {
+        UsbHcd* hcd = probe_dwc3_mmio(g_ring, info);
+        if (!hcd) return true;
+        Host* h = usr::make<Host>();
+        if (!h || !h->connected.resize(hcd->num_ports)) {
+            hcd->stop(hcd);
+            usr::destroy(h);
+            return true;
+        }
+        for (uint8_t& c : h->connected) c = 0u;
+        h->hcd = hcd;
+        if (hcd->irq_enable && info.irq) (void)hcd->irq_enable(hcd, info.irq);
+        Host** end = &g_hosts;
+        while (*end) {
+            h->number = (*end)->number + 1u;
+            end = &(*end)->next;
+        }
+        *end = h;
+        usr::KlogLine(g_ring).s("usb ").u(h->number).s(": ").s(hcd->name).s(" at platform DWC3")
+            .s(", ports ").u(hcd->num_ports).s(hcd->irq_id ? ", irq " : ", polled, irq ").u(info.irq);
+        added = true;
+        return true;
+    }, abi::kPlatformAppleDwc3);
+    if (added) usb_sleep_ms(g_ring, 100u);
+}
+
 } // namespace usb
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
@@ -767,6 +797,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     if (g_time_fd >= 0) {
         usb_wait_hook = wait_hook;
         hosts_init(static_cast<uint32_t>(task_id));
+        probe_dwc3_hosts();
         hosts_check(); // clients find the devices that were there at boot
         static constexpr char kBusPath[] = "/dev/bus/usb";
         if (usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPath), sizeof(kPath) - 1,

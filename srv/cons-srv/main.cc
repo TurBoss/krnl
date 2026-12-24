@@ -244,6 +244,16 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = n
             pull();
         }
         if (lsr != 0xFFFFFFFFu) *reinterpret_cast<volatile uint32_t*>(base + 0x00) = static_cast<uint32_t>(static_cast<uint8_t>(c));
+    } else if (dev.kind == abi::kConsoleAppleS5lMmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return;
+        uint32_t ufstat = 0;
+        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
+            ufstat = *reinterpret_cast<volatile uint32_t*>(base + 0x18);
+            if ((ufstat & (1u << 9)) == 0 || ufstat == 0xFFFFFFFFu) break; // TX FIFO not full
+            pull();
+        }
+        if (ufstat != 0xFFFFFFFFu) *reinterpret_cast<volatile uint32_t*>(base + 0x20) = static_cast<uint32_t>(static_cast<uint8_t>(c));
     }
 #if defined(__i386__) || defined(__x86_64__)
     else if (dev.kind == abi::kConsoleCom1Io) {
@@ -357,6 +367,16 @@ bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
             *out = static_cast<char>(rbr & 0xFFu);
             return true;
         }
+    } else if (dev.kind == abi::kConsoleAppleS5lMmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return false;
+        const uint32_t utr = *reinterpret_cast<volatile uint32_t*>(base + 0x10);
+        const uint32_t ufs = *reinterpret_cast<volatile uint32_t*>(base + 0x18);
+        if (utr != 0xFFFFFFFFu && ((utr & 1u) != 0 || (ufs & 0x10Fu) != 0)) {
+            *out = static_cast<char>(*reinterpret_cast<volatile uint32_t*>(base + 0x24) & 0xFFu);
+            *reinterpret_cast<volatile uint32_t*>(base + 0x10) = (1u << 4) | (1u << 9); // ack RX / RX timeout
+            return true;
+        }
     }
 #if defined(__i386__) || defined(__x86_64__)
     else if (dev.kind == abi::kConsoleCom1Io) {
@@ -405,6 +425,12 @@ void hw_enable_rx_irq(const abi::ConsoleDevInfo& dev) {
         if (base == 0) return;
         *reinterpret_cast<volatile uint32_t*>(base + 0x08) = 0x81u; // FCR: FIFO on, trigger 8
         *reinterpret_cast<volatile uint32_t*>(base + 0x04) = 0x01u; // IER: ERBFI
+    } else if (dev.kind == abi::kConsoleAppleS5lMmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return;
+        const uint32_t ucon = *reinterpret_cast<volatile uint32_t*>(base + 0x04);
+        *reinterpret_cast<volatile uint32_t*>(base + 0x04) = ucon | (1u << 9) | (1u << 12) | (1u << 13);
+        *reinterpret_cast<volatile uint32_t*>(base + 0x10) = (1u << 4) | (1u << 9);
     }
 #if defined(__i386__) || defined(__x86_64__)
     else if (dev.kind == abi::kConsoleCom1Io) {
