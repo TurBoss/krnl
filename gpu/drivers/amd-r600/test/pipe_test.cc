@@ -1598,7 +1598,13 @@ void case_formats() {
                             PipeFmt::kR8G8B8A8Srgb, PipeFmt::kB8G8R8A8Srgb}) {
         g_where = base + ", target format " + std::to_string(static_cast<uint32_t>(f));
         Prog pr;
-        if (!program(pr, kVsColor, "#version 130\nin vec4 v; out vec4 c;\nvoid main() { c = v * 2.5 - vec4(0.5, 0.25, 0.0, 0.0); }\n")) return;
+        // half and smaller floats: sources exact at the 12 mantissa bits the CB blends without BLEND_FLOAT32, alpha
+        // at most 1 so that ties the CB rounds by half (ROUND_MODE) and the software to even do not grow over layers
+        const bool f16 = f == PipeFmt::kR16G16Float || f == PipeFmt::kR11G11B10Float;
+        if (!program(pr, kVsColor, f16 ? "#version 130\nin vec4 v; out vec4 c;\n"
+                                         "void main() { c = floor(vec4(v.xyz * 2.5 - vec3(0.5, 0.25, 0.0), v.w) * 64.0) / 64.0; }\n"
+                                       : "#version 130\nin vec4 v; out vec4 c;\nvoid main() { c = v * 2.5 - vec4(0.5, 0.25, 0.0, 0.0); }\n"))
+            return;
         Scene sc;
         sc.prog = &pr;
         sc.color(0, f);
