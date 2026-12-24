@@ -49,6 +49,7 @@ struct CgOptions {
     uint32_t uniform_inputs = 0; // vertex shader: inputs (bit per Module input) read from uniforms, not fetched
     bool front_ccw = false;  // fragment shader: front faces are counter-clockwise
     bool two_side = false;   // fragment shader: colour inputs take varyings of the back colours on back faces
+    float psize_max = 0.0f;  // vertex shader: point size clamped to [1, psize_max], 0: not
 };
 
 // nullptr when done, else why the module does not compile for these cores

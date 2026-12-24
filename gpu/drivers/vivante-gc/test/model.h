@@ -28,6 +28,7 @@ struct Core3d {
     bool pipe_addr = true;         // PE_PIPE_COLOR/DEPTH_ADDR (HALTI0 and later), else PE_COLOR/DEPTH_ADDR
     uint32_t ps_units = 8, vs_units = 4, vs_unit_base = 8; // TE units of the stages
     bool npot = true, dxt = false, tex_halign = false, super_tex = false; // NON_POWER_OF_TWO, DXT, TEXTURE_HALIGN, SUPERTILED_TEXTURE
+    bool wide_line = false, line_loop = false; // WIDE_LINE without WIDELINE_TRIANGLE_EMU, LINE_LOOP
 };
 namespace m3 {
 // Registers of a TE unit (M state_3d.xml TE_SAMPLER / NTE_SAMPLER)
@@ -38,6 +39,7 @@ struct TeRegs {
 struct Vert {
     float pos[4] = {};    // clip position
     float var[16][4] = {}; // varyings
+    float psize = 1.0f;    // VS point size output, with PA_CONFIG POINT_SIZE_ENABLE
 };
 } // namespace m3
 
@@ -315,7 +317,7 @@ struct Gpu {
 
     // 3D pipe (model3d.h)
     Core3d core;
-    uint32_t draws = 0, triangles = 0, fragments = 0;
+    uint32_t draws = 0, triangles = 0, lines = 0, points = 0, fragments = 0;
     struct Frag {
         int32_t x = 0, y = 0;
         float x_c = 0, y_c = 0, z = 0;
@@ -335,6 +337,15 @@ struct Gpu {
     uint64_t texels = 0;
     void triangle(const m3::Vert& a, const m3::Vert& b, const m3::Vert& c, const m3::Vert& prov);
     void setup(const m3::Vert& a, const m3::Vert& b, const m3::Vert& c, const m3::Vert& prov);
+    void line(const m3::Vert& a, const m3::Vert& b, const m3::Vert& prov);
+    void point(const m3::Vert& v);
+    enum class Kind : uint8_t { kTri, kLine, kPoint };
+    // Edge functions on 1/16 pixel positions; lines and points are not culled and count as front (CW) faces
+    void raster(const m3::Vert* const* v, const int64_t* X, const int64_t* Y, const float* wz, const float* iw,
+                const m3::Vert& prov, Kind kind, int64_t sx = 0, int64_t sy = 0);
+    bool window(const m3::Vert& v, float& wx, float& wy, float& wz, float& iw) const;
+    float pt_x = 0, pt_y = 0, pt_size = 0; // the point being drawn, for POINTCOORD varying components
+    Kind kind = Kind::kTri;
     void quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const float* iw, const m3::Vert& prov, bool cw);
     void pe(const Frag& f, const float* col, bool cw, bool sat);
     std::vector<uint32_t> ps_code, ps_uni;

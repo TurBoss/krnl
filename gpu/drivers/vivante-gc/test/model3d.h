@@ -277,7 +277,14 @@ inline void Gpu::draw(uint64_t pc, bool indexed) {
     const uint32_t prim = vrd32(pc + 4) & 0xffu, start = vrd32(pc + 8), count = vrd32(pc + 12);
     const uint32_t offset = indexed ? vrd32(pc + 16) : 0;
     if (st(0x3800) != 0) return error("draw with the 2D pipe selected");
-    if (prim < 4 || prim > 6) return error("primitive type " + std::to_string(prim) + " is not modelled");
+    if (prim < 1 || prim > 7) return error("primitive type " + std::to_string(prim) + " is not modelled");
+    if (prim == 7 && !core.line_loop) return error("line loop without LINE_LOOP");
+    const bool psz = st(0x0a34) & 4u;
+    if ((st(0x0a34) & 0x400000u) && !core.wide_line) return error("PA_CONFIG WIDE_LINE without the feature");
+    const bool lineprim = prim == 2 || prim == 3 || prim == 7;
+    if (lineprim && m3::f32(st(0x0a18)) != 0.5f && !(st(0x0a34) & 0x400000u)) return error("line width without WIDE_LINE");
+    if (lineprim && (st(0x0a34) & 0x400000u) && (st(0x0a38) != st(0x0a18) || st(0x0a3c) != st(0x0a18)))
+        return error("PA_WIDE_LINE_WIDTH0/1 other than PA_LINE_WIDTH");
     const uint32_t ictl = st(0x0648), isz = (ictl & 3u) == 0 ? 1 : (ictl & 3u) == 1 ? 2 : 4;
     const bool restart = indexed && (ictl & 0x100u);
     const uint32_t restart_index = st(0x0674);
@@ -290,7 +297,7 @@ inline void Gpu::draw(uint64_t pc, bool indexed) {
     if (!errors.empty()) return;
     const uint32_t nin = st(0x0808) & 0x1fu, nout = st(0x0804) & 0xffu;
     const uint32_t nvar = st(0x0a30) >> 8 & 0xffu;
-    if (!nout || nvar + 1 > nout || nvar > 16) return error("VS outputs and PA attributes do not match");
+    if (!nout || nvar + 1 + psz != nout || nvar > 16) return error("VS outputs and PA attributes do not match");
     auto out_reg = [&](uint32_t i) { return st(0x0810 + 4 * (i / 4)) >> (8 * (i % 4)) & 0xffu; };
     auto in_reg = [&](uint32_t i) { return st(0x0820 + 4 * (i / 4)) >> (8 * (i % 4)) & 0xffu; };
     std::map<uint32_t, m3::Vert> cache;
@@ -317,6 +324,7 @@ inline void Gpu::draw(uint64_t pc, bool indexed) {
                 for (uint32_t c = 0; c < 4; ++c) v.pos[c] = m3::f32(vs.reg(out_reg(0), c, l));
                 for (uint32_t i = 0; i < nvar; ++i)
                     for (uint32_t c = 0; c < 4; ++c) v.var[i][c] = m3::f32(vs.reg(out_reg(i + 1), c, l));
+                if (psz) v.psize = m3::f32(vs.reg(out_reg(nvar + 1), 0, l));
                 cache[ids[at + l]] = v;
             }
         }
@@ -346,7 +354,16 @@ inline void Gpu::draw(uint64_t pc, bool indexed) {
     for (uint32_t i = 0; i <= count; ++i) {
         if (i < count && idx[i] != ~0u) continue;
         const uint32_t n = i - run_start;
-        for (uint32_t k = 0; n >= 3 && k + 2 < n; ++k) {
+        const uint32_t* rr = idx.data() + run_start;
+        for (uint32_t k = 0; prim == 1 && k < n; ++k) point(cache[rr[k]]);
+        for (uint32_t k = 0; prim >= 2 && prim <= 3 && k + 1 < n; k += prim == 2 ? 2 : 1)
+            line(cache[rr[k]], cache[rr[k + 1]], cache[last ? rr[k + 1] : rr[k]]);
+        for (uint32_t k = 0; prim == 7 && n >= 2 && k < n; ++k) {
+            const uint32_t a = rr[k], b = rr[(k + 1) % n];
+            line(cache[a], cache[b], cache[last ? b : a]);
+        }
+        if (errors.size() > 4) return;
+        for (uint32_t k = 0; prim >= 4 && prim <= 6 && n >= 3 && k + 2 < n; ++k) {
             uint32_t a, b, c, p;
             const uint32_t* r = idx.data() + run_start;
             if (prim == 4) {
@@ -401,24 +418,119 @@ inline void Gpu::triangle(const m3::Vert& a, const m3::Vert& b, const m3::Vert& 
     for (size_t i = 1; i + 1 < poly.size(); ++i) setup(poly[0], poly[i], poly[i + 1], prov);
 }
 
-// Viewport, cull and the edge functions of one triangle with the top-left fill rule at pixel centres
+inline bool Gpu::window(const m3::Vert& v, float& wx, float& wy, float& wz, float& iw) const {
+    iw = 1.0f / v.pos[3];
+    wx = v.pos[0] * iw * m3::fixp(st(0x0a00)) + m3::fixp(st(0x0a0c));
+    wy = v.pos[1] * iw * m3::fixp(st(0x0a04)) + m3::fixp(st(0x0a10));
+    wz = v.pos[2] * iw * m3::f32(st(0x0a08)) + m3::f32(st(0x0a14));
+    return true;
+}
+
+inline int64_t snap(float w) { return std::llround(static_cast<double>(w) * m3::kSub); }
+
+// Viewport transform of one triangle, then its edge functions
 inline void Gpu::setup(const m3::Vert& a, const m3::Vert& b, const m3::Vert& c, const m3::Vert& prov) {
     const m3::Vert* v[3] = {&a, &b, &c};
     float wx[3], wy[3], wz[3], iw[3];
     int64_t X[3], Y[3];
-    for (uint32_t i = 0; i < 3; ++i) {
-        iw[i] = 1.0f / v[i]->pos[3];
-        wx[i] = v[i]->pos[0] * iw[i] * m3::fixp(st(0x0a00)) + m3::fixp(st(0x0a0c));
-        wy[i] = v[i]->pos[1] * iw[i] * m3::fixp(st(0x0a04)) + m3::fixp(st(0x0a10));
-        wz[i] = v[i]->pos[2] * iw[i] * m3::f32(st(0x0a08)) + m3::f32(st(0x0a14));
-        X[i] = std::llround(static_cast<double>(wx[i]) * m3::kSub), Y[i] = std::llround(static_cast<double>(wy[i]) * m3::kSub);
+    for (uint32_t i = 0; i < 3; ++i) window(*v[i], wx[i], wy[i], wz[i], iw[i]), X[i] = snap(wx[i]), Y[i] = snap(wy[i]);
+    raster(v, X, Y, wz, iw, prov, Kind::kTri);
+}
+
+// Lines clipped to the view volume, then a parallelogram (GL non-strict lines, UNVERIFIED for the PA): the
+// width of PA_LINE_WIDTH * 2 across the minor axis, both ends 1/256 pixel back along the major axis (diamond exit)
+inline void Gpu::line(const m3::Vert& a0, const m3::Vert& b0, const m3::Vert& prov) {
+    ++lines;
+    m3::Vert a = a0, b = b0;
+    const float wlim = m3::f32(st(0x0a2c));
+    float t0 = 0.0f, t1 = 1.0f;
+    for (uint32_t plane = 0; plane < 7; ++plane) {
+        auto dist = [&](const m3::Vert& v) {
+            const float* p = v.pos;
+            switch (plane) {
+            case 0: return p[3] + p[0];
+            case 1: return p[3] - p[0];
+            case 2: return p[3] + p[1];
+            case 3: return p[3] - p[1];
+            case 4: return p[2];
+            case 5: return p[3] - p[2];
+            default: return p[3] - wlim;
+            }
+        };
+        const float da = dist(a0), db = dist(b0);
+        if (da < 0 && db < 0) return;
+        if (da < 0) t0 = std::max(t0, da / (da - db));
+        if (db < 0) t1 = std::min(t1, da / (da - db));
     }
+    if (t0 > t1) return;
+    auto lerp = [&](float t, m3::Vert& m) {
+        for (uint32_t k = 0; k < 4; ++k) m.pos[k] = a0.pos[k] + t * (b0.pos[k] - a0.pos[k]);
+        for (uint32_t j = 0; j < 16; ++j)
+            for (uint32_t k = 0; k < 4; ++k) m.var[j][k] = a0.var[j][k] + t * (b0.var[j][k] - a0.var[j][k]);
+    };
+    if (t0 > 0) lerp(t0, a);
+    if (t1 < 1) lerp(t1, b);
+    float wx[2], wy[2], wz[2], iw[2];
+    window(a, wx[0], wy[0], wz[0], iw[0]), window(b, wx[1], wy[1], wz[1], iw[1]);
+    const float dx = wx[1] - wx[0], dy = wy[1] - wy[0];
+    if (dx == 0.0f && dy == 0.0f) return;
+    const float h = m3::f32(st(0x0a18));
+    const bool xmajor = std::fabs(dx) >= std::fabs(dy);
+    const float ox = xmajor ? 0.0f : h, oy = xmajor ? h : 0.0f;
+    const int64_t bx = xmajor ? (dx > 0 ? 1 : -1) : 0, by = xmajor ? 0 : (dy > 0 ? 1 : -1);
+    const uint32_t ends[4] = {0, 1, 1, 0};
+    const float sgn[4] = {-1, -1, 1, 1};
+    int64_t X[4], Y[4];
+    for (uint32_t k = 0; k < 4; ++k)
+        X[k] = snap(wx[ends[k]] + sgn[k] * ox), Y[k] = snap(wy[ends[k]] + sgn[k] * oy);
+    const m3::Vert* e[2] = {&a, &b};
+    constexpr uint32_t kTris[2][3] = {{0, 1, 2}, {0, 2, 3}};
+    for (const auto& t : kTris) {
+        const m3::Vert* v[3];
+        int64_t tx[3], ty[3];
+        float tz[3], tw[3];
+        for (uint32_t k = 0; k < 3; ++k)
+            v[k] = e[ends[t[k]]], tx[k] = X[t[k]], ty[k] = Y[t[k]], tz[k] = wz[ends[t[k]]], tw[k] = iw[ends[t[k]]];
+        raster(v, tx, ty, tz, tw, prov, Kind::kLine, bx, by);
+    }
+}
+
+// Points: dropped when the centre is outside the view volume, else a square of PA_POINT_SIZE * 2 or the VS size
+inline void Gpu::point(const m3::Vert& v) {
+    ++points;
+    const float* p = v.pos;
+    if (!(p[0] >= -p[3] && p[0] <= p[3] && p[1] >= -p[3] && p[1] <= p[3] && p[2] >= 0 && p[2] <= p[3] &&
+          p[3] >= m3::f32(st(0x0a2c))))
+        return;
+    float wx, wy, wz, iw;
+    window(v, wx, wy, wz, iw);
+    const float size = st(0x0a34) & 4u ? v.psize : m3::f32(st(0x0a1c)) * 2.0f, h = size * 0.5f;
+    pt_x = wx, pt_y = wy, pt_size = size;
+    const float cx[4] = {wx - h, wx + h, wx + h, wx - h}, cy[4] = {wy - h, wy - h, wy + h, wy + h};
+    constexpr uint32_t kTris[2][3] = {{0, 1, 2}, {0, 2, 3}};
+    const m3::Vert* vv[3] = {&v, &v, &v};
+    const float tz[3] = {wz, wz, wz}, tw[3] = {iw, iw, iw};
+    for (const auto& t : kTris) {
+        int64_t X[3], Y[3];
+        for (uint32_t k = 0; k < 3; ++k) X[k] = snap(cx[t[k]]), Y[k] = snap(cy[t[k]]);
+        raster(vv, X, Y, tz, tw, v, Kind::kPoint);
+    }
+}
+
+// Cull and the edge functions of one triangle with the top-left fill rule at pixel centres
+inline void Gpu::raster(const m3::Vert* const* vin, const int64_t* Xin, const int64_t* Yin, const float* wzin,
+                        const float* iwin, const m3::Vert& prov, Kind k, int64_t sx, int64_t sy) {
+    const m3::Vert* v[3] = {vin[0], vin[1], vin[2]};
+    int64_t X[3] = {Xin[0], Xin[1], Xin[2]}, Y[3] = {Yin[0], Yin[1], Yin[2]};
+    float wz[3] = {wzin[0], wzin[1], wzin[2]}, iw[3] = {iwin[0], iwin[1], iwin[2]};
+    kind = k;
     int64_t area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
     if (!area) return;
-    // Positive area is clockwise with y down (UNVERIFIED which orientation the PA calls CW)
+    // Positive area is clockwise with y down (UNVERIFIED which orientation the PA calls CW). Whether the PA culls
+    // the triangles of points and lines is not known: it does here, so the driver turns culling off for them.
     const uint32_t cull = st(0x0a34) >> 8 & 3u;
-    const bool cw = area > 0;
-    if ((cull == 1 && cw) || (cull == 2 && !cw)) return;
+    const bool cw = k != Kind::kTri || area > 0;
+    if ((cull == 1 && area > 0) || (cull == 2 && area < 0)) return;
     if ((st(0x0a34) >> 12 & 3u) != 2) return error("PA fill mode other than solid is not modelled");
     if (area < 0) std::swap(v[1], v[2]), std::swap(X[1], X[2]), std::swap(Y[1], Y[2]), std::swap(wz[1], wz[2]),
                   std::swap(iw[1], iw[2]), area = -area;
@@ -455,7 +567,19 @@ inline void Gpu::setup(const m3::Vert& a, const m3::Vert& b, const m3::Vert& c, 
                 const int64_t cx = px * m3::kSub + (half ? m3::kSub / 2 : 0), cy = py * m3::kSub + (half ? m3::kSub / 2 : 0);
                 bool i0, i1, i2;
                 const int64_t e0 = edge(1, 2, cx, cy, i0), e1 = edge(2, 0, cx, cy, i1), e2 = edge(0, 1, cx, cy, i2);
-                const double l0 = static_cast<double>(e0) / area, l1 = static_cast<double>(e1) / area, l2 = static_cast<double>(e2) / area;
+                double l0 = static_cast<double>(e0) / area, l1 = static_cast<double>(e1) / area, l2 = static_cast<double>(e2) / area;
+                if (sx || sy) {
+                    // Lines: coverage and interpolation with the ends 1/256 pixel back (UNVERIFIED for the PA)
+                    auto ef = [&](uint32_t i, uint32_t j, bool& in) {
+                        const double px = cx + sx / 16.0, py = cy + sy / 16.0;
+                        const int64_t dx = X[j] - X[i], dy = Y[j] - Y[i];
+                        const double e = static_cast<double>(dx) * (py - static_cast<double>(Y[i])) -
+                                         static_cast<double>(dy) * (px - static_cast<double>(X[i]));
+                        in = e > 0 || (e == 0 && (dy < 0 || (dy == 0 && dx > 0)));
+                        return e / static_cast<double>(area);
+                    };
+                    l0 = ef(1, 2, i0), l1 = ef(2, 0, i1), l2 = ef(0, 1, i2);
+                }
                 f[l].bary[0] = l0, f[l].bary[1] = l1, f[l].bary[2] = l2;
                 f[l].zd = l0 * wz[0] + l1 * wz[1] + l2 * wz[2] + bias, f[l].z = static_cast<float>(f[l].zd);
                 f[l].x_c = static_cast<float>(cx) / m3::kSub, f[l].y_c = static_cast<float>(cy) / m3::kSub;
@@ -486,9 +610,13 @@ inline void Gpu::quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const f
     if ((st(0x381c) & 0xffu) != ((total + 1) & ~1u)) return error("GL_VARYING_TOTAL_COMPONENTS");
     // GL_VARYING_COMPONENT_USE: 2 bits per component, 16 per word at 0x3828, 0x382c, 0x3838, 0x3854; 0 is unused
     constexpr uint32_t kUse[4] = {0x3828, 0x382c, 0x3838, 0x3854};
-    for (uint32_t i = 0; i < 64; ++i)
-        if (((st(kUse[i / 16]) >> (2 * (i % 16)) & 3u) != 0) != (i < total))
-            return error("use of varying component " + std::to_string(i) + " against the total");
+    uint32_t use[64] = {};
+    for (uint32_t i = 0; i < 64; ++i) {
+        use[i] = st(kUse[i / 16]) >> (2 * (i % 16)) & 3u;
+        if ((use[i] != 0) != (i < total)) return error("use of varying component " + std::to_string(i) + " against the total");
+        if (use[i] >= 2 && (kind != Kind::kPoint || !(st(0x0a34) & 0x10u)))
+            return error("point coordinate without a point sprite");
+    }
     if (nvar && ((st(0x0e00) & 2u) != 0) != (ncomp[nvar - 1] <= 2)) return error("RA_CONTROL LAST_VARYING_2X");
     const bool flat_model = (st(0x0a34) >> 16 & 3u) == 0;
     gcsim::Machine ps;
@@ -502,11 +630,15 @@ inline void Gpu::quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const f
         for (uint32_t c = 0; c < 4; ++c) ps.reg(0, c, l) = m3::u32(pos[c]);
         // The front face in internal register 0: 1.0 for clockwise triangles (as the PA culls them), else 0.0
         for (uint32_t c = 0; c < 4; ++c) ps.internal[c][l] = m3::u32(cw ? 1.0f : 0.0f);
-        for (uint32_t i = 0; i < nvar; ++i) {
+        for (uint32_t i = 0, at = 0; i < nvar; at += ncomp[i++]) {
             const bool flat = flat_model && !(st(0x0a40 + 4 * i) & 1u);
             for (uint32_t c = 0; c < 4; ++c) {
                 float val = 0.0f;
-                if (c < ncomp[i]) {
+                // POINTCOORD_X / _Y: the sample position in the point square, from its top left
+                if (c < ncomp[i] && use[at + c] >= 2) {
+                    const float o = use[at + c] == 2 ? f[l].x_c - (pt_x - pt_size * 0.5f) : f[l].y_c - (pt_y - pt_size * 0.5f);
+                    val = o / pt_size;
+                } else if (c < ncomp[i]) {
                     if (flat) val = prov.var[i][c];
                     else val = static_cast<float>((b[0] * iw[0] * v[0]->var[i][c] + b[1] * iw[1] * v[1]->var[i][c] +
                                                    b[2] * iw[2] * v[2]->var[i][c]) / w);

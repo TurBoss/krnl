@@ -29,7 +29,8 @@ struct Shaders {
 // VS: position and colour from attributes 0 and 1; FS: the colour, times a uniform when `scale`. Face 1: the colour
 // is a front colour, the back colour its .zxyw, for two-sided colour; face 2: halved on back faces (FrontFace).
 // Extra: more varyings, the colour scaled by (k + 1) / (extra + 1), summed into the output with weight 1 / (2 extra).
-void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0) {
+// Psize: the VS writes a point size of the position's w times it; sprite: the FS takes .xy from the point coordinate.
+void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0, float psize = 0.0f, bool sprite = false) {
     S::Module &vs = s.vs, &fs = s.fs;
     vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment;
     const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1);
@@ -37,6 +38,8 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0)
     vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kPosition)), S::isrc(a0));
     vs.emit(S::Op::kMov, S::odst(vs.output(sem, 0)), S::isrc(a1));
     if (face == 1) vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kBackColor, 0)), S::isrc(a1, S::swz(2, 0, 1, 3)));
+    if (psize > 0.0f)
+        vs.emit(S::Op::kMul, S::odst(vs.output(S::Sem::kPointSize), 0x1), S::isrc(a0, S::swz(3, 3, 3, 3)), S::msrc(vs.imm_f(psize, psize, psize, psize)));
     const uint32_t c = fs.input(sem, 0, flat ? S::Interp::kFlat : S::Interp::kSmooth);
     const uint32_t o = fs.output(S::Sem::kColor, 0);
     if (extra) {
@@ -49,6 +52,9 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0)
             fs.emit(S::Op::kMad, S::rdst(t), S::isrc(in), S::msrc(fs.imm_f(w, w, w, w)), S::rsrc(t));
         }
         fs.emit(S::Op::kMov, S::odst(o), S::rsrc(t));
+    } else if (sprite) {
+        fs.emit(S::Op::kMov, S::odst(o), S::isrc(c));
+        fs.emit(S::Op::kMov, S::odst(o, 0x3), S::isrc(fs.input(S::Sem::kPointCoord)));
     } else if (face == 2) {
         const uint32_t ff = fs.input(S::Sem::kFrontFace), t = fs.temp();
         fs.emit(S::Op::kMul, S::rdst(t), S::isrc(c), S::msrc(fs.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
@@ -64,7 +70,7 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0)
 }
 
 struct Stats {
-    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0;
+    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0;
 };
 
 // Textured scenes: both filter in float, the 8-bit rounding of a result differs by 1 at most. Coordinates are
@@ -77,6 +83,30 @@ constexpr uint32_t kTexAllowed = 2;
 // so the depth tie of the second pass is decided by rounding
 bool repeats(const std::vector<uint16_t>& idx, abi::PipePrim prim, uint16_t restart) {
     std::vector<uint64_t> seen;
+    // Lines: a segment twice, possibly reversed, ends at other places and in other depth planes
+    if (prim == abi::PipePrim::kLines || prim == abi::PipePrim::kLineStrip || prim == abi::PipePrim::kLineLoop) {
+        std::vector<uint16_t> run;
+        auto segs = [&]() {
+            const size_t n = run.size();
+            for (size_t k = 0; k + 1 < n || (prim == abi::PipePrim::kLineLoop && n >= 2 && k < n); k += prim == abi::PipePrim::kLines ? 2 : 1) {
+                if (prim == abi::PipePrim::kLines && k + 1 >= n) break;
+                const uint16_t a = run[k], b = run[(k + 1) % n];
+                const uint64_t key = uint64_t{std::min(a, b)} << 16 | std::max(a, b);
+                if (std::find(seen.begin(), seen.end(), key) != seen.end()) return true;
+                seen.push_back(key);
+            }
+            return false;
+        };
+        for (const uint16_t i : idx) {
+            if (i != restart) {
+                run.push_back(i);
+                continue;
+            }
+            if (segs()) return true;
+            run.clear();
+        }
+        return segs();
+    }
     uint32_t n = 0, a = 0, b = 0;
     for (const uint16_t i : idx) {
         if (i == restart) {
@@ -127,6 +157,13 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     std::vector<uint8_t> ref(kDisplayBytes, 0);
     P::State rs;
 
+    // Some scenes draw points or lines
+    const uint32_t pk = rnd(10);
+    const abi::PipePrim prim = pk == 0 ? abi::PipePrim::kPoints : pk == 1 ? abi::PipePrim::kLines : pk == 2 ? abi::PipePrim::kLineStrip
+                               : pk == 3 ? (chip.line_loop ? abi::PipePrim::kLineLoop : abi::PipePrim::kLineStrip)
+                               : static_cast<abi::PipePrim>(static_cast<uint32_t>(abi::PipePrim::kTriangles) + rnd(3));
+    const bool tri = pk > 3;
+
     // Raster, depth, stencil and blend state
     st.rs.flags = (rnd(2) ? abi::kPipeRsFrontCcw : 0u) | (rnd(4) == 0 ? abi::kPipeRsFlatFirst : 0u) |
                   (rnd(4) == 0 ? abi::kPipeRsClipHalfZ : 0u);
@@ -151,6 +188,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
                 s->ref = static_cast<uint8_t>(rng()), s->mask = rnd(2) ? 0xff : static_cast<uint8_t>(rng());
                 s->writemask = rnd(2) ? 0xff : static_cast<uint8_t>(rng());
             }
+            if (!tri) st.ds.back = st.ds.front;
         }
     }
     P::Blend& b = st.blend[0];
@@ -168,11 +206,18 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     // Shaders
     Shaders sh;
     const bool flat = rnd(4) == 0, scale = rnd(3) == 0;
-    const uint32_t face = rnd(5) == 0 ? 1 + rnd(2) : 0;
+    const uint32_t face = tri && rnd(5) == 0 ? 1 + rnd(2) : 0;
     if (face == 1) st.rs.flags |= abi::kPipeRsTwoSide;
     // Some scenes use all varyings of the core
     const uint32_t extra = !face && rnd(6) == 0 ? r.d.id.varyings_count - 1 - rnd(3) : 0;
-    build(sh, flat, scale, face, extra);
+    // Point and line sizes keep the corners on the 1/16 grid; widths round to whole pixels
+    st.rs.point_size = static_cast<float>(8 + rnd(40)) / 8.0f;
+    st.rs.line_width = chip.wide_line && !chip.wideline_emu && rnd(2) ? static_cast<float>(8 + rnd(40)) / 8.0f : 1.0f;
+    const float psize = prim == abi::PipePrim::kPoints && rnd(2) ? static_cast<float>(8 + rnd(24)) / 8.0f : 0.0f;
+    if (psize > 0.0f) st.rs.flags |= abi::kPipeRsProgPointSize;
+    const bool sprite = prim == abi::PipePrim::kPoints && !extra && rnd(2);
+    build(sh, flat, scale, face, extra, psize, sprite);
+    stats.points += prim == abi::PipePrim::kPoints, stats.lines += !tri && prim != abi::PipePrim::kPoints;
     stats.many_varyings += extra > 7;
     stats.faced += face != 0;
     const float k[4] = {unit(), unit(), unit(), unit()};
@@ -233,14 +278,18 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         std::memcpy(&st.attrib_value[1][c], &x, 4);
     }
     P::Draw dr;
-    dr.prim = static_cast<abi::PipePrim>(static_cast<uint32_t>(abi::PipePrim::kTriangles) + rnd(3));
+    dr.prim = prim;
     dr.count = nv;
-    if (rnd(2)) {
-        std::vector<uint16_t> idx(nv + rnd(8));
-        const bool restart = chip.halti >= 0 && rnd(2);
-        do {
-            for (uint16_t& i : idx) i = restart && rnd(8) == 0 ? 0xfffe : static_cast<uint16_t>(rnd(nv));
-        } while (repeats(idx, dr.prim, 0xfffe));
+    // Lines of few vertices rarely draw no segment twice: those few tries stay non-indexed
+    std::vector<uint16_t> idx(nv + rnd(8));
+    const bool restart = chip.halti >= 0 && rnd(2);
+    bool indexed = rnd(2);
+    for (uint32_t tries = 0; indexed; ++tries) {
+        for (uint16_t& i : idx) i = restart && rnd(8) == 0 ? 0xfffe : static_cast<uint16_t>(rnd(nv));
+        if (!repeats(idx, dr.prim, 0xfffe)) break;
+        indexed = tri || tries < 64;
+    }
+    if (indexed) {
         st.ib.index_bytes = 2, st.ib.restart = restart, st.ib.restart_index = 0xfffe;
         std::memcpy(r.display.data() + kIb, idx.data(), idx.size() * 2);
         std::memcpy(ref.data() + kIb, idx.data(), idx.size() * 2);
@@ -296,12 +345,16 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     bool twice = false;
     P::State ust = st;
     P::Draw udr = dr;
-    if (unsup == 1) udr.prim = abi::PipePrim::kLines;
+    if (unsup == 1 || (unsup == 4 && !tri)) udr.prim = abi::PipePrim::kQuads;
+    // Wide lines where the blob emulates them with triangles; two-sided stencil of points and lines
+    const bool emu = unsup == 5 && chip.wideline_emu, sides = unsup == 6 && !tri;
+    if (emu) udr.prim = abi::PipePrim::kLines, ust.rs.line_width = 3.0f;
+    if (sides) ust.ds.stencil = true, ust.ds.back.ref = static_cast<uint8_t>(ust.ds.front.ref + 1);
     if (unsup == 2) ust.rs.flags |= abi::kPipeRsDepthClamp;
     if (unsup == 3) ust.rs.flags |= abi::kPipeRsPolyStipple;
     if (unsup == 4) ust.rs.poly_front = abi::PipePolyMode::kLine;
     r.fb.pipe_reason = nullptr;
-    if (unsup >= 1 && unsup <= 4) {
+    if ((unsup >= 1 && unsup <= 4) || emu || sides) {
         check(!r.fb.pipe_draw_supported(&r.fb, ust, udr) && r.fb.pipe_reason, "unsupported draw declined", unsup);
         check(!r.fb.pipe_draw(&r.fb, ust, udr), "declined draw not drawn", unsup);
         ++stats.declined;
@@ -767,16 +820,17 @@ int main(int argc, char** argv) {
     const Chip chips[] = {
         {"GC2000", 0x2000, 0x5108, 2, true, true, false, 0, 512, 8, true, true, true, false},
         {"GC880", 0x880, 0x5106, 1, false, true, false, -1, 256, 1, true, false, false, false},
-        {"GC3000", 0x3000, 0x5450, 2, true, true, true, 1, 512, 16, true, true, true, true},
+        // Wide lines and line loops: model configurations of GC3000 and HALTI2, not features known of the parts
+        {"GC3000", 0x3000, 0x5450, 2, true, true, true, 1, 512, 16, true, true, true, true, true, true},
         {"GC600", 0x600, 0x4653, 1, false, false, false, -1, 256, 1, false, false, false, false},
         // A HALTI2 configuration of the model (integers, the 0x14600 streams), not a part of known features
-        {"HALTI2", 0x3000, 0x5450, 2, true, true, true, 2, 512, 16, true, true, true, true},
+        {"HALTI2", 0x3000, 0x5450, 2, true, true, true, 2, 512, 16, true, true, true, true, true, false, true},
     };
     std::mt19937 rng(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 11);
     Stats st;
     for (uint32_t i = 0; i < n; ++i)
         for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st);
-    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
-                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points, %u of lines), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.lines, st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

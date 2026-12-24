@@ -16,10 +16,10 @@ enum class Feat : uint16_t {
     kTexture8k = 1 << 5 | 3, kRenderTarget8k = 1 << 5 | 9, k2BitPerTile = 1 << 5 | 10, kSuperTiled = 1 << 5 | 12,
     kSignFloorCeil = 1 << 5 | 16, kSqrtTrig = 1 << 5 | 20, kMoreMinorFeatures = 1 << 5 | 21, kMc20 = 1 << 5 | 22,
     kHz = 1 << 5 | 27,
-    kAutoDisable = 2 << 5 | 7, kDisablePeGating = 2 << 5 | 9, kHalfFloat = 2 << 5 | 11, kTextureHalign = 2 << 5 | 20,
+    kAutoDisable = 2 << 5 | 7, kDisablePeGating = 2 << 5 | 9, kHalfFloat = 2 << 5 | 11, kTextureHalign = 2 << 5 | 20, kWideLine = 2 << 5 | 29,
     kNonPowerOfTwo = 2 << 5 | 21,
     kLinearTexture = 2 << 5 | 22, kHalti0 = 2 << 5 | 23, kMmuVersion = 2 << 5 | 28,
-    kSupertiledTexture = 3 << 5 | 3, kLinearPe = 3 << 5 | 4, kHalti1 = 3 << 5 | 11, kDynamicFrequencyScaling = 3 << 5 | 14,
+    kLineLoop = 3 << 5 | 0, kSupertiledTexture = 3 << 5 | 3, kLinearPe = 3 << 5 | 4, kHalti1 = 3 << 5 | 11, kDynamicFrequencyScaling = 3 << 5 | 14,
     kInstructionCache = 4 << 5 | 3, kUnifiedSamplers = 4 << 5 | 11, kFastTranscendentals = 4 << 5 | 14,
     kBugFixes12 = 4 << 5 | 15, kPeDitherFix = 4 << 5 | 27,
     kSingleBuffer = 5 << 5 | 6, kHalti2 = 5 << 5 | 16, kSmallMsaa = 5 << 5 | 18,
@@ -27,7 +27,7 @@ enum class Feat : uint16_t {
     kBltEngine = 6 << 5 | 31,
     kCache128b256bPerLine = 7 << 5 | 14, kNewGpipe = 7 << 5 | 19, kNoDxt = 7 << 5 | 24,
     kRsNewBaseAddr = 8 << 5 | 2, kBitSecurity = 8 << 5 | 21, kNoOneConstLimit = 9 << 5 | 18,
-    kDec400 = 11 << 5 | 9, kSecurityAhb = 11 << 5 | 14,
+    kDec400 = 11 << 5 | 9, kSecurityAhb = 11 << 5 | 14, kWidelineTriangleEmu = 11 << 5 | 31,
 };
 constexpr uint32_t kFeatWords = 13;
 

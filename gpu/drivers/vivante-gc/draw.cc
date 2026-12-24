@@ -23,6 +23,8 @@ constexpr uint32_t kVsEnd = 0x0800, kVsOutputCount = 0x0804, kVsInputCount = 0x0
 constexpr uint32_t kVsOutput = 0x0810, kVsInput = 0x0820, kVsStart = 0x0838, kVsRange = 0x085c, kVsUniformBase = 0x0864;
 constexpr uint32_t kViewport = 0x0a00, kPaSystemMode = 0x0a28, kWClipLimit = 0x0a2c, kAttribCount = 0x0a30;
 constexpr uint32_t kPaConfig = 0x0a34, kShaderAttrib = 0x0a40;
+constexpr uint32_t kLineWidth = 0x0a18, kPointSize = 0x0a1c, kWideLineWidth = 0x0a38; // two of the last
+constexpr uint32_t kPointSizeEnable = 0x04, kPointSpriteEnable = 0x10, kWideLine = 0x400000; // PA_CONFIG
 constexpr uint32_t kScissor = 0x0c00, kDepthScale = 0x0c10, kDepthBias = 0x0c14, kClipRight = 0x0c20, kClipBottom = 0x0c24;
 constexpr uint32_t kRaControl = 0x0e00;
 constexpr uint32_t kPsEnd = 0x1000, kPsOutput = 0x1004, kPsInputCount = 0x1008, kPsTemps = 0x100c, kPsControl = 0x1010;
@@ -36,10 +38,12 @@ constexpr uint32_t kVaryingTotal = 0x381c, kVaryingNum = 0x3820, kVaryingUse = 0
 constexpr uint32_t kVaryingUse2 = 0x3838, kVaryingUse3 = 0x3854;
 constexpr uint32_t kVsCode = 0x4000, kVsUniforms = 0x5000, kPsCode = 0x6000, kPsUniforms = 0x7000;
 constexpr uint32_t kUnifiedCode = 0xc000, kUnifiedUniforms = 0x30000;
-constexpr uint32_t kPrimTriangles = 4, kPrimStrip = 5, kPrimFan = 6;
+constexpr uint32_t kPrimPoints = 1, kPrimLines = 2, kPrimLineStrip = 3, kPrimTriangles = 4, kPrimStrip = 5, kPrimFan = 6;
+constexpr uint32_t kPrimLineLoop = 7;
 } // namespace r3
 
 constexpr uint32_t kMaxVaryings = 16;
+constexpr float kMaxPointSize = 8192.0f; // Mesa etnaviv_screen.c max_point_size; also the widest line
 
 uint32_t fbits(float f) {
     uint32_t u;
@@ -70,7 +74,7 @@ constexpr uint32_t kMaxIdent = 1u << 24; // exact in float
 Variant* variant(ShaderObj& o, const S::Module& ir, const CgOptions& opt) {
     for (Variant* v : o.variants)
         if (v->opt.clip_halfz == opt.clip_halfz && v->opt.swap_rb == opt.swap_rb && v->opt.uniform_inputs == opt.uniform_inputs &&
-            v->opt.front_ccw == opt.front_ccw && v->opt.two_side == opt.two_side)
+            v->opt.front_ccw == opt.front_ccw && v->opt.two_side == opt.two_side && v->opt.psize_max == opt.psize_max)
             return v;
     Variant* v = gpu::make<Variant>();
     if (!v) return nullptr;
@@ -143,6 +147,10 @@ struct Plan {
     uint32_t nvar = 0;
     uint8_t var_out[kMaxVaryings] = {}; // VS output register of each varying
     bool var_flat[kMaxVaryings] = {};
+    bool var_pcoord[kMaxVaryings] = {}; // point sprite coordinate, from the PA
+    int32_t psize_reg = -1;             // VS output register of the point size, -1: PA_POINT_SIZE
+    bool sprite = false, wide = false;
+    float line_width = 1.0f, point_size = 1.0f;
     uint8_t pos_reg = 0;
     int32_t color_out = -1; // FS output register of the colour, -1: none
     uint32_t prim = 0;
@@ -283,10 +291,16 @@ bool plan_varyings(FbDev* self, const P::State& st, const S::Module& vs_ir, cons
     for (uint32_t pass = 0; pass < (p.fs->opt.two_side ? 2u : 1u); ++pass)
         for (const S::Io& in : fs_ir.inputs) {
             if (in.sem == S::Sem::kFragCoord || in.sem == S::Sem::kFrontFace || (pass && in.sem != S::Sem::kColor)) continue;
+            if (p.nvar >= kMaxVaryings || p.nvar >= g_lim.varyings) return decline(self, "varyings", p.nvar + 1);
+            p.var_pcoord[p.nvar] = in.sem == S::Sem::kPointCoord;
+            if (p.var_pcoord[p.nvar]) {
+                if (p.prim != r3::kPrimPoints) return decline(self, "point coordinate outside points");
+                p.sprite = true, p.var_out[p.nvar] = p.pos_reg, p.var_flat[p.nvar] = false, ++p.nvar;
+                continue;
+            }
             int32_t out = pass ? find(S::Sem::kBackColor, in.index) : -1;
             if (out < 0) out = find(in.sem, in.index);
             if (out < 0) return decline(self, "fragment input the vertex shader does not write");
-            if (p.nvar >= kMaxVaryings || p.nvar >= g_lim.varyings) return decline(self, "varyings", p.nvar + 1);
             p.var_out[p.nvar] = p.vs->sh.out_reg[static_cast<uint32_t>(out)];
             p.var_flat[p.nvar] = in.interp == S::Interp::kFlat || (flat_color && in.sem == S::Sem::kColor);
             ++p.nvar;
@@ -294,6 +308,11 @@ bool plan_varyings(FbDev* self, const P::State& st, const S::Module& vs_ir, cons
     for (uint32_t o = 0; o < fs_ir.outputs.size(); ++o)
         if (fs_ir.outputs[o].sem == S::Sem::kColor && fs_ir.outputs[o].index == 0)
             p.color_out = p.fs->sh.out_reg[o];
+    // The VS point size is one more output after the varyings
+    p.psize_reg = -1;
+    for (uint32_t o = 0; p.prim == r3::kPrimPoints && (st.rs.flags & abi::kPipeRsProgPointSize) && o < vs_ir.outputs.size(); ++o)
+        if (vs_ir.outputs[o].sem == S::Sem::kPointSize) p.psize_reg = p.vs->sh.out_reg[o];
+    if (p.nvar + 1 + (p.psize_reg >= 0) > 16) return decline(self, "VS outputs", p.nvar + 2);
     return true;
 }
 
@@ -344,13 +363,40 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     if (d.id.has(Feat::kInstructionCache)) return decline(self, "instruction cache cores are not implemented");
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir || st.gs || st.tcs || st.tes || st.ff) return decline(self, "shader stages");
     switch (dr.prim) {
+    case abi::PipePrim::kPoints: p.prim = r3::kPrimPoints; break;
+    case abi::PipePrim::kLines: p.prim = r3::kPrimLines; break;
+    case abi::PipePrim::kLineStrip: p.prim = r3::kPrimLineStrip; break;
+    case abi::PipePrim::kLineLoop:
+        if (!d.id.has(Feat::kLineLoop)) return decline(self, "line loop without LINE_LOOP");
+        p.prim = r3::kPrimLineLoop;
+        break;
     case abi::PipePrim::kTriangles: p.prim = r3::kPrimTriangles; break;
     case abi::PipePrim::kTriangleStrip: p.prim = r3::kPrimStrip; break;
     case abi::PipePrim::kTriangleFan: p.prim = r3::kPrimFan; break;
     default: return decline(self, "primitive type", static_cast<uint32_t>(dr.prim));
     }
-    if (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill)
+    const bool tris = p.prim >= r3::kPrimTriangles && p.prim <= r3::kPrimFan, points = p.prim == r3::kPrimPoints;
+    if (tris && (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill))
         return decline(self, "polygon mode");
+    if (!tris) {
+        // Which face the PA gives points and lines is not known: no face input, two-sided colour or stencil
+        const P::Stencil &f = st.ds.front, &b = st.ds.back;
+        const bool same = f.func == b.func && f.fail == b.fail && f.zfail == b.zfail && f.zpass == b.zpass &&
+                          f.ref == b.ref && f.mask == b.mask && f.writemask == b.writemask;
+        if (reads(*st.fs_ir, S::Sem::kFrontFace) || ((st.rs.flags & abi::kPipeRsTwoSide) && reads(*st.fs_ir, S::Sem::kColor)))
+            return decline(self, "front face of points and lines");
+        if (st.ds.stencil && !same) return decline(self, "two-sided stencil of points and lines");
+        if (st.rs.flags & (points ? abi::kPipeRsPointSmooth : abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple))
+            return decline(self, "smooth or stippled points and lines");
+        if (points && (st.rs.flags & abi::kPipeRsPointSpriteLowerLeft) && reads(*st.fs_ir, S::Sem::kPointCoord))
+            return decline(self, "point coordinate from the bottom");
+    }
+    // GL rounds aliased line widths; wide lines need WIDE_LINE without the blob's triangle emulation
+    p.line_width = __builtin_rintf(st.rs.line_width) > 1.0f ? __builtin_rintf(st.rs.line_width) : 1.0f;
+    p.line_width = p.line_width < kMaxPointSize ? p.line_width : kMaxPointSize;
+    p.wide = d.id.has(Feat::kWideLine) && !d.id.has(Feat::kWidelineTriangleEmu);
+    if (!tris && !points && p.line_width != 1.0f && !p.wide) return decline(self, "wide lines");
+    p.point_size = st.rs.point_size < 1.0f ? 1.0f : st.rs.point_size < kMaxPointSize ? st.rs.point_size : kMaxPointSize;
     if (dr.instances != 1 || dr.base_instance) return decline(self, "instancing");
     if (st.so.nbuf || st.count_prims || st.count_stats || st.count_samples || st.gfx_stores)
         return decline(self, "queries, stream output or stores");
@@ -387,6 +433,7 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     vo.clip_halfz = !(st.rs.flags & abi::kPipeRsClipHalfZ), fo.swap_rb = p.has_color && p.color.swap_rb;
     vo.uniform_inputs = constant_inputs(st, *st.vs_ir);
     fo.two_side = (st.rs.flags & abi::kPipeRsTwoSide) && reads(*st.fs_ir, S::Sem::kColor);
+    if (p.prim == r3::kPrimPoints && (st.rs.flags & abi::kPipeRsProgPointSize)) vo.psize_max = kMaxPointSize;
     fo.front_ccw = (fo.two_side || reads(*st.fs_ir, S::Sem::kFrontFace)) && (st.rs.flags & abi::kPipeRsFrontCcw);
     p.vs = variant(*obj(st.vs), *st.vs_ir, vo);
     p.fs = p.vs ? variant(*obj(st.fs), *st.fs_ir, fo) : nullptr;
@@ -496,10 +543,12 @@ void emit_shaders(Cmds& c, const Device& d, const Plan& p, const gpu::Vec<uint32
     for (uint32_t i = 0; i < p.nelem; ++i) in[i / 4] |= uint32_t{p.in_reg[i]} << (8 * (i % 4));
     out[0] = p.pos_reg;
     for (uint32_t i = 0; i < p.nvar; ++i) out[(i + 1) / 4] |= uint32_t{p.var_out[i]} << (8 * ((i + 1) % 4));
+    const uint32_t nout = p.nvar + 1 + (p.psize_reg >= 0);
+    if (p.psize_reg >= 0) out[(p.nvar + 1) / 4] |= static_cast<uint32_t>(p.psize_reg) << (8 * ((p.nvar + 1) % 4));
     c.states(r3::kVsInput, in, 4);
     c.states(r3::kVsOutput, out, 4);
     c.state(r3::kVsInputCount, p.nelem | 1u << 8);
-    c.state(r3::kVsOutputCount, p.nvar + 1);
+    c.state(r3::kVsOutputCount, nout);
     c.state(r3::kPsInputCount, (p.nvar + 1) | 31u << 8);
     c.state(r3::kPsOutput, p.color_out >= 0 ? static_cast<uint32_t>(p.color_out) : 0u);
     c.state(r3::kPsControl, 2); // SATURATE_RT0: unorm targets
@@ -539,7 +588,13 @@ void emit_raster(Cmds& c, const P::State& st, const Plan& p) {
     else if (st.rs.cull == abi::PipeCull::kFront) cull = ccw_front ? 2 : 1;
     bool flat = false;
     for (uint32_t i = 0; i < p.nvar; ++i) flat |= p.var_flat[i];
-    c.state(r3::kPaConfig, cull << 8 | 2u << 12 | (flat ? 0u : 1u) << 16);
+    const bool tris = p.prim >= r3::kPrimTriangles && p.prim <= r3::kPrimFan;
+    c.state(r3::kPaConfig, (tris ? cull << 8 : 0u) | 2u << 12 | (flat ? 0u : 1u) << 16 |
+                               (p.psize_reg >= 0 ? r3::kPointSizeEnable : 0u) | (p.sprite ? r3::kPointSpriteEnable : 0u) |
+                               (p.wide ? r3::kWideLine : 0u));
+    // Half the width and size (Mesa etnaviv_rasterizer.c)
+    c.state(r3::kLineWidth, fbits(p.line_width * 0.5f)), c.state(r3::kPointSize, fbits(p.point_size * 0.5f));
+    if (p.wide) c.state(r3::kWideLineWidth, fbits(p.line_width * 0.5f)), c.state(r3::kWideLineWidth + 4, fbits(p.line_width * 0.5f));
     c.state(r3::kAttribCount, p.nvar << 8);
     for (uint32_t i = 0; i < p.nvar; ++i) c.state(r3::kShaderAttrib + 4 * i, p.var_flat[i] ? 0x200u : 0x2f1u);
     // Scissor in 16.16 with Mesa's margins on the exclusive right and bottom edges
@@ -552,7 +607,7 @@ void emit_raster(Cmds& c, const P::State& st, const Plan& p) {
     const uint32_t sc[4] = {x0 << 16, y0 << 16, x1 << 16 | 0x1119u, y1 << 16 | 0x1111u};
     c.states(r3::kScissor, sc, 4);
     c.state(r3::kClipRight, p.width << 16 | 0xffffu), c.state(r3::kClipBottom, p.height << 16 | 0xffffu);
-    const bool offset = st.rs.flags & abi::kPipeRsOffsetFill;
+    const bool offset = tris && (st.rs.flags & abi::kPipeRsOffsetFill);
     const float res = p.has_zs ? (p.zs.d24 ? 2.0f / 16777216.0f : 2.0f / 65536.0f) : 2.0f / 16777216.0f;
     c.state(r3::kDepthScale, fbits(offset ? st.rs.offset_factor : 0.0f));
     c.state(r3::kDepthBias, fbits(offset ? st.rs.offset_units * res : 0.0f));
@@ -560,7 +615,11 @@ void emit_raster(Cmds& c, const P::State& st, const Plan& p) {
     // Varyings of four components each
     uint32_t num[2] = {}, use[4] = {};
     for (uint32_t i = 0; i < p.nvar; ++i) num[i / 8] |= 4u << (4 * (i % 8));
-    for (uint32_t i = 0; i < p.nvar * 4; ++i) use[i / 16] |= 1u << (2 * (i % 16));
+    // USED, or POINTCOORD_X / _Y on the first two components of the point coordinate
+    for (uint32_t i = 0; i < p.nvar * 4; ++i) {
+        const uint32_t u = p.var_pcoord[i / 4] && i % 4 < 2 ? 2 + i % 4 : 1u;
+        use[i / 16] |= u << (2 * (i % 16));
+    }
     c.state(r3::kVaryingTotal, p.nvar * 4);
     c.state(r3::kVaryingNum, num[0]), c.state(r3::kVaryingNum2, num[1]);
     c.states(r3::kVaryingUse, use, 2), c.state(r3::kVaryingUse2, use[2]), c.state(r3::kVaryingUse3, use[3]);
@@ -764,7 +823,8 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.max_cbuf_vec4s = g_lim.uniforms;
     c.max_vs_insts = c.max_fs_insts = d.id.instruction_count > 256 ? d.id.instruction_count / 2 : 256;
     c.max_temps = g_lim.temps;
-    c.max_point_size = c.max_line_width = fbits(1.0f);
+    c.max_point_size = fbits(kMaxPointSize);
+    c.max_line_width = fbits(d.id.has(Feat::kWideLine) && !d.id.has(Feat::kWidelineTriangleEmu) ? kMaxPointSize : 1.0f);
     c.sample_counts = 1;
     c.samples_bits = 0;
 }

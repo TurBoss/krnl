@@ -129,7 +129,7 @@ bool Cg::layout() {
             continue;
         }
         if (io.sem == sh::Sem::kVertexId || io.sem == sh::Sem::kInstanceId || io.sem == sh::Sem::kFrontFace ||
-            io.sem == sh::Sem::kPointCoord || io.sem == sh::Sem::kPrimitiveId || io.sem == sh::Sem::kSampleId ||
+            (!fs && io.sem == sh::Sem::kPointCoord) || io.sem == sh::Sem::kPrimitiveId || io.sem == sh::Sem::kSampleId ||
             io.sem == sh::Sem::kSamplePos || io.sem == sh::Sem::kSampleMask || io.sem == sh::Sem::kHelper)
             return fail("system value input");
         if (io.sample || io.centroid || io.interp == sh::Interp::kNoPerspective) return fail("input interpolation");
@@ -705,6 +705,12 @@ void Cg::epilogue() {
             const Dst z{true, static_cast<uint8_t>(_out_base + o), 4, 0};
             emit(alu(Opc::kAdd, Type::kF32, z, out, Src{}, with_swz(out, isa::swiz_rep(3))));
             emit(alu(Opc::kMul, Type::kF32, z, out, konst(kHalf), Src{}));
+        }
+        if (_o.psize_max > 0.0f && _m.stage == sh::Stage::kVertex && io.sem == sh::Sem::kPointSize) {
+            const Dst x{true, static_cast<uint8_t>(_out_base + o), 1, 0};
+            const Src lo = konst(0x3f800000u), hi = konst(__builtin_bit_cast(uint32_t, _o.psize_max));
+            emit(alu(Opc::kSelect, Type::kF32, x, out, lo, out, Cond::kLt));
+            emit(alu(Opc::kSelect, Type::kF32, x, out, hi, out, Cond::kGt));
         }
         if (_o.swap_rb && _m.stage == sh::Stage::kFragment && io.sem == sh::Sem::kColor) {
             const Dst all{true, static_cast<uint8_t>(_out_base + o), 0xf, 0};

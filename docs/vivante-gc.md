@@ -109,6 +109,15 @@ same plan. A draw:
 - PA: viewport in 16.16 and float, provoking vertex, cull of CW/CCW (front faces are CCW with kPipeRsFrontCcw, y
   down), flat shading when a varying is flat (BYPASS_FLAT on the others); SE: scissor with Mesa's margins, depth offset
   with the unit of the depth format (2/2^bits, as the shared software pipe);
+- points and lines: PRIMITIVE_TYPE 1 to 3, line loops (7) with LINE_LOOP; PA_POINT_SIZE and PA_LINE_WIDTH hold half
+  the size (Mesa etnaviv_rasterizer.c); line widths round to whole pixels, above 1 only with WIDE_LINE and without
+  WIDELINE_TRIANGLE_EMU (then also PA_WIDE_LINE_WIDTH0/1, max_line_width 8192 as Mesa, else 1); the VS point size
+  is one more VS output after the varyings with POINT_SIZE_ENABLE, clamped to [1, 8192] in the VS; the point
+  coordinate is a varying with GL_VARYING_COMPONENT_USE POINTCOORD_X/Y and POINT_SPRITE_ENABLE. Culling and the
+  polygon offset are off for them. Declined: the front face or two-sided colour and different front and back
+  stencil state (which face the PA gives them is not known), smooth or stippled points and lines, the point
+  coordinate from the bottom, and a point coordinate in other primitives;
+- the GL_VARYING_COMPONENT_USE words are at 0x3828, 0x382c, 0x3838 and 0x3854 (Mesa etnaviv_emit.c:234-238);
 - two-sided colour: the varyings of the back colours follow the others (the front colour where the VS writes none),
   and the FS prologue selects by the front face;
 - PE: depth and two-sided stencil (the PE's front is CW, so GL's front state goes to the back slot with
@@ -116,8 +125,8 @@ same plan. A draw:
   component mask, OVERWRITE when the colour is written whole, the targets' tile status while they hold cleared tiles,
   and a dummy colour target for depth-only draws.
 
-Declined with a reason (no software path): BLT engine and instruction cache cores, other stages, points and lines,
-polygon modes, instancing, queries, stream output and stores, multisampling, several viewports or render targets,
+Declined with a reason (no software path): BLT engine and instruction cache cores, other stages, quads and
+polygons, polygon modes, instancing, queries, stream output and stores, multisampling, several viewports or render targets,
 depth clamp, polygon stipple, rasterizer discard, polygon offset clamp, clip distances, depth bounds,
 dual source blending, separate stencil targets, FragCoord from the bottom, 32-bit indices without the feature, primitive
 restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
@@ -189,7 +198,8 @@ pipes, split supertiled), GC880 (tiled), GC3000 (single buffer), GC600 (no fast 
 pipe_draw on the 3D pipe model and through the shared software pipe (`gpu::sw::sw_pipe_draw`) into linear targets, and
 compares colour, depth and stencil. Scenes vary primitives, indices with restart, cull and winding, provoking vertex,
 clip range, depth range, polygon offset, scissor, depth functions and writes, two-sided stencil, two-sided colour, a
-front face input, all varyings of the core, blending, constant
+front face input, all varyings of the core, points (sizes from the PA or the VS, sprites), lines, line strips and
+loops (widths with WIDE_LINE), blending, constant
 colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
 depth formats (none, D16, D24S8). Scenes without vertex buffers place vertices on a grid by the vertex id
@@ -245,7 +255,7 @@ PA and PE states) keep their old value. A draw goes through:
   unit that is off or without a texture cache flush since the last draw, LOG_SIZE that does not match SIZE, features
   the core lacks.
 
-Not modelled (the model reports an error): points and lines, fill modes other than solid, W depth, dithering,
+Not modelled (the model reports an error): fill modes other than solid, W depth, dithering,
 vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced draws; texture types other than
 2D, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer filtering, ASTC, texture arrays and TS.
 
@@ -262,6 +272,10 @@ vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced 
   - 4 subpixel bits; the top-left rule; positive area with y down counts as CW for culling, two-sided stencil and
     the front face register
     (Mesa swaps front and back by the rasterizer's winding, so the hardware has a fixed notion);
+  - points are squares around the centre, dropped when the centre is outside the view volume; lines are clipped
+    to the view volume, then parallelograms extended across the minor axis with both ends 1/256 pixel back along
+    the major axis (GL non-strict lines, the shared software pipe's rule); the PA culls their triangles by the
+    cull mode and gives them the CW face (the driver avoids both); point coordinates from the top left;
   - the scissor and clip rectangle exclude their integer right and bottom edge (Mesa's margins of 0x1119 / 0xffff
     keep that integer);
   - depth is z × PE_DEPTH_NORMALIZE rounded to nearest, z clamped to [0, 1] after the depth offset;
