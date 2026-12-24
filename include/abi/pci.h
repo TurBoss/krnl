@@ -339,6 +339,7 @@ constexpr uint16_t kPciDevMatroxParhelia512 = 0x0527u; // Matrox Parhelia-512
 constexpr uint16_t kPciDevMatroxParhelia8x  = 0x0528u; // Matrox Parhelia8x / P750
 constexpr uint16_t kPciDevMatroxM9x         = 0x0540u; // Matrox M9120 / M9128 / M9140 / M9148 / M9188
 constexpr uint16_t kPciDevMatroxG550       = 0x2527u; // Matrox Millennium G550
+constexpr uint16_t kPciDev3dfxVoodoo1      = 0x0001u; // 3dfx Voodoo Graphics (SST-1)
 constexpr uint16_t kPciDev3dfxVoodoo2      = 0x0002u; // 3dfx Voodoo2 (CVG)
 constexpr uint16_t kPciDev3dfxBanshee      = 0x0003u; // 3dfx Voodoo Banshee
 constexpr uint16_t kPciDev3dfxVelocity     = 0x0004u; // 3dfx Velocity 100/200 (Voodoo3 core)
@@ -689,6 +690,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
     }
     if (vendor == kPciVend3dfx) {
         switch (device) {
+            case kPciDev3dfxVoodoo1: return "3dfx-voodoo1";
             case kPciDev3dfxVoodoo2: return "3dfx-voodoo2";
             case kPciDev3dfxBanshee: return "3dfx-banshee";
             case kPciDev3dfxVelocity: return "3dfx-velocity";
