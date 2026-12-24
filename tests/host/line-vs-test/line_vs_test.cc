@@ -5,6 +5,7 @@
 
 #include "core/util/line_vs.h"
 #include "core/util/sw_pipe.h"
+#include "core/shader/interp.h"
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -204,6 +205,8 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     U::LineVs lo;
     lo.quad = smooth, lo.halfz = st.rs.flags & abi::kPipeRsClipHalfZ, lo.zclip = !(st.rs.flags & abi::kPipeRsDepthClamp);
     lo.subpixel_bits = 4, lo.first = st.rs.flags & abi::kPipeRsFlatFirst, lo.binding = 1;
+    // line_vs clips the segments: the quads go without near and far clipping, keeping the coverage past such ends
+    lo.zclamped = true;
     lo.flat = flat ? 1u << 2 : 0u; // the VS's third output, generic 1
     lo.same = divisor ? 1u << 1 : 0u; // the second input, generic 1
     S::Module xvs, xfs;
@@ -220,6 +223,7 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     xs.cb[0][1].cpu = reinterpret_cast<const uint8_t*>(vp), xs.cb[0][1].bytes = sizeof(vp);
     xs.cb[P::kStageFs][fb].cpu = reinterpret_cast<const uint8_t*>(fp), xs.cb[P::kStageFs][fb].bytes = sizeof(fp);
     xs.rs.flags &= ~(abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple);
+    if (smooth) xs.rs.flags |= abi::kPipeRsDepthClamp;
     const float corners[4] = {0.0f, 1.0f, 2.0f, 3.0f};
     std::memcpy(got.data() + kCorner, corners, sizeof(corners));
     const uint32_t seg = prim == abi::PipePrim::kLines ? 2 : 1, cnt = dr.count;
@@ -409,6 +413,51 @@ void directed(std::mt19937& rng, Stats& stats) {
         for (const abi::PipePrim prim : {abi::PipePrim::kLines, abi::PipePrim::kLineStrip, abi::PipePrim::kLineLoop}) run(prim, p);
 }
 
+// Quads with near and far clipping: corners past an end on the far plane stay at it, inside the clip range, with the
+// end's values; with depth clamp they go one pixel on, at the depth and values of their t (GL 4.6 equation 14.5)
+void zcut_corners() {
+    namespace I = gpu::shader::interp;
+    S::Module vs;
+    vs.stage = S::Stage::kVertex;
+    const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1);
+    vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kPosition)), S::isrc(a0));
+    vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kGeneric, 0)), S::isrc(a1));
+    uint32_t w[8];
+    U::line_vs_params(P::Viewport{0, 0, 128, 64, 0, 1}, 2.0f, w);
+    // (0, 32) to (128, 32), z from 0 to 2 at w 1: the far plane cuts it at x = 64, colour 0.5 there
+    const float pa[4] = {-1, 0, 0, 1}, pb[4] = {1, 0, 2, 1}, ca[4] = {0, 0, 0, 0}, cb[4] = {1, 1, 1, 1};
+    for (int clamped = 0; clamped < 2; ++clamped) {
+        U::LineVs o;
+        o.quad = true, o.zclamped = clamped, o.binding = 1;
+        S::Module m;
+        I::Program* p = U::line_vs(vs, o, m) ? I::create(m) : nullptr;
+        check(p, "line module for the corners");
+        if (!p) continue;
+        I::Machine mc;
+        mc.bind(p);
+        mc.set_cbuf(1, reinterpret_cast<const uint8_t*>(w), sizeof(w));
+        for (uint32_t i = 0; i < m.inputs.size(); ++i)
+            for (uint32_t l = 0; l < 4; ++l)
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const uint8_t ix = m.inputs[i].index;
+                    const float v = ix == U::kLineCornerLoc ? (c ? 0.0f : static_cast<float>(l))
+                                    : ix == 0 ? pa[c] : ix == 1 ? ca[c] : ix == (0 | U::kLineEndLoc) ? pb[c] : cb[c];
+                    std::memcpy(&mc.in(i)->v[c][l], &v, 4);
+                }
+        mc.run(0xf, false);
+        const uint32_t po = I::find_output(p, S::Sem::kPosition, 0), co = I::find_output(p, S::Sem::kGeneric, 0);
+        for (uint32_t l = 1; l < 4; l += 2) {
+            float q[4], c;
+            for (uint32_t k = 0; k < 4; ++k) std::memcpy(&q[k], &mc.out(po)->v[k][l], 4);
+            std::memcpy(&c, &mc.out(co)->v[0][l], 4);
+            const float x = (q[0] / q[3] + 1.0f) * 64.0f, z = q[2] / q[3];
+            const bool ok = clamped ? x == 65.0f && z > 1.0f && c > 0.5f : x == 64.0f && z <= 1.0f && c == 0.5f;
+            check(ok, clamped ? "corner past the far plane with depth clamp" : "corner at the far plane", l, static_cast<uint32_t>(x * 16));
+        }
+        I::destroy(p);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -416,6 +465,7 @@ int main(int argc, char** argv) {
     std::mt19937 rng(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 5);
     Stats st;
     declines();
+    zcut_corners();
     for (uint32_t i = 0; i < n; ++i) scene(rng, st);
     directed(rng, st);
     std::printf("scenes %u (smooth %u, stippled %u, both %u, beyond the view %u, instanced %u): %u of %u pixels apart, at most %u\n",

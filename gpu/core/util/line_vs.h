@@ -21,10 +21,14 @@ inline constexpr uint32_t kLineVsVec4s = 2, kLineFsVec4s = 5;
 
 struct LineVs {
     // Quads: corners 0 to 3 are a triangle strip (start and end on one side, then on the other) of the window
-    // rectangle half the width plus one pixel to each side and one pixel beyond the ends, with the values of the
-    // clipped ends. Else two corners, the ends as the user's code gives them, for the rasterizer's own lines
+    // rectangle half the width plus one pixel to each side and one pixel beyond the ends, with the values at their t
+    // along the clipped segment (GL 4.6 equation 14.5; noperspective outputs at t itself). Else two corners, the ends
+    // as the user's code gives them, for the rasterizer's own lines
     bool quad = false;
     bool halfz = false, zclip = true; // clip range [0, w] or [-w, w] of z; near and far planes clip
+    // the quads are drawn with depth clamp: corners past an end on the near or far plane keep its coverage. Else
+    // they stay at that end, inside the clip range, and pixels past it are not drawn
+    bool zclamped = false;
     uint32_t subpixel_bits = 4;       // window positions on the grid of 2^-bits pixel (1 to 7), else of 1/256
     uint64_t flat = 0;                // outputs from the provoking end (bit per output of the user's module)
     bool first = false;               // the provoking end is the start

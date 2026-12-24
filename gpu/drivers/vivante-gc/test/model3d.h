@@ -527,14 +527,26 @@ inline void Gpu::line(const m3::Vert& a0, const m3::Vert& b0, const m3::Vert& pr
     int64_t X[4], Y[4];
     for (uint32_t k = 0; k < 4; ++k)
         X[k] = snap(wx[ends[k]] + sgn[k] * ox), Y[k] = snap(wy[ends[k]] + sgn[k] * oy);
-    const m3::Vert* e[2] = {&a, &b};
+    // Each corner has the values at its t = (p - pa).(pb - pa) / |pb - pa|^2 (GL 4.6 equations 14.5 to 14.7, UNVERIFIED
+    // for the PA), taken 1/256 pixel back as raster() samples that far ahead: values at the pixel centres
+    m3::Vert c[4];
+    float cz[4], cw[4];
+    const double ax = double(snap(wx[0])), ay = double(snap(wy[0])), ex = double(snap(wx[1])) - ax, ey = double(snap(wy[1])) - ay;
+    for (uint32_t k = 0; k < 4; ++k) {
+        const double px = double(X[k]) - bx / 16.0, py = double(Y[k]) - by / 16.0;
+        const float t = static_cast<float>(((px - ax) * ex + (py - ay) * ey) / (ex * ex + ey * ey));
+        cw[k] = iw[0] + t * (iw[1] - iw[0]), cz[k] = wz[0] + t * (wz[1] - wz[0]);
+        const float sp = cw[k] != 0.0f ? t * iw[1] / cw[k] : t;
+        c[k] = a;
+        for (uint32_t j = 0; j < 16; ++j)
+            for (uint32_t q = 0; q < 4; ++q) c[k].var[j][q] = a.var[j][q] + sp * (b.var[j][q] - a.var[j][q]);
+    }
     constexpr uint32_t kTris[2][3] = {{0, 1, 2}, {0, 2, 3}};
     for (const auto& t : kTris) {
         const m3::Vert* v[3];
         int64_t tx[3], ty[3];
         float tz[3], tw[3];
-        for (uint32_t k = 0; k < 3; ++k)
-            v[k] = e[ends[t[k]]], tx[k] = X[t[k]], ty[k] = Y[t[k]], tz[k] = wz[ends[t[k]]], tw[k] = iw[ends[t[k]]];
+        for (uint32_t k = 0; k < 3; ++k) v[k] = &c[t[k]], tx[k] = X[t[k]], ty[k] = Y[t[k]], tz[k] = cz[t[k]], tw[k] = cw[t[k]];
         raster(v, tx, ty, tz, tw, prov, Kind::kLine, bx, by);
     }
 }

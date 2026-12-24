@@ -741,6 +741,14 @@ private:
         Win q[4] = {a, b, b, a};
         const float sgn[4] = {-1, -1, 1, 1};
         for (int k = 0; k < 4; ++k) q[k].x += sgn[k] * ox - bx, q[k].y += sgn[k] * oy - by;
+        // each corner has the values at its t = (p - pa).(pb - pa) / |pb - pa|^2 (GL 4.6 equation 14.5, UNVERIFIED as
+        // the software pipe's); z, 1 / w and the varyings over w are linear in window space
+        for (Win& c : q) {
+            const float t = ((c.x - a.x) * dx + (c.y - a.y) * dy) / (dx * dx + dy * dy);
+            c.z = a.z + t * (b.z - a.z), c.w = a.w + t * (b.w - a.w);
+            for (int e = 0; e < 23; ++e)
+                for (int k = 0; k < 4; ++k) c.v[e][k] = a.v[e][k] + t * (b.v[e][k] - a.v[e][k]);
+        }
         kind_ = kLine;
         const bool ok = raster(q[0], q[1], q[2]) && raster(q[0], q[2], q[3]);
         kind_ = kTri;

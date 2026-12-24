@@ -235,7 +235,7 @@ struct Gen {
 
     // A line from input vertex ia to ib: clipped to the view volume, near, far, w and the enabled clip planes, then the
     // parallelogram of its width along the minor axis with both ends one sub-pixel back along the major axis (line_prim
-    // and line of the software pipe). Flat values of the provoking vertex, the others of the clipped ends. Triangles:
+    // and line of the software pipe). Flat values of the provoking vertex, the others at each corner's t. Triangles:
     // flip as for point(), cnt.x the stipple counter at its start, which it advances by its fragments
     void segment(uint32_t ia, uint32_t ib, uint32_t flip, uint32_t cnt) {
         const S::Src pa = S::gsrc(ia, in[pos]), pb = S::gsrc(ib, in[pos]);
@@ -373,6 +373,14 @@ struct Gen {
         }
         const uint32_t sp = m.temp(), se = m.temp();
         if (stip != ~0u) span(xm, wa, wb, dd, sp, se, cnt != ~0u);
+        // the corners' t = (p - a).(b - a) / |b - a|^2 (GL 4.6 equation 14.5): il.x = 1 / |b - a|^2, il.y = qb - qa,
+        // il.z = zb - za of the window depths, il.w the smallest 1 / w a corner takes
+        const uint32_t il = m.temp(), tc = m.temp(), qw = m.temp();
+        op(Op::kDp2, S::rdst(il, 0x1), S::rsrc(dd), S::rsrc(dd));
+        op(Op::kDiv, S::rdst(il, 0x1), f1(1.0f), S::rsrc(il, S::swz_rep(0)));
+        op(Op::kAdd, S::rdst(il, 0x6), S::rsrc(wb, S::swz(0, 3, 2, 0)), S::neg(S::rsrc(wa, S::swz(0, 3, 2, 0))));
+        op(Op::kMin, S::rdst(il, 0x8), S::rsrc(wa, S::swz_rep(3)), S::rsrc(wb, S::swz_rep(3)));
+        op(Op::kMul, S::rdst(il, 0x8), S::rsrc(il, S::swz_rep(3)), f1(0.5f));
         // b - o, a - o, b + o, a + o
         const uint32_t prov = tri() ? (k.first ? 0 : 2) : k.first ? ia : ib;
         for (uint32_t v = 0; v < 4; ++v) {
@@ -386,9 +394,22 @@ struct Gen {
                 op(Op::kAdd, S::rdst(cw, 0x3), S::rsrc(at_b ? wb : wa), S::rsrc(cw));
                 op(Op::kAdd, S::rdst(cw, 0x3), S::rsrc(cw), S::neg(S::rsrc(sh)));
             }
-            place(S::rsrc(cw), rep(S::rsrc(at_b ? wb : wa), 2), rep(S::rsrc(at_b ? vb[pos] : va[pos]), 3));
+            // tc: t, q = 1 / w (kept above half the ends' smaller one), the clip parameter t qb / q, the depth
+            op(Op::kAdd, S::rdst(tc, 0x3), S::rsrc(cw), S::neg(S::rsrc(wa)));
+            op(Op::kDp2, S::rdst(tc, 0x1), S::rsrc(tc), S::rsrc(dd));
+            op(Op::kMul, S::rdst(tc, 0x1), S::rsrc(tc, S::swz_rep(0)), S::rsrc(il, S::swz_rep(0)));
+            op(Op::kMad, S::rdst(tc, 0x2), S::rsrc(tc, S::swz_rep(0)), S::rsrc(il, S::swz_rep(1)), S::rsrc(wa, S::swz_rep(3)));
+            op(Op::kMax, S::rdst(tc, 0x2), S::rsrc(tc, S::swz_rep(1)), S::rsrc(il, S::swz_rep(3)));
+            op(Op::kMul, S::rdst(tc, 0x4), S::rsrc(tc, S::swz_rep(0)), S::rsrc(wb, S::swz_rep(3)));
+            op(Op::kDiv, S::rdst(tc, 0x4), S::rsrc(tc, S::swz_rep(2)), S::rsrc(tc, S::swz_rep(1)));
+            op(Op::kMad, S::rdst(tc, 0x8), S::rsrc(tc, S::swz_rep(0)), S::rsrc(il, S::swz_rep(2)), S::rsrc(wa, S::swz_rep(2)));
+            op(Op::kDiv, S::rdst(qw, 0x1), f1(1.0f), S::rsrc(tc, S::swz_rep(1)));
+            place(S::rsrc(cw), S::rsrc(tc, S::swz_rep(3)), S::rsrc(qw, S::swz_rep(0)));
             for (uint32_t r = 0; r < k.vin.size(); ++r)
-                if (out[r] != ~0u && r != pos && va[r] != ~0u) op(Op::kMov, S::odst(out[r]), S::rsrc(at_b ? vb[r] : va[r]));
+                if (out[r] != ~0u && r != pos && va[r] != ~0u) {
+                    op(Op::kAdd, S::rdst(q), S::rsrc(vb[r]), S::neg(S::rsrc(va[r])));
+                    op(Op::kMad, S::odst(out[r]), S::rsrc(q), S::rsrc(tc, S::swz_rep(k.nopersp >> r & 1 ? 0 : 2)), S::rsrc(va[r]));
+                }
             constant_outputs(prov);
             if (sprite != ~0u) op(Op::kMov, S::odst(sprite), f(0, 0, 0, 1)); // kPointCoord of lines
             if (aa != ~0u) {

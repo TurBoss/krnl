@@ -108,6 +108,7 @@ struct Tri {
     float px, py, psize;
     const Rect32* rect;
     float lx, ly;       // line start (window) and stipple counter there
+    float ldx, ldy;     // line end minus start
     uint32_t lcount;
     int32_t lfirst, lstep; // aliased lines: the major axis pixel of counter lcount, the direction
     bool ymajor;
@@ -278,6 +279,7 @@ struct Ctx {
     Vec<Vtx*> poly[2];
     Vec<uint8_t> pflag[2];
     Vec<int32_t> snap;
+    Vec<float> lcorner; // inputs at the four corners of a line, n_np each
 
     Rt rt[pipe::kMaxTargets];
     uint32_t nrt = 0;
@@ -360,6 +362,7 @@ struct Ctx {
     void polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov);
     void emit_geom(PipePrim prim, Vtx* const* v, uint32_t n);
     void line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat);
+    void line_corner(const Vtx* a, const Vtx* b, float t, float* out, float& z, float& q) const;
     void edge(Vtx* a, Vtx* b, bool front, float offset, const float* flat);
     void point(const Vtx* v, bool front, float offset, const float* flat = nullptr);
 

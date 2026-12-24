@@ -3469,8 +3469,6 @@ void t_lines() {
                                 const uint32_t t = at + l, sgi = t / corners, c = smooth ? kCorner[t % 6] : t % 2, e = c & 1;
                                 const std::array<uint32_t, 2> sg = segs[sgi];
                                 const uint32_t src = flat ? sg[ff ? 0 : 1] : sg[e];
-                                for (uint32_t k = 0; k < 4; ++k)
-                                    bad_vtx += vsim.vary[l][4 + k] != std::bit_cast<uint32_t>(col(src, k));
                                 float cp[4];
                                 for (uint32_t k = 0; k < 4; ++k) cp[k] = std::bit_cast<float>(vsim.vary[l][k]);
                                 const float wx = float(kW) * 0.5f * (cp[0] / cp[3] + 1.0f), wy = float(kH) * 0.5f * (cp[1] / cp[3] + 1.0f);
@@ -3478,6 +3476,19 @@ void t_lines() {
                                 for (uint32_t k = 0; k < 2; ++k) {
                                     const float sz = k ? float(kH) : float(kW);
                                     S[k] = sz * 0.5f * (pos(sg[0], k) / pos(sg[0], 3) + 1.0f), E[k] = sz * 0.5f * (pos(sg[1], k) / pos(sg[1], 3) + 1.0f);
+                                }
+                                if (smooth && !flat) {
+                                    // quad corners: the values at their clip parameter t (1 / w end) / (1 / w corner), GL 4.6 eq. 14.5
+                                    const float dx = E[0] - S[0], dy = E[1] - S[1], l2 = dx * dx + dy * dy;
+                                    const float t = ((wx - S[0]) * dx + (wy - S[1]) * dy) / l2, sp = t * cp[3] / pos(sg[1], 3);
+                                    for (uint32_t k = 0; k < 4; ++k) {
+                                        const float a = col(sg[0], k), b = col(sg[1], k), want = a + (b - a) * sp;
+                                        bad_vtx += std::fabs(std::bit_cast<float>(vsim.vary[l][4 + k]) - want) >
+                                                   1e-3f + std::fabs(b - a) * cp[3] / pos(sg[1], 3) / (32.0f * std::sqrt(l2));
+                                    }
+                                } else {
+                                    for (uint32_t k = 0; k < 4; ++k)
+                                        bad_vtx += vsim.vary[l][4 + k] != std::bit_cast<uint32_t>(col(src, k));
                                 }
                                 if (!smooth) {
                                     const float* P = e ? E : S;
@@ -3552,17 +3563,18 @@ void t_lines() {
     st.vs = reinterpret_cast<pp::Shader*>(vs), st.vs_ir = &vm, st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &fm;
     st.rs.flags = (st.rs.flags & ~(abi::kPipeRsLineStipple | abi::kPipeRsFlatFirst)) | abi::kPipeRsLineSmooth;
     const float pa[4] = {-0.5f, 0.0f, 0.5f, 1.0f}, pb[4] = {0.5f, 0.0f, 2.5f, 1.0f}, pn[4] = {0.5f, 0.0f, -0.5f, 1.0f};
-    // the end's window x: z beyond the far plane clips at a quarter of the segment (x -0.25) unless clamped
-    auto end_x = [&](const One& r) { return float(kW) * 0.5f * (r.c[1][0] / r.c[1][3] + 1.0f) - 1.0f; };
+    // the end corner's window x: z beyond the far plane clips at a quarter of the segment (x -0.25) unless clamped;
+    // one pixel past the end, or at a clipped end where the depth would leave the clip range
+    auto end_x = [&](const One& r) { return float(kW) * 0.5f * (r.c[1][0] / r.c[1][3] + 1.0f); };
     One r = one(pa, pb);
     check("far plane clips the end", r.ok && std::fabs(end_x(r) - float(kW) * 0.5f * 0.75f) < 1.0f / 32);
     st.rs.flags |= abi::kPipeRsDepthClamp;
     r = one(pa, pb);
-    check("depth clamp keeps the end", r.ok && std::fabs(end_x(r) - float(kW) * 0.75f) < 1.0f / 32);
+    check("depth clamp keeps the end", r.ok && std::fabs(end_x(r) - float(kW) * 0.75f - 1.0f) < 1.0f / 32);
     st.rs.flags &= ~abi::kPipeRsDepthClamp;
     // z from 0.5 to -0.5: inside [-w, w], clipped at z 0 in [0, w] (x 0)
     r = one(pa, pn);
-    check("near plane of [-w, w]", r.ok && std::fabs(end_x(r) - float(kW) * 0.75f) < 1.0f / 32);
+    check("near plane of [-w, w]", r.ok && std::fabs(end_x(r) - float(kW) * 0.75f - 1.0f) < 1.0f / 32);
     st.rs.flags |= abi::kPipeRsClipHalfZ;
     r = one(pa, pn);
     check("near plane of [0, w]", r.ok && std::fabs(end_x(r) - float(kW) * 0.5f) < 1.0f / 32);

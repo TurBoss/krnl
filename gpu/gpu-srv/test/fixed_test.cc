@@ -943,7 +943,9 @@ static void test_images(const Objects& fo, const Objects& ro, uint32_t rounds, c
             // vertex alpha has 8 bits: the outline of an alpha test moves
             const bool alpha = s.ff.alpha_func != abi::PipeCompare::kAlways;
             const uint32_t steps = kind == Kind::kLine ? std::min(d.moved, d.cover / 8) : 0;
-            const bool ok = d.off <= 6 + d.cover / (alpha ? 20 : 50) + edge + steps;
+            // wide lines: the card's values run along the major axis, the pipe's along the line (GL 4.6 14.5.2.2)
+            const uint32_t wide = kind == Kind::kLine && s.rs.line_width > 1.5f ? d.cover / 2 : 0;
+            const bool ok = d.off <= 6 + d.cover / (alpha ? 20 : 50) + edge + steps + wide;
             bad += !ok;
             if (!check(ok, "%s %u (seed %llu, primitive %u): %u of %u pixels differ, by up to %d", kKindName[k], r, static_cast<unsigned long long>(seed),
                        static_cast<uint32_t>(s.prim), d.off, d.cover, d.worst) && out && bad <= 3) {

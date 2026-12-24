@@ -232,6 +232,8 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
         m.emit(Op::kSlt, S::rdst(e, 0x1), half, S::isrc(corner, S::swz_rep(0)));
     }
     const S::Src end = rs(e, 0);
+    // quads: k.x = the corner's t along the clipped segment, k.y = its 1 / w, k.z = its clip parameter, k.w = its w
+    const uint32_t k = m.temp();
     if (o.quad) {
         // u = unit direction, n = normal times (half width + 1); no length rejects
         const uint32_t d = m.temp(), n = m.temp(), p = m.temp();
@@ -245,18 +247,66 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
         m.emit(Op::kAdd, S::rdst(x, 0x1), S::swizzled(c1, S::swz_rep(2)), one);
         m.emit(Op::kMul, S::rdst(n, 0x3), S::rsrc(d, S::swz(1, 0, 1, 0)), rs(x, 0));
         m.emit(Op::kMov, S::rdst(n, 0x1), S::neg(rs(n, 0)));
-        // window corner: end + u or start - u, then -n (right) or +n (left)
-        m.emit(Op::kAdd, S::rdst(p, 0x3), S::rsrc(w), S::neg(S::rsrc(d)));
-        m.emit(Op::kAdd, S::rdst(x, 0x3), S::rsrc(w, S::swz(2, 3, 2, 3)), S::rsrc(d));
-        m.emit(Op::kSel, S::rdst(p, 0x3), end, S::rsrc(x), S::rsrc(p));
+        // 1 / w (iw.x start, iw.y end) and normalized z (iw.z start, iw.w end) of the clipped ends
+        const uint32_t iw = m.temp();
+        m.emit(Op::kDiv, S::rdst(iw, 0x1), one, rs(q0, 3));
+        m.emit(Op::kDiv, S::rdst(iw, 0x2), one, rs(q1, 3));
+        m.emit(Op::kMul, S::rdst(iw, 0x4), rs(q0, 2), rs(iw, 0));
+        m.emit(Op::kMul, S::rdst(iw, 0x8), rs(q1, 2), rs(iw, 1));
+        // window corner: end + u or start - u, then -n (right) or +n (left), on the grid; not past an end where 1 / w
+        // falls below 1/64 of the end's (w > 0 clip) or, with clipped quads, the depth leaves the clip range
+        const bool zcut = o.zclip && !o.zclamped;
+        const uint32_t zt = m.temp(), kh = m.imm_f(1.0f / 64.0f, o.halfz ? 0.0f : -1.0f, 1.0f, 0.0f);
+        m.emit(Op::kSel, S::rdst(x, 0x3), end, S::rsrc(d), S::neg(S::rsrc(d)));
+        m.emit(Op::kDiv, S::rdst(zt, 0x1), one, rs(d, 2));
+        m.emit(Op::kAdd, S::rdst(zt, 0x2), rs(zt, 0), one);
+        m.emit(Op::kSel, S::rdst(zt, 0x1), end, rs(zt, 1), S::neg(rs(zt, 0)));
+        m.emit(Op::kAdd, S::rdst(zt, 0x2), rs(iw, 1), S::neg(rs(iw, 0)));
+        m.emit(Op::kMad, S::rdst(zt, 0x2), rs(zt, 0), rs(zt, 1), rs(iw, 0));
+        m.emit(Op::kSel, S::rdst(zt, 0x4), end, rs(iw, 1), rs(iw, 0));
+        m.emit(Op::kMul, S::rdst(zt, 0x4), rs(zt, 2), S::msrc(kh, S::swz_rep(0)));
+        m.emit(Op::kSlt, S::rdst(zt, 0x8), rs(zt, 1), rs(zt, 2));
+        if (zcut) {
+            m.emit(Op::kAdd, S::rdst(zt, 0x2), rs(iw, 3), S::neg(rs(iw, 2)));
+            m.emit(Op::kMad, S::rdst(zt, 0x1), rs(zt, 0), rs(zt, 1), rs(iw, 2));
+            m.emit(Op::kSlt, S::rdst(zt, 0x2), rs(zt, 0), S::msrc(kh, S::swz_rep(1)));
+            m.emit(Op::kSlt, S::rdst(zt, 0x4), S::msrc(kh, S::swz_rep(2)), rs(zt, 0));
+            // or by selects: booleans only as conditions on cores without integers
+            m.emit(Op::kSel, S::rdst(zt, 0x8), rs(zt, 3), one, zero);
+            m.emit(Op::kSel, S::rdst(zt, 0x8), rs(zt, 1), one, rs(zt, 3));
+            m.emit(Op::kSel, S::rdst(zt, 0x8), rs(zt, 2), one, rs(zt, 3));
+        }
+        m.emit(Op::kSel, S::rdst(x, 0x3), rs(zt, 3), zero, S::rsrc(x));
+        m.emit(Op::kSel, S::rdst(p, 0x3), end, S::rsrc(w, S::swz(2, 3, 2, 3)), S::rsrc(w));
+        m.emit(Op::kAdd, S::rdst(p, 0x3), S::rsrc(p), S::rsrc(x));
         m.emit(Op::kSel, S::rdst(x, 0x3), rs(e, 1), S::rsrc(n), S::neg(S::rsrc(n)));
         m.emit(Op::kAdd, S::rdst(p, 0x3), S::rsrc(p), S::rsrc(x));
-        // clip position of the corner at its end's z and w
-        m.emit(Op::kSel, S::rdst(x), end, S::rsrc(q1), S::rsrc(q0));
+        m.emit(Op::kMul, S::rdst(x), S::rsrc(p, S::swz(0, 1, 0, 1)), S::msrc(kg, S::swz_rep(0)));
+        round_away(m, p, x, r, half);
+        m.emit(Op::kMul, S::rdst(p, 0x3), S::rsrc(p), S::msrc(kg, S::swz_rep(1)));
+        // the corner's t = (p - start).u / length (GL 4.6 equation 14.5); 1 / w and window z are linear in t, the
+        // values at the clip parameter t (1 / w end) / (1 / w corner)
+        m.emit(Op::kAdd, S::rdst(x, 0x3), S::rsrc(p), S::neg(S::rsrc(w)));
+        m.emit(Op::kDp2, S::rdst(k, 0x1), S::rsrc(x), S::rsrc(d));
+        m.emit(Op::kDiv, S::rdst(k, 0x1), rs(k, 0), rs(d, 2));
+        m.emit(Op::kAdd, S::rdst(x, 0x1), rs(iw, 1), S::neg(rs(iw, 0)));
+        m.emit(Op::kMad, S::rdst(k, 0x2), rs(k, 0), rs(x, 0), rs(iw, 0));
+        m.emit(Op::kMul, S::rdst(x, 0x1), rs(k, 0), rs(iw, 1));
+        m.emit(Op::kDiv, S::rdst(k, 0x4), rs(x, 0), rs(k, 1));
+        m.emit(Op::kDiv, S::rdst(k, 0x8), one, rs(k, 1));
+        m.emit(Op::kAdd, S::rdst(x, 0x1), rs(iw, 3), S::neg(rs(iw, 2)));
+        m.emit(Op::kMad, S::rdst(iw, 0x4), rs(k, 0), rs(x, 0), rs(iw, 2));
+        // the grid may leave such a corner just past the plane
+        if (zcut) {
+            m.emit(Op::kMax, S::rdst(iw, 0x4), rs(iw, 2), S::msrc(kh, S::swz_rep(1)));
+            m.emit(Op::kMin, S::rdst(iw, 0x4), rs(iw, 2), S::msrc(kh, S::swz_rep(2)));
+        }
+        // clip position of the corner at its own z and w
         m.emit(Op::kAdd, S::rdst(p, 0x3), S::rsrc(p), S::neg(S::swizzled(c0, S::swz(2, 3, 2, 3))));
         m.emit(Op::kMul, S::rdst(p, 0x3), S::rsrc(p), c1);
-        m.emit(Op::kMul, S::rdst(p, 0x3), S::rsrc(p), rs(x, 3));
-        m.emit(Op::kMov, S::rdst(p, 0xc), S::rsrc(x));
+        m.emit(Op::kMul, S::rdst(p, 0x3), S::rsrc(p), rs(k, 3));
+        m.emit(Op::kMul, S::rdst(p, 0x4), rs(iw, 2), rs(k, 3));
+        m.emit(Op::kMov, S::rdst(p, 0x8), rs(k, 3));
         m.emit(Op::kSlt, S::rdst(x, 0x1), zero, rs(rj, 0));
         m.emit(Op::kSel, S::odst(pos), rs(x, 0), S::msrc(k01, S::swz(0, 0, 0, 3)), S::rsrc(p));
     } else {
@@ -275,7 +325,8 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
         }
         lerp(r, S::rsrc(oa[i]), S::rsrc(ob[i]), 0, lo, io.mask);
         lerp(c, S::rsrc(oa[i]), S::rsrc(ob[i]), 1, hi, io.mask);
-        m.emit(Op::kSel, S::odst(i, io.mask), end, S::rsrc(c), S::rsrc(r));
+        m.emit(Op::kAdd, S::rdst(x, io.mask), S::rsrc(c), S::neg(S::rsrc(r)));
+        m.emit(Op::kMad, S::odst(i, io.mask), S::rsrc(x), rs(k, io.interp == S::Interp::kNoPerspective ? 0 : 2), S::rsrc(r));
     }
     return !m.failed();
 }

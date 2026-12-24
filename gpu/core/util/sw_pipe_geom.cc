@@ -873,6 +873,12 @@ void Ctx::edge(Vtx* a, Vtx* b, bool front, float offset, const float* flat) {
     scratch_used = mark;
 }
 
+// Window parameter of the position (x, y) on a line: (p - pa) . (pb - pa) / |pb - pa|^2 (GL 4.6 equation 14.5)
+static float line_t(const Tri& t, float x, float y) {
+    const double dx = t.ldx, dy = t.ldy;
+    return static_cast<float>(((double(x) - t.lx) * dx + (double(y) - t.ly) * dy) / (dx * dx + dy * dy));
+}
+
 // Lines are parallelograms extended along the minor axis (GL aliased / Vulkan non-strict lines):
 // one pixel per major-axis column for width 1, half-open at the end point.
 void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat) {
@@ -883,7 +889,6 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
     if (dx == 0.0f && dy == 0.0f) return;
     const float h = line_w * 0.5f;
     const float ox = fm::fabs(dx) >= fm::fabs(dy) ? 0.0f : h, oy = ox == 0.0f ? h : 0.0f;
-    const Vtx* ends[4] = {a, b, b, a};
     const float sgn[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
     int32_t X[4], Y[4];
     // Ends one sub-pixel back along the major axis: the start column is in and the end column out in every
@@ -896,7 +901,7 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
     Tri t;
     t.flat = flat, t.front = front, t.kind = kPrimLine, t.offset = offset, t.rect = &views[cur_view].line;
     t.px = t.py = t.psize = 0.0f;
-    t.lx = xa, t.ly = ya, t.lcount = static_cast<uint32_t>(stip), t.ymajor = ox != 0.0f;
+    t.lx = xa, t.ly = ya, t.ldx = dx, t.ldy = dy, t.lcount = static_cast<uint32_t>(stip), t.ymajor = ox != 0.0f;
     if (line_aa) {
         // Antialiased: the rectangle of the line's width around the segment, grown one pixel for partial coverage
         const float len = fm::sqrt(dx * dx + dy * dy), ux = dx / len, uy = dy / len, ah = line_aw * 0.5f;
@@ -921,18 +926,33 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
         for (int k = 0; k < 4; ++k) {
             // on the card's grid, the coverage geometry where the card has the vertex
             const float x = on_grid(static_cast<float>(X[k]) / kSub), y = on_grid(static_cast<float>(Y[k]) / kSub), px = x - xa, py = y - ya;
-            c[k] = {x, y, a, b, k == 1 || k == 2 ? 1.0f : 0.0f, {}, {py * t.ux - px * t.uy, px * t.ux + py * t.uy, t.len, t.lh}};
+            c[k] = {x, y, a, b, line_t(t, x, y), {}, {py * t.ux - px * t.uy, px * t.ux + py * t.uy, t.len, t.lh}};
         }
         return batch_quad(c, offset, front, flat);
     }
+    // The corners carry the values at their own t, which makes them a linear function of the position
+    float cz[4], cq[4];
+    for (int k = 0; k < 4; ++k)
+        line_corner(a, b, line_t(t, static_cast<float>(X[k]) / kSub, static_cast<float>(Y[k]) / kSub), lcorner.data() + size_t(k) * n_np, cz[k], cq[k]);
     constexpr int kIdx[2][3] = {{0, 1, 2}, {0, 2, 3}};
     for (const auto& tri : kIdx) {
         for (int k = 0; k < 3; ++k) {
-            const Vtx* v = ends[tri[k]];
-            t.X[k] = X[tri[k]], t.Y[k] = Y[tri[k]], t.z[k] = v->win[2], t.q[k] = v->win[3], t.a[k] = attr(v);
+            const int c = tri[k];
+            t.X[k] = X[c], t.Y[k] = Y[c], t.z[k] = cz[c], t.q[k] = cq[c], t.a[k] = lcorner.data() + size_t(c) * n_np;
         }
         raster(t);
     }
+}
+
+// The inputs of a line at window parameter t (GL 4.6 section 14.5.1 equations 14.6 and 14.7): perspective ones at the
+// clip parameter of t, noperspective ones and the depth at t itself
+void Ctx::line_corner(const Vtx* a, const Vtx* b, float t, float* out, float& z, float& q) const {
+    const float qa = a->win[3], qb = b->win[3];
+    q = gr::lerp(qa, qb, t), z = gr::lerp(a->win[2], b->win[2], t);
+    const float s = q != 0.0f ? t * qb / q : t;
+    const float *fa = attr(a), *fb = attr(b);
+    for (uint32_t k = 0; k < n_lin; ++k) out[k] = gr::lerp(fa[k], fb[k], s);
+    for (uint32_t k = n_lin; k < n_np; ++k) out[k] = gr::lerp(fa[k], fb[k], t);
 }
 
 // Whether the triangle of subpixel corners X, Y covers the sample (sx, sy) as raster() decides: top-left rule
@@ -956,7 +976,6 @@ void Ctx::batch_line(const Vtx* a, const Vtx* b, const int32_t* X, const int32_t
     const int32_t* M = t.ymajor ? Y : X; // major, minor coordinates of the corners
     const int32_t* N = t.ymajor ? X : Y;
     if (M[1] == M[0] || M[2] == M[3]) return;
-    const double span = double(M[1]) - double(M[0]);
     const bool stipple = st->rs.flags & abi::kPipeRsLineStipple;
     const uint32_t factor = st->rs.line_factor ? st->rs.line_factor : 1u, pattern = st->rs.line_pattern;
     const int32_t t0[3] = {0, 1, 2}, t1[3] = {0, 2, 3};
@@ -968,8 +987,8 @@ void Ctx::batch_line(const Vtx* a, const Vtx* b, const int32_t* X, const int32_t
         return covers(TX[0], TY[0], sx, sy) || covers(TX[1], TY[1], sx, sy);
     };
     auto corner = [&](int32_t mj, int32_t mn) {
-        const float fm_ = static_cast<float>(mj), fn = static_cast<float>(mn);
-        return Corner{t.ymajor ? fn : fm_, t.ymajor ? fm_ : fn, a, b, static_cast<float>((double(mj) * kSub - M[0]) / span), {}, {}};
+        const float fm_ = static_cast<float>(mj), fn = static_cast<float>(mn), x = t.ymajor ? fn : fm_, y = t.ymajor ? fm_ : fn;
+        return Corner{x, y, a, b, line_t(t, x, y), {}, {}};
     };
     int32_t run_lo = 0, run_hi = 0, r0 = 0, r1 = -1; // open run: major pixels, minor rows
     auto flush = [&] {

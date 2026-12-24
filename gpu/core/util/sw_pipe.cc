@@ -58,7 +58,7 @@ void Ctx::reset_for_draw() {
     scratch_used = scratch_cap = 0;
     eslot.clear(); hash.clear(); gen = 0;
     poly[0].clear(); poly[1].clear(); pflag[0].clear(); pflag[1].clear();
-    snap.clear();
+    snap.clear(); lcorner.clear();
     nrt = 0; ds = Ds{}; ds_on = early = false;
     samples = nullptr; count_early = false;
     msx = msy = 0; ms_alpha = -1;
@@ -613,7 +613,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         (!batch && !planes.resize(nplanes_fs + 4)) || !eslot.resize(d.count < kBatch ? d.count : kBatch) ||
         (d.indexed && !hash.resize(1u << kHashBits)) ||
         !poly[0].resize(maxpoly) || !poly[1].resize(maxpoly) || !pflag[0].resize(maxpoly) || !pflag[1].resize(maxpoly) ||
-        !snap.resize(2 * maxpoly))
+        !snap.resize(2 * maxpoly) || (!batch && !lcorner.resize(size_t(4) * n_np)))
         return false;
     run();
     return true;

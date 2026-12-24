@@ -69,7 +69,75 @@ static void test_restart_index() {
     }
 }
 
+// Values along a line (GL 4.6 section 14.5.1): t = (pr - pa) . (pb - pa) / |pb - pa|^2 at the fragment centre pr,
+// perspective-correct by equation 14.6, noperspective values and the depth linear in t by equation 14.7; wide and smooth
+// lines may use the same t for every fragment (section 14.5.2.2, 14.5.2.3)
+static void test_line_interp() {
+    const float xa = 4.25f, ya = 10.25f, xb = 50.75f, yb = 31.875f, wa = 1.0f, wb = 3.0f, za = -0.5f, zb = 0.6f, fa = 0.2f, fb = 0.9f;
+    struct Case { Interp in; float width; bool smooth; bool persp; };
+    const Case cases[] = {{Interp::kNoPerspective, 1, false, false}, {Interp::kSmooth, 1, false, true}, {Interp::kSmooth, 3, false, true},
+                          {Interp::kNoPerspective, 1, true, false}, {Interp::kSmooth, 2, true, true}, {Interp::kSmooth, 1, false, false}};
+    for (const Case& k : cases) {
+        Scene sc(64, 64);
+        sc.shaders(vs_pass(1), fs_custom([&](Module& m) {
+            const uint32_t v = m.input(Sem::kGeneric, 0, k.in), fc = m.input(Sem::kFragCoord), o = m.output(Sem::kColor, 0);
+            m.emit(Op::kMov, odst(o, 0x1), isrc(v));
+            m.emit(Op::kMov, odst(o, 0x2), isrc(fc, swz_rep(2)));
+            m.emit(Op::kMov, odst(o, 0xc), msrc(m.imm_f(0, 0, 0, 1)));
+        }));
+        const float w0 = k.persp ? wa : 1.0f, w1 = k.persp ? wb : 1.0f;
+        sc.verts({(xa / 32 - 1) * w0, (ya / 32 - 1) * w0, za * w0, w0, fa, 0, 0, 1, (xb / 32 - 1) * w1, (yb / 32 - 1) * w1, zb * w1, w1, fb, 0, 0, 1}, 2);
+        sc.st.rs.line_width = k.width;
+        if (k.smooth) sc.st.rs.flags |= abi::kPipeRsLineSmooth;
+        sc.draw(abi::PipePrim::kLines, 2);
+        const double dx = xb - xa, dy = yb - ya, l2 = dx * dx + dy * dy;
+        int bad = 0, n = 0;
+        double worst = 0;
+        for (uint32_t y = 0; y < 64; ++y)
+            for (uint32_t x = 0; x < 64; ++x) {
+                float o[4];
+                sc.c(x, y, o);
+                if (o[3] <= 0) continue;
+                const double t = ((x + 0.5 - xa) * dx + (y + 0.5 - ya) * dy) / l2;
+                if (t < 0 || t > 1) continue; // smooth lines cover squares beyond the ends
+                const double f = k.in == Interp::kNoPerspective ? fa + (fb - fa) * t : ((1 - t) * fa / w0 + t * fb / w1) / ((1 - t) / w0 + t / w1);
+                const double z = (za + 1) / 2 + ((zb + 1) / 2 - (za + 1) / 2) * t;
+                const double e = std::fmax(std::fabs(o[0] - f), std::fabs(o[1] - z));
+                ++n, worst = std::fmax(worst, e), bad += e > 2e-5;
+            }
+        CHECKM(bad == 0 && n > 40, "width %g smooth %d persp %d: %d of %d off, worst %g", k.width, k.smooth, k.persp, bad, n, worst);
+    }
+}
+
+// Raster batches of converted lines (sw::RasterBatch::prims): every corner carries the values of equation 14.6 and 14.7
+// at its own t, so the driver's interpolation across the rectangles gives them at each fragment centre
+static void test_line_batch_interp() {
+    const float xa = 4.25f, ya = 10.25f, xb = 50.75f, yb = 31.875f, wa = 1.0f, wb = 3.0f, za = -0.5f, zb = 0.6f, fa = 0.2f, fb = 0.9f;
+    for (int smooth = 0; smooth < 2; ++smooth) {
+        Scene sc(64, 64);
+        sc.shaders(vs_pass(1), fs_vary(0));
+        sc.verts({(xa / 32 - 1) * wa, (ya / 32 - 1) * wa, za * wa, wa, fa, 0, 0, 1, (xb / 32 - 1) * wb, (yb / 32 - 1) * wb, zb * wb, wb, fb, 0, 0, 1}, 2);
+        sc.st.vb[0].mem.vram += reinterpret_cast<uintptr_t>(vram.data()); // batches take CPU addresses
+        if (smooth) sc.st.rs.flags |= abi::kPipeRsLineSmooth;
+        sw::RasterBatch b;
+        b.prims = true, b.limit = 1u << 16;
+        pipe::Draw d;
+        d.prim = abi::PipePrim::kLines, d.count = 2;
+        CHECK(sw::prepare_triangles(sc.st, d, b));
+        const double dx = xb - xa, dy = yb - ya, l2 = dx * dx + dy * dy;
+        int bad = 0;
+        for (const sw::RasterVertex& v : b.vertices) {
+            const double t = ((v.x - xa) * dx + (v.y - ya) * dy) / l2, f = ((1 - t) * fa / wa + t * fb / wb) / ((1 - t) / wa + t / wb);
+            const double q = (1 - t) / wa + t / wb, z = (za + 1) / 2 + ((zb + 1) / 2 - (za + 1) / 2) * t;
+            bad += std::fabs(v.value[0] - f) > 2e-5 || std::fabs(v.inv_w - q) > 2e-5 || std::fabs(v.z - z) > 2e-5;
+        }
+        CHECKM(bad == 0 && b.vertices.size() >= 6, "smooth %d: %d of %zu corners off", smooth, bad, b.vertices.size());
+    }
+}
+
 static void test_raster_conformance() {
     test_degenerate_polygon();
     test_restart_index();
+    test_line_interp();
+    test_line_batch_interp();
 }

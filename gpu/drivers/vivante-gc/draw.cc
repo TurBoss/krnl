@@ -1139,8 +1139,9 @@ bool expands(const P::State& st, const P::Draw& dr) {
 }
 
 bool same(const U::LineVs& a, const U::LineVs& b) {
-    return a.quad == b.quad && a.halfz == b.halfz && a.zclip == b.zclip && a.subpixel_bits == b.subpixel_bits &&
-           a.flat == b.flat && a.first == b.first && a.binding == b.binding && a.same == b.same;
+    return a.quad == b.quad && a.halfz == b.halfz && a.zclip == b.zclip && a.zclamped == b.zclamped &&
+           a.subpixel_bits == b.subpixel_bits && a.flat == b.flat && a.first == b.first && a.binding == b.binding &&
+           a.same == b.same;
 }
 
 LineShader* line_shader(ShaderObj& o, const S::Module& ir, const U::LineVs* vs, bool quad, bool stipple) {
