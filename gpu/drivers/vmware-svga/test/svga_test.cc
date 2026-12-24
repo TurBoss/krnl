@@ -1335,7 +1335,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
 // Blits between textures of the driver's layout against the software blit of linear copies of their images
 void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
     S::SvgaDev& d = S::dev(b);
-    uint32_t copies = 0, drawn = 0, differ = 0, pixels = 0, worst = 0;
+    uint32_t copies = 0, drawn = 0, differ = 0, pixels = 0, worst = 0, targets[4] = {};
     struct Tex { P::Texture t; S::SysBo* bo; };
     auto make = [&](PipeFmt f, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint32_t layers, uint32_t levels) {
         Tex x;
@@ -1357,17 +1357,27 @@ void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
                                                                          PipeFmt::kR32G32B32A32Float});
         const PipeFmt df = ints || rng() % 3 == 0 ? sf : pick(rng, {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB8G8R8A8Unorm,
                                                                       PipeFmt::kR32G32B32A32Float, PipeFmt::kB5G6R5Unorm});
-        const uint32_t layers = rng() % 3 == 0 ? 1 + rng() % 3 : 1;
-        const abi::PipeTexTarget st_ = layers > 1 ? abi::PipeTexTarget::k2DArray : abi::PipeTexTarget::k2D;
-        const uint32_t w0 = 1 + rng() % 70, h0 = 1 + rng() % 50;
+        uint32_t layers = rng() % 3 == 0 ? 1 + rng() % 3 : 1;
+        abi::PipeTexTarget st_ = layers > 1 ? abi::PipeTexTarget::k2DArray : abi::PipeTexTarget::k2D;
+        uint32_t w0 = 1 + rng() % 70, h0 = 1 + rng() % 50;
+        // Faces of cube maps and slices of 3D textures, from a side generator to keep the others as they were
+        std::mt19937 side(n * 131u + count);
+        const uint32_t other = side() % 4;
+        if (other == 1) st_ = abi::PipeTexTarget::kCube, layers = 6, h0 = w0;
+        else if (other == 2) st_ = abi::PipeTexTarget::kCubeArray, layers = 12, h0 = w0;
+        else if (other == 3) st_ = abi::PipeTexTarget::k3D, layers = 1 + side() % 5;
+        const bool vol = st_ == abi::PipeTexTarget::k3D;
         Tex src = make(sf, st_, w0, h0, layers, w0 > 1 || h0 > 1 ? 1 + rng() % 2 : 1); // a 1x1 image has one level
         Tex dst = make(df, abi::PipeTexTarget::k2D, 1 + rng() % 70, 1 + rng() % 50, 1, 1);
-        const uint32_t sl = rng() % src.t.levels, slay = rng() % layers;
+        const uint32_t sl = rng() % src.t.levels;
+        auto slices = [&](uint32_t l) { return vol ? std::max(layers >> l, 1u) : layers; };
+        const uint32_t slay = rng() % slices(sl);
         const uint32_t sw = std::max(src.t.width >> sl, 1u), sh = std::max(src.t.height >> sl, 1u);
+        targets[other] += 1;
         const uint32_t sbpp = P::fmt_info(sf).bytes, dbpp = P::fmt_info(df).bytes;
         std::vector<uint8_t> simg(size_t{sw} * sh * sbpp), dimg(size_t{dst.t.width} * dst.t.height * dbpp);
         for (uint32_t l = 0; l < src.t.levels; ++l)
-            for (uint32_t z = 0; z < layers; ++z) {
+            for (uint32_t z = 0; z < slices(l); ++z) {
                 std::vector<uint8_t> px(size_t{std::max(src.t.width >> l, 1u)} * std::max(src.t.height >> l, 1u) * sbpp);
                 fill(px, sf);
                 check(b->pipe_tex_write(b, src.t, l, z, 0, 0, std::max(src.t.width >> l, 1u), std::max(src.t.height >> l, 1u), px.data()),
@@ -1465,7 +1475,8 @@ void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
         S::bo_give(d, src.bo), S::bo_give(d, dst.bo);
     }
     check(!differ, "blits: %u of %u pixels differ", differ, pixels);
-    printf("%-12s %u copies, %u drawn, %u of %u pixels differ, worst %u\n", "dx-blit", copies, drawn, differ, pixels, worst);
+    printf("%-12s %u copies, %u drawn (from %u cube, %u cube array, %u 3D textures), %u of %u pixels differ, worst %u\n",
+           "dx-blit", copies, drawn, targets[1], targets[2], targets[3], differ, pixels, worst);
 }
 
 // hw_lines: the device offers line stipple and widths (V:159-161), else the driver's GS draws them. evict: bounds of

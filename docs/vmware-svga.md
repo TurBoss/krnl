@@ -228,7 +228,8 @@ word in cb15).
   their bits).
 - **`pipe_blit`:** same format, unscaled and unmirrored: `PRED_COPY_REGION`. Else a textured rectangle: linear filters
   sample, nearest ones fetch the texel of each pixel centre computed in integers (exact at texel edges). Sources: 2D and
-  2D array surfaces; others return false. `pipe_copy`: `DX_BUFFER_COPY` between BOs, the CPU within one.
+  2D array surfaces, faces of cube maps and cube map arrays through a 2D array view of them, slices of 3D textures (a
+  filter samples the slice's centre); others return false. `pipe_copy`: `DX_BUFFER_COPY` between BOs, the CPU within one.
 
 The host test checks every command against the model, which walks the page tables through separately mapped pages
 (reversed and between inaccessible pages), keeps MOB records and the view table in guest memory, refuses commands in the
@@ -273,6 +274,7 @@ UNVERIFIED (only the model answers them):
 - clip distances numbered by register rank; GL_CLAMP taken as clamp to edge; texel buffer offsets;
 - layered clears and layered targets on the draw path (declined); translated draws over 512 KiB (declined);
 - destroying state objects and shaders the context binds after unbinding them in the same buffer;
+- 2D array shader resource views of cube map surfaces (blit sources; D3D11 allows them);
 - the rasterizer state's line width and stipple (`lineStippleFactor` sent as GL's factor minus one, as Mesa's svga
   does) and how the host rasterizes them; that a strip cut restarts the stipple counter;
 - stream output: the layouts of `DX_DEFINE_STREAMOUTPUT` and `DX_SET_SOTARGETS` (svga3d_dx.h:1466-1527, 521-533),
@@ -311,6 +313,6 @@ Next:
    same draw must see the depth an earlier one wrote. Without `kPipeFeat2DepthBounds` the stack exposes nothing:
    Vulkan reports `depthBounds` VK_FALSE (vk_device.cc), libGL has no EXT_depth_bounds_test, gpu-srv refuses
    `kPipeDsDepthBounds` (pipe_srv.cc), and `pipe_draw_supported` declines the flag.
-2. Multisampling, cube and 3D blit sources, geometry shaders and streamout (SM4 has them).
+2. Multisampling, geometry shaders and streamout (SM4 has them).
 3. The shared `fixed_driver.h` rig does not apply: the driver has no fixed-function hooks, libGL's generated shaders
    take that path.

@@ -591,6 +591,10 @@ struct DxModel {
         if (tx.fmt == PipeFmt::kNone) return g.fail("view format", d[1]), false;
         using T = abi::PipeTexTarget;
         const uint32_t dim = d[2];
+        // D3D11 views: 3D ones of volumes only, cube ones of cube maps, 2D (array) ones of 2D and cube resources
+        const bool svol = sf.flags & (1u << 15), scube = sf.flags & 1u;
+        if (dim != 1 && ((dim == 4) != svol || (dim == 5 && !scube) || (dim == 2 && scube)))
+            return g.fail("view dimension of the surface", dim), false;
         tx.width = sf.w, tx.height = sf.h, tx.levels = sf.levels;
         if (dim == 1) { // buffers: the elements of a 1D texture
             tx.target = T::kBuffer, tx.width = d[4], tx.height = 1, tx.levels = 1, tx.depth = 1;

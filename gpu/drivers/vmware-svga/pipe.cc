@@ -102,7 +102,7 @@ struct Px {
     uint32_t cb_sid[3][kSm4Units], vb_sid[P::kMaxVertexBuffers + 1], ib_sid = kInvalidId;
     P::Shader *clear_vs = nullptr, *clear_fs = nullptr; // the rectangle of masked and scissored clears
     // Scaled blits: nearest by result type and linear, of 2D and 2D array sources
-    P::Shader *blit_vs = nullptr, *blit_fs[4][2] = {};
+    P::Shader *blit_vs = nullptr, *blit_fs[4][3] = {}; // by kind, then 2D, 2D array and 3D
     Px() {
         for (auto& t : cb_sid) for (uint32_t& v : t) v = kInvalidId;
         for (uint32_t& v : vb_sid) v = kInvalidId;
@@ -148,14 +148,15 @@ ResDesc tex_desc(SvgaDev& d, const P::Texture& t) {
     r.flags = kSurfBindShaderResource | (depth ? kSurfBindDepthStencil : 0u);
     if (!depth && (dxfmt(d, r.fmt) & kDxFmtColorTarget)) r.flags |= kSurfBindRenderTarget;
     r.w = t.width, r.h = t.height, r.levels = t.levels ? t.levels : 1;
-    switch (t.target) {
+    const abi::PipeTexTarget st = P::stored_target(t); // a view samples another target of the surface
+    switch (st) {
     case T::k3D: r.depth = t.depth, r.flags |= kSurfVolume; break;
-    case T::kCube: case T::kCubeArray: r.layers = t.depth, r.flags |= kSurfCubemap | (t.target == T::kCubeArray ? kSurfArray : 0u); break;
+    case T::kCube: case T::kCubeArray: r.layers = t.depth, r.flags |= kSurfCubemap | (st == T::kCubeArray ? kSurfArray : 0u); break;
     case T::k1DArray: case T::k2DArray: case T::k2DMSArray: r.layers = t.depth, r.flags |= kSurfArray; break;
     case T::kBuffer: return buffer_desc(t.width * P::fmt_info(t.fmt).bytes, kSurfBindShaderResource);
     default: break;
     }
-    if (t.target == T::k1D || t.target == T::k1DArray) r.h = 1;
+    if (st == T::k1D || st == T::k1DArray) r.h = 1;
     if (t.samples > 1) r.fmt = 0; // multisampled surfaces: not yet
     return r;
 }
@@ -1576,25 +1577,28 @@ bool clear(FbDev* self, P::State& st, const P::Clear& c) {
 // The rectangle of a blit: a strip from SV_VertexID with texture coordinates (u0, v0) + (vid & 1, vid >> 1) * (du, dv) of
 // VS constant 0. Linear filters sample unit 0 there; nearest ones fetch the texel of each pixel centre in integers:
 // base + sign * (((2 (p - d0) + 1) * size + bias) / den) per axis from FS constants (d0, size), (den, bias), (base, sign)
-P::Shader* blit_fs(FbDev* self, uint32_t kind, bool array) {
+// dim: 0 2D, 1 2D array (also a face of a cube map, viewed as one), 2 a slice of a 3D texture (FS constants row 3: the
+// slice for texel fetches, its centre in texture coordinates for filtering)
+P::Shader* blit_fs(FbDev* self, uint32_t kind, uint32_t dim) {
     Px& p = px(dev(self));
-    P::Shader*& sh = p.blit_fs[kind][array];
+    P::Shader*& sh = p.blit_fs[kind][dim];
     if (sh) return sh;
     S::Module fs;
     fs.stage = S::Stage::kFragment;
     const uint32_t o = fs.output(S::Sem::kColor, 0);
-    const S::TexTarget target = array ? S::TexTarget::k2DArray : S::TexTarget::k2D;
+    const S::TexTarget target = dim == 2 ? S::TexTarget::k3D : dim ? S::TexTarget::k2DArray : S::TexTarget::k2D;
     fs.sampler(0, target, kind == 1 ? S::TexRet::kUint : kind == 2 ? S::TexRet::kInt : S::TexRet::kFloat);
     const uint32_t t = fs.temp();
     fs.emit(S::Op::kMov, S::rdst(t), S::msrc(fs.imm_u(0, 0, 0, 0)));
     if (kind == 3) {
         const uint32_t tc = fs.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective, 3);
         fs.emit(S::Op::kMov, S::rdst(t, 3), S::isrc(tc));
+        if (dim == 2) fs.cbuf(0, 4), fs.emit(S::Op::kMov, S::rdst(t, 4), S::csrc(0, 3, S::swz(1, 1, 1, 1)));
         S::Inst& i = fs.emit(S::Op::kTex, S::odst(o), S::rsrc(t));
         i.unit = 0, i.target = target;
     } else {
         const uint32_t fc = fs.input(S::Sem::kFragCoord, 0, S::Interp::kNoPerspective, 3);
-        fs.cbuf(0, 3);
+        fs.cbuf(0, dim == 2 ? 4 : 3);
         const S::Src lo = S::csrc(0, 0), mid = S::csrc(0, 1), hi = S::csrc(0, 2);
         fs.emit(S::Op::kF2U, S::rdst(t, 3), S::isrc(fc));
         fs.emit(S::Op::kISub, S::rdst(t, 3), S::rsrc(t), lo);
@@ -1605,7 +1609,7 @@ P::Shader* blit_fs(FbDev* self, uint32_t kind, bool array) {
         fs.emit(S::Op::kUDiv, S::rdst(t, 3), S::rsrc(t), mid);
         fs.emit(S::Op::kIMul, S::rdst(t, 3), S::rsrc(t), S::swizzled(hi, S::swz(2, 3, 2, 3)));
         fs.emit(S::Op::kIAdd, S::rdst(t, 3), S::rsrc(t), hi);
-        fs.emit(S::Op::kMov, S::rdst(t, 4), S::msrc(fs.imm_u(0, 0, 0, 0)));
+        fs.emit(S::Op::kMov, S::rdst(t, 4), dim == 2 ? S::csrc(0, 3, S::swz(0, 0, 0, 0)) : S::msrc(fs.imm_u(0, 0, 0, 0)));
         S::Inst& i = fs.emit(S::Op::kTxf, S::odst(o), S::rsrc(t), S::msrc(fs.imm_u(0, 0, 0, 0)));
         i.unit = 0, i.target = target;
     }
@@ -1654,27 +1658,30 @@ bool blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surfac
         res_wrote(*rd);
         return true;
     }
-    // Scaled, mirrored or converting: a draw sampling the source, from a 2D or 2D array texture of the driver's layout
+    // Scaled, mirrored or converting: a draw sampling the source, a texture of the driver's layout. A face of a cube
+    // map through a 2D array view of it (D3D11 allows these of cube resources), a slice of a 3D texture as itself
     using T = abi::PipeTexTarget;
     const P::FmtInfo& si = P::fmt_info(src.fmt);
-    if (same || src.tiling || src.driver_zs || (src.target != T::k2D && src.target != T::k2DArray) || si.kind == P::kDepth ||
-        P::fmt_info(dst.fmt).kind == P::kDepth || P::fmt_is_integer(src.fmt) != P::fmt_is_integer(dst.fmt))
+    const bool cube = src.target == T::kCube || src.target == T::kCubeArray, vol = src.target == T::k3D;
+    if (same || src.tiling || src.driver_zs || (src.target != T::k2D && src.target != T::k2DArray && !cube && !vol) ||
+        si.kind == P::kDepth || P::fmt_info(dst.fmt).kind == P::kDepth || P::fmt_is_integer(src.fmt) != P::fmt_is_integer(dst.fmt))
         return false;
     const bool scaled = dr.w != sr.w || dr.h != sr.h;
     const bool lin = filter == abi::PipeFilter::kLinear && scaled && !P::fmt_is_integer(src.fmt);
     const uint32_t kind = lin ? 3 : si.kind == P::kUint ? 1 : si.kind == P::kSint ? 2 : 0;
-    const bool array = src.target == T::k2DArray;
+    const uint32_t dim = vol ? 2 : src.target == T::k2DArray || cube ? 1 : 0;
     P::Shader* vs = blit_vs(self);
-    P::Shader* fs = vs ? blit_fs(self, kind, array) : nullptr;
+    P::Shader* fs = vs ? blit_fs(self, kind, dim) : nullptr;
     P::State* bs = fs ? usr::make<P::State>() : nullptr;
     if (!bs) return false;
     bs->ncolor = 1, bs->color[0] = dst, bs->vs = vs, bs->fs = fs;
     bs->vp = {static_cast<float>(dr.x), static_cast<float>(dr.y), static_cast<float>(dr.w), static_cast<float>(dr.h), 0, 1};
     bs->rs.flags = abi::kPipeRsClipHalfZ | abi::kPipeRsFrontCcw;
     P::TexBinding& tb = bs->tex[P::kStageFs][0];
-    tb.tex.mem = src.mem, tb.tex.fmt = src.fmt, tb.tex.target = src.target, tb.tex.width = src.tex_width;
+    tb.tex.mem = src.mem, tb.tex.fmt = src.fmt, tb.tex.target = cube ? T::k2DArray : src.target, tb.tex.width = src.tex_width;
     tb.tex.height = src.tex_height, tb.tex.depth = src.depth, tb.tex.levels = src.levels, tb.tex.driver_layout = true;
-    tb.tex.base_level = tb.tex.max_level = sl, tb.tex.first_layer = slay, tb.tex.layers = 1;
+    tb.tex.base_level = tb.tex.max_level = sl, tb.tex.first_layer = vol ? 0 : slay, tb.tex.layers = vol ? 0 : 1;
+    if (cube) tb.tex.storage_target = src.target;
     tb.samp.min = tb.samp.mag = lin ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest, tb.samp.mip = abi::PipeMipFilter::kNone;
     for (auto& w : tb.samp.wrap) w = abi::PipeWrap::kClampToEdge;
     // Source rectangle in the level's normalized coordinates, a mirrored axis from its far edge
@@ -1686,9 +1693,10 @@ bool blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surfac
     const float c[4] = {u0, v0, u1 - u0, v1 - v0};
     bs->cb[0][0].cpu = reinterpret_cast<const uint8_t*>(c), bs->cb[0][0].bytes = 16;
     // Nearest texels: a mirrored axis counts down from its far edge, floor(s1 - q) = s1 - ceil(q)
-    const uint32_t f[12] = {dr.x, dr.y, sr.w, sr.h, 2 * dr.w, 2 * dr.h, mirror_x ? 2 * dr.w - 1 : 0u, mirror_y ? 2 * dr.h - 1 : 0u,
+    const uint32_t ld = src.depth >> sl ? src.depth >> sl : 1u;
+    const uint32_t f[16] = {dr.x, dr.y, sr.w, sr.h, 2 * dr.w, 2 * dr.h, mirror_x ? 2 * dr.w - 1 : 0u, mirror_y ? 2 * dr.h - 1 : 0u,
                             mirror_x ? sr.x + sr.w : sr.x, mirror_y ? sr.y + sr.h : sr.y, mirror_x ? ~0u : 1u,
-                            mirror_y ? ~0u : 1u};
+                            mirror_y ? ~0u : 1u, slay, fb32((2.0f * static_cast<float>(slay) + 1) / (2.0f * static_cast<float>(ld)))};
     bs->cb[P::kStageFs][0].cpu = reinterpret_cast<const uint8_t*>(f), bs->cb[P::kStageFs][0].bytes = sizeof(f);
     P::Draw dw;
     dw.prim = abi::PipePrim::kTriangleStrip, dw.count = 4;
@@ -1894,8 +1902,8 @@ void pipe_drop_sid(SvgaDev& d, uint32_t sid) {
 void pipe_fini(SvgaDev& d) {
     Px* p = d.gb.px;
     if (!p) return;
-    P::Shader* own[11] = {p->clear_vs, p->clear_fs, p->blit_vs};
-    for (uint32_t k = 0; k < 8; ++k) own[3 + k] = p->blit_fs[k / 2][k % 2];
+    P::Shader* own[15] = {p->clear_vs, p->clear_fs, p->blit_vs};
+    for (uint32_t k = 0; k < 12; ++k) own[3 + k] = p->blit_fs[k / 3][k % 3];
     for (P::Shader* sh : own)
         if (sh) {
             Shader* x = reinterpret_cast<Shader*>(sh);
