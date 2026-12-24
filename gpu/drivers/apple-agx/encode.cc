@@ -289,6 +289,8 @@ bool zs_texture_desc(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kText
     const bool ms_ok = ns > 1 && t.target == abi::PipeTexTarget::k2DMS;
     if (t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect && !ms_ok)
         return fail(why, "depth/stencil texture target");
+    // zs_layout and zs_ms_layout hold one layer, without a layer stride
+    if (t.first_layer || pp::view_layers(t) != 1) return fail(why, "depth/stencil texture layers");
     d.dim = ns > 1 ? desc::TexDim::k2DMs : desc::TexDim::k2D, d.layout = desc::Layout::kGpu, d.samples = ns;
     d.channels = fi.channels, d.type = fi.type;
     fmt::compose(fi, t.swizzle, d.swz);
@@ -325,7 +327,7 @@ bool texture_desc(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kTexture
         if (t.levels > 1 || pp::view_layers(t) > 1 || d.dim != desc::TexDim::k2D) return fail(why, "linear texture");
         d.layout = desc::Layout::kLinear;
         d.linear_stride = pp::linear_pitch(t, 0);
-        d.address = base;
+        d.address = base + pp::linear_offset(t, 0, t.first_layer);
     }
     if (!desc::pack_texture(d, out)) return fail(why, "texture descriptor");
     return true;
@@ -488,7 +490,7 @@ bool image_pbe(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kPbeBytes],
         if (t.levels > 1 || pp::view_layers(t) > 1 || p.dim != desc::TexDim::k2D) return fail(why, "linear image");
         p.layout = desc::Layout::kLinear;
         p.linear_stride = pp::linear_pitch(t, 0);
-        p.buffer = base;
+        p.buffer = base + pp::linear_offset(t, 0, t.first_layer);
     }
     if (!desc::pack_pbe(p, out)) return fail(why, "PBE descriptor");
     return true;

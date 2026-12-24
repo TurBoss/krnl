@@ -1653,6 +1653,94 @@ void t_vertex_formats() {
     check("bc1 declined", !enc::vertex_format(abi::PipeFmt::kBc1Unorm));
 }
 
+// Layer views of storage that holds one layer per descriptor: linear 2D arrays start at the view's layer, the
+// single-layer depth/stencil layouts decline any other layer
+void t_layer_views() {
+    constexpr uint64_t kTex = 0x40000;
+    const auto descs = [](Fixture& fx, pp::State& st, const char* name, uint32_t count) -> const uint8_t* {
+        pp::Draw d;
+        d.count = 3;
+        enc::Pass pass;
+        const char* why = nullptr;
+        const bool drew = enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why);
+        check((std::string(name) + " draw").c_str(), drew);
+        if (!drew) return std::printf("  why: %s\n", why ? why : "?"), nullptr;
+        enc::PassWords w;
+        const uint8_t* stream = enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+        Vdm v;
+        if (stream) decode_draw(stream, v);
+        const uint8_t* pw = stream ? fx.mock.at(v.ppp, v.ppp_words * 4) : nullptr;
+        if (!pw) return check((std::string(name) + " pass words").c_str(), false), nullptr;
+        const Usc fu = decode_usc(fx.mock, kUscBase + (uint64_t{decode_ppp(pw).fs[1]} >> 6 << 6));
+        if (fu.textures.size() != 1 || fu.textures[0].count != count) return check((std::string(name) + " table").c_str(), false), nullptr;
+        return fx.mock.at(fu.textures[0].buffer, count * 24);
+    };
+    {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        sh::Module m = tex_fs(1);
+        enc::Shader* fs = enc::shader_create(m);
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+        pp::TexBinding& tb = st.tex[pp::kStageFs][1];
+        tb.tex.fmt = abi::PipeFmt::kR8G8B8A8Unorm, tb.tex.width = 16, tb.tex.height = 8, tb.tex.depth = 3, tb.tex.levels = 1;
+        tb.tex.mem = {kTex, pp::linear_size(tb.tex.fmt, abi::PipeTexTarget::k2DArray, 16, 8, 3, 1)};
+        tb.tex.first_layer = 2, tb.tex.layers = 1;
+        if (const uint8_t* td = descs(fx, st, "linear layer view", 2)) {
+            check_eq("linear layer view layout", bits(td + 24, 4, 2), 0);
+            check_eq("linear layer view address", bits(td + 24, 66, 36) << 4, kVramVa + kTex + pp::linear_offset(tb.tex, 0, 2));
+        }
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, fs);
+    }
+    {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        sh::Module m;
+        m.stage = sh::Stage::kFragment;
+        const uint32_t fc = m.input(sh::Sem::kFragCoord, 0);
+        const uint32_t o = m.output(sh::Sem::kColor, 0);
+        const uint32_t a = m.temp(), v = m.temp();
+        m.image(1, sh::TexTarget::k2D, sh::TexRet::kUint, true);
+        m.emit(Op::kF2I, D(a), I(fc));
+        sh::Inst& ld = m.emit(Op::kLdImg, D(v), R(a));
+        ld.unit = 1, ld.target = sh::TexTarget::k2D;
+        m.emit(Op::kMov, O(o), R(v));
+        enc::Shader* fs = enc::shader_create(m);
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+        pp::Image& im = st.gfx_img[pp::kStageFs][1];
+        im.tex.fmt = abi::PipeFmt::kR32Uint, im.tex.width = 16, im.tex.height = 8, im.tex.depth = 3, im.tex.levels = 1;
+        im.tex.mem = {kTex, pp::linear_size(im.tex.fmt, abi::PipeTexTarget::k2DArray, 16, 8, 3, 1)};
+        im.tex.first_layer = 1, im.tex.layers = 1;
+        if (const uint8_t* td = descs(fx, st, "linear image layer", 4)) {
+            const uint64_t at = kVramVa + kTex + pp::linear_offset(im.tex, 0, 1);
+            check_eq("linear image layer texture", bits(td + 48, 66, 36) << 4, at);
+            check_eq("linear image layer PBE", bits(td + 72, 64, 36) << 4, at);
+        }
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, fs);
+    }
+    {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        sh::Module m = tex_fs(1);
+        enc::Shader* fs = enc::shader_create(m);
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+        enc::ZsLayout zl;
+        check("zs layer layout", enc::zs_layout(abi::PipeFmt::kZ32Float, 40, 24, zl));
+        pp::TexBinding& tb = st.tex[pp::kStageFs][1];
+        tb.tex.fmt = abi::PipeFmt::kZ32Float, tb.tex.mem = {kTex, zl.size}, tb.tex.width = 40, tb.tex.height = 24;
+        tb.tex.depth = 2, tb.tex.driver_zs = true, tb.tex.first_layer = 1, tb.tex.layers = 1;
+        pp::Draw d;
+        d.count = 3;
+        enc::Pass pass;
+        const char* why = nullptr;
+        const bool drew = enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why);
+        check("zs layer view declined", !drew && why && !std::strcmp(why, "depth/stencil texture layers"));
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, fs);
+    }
+}
+
 void t_tex_layout() {
     layout::Layout l;
     check("2D mipmapped layout", enc::tex_layout(abi::PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k2D, 256, 256, 1, 9, 1, l));
@@ -1683,6 +1771,7 @@ int main() {
     t_zs_texture();
     t_vertex_formats();
     t_tex_layout();
+    t_layer_views();
     t_load_pass();
     t_zls();
     t_zs_copy();
