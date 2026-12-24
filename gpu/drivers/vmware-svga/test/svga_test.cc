@@ -1497,22 +1497,34 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
     fb::FbDev* b = open(dx_config());
     check(b && b->pipe_draw && b->pipe_shader_create, "pipe hooks");
     if (!b || !b->pipe_draw) return;
-    constexpr uint32_t kObjMax = 3, kVarMax = 9;
+    constexpr uint32_t kObjMax = 3, kVarMax = 4; // a draw keeps what it uses: up to 6 more shaders
     S::Px& px = S::px(S::dev(b));
     if (evict) {
         for (uint32_t t = 0; t < S::kCoCount; ++t)
             if (S::Px::evictable(t)) px.obj_max[t] = kObjMax;
+        px.obj_max[S::kCoSampler] = 1; // the second of a draw stays: its first is not destroyed for it
         px.var_max = kVarMax;
     }
     DrawStats ds;
     for (uint32_t i = 0; i < scenes; ++i) draw_scene(b, rng, ds);
     check(dx.draws + ds.left_out >= ds.draws, "the model ran %u of %u draws", dx.draws, ds.draws);
     if (evict) {
-        bool within = dx.most_shaders <= kVarMax;
-        for (uint32_t t = 0; t < S::kCoCount; ++t) within &= !S::Px::evictable(t) || dx.most[t] <= kObjMax;
+        bool within = dx.most_shaders <= kVarMax + 6;
+        for (uint32_t t = 0; t < S::kCoCount; ++t) within &= !S::Px::evictable(t) || dx.most[t] <= (t == S::kCoSampler ? 2 : kObjMax);
         check(px.evicted && within, "%u evicted, at most %zu shaders, %zu blend, %zu depth, %zu rasterizer, %zu sampler states, "
               "%zu layouts", px.evicted, dx.most_shaders, dx.most[S::kCoBlendState], dx.most[S::kCoDepthStencil],
               dx.most[S::kCoRasterizerState], dx.most[S::kCoSampler], dx.most[S::kCoElementLayout]);
+        // Least recently used first: of A, B and C, used again A, D takes B's place
+        auto live = [&](uint32_t tag) {
+            for (const S::Obj* o = px.lru[S::kCoBlendState].oldest; o; o = o->newer)
+                if (o->w.size() == 26 && o->w[1] == tag) return true;
+            return false;
+        };
+        uint32_t body[25] = {};
+        auto get = [&](uint32_t tag) { body[0] = tag, ++px.stamp; return S::obj_get(S::dev(b), S::kCoBlendState, body, 25); };
+        px.obj_max[S::kCoBlendState] = 3;
+        get(0xa0000001), get(0xa0000002), get(0xa0000003), get(0xa0000001), get(0xa0000004);
+        check(live(0xa0000001) && !live(0xa0000002) && live(0xa0000003) && live(0xa0000004), "least recently used state destroyed");
         printf("%-12s %u objects and shaders destroyed for others, at most %zu shaders and %zu samplers defined\n", "dx-evict",
                px.evicted, dx.most_shaders, dx.most[S::kCoSampler]);
     }

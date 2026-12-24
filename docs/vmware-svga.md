@@ -250,7 +250,7 @@ whose w goes through 0 or whose z is constant, FS reading the front face and the
 stippled strips and loops) through the driver and the model and the same scenes straight on the software pipe. A fifth of the scenes
 place their vertices on, or a sub-pixel beside, pixel centres of a viewport over the target, many of them stippled
 lines, strips and loops. Each scene runs once with a device without line widths and stipple (the driver's GS draws them) and once with
-`LINE_STIPPLE` and `MAX_LINE_WIDTH` 6, and once more with bounds of 3 state objects per table and 9 shader variants
+`LINE_STIPPLE` and `MAX_LINE_WIDTH` 6, and once more with bounds of 3 state objects per table (1 sampler) and 4 shader variants
 (`dx-evict`: something is destroyed, never more is defined, nothing bound is destroyed); random blits and copies the same way; and random vertex programs through
 emitter, decoder and interpreter. A draw the driver leaves out (no whole primitive) must leave the reference unchanged.
 Draws with smooth lines write no depth: their lines overlap by a pixel's fringe at shared vertices and crossings, at
