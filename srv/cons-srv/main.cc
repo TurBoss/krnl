@@ -5,6 +5,7 @@
 #include "abi/input.h"
 #include "common/ready_files.h"
 #include "abi/tty.h"
+#include "abi/utf8.h"
 #include "common/memops.h"
 #include "common/ring_client.h"
 #include "common/open_files.h"
@@ -105,10 +106,20 @@ public:
     void end_input() {
         if (ends_.size() < kMostEnds) (void)ends_.push(taken_ + bytes_.size());
     }
-    bool erase() {
-        const bool start = bytes_.empty() || bytes_.back() == '\n' || (!ends_.empty() && ends_.back() == taken_ + bytes_.size());
-        if (!start) bytes_.pop_back();
-        return !start;
+    // Removes the last character of the line, with the marks on it. Returns its columns on the screen, -1 if there is none.
+    int32_t erase() {
+        const uint32_t size = bytes_.size();
+        uint32_t line = size;
+        while (line > 0 && bytes_.at(line - 1u) != '\n' && (ends_.empty() || ends_.back() != taken_ + line)) --line;
+        for (uint32_t at = size; at > line;) {
+            char text[utf8::kMostBytes];
+            uint32_t n = 0;
+            do text[sizeof(text) - ++n] = bytes_.at(--at); while (at > line && n < sizeof(text) && utf8::is_tail(text[sizeof(text) - n]));
+            for (uint32_t i = 0; i < n; ++i) bytes_.pop_back();
+            const size_t columns = utf8::columns(text + sizeof(text) - n, n);
+            if (columns != 0 || at == line) return static_cast<int32_t>(columns);
+        }
+        return -1;
     }
     // A read of a queue that is ready
     uint32_t take(char* dst, uint32_t len) {
@@ -887,8 +898,8 @@ private:
                 continue;
             }
             if (c == '\b' || c == 0x7F || c == 0x15) { // erase a character or (Ctrl-U) the line
-                while (p.m2s.erase()) {
-                    p.echo_str("\b \b");
+                for (int32_t columns; (columns = p.m2s.erase()) >= 0;) {
+                    while (columns-- > 0) p.echo_str("\b \b");
                     if (c != 0x15) break;
                 }
                 continue;
@@ -1178,8 +1189,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (echo) tty_write(u, "\n", 1);
             push_rx_char(u, '\n');
         } else if (ch == '\b' || ch == 0x7F) {
-            if (u.rx.erase() && echo) tty_write(u, "\b \b", 3);
-        } else if (ch == 0x03 || (ch >= 0x20 && ch < 0x7F)) {
+            for (int32_t columns = u.rx.erase(); echo && columns > 0; --columns) tty_write(u, "\b \b", 3);
+        } else if (ch == 0x03 || static_cast<uint8_t>(ch) >= 0x20) {
             if (echo && ch != 0x03) tty_write(u, &ch, 1);
             push_rx_char(u, ch);
         }

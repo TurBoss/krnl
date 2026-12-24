@@ -895,15 +895,17 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
         sh_print(ring, cons_fd, shm_id, shm_buf, rline.p);
         if (cur < len) {
             char mv[16];
-            (void)usr::fmt_buf(mv, "\x1b[%zuD", len - cur);
+            (void)usr::fmt_buf(mv, "\x1b[%zuD", utf8::columns(out + cur, len - cur));
             sh_print(ring, cons_fd, shm_id, shm_buf, mv);
         }
     };
 
     auto erase_at = [&](size_t at) {
         if (at >= len) return;
-        for (size_t k = at; k + 1 < len; ++k) out[k] = out[k + 1];
-        out[--len] = '\0';
+        const size_t n = utf8::next(out + at, len - at);
+        __builtin_memmove(out + at, out + at + n, len - at - n);
+        len -= n;
+        out[len] = '\0';
         redraw();
     };
 
@@ -1020,6 +1022,7 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
     };
 
     bool done = false;
+    utf8::Decoder decoder; // of the characters typed
     const bool tty = cons_fd == g_tty_fd;
     while (!done) {
         for (int32_t z = 0; z < 32; ++z) shm_buf[2560 + z] = '\0';
@@ -1103,13 +1106,15 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
                     }
                 } else if (ch == 'C') { // Right arrow
                     if (cur < len) {
-                        ++cur;
-                        sh_print(ring, cons_fd, shm_id, shm_buf, "\x1b[C");
+                        const size_t n = utf8::next(out + cur, len - cur);
+                        cur += n;
+                        for (size_t k = utf8::columns(out + cur - n, n); k > 0; --k) sh_print(ring, cons_fd, shm_id, shm_buf, "\x1b[C");
                     }
                 } else if (ch == 'D') { // Left arrow
                     if (cur > 0) {
-                        --cur;
-                        sh_print(ring, cons_fd, shm_id, shm_buf, "\x1b[D");
+                        const size_t n = utf8::last(out, cur);
+                        cur -= n;
+                        for (size_t k = utf8::columns(out + cur, n); k > 0; --k) sh_print(ring, cons_fd, shm_id, shm_buf, "\x1b[D");
                     }
                 }
                 continue;
@@ -1144,22 +1149,21 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
                 continue;
             }
             if (ch == '\b' || ch == 0x7F) {
-                if (cur > 0) erase_at(--cur);
+                if (cur > 0) erase_at(cur -= utf8::last(out, cur));
                 continue;
             }
-            if (ch >= 0x20 && ch < 0x7F && grow(len + 2)) {
-                for (size_t k = len; k > cur; --k) out[k] = out[k - 1];
-                out[cur] = ch;
-                ++len;
-                ++cur;
-                out[len] = '\0';
-                if (cur == len) {
-                    char s[2] = {ch, '\0'};
-                    sh_print(ring, cons_fd, shm_id, shm_buf, s);
-                } else {
-                    redraw();
-                }
-            }
+            decoder.feed(ch, [&](uint32_t c) {
+                char s[utf8::kMostBytes + 1]{};
+                if (c == utf8::kInvalid || utf8::is_control(c)) return;
+                const size_t n = utf8::encode(c, s);
+                if (!grow(len + n + 1)) return;
+                __builtin_memmove(out + cur + n, out + cur, len - cur + 1);
+                __builtin_memcpy(out + cur, s, n);
+                len += n;
+                cur += n;
+                if (cur == len) sh_print(ring, cons_fd, shm_id, shm_buf, s);
+                else redraw();
+            });
         }
         if (done) {
             int32_t from = i + 1;

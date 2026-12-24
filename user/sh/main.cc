@@ -1999,52 +1999,41 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
 }
 
 bool glob_match(const char* pat, size_t plen, const char* str, size_t slen) {
-    size_t pi = 0, si = 0, star_p = ~size_t{0}, star_s = 0;
-    while (si < slen) {
-        if (pi < plen && pat[pi] == '*') {
-            star_p = pi++;
-            star_s = si;
-        } else if (pi < plen && pat[pi] == '?') {
-            ++pi;
-            ++si;
-        } else if (pi < plen && pat[pi] == '[') {
-            size_t j = pi + 1;
-            const bool neg = (j < plen && (pat[j] == '!' || pat[j] == '^'));
-            if (neg) ++j;
-            bool matched = false;
-            const unsigned char c = static_cast<unsigned char>(str[si]);
-            bool first = true;
-            while (j < plen && (first || pat[j] != ']')) {
-                first = false;
-                if (j + 2 < plen && pat[j + 1] == '-' && pat[j + 2] != ']') {
-                    if (c >= static_cast<unsigned char>(pat[j]) && c <= static_cast<unsigned char>(pat[j + 2])) matched = true;
-                    j += 3;
-                } else {
-                    if (c == static_cast<unsigned char>(pat[j])) matched = true;
-                    ++j;
-                }
-            }
-            if (j < plen && pat[j] == ']' && (matched != neg)) {
-                pi = j + 1;
-                ++si;
-            } else if (star_p != ~size_t{0}) {
-                pi = star_p + 1;
-                si = ++star_s;
-            } else {
-                return false;
-            }
-        } else if (pi < plen && pat[pi] == str[si]) {
-            ++pi;
-            ++si;
-        } else if (star_p != ~size_t{0}) {
-            pi = star_p + 1;
-            si = ++star_s;
-        } else {
-            return false;
+    const char *p = pat, *const pend = pat + plen, *s = str, *const send = str + slen;
+    const char *star = nullptr, *star_at = nullptr; // where to go on after the last "*"
+    while (s < send) {
+        const char* next = s;
+        const uint32_t c = utf8::take(next, send);
+        const char* after = nullptr; // the pattern behind what matches c
+        if (p < pend && *p == '*') {
+            star = ++p;
+            star_at = s;
+            continue;
         }
+        if (p < pend && *p == '?') {
+            after = p + 1;
+        } else if (p < pend && *p == '[') {
+            const char* q = p + 1;
+            const bool neg = q < pend && (*q == '!' || *q == '^');
+            q += neg;
+            bool matched = false;
+            for (bool first = true; q < pend && (first || *q != ']'); first = false) {
+                const uint32_t low = utf8::take(q, pend);
+                const bool is_range = pend - q >= 2 && *q == '-' && q[1] != ']';
+                const uint32_t high = is_range ? utf8::take(++q, pend) : low;
+                matched = matched || (c >= low && c <= high);
+            }
+            if (q < pend && matched != neg) after = q + 1;
+        } else if (p < pend) {
+            const char* q = p;
+            if (utf8::take(q, pend) == c && q - p == next - s && __builtin_memcmp(p, s, static_cast<size_t>(next - s)) == 0) after = q;
+        }
+        if (after) p = after, s = next;
+        else if (star) p = star, (void)utf8::take(star_at, send), s = star_at;
+        else return false;
     }
-    while (pi < plen && pat[pi] == '*') ++pi;
-    return pi == plen;
+    while (p < pend && *p == '*') ++p;
+    return p == pend;
 }
 
 bool append_quoted_word(ShBuf& out, size_t& olen, const char* s, size_t n) {

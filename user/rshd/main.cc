@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "../common/ring_client.h"
+#include "abi/utf8.h"
 #include "usr/usr.h"
 #include "../../gpu/core/mem.h"
 #include "../../gpu/core/vec.h"
@@ -442,7 +443,7 @@ private:
         if (c == '\r') {
             check_password(s);
         } else if (c == 0x7F || c == '\b') {
-            if (s.line_len) --s.line_len;
+            s.line_len -= utf8::last(s.line, s.line_len);
         } else if (c == 0x15) {
             s.line_len = 0;
         } else if (c == 0x03 || c == 0x04) {

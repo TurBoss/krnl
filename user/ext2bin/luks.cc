@@ -249,7 +249,7 @@ int dump(const char* device) {
     if (!load(fd, device, v)) return 1;
     const auto show = [](const char* what, const char* text) { // the header may hold anything
         printf("%-12s", what);
-        for (; *text; ++text) putchar(*text < 32 || *text > 126 ? '?' : *text);
+        utf8::printable(text, strlen(text), [](const char* c, size_t bytes) { fwrite(c, 1, bytes, stdout); });
         putchar('\n');
     };
     printf("version     %u%s\n", v.version, v.other_copy ? "" : " (one of the two headers is damaged)");

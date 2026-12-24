@@ -13,6 +13,7 @@
 #include "crypto/sha256.h"
 #include "crypto/sha512.h"
 #include "crypto/xts.h"
+#include "abi/utf8.h"
 
 namespace luks {
 
@@ -357,11 +358,9 @@ private:
     }
     // As a C string that a terminal can show
     static usr::Vec<char> print(const Node* v) {
-        usr::Vec<char> out;
-        for (const char* s = v && v->type == Type::kString ? v->text : nullptr; s && s < v->text_end;) {
-            const int c = usr::Json::take(s);
-            (void)out.push(c < 32 || c > 126 ? '?' : static_cast<char>(c));
-        }
+        usr::Vec<char> text, out;
+        if (v && v->type == Type::kString) usr::Json::each_byte(*v, [&](char c) { (void)text.push(c); });
+        utf8::printable(text.data(), text.size(), [&](const char* c, size_t bytes) { (void)out.append(c, bytes); });
         if (!out.push('\0')) return {};
         return out;
     }

@@ -10,6 +10,7 @@
 #include "../common/ring_client.h"
 #include "abi/endian.h"
 #include "abi/input.h"
+#include "abi/utf8.h"
 #include "usr/usr.h"
 
 

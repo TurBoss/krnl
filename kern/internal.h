@@ -12,6 +12,7 @@
 #include "abi/platform.h"
 #include "abi/ring.h"
 #include "abi/tty.h"
+#include "abi/utf8.h"
 #include "abi/vdso.h"
 #include "abi/syscall.h"
 #ifdef __x86_64__

@@ -2080,11 +2080,12 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 command = p.args.data();
                 for (const char* c = command; *c; ++c) if (*c == '/' && c[1]) command = c + 1;
             }
-            size_t n = 0;
-            while (n + 1 < sizeof(name) && command[n]) {
-                const auto c = static_cast<unsigned char>(command[n]);
-                name[n++] = c >= 32 && c < 127 ? static_cast<char>(c) : '?';
-            }
+            size_t n = 0, len = 0;
+            while (command[len] && len < sizeof(name) + utf8::kMostBytes) ++len;
+            utf8::printable(command, len, [&, full = false](const char* c, size_t bytes) mutable {
+                full = full || n + bytes >= sizeof(name);
+                if (!full) __builtin_memcpy(name + n, c, bytes), n += bytes;
+            });
             name[n] = '\0';
             out.fmt("%u %u %u %c %u %lld %s\n", p.id, p.id_round,
                     static_cast<uint32_t>(p.uid), state, ticks, rss, name);
