@@ -48,6 +48,14 @@ inline bool has_ext(const uint8_t* list, uint32_t len, const char* name) {
     return false;
 }
 
+// A single-letter extension in a legacy ISA string, as "rv64imafdch_zicsr"
+inline bool isa_has_letter(const uint8_t* isa, char letter) {
+    if (!isa) return false;
+    for (const uint8_t* p = isa + 4; *p && *p != '_'; ++p)
+        if (*p == static_cast<uint8_t>(letter)) return true;
+    return false;
+}
+
 inline bool has_vector(const uint8_t* list, uint32_t len) { return has_ext(list, len, "v"); }
 
 struct Platform {
@@ -68,6 +76,7 @@ struct Platform {
     bool vector = false;
     bool vector_07 = false; // RVV 0.7.1 draft (XTheadVector, e.g. T-Head C906)
     bool thead_mae = false; // T-Head XTheadMae PTE memory attributes (bits 63:59)
+    bool hypervisor = false; // the H extension on all harts
 };
 
 struct BootFb {
@@ -144,7 +153,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
                    OnMemory&& on_memory) {
     using hal::fdt::detail::str_eq;
     using hal::fdt::detail::str_starts_with;
-    bool all_vector = true, all_vector_07 = true;
+    bool all_vector = true, all_vector_07 = true, all_hypervisor = true;
     uint64_t cpu = ~0ULL, ram_base = ~0ULL, ram_end = 0;
     const uint8_t* plic_pairs = nullptr;
     uint32_t plic_len = 0, hart_intc = 0;
@@ -163,6 +172,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
             all_vector &= has_vector(isa, len);
             all_vector_07 &= has_ext(isa, len, "xtheadvector") || n.has_compatible("thead,c906");
             if (has_ext(isa, len, "xtheadmae") || n.has_compatible("thead,c906")) hw.thead_mae = true;
+            all_hypervisor &= has_ext(isa, len, "h") || isa_has_letter(n.prop("riscv,isa"), 'h');
             if (!isa) isa = n.prop("riscv,isa", &len);
             common &= crypto_features(isa, len);
             if (n.get_reg(0, addr, size) && addr == boot_hart) found_boot = true;
@@ -210,6 +220,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
     }
     hw.cpu_features = found_boot ? common : 0;
     hw.vector = found_boot && all_vector;
+    hw.hypervisor = found_boot && all_hypervisor;
     if (found_boot) hw.vector_07 = !hw.vector && all_vector_07;
     if (ram_end != 0) hw.ram_base = ram_base, hw.ram_end = ram_end;
     // Prefer /chosen/stdout-path UART when explicitly specified by the DTB.

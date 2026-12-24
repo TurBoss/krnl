@@ -1,0 +1,68 @@
+// Virtual machines on x86: registers, exits and the block of kVmRun
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stdint.h>
+
+namespace abi {
+
+struct VmSeg {
+    uint16_t selector;
+    uint16_t attrib;
+    uint32_t limit;
+    uint64_t base;
+};
+
+struct VmRegs {
+    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp;
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t rip, rflags;
+    uint64_t cr0, cr3, cr4, efer;
+    VmSeg    cs, ds, es, ss;
+    VmSeg    fs, gs, ldtr, tr;
+    VmSeg    gdtr, idtr; // limit and base only
+};
+
+struct VmExit {
+    uint32_t reason;       // VmExitReason
+    uint32_t io_port;      // kVmExitIo: I/O port
+    uint32_t io_data;      // kVmExitIo: OUT value
+    uint8_t  io_size;      // kVmExitIo: 1, 2, or 4 bytes; 0 = INS or OUTS at rip, for the caller to carry out
+    uint8_t  io_is_in;     // kVmExitIo: 1 = IN, 0 = OUT
+    uint8_t  insn_len;     // Io, Hlt, Cpuid, Msr, Vmmcall, Int: rip is behind this instruction already
+    uint8_t  irq_ready;    // the guest can take an external interrupt with the next kVmRun
+    uint64_t mmio_gpa;     // kVmExitMmio: faulting GPA; kVmExitInt: vector
+    // Raw vendor details when reason == kVmExitVendor or for diagnostics
+    uint64_t vendor_code;  // SVM exitcode / VT-x VM_EXIT_REASON / VM86 vector
+    uint64_t vendor_info1; // SVM exitinfo1 / VT-x EXIT_QUALIFICATION / VM86 error_code
+    uint64_t vendor_info2; // SVM exitinfo2 / VT-x GUEST_PHYSICAL_ADDRESS / VM86 linear_ip
+};
+
+// VmRun::event, as SVM and VT-x encode it
+constexpr uint32_t kVmEventValid    = 1u << 31;
+constexpr uint32_t kVmEventError    = 1u << 11; // event_error is pushed
+constexpr uint32_t kVmEventIrq      = kVmEventValid | (0u << 8);
+constexpr uint32_t kVmEventNmi      = kVmEventValid | (2u << 8);
+constexpr uint32_t kVmEventFault    = kVmEventValid | (3u << 8);
+constexpr uint32_t kVmEventSoftInt  = kVmEventValid | (4u << 8); // INT n reported by kVmExitInt
+
+// VmRun::flags
+constexpr uint32_t kVmRunGprs      = 1u << 0; // rax, rbx, rcx, rdx and rip go to the guest
+constexpr uint32_t kVmRunIrqWindow = 1u << 1; // exit with kVmExitIntr once irq_ready
+
+struct VmRun {
+    uint32_t flags;        // kVmRun*
+    uint32_t event;        // kVmEvent* | vector to deliver first; 0 = none
+    uint32_t event_error;
+    uint32_t limit_us;     // exit with kVmExitIntr after this time; 0 = only at host interrupts
+    uint64_t rax, rbx, rcx, rdx, rip; // out: always
+    uint64_t rflags;       // out
+    VmExit   exit;         // out
+};
+
+inline bool vm_exit_writes(const VmExit& e) { return e.io_is_in == 0; } // kVmExitMmio
+inline void vm_run_again(VmRun& r) { r.event = 0; } // after the kernel filled a page: the vCPU has the event
+
+} // namespace abi

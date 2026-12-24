@@ -10,6 +10,7 @@
 #include "../../common/fdt_cpus.h"
 #include "../../common/direct_map.h"
 #include "../../common/percpu.h"
+#include "../../common/riscv_hyp.h"
 #include "../../common/usercopy.h"
 
 extern "C" {
@@ -72,6 +73,7 @@ struct alignas(64) Cpu {
     hal::TlbGenerations tlb;
     hal::CpuTopology topo;
     void (*entry)(hal::CpuId);
+    void* guest = nullptr; // the vCPU whose translations the TLB holds
     struct Stack {
         alignas(16) uint8_t bytes[16384 - 16];
         Cpu* self; // at stack_top: loaded into tp by hal_trap_entry
@@ -939,6 +941,73 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     aspace_switch(aspace);
 }
 
+// --- Virtual machines (hypervisor extension) ---
+
+hal::riscv::Hyp g_hyp;
+
+hal::riscv::Hyp::Vm& hyp_vm(hal::Vm& vm) { return static_cast<hal::riscv::Hyp::Vm&>(vm); }
+hal::riscv::Hyp::Vcpu& hyp_vcpu(hal::Vcpu& v) { return static_cast<hal::riscv::Hyp::Vcpu&>(v); }
+
+hal::PhysAddr hyp_alloc(size_t pages) {
+    const hal::PhysAddr pa = !g_callbacks ? 0 : pages == 1 ? g_callbacks->alloc_pt_page() : g_callbacks->alloc_pt_block(pages);
+    if (pa) __builtin_memset(reinterpret_cast<void*>(phys_ptr(pa)), 0, pages * 4096);
+    return pa;
+}
+
+void hyp_free(hal::PhysAddr pa, size_t pages) {
+    if (pages == 1) g_callbacks->free_pt_page(pa);
+    else g_callbacks->free_pt_block(pa, pages);
+}
+
+bool vm_query_op(abi::VmCaps* out) {
+    *out = abi::VmCaps{};
+    if (!g_hyp.available) return true;
+    out->backend = abi::kVmBackendRiscvH;
+    out->caps = abi::kVmCapNative | abi::kVmCapNestedPaging | abi::kVmCapIrqInject;
+    out->max_vcpus = ~0u;
+    out->max_gpa = hal::riscv::Hyp::kMaxGpa;
+    return true;
+}
+
+hal::Vm* vm_create_op(uint32_t flags) { return flags ? nullptr : g_hyp.create_vm(); }
+
+void vm_destroy_op(hal::Vm& vm) {
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) __atomic_store_n(&g_cpu[c].guest, nullptr, __ATOMIC_RELEASE);
+    g_hyp.destroy_vm(hyp_vm(vm));
+}
+
+bool vm_map_op(hal::Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool writable) {
+    return g_hyp.map(hyp_vm(vm), gpa, hpa, pages, writable, hpa == 0 && writable);
+}
+
+hal::Vcpu* vcpu_create_op(hal::Vm& vm) { return g_hyp.create_vcpu(hyp_vm(vm)); }
+
+bool vcpu_get_regs_op(hal::Vcpu& v, abi::VmRegs* out) {
+    g_hyp.get_regs(hyp_vcpu(v), out);
+    return true;
+}
+
+bool vcpu_set_regs_op(hal::Vcpu& v, const abi::VmRegs& in) {
+    g_hyp.set_regs(hyp_vcpu(v), in);
+    return true;
+}
+
+// Guests have no vector unit yet: sstatus.VS stays off while they run.
+bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
+    Cpu& me = this_cpu();
+    ctx_store(me.ctx);
+    const uint64_t sstatus = KRNL_CSR_READ("sstatus");
+    KRNL_CSR_WRITE("sstatus", sstatus & ~(vs_mask() | kSstatusSie));
+    fpu_restore(hyp_vcpu(v).fpu);
+    void* last = __atomic_load_n(&me.guest, __ATOMIC_ACQUIRE);
+    g_hyp.run(hyp_vcpu(v), me.id, last, run);
+    __atomic_store_n(&me.guest, last, __ATOMIC_RELEASE);
+    fpu_save(hyp_vcpu(v).fpu);
+    KRNL_CSR_WRITE("sstatus", sstatus);
+    ctx_load(me.ctx);
+    return true;
+}
+
 [[noreturn]] void task_run_current() {
     Cpu& me = this_cpu();
     aspace_switch(me.aspace);
@@ -1100,6 +1169,10 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
+    if (!from_user && frame->sepc == reinterpret_cast<uintptr_t>(hal_guest_fetch_insn)) {
+        frame->sepc = reinterpret_cast<uintptr_t>(hal_guest_fetch_fault);
+        return;
+    }
     if (!from_user) halt();
 
     if (frame->scause == 3 && caller && g_callbacks && g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
@@ -1168,6 +1241,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         if (width >= 16 && width <= VectorState::kMaxBytes) g_vlenb = width;
     }
 
+    g_hyp.available = g_hw.hypervisor;
+    g_hyp.phys_ptr = phys_ptr;
+    g_hyp.alloc_pages = hyp_alloc;
+    g_hyp.free_pages = hyp_free;
+
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     const hal::HalOps ops{
@@ -1215,6 +1293,14 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .rtc_unix_secs = riscv::kBoard.rtc_secs,
         .wait_for_interrupt = wait_for_interrupt,
         .cpu_topology = cpu_topology,
+        .vm_query = vm_query_op,
+        .vm_create = vm_create_op,
+        .vm_destroy = vm_destroy_op,
+        .vm_map = vm_map_op,
+        .vcpu_create = vcpu_create_op,
+        .vcpu_get_regs = vcpu_get_regs_op,
+        .vcpu_set_regs = vcpu_set_regs_op,
+        .vcpu_run = vcpu_run_op,
     };
 
     hal::BootInfo boot{

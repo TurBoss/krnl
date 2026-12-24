@@ -1544,6 +1544,8 @@ const hal::KernelCallbacks g_callbacks{
     .on_irq = on_irq,
     .alloc_pt_page = pmm_alloc_pt_page,
     .free_pt_page = pmm_free_pt_page,
+    .alloc_pt_block = [](size_t pages) { return g_pmm.alloc_aligned(pages, kern::PageUse::kPageTable); },
+    .free_pt_block = [](hal::PhysAddr pa, size_t pages) { g_pmm.free_contiguous(pa, pages); },
 };
 
 const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) {

@@ -270,6 +270,8 @@ struct KernelCallbacks {
     void (*on_irq)(IrqId irq);
     PhysAddr (*alloc_pt_page)() = nullptr;
     void (*free_pt_page)(PhysAddr pa) = nullptr;
+    PhysAddr (*alloc_pt_block)(size_t pages) = nullptr; // a power of two, at a multiple of its size, not zeroed
+    void (*free_pt_block)(PhysAddr pa, size_t pages) = nullptr;
 };
 
 // Address range the CPU forwards to the PCI root complex; raw holds the registers for the boot log.

@@ -140,3 +140,128 @@ hal_enter_user_mode_asm:
     ld t0, 256(sp)
     csrw sstatus, t0
     j .Lrestore_regs
+
+/* Hypervisor extension: a0 = the vCPU, with the guest's x1..x31 at 8 * n and room for the host's registers at 256.
+   Enters the guest with its CSRs loaded and returns to the caller at its next trap. */
+.global hal_guest_enter
+.global hal_guest_fetch16
+.global hal_guest_fetch_insn
+.global hal_guest_fetch_fault
+hal_guest_enter:
+    sd ra, 256(a0)
+    sd sp, 264(a0)
+    sd gp, 272(a0)
+    sd tp, 280(a0)
+    sd s0, 288(a0)
+    sd s1, 296(a0)
+    sd s2, 304(a0)
+    sd s3, 312(a0)
+    sd s4, 320(a0)
+    sd s5, 328(a0)
+    sd s6, 336(a0)
+    sd s7, 344(a0)
+    sd s8, 352(a0)
+    sd s9, 360(a0)
+    sd s10, 368(a0)
+    sd s11, 376(a0)
+    la t0, .Lguest_exit
+    csrw stvec, t0
+    csrw sscratch, a0
+    ld x1,    8(a0)
+    ld x2,   16(a0)
+    ld x3,   24(a0)
+    ld x4,   32(a0)
+    ld x5,   40(a0)
+    ld x6,   48(a0)
+    ld x7,   56(a0)
+    ld x8,   64(a0)
+    ld x9,   72(a0)
+    ld x11,  88(a0)
+    ld x12,  96(a0)
+    ld x13, 104(a0)
+    ld x14, 112(a0)
+    ld x15, 120(a0)
+    ld x16, 128(a0)
+    ld x17, 136(a0)
+    ld x18, 144(a0)
+    ld x19, 152(a0)
+    ld x20, 160(a0)
+    ld x21, 168(a0)
+    ld x22, 176(a0)
+    ld x23, 184(a0)
+    ld x24, 192(a0)
+    ld x25, 200(a0)
+    ld x26, 208(a0)
+    ld x27, 216(a0)
+    ld x28, 224(a0)
+    ld x29, 232(a0)
+    ld x30, 240(a0)
+    ld x31, 248(a0)
+    ld x10,  80(a0)
+    sret
+
+.align 2
+.Lguest_exit:
+    csrrw a0, sscratch, a0
+    sd x1,    8(a0)
+    sd x2,   16(a0)
+    sd x3,   24(a0)
+    sd x4,   32(a0)
+    sd x5,   40(a0)
+    sd x6,   48(a0)
+    sd x7,   56(a0)
+    sd x8,   64(a0)
+    sd x9,   72(a0)
+    sd x11,  88(a0)
+    sd x12,  96(a0)
+    sd x13, 104(a0)
+    sd x14, 112(a0)
+    sd x15, 120(a0)
+    sd x16, 128(a0)
+    sd x17, 136(a0)
+    sd x18, 144(a0)
+    sd x19, 152(a0)
+    sd x20, 160(a0)
+    sd x21, 168(a0)
+    sd x22, 176(a0)
+    sd x23, 184(a0)
+    sd x24, 192(a0)
+    sd x25, 200(a0)
+    sd x26, 208(a0)
+    sd x27, 216(a0)
+    sd x28, 224(a0)
+    sd x29, 232(a0)
+    sd x30, 240(a0)
+    sd x31, 248(a0)
+    csrrw t0, sscratch, zero
+    sd t0,   80(a0)
+    la t0, hal_trap_entry
+    csrw stvec, t0
+    ld ra, 256(a0)
+    ld sp, 264(a0)
+    ld gp, 272(a0)
+    ld tp, 280(a0)
+    ld s0, 288(a0)
+    ld s1, 296(a0)
+    ld s2, 304(a0)
+    ld s3, 312(a0)
+    ld s4, 320(a0)
+    ld s5, 328(a0)
+    ld s6, 336(a0)
+    ld s7, 344(a0)
+    ld s8, 352(a0)
+    ld s9, 360(a0)
+    ld s10, 368(a0)
+    ld s11, 376(a0)
+    ret
+
+/* a0 = an address of the guest that trapped -> a0 = its 16 bits as an instruction, a1 = 0; a1 = 1 if it has none.
+   hal_trap_handler sends a fault of the hlvx.hu to hal_guest_fetch_fault. */
+hal_guest_fetch16:
+    li a1, 0
+hal_guest_fetch_insn:
+    .word 0x64354573 /* hlvx.hu a0, (a0) */
+    ret
+hal_guest_fetch_fault:
+    li a1, 1
+    ret

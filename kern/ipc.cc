@@ -1277,11 +1277,11 @@ int32_t vm_run(uint32_t vm_id, VcpuObject& v, hal::VirtAddr addr) {
         ok = g_hal->vcpu_run(*v.hal, &run);
         __atomic_store_n(&v.cpu, 0u, __ATOMIC_SEQ_CST);
         kern_lock_acquire();
-        filled = ok && run.exit.reason == abi::kVmExitMmio ? vm_fill(g_vms[vm_id], run.exit.mmio_gpa, run.exit.io_is_in == 0) : 0;
+        filled = ok && run.exit.reason == abi::kVmExitMmio ? vm_fill(g_vms[vm_id], run.exit.mmio_gpa, abi::vm_exit_writes(run.exit)) : 0;
         if (filled > 0) {
             if (run.exit.mmio_gpa == prev_gpa) break;
             prev_gpa = run.exit.mmio_gpa;
-            run.event = 0; // the vCPU has it, also if the access interrupted its delivery
+            abi::vm_run_again(run); // the vCPU has the event, also if the access interrupted its delivery
             if (iters + 1u >= 64u) {
                 run.exit = abi::VmExit{};
                 run.exit.reason = abi::kVmExitIntr;

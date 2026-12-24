@@ -1,4 +1,4 @@
-// Self-test of the VM interface: a real-mode guest
+// Self-test of the VM interface: a small guest of the host's architecture
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -18,6 +18,16 @@ int32_t vm_op(abi::IoRing& ring, int32_t vm_fd, abi::VmOp op, void* ptr = nullpt
     return usr::ring_call(ring, s);
 }
 
+#if defined(__x86_64__) || defined(__i386__)
+#include "guest_x86.h"
+#elif defined(__riscv) && __riscv_xlen == 64
+#include "guest_riscv.h"
+#else
+constexpr uint32_t kGuestCap = 0;
+constexpr uint64_t kGuestBase = 0;
+inline bool run_guest(abi::IoRing&, int32_t, uint8_t*) { return false; }
+#endif
+
 } // namespace
 
 extern "C" int main(int /*argc*/, char** /*argv*/) {
@@ -33,8 +43,8 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
     printf("[vmtest] backend=%s caps=0x%x rev=%u max_vcpus=%u max_gpa=0x%llx iommu_units=%u\n",
            backend, caps.caps, caps.revision, caps.max_vcpus,
            static_cast<unsigned long long>(caps.max_gpa), caps.iommu_units);
-    if (caps.backend == abi::kVmBackendNone || (caps.caps & abi::kVmCapRealMode) == 0u) {
-        printf("[vmtest] SKIP: no hardware virtualization for real mode\n");
+    if (caps.backend == abi::kVmBackendNone || (caps.caps & kGuestCap) == 0u) {
+        printf("[vmtest] SKIP: no hardware virtualization for the test guest\n");
         return 0;
     }
 
@@ -58,7 +68,7 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
     memset(guest_mem, 0, kGuestMemBytes);
 
     abi::VmMapReq map{};
-    map.gpa = 0x0ULL;
+    map.gpa = kGuestBase;
     map.size = kGuestMemBytes;
     map.shm_id = static_cast<uint32_t>(shm_id);
     map.flags = 1u; // writable
@@ -67,86 +77,9 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
         return 1;
     }
 
-    // 16-bit real-mode guest at GPA 0x1000:
-    //   Prints "Hi from VM!\n" to COM1 (0x3F8), writes 0xCAFEBABE to [0x2000],
-    //   loads AX = 0x1337, and executes HLT.
-    static constexpr uint8_t kGuestCode[] = {
-        0xBE, 0x40, 0x10,                               // mov si, 0x1040
-        0xBA, 0xF8, 0x03,                               // mov dx, 0x03F8
-        0xAC,                                           // .loop: lodsb
-        0x84, 0xC0,                                     // test al, al
-        0x74, 0x03,                                     // jz .done
-        0xEE,                                           // out dx, al
-        0xEB, 0xF8,                                     // jmp .loop
-        0x66, 0xC7, 0x06, 0x00, 0x20, 0xBE, 0xBA, 0xFE, 0xCA, // .done: mov dword [0x2000], 0xCAFEBABE
-        0xB8, 0x37, 0x13,                               // mov ax, 0x1337
-        0xF4,                                           // hlt
-    };
-    static constexpr char kMsg[] = "Hi from VM!\n";
-    memcpy(guest_mem + 0x1000, kGuestCode, sizeof(kGuestCode));
-    memcpy(guest_mem + 0x1040, kMsg, sizeof(kMsg));
-
-    abi::VmRegs regs{};
-    if (vm_op(ring, vm_fd, abi::kVmGetRegs, &regs) != 0) {
-        printf("[vmtest] kVmGetRegs failed\n");
-        return 1;
-    }
-    regs.rip = 0x1000ULL;
-    regs.rsp = 0x7000ULL;
-    regs.rflags = 0x2ULL;
-    if (vm_op(ring, vm_fd, abi::kVmSetRegs, &regs) != 0) {
-        printf("[vmtest] kVmSetRegs failed\n");
-        return 1;
-    }
-
-    char serial_out[64]{};
-    size_t serial_len = 0;
-    uint32_t exits = 0;
-    bool halted = false;
-    for (uint32_t step = 0; step < 64u; ++step) {
-        abi::VmRun run{};
-        const abi::VmExit& ex = run.exit;
-        if (vm_op(ring, vm_fd, abi::kVmRun, &run) != 0) {
-            printf("[vmtest] kVmRun failed at step %u\n", step);
-            return 1;
-        }
-        ++exits;
-        if (ex.reason == abi::kVmExitIo) {
-            if (!ex.io_is_in && ex.io_port == 0x3F8u && serial_len + 1u < sizeof(serial_out)) {
-                serial_out[serial_len++] = static_cast<char>(ex.io_data & 0xFFu);
-                serial_out[serial_len] = '\0';
-            }
-            continue;
-        }
-        if (ex.reason == abi::kVmExitHlt) {
-            halted = true;
-            break;
-        }
-        if (ex.reason == abi::kVmExitIntr) {
-            continue;
-        }
-        printf("[vmtest] unexpected VMEXIT reason=%u vendor=0x%llx info1=0x%llx info2=0x%llx\n",
-               ex.reason,
-               static_cast<unsigned long long>(ex.vendor_code),
-               static_cast<unsigned long long>(ex.vendor_info1),
-               static_cast<unsigned long long>(ex.vendor_info2));
-        return 1;
-    }
-
-    abi::VmRegs end_regs{};
-    (void)vm_op(ring, vm_fd, abi::kVmGetRegs, &end_regs);
-    uint32_t magic = 0;
-    memcpy(&magic, guest_mem + 0x2000, sizeof(magic));
-
+    const bool ok = run_guest(ring, vm_fd, guest_mem);
     (void)usr::shm_unmap(ring, static_cast<uint32_t>(shm_id));
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(vm_fd), 0, 0, 0, 302));
-
-    printf("[vmtest] exits=%u halted=%u ax=0x%x magic=0x%x serial=\"%s\"\n",
-           exits, halted ? 1u : 0u, static_cast<unsigned>(end_regs.rax & 0xFFFFu),
-           magic, serial_out);
-
-    const bool ok = halted && (end_regs.rax & 0xFFFFu) == 0x1337u &&
-                    magic == 0xCAFEBABEu && strcmp(serial_out, kMsg) == 0;
     printf("[vmtest] %s %s\n", backend, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
