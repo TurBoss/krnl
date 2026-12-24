@@ -60,6 +60,7 @@ void Bios::service(Machine& machine, abi::VmRegs& regs) {
     if (regs.cs.selector != kRom) return;
     _machine = &machine, _g = &regs;
     const uint32_t at = static_cast<uint16_t>(regs.rip);
+    if (at >= kRomEms) return rom_call(at);
     if (at >= kDpmiStubs) return dpmi((at - kDpmiStubs) / kDpmiStub);
     if (at >= kHandlers) {
         if ((at - kHandlers) / kHandler == kKeyboard) return keyboard_irq();

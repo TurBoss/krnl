@@ -9,35 +9,8 @@
 
 namespace vrtl {
 
-constexpr uint32_t kPageBytes = 4096;
+constexpr uint32_t kDpmiPage = 4096;
 enum : uint16_t { kUnsupported = 0x8001, kNoMemoryLeft = 0x8013, kBadHandle = 0x8023 };
-
-uint32_t Dpmi::allocate_memory(uint32_t bytes) {
-    if (bytes == 0 || bytes > _vm.ram_size() || bytes > ~uint32_t{0} - (kPageBytes - 1u)) return 0;
-    bytes = (bytes + kPageBytes - 1u) & ~(kPageBytes - 1u);
-    uint32_t at = kRealMemory;
-    size_t i = 0;
-    for (; i < _blocks.size() && _blocks[i].base - at < bytes; ++i) at = _blocks[i].base + _blocks[i].size;
-    if (i == _blocks.size() && (at > _vm.ram_size() || _vm.ram_size() - at < bytes)) return 0;
-    _blocks.insert(_blocks.begin() + static_cast<ptrdiff_t>(i), Block{at, bytes});
-    return at;
-}
-
-bool Dpmi::free_memory(uint32_t base) {
-    for (size_t i = 0; i < _blocks.size(); ++i)
-        if (_blocks[i].base == base) return _blocks.erase(_blocks.begin() + static_cast<ptrdiff_t>(i)), true;
-    return false;
-}
-
-uint32_t Dpmi::largest_memory() const {
-    uint32_t at = kRealMemory, largest = 0;
-    for (const Block& b : _blocks) {
-        if (b.base - at > largest) largest = b.base - at;
-        at = b.base + b.size;
-    }
-    const uint32_t last = static_cast<uint32_t>(_vm.ram_size()) - at;
-    return last > largest ? last : largest;
-}
 
 // Functions 05xxh and 08xxh
 uint16_t Dpmi::memory(abi::VmRegs& g) {
@@ -45,41 +18,24 @@ uint16_t Dpmi::memory(abi::VmRegs& g) {
     auto set_pair = [](uint64_t& high, uint64_t& low, uint32_t v) { high = (high & ~0xFFFFull) | v >> 16, low = (low & ~0xFFFFull) | (v & 0xFFFFu); };
     switch (g.rax & 0xFFFFu) {
     case 0x0500: {
-        const uint32_t largest = largest_memory(), pages = largest / kPageBytes, all = static_cast<uint32_t>(_vm.ram_size() / kPageBytes);
+        const uint32_t largest = _memory.largest(), pages = largest / kDpmiPage, all = static_cast<uint32_t>(_vm.ram_size() / kDpmiPage);
         uint32_t info[12];
         for (uint32_t& i : info) i = ~0u;
         info[0] = largest, info[1] = info[2] = pages, info[3] = info[4] = info[6] = all, info[5] = info[7] = pages, info[8] = 0;
         return _vm.put(address(g.es.selector, reach(g.rdi)), info) ? 0 : 0x8021;
     }
     case 0x0501: {
-        const uint32_t at = allocate_memory(pair(g.rbx, g.rcx));
+        const uint32_t at = _memory.allocate(pair(g.rbx, g.rcx), HighMemory::kDpmi);
         if (!at) return kNoMemoryLeft;
         set_pair(g.rbx, g.rcx, at), set_pair(g.rsi, g.rdi, at);
         return 0;
     }
-    case 0x0502: return free_memory(pair(g.rsi, g.rdi)) ? 0 : kBadHandle;
+    case 0x0502: return _memory.free(pair(g.rsi, g.rdi)) ? 0 : kBadHandle;
     case 0x0503: {
-        const uint32_t from = pair(g.rsi, g.rdi), bytes = pair(g.rbx, g.rcx);
-        for (size_t idx = 0; idx < _blocks.size(); ++idx) {
-            if (_blocks[idx].base != from) continue;
-            const Block b = _blocks[idx];
-            _blocks.erase(_blocks.begin() + static_cast<ptrdiff_t>(idx));
-            const uint32_t to = allocate_memory(bytes);
-            const uint32_t copy_len = b.size < bytes ? b.size : bytes;
-            uint8_t* const dst = to ? _vm.at(to, copy_len) : nullptr;
-            const uint8_t* const src = _vm.at(from, copy_len);
-            if (!to || !dst || !src) {
-                if (to) free_memory(to);
-                size_t pos = 0;
-                while (pos < _blocks.size() && _blocks[pos].base < b.base) ++pos;
-                _blocks.insert(_blocks.begin() + static_cast<ptrdiff_t>(pos), b);
-                return kNoMemoryLeft;
-            }
-            if (to != from && copy_len) memmove(dst, src, copy_len);
-            set_pair(g.rbx, g.rcx, to), set_pair(g.rsi, g.rdi, to);
-            return 0;
-        }
-        return kBadHandle;
+        const uint32_t to = _memory.resize(pair(g.rsi, g.rdi), pair(g.rbx, g.rcx));
+        if (!to) return kNoMemoryLeft;
+        set_pair(g.rbx, g.rcx, to), set_pair(g.rsi, g.rdi, to);
+        return 0;
     }
     case 0x0800: return 0; // linear addresses are physical ones: BX:CX stays
     case 0x0801: return 0;

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "high_memory.h"
 #include "hw/x86_regs.h"
 #include "machine.h"
 
@@ -22,7 +23,7 @@ constexpr uint32_t kDpmiStub = 4, kDpmiCallbacks = 16;
 
 class Dpmi {
 public:
-    Dpmi(Vm& vm, Dos& dos) : _vm(vm), _dos(dos) {}
+    Dpmi(Vm& vm, Dos& dos, HighMemory& memory) : _vm(vm), _dos(dos), _memory(memory) {}
 
     static bool wanted(const abi::VmCaps& caps) { return (caps.caps & abi::kVmCapUser32) && !(caps.caps & abi::kVmCapProtected32); }
     void install(Machine& machine);
@@ -55,9 +56,6 @@ private:
         abi::VmRegs regs;
         uint32_t block; // real mode call structure
     };
-    struct Block {
-        uint32_t base, size;
-    };
     struct [[gnu::packed]] RealCall {
         uint32_t edi, esi, ebp, reserved, ebx, edx, ecx, eax;
         uint16_t flags, es, ds, fs, gs, ip, cs, sp, ss;
@@ -83,9 +81,6 @@ private:
     uint32_t reach(uint64_t r) const { return static_cast<uint32_t>(_wide ? r : r & 0xFFFFu); }
 
     // Memory above the first megabyte
-    uint32_t allocate_memory(uint32_t bytes);
-    bool free_memory(uint32_t base);
-    uint32_t largest_memory() const;
 
     // INT 31h
     void int31(abi::VmRegs& g);
@@ -123,7 +118,7 @@ private:
     bool _active = false, _protected = false, _wide = false;
     std::vector<uint64_t> _table;
     std::vector<uint8_t> _used;
-    std::vector<Block> _blocks; // sorted
+    HighMemory& _memory;
     std::vector<Saved> _saved;
     Address _vectors[256], _exceptions[32];
     Callback _callbacks[kDpmiCallbacks];

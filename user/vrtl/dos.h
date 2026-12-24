@@ -7,6 +7,7 @@
 #include "hw/x86_regs.h"
 #include "dpmi.h"
 #include "ems.h"
+#include "xms.h"
 #include "machine.h"
 
 #include <string>
@@ -31,6 +32,7 @@ public:
 protected:
     virtual void dos(uint32_t /*vector*/) {}
     virtual void dpmi(uint32_t /*stub*/) {}
+    virtual void rom_call(uint32_t /*at*/) {} // an OUT of other code in the ROM
 
     uint8_t al() const { return static_cast<uint8_t>(_g->rax); }
     uint8_t ah() const { return static_cast<uint8_t>(_g->rax >> 8); }
@@ -52,7 +54,7 @@ protected:
     Console& _console;
     Machine* _machine = nullptr;
     abi::VmRegs* _g = nullptr;
-    bool _extended = true; // memory above the first megabyte is for the programs
+    bool _extended = true; // INT 15h tells of the memory above the first megabyte
 
 private:
     // How the BIOS finds the pixels of the mode
@@ -144,6 +146,7 @@ private:
 
     void dos(uint32_t vector) override;
     void dpmi(uint32_t stub) override { _dpmi.stub(*_g, stub); }
+    void rom_call(uint32_t at) override;
     void int21();
     void install_country();
     void national();
@@ -185,7 +188,9 @@ private:
     void device_control();
     void file_time();
 
-    Dpmi _dpmi{_vm, *this};
+    HighMemory _high{_vm};
+    Dpmi _dpmi{_vm, *this, _high};
+    Xms _xms{_vm, _high};
     Ems _ems{_vm};
     uint32_t _ems_mib = 0;
     std::vector<File> _files;

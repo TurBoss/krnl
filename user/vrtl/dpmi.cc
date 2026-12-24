@@ -44,7 +44,7 @@ void Dpmi::enter(abi::VmRegs& g) {
     _wide = g.rax & 1u;
     _real_stack = g.es.selector, _psp = _dos.psp();
     _table.assign(kFirstSelector, 0), _used.assign(kFirstSelector, 0);
-    _blocks.clear(), _saved.clear();
+    _memory.free_all(HighMemory::kDpmi), _saved.clear();
     for (Callback& c : _callbacks) c = {};
     for (uint32_t i = 0; i < std::size(_vectors); ++i) _vectors[i] = {kHostSelector, kDpmiHalts + i};
     for (uint32_t i = 0; i < std::size(_exceptions); ++i) _exceptions[i] = {kHostSelector, kDpmiHalts + kDefaultException + i};
@@ -53,7 +53,7 @@ void Dpmi::enter(abi::VmRegs& g) {
     _table[kHostSelector >> 3] = make(linear(kRom, 0), 0xFFFF, kSegCode16);
     update(kHostSelector);
     constexpr uint32_t kLocked = (kSlices + 1u) * kLockedSlice;
-    _locked_base = allocate_memory(kLocked);
+    _locked_base = _memory.allocate(kLocked, HighMemory::kDpmi);
     _locked = _locked_base ? selector_for(_locked_base, kLocked - 1u, _wide ? kSegData32 : kSegData16) : 0;
     const uint32_t environment = linear(_psp, kPspEnv);
     _environment = _vm.get<uint16_t>(environment);

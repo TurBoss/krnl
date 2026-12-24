@@ -122,8 +122,10 @@ on every backend. A service that has to wait goes back into its stub to `HLT`, s
 
 - **Files**: drive C is the current directory of the host, and `..` does not lead out of it (symbolic links do). Names are
   found in any case; new ones get small letters. Searches show only the names that DOS can have (8.3).
-- **Memory**: the chain of memory blocks in the lower 640 KiB. `-m` sets the size of the whole memory on backends with
-  protected mode, which INT 15h tells and moves; on VM86 it is 1 MiB + 64 KiB.
+- **Memory**: the chain of memory blocks in the lower 640 KiB. `-m` sets the size of the whole memory.
+- **Extended memory** (`xms.cc`): XMS 3.0 has all memory above the high memory area, so INT 15h reports none. Blocks are
+  guest memory at the address that locking tells, from one allocator (`high_memory.cc`) that the DPMI host uses, too.
+  Address line 20 is always open, and there are no upper memory blocks.
 - **Expanded memory** (`ems.cc`): `--ems MIB`, 8 by default, by LIM EMS 4.0 with the page frame at D000h. The pages are
   mapped into the guest (`Vm::show`). Functions 55h and 56h (jumps and calls into pages), 5Bh and 5Dh are missing.
 - **Programs** start others (INT 21h, AH=4Bh), load them only, as debuggers do, or load overlays. The exit code of the
@@ -183,8 +185,7 @@ DOOM (DOS/4GW) runs with SVM, where DOS/4GW switches to protected mode by itself
 
 The files of `DOS/` (`DOS_DIR=`) at the top of the source tree, which git does not have, come into `/dos` of the test image.
 
-There are no file control blocks (functions 0Fh to 24h), long names, extended memory manager or access to disks by
-INT 13h. A function that is missing is reported.
+There are no file control blocks (functions 0Fh to 24h), long names or access to disks by INT 13h. A function that is missing is reported.
 
 ## Sound
 

@@ -1,0 +1,79 @@
+// vrtl: the memory above the first megabyte and its 64 KiB, which XMS and DPMI give to DOS programs
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "high_memory.h"
+
+#include "libc/string.h"
+#include "machine.h"
+
+namespace vrtl {
+
+uint32_t HighMemory::allocate(uint64_t bytes, Owner owner) {
+    bytes = (bytes + kPage - 1u) & ~uint64_t{kPage - 1u};
+    if (!bytes || bytes > _vm.ram_size()) return 0;
+    uint64_t at = kRealMemory;
+    size_t i = 0;
+    for (; i < _blocks.size() && _blocks[i].base - at < bytes; ++i) at = uint64_t{_blocks[i].base} + _blocks[i].size;
+    if (i == _blocks.size() && (at > _vm.ram_size() || _vm.ram_size() - at < bytes)) return 0;
+    _blocks.insert(_blocks.begin() + static_cast<ptrdiff_t>(i), Block{static_cast<uint32_t>(at), static_cast<uint32_t>(bytes), owner});
+    return static_cast<uint32_t>(at);
+}
+
+size_t HighMemory::find(uint32_t base) const {
+    size_t i = 0;
+    while (i < _blocks.size() && _blocks[i].base != base) ++i;
+    return i;
+}
+
+bool HighMemory::free(uint32_t base) {
+    const size_t i = find(base);
+    if (i == _blocks.size()) return false;
+    _blocks.erase(_blocks.begin() + static_cast<ptrdiff_t>(i));
+    return true;
+}
+
+void HighMemory::free_all(Owner owner) {
+    size_t kept = 0;
+    for (const Block& b : _blocks)
+        if (b.owner != owner) _blocks[kept++] = b;
+    _blocks.resize(kept);
+}
+
+uint32_t HighMemory::resize(uint32_t base, uint64_t bytes) {
+    const size_t i = find(base);
+    if (i == _blocks.size()) return 0;
+    const Block b = _blocks[i];
+    _blocks.erase(_blocks.begin() + static_cast<ptrdiff_t>(i));
+    const uint32_t to = allocate(bytes, b.owner);
+    const uint64_t kept = b.size < bytes ? b.size : bytes;
+    uint8_t* const dst = to ? _vm.at(to, kept) : nullptr;
+    const uint8_t* const src = _vm.at(base, kept);
+    if (!dst || !src) {
+        if (to) free(to);
+        size_t at = 0;
+        while (at < _blocks.size() && _blocks[at].base < b.base) ++at;
+        _blocks.insert(_blocks.begin() + static_cast<ptrdiff_t>(at), b);
+        return 0;
+    }
+    if (to != base) memmove(dst, src, kept);
+    return to;
+}
+
+uint32_t HighMemory::largest() const {
+    uint64_t at = kRealMemory, most = 0;
+    for (const Block& b : _blocks) {
+        if (b.base - at > most) most = b.base - at;
+        at = uint64_t{b.base} + b.size;
+    }
+    if (_vm.ram_size() > at && _vm.ram_size() - at > most) most = _vm.ram_size() - at;
+    return static_cast<uint32_t>(most < 0xFFFFF000u ? most : 0xFFFFF000u);
+}
+
+uint64_t HighMemory::free_bytes() const {
+    uint64_t used = 0;
+    for (const Block& b : _blocks) used += b.size;
+    return _vm.ram_size() > kRealMemory + used ? _vm.ram_size() - kRealMemory - used : 0;
+}
+
+} // namespace vrtl

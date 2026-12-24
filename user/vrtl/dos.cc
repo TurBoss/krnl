@@ -22,7 +22,9 @@ bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     if (_root_fd < 0) _root_fd = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     install(machine);
     _ems.install(_ems_mib);
-    if (Dpmi::wanted(_vm.caps())) _dpmi.install(machine), _extended = false;
+    if (Dpmi::wanted(_vm.caps())) _dpmi.install(machine);
+    if (_vm.ram_size() > kRealMemory) _xms.install();
+    _extended = false; // XMS has it
     _vm.put(linear(kFirstBlock, 0), Mcb{'M', kSystem, static_cast<uint16_t>(kProgramArea - kFirstBlock - 1u), {}, {}});
     _vm.put(linear(kProgramArea, 0), Mcb{'Z', 0, static_cast<uint16_t>(kMemoryTop - kProgramArea - 1u), {}, {}});
     _vm.put(linear(kDosData, kLists - 2u), kFirstBlock);
@@ -59,6 +61,10 @@ void Dos::fail(uint16_t error) {
 
 // --- INT 21h ---
 
+void Dos::rom_call(uint32_t at) {
+    if (at - Xms::kEntry < Xms::kEntryBytes) _xms.call(*_g);
+}
+
 void Dos::dos(uint32_t vector) {
     switch (vector) {
     case 0x00:
@@ -84,6 +90,7 @@ void Dos::dos(uint32_t vector) {
     case 0x29: return put_char(al());
     case 0x2F:
         if ((_g->rax & 0xFFFFu) == 0x1687 && _dpmi.installed()) _dpmi.describe(*_g);
+        else (void)_xms.multiplex(*_g);
         return;
     default: return;
     }
