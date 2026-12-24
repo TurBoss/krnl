@@ -16,13 +16,11 @@ struct PvSource {
     uint32_t sector_size = 512u;
 };
 
-// Scans candidate PV sources for LVM2 labels and VG metadata, assembles user-facing
-// logical volumes (linear, striped, raid0, raid1, raid5), and appends virtual BlkDev*
-// instances to `out_lvs`. Any LV whose full name ("lvm:<vg>-<lv>") matches an entry in
-// `existing_names[0..existing_count)` is skipped. Returns the number of LVs appended.
-size_t discover_lvm2(abi::IoRing& ring, const PvSource* pvs, size_t pv_count,
-                     usr::Vec<BlkDev*>& out_lvs,
-                     const char* const* existing_names = nullptr, size_t existing_count = 0);
+// Scans candidate PV sources for LVM2 labels and VG metadata, assembles user-facing logical volumes (linear, striped, raid0,
+// raid1, mirror, raid5) and appends virtual BlkDev* instances to `out_lvs`. The volumes in `existing` get back the disks they
+// were missing. Returns the number of LVs appended.
+size_t discover_lvm2(abi::IoRing& ring, const PvSource* pvs, size_t pv_count, usr::Vec<BlkDev*>& out_lvs,
+                     BlkDev* const* existing = nullptr, size_t existing_count = 0);
 
 // Returns true if `dev` is a virtual LVM2 logical volume created by discover_lvm2().
 bool is_lvm_dev(const BlkDev* dev);
@@ -30,11 +28,20 @@ bool is_lvm_dev(const BlkDev* dev);
 // Whether `dev` is a logical volume with data on `pv`.
 bool lvm_uses(const BlkDev* dev, const BlkDev* pv);
 
-// Resynchronizes redundant LVM2 logical volumes:
-// - RAID1: copies each sector from the first readable leg to all other healthy legs.
-// - RAID5: recomputes parity across every stripe row (or reconstructs a single failed
-//          data leg from the remaining N-1 legs).
-// Returns true on success (or for non-redundant linear/striped/raid0 volumes).
-bool resync_lvm_lv(BlkDev* dev, abi::IoRing& ring);
+// The disk `pv` is gone. False if the volume cannot go on without it.
+bool lvm_detach(BlkDev* dev, abi::IoRing& ring, const BlkDev* pv);
+
+// Work in the background of a redundant volume: in how many microseconds there is some, all ones for never, and a piece of it.
+uint64_t lvm_next_work(const BlkDev* dev, uint64_t now_us);
+void lvm_work(BlkDev* dev, abi::IoRing& ring, uint64_t now_us);
+
+// Marks the copies of a redundant volume as equal: before its disks lose their power.
+bool lvm_quiesce(BlkDev* dev, abi::IoRing& ring);
+
+// Compares all copies or the parity in the background and corrects them, and tries legs again that have failed.
+bool lvm_resync(BlkDev* dev, abi::IoRing& ring);
+
+// State of a redundant volume and its legs in one line; false for others.
+bool lvm_describe(const BlkDev* dev, uint32_t (*number)(const BlkDev*), usr::Vec<char>& out);
 
 } // namespace blk

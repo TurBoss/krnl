@@ -319,7 +319,7 @@ bool direct_io(const Disk& d, bool write, uint64_t sec, const abi::IpcMsg& msg, 
         *ok = dev->io_direct_shm(dev, g_ring, write, sec, msg.shm_id, msg.shm_offset, bytes);
         mb();
         if (*ok && bytes > ss) ++g_dma_multi;
-        return true;
+        return *ok || !blk::is_lvm_dev(dev);
     }
     if (!dev->io_direct_sg || msg.shm_offset + bytes > kMaxShmPages * kPageBytes) return false;
     const ShmPins* pins = resolve_client_shm_pages(g_ring, msg.shm_id, (msg.shm_offset + bytes + kPageBytes - 1u) / kPageBytes);
@@ -356,7 +356,8 @@ bool direct_io(const Disk& d, bool write, uint64_t sec, const abi::IpcMsg& msg, 
     }
     if (*ok && held) submit();
     if (!*ok) g_shm.entry(msg.shm_id)->owner = msg.client_id; // the disk may still write there
-    else if (bytes > ss) ++g_dma_multi;
+    if (!*ok && blk::is_lvm_dev(dev)) return false; // another disk may have it
+    if (*ok && bytes > ss) ++g_dma_multi;
     return true;
 }
 
@@ -474,6 +475,7 @@ bool sync_disk(const Disk& d) {
 bool sync_disks() {
     bool ok = true;
     for (const Disk* d : g_disks) ok &= sync_disk(*d);
+    for (const Disk* d : g_disks) ok &= blk::lvm_quiesce(d->dev, g_ring);
     return ok;
 }
 
@@ -610,6 +612,13 @@ Disk* disk_of(const blk::BlkDev* dev) {
 // Whether `top` is a volume on `d`
 bool lies_on(const Disk& top, const Disk& d) { return blk::lvm_uses(top.dev, d.dev) || blk::crypt_uses(top.dev, d.dev); }
 
+// All that volumes on the disk still have to write
+bool sync_volumes(const Disk& d) {
+    bool ok = true;
+    for (const Disk* o : g_disks) if (lies_on(*o, d)) ok = sync_volumes(*o) && sync_disk(*o) && blk::lvm_quiesce(o->dev, g_ring) && ok;
+    return ok;
+}
+
 // Whether the disk or a volume on it is open
 bool in_use(const Disk& d) {
     if (g_opens.in_use(d.number)) return true;
@@ -617,10 +626,11 @@ bool in_use(const Disk& d) {
     return false;
 }
 
-// Blocks in the cache are lost, clients get errors from here on. The volumes on the disk go first.
+// Blocks in the cache are lost, clients get errors from here on. The volumes that cannot do without the disk go first.
 void remove_disk(Disk* d) {
     for (size_t i = 0; i < g_disks.size();) {
-        if (!lies_on(*g_disks[i], *d)) { ++i; continue; }
+        blk::BlkDev* const top = g_disks[i]->dev;
+        if (blk::is_lvm_dev(top) ? blk::lvm_detach(top, g_ring, d->dev) : !lies_on(*g_disks[i], *d)) { ++i; continue; }
         remove_disk(g_disks[i]);
         i = 0;
     }
@@ -745,15 +755,15 @@ void register_device(blk::BlkDev* dev) {
     add_disk(dev, nullptr, number);
 }
 
-// Scan non-LVM physical disks and partitions for new LVM2 logical volumes (safe to call on hot-plug).
+// Scan disks and partitions for new LVM2 volumes, and for the disks that known ones are missing (safe to call on hot-plug).
 void probe_lvm2() {
     if (g_disks.empty()) return;
     usr::Vec<blk::PvSource> pvs;
-    usr::Vec<const char*> existing;
+    usr::Vec<blk::BlkDev*> existing;
     for (const Disk* d : g_disks) {
         if (!d->dev || !d->dev->sectors) continue;
         if (blk::is_lvm_dev(d->dev)) {
-            if (d->dev->name) (void)existing.push(d->dev->name);
+            if (!existing.push(d->dev)) return; // it would come twice
             continue;
         }
         const uint32_t ss = d->sector_size();
@@ -835,7 +845,7 @@ int32_t detach_disk(uint32_t number) {
     if (!d || !d->dev) return abi::kErrNoEnt;
     if (!d->dev->release || (d->dev->pci_bdf == blk::kNoPci && !d->dev->usb_id)) return abi::kErrNotImpl;
     if (in_use(*d)) return abi::kErrBusy;
-    if (!sync_disk(*d)) return abi::kErrIo;
+    if (!sync_volumes(*d) || !sync_disk(*d)) return abi::kErrIo;
     // A non-removable port can be released directly. Keep its controller
     // bound until the last disk goes away.
     if (d->dev->ahci_port && !d->dev->media_ready) {
@@ -1100,7 +1110,7 @@ int32_t write_ctl(const abi::IpcMsg& msg) {
     if (text && msg.len >= sizeof(kLvmResync) - 1u && __builtin_memcmp(text, kLvmResync, sizeof(kLvmResync) - 1u) == 0) {
         bool ok = true;
         for (Disk* d : g_disks) {
-            if (d->dev && blk::is_lvm_dev(d->dev)) ok = blk::resync_lvm_lv(d->dev, g_ring) && ok;
+            if (d->dev && blk::is_lvm_dev(d->dev)) ok = blk::lvm_resync(d->dev, g_ring) && ok;
         }
         return ok ? len : static_cast<int32_t>(abi::kErrIo);
     }
@@ -1173,6 +1183,12 @@ int32_t read_parts(const Disk& d, const abi::IpcMsg& msg) {
     t.s("scheme=").s(d.scheme);
     if (d.dev && d.dev->sectors) t.s(" sectors=").u(d.dev->sectors);
     t.s(" bs=").u(d.sector_size()).s("\n");
+    usr::Vec<char> raid;
+    const auto number = [](const blk::BlkDev* dev) {
+        const Disk* const disk = disk_of(dev);
+        return disk ? disk->number : ~0u;
+    };
+    if (blk::lvm_describe(d.dev, number, raid) && raid.push('\0')) t.s(raid.data()).s("\n");
     for (const blk::Partition& p : d.parts) {
         t.s(Path(d.number, "p", p.number).text).s(" lba=").u(p.start).s(" sectors=").u(p.count).s(" type=").s(p.label[0] ? p.label : "part");
         if (p.uuid[0]) t.s(" partuuid=").s(p.uuid);
@@ -1276,7 +1292,7 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
         }
         if (close) {
             g_opens.release(msg.fid);
-            if (!g_opens.in_use(d->number)) (void)sync_disk(*d); // it may be unplugged now
+            if (!g_opens.in_use(d->number) && sync_disk(*d)) (void)blk::lvm_quiesce(d->dev, g_ring); // it may be unplugged now
             return abi::kErrOk;
         }
         return read || write ? read_write(*d, first, count, msg) : static_cast<int32_t>(abi::kErrInval);
@@ -1357,12 +1373,24 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
     return false;
 }
 
+uint64_t next_volume_work(uint64_t now) {
+    uint64_t next = ~uint64_t{0};
+    for (const Disk* d : g_disks) {
+        const uint64_t wait = blk::lvm_next_work(d->dev, now);
+        if (wait < next) next = wait;
+    }
+    return next;
+}
+
 [[noreturn]] void run(int32_t ep_ctl) {
     (void)usr::take_stop_requests(g_ring);
     // Where the disks at boot did not need the USB service it may still come.
     constexpr uint32_t kAttachMs = 500, kAttachTries = 40, kPollMs = 100;
     uint32_t tries = blk::usb_disks_event() ? 0u : kAttachTries * (g_slots.empty() ? 1u : kAttachMs / kPollMs);
-    uint64_t next_poll = 0;
+    // Volumes resynchronize while there are no requests, and a bit of it is done under continuous traffic, too.
+    constexpr uint64_t kSyncEveryUs = 100000, kSyncForUs = 8000;
+    uint64_t next_poll = 0, next_sync = 0;
+    bool idle = false;
     abi::IpcMsg msgs[kMaxIpcBatch]{};
     uint32_t reply_ids[kMaxIpcBatch]{};
     uint32_t reply_stats[kMaxIpcBatch]{};
@@ -1429,6 +1457,27 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
             recv.op_flags |= abi::kIpcRecvTimeout;
             recv.aux[1] = kAttachMs;
         }
+        bool volumes = false, waits_for_volume = false;
+        for (const Disk* d : g_disks) volumes |= blk::is_lvm_dev(d->dev);
+        if (volumes) {
+            uint64_t now = usr::clock_us(g_ring), wait = next_volume_work(now);
+            if (wait == 0 && (idle || now >= next_sync)) {
+                flush_pending_replies();
+                const uint64_t end = now + (idle ? kSyncForUs : 0);
+                do {
+                    for (const Disk* d : g_disks) blk::lvm_work(d->dev, g_ring, now);
+                    now = usr::clock_us(g_ring);
+                    wait = next_volume_work(now);
+                } while (wait == 0 && now < end);
+                next_sync = now + kSyncEveryUs;
+            }
+            const uint64_t ms = wait / 1000u + 1u;
+            if (wait != ~uint64_t{0} && (!(recv.op_flags & abi::kIpcRecvTimeout) || ms < recv.aux[1])) {
+                recv.op_flags |= abi::kIpcRecvTimeout;
+                recv.aux[1] = ms;
+                waits_for_volume = true;
+            }
+        }
         if (!(recv.op_flags & abi::kIpcRecvWakeFutex)) usr::stop_ends_wait(recv);
 
         // Single sys_ring_enter: submit all pending replies + blocking recv (last SQE so sleep never strands SQEs).
@@ -1448,8 +1497,9 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
                 r0_flags = cqe.flags;
             }
         }
+        idle = r0 <= 0;
         if (r0 <= 0) {
-            if (tries && r0 == abi::kErrAgain) --tries;
+            if (tries && r0 == abi::kErrAgain && !waits_for_volume) --tries;
             continue;
         }
 

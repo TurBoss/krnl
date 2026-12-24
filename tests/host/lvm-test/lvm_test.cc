@@ -1,4 +1,4 @@
-// Host unit test for LVM2 discovery and linear / striped / raid0 / raid1 I/O + failover
+// Host test for the discovery of logical volumes, where each type puts its data, and volumes without one of their disks
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdint.h>
+#include <string>
 
 #include "abi/endian.h"
 #include "abi/ring.h"
@@ -39,7 +40,7 @@ uint32_t calc_lvm_crc(uint32_t initial, const uint8_t* buf, size_t size) {
 }
 
 constexpr uint32_t kInitialCrc = 0xf597a6cfu;
-constexpr size_t   kDiskSectors = 256u; // 128 KiB per synthetic PV
+constexpr size_t   kDiskSectors = 512u; // 256 KiB per synthetic PV
 constexpr size_t   kDiskBytes   = kDiskSectors * 512u;
 
 struct MemDisk {
@@ -79,7 +80,7 @@ bool mem_io_direct_sg(blk::BlkDev* self, abi::IoRing&, bool is_write, uint64_t l
 }
 
 void init_mem_disk(MemDisk& d, const char* name) {
-    std::memset(&d, 0, sizeof(d));
+    d = MemDisk{};
     d.dev.name = name;
     d.dev.sectors = kDiskSectors;
     d.dev.sector_size = 512u;
@@ -132,6 +133,38 @@ void write_pv_and_mda(MemDisk& d, const char* uuid32, const char* vg_text) {
     abi::wr_le32(mda + 0, mda_crc);
 }
 
+// Metadata of a leg as Linux dm-raid writes it for a new and complete volume
+void write_rmeta(MemDisk& d, uint32_t extent, uint32_t legs, uint32_t position, uint32_t level, uint32_t layout, uint32_t stripe, uint64_t leg_sectors) {
+    uint8_t* s = d.data + (32u + extent * 8u) * 512u;
+    abi::wr_le32(s, 0x64526d44u);
+    abi::wr_le32(s + 4, 1);
+    abi::wr_le32(s + 8, legs);
+    abi::wr_le32(s + 12, position);
+    abi::wr_le64(s + 16, 2);
+    for (uint32_t at : {32u, 40u}) abi::wr_le64(s + at, ~uint64_t{0});
+    for (uint32_t at : {48u, 72u}) abi::wr_le32(s + at, level), abi::wr_le32(s + at + 4, layout), abi::wr_le32(s + at + 8, stripe);
+    abi::wr_le64(s + 112, leg_sectors);
+    uint8_t* b = s + 4096;
+    abi::wr_le32(b, 0x6d746962u);
+    abi::wr_le32(b + 4, 4);
+    abi::wr_le64(b + 24, 2);
+    abi::wr_le64(b + 32, 2);
+    abi::wr_le64(b + 40, leg_sectors);
+    abi::wr_le32(b + 52, 4096);
+    std::memset(b + 256, 0xff, 4096 - 256);
+    for (uint64_t r = 0; r < leg_sectors / 8; ++r) b[256 + r / 8] &= static_cast<uint8_t>(~(1u << r % 8));
+}
+
+void work_all(blk::BlkDev* v, abi::IoRing& ring) {
+    uint64_t now = 0;
+    for (uint64_t wait; (wait = blk::lvm_next_work(v, now)) != ~uint64_t{0};) blk::lvm_work(v, ring, now += wait);
+}
+
+std::string state(const blk::BlkDev* v) {
+    usr::Vec<char> text;
+    return blk::lvm_describe(v, [](const blk::BlkDev* d) { return static_cast<uint32_t>(d->name[2] - '0'); }, text) ? std::string(text.data(), text.size()) : "";
+}
+
 blk::BlkDev* find_lv(const usr::Vec<blk::BlkDev*>& lvs, const char* name) {
     for (blk::BlkDev* d : lvs) {
         if (d->name && std::strcmp(d->name, name) == 0) return d;
@@ -164,17 +197,17 @@ int main() {
         "    pv0 {\n"
         "      id = \"PV0000-0000-0000-0000-0000-0000-000000\"\n"
         "      pe_start = 32\n"
-        "      pe_count = 20\n"
+        "      pe_count = 40\n"
         "    }\n"
         "    pv1 {\n"
         "      id = \"PV1111-1111-1111-1111-1111-1111-111111\"\n"
         "      pe_start = 32\n"
-        "      pe_count = 20\n"
+        "      pe_count = 40\n"
         "    }\n"
         "    pv2 {\n"
         "      id = \"PV2222-2222-2222-2222-2222-2222-222222\"\n"
         "      pe_start = 32\n"
-        "      pe_count = 20\n"
+        "      pe_count = 40\n"
         "    }\n"
         "  }\n"
         "  logical_volumes {\n"
@@ -218,6 +251,61 @@ int main() {
         "        stripe_count = 2\n"
         "        stripe_size = 4\n"
         "        stripes = [ \"pv0\", 4, \"pv1\", 4 ]\n"
+        "      }\n"
+        "    }\n"
+        "    lv_r1_rmeta_0 {\n"
+        "      status = [\"READ\", \"WRITE\"]\n"
+        "      segment_count = 1\n"
+        "      segment1 {\n"
+        "        start_extent = 0\n"
+        "        extent_count = 8\n"
+        "        type = \"striped\"\n"
+        "        stripe_count = 1\n"
+        "        stripes = [ \"pv0\", 10 ]\n"
+        "      }\n"
+        "    }\n"
+        "    lv_r1_rmeta_1 {\n"
+        "      status = [\"READ\", \"WRITE\"]\n"
+        "      segment_count = 1\n"
+        "      segment1 {\n"
+        "        start_extent = 0\n"
+        "        extent_count = 8\n"
+        "        type = \"striped\"\n"
+        "        stripe_count = 1\n"
+        "        stripes = [ \"pv1\", 10 ]\n"
+        "      }\n"
+        "    }\n"
+        "    lv_r5_rmeta_0 {\n"
+        "      status = [\"READ\", \"WRITE\"]\n"
+        "      segment_count = 1\n"
+        "      segment1 {\n"
+        "        start_extent = 0\n"
+        "        extent_count = 8\n"
+        "        type = \"striped\"\n"
+        "        stripe_count = 1\n"
+        "        stripes = [ \"pv0\", 18 ]\n"
+        "      }\n"
+        "    }\n"
+        "    lv_r5_rmeta_1 {\n"
+        "      status = [\"READ\", \"WRITE\"]\n"
+        "      segment_count = 1\n"
+        "      segment1 {\n"
+        "        start_extent = 0\n"
+        "        extent_count = 8\n"
+        "        type = \"striped\"\n"
+        "        stripe_count = 1\n"
+        "        stripes = [ \"pv1\", 18 ]\n"
+        "      }\n"
+        "    }\n"
+        "    lv_r5_rmeta_2 {\n"
+        "      status = [\"READ\", \"WRITE\"]\n"
+        "      segment_count = 1\n"
+        "      segment1 {\n"
+        "        start_extent = 0\n"
+        "        extent_count = 8\n"
+        "        type = \"striped\"\n"
+        "        stripe_count = 1\n"
+        "        stripes = [ \"pv2\", 18 ]\n"
         "      }\n"
         "    }\n"
         "    lv_r1_rimage_0 {\n"
@@ -310,6 +398,10 @@ int main() {
     write_pv_and_mda(pv1, "PV111111111111111111111111111111", kVgText);
     write_pv_and_mda(pv2, "PV222222222222222222222222222222", kVgText);
 
+    MemDisk* const disks[3] = {&pv0, &pv1, &pv2};
+    for (uint32_t i = 0; i < 2u; ++i) write_rmeta(*disks[i], 10, 2, i, 1, 0, 0, 16);
+    for (uint32_t i = 0; i < 3u; ++i) write_rmeta(*disks[i], 18, 3, i, 5, 2, 4, 16);
+
     const blk::PvSource pvs[3] = {
         {&pv0.dev, 0, kDiskSectors, 512u},
         {&pv1.dev, 0, kDiskSectors, 512u},
@@ -366,12 +458,22 @@ int main() {
     std::memset(rbuf, 0, sizeof(rbuf));
     CHECK(r1->read_sector(r1, ring, 3, rbuf, 512));
     CHECK(static_cast<uint8_t>(rbuf[0]) == 0xF6u);
+    CHECK(state(r1) == "raid=raid1 state=degraded leg0=blk0:failed leg1=blk1:in-sync"); // it did not take the data again
+    std::memset(wbuf, 0xF7, sizeof(wbuf));
+    CHECK(r1->write_sector(r1, ring, 11, wbuf, 512));
+    CHECK(pv0.data[91u * 512u] != 0xF7u && pv1.data[91u * 512u] == 0xF7u);
     pv0.fail_reads = false;
+    CHECK(blk::lvm_resync(r1, ring));
+    CHECK(state(r1).find("leg0=blk0:stale") != std::string::npos);
+    work_all(r1, ring);
+    CHECK(state(r1) == "raid=raid1 state=complete leg0=blk0:in-sync leg1=blk1:in-sync");
+    CHECK(pv0.data[91u * 512u] == 0xF7u);
 
-    // Corrupt mirror leg pv1 and resync RAID1.
-    std::memset(pv1.data + 83u * 512u, 0x00, 512);
-    CHECK(blk::resync_lvm_lv(r1, ring));
-    CHECK(pv1.data[83u * 512u] == 0xF6u);
+    // A copy that differs is corrected; the source is the leg that was never missing.
+    std::memset(pv0.data + 83u * 512u, 0x00, 512);
+    CHECK(blk::lvm_resync(r1, ring));
+    work_all(r1, ring);
+    CHECK(pv0.data[83u * 512u] == 0xF6u);
 
     // 5. RAID5 (3-PV left-symmetric, stripe_size=4, PE 8 = LBA 96):
     // Row 0 (leg_lba 0..3, LBA 96..99):  D0=pv0 (sec 0..3),   D1=pv1 (sec 4..7),   P=pv2
@@ -408,6 +510,10 @@ int main() {
     CHECK(pv1.data[96u * 512u] == 0x6Du);
     CHECK(pv2.data[96u * 512u] == (0x3Au ^ 0x6Du));
     pv0.fail_reads = false;
+    CHECK(state(r5) == "raid=raid5 state=degraded leg0=blk0:failed leg1=blk1:in-sync leg2=blk2:in-sync");
+    CHECK(blk::lvm_resync(r5, ring));
+    work_all(r5, ring);
+    CHECK(state(r5) == "raid=raid5 state=complete leg0=blk0:in-sync leg1=blk1:in-sync leg2=blk2:in-sync");
 
     // Degraded RAID5 read reconstruction on Row 1 (pv2 fails -> reconstruct sec 8 from pv0 ^ pv1).
     pv2.fail_reads = true;
@@ -415,11 +521,14 @@ int main() {
     CHECK(r5->read_sector(r5, ring, 8, rbuf, 512));
     CHECK(static_cast<uint8_t>(rbuf[0]) == 0x71u);
     pv2.fail_reads = false;
+    CHECK(blk::lvm_resync(r5, ring));
+    work_all(r5, ring);
 
     // RAID5 resync: corrupt parity on pv2 LBA 96 and pv1 LBA 100, then resync and verify parity restored.
     std::memset(pv2.data + 96u * 512u, 0xFF, 512);
     std::memset(pv1.data + 100u * 512u, 0xFF, 512);
-    CHECK(blk::resync_lvm_lv(r5, ring));
+    CHECK(blk::lvm_resync(r5, ring));
+    work_all(r5, ring);
     CHECK(pv2.data[96u * 512u] == (0x3Au ^ 0x6Du));
     CHECK(pv1.data[100u * 512u] == (0x71u ^ 0x29u));
 
@@ -453,14 +562,30 @@ int main() {
         CHECK(pv0.data[86u * 512u] == 0x99u && pv1.data[86u * 512u] == 0x99u);
     }
 
-    // 7. Hot-plug rescan deduplication via existing_names: no duplicate LVs added.
-    const char* existing[5] = {lin->name, stripe->name, r0->name, r1->name, r5->name};
+    // 7. Hot-plug rescan: no volume comes twice.
+    blk::BlkDev* const existing[5] = {lin, stripe, r0, r1, r5};
     CHECK(blk::discover_lvm2(ring, pvs, 3u, lvs, existing, 5u) == 0u);
     CHECK(lvs.size() == 5u);
 
+    // 8. A disk is pulled: only the volumes with redundancy go on. It gets what it has missed when it is back.
+    CHECK(!blk::lvm_detach(lin, ring, &pv1.dev) && !blk::lvm_detach(stripe, ring, &pv1.dev) && !blk::lvm_detach(r0, ring, &pv1.dev));
+    CHECK(blk::lvm_detach(r1, ring, &pv1.dev) && blk::lvm_detach(r5, ring, &pv1.dev));
+    CHECK(!blk::lvm_uses(r1, &pv1.dev) && blk::lvm_uses(r1, &pv0.dev));
+    CHECK(state(r1) == "raid=raid1 state=degraded leg0=blk0:in-sync leg1=missing");
+    std::memset(wbuf, 0x18, sizeof(wbuf));
+    CHECK(r1->write_sector(r1, ring, 9, wbuf, 512) && r5->write_sector(r5, ring, 5, wbuf, 512));
+    CHECK(pv1.data[89u * 512u] != 0x18u && pv1.data[97u * 512u] != 0x18u);
+    CHECK(r5->read_sector(r5, ring, 5, rbuf, 512) && rbuf[0] == 0x18);
+    CHECK(blk::discover_lvm2(ring, pvs, 3u, lvs, existing, 5u) == 0u);
+    work_all(r1, ring);
+    work_all(r5, ring);
+    CHECK(state(r1).find("state=complete") != std::string::npos && state(r5).find("state=complete") != std::string::npos);
+    CHECK(pv1.data[89u * 512u] == 0x18u && pv1.data[97u * 512u] == 0x18u);
+    CHECK(blk::lvm_quiesce(r1, ring) && blk::lvm_quiesce(r5, ring));
+
     for (blk::BlkDev* d : lvs) if (d->release) d->release(d, ring);
 
-    // 7. Partial VG activation: omit pv1 from pvs[]; only raid1 and raid5 should activate (degraded).
+    // 9. Partial VG activation: omit pv1 from pvs[]; only raid1 and raid5 are there (degraded).
     const blk::PvSource partial_pvs[2] = {
         {&pv0.dev, 0, kDiskSectors, 512u},
         {&pv2.dev, 0, kDiskSectors, 512u},
@@ -488,6 +613,6 @@ int main() {
 
     for (blk::BlkDev* d : deg_lvs) if (d->release) d->release(d, ring);
 
-    std::printf("lvm2_test: ALL PASS (linear, striped, raid0, raid1, raid5, resync, partial VG)\n");
+    std::printf("lvm_test: ok (linear, striped, raid0, raid1, raid5, resynchronization, missing disk)\n");
     return 0;
 }

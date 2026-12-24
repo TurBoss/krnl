@@ -9,6 +9,10 @@
 
 namespace usr {
 
+#ifdef KRNL_HOST_TEST
+inline void (*g_klog_sink)(const char*, size_t) = nullptr; // where a test wants the lines
+#endif
+
 // Collects the text and writes it in one go; needs the heap.
 class KlogLine {
 public:
@@ -24,6 +28,7 @@ public:
         ring_call(ring_, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
 #else
         (void)ring_;
+        if (g_klog_sink) g_klog_sink(text_.data(), text_.size());
 #endif
     }
     KlogLine& s(const char* t) {

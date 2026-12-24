@@ -109,6 +109,71 @@ passphrase on the console and then mounts `/dev/mapper/<name>`; `blk-srv` needs 
 Tests: `scripts/test-luks.sh` (headers and keys on the host, against `cryptsetup`), `scripts/test-luks-guest.py` (volumes in a QEMU guest) and
 `scripts/test-crypto.cc`.
 
+## Logical volumes (LVM)
+
+`blk-srv` finds the volume groups of LVM2 on all disks, partitions and opened LUKS volumes, and serves their volumes as `/dev/mapper/<group>-<volume>`
+and as the next free `/dev/blkN`: the types `linear`, `striped`, `raid0`, `raid1`, `mirror` and `raid5` (all four layouts). Groups are made and changed
+with Linux. `echo lvm scan > /dev/blk0.ctl` looks for volumes again; disks that are plugged in are looked at on their own.
+
+### Volumes without one of their disks
+
+| Type | A disk is missing at the start, or is pulled |
+|------|----------------------------------------------|
+| `raid1`, `mirror` | goes on as long as one leg has all the data |
+| `raid5` | goes on without one leg |
+| `linear`, `striped`, `raid0` | not there if it has a part on this disk; a mounted one ends with I/O errors |
+
+A volume that goes on keeps its name, number and open files. The others of the group are not touched by it. `cat /dev/blkN.parts` tells the state:
+
+    raid=raid5 state=degraded leg0=blk1:in-sync leg1=blk4:stale leg2=blk3:in-sync sync=37%
+
+- `missing`: the disk is not there. `failed`: it is, but it did not take a write, or what was written to it after a read error.
+- `stale`: it gets what is written and is brought up to date, but nothing is read from it. `sync` is the part that is done.
+- `doubtful=<n>K`: so much of each leg may have a wrong parity from a power cut, and a leg is missing. What was on it there cannot be read, and nothing
+  can be written to the volume until the leg is back.
+- `state=read-only`: there is no superblock, bitmap or log in which a missing leg could be recorded.
+
+Before the first write that a leg does not get, all other legs record that it is missing: in the superblocks of dm-raid, as Linux does, or for
+`mirror` with the mark `MISSING` in the metadata of the group. If this cannot be written, the write fails. So the leg does not count as good later on,
+neither here nor in Linux. A volume that is only found or read is not written to, with two exceptions: a block that one leg cannot read is written again
+with the data of the others, and a raid5 volume that lost power without a leg replays its log (see below) when it is found.
+
+A leg that comes back gets the regions that the write-intent bitmap names, or everything if the bitmap does not cover the time it was away. This
+starts with the first write to the volume, or with `echo lvm resync > /dev/blk0.ctl`. That command also tries failed legs again, and compares all
+copies and the parity of complete volumes: a copy that differs is replaced by that of the leg that is read, a parity is computed from the data.
+Resynchronization runs while there are no requests, and at 64 KiB every 100 ms under continuous load.
+
+### What is guaranteed
+
+- Data that was written before a successful `sync` or `fsync()` survives a power cut together with one missing or failing leg, and is never replaced
+  by older data of a leg that was away. After a power cut, a block that was written later has its old or its new content.
+- *raid5 without a leg* has a write hole: if the power fails between the writes of data and parity, the block of the missing leg in this row cannot be
+  computed any more, though nobody wrote to it. `blk-srv` therefore writes such rows to a log first, in the free part of the metadata behind the bitmap,
+  and replays it at the next start. Each such write waits for a flush of the disk with the log, so it is slow. Meanwhile the superblocks say that the array
+  is not clean, and Linux refuses it after a power cut ("cannot start dirty degraded array") instead of using a wrong parity. The array is clean again after
+  about two seconds without writes, and after the replay at the next start in krnl.
+- *raid5, power cut while complete, and a leg missing at the next start*: the parity may be wrong and the volume is refused, as in Linux. With all disks
+  it starts, and the parity is corrected.
+
+### Limits
+
+- If the leg with the newest data is missing at the start and only an older one is there, the volume starts with the old data if that leg was pulled
+  before it could be told: no other disk is there to know better. If it is written to like that, both legs are found to have been used without the other
+  once they meet, and every volume with a leg on both is refused until Linux has decided. The same holds for a leg whose superblock cannot be read.
+- `mirror` has no superblocks. A disk that is marked `MISSING` stays out of all volumes with redundancy in the group until Linux has repaired it
+  (`lvconvert --repair`, or `vgextend --restoremissing`). A write is refused if another volume of the group has its only good leg there. With a log in
+  memory (`--mirrorlog core`) everything is copied after each start.
+- Not supported: `raid4`, `raid6`, `raid10`, snapshots, thin and cached volumes, and RAID volumes that are being reshaped. More than 64 legs are refused.
+- raid5 with one missing leg needs room for the log in the metadata volumes: with less than 24 KiB behind the bitmap it is not written to.
+- Disks have to tell their size. A write that several legs did not take at once can leave blocks unreadable until the next start.
+
+### Tests
+
+`tests/host/lvm-test/build.sh` checks where each type puts its data. `scripts/test-lvm.py` needs KVM and static builds of LVM2 (`LVM=`, `DMSETUP=`); a
+Linux guest makes the volumes. `host` runs random reads and writes with pulled disks, write and read errors and power cuts, in which the caches of the disks
+are lost in part, against a model of what each sector may contain; then Linux compares the data, brings the last pulled disk up to date and checks all copies
+and parities. `krnl` pulls USB disks under mounted ext4 volumes. A seed that fails is repeated with `V=1 objs/lvm-test/raid_test <seed> ...`.
+
 ## btrfs
 
 `mount /dev/blk0p1 /btrfs rw` changes files and directories of a volume on one device. Reading knows zlib and zstd.
