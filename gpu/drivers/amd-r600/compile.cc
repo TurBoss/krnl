@@ -246,15 +246,20 @@ private:
         flag_ = out_base_ + static_cast<uint32_t>(m_.outputs.size());
         scratch_base_ = scratch_top_ = flag_ + (flag_used_ ? 1u : 0u);
         if (scratch_base_ > o_.max_gprs) return "too many registers";
-        uint32_t base = 0;
         for (const S::ConstBuf& c : m_.cbufs) {
             ConstPlace cp;
-            cp.binding = c.binding, cp.base = static_cast<uint16_t>(base), cp.vec4s = static_cast<uint16_t>(c.vec4s);
-            if (c.vec4s > o_.max_const_vec4s || base + c.vec4s > o_.max_const_vec4s) return "too many constant vec4s";
-            base += c.vec4s;
+            cp.binding = c.binding, cp.bank = static_cast<uint8_t>(info_.consts.size());
+            cp.vec4s = static_cast<uint16_t>(c.vec4s);
+            if (c.vec4s > isa::kKcacheConsts) return "too many constant vec4s";
             info_.consts.push(cp);
         }
-        info_.const_vec4s = base;
+        info_.driver_bank = static_cast<uint32_t>(info_.consts.size());
+        info_.driver_vec4s = !vs_ && o_.frag_rows && info_.position_gpr >= 0 ? 1 : 0;
+        if (info_.driver_bank + (info_.driver_vec4s ? 1u : 0u) > isa::kKcacheBanks) return "too many constant buffers";
+        for (const S::Inst& in : m_.code) // relative reads of a buffer go through a VTX fetch
+            for (uint32_t k = 0; k < 3; ++k)
+                if (in.src[k].file == File::kConst && in.src[k].rel != S::kNoRel)
+                    for (ConstPlace& cp : info_.consts) cp.rel |= cp.binding == in.src[k].buf;
         for (const S::Sampler& s : m_.samplers)
             if (s.unit < 32) info_.samplers |= 1u << s.unit;
         for (const S::Io& io : m_.outputs) {
@@ -286,9 +291,9 @@ private:
         if (scratch_top_ > o_.max_gprs) err_ = "too many registers";
         return r;
     }
-    uint32_t cbase(uint16_t binding) const {
+    uint32_t cbank(uint16_t binding) const {
         for (const ConstPlace& c : info_.consts)
-            if (c.binding == binding) return c.base;
+            if (c.binding == binding) return c.bank;
         return 0;
     }
     uint32_t cvec4s(uint16_t binding) const {
@@ -309,9 +314,9 @@ private:
         uint32_t pairs = 0, consts = 0;
         for (uint32_t k = 0; k < 3; ++k) {
             Src& x = s[k];
-            bool fresh = x.sel >= isa::kCfile;
+            bool fresh = isa::is_cfile(x.sel);
             for (uint32_t j = 0; j < k && fresh; ++j)
-                if (s[j].sel == x.sel && s[j].chan >> 1 == x.chan >> 1) fresh = false;
+                if (isa::cfile_key(s[j]) == isa::cfile_key(x) && s[j].chan >> 1 == x.chan >> 1) fresh = false;
             const bool over = (isa::is_const(x.sel) && ++consts > 2) ||
                               (fresh && o_.chip == isa::Chip::kR700 && ++pairs > 2);
             if (x.abs || over) {
@@ -337,7 +342,7 @@ private:
         case File::kTemp: return isa::gpr(temp_base_ + s.index, sc);
         case File::kInput: return isa::gpr(in_gpr_[s.index], sc);
         case File::kOutput: return isa::gpr(out_base_ + s.index, sc);
-        case File::kConst: return isa::cfile(cbase(s.buf) + s.index, sc);
+        case File::kConst: return isa::kconst(cbank(s.buf), s.index, sc);
         case File::kImm: return imm(m_.imm[s.index * 4 + sc]);
         default: return isa::zero();
         }
@@ -373,42 +378,48 @@ private:
         return r;
     }
 
-    // In-range test and clamped element of a relative index into AR.X: valid.x = inrange, .y = index
-    void index_ar(uint32_t rel, uint8_t comp, uint32_t off, uint32_t len, uint32_t g) {
+    // In-range test and clamped element of a relative index: valid.y = inrange, .z = index
+    void index_clamp(uint32_t rel, uint8_t comp, uint32_t off, uint32_t len, uint32_t g) {
         Src idx = isa::gpr(temp_base_ + rel, comp);
         if (off) o2(isa::kAddInt, R{g, 0}, idx, imm(off)), idx = isa::gpr(g, 0);
         o2(isa::kSetGtUint, R{g, 1}, imm(len), idx);
         o2(isa::kMinUint, R{g, 2}, idx, imm(len - 1));
-        p_.mova(isa::gpr(g, 2));
     }
     const S::TempArray* array_of(uint32_t index) const {
         for (const S::TempArray& a : m_.arrays)
             if (index >= a.first && index < a.first + a.len) return &a;
         return nullptr;
     }
-    // Relative operand k into a scratch GPR, swizzled; out of range reads 0
+    // Relative operand k into a scratch GPR, swizzled; out of range reads 0. Constants by a VTX fetch from the
+    // buffer (AR does not index kcache constants, R600 ISA table 4.2), arrays of temporaries through AR.X
     bool preload(uint32_t k) {
         const S::Src& s = in_->src[k];
-        uint32_t base, off, len;
-        bool cf = s.file == File::kConst;
-        if (cf) {
-            base = isa::kCfile + cbase(s.buf), off = s.index, len = cvec4s(s.buf);
-        } else {
-            const S::TempArray* a = array_of(s.index);
-            if (s.file != File::kTemp || !a) return err_ = "relative operand outside of an array", false;
-            base = temp_base_ + a->first, off = s.index - a->first, len = a->len;
-        }
+        const bool cf = s.file == File::kConst;
+        const S::TempArray* a = cf ? nullptr : array_of(s.index);
+        if (!cf && (s.file != File::kTemp || !a)) return err_ = "relative operand outside of an array", false;
+        const uint32_t off = cf ? s.index : s.index - a->first, len = cf ? cvec4s(s.buf) : a->len;
         if (!len) return err_ = "relative operand of an empty buffer", false;
         const uint32_t g = scratch(), v = scratch();
-        index_ar(s.rel, s.rel_comp, off, len, g);
-        for (uint32_t c = 0; c < 4; ++c) {
-            isa::Alu x;
-            x.inst = isa::kMov, x.dst = static_cast<uint8_t>(v), x.chan = static_cast<uint8_t>(c), x.nsrc = 1;
-            x.src[0] = Src{static_cast<uint16_t>(base), S::swz_comp(s.swizzle, static_cast<uint8_t>(c)), false, false, 0, true};
-            x.rel_span = static_cast<uint8_t>(cf ? 1 : len);
-            p_.alu(x);
-            o3(isa::kCndEInt, R{v, c}, isa::gpr(g, 1), isa::zero(), isa::gpr(v, c));
+        index_clamp(s.rel, s.rel_comp, off, len, g);
+        if (cf) {
+            isa::Fetch f;
+            f.resource = static_cast<uint8_t>(o_.cbuf_resource_base + cbank(s.buf));
+            f.src = static_cast<uint8_t>(g), f.src_sel[0] = 2, f.dst = static_cast<uint8_t>(v);
+            f.format = 34, f.num_format = 1, f.fetch_type = 2; // FMT_32_32_32_32 integer: the raw words
+            for (uint32_t c = 0; c < 4; ++c) f.dst_sel[c] = S::swz_comp(s.swizzle, static_cast<uint8_t>(c));
+            p_.fetch(f, true);
+        } else {
+            p_.mova(isa::gpr(g, 2));
+            for (uint32_t c = 0; c < 4; ++c) {
+                isa::Alu x;
+                x.inst = isa::kMov, x.dst = static_cast<uint8_t>(v), x.chan = static_cast<uint8_t>(c), x.nsrc = 1;
+                const uint8_t sc = S::swz_comp(s.swizzle, static_cast<uint8_t>(c));
+                x.src[0] = Src{static_cast<uint16_t>(temp_base_ + a->first), sc, false, false, 0, true};
+                x.rel_span = static_cast<uint8_t>(len);
+                p_.alu(x);
+            }
         }
+        for (uint32_t c = 0; c < 4; ++c) o3(isa::kCndEInt, R{v, c}, isa::gpr(g, 1), isa::zero(), isa::gpr(v, c));
         pre_[k] = static_cast<int32_t>(v);
         return true;
     }
@@ -456,7 +467,8 @@ private:
         const S::TempArray* a = array_of(d.index);
         if (!a) return void(err_ = "relative destination outside of an array");
         const uint32_t base = temp_base_ + a->first, g = scratch(), v = scratch();
-        index_ar(d.rel, d.rel_comp, d.index - a->first, a->len, g);
+        index_clamp(d.rel, d.rel_comp, d.index - a->first, a->len, g);
+        p_.mova(isa::gpr(g, 2));
         for (uint32_t c = 0; c < 4; ++c) {
             if (!(d.mask >> c & 1)) continue;
             isa::Alu x;
@@ -512,9 +524,9 @@ private:
             if (info_.position_gpr >= 0) {
                 const uint32_t g = static_cast<uint32_t>(info_.position_gpr);
                 o1(isa::kRecipIeee, R{g, 3}, isa::gpr(g, 3)); // the SPI gives w, kFragCoord 1/w
-                if (o_.frag_rows >= 0) {
-                    const uint32_t k = static_cast<uint32_t>(o_.frag_rows);
-                    o3(isa::kMulAddIeee, R{g, 1}, isa::gpr(g, 1), isa::cfile(k, 0), isa::cfile(k, 1));
+                if (info_.driver_vec4s) {
+                    const uint32_t b = info_.driver_bank;
+                    o3(isa::kMulAddIeee, R{g, 1}, isa::gpr(g, 1), isa::kconst(b, 0, 0), isa::kconst(b, 0, 1));
                 }
             }
             if (face_slot_ >= 0) {

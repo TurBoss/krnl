@@ -38,10 +38,10 @@ bool build_vs_clear(R600Dev* d) {
     return store_program(d, p, d->vs_clear, d->vs_clear_gprs);
 }
 
-// The raw pixel of PS constant c0
+// The raw pixel of constant 0 of kcache bank 0
 bool build_ps_fill(R600Dev* d) {
     Program p(chip(d));
-    for (uint32_t c = 0; c < 4; ++c) p.mov(0, c, isa::cfile(0, c));
+    for (uint32_t c = 0; c < 4; ++c) p.mov(0, c, isa::kconst(0, 0, c));
     p.exp(isa::Export::kPixel, 0, 0);
     return store_program(d, p, d->ps_fill, d->ps_fill_gprs);
 }
@@ -60,7 +60,7 @@ bool build_ps_copy_int(R600Dev* d) {
     return store_program(d, p, d->ps_copy_int, d->ps_copy_int_gprs);
 }
 
-// Bit 7 - (x & 7) of byte x / 8 of row y in the texture: c0 when set, else c1
+// Bit 7 - (x & 7) of byte x / 8 of row y in the texture: constant 0 of bank 0 when set, else 1
 bool build_ps_mono(R600Dev* d) {
     Program p(chip(d));
     p.op1(isa::kFltToInt, 1, 0, isa::gpr(0, 0));
@@ -75,7 +75,7 @@ bool build_ps_mono(R600Dev* d) {
     p.fetch(f, false);
     p.op2(isa::kLshrInt, 4, 1, isa::gpr(4, 0), isa::gpr(3, 1));
     p.op2(isa::kAndInt, 4, 2, isa::gpr(4, 1), isa::lit(1));
-    for (uint32_t c = 0; c < 4; ++c) p.op3(isa::kCndEInt, 0, c, isa::gpr(4, 2), isa::cfile(1, c), isa::cfile(0, c));
+    for (uint32_t c = 0; c < 4; ++c) p.op3(isa::kCndEInt, 0, c, isa::gpr(4, 2), isa::kconst(0, 1, c), isa::kconst(0, 0, c));
     p.exp(isa::Export::kPixel, 0, 0);
     return store_program(d, p, d->ps_mono, d->ps_mono_gprs);
 }
@@ -145,14 +145,26 @@ uint64_t vertices(R600Dev* d, uint32_t bytes, volatile uint8_t*& cpu) {
     bytes = (bytes + 255) & ~255u;
     if (bytes > kVertexBytes) return 0;
     if (d->vertex_at + bytes > kVertexBytes) {
+        if (bytes > d->vertex_mark) return 0; // from the start again would overwrite data of the same draw
         wait_idle(&d->base);
         if (!d->ready) return 0;
         d->vertex_at = 0;
+        if (d->vertex_mark != ~0u) d->vertex_mark = 0;
     }
     const uint32_t off = d->area + kAreaVertices + d->vertex_at;
     d->vertex_at += bytes;
     cpu = d->vram + off;
     return mc(d, off);
+}
+
+uint64_t stage_consts(R600Dev* d, const void* v, uint32_t bytes, uint32_t vec4s) {
+    const uint32_t room = (vec4s + 15) / 16 * 256;
+    volatile uint8_t* cpu;
+    const uint64_t at = vertices(d, room, cpu);
+    if (!at) return 0;
+    auto* src = static_cast<const uint8_t*>(v);
+    for (uint32_t i = 0; i < room; ++i) cpu[i] = i < bytes ? src[i] : 0;
+    return at;
 }
 
 bool engine_init(R600Dev* d) {
@@ -312,9 +324,13 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
     uint32_t bytes;
     const uint64_t vb = rect_vertices(d, rects, n, bytes);
     if (!vb) return false;
+    uint32_t words[4 * 4] = {};
+    for (uint32_t i = 0; i < ps.nconst * 4 && i < 16; ++i) words[i] = abi::cpu_to_le32(f2u(ps.consts[i]));
+    const uint64_t cb = ps.nconst ? stage_consts(d, words, ps.nconst * 16, ps.nconst) : 0;
+    if (ps.nconst && !cb) return false;
     hdp_flush(d);
     Commands c(*d);
-    c.sync(ps.tex ? kCoherTcAction | kCoherVcAction : kCoherVcAction);
+    c.sync((ps.tex ? kCoherTcAction | kCoherVcAction : kCoherVcAction) | (cb ? kCoherShAction : 0u));
     emit_target(c, dst);
     c.set(kCbColorControl, ps.rop3 << 16);
     c.set(kCbBlendControl, 1u | 1u << 16);
@@ -326,7 +342,7 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
     c.set(kPaSuScModeCntl, 0u);
     emit_scissor(c, 0, 0, dst.width, dst.height);
     emit_shaders(c, d->vs_rect, d->vs_rect_gprs, ps.off, ps.gprs, 1);
-    if (ps.nconst) c.alu_const(0, ps.consts, ps.nconst);
+    if (cb) c.const_buffer(true, 0, cb, ps.nconst);
     if (ps.tex) {
         emit_texture(c, 0, *ps.tex);
         const uint32_t samp[3] = {2u | 2u << 3 | 2u << 6, 0u, 0u}; // CLAMP_LAST_TEXEL, point

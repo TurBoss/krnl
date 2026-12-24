@@ -34,8 +34,8 @@ struct CompileOptions {
     bool two_side = false;         // FS: kColor n takes kBackColor n on back faces
     bool sin_normalized = false;   // SIN/COS take x / 2pi in [-0.5, 0.5] instead of radians in [-pi, pi]
     uint32_t max_gprs = 124;       // 128 less NUM_CLAUSE_TEMP_GPRS
-    uint32_t max_const_vec4s = 256; // constant file entries the module's buffers may take, from 0
-    int32_t frag_rows = -1;         // FS: constant with kFragCoord.y = .x * row + .y (gpu::pipe::coord_rows); -1: row
+    uint8_t cbuf_resource_base = 0; // RESOURCE_ID of the buffer of kcache bank 0, for relative constant reads
+    bool frag_rows = false;         // FS: kFragCoord.y = .x * row + .y of constant 0 of the driver bank (coord_rows)
 };
 
 // SPI_PS_INPUT_CNTL_n and the GPR n of a fragment shader input slot
@@ -46,10 +46,13 @@ struct PsInput {
     bool flat = false, linear = false, centroid = false, sprite = false;
 };
 
-// Constant buffer `binding` in the constant file from vec4 `base` on (SET_ALU_CONST of the stage)
+// Constant buffer `binding` in kcache bank `bank` (SQ_ALU_CONST_CACHE_*_bank); rel: read with a relative index,
+// through a VTX fetch from buffer resource cbuf_resource_base + bank
 struct ConstPlace {
     uint16_t binding = 0;
-    uint16_t base = 0, vec4s = 0;
+    uint8_t bank = 0;
+    bool rel = false;
+    uint16_t vec4s = 0;
 };
 
 struct ShaderInfo {
@@ -57,7 +60,8 @@ struct ShaderInfo {
     // Stack: most pushes (subentries) in use where n loops (entries) are, for each loop depth n
     gpu::Vec<uint8_t> pushes_at_loop_depth;
     gpu::Vec<ConstPlace> consts;
-    uint32_t const_vec4s = 0;
+    uint32_t driver_bank = 0; // bank of the driver's constants (kFragCoord rows), after those of the module
+    uint32_t driver_vec4s = 0;
     uint32_t samplers = 0; // bit per sampler unit
     // VS
     gpu::Vec<uint8_t> params; // SPI_VS_OUT_ID semantic of each PARAM export, at least one

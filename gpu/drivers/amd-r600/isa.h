@@ -18,7 +18,10 @@ enum class Chip : uint8_t { kR600, kR700 };
 // ALU source selects (ALU_DWORD0 SRC*_SEL)
 constexpr uint16_t kSrc0 = 248, kSrc1 = 249, kSrc1Int = 250, kSrcM1Int = 251, kSrcHalf = 252, kSrcLiteral = 253,
                    kSrcPv = 254, kSrcPs = 255, kCfile = 256;
-constexpr uint32_t kGprs = 128;
+// Constant `index` of buffer `bank` (Src::value bank << 16 | index): the assembler locks its cache line into one of
+// the two kcache sets of the ALU clause and selects it from 128-191 (R600 ISA 4.6.4, 4.7.1)
+constexpr uint16_t kKcache = 512;
+constexpr uint32_t kGprs = 128, kKcacheBanks = 16, kKcacheConsts = 4096; // KCACHE_ADDR: 256 lines of 16
 
 // OP2 instructions (ALU_DWORD1_OP2 ALU_INST)
 enum : uint16_t {
@@ -67,8 +70,8 @@ struct Src {
     bool rel = false;   // SRC*_REL: GPR plus AR.X, constant plus the AR element of Alu::index_mode
 };
 inline Src gpr(uint32_t r, uint32_t c) { return {static_cast<uint16_t>(r), static_cast<uint8_t>(c), false, false, 0}; }
-inline Src cfile(uint32_t i, uint32_t c) {
-    return {static_cast<uint16_t>(kCfile + i), static_cast<uint8_t>(c), false, false, 0};
+inline Src kconst(uint32_t bank, uint32_t index, uint32_t c) {
+    return {kKcache, static_cast<uint8_t>(c), false, false, bank << 16 | index};
 }
 inline Src lit(uint32_t bits) { return {kSrcLiteral, 0, false, false, bits}; }
 inline Src litf(float f) {
@@ -152,11 +155,15 @@ inline bool uses_ar(const Alu& a) {
 }
 inline bool is_gpr(uint16_t sel) { return sel < kGprs; }
 inline bool is_const(uint16_t sel) { return sel >= 128 && sel != kSrcPv && sel != kSrcPs; }
+// Constant file and kcache constants share the constant read ports (kcache lines are locked into the constant
+// registers, R600 ISA 3.3.1; Mesa r600_asm.c:484 reserves them the same way); the key of a port reservation
+inline bool is_cfile(uint16_t sel) { return sel >= kCfile; }
+inline uint32_t cfile_key(const Src& s) { return s.sel == kKcache ? 0x10000u + s.value : s.sel; }
 
 // Read port reservations of one instruction group (R600 ISA 4.7.9)
 struct Ports {
     int16_t gpr[3][4];
-    uint16_t cf_sel[4] = {};
+    uint32_t cf_sel[4] = {};
     uint8_t cf_chan[4] = {}, ncf = 0;
     bool pairs = false; // R700 ISA 4.7.5: two pairs Cn.xy / Cn.zw instead of four elements
     Ports() { __builtin_memset(gpr, 0xff, sizeof(gpr)); }
@@ -165,7 +172,7 @@ struct Ports {
         if (r < 0) return r = static_cast<int16_t>(sel), true;
         return r == sel;
     }
-    bool reserve_cfile(uint16_t sel, uint8_t chan) {
+    bool reserve_cfile(uint32_t sel, uint8_t chan) {
         if (pairs) chan = static_cast<uint8_t>(chan >> 1);
         for (uint32_t i = 0; i < ncf; ++i)
             if (cf_sel[i] == sel && cf_chan[i] == chan) return true;
@@ -185,7 +192,7 @@ inline bool check_vector(const Alu& a, uint32_t swz, Ports& p) {
         if (is_gpr(s.sel)) {
             if (i == 1 && s.sel == a.src[0].sel && s.chan == a.src[0].chan) continue;
             if (!p.reserve_gpr(s.sel, s.chan, kVecCycle[swz][i])) return false;
-        } else if (s.sel >= kCfile && !p.reserve_cfile(s.sel, s.chan)) {
+        } else if (is_cfile(s.sel) && !p.reserve_cfile(cfile_key(s), s.chan)) {
             return false;
         }
     }
@@ -197,7 +204,7 @@ inline bool check_scalar(const Alu& a, uint32_t swz, Ports& p) {
         const Src& s = a.src[i];
         if (!is_const(s.sel)) continue;
         if (consts++ >= 2) return false;
-        if (s.sel >= kCfile && !p.reserve_cfile(s.sel, s.chan)) return false;
+        if (is_cfile(s.sel) && !p.reserve_cfile(cfile_key(s), s.chan)) return false;
     }
     for (uint32_t i = 0; i < a.nsrc; ++i) {
         const Src& s = a.src[i];
@@ -364,7 +371,7 @@ public:
             return false;
         for (uint32_t i = 0; i < cf_.size(); ++i) {
             Cf c = cf_[i];
-            if (c.clause >= 0) c.w0 = start[static_cast<uint32_t>(c.clause)];
+            if (c.clause >= 0) c.w0 = (c.w0 & ~0x3fffffu) | start[static_cast<uint32_t>(c.clause)]; // ADDR
             words_[i * 2] = c.w0, words_[i * 2 + 1] = c.w1;
         }
         for (uint32_t k = 0; k < clauses_.size(); ++k)
@@ -379,6 +386,9 @@ public:
 
 private:
     enum : uint8_t { kNone, kAluClause, kTexClause, kVtxClause };
+    struct Kcache {
+        uint8_t bank = 0, line = 0, lines = 0; // lines 0 KCACHE_NOP, 1 LOCK_1, 2 LOCK_2
+    };
     struct Cf {
         uint32_t w0 = 0, w1 = 0;
         int32_t clause = -1;
@@ -396,7 +406,33 @@ private:
         uint32_t written[kGprs * 4 / 32] = {}; // (gpr, chan) bits
         bool mova = false, ar = false;
         uint32_t rel_written[kGprs * 4 / 32] = {}, abs_written[kGprs * 4 / 32] = {}; // by GPR_INDEX, absolute
+        Kcache kc[2]; // the clause's kcache sets with the lines of this group
     };
+    Group fresh() const {
+        Group g;
+        g.kc[0] = kc_[0], g.kc[1] = kc_[1];
+        return g;
+    }
+    // Locks the line of kcache constant s in g's sets: a free set, or the line after a set's one line (LOCK_2)
+    static bool lock(Group& g, const Src& s) {
+        const uint32_t bank = s.value >> 16, line = (s.value & 0xffffu) / 16;
+        for (Kcache& k : g.kc)
+            if (k.lines && k.bank == bank && line >= k.line && line < k.line + k.lines) return true;
+        for (Kcache& k : g.kc)
+            if (k.lines == 1 && k.bank == bank && line == k.line + 1u) return k.lines = 2, true;
+        for (Kcache& k : g.kc)
+            if (!k.lines) return k.bank = static_cast<uint8_t>(bank), k.line = static_cast<uint8_t>(line), k.lines = 1, true;
+        return false;
+    }
+    static uint32_t kcache_sel(const Group& g, const Src& s) {
+        const uint32_t bank = s.value >> 16, index = s.value & 0xffffu;
+        for (uint32_t i = 0; i < 2; ++i) {
+            const Kcache& k = g.kc[i];
+            if (k.lines && k.bank == bank && index / 16 >= k.line && index / 16 < k.line + k.lines)
+                return 128 + 32 * i + (index - 16u * k.line);
+        }
+        return kSrc0;
+    }
 
     void use(uint32_t r) {
         if (r >= kGprs) error_ = true;
@@ -445,7 +481,7 @@ private:
     }
     bool fits(Group& g, uint32_t index) {
         const Alu& a = ops_[index];
-        adj_ = false;
+        adj_ = kc_full_ = false;
         for (uint32_t i = 0; i < a.nsrc; ++i) {
             const Src& s = a.src[i];
             if (!is_gpr(s.sel)) continue;
@@ -472,6 +508,8 @@ private:
         t.slot[slot] = static_cast<int32_t>(index);
         for (uint32_t i = 0; i < a.nsrc; ++i)
             if (a.src[i].sel == kSrcLiteral && literal(t, a.src[i].value) < 0) return false;
+        for (uint32_t i = 0; i < a.nsrc; ++i) // AR does not index kcache constants (R600 ISA table 4.2)
+            if (a.src[i].sel == kKcache && (a.src[i].rel || !lock(t, a.src[i]))) return kc_full_ = !a.src[i].rel, false;
         if (!assign(t)) return false;
         if (a.write)
             for (uint32_t k = 0; k < dn; ++k) {
@@ -516,6 +554,7 @@ private:
             for (uint32_t i = 0; i < 3; ++i) {
                 const Src& x = a.src[i];
                 sel[i] = i < a.nsrc ? x.sel : kSrc0, chan[i] = i < a.nsrc ? x.chan : 0;
+                if (i < a.nsrc && x.sel == kKcache) sel[i] = kcache_sel(g, x);
                 if (i < a.nsrc && x.sel == kSrcLiteral)
                     for (uint32_t k = 0; k < g.nlit; ++k)
                         if (g.lit[k] == x.value) chan[i] = k;
@@ -543,41 +582,48 @@ private:
     static bool i_rel(const Alu& a, uint32_t i) { return i < a.nsrc && a.src[i].rel; }
     void close_alu() {
         uint32_t at = static_cast<uint32_t>(store_.size()), dot = 0;
-        Group g;
+        kc_[0] = kc_[1] = Kcache{};
+        Group g = fresh();
         prev_ = Group{}, last_mova_ = -1, chunk_mova_ = false;
+        // A new clause after this one; AR is not valid past the end of a clause (ISA 3.3.1): the last MOVA* again
+        auto split = [&](bool unlock, bool mova) {
+            end_alu(at, kCfAlu);
+            if (unlock) kc_[0] = kc_[1] = Kcache{};
+            prev_ = Group{};
+            if (!mova) return;
+            Group m = fresh();
+            if (!fits(m, static_cast<uint32_t>(last_mova_))) error_ = true;
+            kc_[0] = m.kc[0], kc_[1] = m.kc[1];
+            emit(m);
+        };
         auto flush = [&] {
             const uint32_t n = group_slots(g);
             if (!n) return;
             const bool mova = g.ar && last_mova_ >= 0;
             if ((static_cast<uint32_t>(store_.size()) - at) / 2 + n + (mova ? 2u : 0u) > 128) { // COUNT has 7 bits
-                end_alu(at, kCfAlu);
-                if (mova) { // AR is not valid past the end of a clause (ISA 3.3.1)
-                    Group m;
-                    m.slot[ops_[static_cast<uint32_t>(last_mova_)].chan] = last_mova_;
-                    for (uint32_t i = 0; i < ops_[static_cast<uint32_t>(last_mova_)].nsrc; ++i)
-                        if (ops_[static_cast<uint32_t>(last_mova_)].src[i].sel == kSrcLiteral)
-                            literal(m, ops_[static_cast<uint32_t>(last_mova_)].src[i].value);
-                    if (!assign(m)) error_ = true;
-                    emit(m);
-                }
+                kc_[0] = g.kc[0], kc_[1] = g.kc[1]; // both clauses lock the lines of g
+                split(false, mova);
+                g.kc[0] = kc_[0], g.kc[1] = kc_[1];
             }
+            kc_[0] = g.kc[0], kc_[1] = g.kc[1];
             emit(g);
             prev_ = g;
-            g = Group{};
+            g = fresh();
         };
         const uint32_t nops = static_cast<uint32_t>(ops_.size());
         for (uint32_t i = 0; i < nops; ++i) {
             if (dot < dot_.size() && dot_[dot] == i) { // the four parts of a reduction share one group
                 flush();
-                for (uint32_t pass = 0; pass < 2; ++pass) {
-                    Group t;
-                    bool ok = true, adj = false;
-                    for (uint32_t k = 0; k < 4 && ok; ++k) ok = fits(t, i + k), adj |= adj_;
+                for (uint32_t pass = 0; pass < 3; ++pass) {
+                    Group t = fresh();
+                    bool ok = true, adj = false, full = false;
+                    for (uint32_t k = 0; k < 4 && ok; ++k) ok = fits(t, i + k), adj |= adj_, full |= kc_full_;
                     if (ok) {
                         g = t;
                         break;
                     }
-                    if (adj && !pass) emit_nop(at);
+                    if (full && pass < 2) split(true, last_mova_ >= 0), g = fresh();
+                    else if (adj && pass < 2) emit_nop(at);
                     else error_ = true;
                 }
                 i += 3, ++dot;
@@ -585,7 +631,10 @@ private:
             }
             if (!fits(g, i)) {
                 flush();
-                if (!fits(g, i) && (!adj_ || (emit_nop(at), !fits(g, i)))) error_ = true;
+                bool ok = fits(g, i);
+                if (!ok && kc_full_) split(true, last_mova_ >= 0), g = fresh(), ok = fits(g, i); // both kcache sets taken
+                if (!ok && adj_) emit_nop(at), ok = fits(g, i);
+                if (!ok) error_ = true;
             }
             if (op_mova(ops_[i])) last_mova_ = static_cast<int32_t>(i);
         }
@@ -601,6 +650,9 @@ private:
         c.w1 = (words / 2 - 1u) << 18 | kind << 26 | 1u << 31;
         // USES_WATERFALL with MOVA* on the R600 (ISA 3.3.1); bit 25 is ALT_CONST on the R700
         if (chunk_mova_ && chip_ == Chip::kR600) c.w1 |= 1u << 25;
+        // KCACHE_BANK0/1, MODE0 in CF_ALU_DWORD0, MODE1 and ADDR0/1 in DWORD1 (ISA 8 CF_ALU_DWORD0/1)
+        c.w0 = uint32_t{kc_[0].bank} << 22 | uint32_t{kc_[1].bank} << 26 | uint32_t{kc_[0].lines} << 30;
+        c.w1 |= uint32_t{kc_[1].lines} | uint32_t{kc_[0].line} << 2 | uint32_t{kc_[1].line} << 10;
         chunk_mova_ = false;
         c.clause = static_cast<int32_t>(clauses_.size());
         cf_.push(c);
@@ -636,7 +688,8 @@ private:
     gpu::Vec<uint32_t> words_;
     uint32_t alu_kind_ = kCfAlu;
     Group prev_;
-    bool adj_ = false, chunk_mova_ = false;
+    bool adj_ = false, chunk_mova_ = false, kc_full_ = false;
+    Kcache kc_[2]; // sets the current ALU clause locks
     int32_t last_mova_ = -1;
     uint32_t fetch_written_[kGprs * 4 / 32] = {};
 };

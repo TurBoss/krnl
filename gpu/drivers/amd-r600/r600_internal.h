@@ -118,6 +118,7 @@ struct R600Dev {
     uint32_t wptr = 0;          // words, committed
     uint32_t seq = 0;           // last fence emitted
     uint32_t vertex_at = 0;     // into the vertex area
+    uint32_t vertex_mark = ~0u; // vertex_at where the data of the draw being built starts, ~0u: none
     gpu::Vec<Retired> retired;  // VRAM to give back once its fence passed
     const char* state = "off";
 
@@ -157,7 +158,8 @@ struct Commands {
     void set(uint32_t reg, const uint32_t* v, uint32_t n);
     void resource(uint32_t slot, const uint32_t* words); // 7 words
     void sampler(uint32_t slot, const uint32_t* words);  // 3 words
-    void alu_const(uint32_t index, const float* v, uint32_t vec4s);
+    // Kcache bank `bank` of the PS or VS: vec4s constants at GPU address at (256-byte aligned)
+    void const_buffer(bool ps, uint32_t bank, uint64_t at, uint32_t vec4s);
     void sync(uint32_t flags, uint64_t off = 0, uint64_t bytes = 0); // SURFACE_SYNC; bytes 0: everything
     void base_update(uint32_t bits);                                 // SURFACE_BASE_UPDATE of the RV6xx
     bool post();
@@ -180,6 +182,9 @@ void retire(R600Dev* d);
 // engine.cc: the 3D engine for 2D work, copies and the pipe
 bool engine_init(R600Dev* d);
 uint64_t vertices(R600Dev* d, uint32_t bytes, volatile uint8_t*& cpu);
+// bytes of little-endian words at v (nullptr: none) as vec4s constants in the vertex area, zeros after them up to the end of the kcache
+// line; GPU address, 0 without room
+uint64_t stage_consts(R600Dev* d, const void* v, uint32_t bytes, uint32_t vec4s);
 bool store_program(R600Dev* d, isa::Program& p, uint32_t& off, uint8_t& gprs);
 void emit_defaults(Commands& c);
 void emit_target(Commands& c, const Image& img, uint32_t slot = 0);
@@ -190,8 +195,8 @@ void emit_shaders(Commands& c, uint32_t vs, uint8_t vs_gprs, uint32_t ps, uint8_
 struct RectShader {
     uint32_t off = 0;
     uint8_t gprs = 1;
-    const float* consts = nullptr; // PS c0 on
-    uint32_t nconst = 0;
+    const float* consts = nullptr; // kcache bank 0 of the PS
+    uint32_t nconst = 0;           // at most 4
     const Image* tex = nullptr;    // resource and sampler 0
     uint32_t rop3 = 0xcc;
 };

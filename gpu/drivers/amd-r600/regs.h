@@ -97,6 +97,9 @@ constexpr uint32_t kSqPgmStartPs = 0x28840, kSqPgmResourcesPs = 0x28850, kSqPgmE
                    kSqPgmStartVs = 0x28858, kSqPgmResourcesVs = 0x28868, kSqPgmStartGs = 0x2886c,
                    kSqPgmResourcesGs = 0x2887c, kSqPgmStartEs = 0x28880, kSqPgmResourcesEs = 0x28890,
                    kSqPgmStartFs = 0x28894, kSqPgmResourcesFs = 0x288a4, kSqPgmCfOffsetPs = 0x288cc;
+// Constant buffers of the kcache, 16 per stage: base [39:8] and size in lines of 16 constants (R6xx registers)
+constexpr uint32_t kSqAluConstBufferSizePs = 0x28140, kSqAluConstBufferSizeVs = 0x28180,
+                   kSqAluConstCachePs = 0x28940, kSqAluConstCacheVs = 0x28980;
 constexpr uint32_t kPaSuPointSize = 0x28a00, kPaSuPointMinmax = 0x28a04, kPaSuLineCntl = 0x28a08,
                    kPaScLineStipple = 0x28a0c, kVgtOutputPathCntl = 0x28a10, kVgtGsMode = 0x28a40,
                    kPaScModeCntl = 0x28a4c, kVgtPrimitiveIdEn = 0x28a84, kVgtMultiPrimIbResetEn = 0x28a94,

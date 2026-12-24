@@ -19,7 +19,8 @@ namespace {
 
 // VS resources: vertex buffers 0-15, the values of unbound attributes, then the textures; 16 sampler units per stage
 constexpr uint32_t kResDefaults = 16, kVsTexBase = 17, kProgUnits = 16;
-constexpr uint32_t kFragRows = 255; // PS constant of the kFragCoord row transform
+// Buffer resources of relatively read constants, one per kcache bank: PS after its textures, VS after its textures
+constexpr uint32_t kPsCbufBase = kProgUnits, kVsCbufBase = kVsTexBase + kProgUnits;
 constexpr uint32_t kTdVsSamplerBorderRed = 0xa600;
 constexpr uint32_t kPm4DrawIndex = 0x2b, kFmt32_32_32 = 47;
 constexpr uint32_t kRegPaSuPolyOffsetFrontScale = 0x28e00;
@@ -140,7 +141,7 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
     c.max_fs_units = c.max_vs_units = kProgUnits, c.max_tex_bindings = kProgUnits;
     c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_varyings = 24;    // of the 32 SPI inputs: room for position, face and back colours
-    c.max_cbuf_vec4s = 255; // the DX9 constant file of a stage less the kFragCoord row transform
+    c.max_cbuf_vec4s = isa::kKcacheConsts; // a kcache buffer: KCACHE_ADDR reaches 256 lines of 16
     c.max_point_size = gpu::fmath::bits(4095.0f), c.max_line_width = gpu::fmath::bits(4095.0f); // 12.4 radii
     c.max_aniso = 1;
     c.sample_counts = 1;
@@ -211,7 +212,7 @@ Program* build(R600Dev* d, const S::Module& m, CompileOptions& o, const char*& w
 
 void fs_options(CompileOptions& o, uint32_t key) {
     o.two_side = key & kFsTwoSide;
-    o.frag_rows = static_cast<int32_t>(kFragRows), o.max_const_vec4s = kFragRows;
+    o.frag_rows = true, o.cbuf_resource_base = kPsCbufBase;
     o.tex_resource_base = 0, o.sampler_base = 0;
 }
 
@@ -237,6 +238,7 @@ P::Shader* prog_shader_create(FbDev* self, const S::Module& m) {
     if (m.stage == S::Stage::kVertex) {
         probe_layout(layout);
         o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
+        o.cbuf_resource_base = kVsCbufBase;
     } else {
         fs_options(o, 0);
     }
@@ -275,6 +277,7 @@ Program* vs_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* la
         if (same_layout(p->attrs, layout)) return p;
     CompileOptions o;
     o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
+    o.cbuf_resource_base = kVsCbufBase;
     Program* p = build(d, m, o, why);
     if (!p) return nullptr;
     __builtin_memcpy(p->attrs, layout, sizeof(p->attrs));
@@ -447,30 +450,53 @@ bool vertex_layout(R600Dev* d, const P::State& st, const S::Module& vs, VsAttr* 
     return true;
 }
 
-void emit_vtx_resource(Commands& c, uint32_t slot, uint64_t at, uint64_t bytes, uint32_t stride) {
+void emit_buffer_resource(Commands& c, uint32_t slot, uint64_t at, uint64_t bytes, uint32_t stride) {
     const uint32_t res[7] = {static_cast<uint32_t>(at), static_cast<uint32_t>(bytes ? bytes - 1 : 0),
                              static_cast<uint32_t>(at >> 32 & 0xff) | stride << 8, 0, 0, 0, 3u << 30};
-    c.resource(kResVs + slot, res);
+    c.resource(slot, res);
+}
+void emit_vtx_resource(Commands& c, uint32_t slot, uint64_t at, uint64_t bytes, uint32_t stride) {
+    emit_buffer_resource(c, kResVs + slot, at, bytes, stride);
 }
 
-void emit_consts(Commands& c, const P::State& st, uint32_t stage, const ShaderInfo& info, uint32_t base,
-                 const volatile uint8_t* vram, uint64_t vram_bytes) {
+// The kcache buffers of a stage for one draw (GPU addresses): UBOs in place, inline data and driver constants staged
+struct Cbufs {
+    uint64_t off[isa::kKcacheBanks] = {};
+    uint32_t vec4s[isa::kKcacheBanks] = {};
+};
+
+bool place_consts(R600Dev* d, const P::State& st, uint32_t stage, const ShaderInfo& info, const uint32_t* driver,
+                  Cbufs& cb) {
     for (const ConstPlace& cp : info.consts) {
         if (!cp.vec4s) continue;
         const P::CBuf& b = st.cb[stage][cp.binding];
-        c.packet(kPm4SetAluConst, cp.vec4s * 4u + 1);
-        c.emit((base + cp.base) * 4u);
-        for (uint32_t i = 0; i < cp.vec4s * 4u; ++i) {
-            const uint64_t at = uint64_t{i} * 4;
-            uint32_t v = 0;
-            if (at + 4 <= b.bytes) {
-                if (b.cpu) v = abi::rd_le32(b.cpu + at);
-                else if (b.mem.vram + at + 4 <= vram_bytes && at + 4 <= b.mem.size)
-                    v = abi::rd_le32(const_cast<const uint8_t*>(vram + b.mem.vram + at)); // UBO: through the CPU
-            }
-            c.emit(v);
+        const uint64_t bytes = uint64_t{cp.vec4s} * 16;
+        cb.vec4s[cp.bank] = cp.vec4s;
+        if (!b.cpu && b.bytes && b.mem.size) { // a UBO: the kcache reads it in place, whole lines from 256 bytes
+            if (b.mem.vram & 255 || b.mem.vram + ((bytes + 255) & ~uint64_t{255}) > d->base.vram_bytes)
+                return pipe_decline(d->base, "draw: constant buffer", cp.binding);
+            cb.off[cp.bank] = mc(d, b.mem.vram);
+            continue;
         }
+        const uint32_t have = b.cpu ? static_cast<uint32_t>(b.bytes < bytes ? b.bytes : bytes) : 0u;
+        if (!(cb.off[cp.bank] = stage_consts(d, b.cpu, have, cp.vec4s))) return pipe_decline(d->base, "draw: constant room");
     }
+    if (info.driver_vec4s) {
+        cb.vec4s[info.driver_bank] = info.driver_vec4s;
+        cb.off[info.driver_bank] = stage_consts(d, driver, info.driver_vec4s * 16, info.driver_vec4s);
+        if (!cb.off[info.driver_bank]) return pipe_decline(d->base, "draw: constant room");
+    }
+    return true;
+}
+
+// Relatively read buffers also as VTX buffer resources of 16-byte elements
+void emit_consts(Commands& c, bool ps, const ShaderInfo& info, const Cbufs& cb) {
+    for (uint32_t k = 0; k < isa::kKcacheBanks; ++k)
+        if (cb.vec4s[k]) c.const_buffer(ps, k, cb.off[k], cb.vec4s[k]);
+    for (const ConstPlace& cp : info.consts)
+        if (cp.rel && cp.vec4s)
+            emit_buffer_resource(c, (ps ? kResPs + kPsCbufBase : kResVs + kVsCbufBase) + cp.bank, cb.off[cp.bank],
+                                 uint64_t{cp.vec4s} * 16, 16);
 }
 
 // BLEND_CLAMP "must be zero for uscaled, sscaled and float number types", BLEND_BYPASS set for uint and sint
@@ -760,6 +786,11 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (!d->ready) return false;
     if (!draw.supported && !state_supported(self, st, draw)) return false;
     retire(d);
+    struct Mark { // the vertex area keeps what this draw stages
+        R600Dev* d;
+        ~Mark() { d->vertex_mark = ~0u; }
+    } mark{d};
+    d->vertex_mark = d->vertex_at;
     Frame f;
     if (!prepare_frame(d, st, f)) return false;
     if (!f.clip.w || !f.clip.h || !draw.count || !draw.instances) return true;
@@ -830,9 +861,26 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         }
     }
 
+    // The row transform of kFragCoord: the height of the first target, else of the depth buffer
+    uint32_t rows[4] = {}; // little-endian words
+    if (fs->info.driver_vec4s) {
+        uint32_t h = f.clip.y + f.clip.h;
+        bool target = false;
+        for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+            if (f.color[i].on) h = f.color[i].img.height, target = true;
+        if (!target && f.has_z) h = f.z.img.height;
+        const P::CoordRows r = P::coord_rows(st.rs.flags, st.rs.coord_row, h);
+        rows[0] = abi::cpu_to_le32(f2u(r.scale)), rows[1] = abi::cpu_to_le32(f2u(r.offset));
+    }
+    Cbufs vcb, fcb;
+    if (!place_consts(d, st, 0, vs->info, nullptr, vcb) || !place_consts(d, st, 1, fs->info, rows, fcb)) return false;
+
     hdp_flush(d);
     Commands c(*d);
-    c.sync(kCoherTcAction | kCoherVcAction | (d->new_code ? kCoherShAction : 0u));
+    // Kcache reads go through the shader cache, relative ones through the vertex cache (UNVERIFIED in AMD documents;
+    // Mesa r600_hw_context.c:150)
+    const bool consts = !vs->info.consts.empty() || !fs->info.consts.empty() || fs->info.driver_vec4s;
+    c.sync(kCoherTcAction | kCoherVcAction | (d->new_code || consts ? kCoherShAction : 0u));
     d->new_code = false;
     uint32_t targets = 0;
     for (uint32_t i = 0; i < P::kMaxTargets; ++i) {
@@ -853,18 +901,8 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     emit_programs(c, d, *vs, *fs, written);
     emit_link(c, st, *vs, *fs);
     c.set(kSxAlphaTestControl, 0u);
-    // Constants: PS from 0, VS from 256 (DX9_CONSTS); the row transform of kFragCoord
-    emit_consts(c, st, 1, fs->info, 0, d->vram, d->base.vram_bytes);
-    emit_consts(c, st, 0, vs->info, 256, d->vram, d->base.vram_bytes);
-    if (fs->info.position_gpr >= 0) {
-        uint32_t h = f.clip.y + f.clip.h;
-        for (uint32_t i = 0; i < P::kMaxTargets; ++i)
-            if (f.color[i].on) h = f.color[i].img.height;
-        if (!targets && f.has_z) h = f.z.img.height;
-        const P::CoordRows r = P::coord_rows(st.rs.flags, st.rs.coord_row, h);
-        const float k[4] = {r.scale, r.offset, 0, 0};
-        c.alu_const(kFragRows, k, 1);
-    }
+    emit_consts(c, true, fs->info, fcb);
+    emit_consts(c, false, vs->info, vcb);
     if (vs->info.samplers || fs->info.samplers) wait_3d_idle(c);
     for (uint32_t s = 0; s < 2; ++s) {
         const uint32_t mask = s ? fs->info.samplers : vs->info.samplers;
@@ -951,8 +989,11 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
         const bool col = targets >> i & 1;
         if (!col && (targets || i + 1 < P::kMaxTargets)) continue;
         volatile uint8_t* cpu;
-        const uint64_t vb = vertices(d, 6 * 16, cpu);
+        const uint64_t vb = vertices(d, 512, cpu); // the six corners, the colour as kcache line at 256
         if (!vb) return false;
+        uint32_t k[64] = {};
+        __builtin_memcpy(k, col && integer_number(color[i].number) ? static_cast<const void*>(clr.color_bits) : clr.color, 16);
+        for (uint32_t w = 0; w < 64; ++w) reinterpret_cast<volatile uint32_t*>(cpu + 256)[w] = abi::cpu_to_le32(k[w]);
         const float x0 = static_cast<float>(clip.x), y0 = static_cast<float>(clip.y);
         const float x1 = x0 + static_cast<float>(clip.w), y1 = y0 + static_cast<float>(clip.h);
         const float zv = clr.depth < 0 ? 0 : clr.depth > 1 ? 1 : clr.depth;
@@ -967,7 +1008,7 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
         }
         hdp_flush(d);
         Commands c(*d);
-        c.sync(kCoherVcAction);
+        c.sync(kCoherVcAction | kCoherShAction); // the colour through the shader cache
         if (col) emit_target_prog(c, color[i], 0);
         else c.set(kCbColor0Info, 0u);
         Frame f;
@@ -989,13 +1030,7 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
         c.set(kPaSuScModeCntl, 0u);
         emit_scissor(c, clip.x, clip.y, clip.x + clip.w, clip.y + clip.h);
         emit_shaders(c, d->vs_clear, d->vs_clear_gprs, d->ps_fill, d->ps_fill_gprs, 1, 0);
-        if (col && integer_number(color[i].number)) {
-            float k[4];
-            __builtin_memcpy(k, clr.color_bits, sizeof(k));
-            c.alu_const(0, k, 1);
-        } else {
-            c.alu_const(0, clr.color, 1);
-        }
+        c.const_buffer(true, 0, vb + 256, 1);
         const uint32_t res[7] = {static_cast<uint32_t>(vb), 6 * 16 - 1, static_cast<uint32_t>(vb >> 32 & 0xff) | 16u << 8,
                                  0, 0, 0, 3u << 30};
         c.resource(kResVs, res);
@@ -1026,8 +1061,6 @@ void init_prog(R600Dev* d) {
     b.pipe_shader_create = prog_shader_create, b.pipe_shader_destroy = prog_shader_destroy;
     b.pipe_draw = prog_draw, b.pipe_draw_supported = prog_draw_supported, b.pipe_clear = prog_clear;
     b.draw_tris = nullptr;
-    // DX10_CLAMP of the R600 itself is in SQ_CONFIG (R6xx_3D_Registers: "NOT USED IN R6XX DERIVATIVES")
-    if (d->family == Family::kR600) w32(d, kSqConfig, r32(d, kSqConfig) | 1u << 4);
 }
 
 } // namespace fb::r600

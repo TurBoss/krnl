@@ -138,7 +138,10 @@ bool gpu_init(R600Dev* d) {
     w32(d, kCpQueueThresholds, 0x16 | 0x2b << 8);
 
     uint32_t sq_config = r32(d, kSqConfig) & ~(0xffu << 24);
-    sq_config |= 1u << 2 | 1u << 0 | 0u << 24 | 1u << 26 | 2u << 28 | 3u << 30; // DX9_CONSTS, VC_ENABLE, priorities
+    // VC_ENABLE, priorities; DX9_CONSTS clear: constants come from the kcache, the constant file is not used
+    sq_config = (sq_config & ~(1u << 2)) | 1u << 0 | 0u << 24 | 1u << 26 | 2u << 28 | 3u << 30;
+    // DX10_CLAMP of every shader on the R600 itself, its derivatives take it per program (R6xx registers SQ_CONFIG)
+    if (f == Family::kR600) sq_config |= 1u << 4;
     if (!r7) {
         w32(d, kCpMeqThresholds, 0x40u << 16 | 0x40u << 24);
         d->ta_cntl_aux = 1u << 1 | 1u << 24 | 1u << 25 | 1u << 26;
@@ -360,10 +363,10 @@ void Commands::sampler(uint32_t slot, const uint32_t* words) {
     for (uint32_t i = 0; i < 3; ++i) emit(words[i]);
 }
 
-void Commands::alu_const(uint32_t index, const float* v, uint32_t vec4s) {
-    packet(kPm4SetAluConst, vec4s * 4 + 1);
-    emit(index * 4);
-    for (uint32_t i = 0; i < vec4s * 4; ++i) emit(f2u(v[i]));
+// "You must always write both CONST_BUFFER_SIZE and CONST_CACHE" (R6xx registers SQ_ALU_CONST_BUFFER_SIZE_PS_0)
+void Commands::const_buffer(bool ps, uint32_t bank, uint64_t at, uint32_t vec4s) {
+    set((ps ? kSqAluConstBufferSizePs : kSqAluConstBufferSizeVs) + bank * 4, (vec4s + 15) / 16);
+    set((ps ? kSqAluConstCachePs : kSqAluConstCacheVs) + bank * 4, static_cast<uint32_t>(at >> 8));
 }
 
 void Commands::sync(uint32_t flags, uint64_t off, uint64_t bytes) {

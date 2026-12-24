@@ -430,10 +430,17 @@ bool pipe_draw_tris(FbDev* self, const P::State& st, const tnl::Batch& b) {
     }
     const uint64_t vb = copy_vertices(d, b.data, b.verts * b.stride);
     if (!vb) return pipe_decline(*self, "draw: vertex room");
+    // Kcache bank 0: the constant colours of the units, then the fog colour
+    uint32_t consts[9][4] = {};
+    for (uint32_t u = 0; u < kUnits; ++u)
+        for (uint32_t i = 0; i < 4; ++i) consts[u][i] = abi::cpu_to_le32(f2u(f.unit[u].env.constant[i]));
+    for (uint32_t i = 0; i < 3; ++i) consts[8][i] = abi::cpu_to_le32(f2u(f.fog_color[i]));
+    const uint64_t cb = stage_consts(d, consts, sizeof(consts), 9);
+    if (!cb) return pipe_decline(*self, "draw: constant room");
 
     hdp_flush(d);
     Commands c(*d);
-    c.sync(kCoherTcAction | kCoherVcAction | (d->new_code ? kCoherShAction : 0u));
+    c.sync(kCoherTcAction | kCoherVcAction | kCoherShAction);
     d->new_code = false;
     emit_targets(c, dr);
     emit_colour_state(c, st, dr);
@@ -449,11 +456,7 @@ bool pipe_draw_tris(FbDev* self, const P::State& st, const tnl::Batch& b) {
     } else {
         c.set(kSxAlphaTestControl, 0u);
     }
-    float consts[9][4] = {};
-    for (uint32_t u = 0; u < kUnits; ++u)
-        for (uint32_t i = 0; i < 4; ++i) consts[u][i] = f.unit[u].env.constant[i];
-    for (uint32_t i = 0; i < 3; ++i) consts[8][i] = f.fog_color[i];
-    c.alu_const(0, &consts[0][0], 9);
+    c.const_buffer(true, 0, cb, 9);
     if (border) wait_3d_idle(c);
     for (uint32_t u = 0; u < kUnits; ++u) {
         if (!(units >> u & 1)) continue;
@@ -505,8 +508,9 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& clr) {
     if (!fixed::clip_rect(st, w, h, dr.clip)) return true;
 
     volatile uint8_t* cpu;
-    const uint64_t vb = vertices(d, 6 * 16, cpu);
+    const uint64_t vb = vertices(d, 512, cpu); // the six corners, the colour as kcache line at 256
     if (!vb) return false;
+    for (uint32_t w = 0; w < 64; ++w) reinterpret_cast<volatile uint32_t*>(cpu + 256)[w] = abi::cpu_to_le32(w < 4 ? f2u(clr.color[w]) : 0u);
     const float x0 = static_cast<float>(dr.clip.x), y0 = static_cast<float>(dr.clip.y);
     const float x1 = x0 + static_cast<float>(dr.clip.w), y1 = y0 + static_cast<float>(dr.clip.h);
     const float z = clr.depth < 0 ? 0 : clr.depth > 1 ? 1 : clr.depth;
@@ -521,7 +525,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& clr) {
     }
     hdp_flush(d);
     Commands c(*d);
-    c.sync(kCoherVcAction);
+    c.sync(kCoherVcAction | kCoherShAction); // the colour through the shader cache
     emit_targets(c, dr);
     c.set(kCbColorControl, 0xccu << 16);
     c.set(kCbBlendControl, 1u | 1u << 16);
@@ -539,7 +543,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& clr) {
     c.set(kPaSuScModeCntl, 0u);
     emit_scissor(c, dr.clip.x, dr.clip.y, dr.clip.x + dr.clip.w, dr.clip.y + dr.clip.h);
     emit_shaders(c, d->vs_clear, d->vs_clear_gprs, d->ps_fill, d->ps_fill_gprs, 1, 0);
-    c.alu_const(0, clr.color, 1);
+    c.const_buffer(true, 0, vb + 256, 1);
     const uint32_t res[7] = {static_cast<uint32_t>(vb), 6 * 16 - 1, static_cast<uint32_t>(vb >> 32 & 0xff) | 16u << 8,
                              0, 0, 0, 3u << 30};
     c.resource(kResVs, res);

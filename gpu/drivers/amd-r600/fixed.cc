@@ -25,7 +25,7 @@ Src chan_of(Src s, uint32_t c) {
 // The source register of a combiner argument
 Src env_source(const FixedKey& k, uint32_t unit, uint32_t src, bool first) {
     if (src == static_cast<uint32_t>(PipeEnvSrc::kTexture)) return isa::gpr(kTexel + unit, 0);
-    if (src == static_cast<uint32_t>(PipeEnvSrc::kConstant)) return isa::cfile(unit, 0);
+    if (src == static_cast<uint32_t>(PipeEnvSrc::kConstant)) return isa::kconst(0, unit, 0);
     if (src == static_cast<uint32_t>(PipeEnvSrc::kPrimary)) return isa::gpr(kPrimary, 0);
     if (src == static_cast<uint32_t>(PipeEnvSrc::kPrevious)) return isa::gpr(first ? kPrimary : kPrev, 0);
     const uint32_t other = src - static_cast<uint32_t>(PipeEnvSrc::kTexture0);
@@ -127,7 +127,7 @@ bool fixed_vs(R600Dev* d, uint32_t mask, uint32_t& off, uint8_t& gprs) {
     return true;
 }
 
-// Texture stages, colour sum and fog of k; c0-c7 the units' constants, c8 the fog colour
+// Texture stages, colour sum and fog of k; kcache bank 0: constants 0-7 of the units, 8 the fog colour
 bool fixed_ps(R600Dev* d, const FixedKey& k, uint32_t& off, uint8_t& gprs) {
     for (const FixedPs& e : d->fixed_ps)
         if (!__builtin_memcmp(&e.key, &k, sizeof(k))) return off = e.off, gprs = e.gprs, true;
@@ -166,9 +166,9 @@ bool fixed_ps(R600Dev* d, const FixedKey& k, uint32_t& off, uint8_t& gprs) {
     if (k.sum && out != kPrev) p.mov(kPrev, 3, isa::gpr(out, 3));
     const uint32_t col = k.sum ? kPrev : out;
     if (k.fog) { // mix(fog, colour, f) with f in the secondary colour's alpha (tnl::Vertex)
-        for (uint32_t c = 0; c < 3; ++c) p.op2(isa::kAdd, kTmp, c, isa::gpr(col, c), isa::neg(isa::cfile(8, c)));
+        for (uint32_t c = 0; c < 3; ++c) p.op2(isa::kAdd, kTmp, c, isa::gpr(col, c), isa::neg(isa::kconst(0, 8, c)));
         for (uint32_t c = 0; c < 3; ++c)
-            p.op3(isa::kMulAddIeee, kPrev, c, isa::gpr(kTmp, c), isa::gpr(kSecondary, 3), isa::cfile(8, c));
+            p.op3(isa::kMulAddIeee, kPrev, c, isa::gpr(kTmp, c), isa::gpr(kSecondary, 3), isa::kconst(0, 8, c));
         if (col != kPrev) p.mov(kPrev, 3, isa::gpr(col, 3));
     }
     p.exp(isa::Export::kPixel, 0, k.fog || k.sum ? kPrev : out);

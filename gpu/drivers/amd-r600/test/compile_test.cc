@@ -352,6 +352,7 @@ void run_module(const std::string& name, const S::Module& m, const Run& o, Chip 
     }
     fb::r600::CompileOptions co;
     co.chip = chip, co.attrs = attrs, co.nattrs = 16, co.tex_resource_base = fs ? 0 : 16, co.sampler_base = 0;
+    co.cbuf_resource_base = fs ? 16 : 32;
     co.color_targets = o.color_targets, co.two_side = o.two_side, co.sin_normalized = o.sin_normalized;
     fb::r600::isa::Program prog(chip);
     fb::r600::ShaderInfo info;
@@ -371,15 +372,19 @@ void run_module(const std::string& name, const S::Module& m, const Run& o, Chip 
     const uint32_t nin = uint32_t(m.inputs.size()), nout = uint32_t(m.outputs.size());
     bool all_ok = true;
     for (uint32_t round = 0; round < o.rounds; ++round) {
-        // Constants
-        std::vector<uint32_t> cfile(256 * 4, 0);
+        // Constants: kcache bank n at 4 MiB + 64 KiB n
+        constexpr uint64_t kCbufAt = 4u << 20;
+        uint64_t cbuf[16] = {};
+        uint32_t cbuf_lines[16] = {};
         for (const fb::r600::ConstPlace& cp : info.consts) {
             std::vector<uint32_t> words(size_t(cp.vec4s) * 4);
             for (uint32_t& w : words) w = fu(float(rng.uni(-4, 4)));
             if (cp.binding == 1) // integer buffer for relative-index tests
                 for (uint32_t& w : words) w = gen_word(Gen::kSmallInt, rng);
             mach.set_cbuf(cp.binding, reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
-            std::memcpy(&cfile[size_t(cp.base) * 4], words.data(), words.size() * 4);
+            cbuf[cp.bank] = kCbufAt + uint64_t{cp.bank} * 0x10000, cbuf_lines[cp.bank] = (cp.vec4s + 15) / 16;
+            std::memset(&mem[cbuf[cp.bank]], 0, size_t{cbuf_lines[cp.bank]} * 256);
+            std::memcpy(&mem[cbuf[cp.bank]], words.data(), words.size() * 4);
         }
         // Inputs: in[lane][input][c]
         std::vector<uint32_t> in(size_t(kLanes) * nin * 4);
@@ -474,8 +479,13 @@ void run_module(const std::string& name, const S::Module& m, const Run& o, Chip 
         st.gprs = info.gprs;
         st.stack = info.stack_entries(4);
         st.clause_temps = 4;
-        st.cfile = cfile.data();
-        std::vector<uint32_t> res(32 * 7, 0), smp(18 * 3, 0);
+        st.dx9_consts = false, st.cbuf = cbuf, st.cbuf_size = cbuf_lines;
+        std::vector<uint32_t> res(64 * 7, 0), smp(18 * 3, 0);
+        for (const fb::r600::ConstPlace& cp : info.consts) // relatively read buffers as VTX resources
+            if (cp.rel) {
+                uint32_t* r = &res[(co.cbuf_resource_base + cp.bank) * 7];
+                r[0] = uint32_t(cbuf[cp.bank]), r[1] = cp.vec4s * 16u - 1, r[2] = 16u << 8, r[6] = 3u << 30;
+            }
         const uint32_t tbase = fs ? 0 : 16;
         for (uint32_t u = 0; u < kUnits; ++u) {
             tex_words(&res[(tbase + u) * 7], texs[u]);
@@ -495,7 +505,7 @@ void run_module(const std::string& name, const S::Module& m, const Run& o, Chip 
                 uint32_t* r = &res[a * 7];
                 r[0] = uint32_t(b), r[1] = 64 * 16 - 1, r[2] = 16u << 8, r[3] = r[4] = r[5] = 0, r[6] = 3u << 30;
             }
-        st.res = res.data(), st.nres = 32, st.samp = smp.data(), st.nsamp = 18;
+        st.res = res.data(), st.nres = 64, st.samp = smp.data(), st.nsamp = 18;
         if (uint64_t(prog.size()) * 4 + 0x1000 > vbase) return void(check(false, "program too large for the test"));
         std::memcpy(&mem[0x1000], prog.data(), size_t(prog.size()) * 4);
         st.mem.at = [](uint64_t a, uint64_t n) -> uint8_t* { return a + n <= mem.size() ? &mem[a] : nullptr; };
@@ -816,6 +826,28 @@ void port_cases() {
         Run e;
         e.expect_decline = true;
         run_both("too many registers declined", m, e, ++seed);
+    }
+    { // more kcache lines and banks than the two sets of a clause, a relative read among them
+        S::Module m;
+        m.stage = S::Stage::kFragment;
+        m.input(Sem::kGeneric, 0);
+        m.input(Sem::kGeneric, 1);
+        m.cbuf(0, 300), m.cbuf(3, 40), m.cbuf(2, 4096);
+        const uint32_t o = m.output(Sem::kColor, 0), t = m.temp(), i = m.temp();
+        m.emit(Op::kMov, rdst(t), isrc(0));
+        const uint32_t lines[] = {0, 17, 33, 255, 16, 299, 48, 1, 200};
+        for (uint32_t k = 0; k < 9; ++k) {
+            m.emit(Op::kMad, rdst(t), rsrc(t), csrc(0, lines[k]), csrc(2, lines[k] * 13 % 4096));
+            m.emit(Op::kMad, rdst(t, 0x5), csrc(2, 4095 - k * 31), csrc(0, (lines[k] + 1) % 300), rsrc(t));
+        }
+        m.emit(Op::kF2I, rdst(i), S::abs(isrc(1)));
+        S::Src r = csrc(3, 3);
+        r.rel = i, r.rel_comp = 2;
+        m.emit(Op::kAdd, rdst(t), rsrc(t), r);
+        m.emit(Op::kMov, odst(o), rsrc(t));
+        Run e;
+        e.tol = Tol{Cmp::kRel, 1e-4};
+        run_both("kcache lines and banks", m, e, ++seed);
     }
 }
 

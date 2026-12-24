@@ -54,6 +54,8 @@ constexpr uint32_t kScratchReg0 = 0x8500, kScratchUmsk = 0x8540, kScratchAddr = 
 constexpr uint32_t kCcGcShaderPipeConfig = 0x8950, kCcRbBackendDisable = 0x98f4, kGbTilingConfig = 0x98f0;
 constexpr uint32_t kVgtPrimitiveType = 0x8958, kVgtIndexType = 0x895c, kVgtNumInstances = 0x8974;
 constexpr uint32_t kTaCntlAux = 0x9508;
+constexpr uint32_t kSqAluConstBufferSizePs = 0x28140, kSqAluConstBufferSizeVs = 0x28180,
+                   kSqAluConstCachePs = 0x28940, kSqAluConstCacheVs = 0x28980;
 constexpr uint32_t kSqConfig = 0x8c00, kSqGprResourceMgmt1 = 0x8c04, kSqStackResourceMgmt1 = 0x8c10;
 constexpr uint32_t kTdPsBorder = 0xa400, kTdVsBorder = 0xa600; // 16 bytes per sampler
 
@@ -142,10 +144,20 @@ public:
 
     // One pixel through the pixel shader at start (an MC address) with gprs registers: inputs in GPR 0.., the
     // constant file cfile (256 x 4 dwords), texels by tex; false if the shader exported no colour 0
-    bool shade(uint64_t start, uint32_t gprs, const std::vector<std::array<float, 4>>& in, const std::vector<uint32_t>& cfile,
+    // consts: kcache bank 0 of the PS, served from an address outside VRAM
+    bool shade(uint64_t start, uint32_t gprs, const std::vector<std::array<float, 4>>& in, std::vector<uint32_t> consts,
                const std::function<bool(uint32_t res, float out[4])>& tex, float out[4]) {
         Stage s = stage(true);
-        s.start = start, s.gprs = gprs, s.cfile = cfile.data(), s.mem.read = nullptr; // no cache traffic of a real draw
+        constexpr uint64_t kAt = uint64_t{1} << 40;
+        consts.resize((consts.size() + 63) / 64 * 64);
+        const uint64_t cb[16] = {kAt};
+        const uint32_t lines[16] = {static_cast<uint32_t>(consts.size() / 64)};
+        s.cbuf = cb, s.cbuf_size = lines;
+        s.mem.at = [this, &consts](uint64_t a, uint64_t n) -> uint8_t* {
+            if (a >= kAt && a - kAt + n <= consts.size() * 4) return reinterpret_cast<uint8_t*>(consts.data()) + (a - kAt);
+            return at(a, n);
+        };
+        s.start = start, s.gprs = gprs, s.mem.read = nullptr; // no cache traffic of a real draw
         s.tex_override = [&](uint32_t res, uint32_t, uint32_t, float o[4]) { return tex(res, o); };
         Lanes l;
         l.resize(4);
@@ -277,6 +289,8 @@ private:
     bool unfenced_ = false, landing_ = false, hdp_stale_ = false; // landing: flushed, not yet behind a fence
     using Line = std::array<uint8_t, kLine>;
     std::unordered_map<uint64_t, Line> tc_, vc_, sh_; // lines the fetch caches hold, as they read them
+    uint64_t cbuf_[2][16] = {};      // SQ_ALU_CONST_CACHE_VS/PS_* in bytes, of the last stage()
+    uint32_t cbuf_size_[2][16] = {}; // SQ_ALU_CONST_BUFFER_SIZE_VS/PS_*
     std::unordered_map<uint64_t, Line> cbc_, dbc_;    // lines the CB and DB caches read
     std::vector<uint8_t> order_; // per line the micro tile order of the last tiled write: 1 CB displayable, 2 DB
     std::set<std::string> said_;      // errors reported in this packet
@@ -518,8 +532,10 @@ private:
     void shader_read(Mem::Kind k, uint64_t addr, uint64_t bytes) {
         if (!bytes || addr < mc_base_ || addr - mc_base_ + bytes > vram.size()) return; // a fault, sq.h reports it
         const bool vc = R(mm::kSqConfig) & 1;
-        auto& cache = k == Mem::kInstruction ? sh_ : k == Mem::kVertex && vc ? vc_ : tc_;
-        const char* name = k == Mem::kInstruction ? "SH" : k == Mem::kVertex && vc ? "VC" : "TC";
+        // UNVERIFIED: kcache constants through the shader cache, as instructions (Mesa r600_hw_context.c:150)
+        const bool sh = k == Mem::kInstruction || k == Mem::kConstant;
+        auto& cache = sh ? sh_ : k == Mem::kVertex && vc ? vc_ : tc_;
+        const char* name = sh ? "SH" : k == Mem::kVertex && vc ? "VC" : "TC";
         cache_read(cache, name, -1, addr, bytes);
         // UNVERIFIED: the CB has no tile type and writes the displayable order, the DB the non-displayable one
         // (CB_COLOR*_INFO has no such field; mesa r600_texture.c:974 non_disp_tiling for depth only)
@@ -616,6 +632,11 @@ private:
         s.dx10_clamp = chip_ == Chip::kR600 ? sq >> 4 & 1 : res >> 21 & 1; // SQ_CONFIG: R600 only
         s.tiling = tiling();
         s.cfile = &regs_[(kAluConst + (pixel ? 0 : 256 * 16)) / 4];
+        for (uint32_t i = 0; i < 16; ++i) {
+            cbuf_[pixel][i] = uint64_t{R((pixel ? kSqAluConstCachePs : kSqAluConstCacheVs) + i * 4)} << 8;
+            cbuf_size_[pixel][i] = R((pixel ? kSqAluConstBufferSizePs : kSqAluConstBufferSizeVs) + i * 4) & 0x1ff;
+        }
+        s.cbuf = cbuf_[pixel], s.cbuf_size = cbuf_size_[pixel];
         // UNVERIFIED stage bases: mesa r600d.h:3823 (resources PS 0, VS 160), samplers PS 0, VS 18
         s.res = &regs_[(kResource + (pixel ? 0 : 160 * 28)) / 4], s.nres = 160;
         s.fetch_res = s.res, s.nfetch_res = s.nres;

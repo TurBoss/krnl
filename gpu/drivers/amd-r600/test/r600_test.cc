@@ -81,11 +81,11 @@ bool fragment(const P::State& st, uint32_t units, const emu::Color& primary, con
     if (!fb::r600::fixed_ps(&fb::g_r600, key, off, gprs)) return false;
     std::vector<std::array<float, 4>> in(2 + static_cast<uint32_t>(__builtin_popcount(units)), {0.5f, 0.5f, 0, 1});
     for (int c = 0; c < 4; ++c) in[0][c] = static_cast<float>(primary.c[c]), in[1][c] = 0;
-    std::vector<uint32_t> cfile(256 * 4);
+    std::vector<uint32_t> consts(9 * 4); // kcache bank 0 of fixed_ps: the units' constants, the fog colour
     for (uint32_t u = 0; u < abi::kPipeFixedUnits; ++u)
-        for (int c = 0; c < 4; ++c) cfile[u * 4 + c] = fb::f2u(f.unit[u].env.constant[c]);
+        for (int c = 0; c < 4; ++c) consts[u * 4 + c] = fb::f2u(f.unit[u].env.constant[c]);
     float o[4];
-    const bool ok = g_emu.shade(kMcBase + off, gprs, in, cfile, [&](uint32_t res, float t[4]) {
+    const bool ok = g_emu.shade(kMcBase + off, gprs, in, consts, [&](uint32_t res, float t[4]) {
         if (res >= abi::kPipeFixedUnits || !(units >> res & 1)) return false;
         for (int c = 0; c < 4; ++c) t[c] = static_cast<float>(tex[res].c[c]);
         return true;
