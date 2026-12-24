@@ -2437,6 +2437,35 @@ void t_cs_all() {
     for (uint32_t k = 0; k < 10; ++k) t_cs_shared(ops[k], k ? 15 : 80, names[k]);
 }
 
+// Stores of immediates after 0-47 filler ops: a store's data move lands on every LIR capacity boundary
+void t_lir_growth() {
+    for (uint32_t n = 0; n < 48; ++n) {
+        sh::Module m;
+        m.stage = sh::Stage::kCompute;
+        m.local_size[0] = 4, m.local_size[1] = 1, m.local_size[2] = 1;
+        m.shared_bytes = 64;
+        const uint32_t ix = m.input(sh::Sem::kLocalIndex, 0), a = m.temp(), v = m.temp();
+        m.sbuf(0, true);
+        sh::Dst none, one;
+        one.mask = 0x1;
+        m.emit(Op::kIMul, D(a, 0x1), sh::isrc(ix, sh::swz_rep(0)), sh::msrc(m.imm_u(16, 0, 0, 0)));
+        m.emit(Op::kMov, D(v), sh::msrc(m.imm_u(1, 2, 3, 4)));
+        for (uint32_t k = 0; k < n; ++k)
+            m.emit(k & 1 ? Op::kIAdd : Op::kXor, D(v, 1u << (k & 3)), R(v), sh::isrc(ix, sh::swz_rep(0)));
+        m.emit(Op::kStS, one, R(a, sh::swz_rep(0)), sh::msrc(m.imm_u(0x1234567u + n, 0, 0, 0)));
+        m.emit(Op::kStG, none, R(a, sh::swz_rep(0)), sh::msrc(m.imm_u(0xabc00 + n, 0x5000 + n, 0x7000, 0x9000 + n))).unit = 0;
+        m.emit(Op::kLdS, D(v, 0x1), R(a, sh::swz_rep(0)));
+        m.emit(Op::kIAdd, D(a, 0x1), R(a), sh::msrc(m.imm_u(64, 0, 0, 0)));
+        m.emit(Op::kStG, none, R(a, sh::swz_rep(0)), R(v)).unit = 0;
+        Env e;
+        e.groups[0] = 1;
+        e.sbuf[0].assign(32, 0x77777777u);
+        char name[48];
+        std::snprintf(name, sizeof name, "lir growth %u", n);
+        run_cs(name, m, e, 0);
+    }
+}
+
 // ---- random programs: typed temps (0-3 float, 4-7 int), control flow, relative access
 
 struct RandGen {
@@ -2798,6 +2827,7 @@ int main(int argc, char** argv) {
         t_fs_atomics();
         t_images_all();
         t_cs_all();
+        t_lir_growth();
         t_cull_distances();
         t_clip_distances();
         t_alpha_coverage();

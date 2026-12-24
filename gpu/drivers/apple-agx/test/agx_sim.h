@@ -389,7 +389,7 @@ struct Machine {
         auto it = mem.upper_bound(addr);
         if (it == mem.begin()) return nullptr;
         --it;
-        if (addr < it->first || addr + n > it->first + it->second.size()) return nullptr;
+        if (addr < it->first || n > it->second.size() || addr - it->first > it->second.size() - n) return nullptr; // no wrap
         off = addr - it->first;
         return &it->second;
     }

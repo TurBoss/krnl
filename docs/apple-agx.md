@@ -50,7 +50,7 @@ equal operands occur, four random). Random programs fold every temp and the arra
 the directed and 80% of the random flips; at 2026-12-24 94% (421/450, with spilled programs) and 88% (2589/2929),
 after multisampling 93% (530/570) and 89% (2578/2912), after texture ops 92% (562/610), after storage buffers
 91% (996/1090; the survivors left are mostly select conditions at bounds no test value hits), after images 90%
-(1250/1390), after compute 88% (1622/1835) and 89% (2578/2912), after cull distances 88% (1703/1925).
+(1250/1390), after compute 88% (1622/1835) and 89% (2578/2912), after cull distances 88% (1703/1925), after the LIR handle fix 88% (1694/1925).
 Hand mutations of the encoder (`encode_test`): two-sided colour, clamping, polygon stipple, smooth points,
 separate stencil and layered depth textures 24/24 (one equivalent mutant left out, its line removed); blit draws
 (`blit_test`) 20/20 (UDiv/IDiv on non-negative values equivalent; a dead sampler setup removed); blit routing and
@@ -156,6 +156,9 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   2684). With `early_depth` and writes, kills or a depth output, `sample_mask 0xff, 0xff` runs the tests at the start
   (agx_nir_lower_sample_mask.c:182-206); later discards only exit, sample mask and alpha to coverage mask the
   `st_tile` samples, the depth output is ignored (GL 4.6 15.2.4). Tri merging is off for writing shaders.
+- Instruction selection refers to emitted LIR instructions by index (`Isel::At`), never by reference: a later emit
+  may grow the code. Operands that emit moves are selected before the instruction that reads them (`t_lir_growth`
+  stores immediates at every capacity boundary).
 - Uniforms: `Program::uniforms` names each 32-bit word (constant, constant buffer word, buffer address, texture
   size). Past 256 words the compiler loads constant buffer words, then materialises constants with moves.
 

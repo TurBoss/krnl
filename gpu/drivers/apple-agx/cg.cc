@@ -102,22 +102,29 @@ struct Isel {
     }
 
     uint32_t nv() { return L.new_vreg(); }
-    LInst& emit(LOp op) {
+    // Emitted instruction by index: a reference into the code would dangle once a later emit grows it
+    struct At {
+        Isel* s;
+        uint32_t i;
+        LInst* operator->() const { return i == kNoV ? &s->dummy : &s->L.code[i]; }
+    };
+    At emit(LOp op) {
         LInst i;
         i.op = op;
         if (!L.code.push(i)) {
             oom = true;
-            return dummy = i;
+            dummy = i;
+            return {this, kNoV};
         }
-        return L.code.back();
+        return {this, last()};
     }
     uint32_t last() const { return static_cast<uint32_t>(L.code.size() - 1); }
 
     uint32_t A(LOp op, Opd a, Opd b = {}, Opd c = {}, Opd e = {}, uint32_t aux = 0, uint32_t aux2 = 0, bool sat = false,
                uint32_t d = kNoV) {
         if (d == kNoV) d = nv();
-        LInst& i = emit(op);
-        i.d = d, i.s[0] = a, i.s[1] = b, i.s[2] = c, i.s[3] = e, i.aux = aux, i.aux2 = aux2, i.sat = sat;
+        const At i = emit(op);
+        i->d = d, i->s[0] = a, i->s[1] = b, i->s[2] = c, i->s[3] = e, i->aux = aux, i->aux2 = aux2, i->sat = sat;
         return d;
     }
     uint32_t fadd(Opd a, Opd b, bool sat = false) { return A(LOp::kFAdd, a, b, {}, {}, 0, 0, sat); }
@@ -141,15 +148,15 @@ struct Isel {
     uint32_t fcsel(FCond cc, Opd a, Opd b, Opd x, Opd y) { return A(LOp::kFCmpSel, a, b, x, y, static_cast<uint32_t>(cc)); }
     uint32_t movi(uint32_t v, uint32_t d = kNoV) {
         if (d == kNoV) d = nv();
-        LInst& i = emit(LOp::kMovImm);
-        i.d = d, i.aux = v;
+        const At i = emit(LOp::kMovImm);
+        i->d = d, i->aux = v;
         return d;
     }
     uint32_t mov(Opd a, uint32_t d = kNoV) { return A(LOp::kMov, a, {}, {}, {}, 0, 0, false, d); }
     uint32_t umulhi(Opd a, Opd b) {
         const uint32_t g = L.new_group(2);
-        LInst& i = emit(LOp::kIMad);
-        i.d = g, i.d64 = true, i.s[0] = a, i.s[1] = b, i.s[2] = oimm(0);
+        const At i = emit(LOp::kIMad);
+        i->d = g, i->d64 = true, i->s[0] = a, i->s[1] = b, i->s[2] = oimm(0);
         return g + 1;
     }
 
@@ -198,9 +205,9 @@ struct Isel {
     uint32_t load_word(uint16_t binding, Opd off, uint32_t imm) {
         const uint32_t base = uni_addr(UniformKind::kCbufAddrLo, UniformKind::kCbufAddrHi, binding);
         const uint32_t g = L.new_group(1);
-        LInst& i = emit(LOp::kLoad);
-        i.d = g, i.s[0] = ou(base), i.s[1] = off, i.aux = static_cast<uint32_t>(isa::MemFmt::kI32), i.aux2 = 1, i.aux3 = imm;
-        emit(LOp::kWait).aux = 0;
+        const At i = emit(LOp::kLoad);
+        i->d = g, i->s[0] = ou(base), i->s[1] = off, i->aux = static_cast<uint32_t>(isa::MemFmt::kI32), i->aux2 = 1, i->aux3 = imm;
+        emit(LOp::kWait)->aux = 0;
         return g;
     }
     Opd cbuf(const sh::Src& s, uint32_t sw, Use u) {
@@ -290,8 +297,8 @@ struct Isel {
         return n;
     }
     void r0l(uint32_t v) {
-        emit(LOp::kR0l).aux = v;
-        emit(LOp::kPop).aux = 0;
+        emit(LOp::kR0l)->aux = v;
+        emit(LOp::kPop)->aux = 0;
     }
 
     // Unsigned division and remainder by the reciprocal and two corrections; by 0 both are 0
@@ -524,12 +531,12 @@ struct Isel {
                   uint32_t gather, bool lodq, bool compare, bool offset, Opd r4[4]) {
         const uint32_t cnt = static_cast<uint32_t>(__builtin_popcount(mask));
         const uint32_t dg = L.new_group(cnt);
-        LInst& t = emit(LOp::kTex);
-        t.d = dg, t.s[0] = ov(g), t.s[1] = lod, t.s[2] = ro;
-        t.aux = static_cast<uint32_t>(tl.dim) | mask << 4 | (txf ? 1u : 0u) << 8 | static_cast<uint32_t>(mode) << 12 |
+        const At t = emit(LOp::kTex);
+        t->d = dg, t->s[0] = ov(g), t->s[1] = lod, t->s[2] = ro;
+        t->aux = static_cast<uint32_t>(tl.dim) | mask << 4 | (txf ? 1u : 0u) << 8 | static_cast<uint32_t>(mode) << 12 |
                 (compare ? 1u : 0u) << 16 | (offset ? 1u : 0u) << 17 | gather << 18 | (lodq ? 1u : 0u) << 21;
-        t.aux2 = unit, t.aux3 = unit;
-        emit(LOp::kWait).aux = 0;
+        t->aux2 = unit, t->aux3 = unit;
+        emit(LOp::kWait)->aux = 0;
         for (uint32_t c = 0, k = 0; c < 4; ++c) r4[c] = mask >> c & 1 ? ov(dg + k++) : oimm(0);
     }
 
@@ -612,26 +619,26 @@ struct Isel {
         mov(x, data);
         if (cx) mov(cmp, data + 1);
         const uint32_t d = ret ? L.new_group(1) : kNoV;
-        LInst& i = emit(LOp::kAtomic);
-        i.d = d, i.s[0] = ov(ma.base), i.s[1] = ma.idx, i.s[2] = ov(data), i.aux = static_cast<uint32_t>(atomic_op(op));
+        const At i = emit(LOp::kAtomic);
+        i->d = d, i->s[0] = ov(ma.base), i->s[1] = ma.idx, i->s[2] = ov(data), i->aux = static_cast<uint32_t>(atomic_op(op));
         if (!ret) return kNoV;
-        emit(LOp::kWait).aux = 0;
+        emit(LOp::kWait)->aux = 0;
         return icsel(ICond::kUlt, ma.lo, ma.hi, ov(d), oimm(0));
     }
 
     // Memory ordering of earlier device and image accesses (agx_compile.c:1509-1556 sequence), then the threadgroup
     void barrier(bool exec) {
-        emit(LOp::kWait).aux = 0;
-        auto mb = [&](uint32_t a, uint32_t b, uint32_t c) { emit(LOp::kBarrier).aux = a << 8 | b << 4 | c; };
+        emit(LOp::kWait)->aux = 0;
+        auto mb = [&](uint32_t a, uint32_t b, uint32_t c) { emit(LOp::kBarrier)->aux = a << 8 | b << 4 | c; };
         mb(1, 2, 9), mb(2, 2, 10), mb(3, 2, 10);
-        if (exec) emit(LOp::kBarrier).aux = 0;
+        if (exec) emit(LOp::kBarrier)->aux = 0;
         mb(2, 1, 10), mb(3, 1, 10);
     }
 
     // Texture reads after image writes: PBE stores, or device memory with mem (fence_pbe/mem_to_tex_agx)
     void image_fence(bool mem) {
-        auto mb = [&](uint32_t a, uint32_t b, uint32_t c) { emit(LOp::kBarrier).aux = a << 8 | b << 4 | c; };
-        if (mem) emit(LOp::kWait).aux = 0, mb(1, 2, 9), mb(2, 2, 9);
+        auto mb = [&](uint32_t a, uint32_t b, uint32_t c) { emit(LOp::kBarrier)->aux = a << 8 | b << 4 | c; };
+        if (mem) emit(LOp::kWait)->aux = 0, mb(1, 2, 9), mb(2, 2, 9);
         mb(2, 2, 10), mb(3, 2, 10), mb(2, 1, 10), mb(3, 1, 10);
         if (mem) mb(0, 0, 4);
     }
@@ -701,12 +708,12 @@ struct Isel {
             const uint32_t h = movi(0);
             L.code.back().d16 = true;
             const uint32_t dg = L.new_group(static_cast<uint32_t>(__builtin_popcount(mask)));
-            LInst& t = emit(LOp::kTex);
-            t.d = dg, t.s[0] = ov(a.g), t.s[1] = ov16(h);
-            t.aux = static_cast<uint32_t>(a.dim) | mask << 4 | 1u << 8 | static_cast<uint32_t>(isa::LodMode::kLodReg) << 12 |
+            const At t = emit(LOp::kTex);
+            t->d = dg, t->s[0] = ov(a.g), t->s[1] = ov16(h);
+            t->aux = static_cast<uint32_t>(a.dim) | mask << 4 | 1u << 8 | static_cast<uint32_t>(isa::LodMode::kLodReg) << 12 |
                     1u << 22 | (im->writes ? 1u : 0u) << 23;
-            t.aux2 = u, t.aux3 = 0;
-            emit(LOp::kWait).aux = 0;
+            t->aux2 = u, t->aux3 = 0;
+            emit(LOp::kWait)->aux = 0;
             for (uint32_t c = 0, k = 0; c < 4; ++c) {
                 if (!(mask >> c & 1)) continue;
                 const Opd outside = c == 3 ? ou(uni(UniformKind::kImgSize, u, 4, 0)) : oimm(0);
@@ -720,9 +727,9 @@ struct Isel {
             for (uint32_t c = 0; c < 4; ++c) mov(asrc(in.src[1], c, Use::kInt).o, dg + c);
             // Stores outside are dropped: the image_write runs only for lanes inside
             any_cf = true;
-            emit(LOp::kIf).s[0] = a.ok;
-            LInst& st = emit(LOp::kImgStore);
-            st.s[0] = ov(dg), st.s[1] = ov(a.g), st.aux = static_cast<uint32_t>(a.dim), st.aux2 = u;
+            emit(LOp::kIf)->s[0] = a.ok;
+            const At st = emit(LOp::kImgStore);
+            st->s[0] = ov(dg), st->s[1] = ov(a.g), st->aux = static_cast<uint32_t>(a.dim), st->aux2 = u;
             emit(LOp::kEndIf);
             if (img_read >> u & 1) image_fence(false); // later loads see the store (agx_nir_lower_texture.c:24-38)
             return true;
@@ -786,15 +793,16 @@ struct Isel {
             const Opd ac = c ? ov(iadd(a, oimm(4 * c))) : a;
             const MemAddr ma = sbuf_addr(in.unit, ac);
             if (st) {
-                LInst& i = emit(LOp::kStore);
-                i.s[0] = ov(ma.base), i.s[1] = ma.idx, i.s[2] = asrc(in.src[1], c, Use::kReg).o;
-                i.aux = static_cast<uint32_t>(isa::MemFmt::kI32), i.aux2 = 1;
+                const Opd data = asrc(in.src[1], c, Use::kReg).o; // its move goes ahead of the store
+                const At i = emit(LOp::kStore);
+                i->s[0] = ov(ma.base), i->s[1] = ma.idx, i->s[2] = data;
+                i->aux = static_cast<uint32_t>(isa::MemFmt::kI32), i->aux2 = 1;
                 continue;
             }
             const uint32_t g = L.new_group(1);
-            LInst& i = emit(LOp::kLoad);
-            i.d = g, i.s[0] = ov(ma.base), i.s[1] = ma.idx, i.aux = static_cast<uint32_t>(isa::MemFmt::kI32), i.aux2 = 1;
-            emit(LOp::kWait).aux = 0;
+            const At i = emit(LOp::kLoad);
+            i->d = g, i->s[0] = ov(ma.base), i->s[1] = ma.idx, i->aux = static_cast<uint32_t>(isa::MemFmt::kI32), i->aux2 = 1;
+            emit(LOp::kWait)->aux = 0;
             res[c] = R(icsel(ICond::kUlt, ma.lo, ma.hi, ov(g), oimm(0)));
         }
         return true;
@@ -822,8 +830,8 @@ struct Isel {
             mov(isrc(in.src[1], 0), data);
             if (cx) mov(isrc(in.src[2], 0), data + 1);
             const uint32_t d = ret ? L.new_group(1) : kNoV;
-            LInst& i = emit(LOp::kLocalAtomic);
-            i.d = d, i.s[0] = ad, i.s[1] = ov(data), i.aux = static_cast<uint32_t>(atomic_op(in.atom));
+            const At i = emit(LOp::kLocalAtomic);
+            i->d = d, i->s[0] = ad, i->s[1] = ov(data), i->aux = static_cast<uint32_t>(atomic_op(in.atom));
             for (uint32_t c = 0; c < 4; ++c)
                 if (in.dst.mask >> c & 1) res[c] = R(c ? movi(0) : icsel(ICond::kUeq, inside, oimm(0), oimm(0), ov(d)));
             return true;
@@ -835,12 +843,14 @@ struct Isel {
             Opd inside;
             const Opd ad = shared_addr(c ? ov(iadd(a, oimm(4 * c))) : a, inside);
             if (st) {
-                LInst& i = emit(LOp::kLocalStore);
-                i.s[0] = ad, i.s[1] = asrc(in.src[1], c, Use::kReg).o;
+                const Opd data = asrc(in.src[1], c, Use::kReg).o;
+                const At i = emit(LOp::kLocalStore);
+                i->s[0] = ad, i->s[1] = data;
                 continue;
             }
             const uint32_t d = L.new_vreg();
-            emit(LOp::kLocalLoad).d = d, L.code.back().s[0] = ad;
+            const At ll = emit(LOp::kLocalLoad);
+            ll->d = d, ll->s[0] = ad;
             res[c] = R(icsel(ICond::kUeq, inside, oimm(0), oimm(0), ov(d)));
         }
         return true;
@@ -865,10 +875,10 @@ struct Isel {
             case sh::Sem::kNumGroups: {
                 // agx_nir_lower_sysvals.c:219-220: the grid words, the indirect buffer for indirect dispatches
                 const uint32_t g = L.new_group(3);
-                LInst& ld = emit(LOp::kLoad);
-                ld.d = g, ld.s[0] = ou(uni_addr(UniformKind::kGridAddrLo, UniformKind::kGridAddrHi, 0)), ld.s[1] = oimm(0);
-                ld.aux = static_cast<uint32_t>(isa::MemFmt::kI32), ld.aux2 = 7;
-                emit(LOp::kWait).aux = 0;
+                const At ld = emit(LOp::kLoad);
+                ld->d = g, ld->s[0] = ou(uni_addr(UniformKind::kGridAddrLo, UniformKind::kGridAddrHi, 0)), ld->s[1] = oimm(0);
+                ld->aux = static_cast<uint32_t>(isa::MemFmt::kI32), ld->aux2 = 7;
+                emit(LOp::kWait)->aux = 0;
                 for (uint32_t c = 0; c < 4; ++c) ins[i * 4 + c] = c < 3 ? mov(ov(g + c)) : movi(0);
                 break;
             }
@@ -1076,7 +1086,7 @@ struct Isel {
         case O::kIf: {
             any_cf = true;
             const Opd c = isrc(*s0, 0);
-            emit(LOp::kIf).s[0] = c;
+            emit(LOp::kIf)->s[0] = c;
             return cf.push(1) || fail("out of memory");
         }
         case O::kElse: emit(LOp::kElse); return true;
@@ -1103,7 +1113,7 @@ struct Isel {
         case O::kKill:
             if (!fs) return fail("kill outside fragment shaders");
             any_cf = true, out.kills = true;
-            if (s0->file != sh::File::kNone) emit(LOp::kIf).s[0] = isrc(*s0, 0);
+            if (s0->file != sh::File::kNone) emit(LOp::kIf)->s[0] = isrc(*s0, 0);
             if (!early) emit(LOp::kDiscard); // after early tests the exit alone keeps the colour
             r0l(kKilledMask);
             emit(LOp::kExit);
@@ -1161,9 +1171,9 @@ struct Isel {
             const uint32_t g = L.new_group(a.comps);
             Opd off;
             if (a.stride) off = ov(imad(elem, kint(a.stride / item), oimm(0)));
-            LInst& ld = emit(LOp::kLoad);
-            ld.d = g, ld.s[0] = ou(base), ld.s[1] = off, ld.aux = static_cast<uint32_t>(a.fmt), ld.aux2 = (1u << a.comps) - 1u;
-            emit(LOp::kWait).aux = 0;
+            const At ld = emit(LOp::kLoad);
+            ld->d = g, ld->s[0] = ou(base), ld->s[1] = off, ld->aux = static_cast<uint32_t>(a.fmt), ld->aux2 = (1u << a.comps) - 1u;
+            emit(LOp::kWait)->aux = 0;
             const bool small = a.fmt == isa::MemFmt::kI8 || a.fmt == isa::MemFmt::kI16;
             const uint32_t sh_bits = a.fmt == isa::MemFmt::kI8 ? 24 : 16;
             for (uint32_t c = 0; c < 4; ++c) {
@@ -1197,9 +1207,9 @@ struct Isel {
         v.sem = io.sem, v.index = io.index, v.interp = flat ? sh::Interp::kFlat : io.interp, v.slot = slot, v.comps = 4;
         if (!out.varyings.push(v)) return fail("out of memory");
         const uint32_t g = L.new_group(flat ? 12 : 4);
-        LInst& it = emit(flat ? LOp::kLdcf : LOp::kIter);
-        it.d = g, it.aux = slot, it.aux2 = 4;
-        it.aux3 = io.interp == sh::Interp::kSmooth && io.sem != sh::Sem::kPointCoord;
+        const At it = emit(flat ? LOp::kLdcf : LOp::kIter);
+        it->d = g, it->aux = slot, it->aux2 = 4;
+        it->aux3 = io.interp == sh::Interp::kSmooth && io.sem != sh::Sem::kPointCoord;
         for (uint32_t c = 0; c < 4; ++c) r[c] = flat ? g + 3 * c + 2 : g + c;
         return true;
     }
@@ -1211,9 +1221,9 @@ struct Isel {
         const uint32_t y = A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kThreadPosInGridY));
         const uint32_t base = uni_addr(UniformKind::kStippleAddrLo, UniformKind::kStippleAddrHi, 0);
         const uint32_t row = bitop(kTtAnd, ov(y), oimm(31)), g = L.new_group(1);
-        LInst& ld = emit(LOp::kLoad);
-        ld.d = g, ld.s[0] = ou(base), ld.s[1] = ov(row), ld.aux = static_cast<uint32_t>(isa::MemFmt::kI32), ld.aux2 = 1;
-        emit(LOp::kWait).aux = 0;
+        const At ld = emit(LOp::kLoad);
+        ld->d = g, ld->s[0] = ou(base), ld->s[1] = ov(row), ld->aux = static_cast<uint32_t>(isa::MemFmt::kI32), ld->aux2 = 1;
+        emit(LOp::kWait)->aux = 0;
         const uint32_t sh = bitop(kTtXor, ov(bitop(kTtAnd, ov(x), oimm(31))), oimm(31));
         uint32_t off = icsel(ICond::kUeq, ov(bitop(kTtAnd, ov(bfeil(oimm(0), ov(g), ov(sh))), oimm(1))), oimm(0), oimm(1), oimm(0));
         if (key.poly_stipple != 3) {
@@ -1236,8 +1246,8 @@ struct Isel {
                 }
                 for (uint32_t c = 2; c < 4; ++c) {
                     const uint32_t g = L.new_group(1);
-                    LInst& it = emit(LOp::kIter);
-                    it.d = g, it.aux = c == 2 ? kFsCfZ : kFsCfW, it.aux2 = 1, it.aux3 = 0;
+                    const At it = emit(LOp::kIter);
+                    it->d = g, it->aux = c == 2 ? kFsCfZ : kFsCfW, it->aux2 = 1, it->aux3 = 0;
                     ins[i * 4 + c] = g;
                 }
                 continue;
@@ -1275,8 +1285,8 @@ struct Isel {
             v.sem = io.sem, v.index = io.index, v.interp = io.interp, v.slot = slot, v.comps = 4;
             if (!out.varyings.push(v)) return fail("out of memory");
             const uint32_t g = L.new_group(12);
-            LInst& ld = emit(LOp::kLdcf);
-            ld.d = g, ld.aux = slot, ld.aux2 = 4;
+            const At ld = emit(LOp::kLdcf);
+            ld->d = g, ld->aux = slot, ld->aux2 = 4;
             for (uint32_t c = 0; c < 4; ++c) {
                 if (!(gm >> c & 1)) continue;
                 const uint32_t z = fcsel(FCond::kEq, ov(g + 3 * c), oimm(0),
@@ -1382,8 +1392,8 @@ struct Isel {
         if (!ok) return fail("out of memory");
         out.vs_slots = slot;
         for (size_t k = 0; k < st.size(); ++k) {
-            LInst& i = emit(LOp::kStVar);
-            i.s[0] = ov(st[k].v), i.aux = st[k].slot, i.aux2 = k + 1 == st.size();
+            const At i = emit(LOp::kStVar);
+            i->s[0] = ov(st[k].v), i->aux = st[k].slot, i->aux2 = k + 1 == st.size();
         }
         return true;
     }
@@ -1409,11 +1419,11 @@ struct Isel {
     void load_tile(const RenderTarget& t, Opd d[4], Opd samples) {
         const uint32_t n = t.comps;
         const bool f16 = t.fmt == isa::MemFmt::kF16;
-        emit(LOp::kWaitPix).aux = 0x8; // agx_compile.c:730
+        emit(LOp::kWaitPix)->aux = 0x8; // agx_compile.c:730
         const uint32_t g = L.new_group(n);
-        LInst& ld = emit(LOp::kLdTile);
-        ld.d = g, ld.aux = static_cast<uint32_t>(f16 ? isa::MemFmt::kI16 : t.fmt), ld.aux2 = (1u << n) - 1u;
-        ld.aux3 = t.offset, ld.s[1] = samples;
+        const At ld = emit(LOp::kLdTile);
+        ld->d = g, ld->aux = static_cast<uint32_t>(f16 ? isa::MemFmt::kI16 : t.fmt), ld->aux2 = (1u << n) - 1u;
+        ld->aux3 = t.offset, ld->s[1] = samples;
         for (uint32_t c = 0; c < 4; ++c) {
             if (c >= n) {
                 d[c] = fbits(c == 3 ? 1.0f : 0.0f);
@@ -1555,15 +1565,15 @@ struct Isel {
                 if (mask >> c & 1) mov(v[c], g + k++);
             // agx_compile.c agx_emit_fragment_out: writeout 0xC200, 0x000C before the first target, 0x0004 later
             if (first) {
-                LInst& w0 = emit(LOp::kWaitPix);
-                w0.aux = 0x200, w0.aux2 = 3;
-                emit(LOp::kWaitPix).aux = 0xc;
+                const At w0 = emit(LOp::kWaitPix);
+                w0->aux = 0x200, w0->aux2 = 3;
+                emit(LOp::kWaitPix)->aux = 0xc;
             } else {
-                emit(LOp::kWaitPix).aux = 0x4;
+                emit(LOp::kWaitPix)->aux = 0x4;
             }
             first = false;
-            LInst& st = emit(LOp::kStTile);
-            st.s[0] = ov(g), st.s[1] = sm, st.aux = static_cast<uint32_t>(t.fmt), st.aux2 = mask, st.aux3 = t.offset;
+            const At st = emit(LOp::kStTile);
+            st->s[0] = ov(g), st->s[1] = sm, st->aux = static_cast<uint32_t>(t.fmt), st->aux2 = mask, st->aux3 = t.offset;
         }
         return true;
     }
@@ -1605,8 +1615,8 @@ struct Isel {
         }
         if (kill.k != Opd::K::kNone) {
             out.kills = true;
-            LInst& sm = emit(LOp::kSampleMask);
-            sm.s[0] = kill, sm.s[1] = oimm(0);
+            const At sm = emit(LOp::kSampleMask);
+            sm->s[0] = kill, sm->s[1] = oimm(0);
         }
         if (key.alpha_to_one)
             for (uint32_t o = 0; o < m.outputs.size(); ++o)
@@ -1617,7 +1627,7 @@ struct Isel {
             if (s == sh::Sem::kDepth) {
                 if (early) continue; // GL 4.6 15.2.4: the shader's depth has no effect after early tests
                 out.writes_depth = true;
-                emit(LOp::kZs).s[0] = ov(outs[o * 4]);
+                emit(LOp::kZs)->s[0] = ov(outs[o * 4]);
             } else if (s == sh::Sem::kColor1 && m.outputs[o].index == 0) {
                 o1 = o;
             } else if (s != sh::Sem::kColor) {
@@ -1633,15 +1643,15 @@ struct Isel {
                 z = movi(0x7fc00000u);
             } else {
                 z = L.new_group(1);
-                LInst& it = emit(LOp::kIter);
-                it.d = z, it.aux = kFsCfZ, it.aux2 = 1, it.aux3 = 0;
+                const At it = emit(LOp::kIter);
+                it->d = z, it->aux = kFsCfZ, it->aux2 = 1, it->aux3 = 0;
             }
-            emit(LOp::kZs).s[0] = ov(z);
+            emit(LOp::kZs)->s[0] = ov(z);
         }
         // Samples not killed run their tests once, zs_emit does that itself (agx_nir_lower_sample_mask.c:36-66, 155-176)
         if (out.kills && !out.writes_depth && !early) {
-            LInst& sm = emit(LOp::kSampleMask);
-            sm.s[0] = oimm(0xff), sm.s[1] = oimm(0xff);
+            const At sm = emit(LOp::kSampleMask);
+            sm->s[0] = oimm(0xff), sm->s[1] = oimm(0xff);
         }
         bool first = true;
         for (uint32_t rt = 0; rt < kMaxRenderTargets; ++rt) {
@@ -1680,7 +1690,7 @@ struct Isel {
         // Culled and stippled pixels are no fragments: dropped before early tests can count them
         if (culled != kNoV) {
             any_cf = out.kills = true;
-            emit(LOp::kIf).s[0] = ov(culled);
+            emit(LOp::kIf)->s[0] = ov(culled);
             emit(LOp::kDiscard);
             r0l(kKilledMask);
             emit(LOp::kExit);
@@ -1693,14 +1703,14 @@ struct Isel {
             for (const sh::Io& o : m.outputs) kills |= o.sem == sh::Sem::kDepth;
             if (kills) {
                 early = out.kills = true;
-                LInst& sm = emit(LOp::kSampleMask);
-                sm.s[0] = oimm(0xff), sm.s[1] = oimm(0xff);
+                const At sm = emit(LOp::kSampleMask);
+                sm->s[0] = oimm(0xff), sm->s[1] = oimm(0xff);
             }
         }
         for (const sh::Inst& in : m.code)
             if (!inst(in)) return false;
         L.end_at = static_cast<uint32_t>(L.code.size());
-        if (ret) emit(LOp::kPop).aux = 1;
+        if (ret) emit(LOp::kPop)->aux = 1;
         if (!cs && !(fs ? fs_outputs() : vs_outputs())) return false;
         emit(LOp::kStop);
         L.any_cf = any_cf;
