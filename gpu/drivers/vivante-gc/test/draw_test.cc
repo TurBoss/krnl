@@ -28,7 +28,8 @@ struct Shaders {
 
 // VS: position and colour from attributes 0 and 1; FS: the colour, times a uniform when `scale`. Face 1: the colour
 // is a front colour, the back colour its .zxyw, for two-sided colour; face 2: halved on back faces (FrontFace).
-void build(Shaders& s, bool flat, bool scale, uint32_t face) {
+// Extra: more varyings, the colour scaled by (k + 1) / (extra + 1), summed into the output with weight 1 / (2 extra).
+void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0) {
     S::Module &vs = s.vs, &fs = s.fs;
     vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment;
     const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1);
@@ -38,7 +39,17 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face) {
     if (face == 1) vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kBackColor, 0)), S::isrc(a1, S::swz(2, 0, 1, 3)));
     const uint32_t c = fs.input(sem, 0, flat ? S::Interp::kFlat : S::Interp::kSmooth);
     const uint32_t o = fs.output(S::Sem::kColor, 0);
-    if (face == 2) {
+    if (extra) {
+        const uint32_t t = fs.temp();
+        fs.emit(S::Op::kMul, S::rdst(t), S::isrc(c), S::msrc(fs.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
+        for (uint32_t k = 0; k < extra; ++k) {
+            const float f = static_cast<float>(k + 1) / static_cast<float>(extra + 1), w = 0.5f / static_cast<float>(extra);
+            vs.emit(S::Op::kMul, S::odst(vs.output(S::Sem::kGeneric, static_cast<uint8_t>(k + 1))), S::isrc(a1), S::msrc(vs.imm_f(f, f, f, f)));
+            const uint32_t in = fs.input(S::Sem::kGeneric, static_cast<uint8_t>(k + 1));
+            fs.emit(S::Op::kMad, S::rdst(t), S::isrc(in), S::msrc(fs.imm_f(w, w, w, w)), S::rsrc(t));
+        }
+        fs.emit(S::Op::kMov, S::odst(o), S::rsrc(t));
+    } else if (face == 2) {
         const uint32_t ff = fs.input(S::Sem::kFrontFace), t = fs.temp();
         fs.emit(S::Op::kMul, S::rdst(t), S::isrc(c), S::msrc(fs.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
         fs.emit(S::Op::kSel, S::odst(o), S::isrc(ff, S::swz(0, 0, 0, 0)), S::isrc(c), S::rsrc(t));
@@ -53,7 +64,7 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face) {
 }
 
 struct Stats {
-    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0;
+    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0;
 };
 
 // Textured scenes: both filter in float, the 8-bit rounding of a result differs by 1 at most. Coordinates are
@@ -159,7 +170,10 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     const bool flat = rnd(4) == 0, scale = rnd(3) == 0;
     const uint32_t face = rnd(5) == 0 ? 1 + rnd(2) : 0;
     if (face == 1) st.rs.flags |= abi::kPipeRsTwoSide;
-    build(sh, flat, scale, face);
+    // Some scenes use all varyings of the core
+    const uint32_t extra = !face && rnd(6) == 0 ? r.d.id.varyings_count - 1 - rnd(3) : 0;
+    build(sh, flat, scale, face, extra);
+    stats.many_varyings += extra > 7;
     stats.faced += face != 0;
     const float k[4] = {unit(), unit(), unit(), unit()};
     st.cb[P::kStageFs][0].cpu = reinterpret_cast<const uint8_t*>(k), st.cb[P::kStageFs][0].bytes = 16;
@@ -762,7 +776,7 @@ int main(int argc, char** argv) {
     Stats st;
     for (uint32_t i = 0; i < n; ++i)
         for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st);
-    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
-                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.declined, st.masked_clears, st.quad_clears, st.faced, st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

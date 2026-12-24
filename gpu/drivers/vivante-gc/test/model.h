@@ -230,6 +230,7 @@ struct Gpu {
             raise(v & 0x1fu);
             break;
         case 0x3810: ++tlb_flushes; break;
+        case 0x3824: case 0x3830: error("occlusion query state " + hex(reg) + " is not modelled"); break;
         case 0x380c:
             if (v & 4u) tex_flushed_ps = true;
             if (v & 16u) tex_flushed_vs = true;

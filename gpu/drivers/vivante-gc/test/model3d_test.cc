@@ -147,7 +147,7 @@ struct Rig {
         s.st(0x0804, static_cast<uint32_t>(vs.out_reg.size()));
         s.st(0x0a30, nvar << 8);
         for (uint32_t i = 0; i < nvar; ++i) s.st(0x0a40 + 4 * i, 0x2f1);
-        s.st(0x3820, nvar ? 4u : 0u), s.st(0x381c, nvar * 4), s.st(0x0e00, 1);
+        s.st(0x3820, nvar ? 4u : 0u), s.st(0x381c, nvar * 4), s.st(0x3828, nvar ? 0x55u : 0u), s.st(0x0e00, 1);
         s.st(0x1008, (nvar + 1) | 31u << 8), s.st(0x1004, ps.out_reg[0]), s.st(0x1010, 2);
         // Viewport over the target: x' = (x + 1) * W / 2, y' = (y + 1) * H / 2, z' = z as the VS gives it
         s.st(0x0a00, kW / 2 << 16), s.st(0x0a04, kH / 2 << 16), s.st(0x0a08, fbits(1.0f));

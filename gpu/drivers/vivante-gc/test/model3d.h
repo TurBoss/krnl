@@ -484,6 +484,11 @@ inline void Gpu::quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const f
         total += ncomp[i];
     }
     if ((st(0x381c) & 0xffu) != ((total + 1) & ~1u)) return error("GL_VARYING_TOTAL_COMPONENTS");
+    // GL_VARYING_COMPONENT_USE: 2 bits per component, 16 per word at 0x3828, 0x382c, 0x3838, 0x3854; 0 is unused
+    constexpr uint32_t kUse[4] = {0x3828, 0x382c, 0x3838, 0x3854};
+    for (uint32_t i = 0; i < 64; ++i)
+        if (((st(kUse[i / 16]) >> (2 * (i % 16)) & 3u) != 0) != (i < total))
+            return error("use of varying component " + std::to_string(i) + " against the total");
     if (nvar && ((st(0x0e00) & 2u) != 0) != (ncomp[nvar - 1] <= 2)) return error("RA_CONTROL LAST_VARYING_2X");
     const bool flat_model = (st(0x0a34) >> 16 & 3u) == 0;
     gcsim::Machine ps;

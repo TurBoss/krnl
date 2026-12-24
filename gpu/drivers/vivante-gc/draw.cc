@@ -33,6 +33,7 @@ constexpr uint32_t kAlphaConfig = 0x1428, kColorFormat = 0x142c, kColorAddr = 0x
 constexpr uint32_t kPipeColorAddr = 0x1460, kPipeDepthAddr = 0x1480, kStencilConfigExt = 0x14a0, kLogicOp = 0x14a4;
 constexpr uint32_t kDither = 0x14a8, kStencilConfigExt2 = 0x14b8;
 constexpr uint32_t kVaryingTotal = 0x381c, kVaryingNum = 0x3820, kVaryingUse = 0x3828, kVaryingNum2 = 0x3834;
+constexpr uint32_t kVaryingUse2 = 0x3838, kVaryingUse3 = 0x3854;
 constexpr uint32_t kVsCode = 0x4000, kVsUniforms = 0x5000, kPsCode = 0x6000, kPsUniforms = 0x7000;
 constexpr uint32_t kUnifiedCode = 0xc000, kUnifiedUniforms = 0x30000;
 constexpr uint32_t kPrimTriangles = 4, kPrimStrip = 5, kPrimFan = 6;
@@ -562,7 +563,7 @@ void emit_raster(Cmds& c, const P::State& st, const Plan& p) {
     for (uint32_t i = 0; i < p.nvar * 4; ++i) use[i / 16] |= 1u << (2 * (i % 16));
     c.state(r3::kVaryingTotal, p.nvar * 4);
     c.state(r3::kVaryingNum, num[0]), c.state(r3::kVaryingNum2, num[1]);
-    c.states(r3::kVaryingUse, use, 4);
+    c.states(r3::kVaryingUse, use, 2), c.state(r3::kVaryingUse2, use[2]), c.state(r3::kVaryingUse3, use[3]);
 }
 
 void emit_pe(Cmds& c, const Device& d, const P::State& st, const Plan& p) {
