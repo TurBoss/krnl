@@ -776,7 +776,8 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (!prepare_units(d, st, 0, vs->info.samplers, vu, cube) || !prepare_units(d, st, 1, fs->info.samplers, fu, cube))
         return false;
     if (cube == 3) { // one TA_CNTL_AUX for the draw: the cube maps asking for seamless filtering are filtered per face
-        for (Unit* u : {vu, fu})
+        Unit* const stages[] = {vu, fu};
+        for (Unit* u : stages)
             for (uint32_t i = 0; i < kProgUnits; ++i)
                 if (u[i].seamless) u[i].samp[0] |= 2u | 2u << 3 | 2u << 6; // CLAMP_LAST_TEXEL: GL's CLAMP_TO_EDGE
         cube = 1;
