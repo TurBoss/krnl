@@ -97,9 +97,10 @@ std::vector<uint8_t>& vram() { return *g_rig.vram; }
 
 // Scene selector: FIXED_SCENE="<card>, scene <n>" draws only that picture scene, ends the test after it and prints
 // FIXED_RNG; the other scenes skip their draws, not their random numbers. FIXED_RNG with it jumps there, no other tests.
+// FIXED_PASS=<k>: in the k-th test_pictures of that card.
 struct SceneSel {
     std::string where;
-    uint32_t round = 0;
+    uint32_t round = 0, pass = 1;
     bool jump = false;
     uint64_t rng[2] = {}; // at the start of test_pictures and of the scene
 };
@@ -111,6 +112,7 @@ const SceneSel& scene_sel() {
         r.where = w;
         const size_t at = r.where.rfind(", scene ");
         r.round = at == std::string::npos ? ~0u : static_cast<uint32_t>(strtoul(r.where.c_str() + at + 8, nullptr, 0));
+        if (const char* k = getenv("FIXED_PASS")) r.pass = static_cast<uint32_t>(strtoul(k, nullptr, 0));
         if (const char* j = getenv("FIXED_RNG")) {
             char* e;
             r.rng[0] = strtoull(j, &e, 0);
@@ -743,7 +745,9 @@ std::vector<bool> undecided_alpha(P::State& st, P::Fixed& f, float half, const s
 
 void test_pictures(uint32_t rounds) {
     const SceneSel& sel = scene_sel();
-    if (sel.jump && sel.where.rfind(g_rig.name + ", scene ", 0) != 0) return;
+    static uint32_t passes;
+    const bool mine = sel.where.rfind(g_rig.name + ", scene ", 0) == 0 && !sel.where.empty() && ++passes == sel.pass;
+    if (sel.jump && !mine) return;
     if (sel.jump) g_seed = sel.rng[0];
     const uint64_t rng0 = g_seed;
     g_rig.open();
@@ -776,9 +780,9 @@ void test_pictures(uint32_t rounds) {
     bool picked = false;
     for (uint32_t round = sel.jump ? sel.round : 0; round < rounds && !picked; ++round) {
         g_where = g_rig.name + ", scene " + std::to_string(round);
-        const bool skip = !sel.where.empty() && g_where != sel.where;
+        const bool skip = !sel.where.empty() && (!mine || g_where != sel.where);
         picked = !sel.where.empty() && !skip;
-        if (picked) printf("%s: FIXED_RNG=%#llx:%#llx\n", g_where.c_str(), static_cast<unsigned long long>(rng0), static_cast<unsigned long long>(g_seed));
+        if (picked) printf("%s, pass %u: FIXED_RNG=%#llx:%#llx\n", g_where.c_str(), sel.pass, static_cast<unsigned long long>(rng0), static_cast<unsigned long long>(g_seed));
         std::unique_ptr<P::State> st(new_state(*f));
         *f = {};
         const std::vector<PipeFmt>& cfs = g_rig.color_fmts;
