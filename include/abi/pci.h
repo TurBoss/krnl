@@ -334,6 +334,8 @@ constexpr uint16_t kPciDevMatrox1064SG     = 0x051Au; // Matrox Mystique (MGA-10
 constexpr uint16_t kPciDevMatrox1064SG_2   = 0x051Eu; // Matrox Mystique 220 (MGA-1064SG)
 constexpr uint16_t kPciDevMatrox2164W      = 0x051Bu; // Matrox Millennium II PCI (MGA-2164W)
 constexpr uint16_t kPciDevMatrox2164W_AGP  = 0x051Fu; // Matrox Millennium II AGP (MGA-2164W)
+constexpr uint16_t kPciDevMatroxG100_PCI   = 0x1000u; // Matrox MGA-G100 PCI
+constexpr uint16_t kPciDevMatroxG100       = 0x1001u; // Matrox MGA-G100 AGP
 constexpr uint16_t kPciDevMatroxG200_PCI   = 0x0520u; // Matrox Millennium G200 PCI
 constexpr uint16_t kPciDevMatroxG200       = 0x0521u; // Matrox Millennium G200 AGP
 constexpr uint16_t kPciDevMatroxG200SE_A   = 0x0522u; // Matrox G200SE A (server BMC graphics)
@@ -682,6 +684,8 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevMatrox1064SG_2: return "matrox-1064sg";
             case kPciDevMatrox2164W:
             case kPciDevMatrox2164W_AGP: return "matrox-2164w";
+            case kPciDevMatroxG100_PCI:
+            case kPciDevMatroxG100: return "matrox-g100";
             case kPciDevMatroxG200_PCI:
             case kPciDevMatroxG200: return "matrox-g200";
             case kPciDevMatroxG200SE_A: return "matrox-g200se-a";

@@ -80,6 +80,8 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatrox2164W_AGP, probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG,    probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG_2,  probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG100,      probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG100_PCI,  probe_matrox_mga_pci},
     {abi::kPciVend3dfx,   abi::kPciDev3dfxVoodoo1,     probe_3dfx_voodoo_pci},
     {abi::kPciVend3dfx,   abi::kPciDev3dfxVoodoo2,     probe_3dfx_voodoo_pci},
     {abi::kPciVend3dfx,   abi::kPciDev3dfxBanshee,     probe_3dfx_voodoo_pci},
