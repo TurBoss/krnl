@@ -510,6 +510,21 @@ bool dma_pages(abi::IoRing& ring) {
         ok = id > 0 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(id), 0, 0, 0, 1)) == 0 && ok;
         limit = top; // without the highest page
     }
+    // kShmDmaGroup: aligned contiguous runs of 4 pages, anywhere, then below the highest run of the first object
+    uint64_t lim[2] = {};
+    for (unsigned round = 0; ok && round < 2; ++round) {
+        const uint32_t n = most / 4u, group = 4;
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, n * page, abi::kShmDmaPages | abi::kShmDmaGroup, 1);
+        q.aux[1] = group, q.aux[2] = lim[round];
+        const int32_t id = usr::ring_call(ring, q);
+        ok = id > 0 && pin(id, abi::kDmaShmPages, 0, n * page, pa) == 0;
+        for (unsigned i = 0; ok && i < n; ++i)
+            ok = (i % group ? pa[i] == pa[i - 1] + page : pa[i] % (uint64_t{group} * page) == 0) && (!lim[round] || pa[i] + page <= lim[round]);
+        for (unsigned i = 0; ok && round == 0 && i < n; i += group) lim[1] = pa[i] > lim[1] ? pa[i] : lim[1];
+        ok = id > 0 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(id), 0, 0, 0, 1)) == 0 && ok;
+        q.aux[1] = 3; // not a power of two
+        ok = ok && usr::ring_call(ring, q) == abi::kErrInval;
+    }
     free(pa);
     return ok;
 }

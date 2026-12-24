@@ -820,6 +820,14 @@ hal::PhysAddr dma_alloc_pages(size_t num_pages, uint64_t limit, kern::PageUse us
     return g_pmm.alloc_contiguous_below(num_pages, static_cast<hal::PhysAddr>(limit), 0, use);
 }
 
+// A naturally aligned run of `group` pages (a power of two) that ends at or below `limit` (0 = anywhere).
+static hal::PhysAddr dma_alloc_group(size_t group, uint64_t limit, kern::PageUse use) {
+    if (g_boot->dma_limit && (!limit || limit > g_boot->dma_limit)) limit = g_boot->dma_limit;
+    const size_t bytes = group * g_boot->page_size;
+    if (limit) return g_pmm.alloc_contiguous_below(group, static_cast<hal::PhysAddr>(limit), bytes, use);
+    return g_pmm.alloc_aligned(group, use);
+}
+
 // A page that ends at or below `limit` (0 = anywhere). `from` is 0 for the first page of an object.
 hal::PhysAddr dma_alloc_page(uint64_t limit, size_t& from, kern::PageUse use) {
     if (!limit) return g_pmm.alloc_page(use);
@@ -1007,6 +1015,7 @@ void shm_free_if_unreferenced(size_t idx) {
 // All pages end at or below `limit` (0 = anywhere), with `dma` they are contiguous. A `lazy` one has none yet.
 uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma, uint64_t limit, bool lazy, size_t group) {
     if (npages == 0 || group == 0 || npages % group || (!lazy && npages > g_pmm.free_pages()) || npages > 0xFFFFFFFFu) return 0;
+    if (group > 1 && !g_pmm.can_spare(npages)) return 0;
     ShmObject obj{};
     obj.lazy = lazy;
     obj.npages = static_cast<uint32_t>(npages);
@@ -1029,11 +1038,8 @@ uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dm
     hal::PhysAddr run = 0;
     for (size_t p = 0; !lazy && p < npages; ++p) {
         if (group > 1 && p % group == 0) {
-            run = g_pmm.alloc_aligned(group, kern::PageUse::kShm);
-            if (run && limit && run + group * g_boot->page_size > limit) {
-                for (size_t i = 0; i < group; ++i) g_pmm.free_page(run + i * g_boot->page_size);
-                run = 0;
-            }
+            run = dma_alloc_group(group, limit, kern::PageUse::kShm);
+            if (run) g_hal->phys_zero(run, group * g_boot->page_size);
         }
         const hal::PhysAddr pa = dma ? base + static_cast<hal::PhysAddr>(p) * g_boot->page_size
                                : group > 1 ? (run ? run + (p % group) * g_boot->page_size : 0)
@@ -1042,9 +1048,7 @@ uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dm
             discard();
             return 0;
         }
-        if (group > 1 && p % group == 0)
-            for (size_t i = 1; i < group; ++i) g_hal->phys_zero(pa + i * g_boot->page_size, g_boot->page_size);
-        g_hal->phys_zero(pa, g_boot->page_size);
+        if (group == 1) g_hal->phys_zero(pa, g_boot->page_size);
         if (p == 0) obj.pa0 = pa; else obj.more.push_back(pa);
     }
     size_t slot = 0;
