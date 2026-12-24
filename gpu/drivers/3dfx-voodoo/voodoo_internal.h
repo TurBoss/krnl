@@ -23,6 +23,13 @@ enum class Chip : uint8_t { kBanshee, kVoodoo3, kVsa100, kSst1, kCvg };
 enum class SstDac : uint8_t { kNone, kIcs5342, kAtt20c409, kTvp3409 };
 inline constexpr uint32_t kSstGammaSize = 33; // entry 32 ends the interpolation of the top values
 
+// Voodoo Graphics and Voodoo2 in gpu-srv's offsets: the LFB view of colour buffer 0 from 0 (the screen), buffer b of
+// the mode as a BO at sst_slot(b) (2: aux), TMU memory as the GPU-only heap from kSstTexBase (TMU address 0)
+inline constexpr uint64_t kSstSlotBase = 2u << 20, kSstSlotSpan = 2u << 20, kSstTexBase = 8u << 20;
+inline constexpr uint32_t kSstTexReserve = 4096; // the texture idle TMUs sample, at TMU address 0
+inline constexpr uint32_t kSstTiling = 2;        // ColorSurf::tiling of a colour buffer of the mode
+inline constexpr uint64_t sst_slot(uint32_t b) { return kSstSlotBase + uint64_t{b} * kSstSlotSpan; }
+
 // Voodoo Graphics and Voodoo2: the chip set up by the driver, three fixed buffers of the mode in frame buffer memory
 struct SstState {
     uint32_t bdf = 0;
@@ -39,7 +46,8 @@ struct SstState {
     uint32_t front = 0;        // physical colour buffer in the front role
     uint32_t lfbmode = ~0u;    // last lfbMode written, ~0 unknown
     uint32_t gamma[kSstGammaSize] = {};
-    bool relay = false; // the Voodoo drives the monitor, not the VGA card passed through
+    bool relay = false;     // the Voodoo drives the monitor, not the VGA card passed through
+    uint32_t placed = 0;    // bit b: buffer b is a BO of gpu-srv
 };
 
 // A run of the ring the engine executes after one bump
@@ -151,10 +159,37 @@ struct Plane {
 
 extern VoodooDev g_voodoo;
 
-// driver.cc: the command FIFO
 bool ring_begin(VoodooDev* d, Engine e, uint32_t ndw);
-void ring_put(VoodooDev* d, uint32_t v);
 void ring_write(VoodooDev* d, const uint32_t* v, uint32_t n);
+
+// --- 3D register writes through the shadow of the last values sent ---
+inline constexpr uint32_t kFbi = 0, kTmu0 = 1; // shadow index, TMU1 follows TMU0
+inline constexpr uint32_t kChipOf[3] = {kChipFbi, kChipTmu0, kChipTmu1};
+// Room for every register of a draw: two dwords each, the fog table and the texel cache flush
+inline constexpr uint32_t kStateDw = 2 * (25 + 2 * 6 + kFogTableRegs) + 2 * 6 * 2 + 2;
+
+struct Regs {
+    VoodooDev* d;
+    uint32_t buf[kStateDw] = {};
+    uint32_t n = 0;
+    void put(uint32_t unit, uint32_t reg, uint32_t v, bool force = false) {
+        uint64_t& valid = d->shadow_valid[unit][reg >> 6];
+        const uint64_t bit = uint64_t{1} << (reg & 63u);
+        if (!force && (valid & bit) && d->shadow[unit][reg] == v) return;
+        valid |= bit, d->shadow[unit][reg] = v;
+        buf[n++] = pkt1(reg, 1, kChipOf[unit]), buf[n++] = v;
+    }
+    void raw(uint32_t a, uint32_t b) { buf[n++] = a, buf[n++] = b; }
+    bool send() {
+        if (!n) return true;
+        if (!ring_begin(d, Engine::k3d, n)) return false;
+        ring_write(d, buf, n);
+        return true;
+    }
+};
+
+// driver.cc: the command FIFO
+void ring_put(VoodooDev* d, uint32_t v);
 bool ring_kick(VoodooDev* d);
 bool ring_poll(VoodooDev* d);
 bool ring_wait(VoodooDev* d, uint64_t seq);
@@ -191,7 +226,10 @@ void sst_shutdown(VoodooDev* d);
 uint32_t sst_tiles(uint32_t width);
 uint32_t sst_mem_offset(uint32_t width, uint32_t height);
 int32_t sst_calc_pll(uint32_t khz, uint32_t& m, uint32_t& n, uint32_t& p);
-void sst_lfb_mode(VoodooDev* d, uint32_t mode);
+void sst_lfb_mode(VoodooDev* d, uint32_t mode, bool wait = true);
+
+void sst_lfb_view(VoodooDev* d, uint32_t buf, bool wait);
+uint32_t sst_role(const VoodooDev* d, uint32_t buf);
 
 // sst_display.cc
 FbDev* sst_probe(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
@@ -203,6 +241,16 @@ bool sst_fill(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint32_t
 bool sst_blit(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
 bool sst_fill_area(FbDev* self, const Area& a, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel);
 bool sst_copy_area(FbDev* self, const Area& a, const Area& b, uint32_t w, uint32_t h, uint32_t bytes);
+bool sst_blt_fill(VoodooDev* d, uint32_t buf, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t pixel);
+bool sst_blt_copy(VoodooDev* d, uint32_t dbuf, uint32_t dx, uint32_t dy, uint32_t sbuf, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
+
+// sst_3d.cc: the fixed buffers of Voodoo Graphics and Voodoo2 as BOs, their 3D engine through the shared state
+bool sst_targets(VoodooDev* d, const pipe::State& st, Draw3d& p, DrawTargets& t, bool& failed);
+bool sst_sampled(const VoodooDev* d, const pipe::Texture& t);
+bool sst_tex_regs(VoodooDev* d, const pipe::TexBinding& b, uint32_t tc, uint32_t tca, TmuRegs& r);
+TmuRegs sst_idle_tmu(const VoodooDev* d);
+bool sst_show(VoodooDev* d, uint32_t buf, bool vsync);
+void sst_init_pipe(VoodooDev* d);
 
 // voodoo_2d.cc
 bool vd_fill_area(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel);

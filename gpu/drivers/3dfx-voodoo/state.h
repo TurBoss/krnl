@@ -1,5 +1,5 @@
-// Register values of the 3D engine of 3dfx Voodoo Banshee, Voodoo3 and VSA-100 for a pipe state: combine units,
-// textures, blending, depth, stencil and fog
+// Register values of the 3D engine of 3dfx Voodoo Graphics, Voodoo2, Banshee, Voodoo3 and VSA-100 for a pipe state:
+// combine units, textures, blending, depth, stencil and fog
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -280,15 +280,10 @@ struct TmuRegs {
     bool flat_s = false, flat_t = false; // one texel wide or high: a constant coordinate keeps it out of the LOD
 };
 
-inline bool tmu_regs(const FbDev* dev, const pipe::TexBinding& b, uint64_t vram, bool vsa, uint32_t tc, uint32_t tca, TmuRegs& r) {
+// textureMode and tLOD of a binding stored in layout o, not its address; mirror: tLOD has the mirror bits (Banshee on)
+inline void tmu_sampling(const FbDev* dev, const pipe::TexBinding& b, const TexLayout& o, bool vsa, bool mirror, uint32_t tc, uint32_t tca, TmuRegs& r) {
     const pipe::Texture& t = b.tex;
     const pipe::Sampler& s = b.samp;
-    TexLayout o;
-    if (!tex_layout(t, vsa, o)) return false;
-    const int64_t at = static_cast<int64_t>(vram) + o.base;
-    if (at < 0 || at > static_cast<int64_t>(kTexBaseMask | (vsa ? 0x2000000u : 0u))) return false;
-    r.base = static_cast<uint32_t>(at) & kTexBaseMask;
-    if (vsa && (at & 0x2000000)) r.base |= 2u; // address bit 25
     const uint32_t top = o.big ? 11u : 8u, last = t.levels ? t.levels - 1u : 0u;
     uint32_t lo = t.base_level < last ? t.base_level : last, hi = lo;
     if (s.mip != abi::PipeMipFilter::kNone) hi = t.max_level < last ? t.max_level : last, hi = hi < lo ? lo : hi;
@@ -318,7 +313,10 @@ inline bool tmu_regs(const FbDev* dev, const pipe::TexBinding& b, uint64_t vram,
     for (uint32_t k = 0; k < 2; ++k) {
         switch (s.wrap[k]) {
         case abi::PipeWrap::kRepeat: break;
-        case abi::PipeWrap::kMirroredRepeat: r.lod |= k ? kLodMirrorT : kLodMirrorS; break; // tLOD bits 28, 29 from Banshee on
+        case abi::PipeWrap::kMirroredRepeat: // tLOD bits 28, 29 from Banshee on
+            if (mirror) r.lod |= k ? kLodMirrorT : kLodMirrorS;
+            else note(dev, "mirrored repeat");
+            break;
         case abi::PipeWrap::kClampToEdge: r.mode |= k ? kTmClampT : kTmClampS; break;
         case abi::PipeWrap::kClamp:
             r.mode |= k ? kTmClampT : kTmClampS;
@@ -331,6 +329,41 @@ inline bool tmu_regs(const FbDev* dev, const pipe::TexBinding& b, uint64_t vram,
     const float scale = static_cast<float>(1u << top), narrow = static_cast<float>(1u << (top - o.aspect));
     r.sscale = o.s_wider ? scale : narrow, r.tscale = o.s_wider ? narrow : scale;
     r.flat_s = t.width == 1, r.flat_t = t.height == 1;
+}
+
+inline bool tmu_regs(const FbDev* dev, const pipe::TexBinding& b, uint64_t vram, bool vsa, uint32_t tc, uint32_t tca, TmuRegs& r) {
+    TexLayout o;
+    if (!tex_layout(b.tex, vsa, o)) return false;
+    const int64_t at = static_cast<int64_t>(vram) + o.base;
+    if (at < 0 || at > static_cast<int64_t>(kTexBaseMask | (vsa ? 0x2000000u : 0u))) return false;
+    r.base = static_cast<uint32_t>(at) & kTexBaseMask;
+    if (vsa && (at & 0x2000000)) r.base |= 2u; // address bit 25
+    tmu_sampling(dev, b, o, vsa, true, tc, tca, r);
+    return true;
+}
+
+// --- Voodoo Graphics and Voodoo2: levels take the sizes of the table in the Voodoo2 specification (section 10), small
+// ones more than their texels; texBaseAddr in 8 byte units points where the 256 level would start, it may wrap ---
+
+// 4 byte units of the level of LOD lod (0: 256) at a texel size of cpp bytes
+inline uint32_t sst_level_units(uint32_t lod, uint32_t aspect, uint32_t cpp) {
+    static constexpr uint8_t kLog2[9][4] = {{14, 13, 12, 11}, {12, 11, 10, 9}, {10, 9, 8, 7}, {8, 7, 6, 5}, {6, 5, 4, 3},
+                                            {4, 3, 2, 2},     {2, 1, 1, 1},     {0, 0, 0, 0}, {0, 0, 0, 0}};
+    return (1u << kLog2[lod][aspect]) * (cpp == 1 ? 1u : 2u);
+}
+inline int64_t sst_level_offset(uint32_t lod, uint32_t aspect, uint32_t cpp) {
+    int64_t off = 0;
+    for (uint32_t i = 0; i < lod; ++i) off += sst_level_units(i, aspect, cpp);
+    return off * 4;
+}
+// 8 and 16 bit textures up to 256 in the same formats as Banshee
+inline bool sst_tex_layout(const pipe::Texture& t, TexLayout& o) {
+    if (!tex_layout(t, false, o) || o.big) return false;
+    const uint32_t levels = t.levels ? t.levels : 1u, first = 8u - o.large, last = first + levels - 1u;
+    if (last > 8) return false;
+    const int64_t start = sst_level_offset(first, o.aspect, o.cpp);
+    o.base = -(start & ~int64_t{7});
+    o.size = static_cast<uint64_t>(o.base + sst_level_offset(last + 1u, o.aspect, o.cpp) + 7) & ~uint64_t{7};
     return true;
 }
 
@@ -435,6 +468,15 @@ inline void fog_table(uint32_t (&regs)[kFogTableRegs]) {
         regs[n] = e1 << 24 | d1 << 16 | e0 << 8 | d0;
     }
 }
+
+// What a draw renders to: size of the clip area, pixel sizes, fbzMode bits of the target (the draw buffer of SST-1 and CVG)
+struct DrawTargets {
+    bool color = false, z = false;
+    uint32_t w = 0, h = 0, cpp = 2, zcpp = 2, fbz = 0;
+};
+
+// A 16-bit value as the 565 colour whose truncation from 8 bits keeps every bit
+inline uint32_t expand565(uint32_t v) { return ((v >> 11) & 31u) << 19 | ((v >> 5) & 63u) << 10 | (v & 31u) << 3; }
 
 // Registers of one draw
 struct Draw3d {

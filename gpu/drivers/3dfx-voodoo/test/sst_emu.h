@@ -5,8 +5,9 @@
 //
 // From the Voodoo2 specification r1.16: the address map (section 4), the 3D engine's 32x32 tiles with the video buffer
 // offset (5.96), the LFB (9), the texture port and level sizes (10), the triangle registers and the sorted vertices of
-// triangleCMD (5.3 to 5.16), status (5.1). The DACs as linux sstfb drives them. Rejected: writes the chip ignores
-// (fbiInit without initEnable, the PCI FIFO before it is enabled), reads of write only memory, unsorted triangles.
+// triangleCMD (5.3 to 5.16), status (5.1), the command FIFO packets with the setup unit of packet 3 (11). The DACs as
+// linux sstfb drives them. Rejected: writes the chip ignores (fbiInit without initEnable, the PCI FIFO before it is
+// enabled), reads of write only memory, unsorted triangles, tLOD and textureMode bits of Banshee.
 // Modelled where the documents say nothing: absent memory reads the last value of the memory bus, the TMUs send their
 // configuration in place of their output, the texels of a level lie in rows, the 4x4 dither is a Bayer matrix.
 
@@ -38,10 +39,10 @@ struct SstCard : Card {
     uint32_t front = 0; // colour buffer in the front role
     uint64_t lfb_reads = 0, lfb_writes = 0, tex_writes = 0, swaps = 0;
 
-    // The CPU's view of the front role in rows of 2048 bytes, FbDev::pixels of the test: written back before the card
-    // touches memory, refreshed after
+    // The CPU's view of the LFB in rows of 2048 bytes, FbDev::pixels of the test: CPU writes go to the write buffer of
+    // lfbMode before the card touches memory, the read buffer refreshes it once the CPU may look (a status read)
     std::vector<uint8_t> view, last;
-    bool viewing = false;
+    bool viewing = false, stale = true;
 
     bool cvg() const { return chip == kCvg; }
     void power_on() {
@@ -153,7 +154,7 @@ struct SstCard : Card {
         return bus = static_cast<uint16_t>(vram[a] | vram[a + 1] << 8);
     }
     void mem_set(uint32_t a, uint16_t v) {
-        bus = v;
+        bus = v, stale = true;
         if (a + 2 > fb_size) return;
         vram[a] = static_cast<uint8_t>(v), vram[a + 1] = static_cast<uint8_t>(v >> 8);
     }
@@ -168,7 +169,14 @@ struct SstCard : Card {
     uint32_t color_cpp() const override { return 2; }
     uint32_t channel_masks() const override { return 15; }
     void target_check() override {}
-    void combine_check() override {}
+    // tLOD bits 24 and up (mirror and tBig on Banshee, direct writes, swizzles) and split levels are not drawn with
+    void combine_check() override {
+        for (uint32_t t = 0; t < tmus; ++t) {
+            const uint32_t lod = r3d[1 + t][0xc1], mode = r3d[1 + t][0xc0];
+            if (lod & (0xffu << 24 | 3u << 18)) fail("tLOD %x of TMU %u", lod, t);
+            if (mode >> 31) fail("textureMode %x with seq_8_downld in a draw", mode);
+        }
+    }
     uint32_t color_get(uint32_t x, uint32_t y, uint32_t) override { return pixel(draw_role(), x, y); }
     void color_set(uint32_t x, uint32_t y, uint32_t v, uint32_t) override { mem_set(phys(phys_buf(draw_role()), x, y), static_cast<uint16_t>(v)); }
     uint32_t aux_get(uint32_t x, uint32_t y, uint32_t) override { return mem_get(phys(2, x, y)); }
@@ -188,26 +196,34 @@ struct SstCard : Card {
         return q(c.c[0], 5) << 11 | q(c.c[1], 6) << 5 | q(c.c[2], 5);
     }
 
-    // The CPU's view and memory: the front role in 565 rows
+    // The CPU's view and memory: rows of 16-bit pixels, the depth of aux in the ZZ format
+    uint32_t lfb_wbuf() const { return (reg(0x114) & 15) == 15 ? 2 : phys_buf(reg(0x114) >> 4 & 3); }
+    uint32_t lfb_rbuf() const { return phys_buf(reg(0x114) >> 6 & 3); }
     void view_in() {
         if (!viewing) return;
-        for (uint32_t y = 0; y < 1024; ++y)
+        for (uint32_t y = 0; y < 1024; ++y) {
+            if (!memcmp(&view[y * 2048], &last[y * 2048], 2048)) continue;
             for (uint32_t x = 0; x < 1024; ++x) {
                 const uint32_t o = y * 2048 + x * 2;
                 if (view[o] == last[o] && view[o + 1] == last[o + 1]) continue;
                 const uint32_t lm = reg(0x114);
-                if ((lm & 0xf) != 0 || (lm >> 4 & 3) != 0 || (lm & 1u << 8)) fail("CPU write to the screen with lfbMode %x", lm);
-                mem_set(phys(front, x, y), static_cast<uint16_t>(view[o] | view[o + 1] << 8));
+                lfb_check(lm);
+                if (lfb_wbuf() != lfb_rbuf()) fail("CPU write with lfbMode %x: other buffers for reads and writes", lm);
+                const bool keep = stale;
+                mem_set(phys(lfb_wbuf(), x, y), static_cast<uint16_t>(view[o] | view[o + 1] << 8));
+                stale = keep, ++lfb_writes;
                 last[o] = view[o], last[o + 1] = view[o + 1];
             }
+        }
     }
     void view_out() {
-        if (!viewing || !tiles_x()) return;
+        if (!viewing || !tiles_x() || !stale) return;
+        stale = false;
         const uint32_t w = std::min(tiles_x() * 32u, 1024u), h = std::min((reg(0x20c) >> 16 & 0x3ff) ? (reg(0x20c) >> 16 & 0x3ff) : 1024u, 1024u);
         const uint16_t keep = bus;
         for (uint32_t y = 0; y < h; ++y)
             for (uint32_t x = 0; x < w; ++x) {
-                const uint32_t a = phys(front, x, y), o = y * 2048 + x * 2;
+                const uint32_t a = phys(lfb_rbuf(), x, y), o = y * 2048 + x * 2;
                 const uint16_t v = a + 2 > fb_size ? 0 : static_cast<uint16_t>(vram[a] | vram[a + 1] << 8);
                 view[o] = last[o] = static_cast<uint8_t>(v), view[o + 1] = last[o + 1] = static_cast<uint8_t>(v >> 8);
             }
@@ -287,22 +303,30 @@ struct SstCard : Card {
         for (uint32_t i = 0; i < cpp; ++i) px |= uint32_t{tmem[t][(a + i) & (tmu_size[t] - 1u)]} << 8 * i;
         return px;
     }
-    // A 32-bit write of the texture port: TMU [22:21], LOD [20:17], T [16:9], S[7:1] [8:2] (16 bit texels)
-    void tex_write(uint32_t o, uint32_t v) {
-        const uint32_t t = o >> 21 & 3, lod = o >> 17 & 15, tt = o >> 9 & 255, s = (o >> 2 & 127) << 1;
+    // A 32-bit write of the texture port: TMU [22:21], LOD [20:17], T [16:9], S[7:1] [8:2] of 16-bit texels, S[7:2]
+    // [7:2] of 8-bit texels with seq_8_downld; disabled bytes (packet 5) are kept, texels beyond the level's width too
+    void tex_write(uint32_t o, uint32_t v, uint32_t off = 0) {
+        const uint32_t t = o >> 21 & 3, lod = o >> 17 & 15, tt = o >> 9 & 255;
         if (o & 3) return fail("texture write at %x", o);
         if (t >= tmus) return; // no such TMU
         const uint32_t* R = r3d[1 + t];
         const uint32_t mode = R[0xc0], tlod = R[0xc1], fmt = mode >> 8 & 15, aspect = tlod >> 21 & 3, wide = tlod >> 20 & 1;
         if (lod > 8) return fail("texture write of LOD %u", lod);
-        if (fmt < 8 || fmt == 15) return fail("texture write of format %u: 16 bit only", fmt);
+        if (fmt == 15 || (fmt >= 5 && fmt <= 7) || fmt == 14) return fail("texture write of format %u", fmt);
+        const uint32_t cpp = fmt < 8 ? 1 : 2;
+        if (cpp == 1 && (!(mode >> 31) || (o & 1u << 8))) return fail("8-bit texture write at %x without seq_8_downld", o);
+        if (cpp == 2 && (mode >> 31)) return fail("16-bit texture write with seq_8_downld");
+        const uint32_t s = cpp == 1 ? (o >> 2 & 63) << 2 : (o >> 2 & 127) << 1;
         const uint32_t l = 8 - lod, lw = wide ? l : (l > aspect ? l - aspect : 0), lh = wide ? (l > aspect ? l - aspect : 0) : l;
         const uint32_t w = 1u << lw, h = 1u << lh;
         if (tt >= h || s >= w) return fail("texel %u,%u outside of the level", s, tt);
         ++tex_writes;
-        for (uint32_t i = 0; i < 2 && s + i < w; ++i) {
-            const uint32_t a = tex_addr(t, lod, s + i, tt, w, 2);
-            tmem[t][a] = static_cast<uint8_t>(v >> 16 * i), tmem[t][(a + 1) & (tmu_size[t] - 1u)] = static_cast<uint8_t>(v >> (16 * i + 8));
+        for (uint32_t i = 0; i < 4 / cpp && s + i < w; ++i) {
+            const uint32_t lanes = (cpp == 2 ? 3u : 1u) << (i * cpp);
+            if ((off & lanes) == lanes) continue;
+            if (off & lanes) return fail("byte disables %x within a texel", off);
+            const uint32_t a = tex_addr(t, lod, s + i, tt, w, cpp);
+            for (uint32_t b = 0; b < cpp; ++b) tmem[t][(a + b) & (tmu_size[t] - 1u)] = static_cast<uint8_t>(v >> 8 * (i * cpp + b));
         }
     }
 
@@ -312,7 +336,7 @@ struct SstCard : Card {
         if (off >= 0x400000) return lfb_read32(off - 0x400000);
         const uint32_t r = off & 0x3fc;
         if (off & 0x200000) return fail("read of %x in the alternate map", off), 0;
-        if (r == 0) return 0x3fu | 1u << 6 | (hang ? 1u << 7 | 1u << 9 : 0u) | front << 10 | 0xffffu << 12;
+        if (r == 0) return view_out(), 0x3fu | 1u << 6 | (hang ? 1u << 7 | 1u << 9 : 0u) | front << 10 | 0xffffu << 12;
         if (r == 0x1e8 && cvg()) return fifo_rd;
         if (r == 0x1f4 && cvg()) return (fifo_wr - fifo_rd) / 4u;
         if ((r == 0x1ec || r == 0x1f0) && cvg()) return fifo_wr - 4u;
@@ -367,6 +391,7 @@ struct SstCard : Card {
         if (chips & 8) return fail("register %x of chip %u", r, chip);
         if (chips & 1) {
             if (command(r, v)) return;
+            if (r == 0x114) view_in(), stale = true;
             reg(r) = v;
         }
         for (uint32_t t = 0; t < tmus; ++t)
@@ -383,7 +408,10 @@ struct SstCard : Card {
         if (r == 0x080 || r == 0x100) return view_in(), triangle_grad(v, r == 0x100), view_out(), true;
         if (r == 0x120) return true;
         if (r == 0x124) return view_in(), fill(), view_out(), true;
-        if (r == 0x128) return view_in(), ++swaps, front ^= 1, view_out(), true;
+        if (r == 0x128) {
+            if (v & ~1u) fail("swapbufferCMD %x", v);
+            return view_in(), ++swaps, front ^= 1, stale = true;
+        }
         if (r == 0x2f8 && (v & 1u << 31)) return reg(r) = v, view_in(), blit(v), view_out(), true;
         return false;
     }
@@ -460,6 +488,7 @@ struct SstCard : Card {
             case 0: n = 1; break;
             case 1: n = 1 + (h >> 16); break;
             case 4: n = 1 + static_cast<uint32_t>(__builtin_popcount(h >> 15 & 0x3fff)) + (h >> 29); break;
+            case 3: n = 1 + (h >> 6 & 15) * vertex_words(h >> 10 & 0xfff) + (h >> 29); break;
             case 5: n = 2 + (h >> 3 & 0x7ffff); break;
             default: fail("command FIFO packet %x", h); fifo_rd = fifo_wr; return;
             }
@@ -494,13 +523,21 @@ struct SstCard : Card {
                 if (mask >> k & 1) write_reg(base + 4 * k, data(i++), true);
             return;
         }
+        case 3: {
+            if (h >> 29) return fail("packet 3 with pad words");
+            std::vector<uint32_t> w(1 + (h >> 6 & 15) * vertex_words(h >> 10 & 0xfff));
+            for (size_t i = 0; i < w.size(); ++i) w[i] = word(at + 4 * static_cast<uint32_t>(i));
+            view_in(), draw(w);
+            return;
+        }
         case 5: {
             const uint32_t n = h >> 3 & 0x7ffff, base = data(0) & 0x1ffffff, space = h >> 30;
-            if (h >> 22 & 0xff) return fail("packet 5 byte disables %x", h >> 22 & 0xff);
+            if (!n) return fail("packet 5 without data");
             for (uint32_t i = 0; i < n; ++i) {
-                if (space == 2) lfb_write32(base + 4 * i, data(i + 1));
-                else if (space == 3) tex_write(base + 4 * i, data(i + 1));
-                else return fail("packet 5 space %u", space);
+                const uint32_t off = (i == 0 ? h >> 26 & 15 : 0) | (i == n - 1 ? h >> 22 & 15 : 0);
+                if (space == 2 && !off) lfb_write32(base + 4 * i, data(i + 1));
+                else if (space == 3) tex_write(base + 4 * i, data(i + 1), off);
+                else return fail("packet 5 space %u, byte disables %x", space, off);
             }
             return;
         }

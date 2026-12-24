@@ -53,6 +53,7 @@ inline constexpr uint32_t kSetupSt0 = 1u << 5, kSetupW1 = 1u << 6, kSetupSt1 = 1
 
 constexpr uint32_t pkt1(uint32_t reg, uint32_t n, uint32_t chip = 0) { return kPkt1 | reg << 3 | chip << 11 | n << 16 | (n > 1 ? kPkt1Inc : 0u); }
 constexpr uint32_t pkt2(uint32_t mask) { return kPkt2 | mask << 3; }
+constexpr uint32_t pkt4(uint32_t reg, uint32_t mask, uint32_t chip = 0) { return kPkt4 | reg << 3 | chip << 11 | mask << 15; }
 
 // --- 2D engine, BAR0 + 0x100000; packet 2 mask bit k writes the register at 0x08 + 4k ---
 inline constexpr uint32_t k2dClip0Min = 1u << 0, k2dClip0Max = 1u << 1, k2dDstBase = 1u << 2, k2dDstFormat = 1u << 3;

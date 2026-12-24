@@ -99,6 +99,9 @@ inline constexpr uint32_t kSstTextureMode = 0x300, kSstTLod = 0x304, kSstTDetail
 inline constexpr uint32_t kSstTexBaseAddr1 = 0x310, kSstTexBaseAddr2 = 0x314, kSstTexBaseAddr38 = 0x318; // levels 1, 2, 3 to 8
 inline constexpr uint32_t kSstTrexInit0 = 0x31c, kSstTrexInit1 = 0x320;
 inline constexpr uint32_t kSstTexBaseMask = 0x7ffff; // 8 byte units
+inline constexpr uint32_t kSstTmSeq8 = 1u << 31; // textureMode: 8-bit texels download to sequential addresses
+// texture port address (spec 10): TMU, LOD, T, then S in 32-bit words
+inline constexpr uint32_t kSstTexTmuShift = 21, kSstTexLodShift = 17, kSstTexTShift = 9;
 
 // --- blitter (CVG) ---
 inline constexpr uint32_t kCvgBltSrcBase = 0x2c0, kCvgBltDstBase = 0x2c4, kCvgBltXYStrides = 0x2c8, kCvgBltClipX = 0x2d4;
@@ -120,6 +123,7 @@ inline constexpr uint32_t kDacRefKhz = 14318, kDacVcoMax = 260000;
 // --- command FIFO packets (CVG) ---
 inline constexpr uint32_t kCvgPktFbi = 1u << 11; // packet 1 chip field of the FBI alone
 inline constexpr uint32_t kCvgPkt5 = 5, kCvgPkt5WordsShift = 3, kCvgPkt5Lfb = 2u << 30, kCvgPkt5Tex = 3u << 30;
+inline constexpr uint32_t kCvgPkt5FirstOffShift = 26, kCvgPkt5LastOffShift = 22; // byte disables of the first and last data word
 inline constexpr uint32_t kCvgFifoMax = 256u << 10;
 inline constexpr uint32_t kCvgBank = 2u << 20; // a texture level stays inside one 2 MiB bank
 

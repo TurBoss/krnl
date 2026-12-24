@@ -15,6 +15,7 @@
 #include "drivers/3dfx-voodoo/sst_init.cc"
 #include "drivers/3dfx-voodoo/sst_display.cc"
 #include "drivers/3dfx-voodoo/sst_2d.cc"
+#include "drivers/3dfx-voodoo/sst_3d.cc"
 namespace fb { using namespace voodoo; }
 #include "drivers/3dfx-voodoo/test/sst_emu.h"
 #include "drivers/common/test/fixed_driver.h"
@@ -49,7 +50,7 @@ bool g_linear = false; // colour and depth of windows in linear rows, the fallba
 // One scene in four keeps the noted modes that are not closest modes for the software draws: the colour sum after
 // texturing and border colours.
 void scene(P::State& st, P::Fixed& f) {
-    const bool soft = one_in(4);
+    const bool soft = !V::is_sst(&g_voodoo) && one_in(4); // the CPU cannot read Voodoo2 textures for the software
     for (uint32_t u = 0; u < 2; ++u) {
         if ((f.unit[u].flags & abi::kPipeEnvEnable) && !V::sampled(&g_voodoo, st.tex[1][u].tex)) f.unit[u].flags = 0; // render targets only
         P::Sampler& s = st.tex[1][u].samp;
@@ -682,6 +683,180 @@ void test_sst_board(const SstBoard& b) {
            static_cast<unsigned long>(g_sst.triangles));
 }
 
+// --- Voodoo2 3D ---
+
+std::vector<uint8_t> g_scratch; // the rig's linear memory: the Voodoo2 has none outside its buffers
+
+// A 4 MiB Voodoo2 at 640x480 with TMUs of 4 MiB, the rig on it: windows on the buffers of the mode, textures in TMU memory
+void open_cvg(uint32_t tmus) {
+    static const SstBoard kOne{"Voodoo2 3D, 1 TMU", emu::Card::kCvg, emu::SstCard::kTi, 4, 1, {4, 0}, 640};
+    static const SstBoard kTwo{"Voodoo2 3D, 2 TMUs", emu::Card::kCvg, emu::SstCard::kTi, 4, 2, {4, 4}, 640};
+    const SstBoard& b = tmus > 1 ? kTwo : kOne;
+    sst_power_on(b);
+    V::VoodooDev& d = sst_dev(b);
+    fb::FbDev* dv = V::sst_open(d);
+    check(dv && dv->hw_set_mode(dv, 640, 480, 16) && dv->draw_tris, "%s: not opened", b.name);
+    d.base.mode_missing = on_missing;
+    g_sst.viewing = true, g_sst.stale = true;
+    g_scratch.assign(16u << 20, 0);
+    g_rig = Rig{};
+    g_rig.name = b.name, g_rig.dev = &d.base, g_rig.vram = &g_scratch, g_rig.units = d.tmus;
+    g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
+    g_rig.bias_below = g_rig.bias_above = 4;
+    g_rig.cube_border = false, g_rig.mixed_clamps = true, g_rig.stipple4 = true, g_rig.tiled_color = true;
+    g_rig.classics = d.tmus > 1 ? 1u << kModulateEnv | 1u << kReplaceEnv : 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv | 1u << kAddEnv;
+    g_rig.color_fmts = {PipeFmt::kB5G6R5Unorm};
+    g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ16Unorm; };
+    g_rig.tex_at = static_cast<uint32_t>(V::kSstTexBase) + kTexRoom;
+    g_rig.trunc8 = true;
+    // the window's colour on the back buffer, its depth on aux, as gpu-srv's BOs are placed
+    g_rig.place = [](P::Surface& s) {
+        fb::FbDev* dv = dev();
+        const bool depth = P::fmt_info(s.fmt).kind == P::kDepth;
+        dv->hw_bo_unplace(dv, V::sst_slot(depth ? 2 : 0), 0), dv->hw_bo_unplace(dv, V::sst_slot(depth ? 2 : 1), 0);
+        fb::ColorSurf c = color_surf(s);
+        fb::BoPlace q;
+        q.kind = depth ? fb::BoKind::kDepth : fb::BoKind::kColor, q.color = depth ? nullptr : &c, q.width = s.width, q.height = s.height, q.bytes = s.mem.size;
+        uint64_t off = 0;
+        check(dv->hw_bo_place(dv, q, off), "%s: placing a window buffer", g_where.c_str());
+        s.mem.vram = off;
+    };
+    // the texels of each TMU where the driver's registers put the level, stretched levels at every repeat
+    g_rig.tex_pixels = [](const P::Texture& t, uint32_t level, uint32_t, uint8_t* out) {
+        V::TexLayout o;
+        uint64_t at;
+        if (!V::sst_tex_layout(t, o) || !V::tex_address(&g_voodoo, t, o, at)) return false;
+        const V::LevelGeom g = V::level_geom(t, o, level);
+        const uint32_t gw = g.width / g.rep_x, gh = g.height / g.rep_y;
+        const int64_t lod = 8 - (o.large - level);
+        bool same = true;
+        for (uint32_t tmu = 0; tmu < g_voodoo.tmus; ++tmu)
+            for (uint32_t y = 0; y < g.height; ++y)
+                for (uint32_t x = 0; x < g.width; ++x) {
+                    const int64_t a = static_cast<int64_t>(at) + o.base + emu::SstCard::level_offset(static_cast<uint32_t>(lod), o.aspect, o.cpp == 1) + (int64_t{y} * g.width + x) * o.cpp;
+                    uint8_t* px = out + (size_t{y / g.rep_y} * gw + x / g.rep_x) * o.cpp;
+                    for (uint32_t i = 0; i < o.cpp; ++i) {
+                        const uint8_t v = g_sst.tmem[tmu][static_cast<uint64_t>(a + i) & (g_sst.tmem[tmu].size() - 1u)];
+                        if (!tmu && !(x % g.rep_x) && !(y % g.rep_y)) px[i] = v;
+                        else same &= px[i] == v;
+                    }
+                }
+        return same && gh;
+    };
+    g_rig.scene = scene;
+    g_rig.open = [tmus] { open_cvg(tmus); };
+    g_rig.finish = [] { V::vd_wait_idle(dev()); };
+    g_rig.counts = [] {
+        char t[160];
+        auto n = [](uint64_t v) { return static_cast<unsigned long>(v); };
+        snprintf(t, sizeof(t), "%lu triangles, %lu fastfills, %lu FIFO words, %lu texture writes, %lu LFB reads", n(g_sst.triangles), n(g_sst.fastfills),
+                 n(g_sst.fifo_words), n(g_sst.tex_writes), n(g_sst.lfb_reads + g_sst.lfb_writes));
+        return std::string(t);
+    };
+}
+
+// GL's double buffering on the buffers: two BOs of the screen, the second drawn and shown by a swap, the first next;
+// the screen (the LFB at 0) stays buffer 0, the console's view
+void test_cvg_buffers() {
+    open_cvg(2);
+    g_where = "Voodoo2 buffers";
+    fb::FbDev* dv = dev();
+    V::VoodooDev& d = g_voodoo;
+    fb::ColorSurf c[2];
+    uint64_t off[2] = {};
+    for (uint32_t i = 0; i < 2; ++i) {
+        c[i].fmt = PipeFmt::kB5G6R5Unorm, c[i].width = 640, c[i].height = 480, c[i].use = abi::kTexUseTarget | abi::kTexUseScanout;
+        fb::BoPlace q;
+        q.kind = fb::BoKind::kColor, q.color = &c[i], q.width = 640, q.height = 480, q.scanout = true;
+        check(dv->color_layout(dv, c[i]) && c[i].shows && (q.bytes = c[i].bytes, dv->hw_bo_place(dv, q, off[i])), "%s: BO %u", g_where.c_str(), i);
+        c[i].vram_off = off[i];
+        check(dv->hw_vram_clear(dv, off[i], c[i].bytes), "%s: clear of BO %u", g_where.c_str(), i);
+    }
+    fb::BoPlace q3;
+    q3.kind = fb::BoKind::kColor, q3.color = &c[0], q3.width = 640, q3.height = 480, q3.bytes = c[0].bytes;
+    uint64_t extra = 0;
+    check(off[0] == V::sst_slot(0) && off[1] == V::sst_slot(1) && !dv->hw_bo_place(dv, q3, extra), "%s: placed at %lx %lx", g_where.c_str(),
+          static_cast<unsigned long>(off[0]), static_cast<unsigned long>(off[1]));
+    auto fill = [&](uint32_t i, float r, float gr, float bl) {
+        auto f = std::make_unique<P::Fixed>();
+        std::unique_ptr<P::State> st(new_state(*f));
+        st->ncolor = 1, st->color[0].fmt = PipeFmt::kB5G6R5Unorm, st->color[0].width = st->color[0].tex_width = 640, st->color[0].height = st->color[0].tex_height = 480;
+        st->color[0].tiling = c[i].tiling, st->color[0].pitch = c[i].pitch, st->color[0].mem = {off[i], c[i].bytes};
+        P::Clear cl{};
+        cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks, cl.color[0] = r, cl.color[1] = gr, cl.color[2] = bl, cl.color[3] = 1;
+        return dv->pipe_clear(dv, *st, cl);
+    };
+    const uint16_t console = 0x1234;
+    reinterpret_cast<volatile uint16_t*>(dv->pixels)[5 * 1024 + 7] = console;
+    bool ok = fill(1, 1, 0, 0) && dv->color_show(dv, c[1], true) && fill(0, 0, 0, 1);
+    dv->hw_wait_idle(dv);
+    const uint16_t shown = static_cast<uint16_t>(g_sst.pixel(0, 100, 100)), hidden = static_cast<uint16_t>(g_sst.pixel(1, 100, 100));
+    check(ok && g_sst.front == 1 && d.sst.front == 1 && g_sst.swaps == 1 && shown == 0xf800 && hidden == 0x001f, "%s: front %u, shown %04x, hidden %04x",
+          g_where.c_str(), g_sst.front, shown, hidden);
+    // the console's view reads buffer 0 after the swap, the CPU view of BO 1 the shown buffer
+    check(reinterpret_cast<volatile uint16_t*>(dv->pixels)[100 * 1024 + 100] == 0x001f, "%s: the LFB view after the swap", g_where.c_str());
+    fb::CpuRows v;
+    const P::Rect r{100, 100, 1, 1};
+    ok = dv->color_cpu_begin(dv, c[1], r, true, v);
+    const uint16_t through = ok ? *reinterpret_cast<uint16_t*>(v.at) : 0;
+    if (ok) dv->color_cpu_end(dv, c[1], r, false);
+    check(ok && through == 0xf800 && reinterpret_cast<volatile uint16_t*>(dv->pixels)[100 * 1024 + 100] == 0x001f, "%s: CPU view of the shown BO %04x", g_where.c_str(), through);
+    check(dv->hw_set_scanout(dv, 0, true) && g_sst.front == 0 && g_sst.swaps == 2, "%s: back to the screen", g_where.c_str());
+    dv->hw_bo_unplace(dv, off[1], c[1].bytes);
+    check(dv->hw_bo_place(dv, q3, extra) && extra == V::sst_slot(1), "%s: the buffer given back", g_where.c_str());
+}
+
+// Texture writes of parts of levels at any texel (byte disables) land in every TMU where the spec's level table puts
+// them; the GPU-only heap clears ranges
+void test_cvg_upload() {
+    open_cvg(2);
+    g_where = "Voodoo2 texture writes";
+    fb::FbDev* dv = dev();
+    for (PipeFmt f : {PipeFmt::kB5G6R5Unorm, PipeFmt::kB2G3R3Unorm}) {
+        const uint32_t cpp = P::fmt_info(f).bytes;
+        P::Texture t;
+        t.target = PipeTexTarget::k2D, t.fmt = f, t.width = 64, t.height = 8, t.depth = 1, t.levels = 7, t.driver_layout = true;
+        const uint64_t size = dv->pipe_tex_size(dv, t);
+        t.mem = {V::kSstTexBase + (1u << 20), size};
+        check(size && dv->high_write(dv, t.mem.vram, nullptr, 64u << 10), "%s: size %lu", g_where.c_str(), static_cast<unsigned long>(size));
+        // the GL levels and what the card stores: 64x8 is 8:1, its smaller levels stretched to 8:1
+        uint32_t wrong = 0, writes = 0;
+        for (uint32_t level = 0; level < 7; ++level) {
+            const uint32_t gw = std::max(64u >> level, 1u), gh = std::max(8u >> level, 1u);
+            std::vector<uint8_t> want(size_t{gw} * gh * cpp);
+            for (uint32_t k = 0; k < 6; ++k) {
+                const uint32_t w = 1 + rnd(gw), h = 1 + rnd(gh), x = rnd(gw - w + 1), y = rnd(gh - h + 1);
+                std::vector<uint8_t> px(size_t{w} * h * cpp);
+                for (uint8_t& b : px) b = static_cast<uint8_t>(rnd(256));
+                writes += dv->pipe_tex_write(dv, t, level, 0, x, y, w, h, px.data());
+                for (uint32_t j = 0; j < h; ++j) memcpy(&want[((y + j) * gw + x) * cpp], &px[j * w * cpp], w * cpp);
+            }
+            dv->hw_wait_idle(dv);
+            // the level as stored: 2^l by 2^(l-3)
+            const uint32_t l = 6 - level, sw = 1u << l, sh = 1u << (l > 3 ? l - 3 : 0), rx = sw / gw, ry = sh / gh;
+            for (uint32_t tmu = 0; tmu < 2; ++tmu)
+                for (uint32_t y = 0; y < sh; ++y)
+                    for (uint32_t x = 0; x < sw; ++x) {
+                        const uint32_t base = static_cast<uint32_t>(g_sst.r3d[1 + tmu][0xc3] & 0x7ffff) * 8u;
+                        const uint32_t a = (base + emu::SstCard::level_offset(8 - l, 3, cpp == 1) + (y * sw + x) * cpp) & ((4u << 20) - 1u);
+                        uint32_t got = 0, exp = 0;
+                        for (uint32_t i = 0; i < cpp; ++i) got |= uint32_t{g_sst.tmem[tmu][a + i]} << 8 * i;
+                        memcpy(&exp, &want[((y / ry) * gw + x / rx) * cpp], cpp);
+                        wrong += got != exp;
+                    }
+        }
+        check(writes == 42 && !wrong, "%s: format %u, %u writes, %u texels wrong", g_where.c_str(), static_cast<uint32_t>(f), writes, wrong);
+    }
+    // a heap range cleared, its neighbours kept
+    for (uint32_t tmu = 0; tmu < 2; ++tmu) std::fill(g_sst.tmem[tmu].begin(), g_sst.tmem[tmu].end(), 0x5a);
+    check(dv->high_write(dv, V::kSstTexBase + 0x1f000, nullptr, 0x3000), "%s: heap clear", g_where.c_str());
+    dv->hw_wait_idle(dv);
+    uint32_t bad = 0;
+    for (uint32_t tmu = 0; tmu < 2; ++tmu)
+        for (uint32_t a = 0x1e000; a < 0x23000; ++a) bad += g_sst.tmem[tmu][a] != (a >= 0x1f000 && a < 0x22000 ? 0 : 0x5a);
+    check(!bad && !dv->high_write(dv, V::kSstTexBase, &bad, 4096), "%s: %u bytes of the heap clear wrong", g_where.c_str(), bad);
+}
+
 // A lockup the reset does not repair: no more GPU work, the monitor back to the VGA card
 void test_sst_lost() {
     const SstBoard b{"Voodoo2 locked up", emu::Card::kCvg, emu::SstCard::kIcs, 4, 1, {2, 0}, 800};
@@ -712,6 +887,14 @@ void test_sst() {
     test_sst_lost();
 }
 
+void test_cvg(uint32_t rounds) {
+    test_cvg_buffers(), test_cvg_upload();
+    for (uint32_t tmus = 1; tmus <= 2; ++tmus) {
+        open_cvg(tmus);
+        test_pictures(rounds);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -727,7 +910,7 @@ int main(int argc, char** argv) {
         g_linear = true, test_pictures(rounds / 4 + 1), g_linear = false; // the fallback in linear rows
         if (k == kVsa100) test_upload(), test_levels(), test_render_to_texture(rounds), test_max_lod(); // they draw to ARGB8888
     }
-    test_sst(); // after the others, which keep their random scenes
+    test_sst(), test_cvg(rounds); // after the others, which keep their random scenes
     printf("VOODOO TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

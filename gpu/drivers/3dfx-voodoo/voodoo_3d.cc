@@ -1,5 +1,5 @@
-// 3dfx Voodoo Banshee, Voodoo3 and VSA-100 3D engine: triangles of the shared T&L layer, clears, textures and blits;
-// colour and depth buffers in tiles by default
+// 3dfx Voodoo 3D engine: triangles of the shared T&L layer, clears, textures and blits; on Banshee, Voodoo3 and
+// VSA-100 colour and depth buffers in tiles by default, the fixed buffers of Voodoo Graphics and Voodoo2 in sst_3d.cc
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -15,11 +15,7 @@ namespace fm = gpu::fmath;
 
 namespace {
 
-constexpr uint32_t kFbi = 0, kTmu0 = 1; // shadow index, TMU1 follows TMU0
-constexpr uint32_t kChipOf[3] = {kChipFbi, kChipTmu0, kChipTmu1};
 constexpr uint32_t kMaxWritten = 64;
-// Room for every register of a draw: two dwords each, the fog table and the texel cache flush
-constexpr uint32_t kStateDw = 2 * (25 + 2 * 6 + kFogTableRegs) + 2 * 6 * 2 + 2;
 
 // A surface: pixel (0, 0) and the bytes of a row, in tiles the first page and a multiple of 128
 struct Surf {
@@ -79,31 +75,10 @@ bool depth_fmt(const VoodooDev* d, PipeFmt f) { return zs_fmt(f, is_vsa(d)); }
 
 // Sampled textures: the layout and a format of the TMUs
 bool sampled(const VoodooDev* d, const pipe::Texture& t) {
+    if (is_sst(d)) return sst_sampled(d, t);
     TexLayout l;
     return t.driver_layout && !t.tiling && tex_layout(t, is_vsa(d), l) && t.mem.size >= l.size;
 }
-
-// --- register writes through the shadow of the last values sent ---
-
-struct Regs {
-    VoodooDev* d;
-    uint32_t buf[kStateDw] = {};
-    uint32_t n = 0;
-    void put(uint32_t unit, uint32_t reg, uint32_t v, bool force = false) {
-        uint64_t& valid = d->shadow_valid[unit][reg >> 6];
-        const uint64_t bit = uint64_t{1} << (reg & 63u);
-        if (!force && (valid & bit) && d->shadow[unit][reg] == v) return;
-        valid |= bit, d->shadow[unit][reg] = v;
-        buf[n++] = pkt1(reg, 1, kChipOf[unit]), buf[n++] = v;
-    }
-    void raw(uint32_t a, uint32_t b) { buf[n++] = a, buf[n++] = b; }
-    bool send() {
-        if (!n) return true;
-        if (!ring_begin(d, Engine::k3d, n)) return false;
-        ring_write(d, buf, n);
-        return true;
-    }
-};
 
 // Glide toggles texBaseAddr around a 3D nop, the nop alone does not flush on Banshee, then a 2D nop
 void texel_flush(VoodooDev* d, Regs& r) {
@@ -125,6 +100,7 @@ bool overlaps_written(const VoodooDev* d, uint64_t off, uint64_t size) {
 
 // The idle TMU samples a 1x1 A8 texture of zeros and passes nothing on (Mesa idleTMU)
 TmuRegs idle_tmu(const VoodooDev* d) {
+    if (is_sst(d)) return sst_idle_tmu(d);
     TmuRegs t;
     const uint64_t below = static_cast<uint64_t>(level_offset(0, 0)); // the 1x1 level after the 256x256 one
     t.mode = kTmPersp | kTmClampW | kTexA8 << kTmFmtShift | tex_combine(kCuZero, kCuZero);
@@ -133,31 +109,46 @@ TmuRegs idle_tmu(const VoodooDev* d) {
     return t;
 }
 
+// Colour and aux buffers of Banshee, Voodoo3 and VSA-100: anywhere in video memory, in tiles or linear rows
+bool targets(VoodooDev* d, const pipe::State& st, Draw3d& p, DrawTargets& t, bool& failed) {
+    const FbDev* dev = &d->base;
+    Surf cs, zs;
+    t.color = st.ncolor && st.color[0].valid(), t.z = st.zs.valid();
+    if (t.color && (!render_fmt(d, st.color[0].fmt) || !target_of(d, st.color[0], cs))) return pipe_decline(*dev, "draw: colour target", st.color[0].width);
+    if (t.z && (!depth_fmt(d, st.zs.fmt) || !target_of(d, st.zs, zs))) return pipe_decline(*dev, "draw: depth target", st.zs.width);
+    if (!t.color && !t.z) return pipe_decline(*dev, "draw: no target");
+    failed = false;
+    if (t.color && t.z && zs.cpp != cs.cpp) { // the aux buffer has the pixel size of the colour buffer
+        note(dev, "depth buffer of another size than the colour buffer");
+        t.z = false;
+    }
+    const Surf& main = t.color ? cs : zs;
+    t.w = main.width, t.h = main.height, t.cpp = main.cpp, t.zcpp = zs.cpp;
+    if (t.color && t.z) t.w = t.w < zs.width ? t.w : zs.width, t.h = t.h < zs.height ? t.h : zs.height;
+    p.col_addr = static_cast<uint32_t>(main.off), p.col_stride = main.reg_stride();
+    p.aux_addr = static_cast<uint32_t>(t.z ? zs.off : main.off), p.aux_stride = t.z ? zs.reg_stride() : main.reg_stride();
+    if (t.color) p.target_off = cs.off, p.target_bytes = cs.bytes();
+    if (t.z) p.aux_off = zs.off, p.aux_bytes = zs.bytes();
+    return true;
+}
+
+// The registers of a texture binding: address and sampling
+bool tex_regs(VoodooDev* d, const pipe::TexBinding& b, uint32_t tc, uint32_t tca, TmuRegs& r) {
+    if (is_sst(d)) return sst_tex_regs(d, b, tc, tca, r);
+    return b.tex.mem.vram + b.tex.mem.size <= d->base.vram_bytes && tmu_regs(&d->base, b, b.tex.mem.vram, is_vsa(d), tc, tca, r);
+}
+
 bool prepare_uncached(VoodooDev* d, const pipe::State& st, bool fill, Draw3d& p, bool& failed) {
     const FbDev* dev = &d->base;
     const bool vsa = is_vsa(d);
     p = Draw3d{};
     failed = true;
-    Surf cs, zs;
-    bool has_color = st.ncolor && st.color[0].valid(), has_z = st.zs.valid();
-    if (has_color && (!render_fmt(d, st.color[0].fmt) || !target_of(d, st.color[0], cs))) return pipe_decline(*dev, "draw: colour target", st.color[0].width);
-    if (has_z && (!depth_fmt(d, st.zs.fmt) || !target_of(d, st.zs, zs))) return pipe_decline(*dev, "draw: depth target", st.zs.width);
-    if (!has_color && !has_z) return pipe_decline(*dev, "draw: no target");
-    failed = false;
-    if (has_color && has_z && zs.cpp != cs.cpp) { // the aux buffer has the pixel size of the colour buffer
-        note(dev, "depth buffer of another size than the colour buffer");
-        has_z = false;
-    }
-    const Surf& main = has_color ? cs : zs;
-    uint32_t w = main.width, h = main.height;
-    if (has_color && has_z) w = w < zs.width ? w : zs.width, h = h < zs.height ? h : zs.height;
+    DrawTargets tg;
+    if (!(is_sst(d) ? sst_targets(d, st, p, tg, failed) : targets(d, st, p, tg, failed))) return false;
+    const bool has_color = tg.color, has_z = tg.z;
     pipe::Rect r;
-    if (!clip_rect(st, w, h, r)) return false;
+    if (!clip_rect(st, tg.w, tg.h, r)) return false;
     p.clip_lr = r.x << 16 | (r.x + r.w), p.clip_bt = r.y << 16 | (r.y + r.h);
-    p.col_addr = static_cast<uint32_t>(main.off), p.col_stride = main.reg_stride();
-    p.aux_addr = static_cast<uint32_t>(has_z ? zs.off : main.off), p.aux_stride = has_z ? zs.reg_stride() : main.reg_stride();
-    if (has_color) p.target_off = cs.off, p.target_bytes = cs.bytes();
-    if (has_z) p.aux_off = zs.off, p.aux_bytes = zs.bytes();
 
     uint32_t units = tnl::tex_units(st);
     for (uint32_t n = units; n; n &= n - 1) {
@@ -172,16 +163,13 @@ bool prepare_uncached(VoodooDev* d, const pipe::State& st, bool fill, Draw3d& p,
     }
     const Combine c = combine(dev, *st.ff, units, d->tmus);
     p.color_path = color_path(c), p.color1 = c.color1;
-    const uint64_t vram_end = d->base.vram_bytes;
     for (uint32_t i = 0; i < 2; ++i) {
         p.unit[i] = c.unit[i];
         if (c.unit[i] < 0 || i >= d->tmus) {
             p.tmu[i] = idle_tmu(d);
             continue;
         }
-        const pipe::TexBinding& b = st.tex[1][c.unit[i]];
-        if (b.tex.mem.vram + b.tex.mem.size > vram_end || !tmu_regs(dev, b, b.tex.mem.vram, vsa, c.tc[i], c.tca[i], p.tmu[i]))
-            return failed = true, pipe_decline(*dev, "draw: texture address", c.unit[i]);
+        if (!tex_regs(d, st.tex[1][c.unit[i]], c.tc[i], c.tca[i], p.tmu[i])) return failed = true, pipe_decline(*dev, "draw: texture address", c.unit[i]);
     }
     p.setup = kSetupRgb | kSetupA | kSetupZ | kSetupWfbi;
     p.vdw = 5;
@@ -194,17 +182,17 @@ bool prepare_uncached(VoodooDev* d, const pipe::State& st, bool fill, Draw3d& p,
         const float fc[4] = {st.ff->fog_color[0], st.ff->fog_color[1], st.ff->fog_color[2], 0.0f};
         p.fog = true, p.fog_mode = kFogEnable | kFogZones, p.fog_color = fixed::pack_constant(fc) & 0xffffffu;
     }
-    const bool cpp4 = main.cpp == 4;
+    const bool cpp4 = tg.cpp == 4;
     uint32_t eq = 0;
     p.alpha_mode = alpha_mode(dev, st, vsa, has_color && cpp4, eq);
     p.fog_mode |= eq;
 
     // fbzMode: depth, stencil, write masks and stipple (Mesa tdfxUpdateFbzMode)
-    p.fbz_mode = kFbzClip;
+    p.fbz_mode = kFbzClip | tg.fbz;
     const uint32_t cm = has_color ? st.blend[0].color_mask & (cpp4 ? 15u : 7u) : 0u;
     if (cm) p.fbz_mode |= kFbzRgbMask;
     if (cm && cm != (cpp4 ? 15u : 7u) && !vsa) note(dev, "colour mask of single channels");
-    const bool stencil = has_z && vsa && zs.cpp == 4 && st.ds.stencil;
+    const bool stencil = has_z && vsa && tg.zcpp == 4 && st.ds.stencil;
     if (has_z && st.ds.depth_test) {
         p.fbz_mode |= kFbzDepth | static_cast<uint32_t>(st.ds.depth_func) << kFbzDepthShift;
         if (st.ds.depth_write) p.fbz_mode |= kFbzAuxMask;
@@ -222,7 +210,7 @@ bool prepare_uncached(VoodooDev* d, const pipe::State& st, bool fill, Draw3d& p,
         p.stencil_op = stencil_op(f.fail) | stencil_op(f.zfail) << kStencilZFailShift | stencil_op(f.zpass) << kStencilZPassShift;
     }
     if (fill && (st.rs.flags & abi::kPipeRsPolyStipple)) {
-        if (!stipple_pattern(st, h, p.stipple)) note(dev, "polygon stipple beyond 8x4 pixels");
+        if (!stipple_pattern(st, tg.h, p.stipple)) note(dev, "polygon stipple beyond 8x4 pixels");
         p.fbz_mode |= kFbzStipple | kFbzStipplePattern;
     }
     if (vsa) {
@@ -230,7 +218,7 @@ bool prepare_uncached(VoodooDev* d, const pipe::State& st, bool fill, Draw3d& p,
         for (uint32_t i = 0; i < 4; ++i)
             if (st.blend[0].color_mask >> i & 1u) p.render_mode |= kRmMaskR << i;
     }
-    p.zscale = has_z && zs.cpp == 4 ? 16777215.0f : 65535.0f;
+    p.zscale = has_z && tg.zcpp == 4 ? 16777215.0f : 65535.0f;
     return true;
 }
 
@@ -257,10 +245,12 @@ bool emit_draw(VoodooDev* d, const pipe::State& st, const Draw3d& p) {
     r.put(kFbi, kColor0, 0);
     r.put(kFbi, kColor1, p.color1);
     r.put(kFbi, kZaColor, 0);
-    r.put(kFbi, kColBufferAddr, p.col_addr);
-    r.put(kFbi, kColBufferStride, p.col_stride);
-    r.put(kFbi, kAuxBufferAddr, p.aux_addr);
-    r.put(kFbi, kAuxBufferStride, p.aux_stride);
+    if (!is_sst(d)) { // the fixed buffers of Voodoo Graphics and Voodoo2: the draw buffer of fbzMode
+        r.put(kFbi, kColBufferAddr, p.col_addr);
+        r.put(kFbi, kColBufferStride, p.col_stride);
+        r.put(kFbi, kAuxBufferAddr, p.aux_addr);
+        r.put(kFbi, kAuxBufferStride, p.aux_stride);
+    }
     if (p.fbz_mode & kFbzStipple) r.put(kFbi, kStipple, p.stipple);
     if (p.fog) {
         r.put(kFbi, kFogColor, p.fog_color);
@@ -276,7 +266,7 @@ bool emit_draw(VoodooDev* d, const pipe::State& st, const Draw3d& p) {
         r.put(kFbi, kClipTopBottom1, 0);
         r.put(kFbi, kCombineMode, 0); // a Glide program may leave the extended combine on (Mesa writes it too)
     }
-    bool flush = d->tex_dirty;
+    bool flush = d->tex_dirty && !is_sst(d); // the TMUs of Voodoo Graphics and Voodoo2 take texels through the FIFO
     for (uint32_t i = 0; i < d->tmus; ++i) {
         const TmuRegs& t = p.tmu[i];
         r.put(kTmu0 + i, kTextureMode, t.mode);
@@ -284,7 +274,7 @@ bool emit_draw(VoodooDev* d, const pipe::State& st, const Draw3d& p) {
         r.put(kTmu0 + i, kTDetail, 0);
         r.put(kTmu0 + i, kTexBaseAddr, t.base);
         if (vsa) r.put(kTmu0 + i, kCombineMode, 0);
-        if (p.unit[i] >= 0) {
+        if (p.unit[i] >= 0 && !is_sst(d)) {
             const pipe::Texture& tex = st.tex[1][p.unit[i]].tex;
             flush |= overlaps_written(d, tex.mem.vram, tex.mem.size);
         }
@@ -350,9 +340,6 @@ void fswap(float& a, float& b) {
     a = b, b = t;
 }
 
-// A 16-bit value as the 565 colour whose truncation from 8 bits keeps every bit
-uint32_t expand565(uint32_t v) { return ((v >> 11) & 31u) << 19 | ((v >> 5) & 63u) << 10 | (v & 31u) << 3; }
-
 } // namespace
 
 void note_written(VoodooDev* d, uint64_t off, uint64_t bytes) {
@@ -397,7 +384,7 @@ bool vd_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
         ring_write(d, buf.data(), ndw);
     }
     if (clamps) note(self, "colour sum beyond full intensity");
-    note_written(d, p.target_off, p.target_bytes);
+    if (!is_sst(d)) note_written(d, p.target_off, p.target_bytes);
     return true;
 }
 
@@ -589,7 +576,7 @@ void vd_pipe_caps(FbDev* self, abi::PipeCaps& c) {
                   bit(PipeBlendFactor::kOneMinusDstAlpha) | (vsa ? bit(PipeBlendFactor::kDstColor) | bit(PipeBlendFactor::kOneMinusDstColor) : 0u);
     c.blend_eqs = bit(PipeBlendEq::kAdd) | (vsa ? bit(PipeBlendEq::kSubtract) | bit(PipeBlendEq::kReverseSubtract) : 0u);
     c.stencil_ops = vsa ? 0xffu : 0u;
-    c.tex_wraps = bit(abi::PipeWrap::kRepeat) | bit(abi::PipeWrap::kClampToEdge) | bit(abi::PipeWrap::kClamp) | bit(abi::PipeWrap::kMirroredRepeat);
+    c.tex_wraps = bit(abi::PipeWrap::kRepeat) | bit(abi::PipeWrap::kClampToEdge) | bit(abi::PipeWrap::kClamp) | (is_sst(d) ? 0u : bit(abi::PipeWrap::kMirroredRepeat));
     c.fixed_flags = vsa ? abi::kPipeFixedColorMask : 0u;
     c.target_align = 16; // colBufferStride
 }
@@ -654,7 +641,8 @@ void init_pipe(VoodooDev* d) {
     b.pipe_tex_size = vd_pipe_tex_size, b.pipe_tex_write = vd_pipe_tex_write, b.pipe_tex_read = vd_pipe_tex_read;
     b.pipe_clear = vd_pipe_clear, b.pipe_blit = vd_pipe_blit, b.draw_tris = vd_draw_tris;
     b.fixed_exact = vd_fixed_exact, b.fixed_batch_exact = vd_fixed_batch_exact, b.cpu_tex_view = vd_cpu_tex_view;
-    init_tiles(d);
+    if (is_sst(d)) sst_init_pipe(d);
+    else init_tiles(d);
     // vertices are 12.4 fixed point: within -2048 and 2048 with a margin for the setup rounding
     b.tnl_coord_min = -2047.0f, b.tnl_coord_max = 2047.0f;
 }

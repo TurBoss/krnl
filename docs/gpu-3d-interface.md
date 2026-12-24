@@ -571,6 +571,7 @@ random scenes through `gpusrv::pipe_fixed_tris`, as gpu-srv does, and count the 
 | s3-savage | tiled | tiled (`pipe_tex_read`) | DRI1 tiles and DXT blocks as `texel` | both |
 | s3-virge | linear | linear | rows of the level squares | both; the query leaves the padding alone |
 | 3dfx-voodoo | tiled | tiled (`pipe_tex_read`) | rows, levels stretched to 8:1 as `texel` | both |
+| 3dfx-voodoo Voodoo2 | the buffers of the mode, through the LFB (`color_cpu_begin`) | Z16 of aux through the LFB (`pipe_tex_read`) | TMU memory without CPU reads: textured draws keep the closest mode | both |
 | nv-nv1 | canvas | none | rows | both; the query writes no registers |
 | sis-315 | linear | Z24S8 as E7M17 words in place (`DepthCodec`), Z16 linear | rows | both |
 | sgi-vpro | linear (host copy, written back before) | EyeZ24 and the stencil plane of the host copy, rows from the bottom, as words (`pipe_zs_words`) | host rows, BC1 - BC3 in rows of blocks | `fixed_exact` |
@@ -603,7 +604,9 @@ Closest modes a driver keeps on common paths also with `fixed_sw` on, where a so
 - s3-virge: nearest filters between levels instead of linear ones, border clamps for the other clamp modes and one
   wrap mode for s and t; ViRGE games use them on nearly every textured draw.
 - 3dfx-voodoo: trilinear filters (one pass on one TMU), one filter for both directions with mipmaps, GL_CLAMP with
-  linear filters: Glide games draw these on most textured triangles.
+  linear filters: Glide games draw these on most textured triangles. The Voodoo2 also draws mirrored repeat as
+  repeat (its tLOD has no mirror bits). Software cannot read its texture memory, so its textured closest modes stay
+  in hardware with `fixed_sw` on.
 - nv-nv1: painter's order instead of a depth buffer, the NV1 has none; every draw with depth would go to the CPU.
 - sis-315: GL_CLAMP with linear filters.
 
@@ -702,7 +705,7 @@ are needed for geometry caching.
 | Drivers | Change |
 |---|---|
 | matrox-mga, ati-radeon, intel-i915 | old hooks become the one draw function |
-| 3dfx-voodoo | new, the one draw function only: Banshee and Voodoo3 at 16 bpp, VSA-100 at 16 and 32 bpp; colour (`color_layout`) and depth (`pipe_zs_size`, depth textures) in tiles, depth on an odd page, `set tile_zs 0` for linear depth |
+| 3dfx-voodoo | new, the one draw function only: Banshee and Voodoo3 at 16 bpp, VSA-100 at 16 and 32 bpp; colour (`color_layout`) and depth (`pipe_zs_size`, depth textures) in tiles, depth on an odd page, `set tile_zs 0` for linear depth. Voodoo2 at 16 bpp through its command FIFO: the two colour buffers and aux of the mode are the only render targets, placed BOs (`hw_bo_place`), shown by swapbufferCMD; textures in the high heap of TMU memory, copied to every TMU; no stencil |
 | amd-r300, amd-r600, intel-i965 | old hooks are replaced by the pipe |
 | nv-tesla, nv-fermi, amd-gcn, virtio-gpu | old hooks are removed, they have the pipe |
 | [amd-rdna](amd-rdna.md#continuing-the-driver) | Navi 23 uses the host-addressed pipe with native compute and selected graphics draws |
@@ -1107,7 +1110,9 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 - `gpu/drivers/3dfx-voodoo/test/run_voodoo.sh`: the same for Banshee, Voodoo3 and VSA-100. The model reads the command
   FIFO from video memory and reports stale texel cache data, unset VSA-100 combine modes and vertices beyond 12.4. It
   addresses colour, aux, 2D and desktop surfaces in tiled space as the spec describes it (17.3), and fails tiled bases
-  off a page.
+  off a page. Voodoo Graphics and Voodoo2 have a model of their own from the Voodoo2 spec: init registers, PLLs,
+  DACs, the command FIFO with packet 3 setup, the LFB by lfbMode buffer roles, texture port writes (8-bit sequential,
+  byte disables) at the spec's level offsets, and swaps.
 - `gpu/drivers/number9-i128/test/run_i128.sh`: the same for the Revolution IV. The model runs the display lists and reports
   lists that end in a triangle, CPU access to video memory while a list runs, texels that TEX_INV did not fetch, and
   2D commands with the blender on; mode set, PLL and DDC with an EDID on the model's lines.

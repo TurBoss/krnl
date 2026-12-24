@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Both are add-on cards behind the VGA card: a relay passes the VGA output through until the Voodoo drives the
-// monitor. The screen is the front role of the mode's colour buffers, read and written through the linear frame
-// buffer in BAR0 with rows of 2048 bytes. gpu-srv drives one display, so the card is taken only with voodoo=1.
+// monitor. The screen is colour buffer 0 of the mode, read and written through the linear frame buffer in BAR0 with
+// rows of 2048 bytes. gpu-srv drives one display, so the card is taken only with voodoo=1.
 
 #include "common/cmdline.h"
 #include "drivers/3dfx-voodoo/voodoo_internal.h"
@@ -55,6 +55,7 @@ bool set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
     d->base.width = width, d->base.height = height, d->base.pitch = kSstLfbStride;
     (void)self->set_depth(16);
     d->base.fb_bytes = d->base.vram_bytes = size_t{kSstLfbStride} * height;
+    if (d->base.hw_3d_accel) d->base.vram_bytes = sst_slot(3); // the buffers as BOs (sst_3d.cc)
     return true;
 }
 
@@ -105,6 +106,7 @@ FbDev* sst_open(VoodooDev& d) {
         d.base.hw_wait_idle = vd_wait_idle, d.base.hw_flush = vd_flush, d.base.hw_fence = vd_fence, d.base.hw_fence_passed = vd_fence_passed;
         d.base.hw_work = vd_work;
         d.base.hw_fill_rect = sst_fill, d.base.hw_blit_2d = sst_blit, d.base.hw_fill_area = sst_fill_area, d.base.hw_copy_area = sst_copy_area;
+        init_pipe(&d);
     }
     if (d.ring)
         usr::KlogLine(*d.ring).s("[3dfx] ").s(d.base.name).s(", ").u(d.sst.fb_size >> 10).s(" KiB frame buffer, ").u(d.tmus).s(d.tmus > 1 ? " TMUs of " : " TMU of ")

@@ -727,17 +727,26 @@ void sst_relay(VoodooDev* d, bool voodoo) {
 }
 
 // The lfbMode of CPU access; through the command FIFO when it runs
-void sst_lfb_mode(VoodooDev* d, uint32_t mode) {
+void sst_lfb_mode(VoodooDev* d, uint32_t mode, bool wait) {
     if (d->sst.lfbmode == mode) return;
     if (d->fifo_installed) { // direct writes are dropped then (spec 11.2)
         const uint32_t c[2] = {pkt1(kSstLfbMode / 4u, 1, kChipFbi), mode};
         if (!ring_begin(d, Engine::k2d, 2)) return;
         ring_write(d, c, 2);
-        vd_wait_idle(&d->base);
+        if (wait) vd_wait_idle(&d->base);
     } else {
         W(d, kSstLfbMode, mode);
     }
     d->sst.lfbmode = mode;
+}
+
+// lfbMode and fbzMode name buffers by role, which swapbufferCMD exchanges; the aux buffer keeps its own
+uint32_t sst_role(const VoodooDev* d, uint32_t buf) { return buf == 2 ? kSstBufAux : buf == d->sst.front ? kSstBufFront : kSstBufBack; }
+
+// The CPU reads and writes colour buffer buf through the LFB
+void sst_lfb_view(VoodooDev* d, uint32_t buf, bool wait) {
+    const uint32_t r = sst_role(d, buf);
+    sst_lfb_mode(d, kSstLfb565 | r << kSstLfbWrBufShift | r << kSstLfbRdBufShift, wait);
 }
 
 // A mode with the engine stopped: the register init of Glide, then sst1InitVideoBuffers. nullptr blanks and hands the
