@@ -38,7 +38,7 @@ constexpr uint32_t kIdOverhead = 62u; // bytes of ID field, gaps and marks aroun
 constexpr uint8_t  kNoCyl = 0xFFu;
 constexpr uint32_t kByteMs = 250u, kResetMs = 50u, kSeekMs = 3000u, kXferMs = 3000u;
 constexpr uint32_t kSpinUpMs = 400u;
-constexpr uint64_t kIdleUs = 3000000u, kPollUs = 2000000u;
+constexpr uint64_t kIdleUs = 3000000u;
 constexpr uint32_t kHeadUnloadMs = 240u, kHeadLoadMs = 20u; // at any data rate, as the firmware of the MAGIC Station II
 
 struct Floppy {
@@ -54,7 +54,8 @@ struct Floppy {
     bool     spin_due = false;
     bool     changed = false;    // the disk was taken out
     bool     unreadable = false; // the disk in the drive has no format that the driver reads
-    uint64_t last_use = 0, retry_at = 0;
+    bool     look = true;        // the empty drive is asked for a disk: at the start, at an open, after a change
+    uint64_t last_use = 0;
 };
 
 inline Floppy& of(BlkDev* dev) { return *reinterpret_cast<Floppy*>(dev); }
@@ -404,11 +405,11 @@ bool floppy_media_ready(BlkDev* self, abi::IoRing& ring, bool online) {
         }
         if (!f.changed) return true;
         motor(f, false);
-        f.retry_at = 0;
+        f.look = true;
         return false;
     }
-    if (now < f.retry_at) return false;
-    f.retry_at = now + kPollUs;
+    if (!f.look) return false;
+    f.look = false;
     motor(f, true);
     bool present = !(rd(f, kRegDir) & kDirChanged);
     if (!present) {
@@ -430,6 +431,8 @@ bool floppy_media_ready(BlkDev* self, abi::IoRing& ring, bool online) {
     motor(f, false);
     return false;
 }
+
+void floppy_media_look(BlkDev* self, abi::IoRing&) { of(self).look = true; }
 
 void floppy_release(BlkDev* self, abi::IoRing& ring) {
     Floppy& f = of(self);
@@ -457,6 +460,7 @@ BlkDev* attach_floppy(abi::IoRing& ring, FdcBus* bus, uint8_t drive) {
     f->base.read_sector = floppy_read;
     f->base.media_changed = floppy_media_changed;
     f->base.media_ready = floppy_media_ready;
+    f->base.media_look = floppy_media_look;
     f->base.release = floppy_release;
     // without DMA the controller interrupts for every byte of the data phase
     if (bus->dma_bytes) f->base.irq.claim(ring, bus->irq);

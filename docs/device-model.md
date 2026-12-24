@@ -173,7 +173,11 @@ changed is held back: `blk-srv` retires the old disk, takes up the one that is i
 client asks again and opens the new disk.
 
 A removable drive keeps its name while it is empty, as its number stays reserved (SATA sockets that were empty at boot have none yet):
-`blk-srv` serves `/dev/blk1` itself then and answers an open with `kErrNoMedium`, which is `ENOMEDIUM`, "No medium found". No server writes to fixed raw sectors of a disk: file systems are found
+`blk-srv` serves `/dev/blk1` itself then and answers an open with `kErrNoMedium`, which is `ENOMEDIUM`, "No medium found". This holds
+for floppy drives and for optical drives (SCSI and ATAPI), which are found at the start without a disc, too. Such a drive is not asked by
+the clock: an open asks it (`media_look` of the driver), takes up the disk that is in and then opens that one; a command that finds its
+medium gone retires the disk. `optical <n> load` and `eject` in `/dev/blk0.ctl` reach a drive without a disc as well. An adapter still
+has one unit: an empty optical drive is taken only if no other unit of it is ready. No server writes to fixed raw sectors of a disk: file systems are found
 through the partition table and mounted only on request ([mounting.md](mounting.md)), so disks of other systems keep their data.
 
 `ext2-srv` mounts an ext2, ext3 or ext4 volume without writing to it. It stays read only, with the reason in the kernel log ("[ext2]

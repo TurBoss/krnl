@@ -193,9 +193,13 @@ struct Slot {
 };
 usr::Vec<Slot> g_slots; // persistent controllers, including empty sockets
 OpenTable g_opens;
-// Opens that found their disk changed: answered kErrAgain once the slot has taken up the disk that is in now,
-// so that the client asks again and opens that one.
-usr::Vec<uint32_t> g_reopen;
+// Opens that found their disk changed, or a drive empty that is only asked now: answered once the slot has
+// taken up the disk that is in, with kErrAgain so that the client asks again and opens that one.
+struct Reopen {
+    uint32_t req_id;
+    uint32_t number; // of the disk, to tell whether one is in then
+};
+usr::Vec<Reopen> g_reopen;
 constexpr int32_t kReplyLater = INT32_MIN;
 usr::BlockLruCache g_cache; // of all disks
 uint32_t g_dma_multi = 0;
@@ -673,8 +677,8 @@ void register_device(blk::BlkDev* dev) {
             return;
         }
         if (!dev->media_ready(dev, g_ring, false)) {
-            // Do not leave gaps for unused SATA sockets at boot.
-            if (dev->pci_bdf != blk::kNoPci) g_slots[g_slots.size() - 1].number = kUnnumbered;
+            // Do not leave gaps for unused SATA sockets at boot. An optical drive is there, only its disc is not.
+            if (dev->pci_bdf != blk::kNoPci && !dev->optical_cmd) g_slots[g_slots.size() - 1].number = kUnnumbered;
             serve_empty(g_slots[g_slots.size() - 1], true);
             return;
         }
@@ -741,6 +745,15 @@ bool update_disks(bool scan) {
         Disk* d = g_disks[i];
         if (d->dev && d->dev->usb_id && !blk::usb_disk_present(d->dev)) remove_disk(d), i = 0;
         else ++i;
+    }
+    // An unplugged drive takes its slot along; its disk went above.
+    for (size_t i = 0; i < g_slots.size();) {
+        blk::BlkDev* dev = g_slots[i].dev;
+        if (!dev->usb_id || blk::usb_disk_present(dev)) { ++i; continue; }
+        serve_empty(g_slots[i], false);
+        g_slots[i] = g_slots[g_slots.size() - 1];
+        g_slots.pop();
+        if (dev->release) dev->release(dev, g_ring);
     }
     const bool added = devs.size() > known;
     for (size_t i = known; i < devs.size(); ++i) register_device(devs[i]);
@@ -981,11 +994,14 @@ int32_t write_ctl(const abi::IpcMsg& msg) {
         size_t clen = msg.len - i;
         while (clen > 0 && (text[i + clen - 1u] == '\n' || text[i + clen - 1u] == '\r' || text[i + clen - 1u] == '\0')) --clen;
         const Disk* d = find_disk(number);
-        if (!d || !d->dev || !d->dev->optical_cmd) return abi::kErrNoEnt;
-        (void)flush_disk(*d);
+        blk::BlkDev* dev = d ? d->dev : nullptr;
+        // A drive without a disc takes commands, too: to load its tray
+        for (const Slot& slot : g_slots) if (!d && slot.number == number) dev = slot.dev;
+        if (!dev || !dev->optical_cmd) return abi::kErrNoEnt;
+        if (d) (void)flush_disk(*d);
         g_optical_reply[0] = '\0';
         size_t rlen = 0;
-        const bool ok = d->dev->optical_cmd(d->dev, g_ring, text + i, clen, g_optical_reply, sizeof(g_optical_reply), &rlen);
+        const bool ok = dev->optical_cmd(dev, g_ring, text + i, clen, g_optical_reply, sizeof(g_optical_reply), &rlen);
         return ok ? len : static_cast<int32_t>(abi::kErrIo);
     }
     if (text && msg.len > 5u && __builtin_memcmp(text, "trim ", 5u) == 0) {
@@ -1075,7 +1091,13 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
     const auto op = static_cast<abi::OpCode>(msg.op);
     const bool read = op == abi::OpCode::kRead, write = op == abi::OpCode::kWrite, close = op == abi::OpCode::kClose;
     if (ep == ep_ctl) return read ? read_ctl(msg) : write ? write_ctl(msg) : close ? abi::kErrOk : abi::kErrInval;
-    for (const Slot& slot : g_slots) if (ep == slot.ep_empty) return close ? abi::kErrOk : static_cast<int32_t>(abi::kErrNoMedium);
+    for (const Slot& slot : g_slots) {
+        if (ep != slot.ep_empty) continue;
+        if (close) return abi::kErrOk;
+        if (op != abi::OpCode::kOpen || !slot.dev->media_look) return abi::kErrNoMedium;
+        slot.dev->media_look(slot.dev, g_ring);
+        return g_reopen.push(Reopen{msg.req_id, slot.number}) ? kReplyLater : static_cast<int32_t>(abi::kErrNoMedium);
+    }
     for (const Disk* d : g_disks) {
         if (ep == d->ep_parts) return read ? read_parts(*d, msg) : close ? abi::kErrOk : abi::kErrInval;
         if (ep == d->ep_cdda && d->dev && d->dev->read_cdda) {
@@ -1100,8 +1122,9 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
             count = d->parts[i].count;
         }
         if (!found) continue;
+        if (op == abi::OpCode::kOpen && d->dev && d->dev->media_look) d->dev->media_look(d->dev, g_ring);
         if (!close && d->dev && d->dev->media_changed && d->dev->media_changed(d->dev)) {
-            if (op != abi::OpCode::kOpen || !d->dev->media_ready || !g_reopen.push(msg.req_id)) return abi::kErrIo;
+            if (op != abi::OpCode::kOpen || !d->dev->media_ready || !g_reopen.push(Reopen{msg.req_id, d->number})) return abi::kErrIo;
             return kReplyLater;
         }
         if (first >= capacity || count > capacity - first) return abi::kErrInval;
@@ -1237,8 +1260,8 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
                 if (!g_reopen.empty()) poll_slots(); // the first look retires the old disk, the second finds the new one
                 while (!g_reopen.empty()) {
                     if (nreplies == kMaxIpcBatch) flush_pending_replies();
-                    reply_ids[nreplies] = g_reopen.back();
-                    reply_stats[nreplies++] = static_cast<uint32_t>(abi::kErrAgain);
+                    reply_ids[nreplies] = g_reopen.back().req_id;
+                    reply_stats[nreplies++] = static_cast<uint32_t>(find_disk(g_reopen.back().number) ? abi::kErrAgain : abi::kErrNoMedium);
                     g_reopen.pop();
                 }
                 flush_pending_replies();

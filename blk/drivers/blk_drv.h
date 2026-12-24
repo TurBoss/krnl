@@ -88,6 +88,8 @@ struct BlkDev {
     // A removable slot outlives its disk. When offline, initialize fresh
     // media before returning true. When online, false retires this disk.
     bool (*media_ready)(BlkDev* self, abi::IoRing& ring, bool online) = nullptr;
+    // Optional, for a drive that is not asked by the clock: asks it at an open, media_ready then tells what it said.
+    void (*media_look)(BlkDev* self, abi::IoRing& ring) = nullptr;
     // Stops the controller and frees the instance with its memory. Without it the disk stays attached.
     void (*release)(BlkDev* self, abi::IoRing& ring) = nullptr;
 };

@@ -21,12 +21,17 @@ struct ScsiDiskDev {
     bool     is_optical = false;
     mmc::DiscInfo disc{};
     uint64_t sectors = 0;       // capacity in native block_size sectors
+    bool     loaded = false;    // the values of the medium are those of the one that is in
+    bool     changed = false;   // the disk that blk-srv has is not in the drive any more
+    bool     reloaded = false;  // a look has taken up the next medium already
+    bool     odd_medium = false;
     usr::Vec<ScsiCmd> cmds{};   // one per command of the queue
 };
 
 constexpr uint8_t kSenseNotReady = 0x02u, kSenseIllegalRequest = 0x05u;
 constexpr uint8_t kAscNotReady   = 0x04u;
 constexpr uint8_t kAscNoMedium   = 0x3Au;
+constexpr uint8_t kAscNewMedium  = 0x28u;
 
 struct Sense {
     uint8_t key, asc, ascq;
@@ -64,27 +69,37 @@ ScsiCmd make_rw(bool is_write, uint64_t lba, uint32_t count, void* buf, uint32_t
     return make_cmd(cdb, large ? 16u : 10u, is_write ? ScsiDir::kOut : ScsiDir::kIn, buf, count * block_size);
 }
 
+bool exec_once(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun, ScsiCmd& c) {
+    c.status = 0xFFu;
+    c.moved = 0u;
+    __builtin_memset(c.sense, 0, sizeof(c.sense));
+    if (hba->exec_queue) {
+        hba->exec_queue(hba, ring, target, lun, &c, 1u);
+        return c.status == kScsiStatusGood;
+    }
+    if (hba->exec_cdb(hba, ring, target, lun, c.cdb, c.cdb_len, c.dir, c.buf, c.len, &c.status) &&
+        c.status == kScsiStatusGood) {
+        c.moved = c.len;
+        return true;
+    }
+    if (c.status != kScsiStatusCheckCondition) return false;
+    uint8_t sense_cdb[6] = {kScsiOpRequestSense, 0u, 0u, 0u, 18u, 0u};
+    uint8_t st2 = 0xFFu;
+    (void)hba->exec_cdb(hba, ring, target, lun, sense_cdb, 6u, ScsiDir::kIn, c.sense, 18u, &st2);
+    return false;
+}
+
+bool medium_gone(const uint8_t* sense) {
+    const Sense s = parse_sense(sense);
+    return s.asc == kAscNoMedium || s.asc == kAscNewMedium;
+}
+
 // Runs a command, again after a check condition (a reset or a new medium) or when a reset has aborted it.
-bool scsi_exec(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun, ScsiCmd& c) {
+bool scsi_exec(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun, ScsiCmd& c, bool* changed = nullptr) {
     for (int tries = 0; tries < 3; ++tries) {
-        c.status = 0xFFu;
-        c.moved = 0u;
-        __builtin_memset(c.sense, 0, sizeof(c.sense));
-        if (hba->exec_queue) {
-            hba->exec_queue(hba, ring, target, lun, &c, 1u);
-            if (c.status == kScsiStatusGood) return true;
-            if (c.status != kScsiStatusCheckCondition && c.status != kScsiStatusTaskAborted) return false;
-            continue;
-        }
-        if (hba->exec_cdb(hba, ring, target, lun, c.cdb, c.cdb_len, c.dir, c.buf, c.len, &c.status) &&
-            c.status == kScsiStatusGood) {
-            c.moved = c.len;
-            return true;
-        }
-        if (c.status != kScsiStatusCheckCondition) return false;
-        uint8_t sense_cdb[6] = {kScsiOpRequestSense, 0u, 0u, 0u, 18u, 0u};
-        uint8_t st2 = 0xFFu;
-        (void)hba->exec_cdb(hba, ring, target, lun, sense_cdb, 6u, ScsiDir::kIn, c.sense, 18u, &st2);
+        if (exec_once(hba, ring, target, lun, c)) return true;
+        if (changed && c.status == kScsiStatusCheckCondition && medium_gone(c.sense)) *changed = true;
+        if (c.status != kScsiStatusCheckCondition && !(hba->exec_queue && c.status == kScsiStatusTaskAborted)) return false;
     }
     return false;
 }
@@ -106,7 +121,7 @@ bool scsi_rw(ScsiDiskDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, 
         for (uint32_t off = 0; off < total;) {
             const uint32_t chunk = total - off < max_chunk ? total - off : max_chunk;
             ScsiCmd c = make_rw(is_write, sector + off / bs, chunk / bs, buf + off, bs);
-            if (!scsi_exec(d->hba, ring, d->target, d->lun, c)) return false;
+            if (!scsi_exec(d->hba, ring, d->target, d->lun, c, &d->changed)) return false;
             off += chunk;
         }
         return true;
@@ -122,7 +137,8 @@ bool scsi_rw(ScsiDiskDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, 
         for (size_t i = 0; i < n; ++i) {
             ScsiCmd& c = d->cmds[i];
             if (c.status == kScsiStatusGood && c.moved == c.len) continue;
-            if (!scsi_exec(d->hba, ring, d->target, d->lun, c) || c.moved != c.len) return false;
+            if (c.status == kScsiStatusCheckCondition && medium_gone(c.sense)) d->changed = true;
+            if (!scsi_exec(d->hba, ring, d->target, d->lun, c, &d->changed) || c.moved != c.len) return false;
         }
     }
     return true;
@@ -138,7 +154,7 @@ bool scsi_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
 
 bool scsi_exec_sg_retry(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
                         const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir,
-                        const SgSeg* segs, size_t seg_count) {
+                        const SgSeg* segs, size_t seg_count, bool* changed) {
     for (int tries = 0; tries < 3; ++tries) {
         uint8_t status = 0xFFu;
         if (hba->exec_cdb_sg(hba, ring, target, lun, cdb, cdb_len, dir, segs, seg_count, &status) &&
@@ -151,6 +167,7 @@ bool scsi_exec_sg_retry(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t
             uint8_t sense_buf[18]{};
             uint8_t st2 = 0xFFu;
             (void)hba->exec_cdb(hba, ring, target, lun, sense_cdb, 6u, ScsiDir::kIn, sense_buf, 18u, &st2);
+            if (medium_gone(sense_buf)) *changed = true;
         } else {
             return false;
         }
@@ -184,7 +201,7 @@ bool scsi_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t 
     if (!in_range(d, sector, cnt)) return false;
 
     const ScsiCmd c = make_rw(is_write, sector, cnt, nullptr, bs);
-    return scsi_exec_sg_retry(d->hba, ring, d->target, d->lun, c.cdb, c.cdb_len, c.dir, segs, seg_count);
+    return scsi_exec_sg_retry(d->hba, ring, d->target, d->lun, c.cdb, c.cdb_len, c.dir, segs, seg_count, &d->changed);
 }
 
 bool scsi_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) {
@@ -434,6 +451,7 @@ bool scsi_optical_cmd(BlkDev* self, abi::IoRing& ring, const char* cmd, size_t l
     }
     if (cmd_starts_with(cmd, len, "eject")) {
         const bool ok = mmc::set_tray(exec_raw, true);
+        if (ok && d->loaded) d->changed = true, d->loaded = false;
         set_reply(ok ? "tray=ejected" : "eject_failed");
         return ok;
     }
@@ -445,11 +463,126 @@ bool scsi_optical_cmd(BlkDev* self, abi::IoRing& ring, const char* cmd, size_t l
     return false;
 }
 
+// Takes up the medium that is in: its size, and whether it can be written.
+bool load_medium(ScsiDiskDev* d, abi::IoRing& ring) {
+    ScsiHba* hba = d->hba;
+    uint64_t native_blocks = 0;
+    uint32_t block = 0;
+    mmc::DiscInfo disc{};
+    bool lbpme = false;
+    const bool got_cap = read_capacity(hba, ring, d->target, &native_blocks, &block, &lbpme);
+    if (d->is_optical) {
+        auto exec_raw = [&](const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir, void* buf, uint32_t blen) -> bool {
+            ScsiCmd mc = make_cmd(cdb, cdb_len, dir, buf, blen);
+            return scsi_exec(hba, ring, d->target, d->lun, mc);
+        };
+        mmc::probe_disc(exec_raw, disc);
+        if (!got_cap || native_blocks == 0u) {
+            native_blocks = disc.free_blocks;
+            block = 2048u;
+        }
+    } else if (!got_cap) {
+        return false;
+    }
+    if (block == 0u) block = d->is_optical ? 2048u : 512u;
+    if (block != 512u && block != 2048u && block != 4096u) {
+        if (!d->odd_medium) usr::KlogLine(ring).s(hba->name).s(": device with sectors of ").u(block).s(" bytes is not supported");
+        d->odd_medium = true;
+        return false;
+    }
+    const bool ro = d->is_optical && !disc.writable;
+    d->block_size          = block;
+    d->read_only           = ro;
+    d->disc                = disc;
+    d->sectors             = native_blocks;
+    d->base.sector_size    = block;
+    d->base.sectors        = native_blocks;
+    const uint32_t cmd_max = hba->max_cmd_bytes >= block ? (hba->max_cmd_bytes & ~(block - 1u)) : block;
+    d->base.max_copy_bytes = cmd_max * (hba->exec_queue ? hba->queue_depth : 1u);
+    d->base.write_sector   = ro ? nullptr : scsi_write_sector;
+    d->base.sync           = ro ? nullptr : scsi_sync;
+    d->base.discard        = !d->is_optical && lbpme ? scsi_discard : nullptr;
+    d->loaded = true;
+    return true;
+}
+
+bool scsi_media_changed(BlkDev* self) { return reinterpret_cast<ScsiDiskDev*>(self)->changed; }
+
+// The drive is not asked here: a look or a command that found the medium gone has left the answer.
+bool scsi_media_ready(BlkDev* self, abi::IoRing&, bool online) {
+    auto* d = reinterpret_cast<ScsiDiskDev*>(self);
+    if (!online) {
+        d->reloaded = false;
+        return d->loaded && !d->changed;
+    }
+    if (!d->changed && d->loaded) return true;
+    d->loaded = d->reloaded;
+    d->changed = false;
+    return false;
+}
+
+// Asks the drive once: a medium that is gone or new retires the disk, one that is in is taken up.
+void scsi_media_look(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<ScsiDiskDev*>(self);
+    const uint8_t ready[6] = {kScsiOpTestUnitReady, 0u, 0u, 0u, 0u, 0u};
+    ScsiCmd c = make_cmd(ready, 6u, ScsiDir::kNone, nullptr, 0u);
+    bool good = false, gone = false;
+    // A drive tells of a change in steps: no medium, then a new one, then ready.
+    for (int tries = 0; tries < 3 && !good; ++tries) {
+        good = exec_once(d->hba, ring, d->target, d->lun, c);
+        if (good || !medium_gone(c.sense)) break;
+        gone = true;
+    }
+    if (gone && d->loaded) d->changed = true;
+    if (!good) {
+        if (gone) d->loaded = false;
+        if (parse_sense(c.sense).asc == kAscNoMedium) d->odd_medium = false;
+        return;
+    }
+    if (d->changed || !d->loaded) {
+        d->loaded = false;
+        d->reloaded = load_medium(d, ring);
+    }
+}
+
+ScsiDiskDev* make_unit(ScsiHba* hba, uint8_t target, bool is_optical) {
+    auto* d = usr::make<ScsiDiskDev>();
+    if (!d || (hba->exec_queue && !d->cmds.resize(hba->queue_depth))) {
+        usr::destroy(d);
+        return nullptr;
+    }
+    d->hba                = hba;
+    d->target             = target;
+    d->is_optical         = is_optical;
+    d->block_size         = is_optical ? 2048u : 512u;
+    d->read_only          = is_optical;
+    d->base.name          = hba->name;
+    d->base.sector_size   = d->block_size;
+    d->base.max_dma_bytes = hba->max_dma_bytes;
+    d->base.read_sector   = scsi_read_sector;
+    d->base.dma32         = hba->dma32;
+    if (is_optical) {
+        d->base.optical_cmd   = scsi_optical_cmd;
+        d->base.read_cdda     = scsi_read_cdda;
+        d->base.media_changed = scsi_media_changed;
+        d->base.media_ready   = scsi_media_ready;
+        d->base.media_look    = scsi_media_look;
+    }
+    if (hba->release) d->base.release = scsi_release;
+    if (hba->exec_cdb_sg != nullptr) {
+        d->base.io_direct_sg    = scsi_io_direct_sg;
+        d->base.io_direct_batch = scsi_io_direct_batch;
+    }
+    return d;
+}
+
 } // namespace
 
 BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
     if (!hba || (!hba->exec_cdb && !hba->exec_queue)) return nullptr;
 
+    constexpr uint32_t kNone = ~0u;
+    uint32_t empty_drive = kNone;
     for (uint8_t t = 0; t < hba->max_targets; ++t) {
         if (t == hba->host_id) continue;
 
@@ -463,67 +596,18 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
         if (qual != 0u || (pdt != 0x00u && pdt != 0x05u)) continue;
         const bool is_cdrom = (pdt == 0x05u);
 
-        uint64_t native_blocks = 0;
-        uint32_t block = 0;
-        mmc::DiscInfo disc{};
-        if (!wait_ready(hba, ring, t)) continue;
-        bool lbpme = false;
-        const bool got_cap = read_capacity(hba, ring, t, &native_blocks, &block, &lbpme);
-        if (is_cdrom) {
-            auto exec_raw = [&](const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir, void* buf, uint32_t blen) -> bool {
-                ScsiCmd mc = make_cmd(cdb, cdb_len, dir, buf, blen);
-                return scsi_exec(hba, ring, t, 0u, mc);
-            };
-            mmc::probe_disc(exec_raw, disc);
-            if (!got_cap || native_blocks == 0u) {
-                native_blocks = disc.free_blocks;
-                block = 2048u;
-            }
-        } else if (!got_cap) {
-            continue;
-        }
-        if (block == 0u) block = is_cdrom ? 2048u : 512u;
-        if (block != 512u && block != 2048u && block != 4096u) {
-            usr::KlogLine(ring).s(hba->name).s(": device with sectors of ").u(block).s(" bytes is not supported");
-            continue;
-        }
-
-        auto* d = usr::make<ScsiDiskDev>();
-        if (!d || (hba->exec_queue && !d->cmds.resize(hba->queue_depth))) {
+        if (wait_ready(hba, ring, t)) {
+            ScsiDiskDev* d = make_unit(hba, t, is_cdrom);
+            if (!d) return nullptr;
+            if (load_medium(d, ring)) return &d->base;
             usr::destroy(d);
-            return nullptr;
         }
-        const bool ro = is_cdrom && !disc.writable;
-        d->hba                 = hba;
-        d->target              = t;
-        d->block_size          = block;
-        d->read_only           = ro;
-        d->is_optical          = is_cdrom;
-        d->disc                = disc;
-        d->sectors             = native_blocks;
-        d->base.name           = hba->name;
-        d->base.sector_size    = block;
-        d->base.sectors        = native_blocks;
-        d->base.max_dma_bytes  = hba->max_dma_bytes;
-        const uint32_t cmd_max = hba->max_cmd_bytes >= block ? (hba->max_cmd_bytes & ~(block - 1u)) : block;
-        d->base.max_copy_bytes = cmd_max * (hba->exec_queue ? hba->queue_depth : 1u);
-        d->base.read_sector    = scsi_read_sector;
-        d->base.write_sector   = ro ? nullptr : scsi_write_sector;
-        d->base.dma32          = hba->dma32;
-        d->base.sync           = ro ? nullptr : scsi_sync;
-        if (!is_cdrom && !ro && lbpme) d->base.discard = scsi_discard;
-        if (is_cdrom) {
-            d->base.optical_cmd = scsi_optical_cmd;
-            d->base.read_cdda = scsi_read_cdda;
-        }
-        if (hba->release) d->base.release = scsi_release;
-        if (hba->exec_cdb_sg != nullptr) {
-            d->base.io_direct_sg    = scsi_io_direct_sg;
-            d->base.io_direct_batch = scsi_io_direct_batch;
-        }
-        return &d->base;
+        if (is_cdrom && empty_drive == kNone) empty_drive = t;
     }
-    return nullptr;
+    // The adapter has one unit: a drive without a disc is it if no other unit is ready.
+    if (empty_drive == kNone) return nullptr;
+    ScsiDiskDev* d = make_unit(hba, static_cast<uint8_t>(empty_drive), true);
+    return d ? &d->base : nullptr;
 }
 
 BlkDev* attach_scsi_adapter(ScsiHba* hba, abi::IoRing& ring) {
