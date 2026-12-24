@@ -310,6 +310,10 @@ int32_t enable(Task* t, const PciDevice& d, int32_t dev, abi::AgpGart& a) {
     if (rc == 0) {
         agp::read_version(c);
         g.aper_cpu = g_boot->pci_mem_phys + c.geo.aper_bus;
+        for (uint32_t i = 0; c.geo.cpu_view && i < g_boot->mem_region_count; ++i) {
+            const hal::MemRegion& r = g_boot->mem_regions[i];
+            if (r.kind == hal::kMemUsable && r.base < g.aper_cpu + c.geo.aper_size && g.aper_cpu < r.base + r.size) rc = abi::kErrBusy;
+        }
         if (c.geo.cpu_view) {
             kern::SpinLockGuard guard(g_dev_map_lock);
             for (const DevMapping& m : g_dev_maps)
