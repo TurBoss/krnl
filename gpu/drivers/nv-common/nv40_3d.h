@@ -22,6 +22,8 @@
 //   bool vp_psize_params(const D*): the vertex program's point size needs POINT_PARAMETERS_ENABLE (RSX)
 //   bool gpu_big_endian(const D*): the GPU reads memory as big-endian words (RSX; nouveau's mode on big-endian
 //   hosts). nv-curie leaves the GPU little-endian on every host (PMC BOOT_1 = 0)
+//   bool z16_reads_x16(const D*): Z16 depth buffers read without comparison through X16, filtered by the unit; the
+//   A8L8 alias raises STATE_INVALID (RSX, rsx-3d-features.md:22)
 //   bool query_area(const D*, uint32_t& dma, uint32_t& off, uint32_t& bytes): the DMA object of occlusion query
 //   reports and the video memory it covers; without it no occlusion queries
 
@@ -154,6 +156,10 @@ template <typename D> bool trait_gpu_big_endian(const D* d) {
 }
 template <typename D> bool trait_rt_r8_as_b8(const D* d) {
     if constexpr (requires { rt_r8_as_b8(d); }) return rt_r8_as_b8(d);
+    else return false;
+}
+template <typename D> bool trait_z16_reads_x16(const D* d) {
+    if constexpr (requires { z16_reads_x16(d); }) return z16_reads_x16(d);
     else return false;
 }
 template <typename D> bool trait_no_rt_broadcast(const D* d) {

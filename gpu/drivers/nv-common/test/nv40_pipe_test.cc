@@ -86,6 +86,7 @@ bool vertex_fetch_be(const Dev* d) { return d->c->be; }
 bool rt_r8_as_b8(const Dev* d) { return d->c->be; }
 bool no_rt_broadcast(const Dev* d) { return d->c->no_broadcast; }
 bool vp_psize_params(const Dev* d) { return d->c->be; } // the RSX
+bool z16_reads_x16(const Dev* d) { return d->c->be; }
 bool query_area(const Dev*, uint32_t& dma, uint32_t& off, uint32_t& bytes) { return dma = kDmaQuery, off = kQueryArea, bytes = kQueryBytes, true; }
 
 } // namespace rig
@@ -140,7 +141,7 @@ void open_dev(const DevCfg& c) {
     delete g_dev;
     delete g_m;
     nv40model::Config mc;
-    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be;
+    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be, mc.depth_alias_faults = c.be;
     mc.obj_3d = 0x31337000, mc.dma_vram = 0xfeed0000, mc.dma_gart = 0xfeed0001, mc.dma_sem = 0x66626660;
     mc.dma_query = kDmaQuery, mc.query_base = kQueryArea, mc.query_bytes = kQueryBytes;
     mc.push_base = c.push_base, mc.push_in_gart = c.push_in_gart, mc.push_off = c.push_in_gart ? 0x8000 : kPushOff;
@@ -410,6 +411,8 @@ struct Scene {
 // ---------------------------------------------------------------- comparison
 
 bool g_float_exact = false; // float targets: FP32 exact, FP16 one ulp
+uint32_t g_float_ulps = 0;  // float targets: FP32 within this many ulps (when not exact)
+double g_float_abs = 0;     // float targets: FP32 within this absolute difference (when set)
 
 // Component c of a pixel as a number, with the format's tolerance
 double component(PipeFmt f, const uint8_t* p, uint32_t c, double& tol) {
@@ -431,6 +434,8 @@ double component(PipeFmt f, const uint8_t* p, uint32_t c, double& tol) {
         uint32_t b = uint32_t(p[4 * c]) | uint32_t(p[4 * c + 1]) << 8 | uint32_t(p[4 * c + 2]) << 16 | uint32_t(p[4 * c + 3]) << 24;
         float v;
         std::memcpy(&v, &b, 4);
+        if (g_float_abs > 0) return tol = g_float_abs, v;
+        if (g_float_ulps) return tol = g_float_ulps * std::ldexp(1.0, std::max(v ? std::ilogb(v) : -126, -126) - 23), v;
         return tol = g_float_exact ? 0.0 : std::fmax(std::fabs(double(v)), 1.0) * (2.5 / 255), v;
     }
     const P::FmtInfo& fi = P::fmt_info(f);
@@ -1062,6 +1067,68 @@ void case_shadow(PipeFmt zfmt) {
     }
 }
 
+// Depth buffers read without comparison (Z24S8 through A8R8G8B8 bytes, Z16 through A8L8, on the RSX X16 at FP16
+// precision): nearest to 1 ulp of the stored value over 2^24 - 1 (2^16 - 1) on FP32 targets, bilinear by four taps
+// (X16: the unit), view swizzles, after a pass with the buffer as depth target; NV3x into unorm
+// channels as d, fract(256 d), fract(65536 d) (nearest)
+void case_zread(PipeFmt zfmt) {
+    const bool c40 = g_cfg->curie;
+    Prog pr;
+    const char* fs = c40 ? "uniform sampler2D s; varying vec4 v;\nvoid main() { gl_FragColor = texture2D(s, v.xy); }\n"
+                         : "uniform sampler2D s; uniform vec2 k; varying vec4 v;\nvoid main() { vec4 t = texture2D(s, v.xy);\n"
+                           "  gl_FragColor = vec4(t.r, fract(t.r * k.x), fract(t.r * k.y), t.a); }\n";
+    if (!program(pr, "attribute vec4 pos; attribute vec4 tc; varying vec4 v;\nvoid main() { v = tc; gl_Position = pos; }\n", fs)) return;
+    // the lower bytes away from 0 and 255: the NV3x fract channels do not wrap at a ulp
+    const Tex dt = depth_texture(zfmt, 32, 16, [&](uint32_t, uint32_t) {
+        return double((rnd() & 255) << 16 | (32 + rnd() % 192) << 8 | (32 + rnd() % 192)) / 16777215.0;
+    });
+    {
+        // the buffer bound as a depth target first (depth test, no writes), as an application renders it
+        Prog flat;
+        if (!program(flat, "attribute vec4 pos;\nvoid main() { gl_Position = pos; }\n", "void main() { gl_FragColor = vec4(0.5, 0.25, 1.0, 1.0); }\n")) return;
+        Scene pre(32, 16);
+        pre.prog = &flat;
+        pre.color(0, zfmt == PipeFmt::kZ16Unorm ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm);
+        Zs z;
+        z.card.fmt = z.ref.fmt = zfmt, z.card.width = z.ref.width = 32, z.card.height = z.ref.height = 16;
+        z.card.driver_zs = true, z.card.mem = dt.card.mem, z.ref.pitch = dt.ref.pitch, z.ref.mem = dt.ref.mem;
+        pre.zs = &z;
+        pre.vbuf(0, buf(std::vector<float>{-1, -1, 0.5f, 1, 1, -1, 0.5f, 1, -1, 1, 0.5f, 1}), 16);
+        pre.attrib("pos", 0, PipeFmt::kR32G32B32A32Float);
+        pre.st.ds.depth_test = true, pre.st.ds.depth_func = abi::PipeCompare::kAlways;
+        pre.draw(PipePrim::kTriangles, 3);
+        compare(pre, "depth read: depth pass", 0);
+    }
+    for (int lin = 0; lin < 2; ++lin) {
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, c40 ? PipeFmt::kR32G32B32A32Float : PipeFmt::kB8G8R8A8Unorm);
+        sc.clear(abi::kPipeClearColor, {0.25f, 0.5f, 0.75f, 1.0f});
+        const std::vector<float> pos = {-1, -1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1, -1, -1, 0, 1, 1, 1, 0, 1, -1, 1, 0, 1};
+        // off the texel grid (see case_shadow); linear: beyond the edges for the wraps
+        const float s0 = lin ? -0.1537f : 0.0071f, s1 = lin ? 1.1291f : 0.9913f, t0 = lin ? -0.0917f : 0.0113f, t1 = lin ? 1.1063f : 0.9877f;
+        const std::vector<float> tc = {s0, t0, 0, 1, s1, t0, 0, 1, s1, t1, 0, 1, s0, t0, 0, 1, s1, t1, 0, 1, s0, t1, 0, 1};
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(tc), 16);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("tc", 1, PipeFmt::kR32G32B32A32Float);
+        P::Sampler smp;
+        smp.min = smp.mag = lin ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+        smp.mip = abi::PipeMipFilter::kNone;
+        smp.wrap[0] = smp.wrap[1] = lin && c40 && rnd() & 1 ? abi::PipeWrap::kRepeat : abi::PipeWrap::kClampToEdge;
+        static const uint8_t kSwz[3][4] = {{0, 1, 2, 3}, {0, 0, 0, abi::kPipeSwz1}, {abi::kPipeSwz0, abi::kPipeSwz0, abi::kPipeSwz0, 0}};
+        sc.sampler("s", dt, smp, kSwz[rnd() % 3]);
+        if (!c40) set_f(pr, "k", {lin ? 1.0f : 256.0f, lin ? 1.0f : 65536.0f}); // bilinear: the low bits of the weights differ
+        sc.draw(PipePrim::kTriangles, 6);
+        // X16 (RSX Z16): the texel at FP16 precision, 11 significant bits, within half an FP16 ulp: 2^12 FP32 ulps
+        // of the value, below 1 at most 2^-12 absolute
+        const bool x16 = g_cfg->be && zfmt == PipeFmt::kZ16Unorm;
+        g_float_ulps = x16 ? 4097 : 1; // nearest: the depth times a rounded 1 / (2^n - 1)
+        // bilinear: interpolated coordinates a few ulps apart, times 32 texels and depth steps up to 1 (measured < 8e-6)
+        g_float_abs = lin ? 1e-5 + (x16 ? std::ldexp(1.0, -12) : 0.0) : 0.0;
+        compare(sc, lin ? "depth read linear" : "depth read", 0);
+        g_float_ulps = 0, g_float_abs = 0;
+    }
+}
+
 // Occlusion queries: intervals of draws that count (depth and stencil tests, discards), draws that do not and
 // clears between them, two intervals of one query summed, and more ended intervals than the area has reports
 void case_query() {
@@ -1226,6 +1293,8 @@ void run_device(const DevCfg& c, uint32_t seed) {
     run("shadow", [] { case_shadow(PipeFmt::kZ24UnormS8Uint); });
     run("shadow Z16", [] { case_shadow(PipeFmt::kZ16Unorm); });
     run("query", case_query);
+    run("depth read", [] { case_zread(PipeFmt::kZ24UnormS8Uint); });
+    run("depth read Z16", [] { case_zread(PipeFmt::kZ16Unorm); });
 }
 
 } // namespace

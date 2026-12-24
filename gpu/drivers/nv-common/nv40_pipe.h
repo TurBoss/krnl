@@ -191,6 +191,8 @@ inline bool same_key(const fp::Key& a, const fp::Key& b) {
     if (a.targets != b.targets || a.pcoord_flip != b.pcoord_flip || a.fp32_out != b.fp32_out || a.unnorm != b.unnorm) return false;
     for (int i = 0; i < 4; ++i)
         if (a.remap[i] != b.remap[i]) return false;
+    for (int i = 0; i < 16; ++i)
+        if (!(a.zread[i] == b.zread[i])) return false;
     return true;
 }
 
@@ -289,7 +291,7 @@ inline bool refuse(const char*& why, const char* w) { return why = w, false; }
 
 // NV3x: a depth texture is linear, so a rectangle code, sampled with normalized coordinates the program scales
 inline bool nv30_scaled(bool curie, const P::TexBinding& b) {
-    return !curie && b.tex.driver_zs && b.tex.target != abi::PipeTexTarget::kRect && !b.samp.unnormalized;
+    return !curie && b.tex.driver_zs && b.samp.compare != abi::kPipeNone && b.tex.target != abi::PipeTexTarget::kRect && !b.samp.unnormalized;
 }
 
 // A texture unit from its binding (nv30_texture.c, nv40_texture.c)
@@ -303,14 +305,28 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, TexU
     if (t.target != P::stored_target(t) || t.first_layer || (t.layers && t.layers != tex_layers(t)))
         return refuse(why, "draw: texture view");
     if (t.storage_fmt != PipeFmt::kNone && t.storage_fmt != t.fmt) return refuse(why, "draw: texture view format");
+    const bool zread = t.driver_zs && !shadow;
+    PipeFmt code_fmt = t.fmt; // the format of the NV3x code
     if (t.driver_zs) {
         // the depth buffer's linear rows; native depth formats sample only with a comparison (RSX: 0 without one,
-        // hw-test-plan.md "Depth values without comparison")
-        if (!shadow) return refuse(why, "draw: depth texture without comparison");
+        // hw-test-plan.md "Depth values without comparison"), else the bytes (fp::ZRead): Z24S8 as A8R8G8B8, Z16 as A8L8
         if (!rt_zeta(t.fmt) || t.target == abi::PipeTexTarget::k3D || t.target == abi::PipeTexTarget::kCube)
             return refuse(why, "draw: depth texture format");
-        f.code = t.fmt == PipeFmt::kZ16Unorm ? kTexZ16 : kTexZ24, f.bpp = t.fmt == PipeFmt::kZ16Unorm ? 2 : 4, f.elem = f.bpp;
-        f.comp[0] = 0, f.comp[1] = f.comp[2] = kComp0, f.comp[3] = kComp1; // the result as (r, 0, 0, 1)
+        const bool z16 = t.fmt == PipeFmt::kZ16Unorm;
+        f.bpp = f.elem = z16 ? 2 : 4;
+        if (shadow) {
+            f.code = z16 ? kTexZ16 : kTexZ24;
+            f.comp[0] = 0, f.comp[1] = f.comp[2] = kComp0, f.comp[3] = kComp1; // the result as (r, 0, 0, 1)
+        } else if (z16 && curie(d) && trait_z16_reads_x16(d)) {
+            f.code = kTexA16; // the identity remap: the R16 one faults on the RSX (ps3 Mesa nv30_texture.c)
+            f.comp[0] = 0, f.comp[1] = 1, f.comp[2] = 2, f.comp[3] = 3;
+        } else if (z16) {
+            f.code = kTexA8L8, code_fmt = PipeFmt::kR8G8Unorm;
+            f.comp[0] = f.comp[1] = f.comp[2] = 0, f.comp[3] = 3; // low byte in r, high in a
+        } else {
+            f.code = kTexA8R8G8B8, code_fmt = PipeFmt::kB8G8R8A8Unorm;
+            f.comp[0] = 2, f.comp[1] = 1, f.comp[2] = 0, f.comp[3] = 3; // r, g depth 15:8, 7:0, b stencil, a depth 23:16
+        }
         l.pitch = zs_pitch(t.fmt, t.width), l.bytes = uint64_t{l.pitch} * t.height;
     } else if (shadow) {
         return refuse(why, "draw: shadow sampler of a colour texture");
@@ -319,7 +335,10 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, TexU
     }
     const bool cube = t.target == abi::PipeTexTarget::kCube;
     bool rect = t.target == abi::PipeTexTarget::kRect || s.unnormalized;
-    const bool lin_min = s.min == abi::PipeFilter::kLinear, lin_mag = s.mag == abi::PipeFilter::kLinear;
+    if (zread && s.unnormalized && t.target != abi::PipeTexTarget::kRect) return refuse(why, "draw: unnormalized depth texture read");
+    // depth bytes filter in the program: the unit takes the nearest texel; X16 filters in the unit
+    const bool unit_filters = !zread || f.code == kTexA16;
+    const bool lin_min = unit_filters && s.min == abi::PipeFilter::kLinear, lin_mag = unit_filters && s.mag == abi::PipeFilter::kLinear;
     if (cube && !s.cube_faces && (lin_min || lin_mag)) return refuse(why, "draw: seamless cube map");
     if (!f.filter && (lin_min || lin_mag)) return refuse(why, "draw: filter of a 32-bit float texture");
     const uint32_t top = t.levels - 1, last = t.max_level < top ? t.max_level : top;
@@ -331,7 +350,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, TexU
     for (int k = 0; k < 3; ++k)
         if (!(wrap[k] = hw_wrap(s.wrap[k]))) return refuse(why, "draw: wrap mode");
     // the border of a depth texture: what the hardware compares against is unknown (RSX piglit texwrap bordercolor)
-    if (shadow && (wrap[0] == 4 || (t.target != abi::PipeTexTarget::k1D && wrap[1] == 4))) return refuse(why, "draw: border of a depth texture");
+    if (t.driver_zs && (wrap[0] == 4 || (t.target != abi::PipeTexTarget::k1D && wrap[1] == 4))) return refuse(why, "draw: border of a depth texture");
     if (t.target == abi::PipeTexTarget::k1D) wrap[1] = 1; // nv30_texture.c: t ignored for 1D (piglit tex1d-2dborder)
     const uint32_t dims = t.target == abi::PipeTexTarget::k1D ? kTex1D : t.target == abi::PipeTexTarget::k3D ? kTex3D : kTex2D;
     if (t.mem.vram + l.level_off[base] > 0xffffffffu) return refuse(why, "draw: texture offset");
@@ -343,12 +362,12 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, TexU
                    (rect ? kTexRect : 0u) | kTexNv40Bit15;
     } else {
         // NV3x: the rectangle codes take unnormalized coordinates; log2 sizes and the mipmap bit in place of a count
-        const bool scaled = nv30_scaled(false, b);
+        const bool scaled = nv30_scaled(false, b) || zread; // depth reads: texel coordinates from the program
         if (scaled && (wrap[0] != 3 || (t.target != abi::PipeTexTarget::k1D && wrap[1] != 3)))
             return refuse(why, "draw: wrap of a linear texture (NV30)"); // repeats of rectangle codes: UNVERIFIED
         if (scaled) rect = true;
         if (rect != !l.swizzled) return refuse(why, "draw: unnormalized coordinates (NV30)");
-        u.format = kTexDma0 | (cube ? kTexCubic : 0u) | kTexNoBorder | dims | nv30_tex_code(t.fmt, rect) << 8 | 0x10000u |
+        u.format = kTexDma0 | (cube ? kTexCubic : 0u) | kTexNoBorder | dims | nv30_tex_code(code_fmt, rect) << 8 | 0x10000u |
                    (levels > 1 ? 0x80000u : 0u) | ilog2(w) << 20 | ilog2(h) << 24 | ilog2(dd) << 28;
     }
     u.wrap = wrap[0] | wrap[1] << 8 | wrap[2] << 16;
@@ -367,7 +386,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, TexU
     u.filter = minf << 16 | (lin_mag ? 2u : 1u) << 24 | 0x2000u | (static_cast<uint32_t>(static_cast<int32_t>(bias * 256.0f)) & 0x1fffu);
     uint8_t src[4], comp[4];
     for (int c = 0; c < 4; ++c) {
-        const uint8_t sel = t.swizzle[c];
+        const uint8_t sel = zread ? static_cast<uint8_t>(c) : t.swizzle[c]; // depth reads: the view swizzle in the program
         uint8_t fc = sel < 4 ? f.comp[sel] : sel == abi::kPipeSwz0 ? kComp0 : kComp1;
         if (shadow && fc < 4 && (cmp == 0 || cmp == 7)) fc = cmp ? kComp1 : kComp0;
         src[c] = fc == kComp0 ? kSwzZero : fc == kComp1 ? kSwzOne : kSwzTexel, comp[c] = fc < 4 ? fc : 0;
@@ -467,6 +486,16 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     for (size_t i = 0; i < st.fs_ir->samplers.size(); ++i) {
         const uint32_t u = st.fs_ir->samplers[i].unit;
         if (u < 16 && nv30_scaled(c40, st.tex[1][u])) key.unnorm = static_cast<uint16_t>(key.unnorm | 1u << u);
+        const P::TexBinding& tb = st.tex[1][u];
+        if (u >= 16 || !tb.tex.driver_zs || tb.samp.compare != abi::kPipeNone) continue;
+        fp::ZRead& z = key.zread[u];
+        const bool z16 = tb.tex.fmt == PipeFmt::kZ16Unorm;
+        z.kind = !z16 ? fp::ZKind::kZ24 : c40 && trait_z16_reads_x16(d) ? fp::ZKind::kZ16X16 : fp::ZKind::kZ16;
+        if (z.kind != fp::ZKind::kZ16X16 && tb.samp.min != tb.samp.mag)
+            return refuse(why, "draw: depth texture read with different min and mag filters");
+        z.linear = z.kind != fp::ZKind::kZ16X16 && tb.samp.mag == abi::PipeFilter::kLinear;
+        z.texels = !c40 || tb.tex.target == abi::PipeTexTarget::kRect;
+        for (int k = 0; k < 4; ++k) z.swz[k] = tb.tex.swizzle[k];
     }
     const bool all = st.fs_ir->color0_all && st.ncolor > 1;
     if (all && trait_no_rt_broadcast(d)) key.targets = static_cast<uint8_t>(st.ncolor);
@@ -710,7 +739,10 @@ template <typename D> bool send_fp(D* d, const P::State& st, const FpVariant* fv
     for (size_t i = 0; i < f.patches.size(); ++i) {
         const fp::Patch& pt = f.patches[i];
         uint32_t raw = pt.buf < P::kMaxCbufs ? cbuf_word(d, st.cb[1][pt.buf], pt.index * 4 + pt.comp) : 0u;
-        if (pt.buf == fp::kTexSizeBuf && pt.index < 16) raw = fbits(float(pt.comp ? st.tex[1][pt.index].tex.height : st.tex[1][pt.index].tex.width));
+        if (pt.buf == fp::kTexSizeBuf && pt.index < 16) {
+            const float sz = float(pt.comp & 1 ? st.tex[1][pt.index].tex.height : st.tex[1][pt.index].tex.width);
+            raw = fbits(pt.comp & 2 ? 1.0f / sz : sz);
+        }
         c.fp_words[pt.word] = fp::patch_value(pt, raw);
     }
     uint32_t off = c.fp_last_off;

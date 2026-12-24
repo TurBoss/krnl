@@ -40,17 +40,33 @@ constexpr uint8_t kNoTexcoord = 0xff;
 enum class Remap : uint8_t { kNone, kRtoB, kRGtoGB };
 
 // Pipeline state a program variant depends on
+// A depth buffer read as bytes (native depth formats return 0 without a comparison on the RSX): Z24S8 through
+// A8R8G8B8, Z16 through A8L8, the depth rebuilt in the program, bilinear by four taps, then the view swizzle;
+// kZ16X16: Z16 through X16, the depth in y as the unit filters it (RSX)
+enum class ZKind : uint8_t { kNone, kZ24, kZ16, kZ16X16 };
+struct ZRead {
+    ZKind kind = ZKind::kNone;
+    bool linear = false;
+    bool texels = false;           // the hardware takes texel coordinates (rectangle codes)
+    uint8_t swz[4] = {0, 1, 2, 3}; // of (depth, 0, 0, 1); 4 / 5 the constants 0 / 1
+    bool operator==(const ZRead& o) const {
+        return kind == o.kind && linear == o.linear && texels == o.texels && swz[0] == o.swz[0] && swz[1] == o.swz[1] &&
+               swz[2] == o.swz[2] && swz[3] == o.swz[3];
+    }
+};
+
 struct Key {
     uint8_t targets = 1;      // bound colour targets: gl_FragColor goes to each
     bool pcoord_flip = false; // point coordinate origin lower left: t = 1 - t of the hardware's upper left one
     Remap remap[4] = {};
     bool fp32_out = false;    // NV4x FP32 targets: colours from R0, R2-R4 with FP_CONTROL 0x40 (H exports are FP16)
     uint16_t unnorm = 0;      // NV3x units of linear textures (rectangle codes): normalized s, t scaled by the size
+    ZRead zread[16] = {};     // depth buffers read without comparison, per unit
 };
 
 // Uniform component patched into the program: words[word] takes component comp of vec4 index of buffer buf
 enum class Conv : uint8_t { kFloat, kInt, kBool }; // as is, i32 to float, non-zero to 1.0
-constexpr uint16_t kTexSizeBuf = 0xfff0; // Patch::buf: the width (comp 0) or height (comp 1) of texture unit index
+constexpr uint16_t kTexSizeBuf = 0xfff0; // Patch::buf: width, height, 1 / width, 1 / height (comp 0-3) of unit index
 struct Patch {
     uint32_t word = 0;
     uint16_t buf = 0;

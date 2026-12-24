@@ -258,6 +258,7 @@ struct Isel {
     Opnd rel_const(const ir::Src& s, uint32_t i, uint32_t k);
     bool inst(uint32_t i);
     bool tex(uint32_t i, uint32_t d);
+    bool zread(const ir::Inst& in, const Opnd& c, uint32_t d);
     bool flow(uint32_t i, uint32_t& next);
     void find_clamps();
     bool map_io();
@@ -568,6 +569,7 @@ bool Isel::tex(uint32_t i, uint32_t d) {
     } else {
         c.swz = sw;
     }
+    if (key.zread[in.unit].kind != ZKind::kNone) return zread(in, c, d);
     if (key.unnorm >> in.unit & 1) { // rectangle codes address texels: s, t times the size, patched in at draw time
         if (in.target != ir::TexTarget::k1D && in.target != ir::TexTarget::k2D && in.target != ir::TexTarget::kShadow1D &&
             in.target != ir::TexTarget::kShadow2D)
@@ -611,6 +613,93 @@ bool Isel::tex(uint32_t i, uint32_t d) {
     }
     x.sat = in.dst.sat;
     put(x);
+    return !why;
+}
+
+// A depth buffer read through its bytes (Key::zread): texels reach the program at FP16 precision, so each byte is
+// rounded back to an integer before the depth is assembled
+bool Isel::zread(const ir::Inst& in, const Opnd& c, uint32_t d) {
+    const ZRead& z = key.zread[in.unit];
+    const bool rect = in.target == ir::TexTarget::kRect;
+    if (in.target != ir::TexTarget::k1D && in.target != ir::TexTarget::k2D && !rect) return fail("depth texture target");
+    if (in.op == ir::Op::kTxd) return fail("depth texture read with derivatives");
+    auto size = [&](uint8_t k0, uint8_t k1) { // width, height (0, 1) or their reciprocals (2, 3) of the unit
+        Opnd o = immop(1.0f);
+        o.c[0].uniform = o.c[1].uniform = true, o.c[0].buf = o.c[1].buf = kTexSizeBuf, o.c[0].bits = o.c[1].bits = in.unit;
+        o.c[0].comp = k0, o.c[1].comp = k1;
+        return o;
+    };
+    const uint32_t p = reg();
+    put(op(isa::kMov, p, 0xf, c));
+    if (in.op == ir::Op::kTxp) { // the projection first: the taps are plain lookups
+        const uint32_t q = reg();
+        put(op(isa::kRcp, q, 1, regop(p, rep(3))));
+        put(op(isa::kMul, p, 3, regop(p), regop(q, rep(0))));
+    }
+    const uint8_t xy = in.target == ir::TexTarget::k1D ? 1 : 3;
+    uint32_t dep = reg();
+    if (z.kind == ZKind::kZ16X16) {
+        Inst tx = op(isa::kTex, dep, 0xf, regop(p));
+        tx.unit = in.unit, tx.need0 = xy;
+        put(tx);
+        put(op(isa::kMov, dep, 1, regop(dep, rep(1))));
+    }
+    auto decode = [&](const Opnd& at, uint32_t dst) { // the depth of the texel at hardware coordinate at, into dst.x
+        const uint32_t t = reg();
+        Inst tx = op(isa::kTex, t, 0xf, at);
+        tx.unit = in.unit, tx.need0 = xy;
+        put(tx);
+        put(op(isa::kMad, t, 0xf, regop(t), immop(255.0f), immop(0.5f)));
+        put(op(isa::kFlr, t, 0xf, regop(t)));
+        if (z.kind == ZKind::kZ24) put(op(isa::kDp3, dst, 1, regop(t, ir::swz(3, 0, 1, 1)), imm4(65536.0f, 256.0f, 1.0f, 0.0f)));
+        else put(op(isa::kMad, dst, 1, regop(t, rep(3)), immop(256.0f), regop(t, rep(0))));
+    };
+    if (z.kind == ZKind::kZ16X16) {
+    } else if (!z.linear) {
+        if (z.texels && !rect) put(op(isa::kMul, p, xy, regop(p), size(0, 1)));
+        decode(regop(p), dep);
+    } else {
+        // texel space: p - 0.5 = base + f, taps at base + 0.5 and base + 1.5
+        if (!rect) put(op(isa::kMul, p, xy, regop(p), size(0, 1)));
+        put(op(isa::kAdd, p, xy, regop(p), immop(-0.5f)));
+        const uint32_t f = reg(), b = reg();
+        put(op(isa::kFrc, f, xy, regop(p)));
+        put(op(isa::kAdd, b, xy, regop(p), [&] { Opnd o = regop(f); o.neg = true; return o; }()));
+        put(op(isa::kAdd, b, xy, regop(b), immop(0.5f)));
+        uint32_t tap[4];
+        for (uint32_t k = 0; k < (xy == 1 ? 2u : 4u); ++k) {
+            const uint32_t a = reg();
+            put(op(isa::kAdd, a, xy, regop(b), imm4(float(k & 1), float(k >> 1), 0.0f, 0.0f)));
+            if (!z.texels) put(op(isa::kMul, a, xy, regop(a), size(2, 3)));
+            decode(regop(a), tap[k] = reg());
+        }
+        auto lerp = [&](uint32_t dst, uint32_t a0, uint32_t a1, uint8_t comp) {
+            Opnd na = regop(a0, rep(0));
+            na.neg = true;
+            put(op(isa::kAdd, dst, 1, regop(a1, rep(0)), na));
+            put(op(isa::kMad, dst, 1, regop(dst, rep(0)), regop(f, rep(comp)), regop(a0, rep(0))));
+        };
+        lerp(dep, tap[0], tap[1], 0);
+        if (xy == 3) {
+            const uint32_t up = reg(), both = reg();
+            lerp(up, tap[2], tap[3], 0);
+            lerp(both, dep, up, 1);
+            dep = both;
+        }
+    }
+    if (z.kind != ZKind::kZ16X16)
+        put(op(isa::kMul, dep, 1, regop(dep, rep(0)), immop(z.kind == ZKind::kZ24 ? 1.0f / 16777215.0f : 1.0f / 65535.0f)));
+    uint8_t md = 0, m0 = 0, m1 = 0;
+    for (uint8_t k = 0; k < 4; ++k) {
+        const uint8_t s = z.swz[k];
+        if (s == 0) md = static_cast<uint8_t>(md | 1u << k);
+        else if (s == 3 || s == 5) m1 = static_cast<uint8_t>(m1 | 1u << k);
+        else m0 = static_cast<uint8_t>(m0 | 1u << k);
+    }
+    if (md) put(op(isa::kMov, d, md, regop(dep, rep(0))));
+    if (m0) put(op(isa::kMov, d, m0, immop(0.0f)));
+    if (m1) put(op(isa::kMov, d, m1, immop(1.0f)));
+    out.units |= static_cast<uint16_t>(1u << in.unit);
     return !why;
 }
 

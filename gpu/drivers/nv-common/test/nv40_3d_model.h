@@ -35,6 +35,7 @@ struct Config {
     bool gpu_be = false;          // memory read as big-endian words (RSX)
     bool vertex_fetch_be = false; // attributes and indices big-endian
     bool psize_params = false;    // the VP point size only with POINT_PARAMETERS_ENABLE (RSX)
+    bool depth_alias_faults = false; // A8L8 / A16L16 textures on a depth buffer raise STATE_INVALID (RSX)
     uint32_t obj_3d = 0, dma_vram = 0, dma_gart = 0, dma_sem = 0;
     uint32_t dma_query = 0, query_base = 0, query_bytes = 0; // the query DMA object: video memory at query_base
     uint32_t push_base = 0; // push address of ring word 0, which jumps give
@@ -108,6 +109,7 @@ private:
     std::vector<uint32_t> fp_mem_;
     uint32_t fp_off_ = ~0u;
     uint64_t samples_ = 0; // passing samples since QUERY_RESET
+    std::vector<uint32_t> zeta_offs_; // video memory offsets used as depth buffers
     uint32_t prim_ = 0;
     enum Kind { kTri, kPoint, kLine } kind_ = kTri; // of the primitive being rastered
     float pt_x_ = 0, pt_y_ = 0, pt_size_ = 1;     // point centre and size, for the sprite coordinates
@@ -293,6 +295,7 @@ private:
         t = Target{};
         if (!(st_[n::kDepthTestEnable / 4] || st_[n::kStencil / 4] || st_[n::kStencil / 4 + 8] || zclear_)) return true;
         t.on = true, t.fmt = fmt & 0xe0, t.off = st_[n::kZetaOffset / 4], t.swz = (fmt >> 8 & 15) == 2;
+        if (std::find(zeta_offs_.begin(), zeta_offs_.end(), t.off) == zeta_offs_.end()) zeta_offs_.push_back(t.off);
         t.pitch = cfg.curie ? st_[n::kZetaPitch / 4] : st_[n::kColor0Pitch / 4] >> 16;
         t.bpp = t.fmt == n::kRtZ16 ? 2 : t.fmt == n::kRtZ24S8 ? 4 : 0;
         if (!t.bpp) return fail("RT_FORMAT zeta code");
@@ -1119,6 +1122,9 @@ private:
             return true;
         }
         case n::kTexZ16: c[0] = c[1] = c[2] = c[3] = float(u16(a)) / 65535.0f; return true;
+        case n::kTexA16: // X16: the value in g (ps3 nv30_texture.c); b as nv30_fragtex.c places its border, r and a UNVERIFIED
+            c[0] = c[1] = float(u16(a)) / 65535.0f, c[2] = 0, c[3] = 1;
+            return true;
         default: return false;
         }
     }
@@ -1185,6 +1191,10 @@ private:
         }
         const uint32_t bpp = tex_bpp(code);
         if (!bpp) return void(fail("texture format " + hex(code)));
+        // rsx-3d-features.md:22: nouveau's Y16_X16 / A8L8 aliases of Z16 raise STATE_INVALID, Z16 as X16 works
+        if (cfg.depth_alias_faults && (code == n::kTexA8L8 || code == n::kTexA16L16) && (fmt & 3) == 1 &&
+            std::find(zeta_offs_.begin(), zeta_offs_.end(), off) != zeta_offs_.end())
+            return void(fail("RSX: A8L8 / A16L16 texture on a depth buffer (STATE_INVALID)"));
         if ((fmt & 3) == 0 || (fmt & 3) == 3) return void(fail("texture DMA select"));
         const std::vector<uint8_t>& mem = (fmt & 3) == 2 ? gart : vram;
         const uint32_t dims = fmt >> 4 & 15;
