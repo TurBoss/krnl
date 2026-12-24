@@ -199,11 +199,11 @@ bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
     if (has_pci) f.probe_rows(pci.data(), kIde, false);
     if (!scan && !f.full()) (void)f.add(probe_floppy_isa(ring), kNoPci);
 
-    // Empty SATA sockets must not displace a boot disk or the fallback ramdisk.
+    // Empty sockets of controllers with a disk stay polled; a controller without any disk stays unbound
+    // for other drivers, and a scan takes it once a disk appears. They must not displace a boot disk or the ramdisk.
     const bool found = !out->empty();
     if (has_pci) usr::for_each_pci_row(pci.data(), [&](const usr::PciRow& r) {
-        if (r.len >= 27 && __builtin_memcmp(r.line + 18, "cls=01:06", 9) == 0 &&
-            (f.ports(r.bdf) || (!f.full() && !f.in_use(r.bdf))))
+        if (r.len >= 27 && __builtin_memcmp(r.line + 18, "cls=01:06", 9) == 0 && f.ports(r.bdf))
             (void)f.ahci(r.bdf, AhciProbe::Empty);
         return true;
     });

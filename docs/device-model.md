@@ -190,6 +190,10 @@ found at the next access. Reads, writes and syncs through descriptors of the old
 changed is held back: `blk-srv` retires the old disk, takes up the one that is in the drive now and then answers `kErrAgain`, so the
 client asks again and opens the new disk.
 
+An AHCI controller without any disk at boot is not bound: it stays free for other drivers (a standalone `ahci-drv`), and a
+`scan` in `/dev/blk0.ctl` takes it up once a disk is plugged in. The empty sockets of a controller with a disk stay with `blk-srv`,
+which polls them, so a disk plugged in there appears by itself.
+
 A removable drive keeps its name while it is empty, as its number stays reserved (SATA sockets that were empty at boot have none yet):
 `blk-srv` serves `/dev/blk1` itself then and answers an open with `kErrNoMedium`, which is `ENOMEDIUM`, "No medium found". This holds
 for floppy drives and for optical drives (SCSI and ATAPI), which are found at the start without a disc, too. Such a drive is not asked by
