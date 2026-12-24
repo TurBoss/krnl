@@ -392,7 +392,7 @@ BlkDev* probe_dw_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info) {
         auto* card = static_cast<DwMmcDev*>(dev);
         for (uint32_t i = 0; i < 1000u; ++i) {
             uint32_t st = 0;
-            if (!card->cmd(13u, card->rca << 16, kCmdRespExp | kCmdCheckCrc, &st)) return false;
+            if (!card->cmd(13u, card->rca, kCmdRespExp | kCmdCheckCrc, &st)) return false;
             if (((st >> 9) & 0xFu) == 4u && (st & (1u << 8))) return true; // TRAN + READY_FOR_DATA
         }
         return false;
