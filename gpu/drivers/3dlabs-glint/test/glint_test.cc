@@ -114,6 +114,7 @@ void open_card(uint32_t nmx) {
     g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm}, g_rig.depth_for = nullptr, g_rig.tiled_color = true;
     g_rig.persp_mip = false; // how the MX derives the level of detail under perspective is not known
     g_rig.depth_at = kVram, g_rig.tex_at = kVram + (1u << 20), g_rig.second_at = 12u << 20;
+    g_rig.second_depth_at = kVram + kLb / 2; // depth lives in the local buffer only
     g_rig.scene = [](P::State&, P::Fixed& f) {
         f.frag_flags &= ~abi::kPipeFragColorSum; // added at the vertices without textures (see the Permedia test)
     };

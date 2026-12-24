@@ -59,6 +59,7 @@ struct Rig {
     bool border_in_format = false; // the card keeps the border colour at the precision of the texture's components, the reference too
     // where the windows' depth, the textures and a second surface of copies go, within the memory the card addresses
     uint32_t depth_at = kDepthAt, tex_at = kTexAt, second_at = 12 << 20;
+    uint32_t second_depth_at = 0; // a second depth surface of copies, where the card keeps depth (0: at second_at)
     float subpixel = 8;         // steps of a pixel in vertex positions
     uint32_t subpixel_bits = 0; // the card's documented grid of 2^-bits pixel: references snap the vertices of polygons, lines and points to it
     // the card's own precision where its setup is coarser than GL's, each stated by the rig with its reason (0: none)
@@ -614,7 +615,7 @@ bool same_memory(const std::vector<uint8_t>& want) { // what follows the memory 
 void test_blit(const P::Surface& from) {
     if (from.tiling || !dev()->pipe_blit) return; // copies of the driver's layout: color_2d, not the bytes of linear rows
     P::Surface to = from;
-    if (rnd(2)) to.mem.vram = g_rig.second_at;
+    if (rnd(2)) to.mem.vram = from.driver_zs && g_rig.second_depth_at ? g_rig.second_depth_at : g_rig.second_at;
     const uint32_t n = P::fmt_info(from.fmt).bytes, w = 1 + rnd(200), h = 1 + rnd(120);
     const P::Rect sr{rnd(kW - w), rnd(kH - h), w, h};
     P::Rect dr{rnd(kW - w), rnd(kH - h), w, h};
