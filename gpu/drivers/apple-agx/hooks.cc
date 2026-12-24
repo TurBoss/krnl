@@ -199,6 +199,11 @@ void caps(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatDualSrc | abi::kPipeFeatRtFloat | abi::kPipeFeatTexMs | abi::kPipeFeatSrgb | abi::kPipeFeatTexOffset |
                  abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray | abi::kPipeFeatTexCubeArray |
                  abi::kPipeFeatCubeFaces | abi::kPipeFeatShadow | abi::kPipeFeatDepthClamp;
+    // GL 3.0 formats and GLSL 1.30: integer textures and targets, snorm, 16-bit, packed float, float filtering
+    // (agx_pipe.c:2054-2055), Z32F with S8, BC4/BC5 (encode_test t_integer, t_gl30_formats)
+    c.features |= abi::kPipeFeatInteger | abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat | abi::kPipeFeatDepthFloat |
+                  abi::kPipeFeatTexRgtc;
+    c.max_gather_comps = 4; // Tg4 on every target with offsets, Lodq (agx_pipe.c:2141)
     // Mesa agx_pipe.c: 16384 2D and cube, 2048 layers and 3D
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = kMaxTexUnits, c.max_targets = kMaxRenderTargets, c.max_attribs = kMaxAttribs;
@@ -230,7 +235,8 @@ uint32_t fmt_caps(FbDev*, abi::PipeFmt f) {
     if (!fmt::info(f, fi)) return caps;
     // Driver layout (pipe_zs_size, multisampled pipe_tex_size)
     if (fi.depth) return caps | abi::kFmtCapRender | abi::kFmtCapFilter | abi::kFmtCapMultisample;
-    if (fi.renderable) caps |= abi::kFmtCapRender | abi::kFmtCapMultisample;
+    // RGB9E5 is not rendered, as Mesa (agx_pipe.c:2265-2267); GL needs it as a texture only
+    if (fi.renderable && f != abi::PipeFmt::kR9G9B9E5Float) caps |= abi::kFmtCapRender | abi::kFmtCapMultisample;
     if (fi.type != desc::TexType::kUint && fi.type != desc::TexType::kSint) caps |= abi::kFmtCapFilter;
     return caps;
 }

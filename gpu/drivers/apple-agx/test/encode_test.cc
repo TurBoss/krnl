@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/apple-agx/encode.h"
+#include "drivers/apple-agx/format.h"
 #include "drivers/apple-agx/hooks.h"
 #include "agx_sim.h"
 
@@ -1227,6 +1228,168 @@ void t_border() {
     enc::shader_destroy(fx.g, fs);
 }
 
+// Integer textures and targets (GL 3.0 EXT_texture_integer, GL 4.6 17.3.6): texture_load returns the raw words, the
+// tile holds the integer bits without conversion, blending is ignored and logic ops apply; descriptors and end-of-tile
+// store keep the integer type and tile format
+void t_integer() {
+    using desc::TexType;
+    using isa::MemFmt;
+    struct Case {
+        const char* name;
+        abi::PipeFmt fmt;
+        bool logic;
+        MemFmt tib;   // formats.c:87-135
+        TexType type;
+    };
+    const Case cs[] = {
+        {"rgba8 uint", abi::PipeFmt::kR8G8B8A8Uint, false, MemFmt::kI8, TexType::kUint},
+        {"rgba8 sint", abi::PipeFmt::kR8G8B8A8Sint, false, MemFmt::kI8, TexType::kSint},
+        {"rg16 uint", abi::PipeFmt::kR16G16Uint, false, MemFmt::kI16, TexType::kUint},
+        {"rgba16 sint xor", abi::PipeFmt::kR16G16B16A16Sint, true, MemFmt::kI16, TexType::kSint},
+        {"r32 uint", abi::PipeFmt::kR32Uint, false, MemFmt::kI32, TexType::kUint},
+        {"rgba32 sint xor", abi::PipeFmt::kR32G32B32A32Sint, true, MemFmt::kI32, TexType::kSint},
+        {"rgb10a2 uint", abi::PipeFmt::kR10G10B10A2Uint, false, MemFmt::kI16, TexType::kUint},
+    };
+    static constexpr uint32_t kAdd[4] = {1, 0xffffffffu, 0x100, 7};
+    for (const Case& c : cs) {
+        const std::string n = c.name;
+        fb::apple_agx::fmt::Info fi;
+        check(("integer format " + n).c_str(), fb::apple_agx::fmt::info(c.fmt, fi) && fi.renderable && fi.tib == c.tib &&
+                                                   fi.type == c.type);
+        const bool sint = c.type == TexType::kSint;
+        Fixture fx;
+        pp::State& st = *fx.st;
+        sh::Module m;
+        m.stage = sh::Stage::kFragment;
+        m.sampler(1, sh::TexTarget::k2D, sint ? sh::TexRet::kInt : sh::TexRet::kUint);
+        const uint32_t fc = m.input(sh::Sem::kFragCoord, 0, sh::Interp::kNoPerspective, 0x3);
+        const uint32_t o = m.output(sh::Sem::kColor, 0);
+        const uint32_t zero = m.imm_u(0, 0, 0, 0), t = m.temp(), v = m.temp();
+        m.emit(Op::kF2I, D(t, 0x3), I(fc));
+        m.emit(Op::kMov, D(t, 0xc), sh::msrc(zero));
+        sh::Inst& tx = m.emit(Op::kTxf, D(v), R(t), sh::msrc(zero));
+        tx.unit = 1, tx.target = sh::TexTarget::k2D;
+        m.emit(Op::kIAdd, D(v), R(v), sh::msrc(m.imm_u(kAdd[0], kAdd[1], kAdd[2], kAdd[3])));
+        m.emit(Op::kMov, O(o), R(v));
+        enc::Shader* fs = enc::shader_create(m);
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+        const uint32_t bytes = pp::fmt_info(c.fmt).bytes;
+        pp::TexBinding& tb = st.tex[pp::kStageFs][1];
+        tb.tex.fmt = c.fmt, tb.tex.mem = {0x20000, 16 * 16 * bytes}, tb.tex.width = tb.tex.height = 16;
+        st.color[0].fmt = c.fmt, st.color[0].pitch = kW * bytes;
+        st.blend[0].enable = true;
+        st.blend[0].src_rgb = st.blend[0].dst_rgb = st.blend[0].src_a = st.blend[0].dst_a = abi::PipeBlendFactor::kOne;
+        st.blend[0].logic = c.logic, st.blend[0].logic_op = abi::PipeLogicOp::kXor;
+        pp::Draw d;
+        d.count = 3;
+        enc::Pass pass;
+        const char* why = nullptr;
+        const bool drew = enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why);
+        check(("integer draw " + n).c_str(), drew);
+        if (!drew) std::printf("  why: %s\n", why ? why : "?");
+        const uint32_t tib_off = pass.tib.offset[0];
+        enc::PassWords w;
+        const uint8_t* stream = drew && enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+        Vdm vd;
+        if (stream) decode_draw(stream, vd);
+        const uint8_t* pw = stream ? fx.mock.at(vd.ppp, vd.ppp_words * 4) : nullptr;
+        check(("integer pass words " + n).c_str(), pw);
+        if (pw) {
+            const Usc fu = decode_usc(fx.mock, kUscBase + (uint64_t{decode_ppp(pw).fs[1]} >> 6 << 6));
+            const uint8_t* td = fu.textures.size() == 1 ? fx.mock.at(fu.textures[0].buffer, 2 * 24) : nullptr;
+            check(("integer texture table " + n).c_str(), td);
+            if (td) {
+                check_eq(("integer texture channels " + n).c_str(), bits(td + 24, 6, 7), fi.channels);
+                check_eq(("integer texture type " + n).c_str(), bits(td + 24, 13, 3), static_cast<uint32_t>(fi.type));
+            }
+            // The program on the interpreter: texel words per lane and channel, the tile prefilled with other bits
+            agxsim::Machine sim;
+            sim.lanes = 4;
+            map_memory(fx.mock, sim);
+            load_uniforms(fx.mock, fu, sim);
+            sim.cf.assign(64, std::vector<uint32_t>(agxsim::kMaxLanes, u(1.0f)));
+            auto texel = [](uint32_t l, uint32_t ch) { return 0x9e3779b9u * (l + 1) ^ (0x01020304u << ch); };
+            int bad_tex = 0;
+            sim.tex = [&](const agxsim::TexCall& call, uint32_t out[4]) {
+                if (!call.load || call.texture != 1 || call.coord[0] != 3 + call.lane || call.coord[1] != 5) ++bad_tex;
+                for (uint32_t ch = 0; ch < 4; ++ch) out[ch] = texel(call.lane, ch);
+            };
+            const uint32_t unit = c.tib == MemFmt::kI8 ? 1 : c.tib == MemFmt::kI16 ? 2 : 4;
+            const uint32_t mask = unit == 4 ? ~0u : (1u << (8 * unit)) - 1u;
+            for (uint32_t l = 0; l < 4; ++l) {
+                sim.sr_pos[0][l] = 3 + l, sim.sr_pos[1][l] = 5;
+                for (uint32_t ch = 0; ch < 4; ++ch) sim.tile[l][tib_off + ch * unit] = (0x5a5a5a5au + l + ch) & mask;
+            }
+            const bool ran = sim.run(code_at(fx.mock, kUscBase + fu.code));
+            check(("integer program runs " + n).c_str(), ran && !bad_tex);
+            if (!ran) std::printf("  sim: %s\n", sim.err.c_str());
+            for (uint32_t l = 0; ran && l < 4; ++l)
+                for (uint32_t ch = 0; ch < pp::fmt_info(c.fmt).comps; ++ch) {
+                    const uint32_t src = texel(l, ch) + kAdd[ch], dst = (0x5a5a5a5au + l + ch) & mask;
+                    check_eq(("integer tile bits " + n).c_str(), sim.tile[l][tib_off + ch * unit], (c.logic ? src ^ dst : src) & mask);
+                }
+        }
+        // End-of-tile store in the integer tile format through a PBE of the integer type
+        const Usc eu = drew ? decode_usc(fx.mock, kUscBase + w.eot_usc) : Usc{};
+        const std::vector<uint8_t> eot = drew ? code_at(fx.mock, kUscBase + eu.code) : std::vector<uint8_t>{};
+        check(("integer eot " + n).c_str(), eot.size() >= 18 && eu.textures.size() == 1);
+        if (eot.size() >= 18 && eu.textures.size() == 1) {
+            check_eq(("integer eot format " + n).c_str(), bits(&eot[6], 8, 1) | bits(&eot[6], 64, 3) << 1,
+                     static_cast<uint32_t>(c.tib));
+            const uint8_t* pbe = fx.mock.at(eu.textures[0].buffer, 24);
+            check(("integer pbe " + n).c_str(), pbe && bits(pbe, 6, 7) == fi.channels &&
+                                                   bits(pbe, 13, 3) == static_cast<uint32_t>(fi.type));
+        }
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, fs);
+    }
+}
+
+// GL 3.0 formats beyond 2.1: RGTC and float depth descriptors (EXT_texture_compression_rgtc, ARB_depth_buffer_float)
+void t_gl30_formats() {
+    using desc::TexType;
+    struct Case {
+        abi::PipeFmt fmt;
+        uint32_t channels;
+        TexType type;
+    };
+    const Case cs[] = {
+        {abi::PipeFmt::kBc4Unorm, desc::channels::kBc4, TexType::kUnorm}, {abi::PipeFmt::kBc4Snorm, desc::channels::kBc4, TexType::kSnorm},
+        {abi::PipeFmt::kBc5Unorm, desc::channels::kBc5, TexType::kUnorm}, {abi::PipeFmt::kBc5Snorm, desc::channels::kBc5, TexType::kSnorm},
+    };
+    for (const Case& c : cs) {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        sh::Module m = tex_fs(0);
+        enc::Shader* fs = enc::shader_create(m);
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+        pp::TexBinding& tb = st.tex[pp::kStageFs][0];
+        tb.tex.fmt = c.fmt, tb.tex.mem = {0x20000, 1024}, tb.tex.width = tb.tex.height = 16;
+        tb.samp.min = tb.samp.mag = abi::PipeFilter::kLinear;
+        pp::Draw d;
+        d.count = 3;
+        enc::Pass pass;
+        const char* why = nullptr;
+        const bool drew = enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why);
+        check("rgtc draw", drew);
+        enc::PassWords w;
+        const uint8_t* stream = drew && enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+        Vdm vd;
+        if (stream) decode_draw(stream, vd);
+        const uint8_t* pw = stream ? fx.mock.at(vd.ppp, vd.ppp_words * 4) : nullptr;
+        const Usc fu = pw ? decode_usc(fx.mock, kUscBase + (uint64_t{decode_ppp(pw).fs[1]} >> 6 << 6)) : Usc{};
+        const uint8_t* td = fu.textures.size() == 1 ? fx.mock.at(fu.textures[0].buffer, 24) : nullptr;
+        check("rgtc descriptor", td && bits(td, 6, 7) == c.channels && bits(td, 13, 3) == static_cast<uint32_t>(c.type));
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, fs);
+    }
+    // Z32F with and without a stencil plane as depth targets: ZLS format 32F
+    for (abi::PipeFmt f : {abi::PipeFmt::kZ32Float, abi::PipeFmt::kZ32FloatS8X24Uint}) {
+        enc::ZsLayout zl;
+        check("float depth layout", enc::zs_layout(f, kW, kH, zl) && zl.depth && !zl.z16 && zl.stencil == (f != abi::PipeFmt::kZ32Float));
+    }
+}
+
 // sRGB: texture descriptors decode before filtering, targets blend and clear in linear space through the SRGBA8
 // tile format and their PBE encodes (GL 4.6 8.24, 17.3.7)
 void t_srgb() {
@@ -2304,12 +2467,36 @@ void t_queries() {
     check("hooks attach", attach_pipe(dev, b) && dev.pipe_query_create && dev.pipe_query_result);
     abi::PipeCaps caps{};
     dev.pipe_caps(&dev, caps);
+    // AGX_CAPS_OUT=file: PipeCaps, the PipeFmt count and each format's caps, for gl_glsl_test caps (run_tests.sh)
+    if (const char* out = std::getenv("AGX_CAPS_OUT")) {
+        abi::PipeCaps fc = caps;
+        if (dev.pipe_tex_views) fc.features |= abi::kPipeFeatTexView; // as gpu-srv reports it
+        FILE* f = std::fopen(out, "wb");
+        const uint32_t n = static_cast<uint32_t>(abi::PipeFmt::kCount);
+        bool ok = f && std::fwrite(&fc, sizeof(fc), 1, f) == 1 && std::fwrite(&n, 4, 1, f) == 1;
+        for (uint32_t i = 0; ok && i < n; ++i) {
+            const uint32_t v = dev.pipe_fmt_caps(&dev, static_cast<abi::PipeFmt>(i));
+            ok = std::fwrite(&v, 4, 1, f) == 1;
+        }
+        check("caps written", f && !std::fclose(f) && ok);
+    }
     check_eq("samples bits", caps.samples_bits, 64);
     check_eq("sample counts of the GPU the encoder supports", caps.sample_counts, 1 | 2 | 4);
     constexpr uint32_t kTargets = abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                                   abi::kPipeFeatTexCubeArray | abi::kPipeFeatCubeFaces | abi::kPipeFeatShadow |
                                   abi::kPipeFeatDepthClamp;
     check_eq("texture targets, shadow, seamful cubes, depth clamp", caps.features & kTargets, kTargets);
+    constexpr uint32_t kGl30 = abi::kPipeFeatInteger | abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat |
+                               abi::kPipeFeatDepthFloat | abi::kPipeFeatTexRgtc;
+    check_eq("GL 3.0 formats", caps.features & kGl30, kGl30);
+    check_eq("no transform feedback", caps.features & abi::kPipeFeatStreamOut, 0);
+    check_eq("gathers", caps.max_gather_comps, 4);
+    check_eq("RGB9E5 sampled, not rendered", dev.pipe_fmt_caps(&dev, abi::PipeFmt::kR9G9B9E5Float) & (abi::kFmtCapRender | abi::kFmtCapFilter),
+             abi::kFmtCapFilter);
+    check_eq("integer targets unfiltered", dev.pipe_fmt_caps(&dev, abi::PipeFmt::kR16G16Sint) & (abi::kFmtCapRender | abi::kFmtCapFilter),
+             abi::kFmtCapRender);
+    check("float targets filtered", (dev.pipe_fmt_caps(&dev, abi::PipeFmt::kR32G32B32A32Float) & abi::kFmtCapFilter) &&
+                                       (dev.pipe_fmt_caps(&dev, abi::PipeFmt::kZ32FloatS8X24Uint) & abi::kFmtCapRender));
     pp::State& st = *fx.st;
     pp::Draw d;
     d.count = 3;
@@ -2425,6 +2612,8 @@ void t_queries() {
 
 int main() {
     t_queries();
+    t_integer();
+    t_gl30_formats();
     t_draw_end_to_end(false);
     t_draw_end_to_end(true);
     t_variants_and_errors();

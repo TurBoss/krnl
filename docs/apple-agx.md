@@ -54,7 +54,8 @@ after multisampling 93% (530/570) and 89% (2578/2912), after texture ops 92% (56
 Hand mutations of the encoder (`encode_test`): two-sided colour, clamping, polygon stipple, smooth points,
 separate stencil and layered depth textures 24/24 (one equivalent mutant left out, its line removed); blit draws
 (`blit_test`) 20/20 (UDiv/IDiv on non-negative values equivalent; a dead sampler setup removed); blit routing and
-the program cache across backends in the hooks (`encode_test`) 4/4.
+the program cache across backends in the hooks (`encode_test`) 4/4; integer textures and targets 9/9 and the GL 3.0
+caps 4/4 (`encode_test`).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -297,19 +298,37 @@ not offered (the hooks count samples and fences only).
 
 Caps: 3D, cube, array and cube array textures (GPU tiled, views at their first layer), seamful cube maps
 (`kPipeSamplerCubeFaces`), shadow samplers and depth clamp are offered; encode_test checks their descriptors, the
-sampler bit and the cull word (hand mutations 6/6).
+sampler bit and the cull word (hand mutations 6/6). GL 3.0 formats: integer textures and targets
+(`kPipeFeatInteger`), snorm, 16-bit norm and packed float formats (`kPipeFeatFmtWide`), float filtering
+(`kPipeFeatTexFloat`, agx_pipe.c:2054-2055), Z32F with and without S8 (`kPipeFeatDepthFloat`), BC4/BC5
+(`kPipeFeatTexRgtc`) and gathers (`max_gather_comps` 4, agx_pipe.c:2141). RGB9E5 is sampled but not reported as
+renderable, as Mesa (agx_pipe.c:2265-2267). encode_test `t_integer` runs integer texel fetches into integer targets
+of 8, 16 and 32-bit channels and RGB10A2UI on the interpreter (raw words in the tile, blending ignored, XOR logic
+op applied, descriptor and PBE type, end-of-tile store format against formats.c:87-135), `t_gl30_formats` the
+RGTC descriptors and float depth layouts; hand mutations of the integer paths 9/9. BC1-3, BC6H/BC7 and ETC2 are in
+the format table but not claimed (`kPipeFeatTexCompressed`, `kPipeFeat2TexBptc`, `kPipeFeat2TexEtc2`).
 
 ## Conformance gaps (2026-12-24)
 
-What libGL and Vulkan need beyond the caps, by the level they would open. GL stays 2.1 until the first group:
+What libGL and Vulkan need beyond the caps, by the level they would open. GL stays 2.1 until the first group.
+The caps as libGL sees them: `AGX_CAPS_OUT=<file> gpu/drivers/apple-agx/test/run_encode.sh`, then
+`objs/host/bin/gl_glsl_test caps <file> -v30 <extensions>` (built by `tests/host/run_tests.sh gl_glsl_test`).
+On 2026-12-24 it reports GL 2.1 with GLSL 1.30 and every 3.0 extension except GL_EXT_transform_feedback; with the
+stream-out bit added to the file the version is 3.0.
 
-- GL 3.0: `kPipeFeatInteger`, `kPipeFeatFmtWide` and `kPipeFeatTexFloat` (GLSL 1.30, integer and wide formats,
-  float filtering). The compiler, integer targets, formats and borders exist; what is missing is a test of
-  integer textures and targets through the encoder before the claim. Transform feedback (`kPipeFeatStreamOut`)
-  is declined.
+- GL 3.0: transform feedback (`kPipeFeatStreamOut`, design below) is the only missing part. Conditional rendering
+  (NV_conditional_render) is offered with the occlusion queries: libGL waits for the result in the WAIT modes and
+  draws while it is unknown in the NO_WAIT modes, as asahi does on the CPU (agx_query.c:609-626); there is no
+  documented predication state in the command stream.
 - GL 3.1: buffer textures (refused; `max_texel_buffer` 0).
 - GL 3.2: geometry shaders (design above), layered targets and layer outputs.
-- GL 3.3: GPU timer queries (gpu-srv reports its CPU clock; no timer query in the hooks).
+- GL 3.3: GPU timer queries (gpu-srv reports its CPU clock; no timer query in the hooks). The firmware stamps allow
+  them: every vertex, fragment and compute command has `timestamp_pointers` (start and end addresses) that
+  `submit.cc` already points at a `RenderTimestamps` block per pass, and a second `user_timestamp_pointers` pair.
+  A query would record the passes between its begin and end and take the earliest start and latest end once they
+  passed, as asahi (agx_query.c:410-418, agx_batch.c:1063-1069). Open: the tick rate. Mesa converts with
+  `command_timestamp_frequency_hz` from the kernel (agx_device.c:491-499); the drm/asahi source of that value is
+  not checked here.
 - GL 4.0: sample shading and interpolation ops, tessellation, doubles; `max_gather_comps` (Tg4 is compiled; libGL
   needs the integer claim for gathers, so it is set with that).
 - Declined draws that a 2.1 context can reach: line stipple and smooth lines (see Draw encoder), smooth points
@@ -341,9 +360,20 @@ device memory (src/poly, shared with Honeykrisp); the plan follows its structure
   interpreter, `sw_pipe_geom.cc` for geometry shader output order.
 - Memory: a per-pass heap with a bump allocator for the variable outputs (geometry.h:111-143), sized from the
   counts, so no fixed limits on emitted vertices beyond the shader's declared maximum.
+- Transform feedback: the command stream has no stream-out state (cmdbuf.xml) and Metal has none; asahi layers it
+  on the geometry emulation, adding a passthrough geometry program whenever the last vertex stage has outputs for
+  bound targets (agx_state.c:4293-4302). The pre-GS kernel gets per buffer the base, size, the offset counter and
+  the generated/overflow query slots (agx_state.c:3931-3975) and writes whole primitives only; buffers written are
+  flushed from their readers before the next draw (agx_state.c:4840-4860); direct draws without geometry stages
+  count generated primitives on the CPU (agx_streamout.c:146-176). Here: `StreamOut` decls (`pipe.h`) select the
+  VS outputs the passthrough program stores in primitive order (strips, fans and loops decomposed as
+  `sw_pipe_geom.cc` does), `append` continues from the counter kept per buffer in device memory, the 1x1x1 kernel
+  clamps the primitive count to the smallest buffer, and `kPipeRsDiscard` sets the cull word's rasterizer discard
+  bit. A VS writing to the buffers directly would only be right for non-indexed lists: the hardware may shade an
+  indexed vertex more than once or share it between primitives, and strips write each vertex up to three times.
 - Missing pieces before this can run: VDM indirect (indexed) draws consuming the pre-GS draw words, the firmware
   compute commands ordered before the render command of the same pass with a barrier, layered targets and layer
-  outputs, stream-out (kPipeFeatStreamOut) and the query hooks.
+  outputs, stream-out (kPipeFeatStreamOut, above) and the query hooks.
 
 ## Open before attach_pipe
 
@@ -454,8 +484,12 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
    window y flip), point smooth (point-sprite and smooth point tests), depth cube and array textures
    (fbo-depth-array, texture shadow cube), separate stencil attachments (fbo-stencil, fbo-depthstencil), scaled
    and depth/stencil blits (fbo-blit-stretch, fbo-depthstencil blit, fbo-blit-d24s8).
-7. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
-8. Without the options the firmware is not touched and gpu-srv renders in software.
+7. GL 3.0 formats: piglit ext_texture_integer (fbo-integer, texture-integer-glsl130, fbo-blending-formats
+   GL_EXT_texture_integer), arb_texture_float and arb_color_buffer_float filtering, ext_packed_float,
+   ext_texture_shared_exponent (sampling only), arb_depth_buffer_float (fbo-depth-formats, depthstencil-render-miplevels
+   with 32F_8), ext_texture_compression_rgtc and arb_texture_gather tests: against the software path.
+8. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
+9. Without the options the firmware is not touched and gpu-srv renders in software.
 
 ### Firmware UNVERIFIED (nothing here has run on hardware)
 
@@ -541,6 +575,9 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 - Storage: the `atomic` encoding (applegpu models bits 45-46 as one field that selects 64-bit min/max with
   cmpxchg; Mesa's reading is used), the hardware dropping helper stores, NaN depth under ALWAYS for NEVER, the
   barrier sequence, and that writes of a pass are visible to later passes without more than the pass end.
+- GL 3.0 formats: texture_load of integer formats returning 32-bit words (sint sign-extended, assumed by the
+  integer test's texel model), the PBE packing RGB10A2UI from I16 tile channels and truncating 8 and 16-bit
+  integers, BC4/BC5 decoding and 32-bit float filtering as Mesa claims them.
 - Blit draws: the stencil REPLACE per bit under the write mask, depth output of converted formats, texture_load
   of depth and stencil planes in the blit programs.
 - GL 2.1 conversions: `get_sr` 62 as backfacing with the PPP winding (two-sided colour), the polygon stipple
