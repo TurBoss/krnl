@@ -788,6 +788,87 @@ void test_notes() {
     run("filter across cube map edges", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.cube_faces = false, s.tex[1][0].samp.mag = s.tex[1][0].samp.min = abi::PipeFilter::kLinear; });
 }
 
+// The fixed function program of every texture unit the fixed caps give (max_fs_units): the combiners of one unit
+// through all operations, sources and operands of one half with the other at random give the most instructions of a
+// unit; that many in every unit and colour sum and fog fit both encodings, else the caps promise units a draw cannot
+// have. Random combinations of all units encode.
+void test_fixed_units(uint32_t trials) {
+    namespace U = fb::r300::us;
+    const float fog[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    for (const bool r500 : {false, true}) {
+        open_card(r500 ? kR520 : kR300);
+        abi::PipeCaps caps{};
+        dev()->pipe_caps(dev(), caps);
+        const uint32_t units = caps.max_fs_units;
+        const U::Limits& lim = r500 ? U::kR500Limits : U::kR300Limits;
+        P::Fixed ff{};
+        auto src = [&] { const uint32_t v = rnd(5); return v == 4 ? static_cast<uint32_t>(abi::PipeEnvSrc::kTexture0) + rnd(units) : v; };
+        auto random_half = [&](abi::PipeTexEnv& e, bool alpha) {
+            (alpha ? e.op_a : e.op_rgb) = rnd(alpha ? 6 : 8), (alpha ? e.shift_a : e.shift_rgb) = rnd(3);
+            for (uint32_t i = 0; i < 3; ++i) (alpha ? e.src_a : e.src_rgb)[i] = src(), (alpha ? e.operand_a : e.operand_rgb)[i] = alpha ? 2 + rnd(2) : rnd(4);
+        };
+        auto size = [&](uint32_t mask) {
+            U::Program p;
+            U::fixed_program({&ff, mask, 0, true, true, fog, r500}, p);
+            return static_cast<uint32_t>(p.alu.size());
+        };
+        const uint32_t base = size(0);
+        uint32_t one = 0;
+        for (const bool alpha : {false, true}) {
+            const uint32_t ops = alpha ? 6 : 8, srcs = 5, operands = alpha ? 2 : 4, per = srcs * operands;
+            for (uint32_t c = 0; c < ops * per * per * per; ++c) {
+                abi::PipeTexEnv& e = ff.unit[0].env;
+                random_half(e, !alpha);
+                uint32_t v = c;
+                (alpha ? e.op_a : e.op_rgb) = v % ops, v /= ops;
+                for (uint32_t i = 0; i < 3; ++i, v /= per) {
+                    const uint32_t sv = v % per % srcs;
+                    (alpha ? e.src_a : e.src_rgb)[i] = sv == 4 ? static_cast<uint32_t>(abi::PipeEnvSrc::kTexture0) : sv;
+                    (alpha ? e.operand_a : e.operand_rgb)[i] = (alpha ? 2 : 0) + v % per / srcs;
+                }
+                one = std::max(one, size(1) - base);
+            }
+        }
+        const uint32_t worst = base + units * one;
+        check(worst <= lim.alu, "%s fixed programs of %u units: up to %u ALU instructions of %u", r500 ? "R500" : "R300", units, worst, lim.alu);
+        uint32_t bad = 0;
+        for (uint32_t t = 0; t < trials; ++t) {
+            for (uint32_t u = 0; u < units; ++u) random_half(ff.unit[u].env, false), random_half(ff.unit[u].env, true), rand4(ff.unit[u].env.constant, 0, 1);
+            const uint32_t mask = (1u << units) - 1u;
+            U::Program p;
+            U::fixed_program({&ff, mask, rnd(mask + 1u), rnd(2) != 0, rnd(2) != 0, fog, r500}, p);
+            U::R300Code c;
+            gpu::Vec<uint32_t> w;
+            bad += !(r500 ? U::encode_r500(p, w) : U::encode_r300(p, c));
+        }
+        check(bad == 0, "%s: %u of %u random fixed programs of %u units do not encode", r500 ? "R500" : "R300", bad, trials, units);
+        // drawn: every unit with random combiners on the card against GL's equations
+        std::unique_ptr<P::State> st(new_state(ff));
+        double worst_err = 0;
+        for (uint32_t t = 0; t < trials / 10u; ++t) {
+            for (uint32_t u = 0; u < units; ++u) { // constants on the 8-bit steps the reference takes them in
+                random_half(ff.unit[u].env, false), random_half(ff.unit[u].env, true);
+                for (float& c : ff.unit[u].env.constant) c = static_cast<float>(rnd(256)) / 255.0f;
+            }
+            emu::Color src[8 + soft::kUnits] = {{}, {}, random_color()}, want = src[2], got;
+            for (uint32_t u = 0; u < units; ++u) src[8 + u] = random_color();
+            g_notes.clear();
+            const bool ok = g_rig.fragment(*st, (1u << units) - 1u, src[2], src + 8, got);
+            for (uint32_t u = 0; u < units; ++u) {
+                src[0] = src[8 + u], src[1] = emu::unpack(argb(ff.unit[u].env.constant)), src[3] = want;
+                emu::Color o;
+                for (int k = 0; k < 4; ++k) o.c[k] = env_gl(ff.unit[u].env, k, src);
+                want = o;
+            }
+            double err = ok && g_notes.empty() ? 0 : 9;
+            for (int k = 0; k < 4; ++k) err = std::max(err, std::fabs(got.c[k] - want.c[k]));
+            worst_err = std::max(worst_err, err);
+        }
+        check(worst_err <= g_rig.env_error * units, "%s: fixed programs of %u units drawn, error %g", r500 ? "R500" : "R300", units, worst_err);
+        printf("%s fixed programs of %u units: up to %u ALU instructions (%u of a unit)\n", r500 ? "R500" : "R300", units, worst, one);
+    }
+}
+
 // R300_CAPS_OUT=file [card]: PipeCaps, the PipeFmt count and the caps of each format of the card with its programmable
 // hooks (gl_glsl_test caps)
 int dump_caps(const char* path, const char* card) {
@@ -821,7 +902,7 @@ int main(int argc, char** argv) {
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     test_probe();
     for (const CardKind k : {kR300, kR420, kR520}) open_card(k), test_env(argc > 3 ? static_cast<uint32_t>(atoi(argv[3])) : 4);
-    test_notes();
+    test_notes(), test_fixed_units(rounds * 250);
     for (const CardKind k : {kR300, kR420, kRv515, kRs480}) test_programs(k, rounds / 8 + 2); // RS480: the CPU's vertex stage
     const int only = argc > 4 ? atoi(argv[4]) : -1;
     for (int i = 0; i < kCards; ++i) {
