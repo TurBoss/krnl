@@ -75,6 +75,11 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   blending with a logic op) use `bitop` on the channel bits; tables of the destination alone are swapped. Colour
   masks are the `st_tile` mask; RGB10A2, RG11B10F and RGB9E5 cannot be masked (layout.h) and are written whole
   from the loaded value. Reading or keeping tile contents makes the pass type translucent (agx_linker.c:219-226).
+  Unorm logic ops convert to the channel bits exactly as `sw_fmt.h` unorm() (rounded product, corrected by the fma
+  remainder): one fma with 0.5 rounds 16-bit channels up early.
+- sRGB (`kPipeFeatSrgb`): R8G8B8A8/B8G8R8A8 sRGB targets use the SRGBA8 tile format, so blending, clears and
+  resolves see linear values and the tile buffer encodes; texture and PBE descriptors set their sRGB bits, so
+  filtering is linear and the end of tile stores the tile bytes as they are.
   The blend constant is `UniformKind::kBlendColor`, clamped to the target's kind.
 - Coverage (variant key `samples`, `sample_mask`, alpha to coverage and one): sample s is covered when it is in
   the API mask and colour 0 alpha >= (s + 0.5) / n as `sw_pipe` decides it (no dither, NaN none; one `fcmpsel` per
@@ -226,6 +231,8 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
   the slots (planes up to the highest enabled one are always selected here, as Mesa does).
 - Occlusion: whether the hardware adds to the slot or stores the pass count (the buffer is zeroed first, which is
   right for both), the slot size of 8 bytes, the counting mode values.
+- sRGB: the SRGBA8 tile format's conversions (the interpreter encodes and decodes as GL 4.6 eq. 8.17 and 17.1)
+  and that the PBE sRGB bit does not encode again.
 - Multisampling: the `st_tile`/`ld_tile` sample mask field and its register form, `sample_mask` with register
   operands, the test trigger `sample_mask 0xff, 0xff` without depth output, the MS texture_load coordinate word,
   ZLS of multisampled depth (the layout with samples, no sample count in the ZLS words), the blit pass without

@@ -798,6 +798,66 @@ void t_border() {
     enc::shader_destroy(fx.g, fs);
 }
 
+// sRGB: texture descriptors decode before filtering, targets blend and clear in linear space through the SRGBA8
+// tile format and their PBE encodes (GL 4.6 8.24, 17.3.7)
+void t_srgb() {
+    for (const abi::PipeFmt f : {abi::PipeFmt::kB8G8R8A8Srgb, abi::PipeFmt::kR8G8B8A8Unorm}) {
+        const bool srgb = f == abi::PipeFmt::kB8G8R8A8Srgb;
+        Fixture fx;
+        pp::State& st = *fx.st;
+        sh::Module m = tex_fs(1);
+        enc::Shader* fs = enc::shader_create(m);
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+        pp::TexBinding& tb = st.tex[pp::kStageFs][1];
+        tb.tex.fmt = f, tb.tex.mem = {0x20000, 1024}, tb.tex.width = 16, tb.tex.height = 4;
+        layout::Layout tl;
+        check("srgb target layout", enc::tex_layout(f, abi::PipeTexTarget::k2D, kW, kH, 1, 1, 1, tl));
+        pp::Surface& t0 = st.color[0];
+        t0 = pp::Surface{};
+        t0.mem = {0x40000, tl.size}, t0.fmt = f, t0.levels = 1;
+        t0.width = t0.tex_width = kW, t0.height = t0.tex_height = kH;
+        pp::Draw d;
+        d.count = 3;
+        enc::Pass pass;
+        const char* why = nullptr;
+        pp::Clear c;
+        c.mask = abi::kPipeClearColor;
+        c.color[0] = 0.25f, c.color[1] = 0.0031308f, c.color[2] = 1.0f, c.color[3] = 0.25f;
+        const bool drew = enc::pass_begin(st, pass, &why) && enc::pass_clear(pass, st, c) && enc::draw(fx.g, pass, st, d, &why);
+        check("srgb draw", drew);
+        enc::PassWords w;
+        const uint8_t* stream = drew && enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+        Vdm v;
+        if (stream) decode_draw(stream, v);
+        const uint8_t* pw = stream ? fx.mock.at(v.ppp, v.ppp_words * 4) : nullptr;
+        check("srgb pass words", pw);
+        if (!pw) continue;
+        const Usc fu = decode_usc(fx.mock, kUscBase + (uint64_t{decode_ppp(pw).fs[1]} >> 6 << 6));
+        const uint8_t* td = fu.textures.size() == 1 ? fx.mock.at(fu.textures[0].buffer + 24, 24) : nullptr;
+        check("srgb texture descriptor", td);
+        if (td) check_eq("texture srgb bit (cmdbuf.xml Texture sRGB)", bits(td, 108, 1), srgb);
+        const Usc eu = decode_usc(fx.mock, kUscBase + w.eot_usc);
+        const uint8_t* pd = eu.textures.size() == 1 ? fx.mock.at(eu.textures[0].buffer, 24) : nullptr;
+        check("pbe descriptor", pd);
+        if (pd) check_eq("pbe srgb bit", bits(pd, 125, 1), srgb);
+        // Clear value encoded by the tile format: 0.25 -> 137, the linear segment's end 0.0031308 -> 10
+        const Usc bu = decode_usc(fx.mock, kUscBase + w.bg_usc);
+        agxsim::Machine cs;
+        cs.lanes = 4;
+        const bool ran = bu.ok && cs.run(code_at(fx.mock, kUscBase + bu.code));
+        check("srgb clear program runs", ran);
+        if (ran) {
+            const uint32_t o = pass.tib.offset[0];
+            check_eq("srgb clear red", cs.tile[1][o], srgb ? 137 : 64);
+            check_eq("srgb clear green", cs.tile[1][o + 1], srgb ? 10 : 1);
+            check_eq("srgb clear blue", cs.tile[1][o + 2], 255);
+            check_eq("srgb clear alpha linear", cs.tile[1][o + 3], 64);
+        }
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, fs);
+    }
+}
+
 // Sampler LOD bias: a uniform of sampling shaders only, clamped to +-16 (agx_state.c:511)
 void t_lod_bias() {
     Fixture fx;
@@ -1235,6 +1295,7 @@ int main() {
     t_occlusion();
     t_alpha_coverage();
     t_multisample();
+    t_srgb();
     t_zs_texture();
     t_vertex_formats();
     t_tex_layout();

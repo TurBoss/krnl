@@ -985,9 +985,17 @@ struct Isel {
             return bitop(static_cast<uint8_t>((tt & 0x9) | (tt & 2) << 1 | (tt & 4) >> 1), b, a);
         };
         if (t.kind == RtKind::kInt) return ov(op(s, d));
-        // Unorm: the packed channel bits, rounded to nearest as the conversion to the format
+        // Unorm: the packed channel bits, x * max rounded half up exactly as sw_fmt.h unorm(): the nearest integer of
+        // the rounded product, corrected by the exact remainder (fma); a single fma rounds 16-bit values up early
         const uint32_t max = (1u << t.bits[c]) - 1u;
-        auto bits = [&](Opd x) { return ov(conv(Conv::kFToU32, ov(fma(x, kflt(static_cast<float>(max)), kflt(0.5f))), isa::Round::kRtz)); };
+        auto bits = [&](Opd x) {
+            const Opd r = ov(conv(Conv::kFToU32, ov(fmul(x, kflt(static_cast<float>(max)))), isa::Round::kRte));
+            Opd rf = ov(conv(Conv::kU32ToF, r, isa::Round::kRte));
+            rf.neg = true;
+            const Opd e = ov(fma(x, kflt(static_cast<float>(max)), rf));
+            const Opd adj = ov(fcsel(FCond::kLt, e, kflt(-0.5f), kint(~0u), ov(fcsel(FCond::kLt, e, kflt(0.5f), kint(0), kint(1)))));
+            return ov(iadd(r, adj));
+        };
         const uint32_t r = bitop(kTtAnd, ov(op(bits(clamp_to(RtKind::kUnorm, s)), bits(d))), kint(max));
         return ov(fmul(ov(conv(Conv::kU32ToF, ov(r), isa::Round::kRte)), kflt(1.0f / static_cast<float>(max))));
     }

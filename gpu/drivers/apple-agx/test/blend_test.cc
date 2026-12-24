@@ -332,7 +332,7 @@ constexpr PipeFmt kBlendFmts[] = {
     PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR8Unorm, PipeFmt::kR8G8Unorm, PipeFmt::kR8G8B8A8Snorm,
     PipeFmt::kR16G16B16A16Unorm, PipeFmt::kR16G16Snorm, PipeFmt::kR16G16B16A16Float, PipeFmt::kR32G32B32A32Float,
     PipeFmt::kR32Float, PipeFmt::kR16Float, PipeFmt::kB5G6R5Unorm, PipeFmt::kB5G5R5A1Unorm, PipeFmt::kB4G4R4A4Unorm,
-    PipeFmt::kR10G10B10A2Unorm, PipeFmt::kR8G8B8A8Srgb,
+    PipeFmt::kR10G10B10A2Unorm, PipeFmt::kR8G8B8A8Srgb, PipeFmt::kB8G8R8A8Srgb,
 };
 constexpr PipeFmt kIntFmts[] = {PipeFmt::kR8G8B8A8Uint, PipeFmt::kR16Sint, PipeFmt::kR32G32Uint, PipeFmt::kR8G8Sint};
 
