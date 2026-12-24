@@ -10,6 +10,7 @@ ASan, a static C library and the kernel of the host with its modules. The damage
 import importlib
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -50,6 +51,7 @@ def judge(*args):
     r = subprocess.run([str(a) for a in args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if r.returncode:
         raise RuntimeError(f"{' '.join(map(str, args))}: {r.stdout.decode(errors='replace')}")
+    return r.stdout.decode(errors="replace")
 
 
 def damaged(directory, tools):
@@ -97,6 +99,19 @@ def hard_links(guest, at):
     guest.run(f"ln {at}/links/a /ext2/a", "ross-device", status=1)
 
 
+def compression(guest, at):
+    """New files in a directory with the property are compressed, if that makes them smaller"""
+    guest.run(f"btrfs property set {at}/made compression lzo", "only zstd and none", status=1)
+    guest.run(f"btrfs property get {at}/none", "No such file", status=1)
+    guest.run(f"mkdir {at}/packed && btrfs property set {at}/packed compression zstd && mkdir {at}/packed/sub && cp /ext2/text /ext2/new {at}/packed/sub")
+    guest.run(f"btrfs property get {at}/packed/sub/text compression", "compression=zstd")
+    guest.run(f"cmp /ext2/text {at}/packed/sub/text && cmp /ext2/new {at}/packed/sub/new")
+    guest.run(f"cp /ext2/text {at}/packed/plain && btrfs property set {at}/packed/plain compression none && cp /ext2/text {at}/packed/plain")
+    guest.run(f"btrfs property set {at}/packed compression '' && cp /ext2/text {at}/packed/later")
+    if "compression" in guest.run(f"btrfs property get {at}/packed/later"):
+        raise RuntimeError("a file has a property that its directory had before")
+
+
 def make_and_use(guest, disk, device, mkfs, force, fsck):
     at = f"/{disk.name}"
     guest.run(f"{mkfs} {device}", timeout=60)
@@ -109,6 +124,7 @@ def make_and_use(guest, disk, device, mkfs, force, fsck):
     guest.run(f"for i in {' '.join(map(str, range(30)))}; do echo $i > '{at}/made/Entry number '$i || break; done")
     if fsck == "fsck.btrfs":
         hard_links(guest, at)
+        compression(guest, at)
         guest.run(f"btrfs subvolume snapshot {at} {at}/snap")
         guest.run(f"rm {at}/new.bin")
         guest.run(f"cp /ext2/new {at}/new.bin")
@@ -124,8 +140,27 @@ def make_and_use(guest, disk, device, mkfs, force, fsck):
     guest.run(f"cat '{at}/made/Entry number 29'", "29")
     if fsck == "fsck.btrfs":
         guest.run(f"cat {at}/snap/made/moved && stat -c %h {at}/links/b", "47")
+        guest.run(f"for i in sub/text plain later; do cmp /ext2/text {at}/packed/$i || break; done && cmp /ext2/new {at}/packed/sub/new")
+        guest.run(f"btrfs property get {at}/packed/plain", "compression=none")
     guest.run(f"(echo umount {at} > /proc/svc)")
     fat.passed(f"{disk.name}: {mkfs}, used{', ' + fsck if fsck else ''}")
+
+
+def linux_reads(directory, image, text):
+    """Linux has the same data in the compressed files, in less space"""
+    tree = judge("btrfs", "inspect-internal", "dump-tree", "-t", "fs", image)
+    sizes = [tuple(map(int, m)) for m in re.findall(r"extent data disk byte \d+ nr (\d+)\n.*? nr (\d+) ram \d+\n\s*extent compression 3 ", tree)]
+    disk, data = map(sum, zip(*sizes))
+    if data < len(text) or disk * 2 > data:
+        raise RuntimeError(f"{data} bytes are compressed to {disk}")
+    want = 14695981039346656037
+    for b in text:
+        want = (want ^ b) * 1099511628211 % 2**64
+    out = links.fill_with_linux(directory, [("btrfs", image)], "dump")
+    for name in "packed/sub/text", "packed/plain", "packed/later":
+        if not re.search(rf"\./{name} .* data {want:x} ", out):
+            raise RuntimeError(f"Linux reads something else from {name}")
+    fat.passed(f"Linux reads the compressed files, {disk} bytes for {data}")
 
 
 def main(directory):
@@ -138,6 +173,8 @@ def main(directory):
     for tool in TOOLS:
         shutil.copy(f"build/x86_64/user/ext2_{tool}.elf", root / "bin" / tool)
     (root / "new").write_bytes(os.urandom(700077))
+    text = "".join(f"line {i} of a text, {i * i % 9973}\n" for i in range(50000)).encode()
+    (root / "text").write_bytes(text)
     fat.host("mke2fs", "-q", "-t", "ext2", "-F", "-d", root, system, "64M")
     new = [Disk(directory, "part", 100, parted=True), Disk(directory, "small", 8), Disk(directory, "btrfs", 300), Disk(directory, "second", 40), Disk(directory, "exfat", 100, parted=True)]
     broken = damaged(directory, tools)
@@ -182,6 +219,7 @@ def main(directory):
     for d in btrfs:
         judge("btrfs", "check", "--check-data-csum", d.image)
     fat.passed("fsck.fat, fsck.exfat, btrfs check and e2fsck find no damage")
+    linux_reads(directory, new[2].image, text)
     exfats = [exfat, broken[2].image, broken[3].image]
     links.fill_with_linux(directory, [("btrfs", d.image) for d in btrfs] + [("exfat", i) for i in exfats])
     for image in exfats:

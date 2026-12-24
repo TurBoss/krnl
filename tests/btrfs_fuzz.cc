@@ -355,7 +355,11 @@ struct Fuzz : Model {
         Bytes content = *old;
         const size_t from = random() % 4 ? random() % (content.size() + 1) : content.size() + random() % 40000;
         Bytes data(1 + random() % (random() % 3 ? largest : 3000));
-        for (uint8_t& b : data) b = static_cast<uint8_t>(random());
+        const unsigned kind = random() % 3, letters = 1 + random() % 40;
+        for (size_t i = 0; i < data.size(); ++i) { // noise, few letters, or both in turn
+            const bool noise = kind == 0 || (kind == 1 && (i >> 16 & 1u));
+            data[i] = static_cast<uint8_t>(noise ? random() : i % 97 < 60 ? i / 97 % letters : random() % letters);
+        }
         size_t wrote = 0;
         if (!worked_in(dir, fs->write_file(n, from, data.data(), data.size(), &wrote))) return;
         CHECK(wrote > 0 && wrote <= data.size());
@@ -404,6 +408,17 @@ struct Fuzz : Model {
         }
     }
 
+    // New data in the file, or in all that is made in the directory, is compressed from now on, or no more.
+    void step_compression() {
+        const std::string path = files.empty() || random() % 3 ? *pick(dirs) : pick(files)->first;
+        static const char* const values[] = {"zstd", "zstd", "zstd", "none", ""};
+        const std::string value = values[random() % 5];
+        btrfs::BtrfsInode n = inode(path);
+        if (!worked_in(dirs.count(path) ? path : parent(path), fs->set_compression(n, value.data(), value.size()))) return;
+        usr::Vec<char> got;
+        CHECK(fs->read_compression(n, got) && std::string(got.data(), got.size()) == value);
+    }
+
     // One more name for a file, or so many that they do not fit into one item
     void step_links() {
         if (files.empty()) return;
@@ -431,6 +446,7 @@ struct Fuzz : Model {
         }
         if (random() % 25 == 0) return step_subvolumes();
         if (random() % 15 == 0) return step_links();
+        if (random() % 40 == 0) return step_compression();
         const unsigned what = random() % 100;
         if (what < 25) {
             const std::string path = new_name(), dir = parent(path), name = leaf(path);
@@ -692,9 +708,16 @@ int main(int argc, char** argv) {
     }
     for (const auto& s : f.subvols) if (!s.first.empty()) skip << s.first << '\n';
     for (const std::string& h : f.holes) skip << h << '\n';
+    size_t packed = 0;
+    for (const auto& file : f.files) {
+        usr::Vec<btrfs::BtrfsFs::OldExtent> extents;
+        const auto n = f.inode(file.first);
+        f.fs->collect_extents(f.fs->tree_of(n), n.ino, extents);
+        for (const auto& e : extents) packed += e.compression != 0;
+    }
     size_t maps = 0;
     for (const auto& c : f.fs->chunks) maps += c.free_bitmaps;
-    std::printf("%zu operations, %zu refused, %zu files, %zu superblocks spared, levels %u %u %u, generation %llu, %zu of %zu block groups new, %zu with bitmaps, %zu power cuts, %zu snapshots, %zu subvolumes removed, %zu links, %zu checks with shared orphans, %zu writes, %zu flushes\n",
+    std::printf("%zu operations, %zu refused, %zu files, %zu superblocks spared, levels %u %u %u, generation %llu, %zu of %zu block groups new, %zu with bitmaps, %zu power cuts, %zu snapshots, %zu subvolumes removed, %zu links, %zu compressed extents, %zu checks with shared orphans, %zu writes, %zu flushes\n",
                 f.done - 1, f.refused, f.files.size(), f.copies, f.fs->top().level, f.fs->extent_root.level, f.fs->csum_root.level,
-                static_cast<unsigned long long>(f.fs->generation), f.fs->chunks.size() - f.groups, f.fs->chunks.size(), maps, f.cuts, f.snapshots, f.deleted, f.links, f.silent, f.disk.writes, f.disk.flushes);
+                static_cast<unsigned long long>(f.fs->generation), f.fs->chunks.size() - f.groups, f.fs->chunks.size(), maps, f.cuts, f.snapshots, f.deleted, f.links, packed, f.silent, f.disk.writes, f.disk.flushes);
 }

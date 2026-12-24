@@ -166,6 +166,7 @@ struct OpenFid {
     bool              is_ctl = false;
     bool              writable = false;
     bool              lost = false; // with the transaction that made it
+    bool              asks = false; // .ctl: about the property of the inode
     btrfs::BtrfsInode inode{};
 };
 
@@ -229,8 +230,9 @@ struct Word {
     size_t      len;
 };
 
-// "subvolume", "delete", "snapshot" and "snapshot-ro" (read only) with the paths, each after a NUL
-int32_t subvol_command(Tree& tree, const usr::Client& who, const char* text, size_t size) {
+// "subvolume", "delete", "snapshot" and "snapshot-ro" (read only) with the paths, each after a NUL,
+// "compression" with a path and what the file gets, "zstd", "none" or nothing, and "get-compression", after which .ctl has the answer
+int32_t run_command(Tree& tree, const usr::Client& who, OpenFid& ctl, const char* text, size_t size) {
     btrfs::BtrfsFs& fs = tree.fs;
     usr::Vec<char> line; // the client may change what it sent
     usr::Vec<Word> words;
@@ -246,10 +248,24 @@ int32_t subvol_command(Tree& tree, const usr::Client& who, const char* text, siz
         return usr::walk_inside(tree, who, path.text, path.len, follow, at);
     };
     if (words.size() < 2) return abi::kErrInval;
+    Walked at;
+    if (is("compression") || is("get-compression")) {
+        const int32_t status = find(words[1], true, at);
+        if (status < 0) return status;
+        ctl.asks = is("get-compression");
+        ctl.inode = at.node;
+        if (ctl.asks) return words.size() == 2u ? abi::kErrOk : abi::kErrInval;
+        const Word value = words.size() == 3u ? words[2] : Word{"", 0};
+        if (words.size() > 3u || (value.len != 0 && !usr::str_eq(value.text, value.len, "zstd") && !usr::str_eq(value.text, value.len, "none"))) return abi::kErrInval;
+        if (!who.may(Tree::owner(at.node), usr::kMayWrite) || !fs.can_change(at.node)) return abi::kErrPerm;
+        if (at.node.is_symlink || (value.len == 4u && value.text[0] == 'z' && !fs.may_compress(at.node))) return abi::kErrInval;
+        if (!fs.set_compression(at.node, value.text, value.len)) return abi::kErrIo;
+        refresh_open_inodes(at.node);
+        return abi::kErrOk;
+    }
     const bool is_snapshot = is("snapshot"), is_read_only = is("snapshot-ro");
     if (words.size() != (is_snapshot || is_read_only ? 3u : 2u)) return abi::kErrInval;
     if (fs.read_only) return abi::kErrPerm;
-    Walked at;
     if (is("delete")) {
         const int32_t status = usr::may_remove(tree, who, find(words[1], false, at), at);
         if (status < 0) return status;
@@ -467,7 +483,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (slot < 0) {
                         reply_status = abi::kErrNoMem;
                     } else {
-                        g_fids[slot] = OpenFid{true, true, (msg.file_offset & abi::kOpenWrite) != 0, false, btrfs::BtrfsInode{}};
+                        g_fids[slot] = OpenFid{true, true, (msg.file_offset & abi::kOpenWrite) != 0, false, false, btrfs::BtrfsInode{}};
                         reply_status = slot + 1;
                     }
                 } else {
@@ -500,7 +516,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (slot < 0) {
                             reply_status = abi::kErrNoMem;
                         } else if (reply_status == abi::kErrOk) {
-                            g_fids[slot] = OpenFid{true, false, want_write, false, ent};
+                            g_fids[slot] = OpenFid{true, false, want_write, false, false, ent};
                             reply_status = slot + 1;
                         }
                     }
@@ -528,7 +544,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = abi::kErrInval;
                 } else if (g_fids[fid - 1u].is_ctl) {
                     usr::Vec<char> info;
-                    reply_status = describe(fs, msg.client_uid == 0, info)
+                    OpenFid& f = g_fids[fid - 1u];
+                    reply_status = (f.asks ? fs.read_compression(f.inode, info) && info.push('\n') : describe(fs, msg.client_uid == 0, info))
                         ? static_cast<int32_t>(usr::read_slice(info.data(), info.size(), msg.file_offset, dst + msg.shm_offset, msg.len))
                         : static_cast<int32_t>(abi::kErrNoMem);
                 } else if (g_fids[fid - 1u].lost) {
@@ -586,7 +603,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             reply_status = static_cast<int32_t>(wlen);
                         }
                     } else {
-                        reply_status = subvol_command(tree, usr::Client(ring, msg), src, wlen);
+                        reply_status = run_command(tree, usr::Client(ring, msg), g_fids[fid - 1u], src, wlen);
                         if (reply_status == abi::kErrOk) reply_status = static_cast<int32_t>(wlen);
                     }
                 } else if (g_fids[fid - 1u].lost) {

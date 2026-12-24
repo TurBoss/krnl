@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "abi/endian.h"
+#include "common/compress.h"
 #include "common/crc32c.h"
 #include "common/decompress.h"
 #include "common/lru_cache.h"
@@ -302,6 +303,9 @@ struct BtrfsFs {
     usr::Vec<uint8_t> level_buf{};
     usr::Vec<uint8_t> path_buf{}; // the nodes that change_item() came by
     usr::Vec<uint8_t> node_buf{};
+    usr::ZstdCompressor compressor{};
+    usr::Vec<uint8_t> unpacked{}; // the compressed extent that was read last
+    uint64_t unpacked_at = 0;
 
     // Pending frees deferred until after commit_transaction writes the new superblock
     // so CoW never overwrites blocks referenced by the previous committed generation!
@@ -603,6 +607,7 @@ struct BtrfsFs {
                 if (cand + len <= c_end) {
                     if (!add_used_range(cand, len)) return false;
                     if ((c.type & kBgMetadata) != 0) metadata_free -= len;
+                    if (unpacked_at >= cand && unpacked_at < cand + len) unpacked_at = 0;
                     *out_logical = cand;
                     return true;
                 }
@@ -1699,6 +1704,7 @@ struct BtrfsFs {
         wr_le32(raw + kInodeUid, ino.uid);
         wr_le32(raw + kInodeGid, ino.gid);
         wr_le32(raw + kInodeMode, ino.mode);
+        wr_le64(raw + kInodeFlags, ino.flags);
         wr_le64(raw + kInodeSequence, ino.sequence);
         wr_le64(raw + kInodeCtime, ino.ctime_sec);
         wr_le32(raw + kInodeCtime + 8u, ino.ctime_nsec);
@@ -2041,7 +2047,7 @@ struct BtrfsFs {
                             if (ov_start >= ov_end) return true;
 
                             if (encryption != 0 || other_enc != 0 ||
-                                (compression != 0 && compression != 1 && compression != 3)) {
+                                (compression != kCompressionNone && compression != kCompressionZlib && compression != kCompressionZstd)) {
                                 io_err = true;
                                 return false;
                             }
@@ -2068,17 +2074,23 @@ struct BtrfsFs {
                                     io_err = true;
                                     return false;
                                 }
-                                usr::Vec<uint8_t> comp_buf, raw_buf;
+                                usr::Vec<uint8_t> comp_buf;
                                 const uint8_t* csrc = nullptr;
                                 size_t csrc_len = 0;
-                                uint64_t disk_offset = 0;
+                                const uint64_t at = ext_type == kExtentInline ? 0 : rd_le64(data + kExtentDiskBytenr);
+                                const uint64_t src_off = (ext_type == kExtentInline ? 0 : rd_le64(data + kExtentOffset)) + (ov_start - ext_start);
+                                if (at != 0 && at == unpacked_at && unpacked.size() == ram_bytes && src_off + ov_len <= ram_bytes) {
+                                    __builtin_memcpy(dst + dst_off, unpacked.data() + src_off, ov_len);
+                                    return true;
+                                }
+                                unpacked_at = 0;
+                                unpacked.clear();
                                 if (ext_type == kExtentInline) {
                                     csrc = data + kExtentInlineOffset;
                                     csrc_len = sz - kExtentInlineOffset;
                                 } else {
                                     const uint64_t disk_bytenr = rd_le64(data + kExtentDiskBytenr);
                                     const uint64_t disk_num_bytes = rd_le64(data + kExtentDiskBytes);
-                                    disk_offset = rd_le64(data + kExtentOffset);
                                     if (disk_bytenr == 0) return true;
                                     if (disk_num_bytes == 0 || disk_num_bytes > (2u << 20) ||
                                         !comp_buf.resize(static_cast<size_t>(disk_num_bytes)) ||
@@ -2089,21 +2101,17 @@ struct BtrfsFs {
                                     csrc = comp_buf.data();
                                     csrc_len = static_cast<size_t>(disk_num_bytes);
                                 }
-                                if (!raw_buf.resize(static_cast<size_t>(ram_bytes))) {
-                                    io_err = true;
-                                    return false;
-                                }
                                 size_t dec_len = 0;
-                                const bool dec_ok = (compression == 1)
-                                    ? usr::inflate_zlib(csrc, csrc_len, raw_buf.data(), raw_buf.size(), &dec_len)
-                                    : usr::decompress_zstd(csrc, csrc_len, raw_buf.data(), raw_buf.size(), &dec_len, true);
-                                const uint64_t src_off = disk_offset + (ov_start - ext_start);
-                                if (!dec_ok || src_off + ov_len > ram_bytes) {
+                                if (!unpacked.resize(static_cast<size_t>(ram_bytes)) || src_off + ov_len > ram_bytes ||
+                                    !(compression == kCompressionZlib ? usr::inflate_zlib(csrc, csrc_len, unpacked.data(), unpacked.size(), &dec_len)
+                                                                      : usr::decompress_zstd(csrc, csrc_len, unpacked.data(), unpacked.size(), &dec_len, true))) {
                                     io_err = true;
                                     return false;
                                 }
                                 // Zeros follow where the compressed data ends before the last sector.
-                                if (src_off < dec_len) __builtin_memcpy(dst + dst_off, raw_buf.data() + src_off, src_off + ov_len < dec_len ? ov_len : dec_len - src_off);
+                                __builtin_memset(unpacked.data() + dec_len, 0, unpacked.size() - dec_len);
+                                __builtin_memcpy(dst + dst_off, unpacked.data() + src_off, ov_len);
+                                unpacked_at = at;
                             }
                             return true;
                         })) {
@@ -2147,7 +2155,8 @@ struct BtrfsFs {
         ino.is_dir = (mode & 0170000u) == 0040000u;
         ino.is_symlink = (mode & 0170000u) == 0120000u;
 
-        if (!write_inode_item(ino)) return false;
+        if (!ino.is_symlink) ino.flags = dir.flags & (kInodeCompress | kInodeNoCompress);
+        if (!write_inode_item(ino) || !inherit_compression(dir, ino)) return false;
         const uint8_t ft = ino.is_dir ? kFtDir : (ino.is_symlink ? kFtSymlink : kFtRegFile);
         if (!add_dir_entry(tree, dir.ino, ino_num, ft, name, nlen)) return false;
         if (out) *out = ino;
@@ -2198,17 +2207,14 @@ struct BtrfsFs {
     }
 
     bool write_reg_extent_item(TreeRoot& tree, uint64_t ino, uint64_t file_off, uint64_t disk_bytenr,
-                               uint64_t disk_num_bytes, uint64_t disk_offset, uint64_t num_bytes) {
+                               uint64_t disk_num_bytes, uint64_t num_bytes) {
         uint8_t ext[kExtentRegSize]{};
         wr_le64(ext + 0x00, generation);
-        wr_le64(ext + 0x08, disk_bytenr ? disk_num_bytes : num_bytes); // ram_bytes
-        ext[0x10] = 0u; // uncompressed
-        ext[0x11] = 0u;
-        wr_le16(ext + 0x12, 0u);
+        wr_le64(ext + kExtentRamBytes, num_bytes);
+        ext[kExtentCompression] = disk_bytenr && disk_num_bytes < num_bytes ? kCompressionZstd : kCompressionNone;
         ext[kExtentType] = kExtentReg;
         wr_le64(ext + kExtentDiskBytenr, disk_bytenr);
         wr_le64(ext + kExtentDiskBytes, disk_num_bytes);
-        wr_le64(ext + kExtentOffset, disk_offset);
         wr_le64(ext + kExtentBytes, num_bytes);
         return change_item(tree, BtrfsKey{ino, kKeyExtentData, file_off}, ext, kExtentRegSize);
     }
@@ -2262,7 +2268,7 @@ struct BtrfsFs {
             const uint64_t end = (e.end() + sectorsize - 1u) & ~static_cast<uint64_t>(sectorsize - 1u);
             if (end > from) from = end;
         }
-        return from >= to || write_reg_extent_item(tree, ino, from, 0, 0, 0, to - from);
+        return from >= to || write_reg_extent_item(tree, ino, from, 0, 0, to - from);
     }
 
     bool truncate_file(BtrfsInode& ino, uint64_t new_size) {
@@ -2359,6 +2365,45 @@ struct BtrfsFs {
         return write_inode_item(ino);
     }
 
+    // What a write adds to a file: data that is stored as it is, or compressed to less sectors
+    struct NewExtent {
+        uint64_t       file_off;
+        uint64_t       file_len;
+        const uint8_t* data;
+        size_t         packed_at; // in the buffer for compressed data
+        uint64_t       disk_len;
+        uint64_t       logical = 0;
+    };
+
+    static bool may_compress(const BtrfsInode& n) { return (n.flags & (kInodeNoDataSum | kInodeNoDataCow)) == 0; }
+
+    void add_incompat(uint64_t feature) { // with the next commit
+        incompat_flags |= feature;
+        wr_le64(sb_raw + kSuperIncompat, incompat_flags);
+    }
+
+    // Divides the data into extents, and compresses what gets at least a sector smaller. False without memory.
+    bool divide_data(const BtrfsInode& ino, uint64_t file_off, const usr::Vec<uint8_t>& data, usr::Vec<NewExtent>& out, usr::Vec<uint8_t>& packed) {
+        const bool compress = (ino.flags & kInodeCompress) != 0 && (ino.flags & kInodeNoCompress) == 0 && may_compress(ino);
+        for (size_t at = 0, len = 0; at < data.size(); at += len) {
+            len = compress && data.size() - at > kMostCompressed ? kMostCompressed : data.size() - at;
+            NewExtent e{file_off + at, len, data.data() + at, 0, len};
+            if (compress && len > sectorsize) {
+                e.packed_at = packed.size();
+                if (!packed.resize(e.packed_at + len - sectorsize)) return false;
+                const size_t size = compressor.compress(e.data, len, packed.data() + e.packed_at, len - sectorsize);
+                const size_t end = (size + sectorsize - 1u) & ~static_cast<size_t>(sectorsize - 1u);
+                if (size) __builtin_memset(packed.data() + e.packed_at + size, 0, end - size), e.data = nullptr, e.disk_len = end;
+                (void)packed.resize(e.packed_at + end);
+            }
+            NewExtent* const last = out.empty() ? nullptr : &out.back();
+            if (last && last->data && e.data) last->file_len += len, last->disk_len += len;
+            else if (!out.push(e)) return false;
+        }
+        for (NewExtent& e : out) if (!e.data) e.data = packed.data() + e.packed_at;
+        return true;
+    }
+
     // CoW file write supporting inline small files and sectorsize-aligned regular CoW extents.
     bool write_file(BtrfsInode& ino, uint64_t file_off, const uint8_t* src, size_t len, size_t* written_out) {
         *written_out = 0;
@@ -2434,28 +2479,39 @@ struct BtrfsFs {
         const bool keep_inline = was_inline && aligned_start > 0 && ino.size > 0;
         if (keep_inline && (!page.resize(sectorsize) || !read_file(ino, 0, page.data(), sectorsize, &got))) return false;
 
+        usr::Vec<NewExtent> added;
+        usr::Vec<uint8_t> packed;
+        if (!divide_data(ino, aligned_start, wbuf, added, packed)) return false;
+
         // Space and data come first: a failure here changes nothing.
-        uint64_t new_logical = 0, page_logical = 0;
-        if ((keep_inline && !alloc_data(sectorsize, &page_logical)) || !alloc_data(ext_len, &new_logical) ||
-            (keep_inline && !write_logical(page_logical, page.data(), sectorsize)) ||
-            !write_logical(new_logical, wbuf.data(), static_cast<size_t>(ext_len))) {
-            if (new_logical != 0) remove_used_range(new_logical);
+        uint64_t page_logical = 0;
+        bool has_space = !keep_inline || alloc_data(sectorsize, &page_logical);
+        for (NewExtent& e : added) has_space = has_space && alloc_data(e.disk_len, &e.logical);
+        bool written = has_space && (!keep_inline || write_logical(page_logical, page.data(), sectorsize));
+        for (const NewExtent& e : added) written = written && write_logical(e.logical, e.data, static_cast<size_t>(e.disk_len));
+        if (!written) {
+            for (const NewExtent& e : added) if (e.logical != 0) remove_used_range(e.logical);
             if (page_logical != 0) remove_used_range(page_logical);
             // Free space can be in smaller pieces: write less.
             const uint64_t half = aligned_start + ((ext_len / 2u + mask) & ~mask);
-            return !read_only && new_logical == 0 && ext_len > sectorsize && write_file(ino, file_off, src, static_cast<size_t>(half - file_off), written_out);
+            return !read_only && !has_space && ext_len > sectorsize && write_file(ino, file_off, src, static_cast<size_t>(half - file_off), written_out);
         }
 
         const bool sums = (ino.flags & kInodeNoDataSum) == 0;
         if (was_inline && !drop_extent(tree, ino.ino, exts[0])) return false;
         if (keep_inline && (!record_data_extent_alloc(tree, page_logical, sectorsize, ino.ino, 0, sums ? page.data() : nullptr) ||
-                            !write_reg_extent_item(tree, ino.ino, 0, page_logical, sectorsize, 0, sectorsize))) return false;
-        if (!record_data_extent_alloc(tree, new_logical, ext_len, ino.ino, aligned_start, sums ? wbuf.data() : nullptr)) return false;
+                            !write_reg_extent_item(tree, ino.ino, 0, page_logical, sectorsize, sectorsize))) return false;
+        for (const NewExtent& e : added) {
+            if (e.disk_len < e.file_len) add_incompat(kIncompatCompressZstd);
+            if (!record_data_extent_alloc(tree, e.logical, e.disk_len, ino.ino, e.file_off, sums ? e.data : nullptr)) return false;
+        }
 
         if (was_inline) exts[0].file_len = 0; // done
         if (!punch_extents(tree, ino.ino, exts, aligned_start, aligned_end)) return false;
 
-        if (!write_reg_extent_item(tree, ino.ino, aligned_start, new_logical, ext_len, 0, ext_len)) return false;
+        for (const NewExtent& e : added) {
+            if (!write_reg_extent_item(tree, ino.ino, e.file_off, e.logical, e.disk_len, e.file_len)) return false;
+        }
         collect_extents(tree, ino.ino, exts);
         if (aligned_start > ino.size) {
             usr::Vec<OldExtent> before;
@@ -2615,6 +2671,14 @@ struct BtrfsFs {
     bool drop_last(TreeRoot& tree, uint32_t& left);
     bool drop_some(uint32_t left);
 
+    // --- Compression, in compression.h ---
+
+    static BtrfsKey compression_key(uint64_t ino);
+    bool read_compression(const BtrfsInode& n, usr::Vec<char>& value);
+    bool write_compression(const BtrfsInode& n, const char* value, size_t len);
+    bool set_compression(BtrfsInode& n, const char* value, size_t len);
+    bool inherit_compression(const BtrfsInode& dir, const BtrfsInode& n);
+
     // --- Log Tree, in log_replay.h ---
 
     bool reserve_log_nodes(uint64_t at, uint8_t level);
@@ -2718,6 +2782,7 @@ struct BtrfsFs {
         deferred_frees.clear();
         block_changes.clear();
         metadata_free = 0;
+        unpacked_at = 0;
         subvols.clear();
         convert_from = BtrfsKey{};
         replaying = false;
@@ -2865,5 +2930,6 @@ struct BtrfsFs {
 
 } // namespace btrfs
 
+#include "compression.h"
 #include "log_replay.h"
 #include "subvolume.h"

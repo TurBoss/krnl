@@ -188,6 +188,7 @@ static void change_at_random(int count, int with_fsync) {
             snprintf(name, sizeof(name), "user.%d", rand() % 4);
             if (rand() % 3) setxattr(path, name, data, rand() % 200, 0);
             else removexattr(path, name);
+            if (rand() % 3 == 0) setxattr(path, "btrfs.compression", rand() % 4 ? "zstd" : "none", 4, 0);
         } else if (what == 16) {
             if (rand() % 2) chmod(path, 0600 + rand() % 0200);
             else (void)!symlink(other, path);

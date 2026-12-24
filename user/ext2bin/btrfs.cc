@@ -1,4 +1,4 @@
-// Subvolumes and snapshots of a mounted btrfs volume, made by its server
+// Subvolumes, snapshots and compression of a mounted btrfs volume, by its server
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -17,7 +17,9 @@ int usage() {
     fprintf(stderr, "usage: btrfs subvolume create path...\n"
                     "       btrfs subvolume snapshot [-r] source target\n"
                     "       btrfs subvolume delete path...\n"
-                    "       btrfs subvolume list path\n");
+                    "       btrfs subvolume list path\n"
+                    "       btrfs property get path [compression]\n"
+                    "       btrfs property set path compression zstd|none|\"\"\n");
     return 1;
 }
 
@@ -69,22 +71,46 @@ int open_control(const char* mount, int flags) {
     return len < 0 || static_cast<size_t>(len) >= sizeof(path) ? -1 : open(path, flags);
 }
 
-int command(const char* mount, const char* name, const char* first, const char* second) {
+// With an answer, it goes there up to the end of the line.
+int command(const char* mount, const char* name, const char* first, const char* second, char* answer = nullptr, size_t size = 0) {
     static char line[2 * abi::kPathMax + 32];
     size_t len = 0;
     const char* const words[] = {name, first, second};
     for (const char* const word : words) {
-        if (!word) continue;
+        if (!word || !*word) continue;
         if (len) line[len++] = '\0';
         memcpy(line + len, word, strlen(word));
         len += strlen(word);
     }
-    const int fd = open_control(mount, O_WRONLY);
+    const int fd = open_control(mount, answer ? O_RDWR : O_WRONLY);
     if (fd < 0) return fail(mount, "not a btrfs volume");
-    const bool ok = write(fd, line, len) == static_cast<ssize_t>(len);
+    bool ok = write(fd, line, len) == static_cast<ssize_t>(len);
+    if (ok && answer) {
+        const ssize_t got = pread(fd, answer, size - 1, 0);
+        ok = got >= 0;
+        answer[ok ? got : 0] = '\0';
+        answer[strcspn(answer, "\n")] = '\0';
+    }
     const int error = errno;
     close(fd);
-    return ok ? 0 : fail(second ? second : first, strerror(error));
+    return ok ? 0 : fail(second && !strncmp(name, "snapshot", 8) ? second : first, strerror(error));
+}
+
+int property(int argc, char** argv) {
+    static Place at;
+    if (argc < 2 || (argc > 2 && strcmp(argv[2], "compression"))) return usage();
+    const bool is_set = !strcmp(argv[0], "set");
+    if (is_set ? argc != 4 : strcmp(argv[0], "get") || argc > 3) return usage();
+    struct stat st;
+    if (stat(argv[1], &st) != 0 || !at.find(argv[1], S_ISDIR(st.st_mode))) return fail(argv[1], strerror(errno));
+    if (is_set) {
+        if (*argv[3] && strcmp(argv[3], "zstd") && strcmp(argv[3], "none")) return fail(argv[3], "only zstd and none are known");
+        return command(at.mount, "compression", at.path, argv[3]);
+    }
+    char value[32];
+    const int status = command(at.mount, "get-compression", at.path, nullptr, value, sizeof(value));
+    if (status == 0 && *value) printf("compression=%s\n", value);
+    return status;
 }
 
 int snapshot(int argc, char** argv) {
@@ -130,6 +156,7 @@ int list(const char* path) {
 
 extern "C" int main(int argc, char** argv) {
     static Place at;
+    if (argc >= 3 && !strcmp(argv[1], "property")) return property(argc - 2, argv + 2);
     if (argc < 4 || strncmp(argv[1], "subvolume", strlen(argv[1])) || !argv[1][0]) return usage();
     const char* const what = argv[2];
     if (!strcmp(what, "snapshot")) return snapshot(argc - 3, argv + 3);

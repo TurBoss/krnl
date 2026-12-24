@@ -110,8 +110,8 @@ Tests: `scripts/test-luks.sh` (headers and keys on the host, against `cryptsetup
 
 ## btrfs
 
-`mount /dev/blk0p1 /btrfs rw` changes files and directories of a volume on one device. Reading knows zlib and zstd;
-new data is not compressed. A volume is mounted read only, with the reason in the kernel log, if it has
+`mount /dev/blk0p1 /btrfs rw` changes files and directories of a volume on one device. Reading knows zlib and zstd.
+A volume is mounted read only, with the reason in the kernel log, if it has
 
 - a log tree that cannot be replayed,
 - a feature newer than `no-holes`, `free-space-tree` and `block-group-tree`, or a free space tree that is marked as not valid,
@@ -139,6 +139,19 @@ Linux had begun to remove. The tool writes commands to `/btrfs/.ctl`, as `snapsh
 a NUL between them. Quotas are not counted: Linux notices
 that by the generation in their tree, and `btrfs quota rescan` counts them again. Simple quotas make a volume read only.
 
+New data is compressed with zstd in files that ask for it, by default in none, as in Linux:
+
+```
+btrfs property set /btrfs/work compression zstd     # or none, or "" to remove the property
+btrfs property get /btrfs/work
+```
+
+The property is that of Linux, the attribute `btrfs.compression`, which krnl stores together with the flags of the inode. Files and directories
+get it from their directory when they are made. What a file has already stays as it is, until it is written again. Files for which Linux has the
+property `zlib` or `lzo`, or the flag of `chattr +c`, get zstd, too. Each write is compressed on its own, in pieces of 128 KiB, and only if that
+saves at least a sector of 4 KiB: programs that write small pieces gain nothing. The compressor (`user/common/compress.h`) is about as good as
+level 3 of the zstd library.
+
 If Linux crashed after an `fsync`, the changes since the last commit are in the log tree. A mount with `rw` replays it in one transaction. A mount
 that is read only leaves it alone, and shows the files as of the last commit.
 
@@ -154,7 +167,7 @@ then only the superblocks and nodes with a good copy are written. When the space
 `scripts/test-btrfs.sh` changes volumes of several formats at random, with snapshots and with power cuts that lose any of the blocks written
 since the last flush, for `btrfs check` and `btrfs restore` to judge. `scripts/test-btrfs-log.py` lets Linux crash while it changes files, and
 compares what its replay of the log makes of them with that of the service and of `fsck.btrfs`. `scripts/test-btrfs-tools.sh` makes volumes with
-`mkfs.btrfs`, damages volumes at random, and has `btrfs check` judge the repair.
+`mkfs.btrfs`, damages volumes at random, and has `btrfs check` judge the repair. `tests/zstd_test.cc` has libzstd unpack what the compressor makes.
 
 ## FAT12, FAT16 and FAT32
 

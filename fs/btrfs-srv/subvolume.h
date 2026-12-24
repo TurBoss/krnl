@@ -68,7 +68,8 @@ inline bool BtrfsFs::create_subvol(const BtrfsInode& dir, const char* name, size
     n.gid = gid;
     n.mode = 0040000u | (mode & 07777u);
     n.mtime_sec = n.ctime_sec = now_sec();
-    return write_inode_item(n) && add_inode_ref(tree_of(n), n.ino, n.ino, "..", 2, 0) && link_subvol(dir, name, nlen, t.objectid);
+    n.flags = dir.flags & (kInodeCompress | kInodeNoCompress);
+    return write_inode_item(n) && inherit_compression(dir, n) && add_inode_ref(tree_of(n), n.ino, n.ino, "..", 2, 0) && link_subvol(dir, name, nlen, t.objectid);
 }
 
 // In a transaction of its own: nothing changes the nodes that it made before they can be told from those that are shared.
