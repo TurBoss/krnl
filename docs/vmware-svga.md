@@ -159,7 +159,10 @@ Done, host-tested, not verified on VMware:
   topologies directly; quads, quad strips, polygons, line loops, byte indices and restart other than the all-ones index
   of strips are translated into whole primitives in the ring, GL's provoking vertex first or last in each (GL 3.2
   table 2.12); line loops and translated line strips stay strips cut at the all-ones index, so a line stipple goes on
-  over their segments. Culling with both faces leaves points and lines.
+  over their segments. Culling with both faces leaves points and lines. D3D's SV_PrimitiveID counts the triangles of
+translated quads, quad strips and polygons: where the FS reads the primitive id they are translated as for the GS of
+the polygon modes (below) and the FS takes GL's primitive from the triangle's word (unit `kSm4WordsUnit`, the first
+word in cb15).
   D3D10 has one stencil reference, one read and write mask and one fill mode for both faces: triangles whose GL state
   differs per face (and are not culled) are drawn twice, the front faces with a rasterizer state culling back faces and
   the front stencil, then the back faces the other way round, each pass with the shaders of its polygon mode.
@@ -219,7 +222,7 @@ restart, instances, clears, point sizes from the state and the VS, PointCoord, w
 stipple, stencil reference and masks and fill modes per face, which the reference draws as the driver's two face
 passes, polygon modes line and point per face on every triangle primitive, edge flags with strides 0, 1 and 4,
 polygon offset with integer units up to 2048 and half of them with depth writes, clip and cull distances, matrices
-whose w goes through 0 or whose z is constant, FS reading the front face) through the driver and the model and the same scenes straight on the software pipe. A fifth of the scenes
+whose w goes through 0 or whose z is constant, FS reading the front face and the primitive id) through the driver and the model and the same scenes straight on the software pipe. A fifth of the scenes
 place their vertices on, or a sub-pixel beside, pixel centres of a viewport over the target, many of them stippled
 lines. Each scene runs once with a device without line widths and stipple (the driver's GS draws them) and once with
 `LINE_STIPPLE` and `MAX_LINE_WIDTH` 6; random blits and copies the same way; and random vertex programs through
@@ -244,9 +247,10 @@ UNVERIFIED (only the model answers them):
 - the rasterizer state's line width and stipple (`lineStippleFactor` sent as GL's factor minus one, as Mesa's svga
   does) and how the host rasterizes them; that a strip cut restarts the stipple counter;
 - the driver's GS on the device: D3D's rasterization of its triangles is taken as the software pipe's; the ring
-  bound as index buffer and as R32_UINT shader resource of the triangle words in one draw; SV_PrimitiveID counting
-  the triangles of the list from 0 in each instance; a host compiler that contracts the GS's mul and add (the
-  facing of triangles with w <= 0 relies on det(p0, p1 - p0, p2 - p0) being 0 for two equal positions);
+  bound as index buffer and as R32_UINT shader resource of the triangle words in one draw (GS or FS);
+  SV_PrimitiveID counting the triangles of the list from 0 in each instance; a host compiler that contracts the GS's
+  mul and add (the facing of triangles with w <= 0 relies on det(p0, p1 - p0, p2 - p0) being 0 for two equal
+  positions);
 - USCALED/SSCALED and three-component vertex formats; integer clears through float values;
 - that the device rasterizes lines like GL, as the model does;
 - the LOD clamp for samplers without mipmaps (the model emulates D3D's threshold at 0);

@@ -14,8 +14,11 @@ constexpr uint32_t kSm4DriverCb = 15; // the driver's own constants, the last of
 // Their vec4s. VS and GS: row 0 position scales (x, y, z) and the vertex id bias (bits), row 1 biases times w, rows 2
 // and 3 clip distance enables (all bits or 0), rows from kSm4RowGs on those of the driver's geometry shaders.
 // FS: row 0 FragCoord.y = row * x + y (pipe::coord_rows) and the stipple row = y * z + w (integers), row 1 the line
-// stipple pattern and factor, rows from kSm4RowStipple on the 32 rows of the polygon stipple.
+// stipple pattern and factor and the first triangle word, rows from kSm4RowStipple on the 32 rows of the polygon
+// stipple.
 constexpr uint32_t kSm4RowBias = 1, kSm4RowClip = 2, kSm4RowGs = 4, kSm4RowStipple = 8;
+// FS resource of the triangle words (expand.h), the first of them at row 1 z
+constexpr uint32_t kSm4WordsUnit = kSm4Units;
 constexpr uint32_t kSm4DriverVec4s = kSm4RowStipple + 32;
 
 // A varying: output registers in order, by what the IR calls them
@@ -35,6 +38,7 @@ struct Sm4Key {
     bool raw_pos = false;   // VS before a GS, the driver's GS: position and distances pass as they are
     bool all_front = false; // FS: every primitive is front facing (the driver's expanded points and lines)
     bool poly_stipple = false, line_stipple = false; // FS: fragments outside the pattern are discarded
+    bool prim_words = false; // FS: kPrimitiveId from the triangle words (GL's of translated quads and polygons)
     bool same(const Sm4Key& o) const;
     bool copy(const Sm4Key& o);
 };

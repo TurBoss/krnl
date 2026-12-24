@@ -528,8 +528,8 @@ struct DxModel {
             tx.mem = {o, total};
         }
         (void)target;
-        const uint32_t sv = st.samp[t][unit];
         if (dim == 1) return true;
+        const uint32_t sv = st.samp[t][unit];
         if (sv == kInvalid || !obj[7].count(sv)) return g.fail("sampler", unit), false;
         const auto& sp = obj[7][sv];
         P::Sampler& sm = out.samp;

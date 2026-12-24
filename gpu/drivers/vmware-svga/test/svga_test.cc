@@ -948,7 +948,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     sc.put(cbuf, 512, fconst, sizeof(fconst));
 
     // Shaders
-    const uint32_t vk = rng() % 16, fk = rng() % 128, fx = rng() % 2;
+    const uint32_t vk = rng() % 16, fk = rng() % 128, fx = rng() % 4;
     SH::Module vs = make_vs(vk), fs = make_fs(fk, ncolor, top, u1, fx);
     const char* err = nullptr;
     check(SH::validate(vs, &err) && SH::validate(fs, &err), "scene shaders: %s", err ? err : "");

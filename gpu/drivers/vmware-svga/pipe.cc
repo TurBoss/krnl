@@ -803,9 +803,10 @@ bool face_passes(const P::State& st, abi::PipePrim prim) {
 }
 
 // Everything but the draw command itself for the faces a pass draws (cull, their polygon mode); xk the expansion
-// (expansion()), words the first ring element of its triangle words. False before anything the device would draw
+// (expansion()), words the first ring element of its triangle words, which the FS reads with fs_words. False before
+// anything the device would draw
 bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias, Bound& b, abi::PipeCull cull,
-                abi::PipePolyMode mode, uint8_t xk, uint32_t words) {
+                abi::PipePolyMode mode, uint8_t xk, uint32_t words, bool fs_words) {
     Px& p = px(d);
     Shader* vs = reinterpret_cast<Shader*>(st.vs);
     Shader* fs = reinterpret_cast<Shader*>(st.fs);
@@ -844,6 +845,7 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     fkey.all_front = pl;
     fkey.line_stipple = (xk == kExpandLines || xk == kExpandTriLines) && (r.flags & abi::kPipeRsLineStipple);
     fkey.poly_stipple = tri && (r.flags & abi::kPipeRsPolyStipple) && mode == abi::PipePolyMode::kFill;
+    fkey.prim_words = fs_words;
     if (!bind_textures(d, st, 0, vs->ir, kShaderVs, vkey, b) || !bind_textures(d, st, P::kStageFs, fs->ir, kShaderPs, fkey, b))
         return false;
     Variant* vv = variant(d, *vs, vkey);
@@ -893,14 +895,14 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
         drv[4 * kSm4RowGs + 19] = words;
         g[20] = vp.w != 0.0f ? fm::fabs(sz / g[2]) : 0.0f, g[21] = vp.h != 0.0f ? fm::fabs(sz / g[3]) : 0.0f, g[22] = cz;
         if (!upload_consts(d, st, P::kStageGs, ge->sh.ir, kShaderGs, drv, b)) return false;
-        if (tri_expansion(xk)) { // the triangle words: one view of the whole ring as uints
-            if (p.words_view == kInvalidId) {
-                const uint32_t w[] = {p.ring_vb->sid, svga_fmt(PipeFmt::kR32Uint), kResBuffer, 0u, kRingBytes / 4u, 0u, 0u};
-                p.words_view = obj_get(d, kCoSrView, w, 7, p.ring_vb->sid);
-            }
-            const uint32_t body[3] = {0u, kShaderGs, p.words_view};
-            if (p.words_view == kInvalidId || !put3dv(d, true, kCmdDxSetShaderResources, body, 3)) return false;
+    }
+    if (tri_expansion(xk) || fs_words) { // the triangle words: one view of the whole ring as uints
+        if (p.words_view == kInvalidId) {
+            const uint32_t w[] = {p.ring_vb->sid, svga_fmt(PipeFmt::kR32Uint), kResBuffer, 0u, kRingBytes / 4u, 0u, 0u};
+            p.words_view = obj_get(d, kCoSrView, w, 7, p.ring_vb->sid);
         }
+        const uint32_t body[3] = {fs_words ? kSm4WordsUnit : 0u, fs_words ? kShaderPs : kShaderGs, p.words_view};
+        if (p.words_view == kInvalidId || !put3dv(d, true, kCmdDxSetShaderResources, body, 3)) return false;
     }
     // FS: FragCoord.y = row * x + y of SV_Position.y, the row's centre; stipple rows and the line pattern
     const P::CoordRows cr = P::coord_rows(r.flags, r.coord_row, th);
@@ -909,7 +911,7 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     fdrv[0] = fb32(cr.scale), fdrv[1] = fb32(cr.offset);
     const bool lower = r.flags & abi::kPipeRsFragCoordLowerLeft;
     fdrv[2] = lower ? ~0u : 1u, fdrv[3] = lower ? th - 1u : 0u;
-    fdrv[4] = r.line_pattern, fdrv[5] = r.line_factor ? r.line_factor : 1u;
+    fdrv[4] = r.line_pattern, fdrv[5] = r.line_factor ? r.line_factor : 1u, fdrv[6] = words;
     for (uint32_t k = 0; k < 32; ++k) fdrv[4 * (kSm4RowStipple + k)] = r.poly_stipple[k];
     if (!upload_consts(d, st, P::kStageFs, fs->ir, kShaderPs, fdrv, b)) return false;
 
@@ -1032,8 +1034,11 @@ bool draw_pass(SvgaDev& d, P::State& st, const P::Draw& dr, abi::PipeCull cull, 
     Px& p = px(d);
     const Prims pr = topology(dr.prim);
     const P::IndexBuffer& ib = st.ib;
-    const uint8_t xk = expansion(p, st, dr.prim, mode, reinterpret_cast<Shader*>(st.vs)->ir, reinterpret_cast<Shader*>(st.fs)->ir);
-    const bool tgs = tri_expansion(xk);
+    const S::Module& fir = reinterpret_cast<Shader*>(st.fs)->ir;
+    const uint8_t xk = expansion(p, st, dr.prim, mode, reinterpret_cast<Shader*>(st.vs)->ir, fir);
+    // D3D counts the triangles of translated quads and polygons: the FS takes GL's primitive from their words
+    const bool fsw = !xk && tri_prim(dr.prim) && pr.translate && reads(fir, S::Sem::kPrimitiveId);
+    const bool tgs = tri_expansion(xk) || fsw;
     const uint32_t full = ib.index_bytes == 2 ? 0xffffu : 0xffffffffu;
     // D3D10 cuts strips at the all-ones index only and knows neither byte indices nor restart in lists; the driver's
     // GS for triangles takes lists with a word per triangle
@@ -1063,7 +1068,7 @@ bool draw_pass(SvgaDev& d, P::State& st, const P::Draw& dr, abi::PipeCull cull, 
         // Edge flags by vertex id, a boundary edge where they lie outside their buffer (as the software pipe)
         const uint8_t* ef = nullptr;
         uint64_t ef_size = 0;
-        if (tgs && st.edge.on) {
+        if (tri_expansion(xk) && st.edge.on) {
             SysBo* bo = bo_at(d, st.edge.mem.vram, st.edge.mem.size);
             if (!bo || !bo_cpu_read(d, *bo)) return false;
             ef = bo->cpu + (st.edge.mem.vram - bo->off), ef_size = st.edge.mem.size;
@@ -1108,7 +1113,7 @@ bool draw_pass(SvgaDev& d, P::State& st, const P::Draw& dr, abi::PipeCull cull, 
     }
     // UNVERIFIED: SV_VertexID counts without BaseVertexLocation and StartVertexLocation (as Mesa's svga assumes)
     const uint32_t vid_bias = dr.indexed ? static_cast<uint32_t>(dr.base_vertex) : tr ? 0u : dr.first;
-    if (!draw_state(d, st, dr.prim, vid_bias, b, cull, mode, xk, words)) return false;
+    if (!draw_state(d, st, dr.prim, vid_bias, b, cull, mode, xk, words, fsw)) return false;
     if (indexed && !tr) {
         ires = buffer_res(d, ib.mem, kBufFlags, ioff);
         if (!ires || !b.add(ires)) return false;

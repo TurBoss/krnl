@@ -433,6 +433,12 @@ bool Emitter::declare() {
         resource(kOpdSampler, sm.unit);
         end(at);
     }
+    if (fs && key.prim_words) {
+        const size_t at = begin(kDclResource, dimension(TexTarget::kBuffer) << 11);
+        resource(kOpdResource, kSm4WordsUnit);
+        put(kRetUint | kRetUint << 4 | kRetUint << 8 | kRetUint << 12);
+        end(at);
+    }
 
     // Inputs
     auto dcl_io = [&](uint32_t code, uint32_t type, uint32_t reg, uint8_t mask, uint32_t bits, uint32_t name, uint32_t verts = 0) {
@@ -526,6 +532,7 @@ bool Emitter::declare() {
                 in_reg[i] = extra++;
                 dcl_io(kDclInputPsSgv, kOpdInput, in_reg[i], 1, 0,
                        io.sem == Sem::kFrontFace ? kNameFrontFace : io.sem == Sem::kPrimitiveId ? kNamePrimId : kNameSampleIndex);
+                if (io.sem == Sem::kPrimitiveId && key.prim_words) in_tmp[i] = scratch();
                 if (io.sem == Sem::kFrontFace) face_reg = in_reg[i];
                 break;
             default: return fail("fragment input");
@@ -1045,6 +1052,16 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
         v.type = kOpdInput, v.reg = in_reg[i];
         if (fs && io.sem == Sem::kFrontFace && key.all_front) {
             op(kMov, dtmp(in_tmp[i], 1), {imm1(~0u)});
+        } else if (fs && io.sem == Sem::kPrimitiveId && key.prim_words) {
+            Opd w = dc;
+            w.reg2 = 1;
+            op(kIadd, dtmp(in_tmp[i], 1), {comp(v, 0), comp(w, 2)});
+            const size_t at = begin(kLd);
+            dst(dtmp(in_tmp[i], 1));
+            src(tmp(in_tmp[i], S::swz_rep(0)));
+            resource(kOpdResource, kSm4WordsUnit, S::swz_rep(0));
+            end(at);
+            op(kUshr, dtmp(in_tmp[i], 1), {tmp(in_tmp[i], S::swz_rep(0)), imm1(3)});
         } else if (gs && io.sem == Sem::kPrimitiveId) {
             const size_t at = begin(kMov); // vPrim: no components, no index (as Mesa's svga declares it)
             dst(dtmp(in_tmp[i], 1));
@@ -1093,7 +1110,8 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
 
 bool Sm4Key::same(const Sm4Key& o) const {
     if (link.size() != o.link.size() || two_side != o.two_side || flat_color != o.flat_color || sm41 != o.sm41 ||
-        raw_pos != o.raw_pos || all_front != o.all_front || poly_stipple != o.poly_stipple || line_stipple != o.line_stipple)
+        raw_pos != o.raw_pos || all_front != o.all_front || poly_stipple != o.poly_stipple || line_stipple != o.line_stipple ||
+        prim_words != o.prim_words)
         return false;
     for (size_t i = 0; i < link.size(); ++i)
         if (link[i].sem != o.link[i].sem || link[i].index != o.link[i].index) return false;
@@ -1106,6 +1124,7 @@ bool Sm4Key::copy(const Sm4Key& o) {
     __builtin_memcpy(swz, o.swz, sizeof swz);
     two_side = o.two_side, flat_color = o.flat_color, sm41 = o.sm41;
     raw_pos = o.raw_pos, all_front = o.all_front, poly_stipple = o.poly_stipple, line_stipple = o.line_stipple;
+    prim_words = o.prim_words;
     return true;
 }
 
