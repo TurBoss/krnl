@@ -2918,6 +2918,8 @@ QCOM_ADRENO_SRCS := driver chip hfi rpmh mmu gmu gpu layout cs fmt desc border i
 QCOM_ADRENO_OBJS := $(patsubst %,$(USER_DIR)/fb_qcom_adreno_%.o,$(QCOM_ADRENO_SRCS))
 BCM_V3D_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_v3d_%.o,driver device mem job selftest arena batch pipe texture state cl_decode qpu tiling \
 	draw clear blit query cg_isel cg_ra cg_sched)
+# Vivante GC links into gpu-srv on arm and aarch64 only (platform drivers on their arches)
+VIVANTE_GC_OBJS := $(patsubst %,$(USER_DIR)/fb_vivante_gc_%.o,driver hwdb device mem batch selftest)
 NVIDIA_TEGRA_SRCS := driver core_krnl mem_krnl accel2d soc mmu host1x device gr2d dc hdmi ddc disp_clk \
 	gr3d_tex gr3d_job gr3d_prog gr3d_draw gr3d_pipe gr3d_fallback fp/gfp_emit fp/gfp_front fp/gfp_opt fp/gfp_sched vp/compile vp/emit vp/ra
 NVIDIA_TEGRA_OBJS := $(patsubst %,$(USER_DIR)/fb_nvidia_tegra_%.o,$(NVIDIA_TEGRA_SRCS))
@@ -3216,6 +3218,11 @@ $(USER_DIR)/fb_bcm_vc4.o: gpu/drivers/bcm-vc4/driver.cc $(FB_DRV_H) gpu/drivers/
 BCM_V3D_HDRS := $(wildcard gpu/drivers/bcm-v3d/*.h) include/hal/bcm_mbox.h gpu/core/util/range_heap.h $(FB_DRV_H) $(ABI_HDRS) \
 	user/common/hwio.h user/common/klog.h user/common/ring_client.h user/common/pci_client.h user/common/lru_cache.h
 $(USER_DIR)/fb_bcm_v3d_%.o: gpu/drivers/bcm-v3d/%.cc $(BCM_V3D_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+VIVANTE_GC_HDRS := $(wildcard gpu/drivers/vivante-gc/*.h) gpu/core/util/range_heap.h $(FB_DRV_H) $(ABI_HDRS) \
+	user/common/hwio.h user/common/klog.h user/common/ring_client.h user/common/vec.h
+$(USER_DIR)/fb_vivante_gc_%.o: gpu/drivers/vivante-gc/%.cc $(VIVANTE_GC_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

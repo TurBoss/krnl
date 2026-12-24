@@ -11,6 +11,29 @@ namespace usr {
 
 inline void io_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
+// CPU writes to write-combined memory reach a device before a later register write starts it; what the device wrote
+// is read after the register read that reported it (Linux dma_wmb/dma_rmb)
+inline void dma_wmb() {
+#if defined(__aarch64__) || (defined(__arm__) && __ARM_ARCH >= 7)
+    asm volatile("dmb oshst" ::: "memory");
+#elif defined(__arm__)
+    asm volatile("mcr p15, 0, %0, c7, c10, 5" ::"r"(0) : "memory"); // ARMv6 DMB
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+inline void dma_rmb() {
+#if defined(__aarch64__)
+    asm volatile("dmb oshld" ::: "memory");
+#elif defined(__arm__) && __ARM_ARCH >= 7
+    asm volatile("dmb osh" ::: "memory");
+#elif defined(__arm__)
+    asm volatile("mcr p15, 0, %0, c7, c10, 5" ::"r"(0) : "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
 inline uint8_t  mmio_r8(uintptr_t addr)  { return *reinterpret_cast<volatile uint8_t*>(addr); }
 inline void     mmio_w8(uintptr_t addr, uint8_t val) { *reinterpret_cast<volatile uint8_t*>(addr) = val; }
 inline uint16_t mmio_r16(uintptr_t addr) { return *reinterpret_cast<volatile uint16_t*>(addr); }

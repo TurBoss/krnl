@@ -280,6 +280,20 @@ inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcM
                               has_reply, reply_req_id, reply_status, reply_addr, reply_len);
 }
 
+// Contiguous zeroed DMA memory, mapped write-combining, of at most abi::kDmaAllocMaxPages pages that end at or below
+// `below` (0: anywhere)
+inline bool dma_alloc_wc(abi::IoRing& ring, uint64_t bytes, uint64_t below, uint8_t*& cpu, uint64_t& bus) {
+    bytes = (bytes + 4095) & ~uint64_t{4095};
+    if (!bytes || bytes > uint64_t{abi::kDmaAllocMaxPages} * 4096) return false;
+    uint64_t pa = 0, va = 0;
+    abi::Sqe q = make_sqe(abi::OpCode::kDmaAlloc, 0, 0, static_cast<uint32_t>(bytes), abi::kDmaWc, 0);
+    q.aux[0] = reinterpret_cast<uintptr_t>(&pa), q.aux[1] = reinterpret_cast<uintptr_t>(&va), q.aux[2] = below;
+    if (ring_call(ring, q) != 0 || !pa || !va || (below && pa + bytes > below)) return false;
+    cpu = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va)), bus = pa;
+    __builtin_memset(cpu, 0, bytes);
+    return true;
+}
+
 // The call that sleeps returns kErrAgain; unless it is repeated, the next sleep finds its deadline passed and ends at once
 inline void sleep_ms(abi::IoRing& ring, uint32_t ms) {
     const abi::Sqe sqe = make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 0);

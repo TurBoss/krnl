@@ -83,13 +83,8 @@ bool idle_axi(Device& d) {
 
 bool dma_alloc(abi::IoRing& ring, uint64_t bytes, uint64_t below, Dma& out) {
     bytes = (bytes + pte::kPage - 1) & ~uint64_t{pte::kPage - 1};
-    if (!bytes || bytes > uint64_t{abi::kDmaAllocMaxPages} * pte::kPage) return false;
-    uint64_t pa = 0, va = 0;
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, static_cast<uint32_t>(bytes), abi::kDmaWc, 0x3d0);
-    q.aux[0] = reinterpret_cast<uintptr_t>(&pa), q.aux[1] = reinterpret_cast<uintptr_t>(&va), q.aux[2] = below;
-    if (usr::ring_call(ring, q) != 0 || !pa || !va || (below && pa + bytes > below)) return false;
-    out = {reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va)), pa, bytes};
-    __builtin_memset(out.cpu, 0, bytes);
+    if (!usr::dma_alloc_wc(ring, bytes, below, out.cpu, out.bus)) return false;
+    out.bytes = bytes;
     return true;
 }
 

@@ -1,0 +1,288 @@
+// Model of a Vivante GC core for host tests: bus memory, host registers, front end, MMU, resolve engine and tile status
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+// Written from the rnndb headers and the etnaviv documentation, not from the driver's encoders: register numbers
+// are spelled out here once more.
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace gcm {
+
+constexpr uint32_t kPg = 4096;
+
+// Bus memory of the SoC in pages, created on first touch, little-endian words
+struct Memory {
+    std::map<uint64_t, std::vector<uint8_t>> pages;
+    uint8_t* at(uint64_t bus) {
+        auto& p = pages[bus / kPg];
+        if (p.empty()) p.assign(kPg, 0);
+        return p.data() + bus % kPg;
+    }
+    uint32_t rd32(uint64_t bus) {
+        const uint8_t* p = at(bus);
+        return p[0] | p[1] << 8 | p[2] << 16 | static_cast<uint32_t>(p[3]) << 24;
+    }
+    void wr32(uint64_t bus, uint32_t v) {
+        uint8_t* p = at(bus);
+        p[0] = v, p[1] = v >> 8, p[2] = v >> 16, p[3] = v >> 24;
+    }
+    // Host memory the test hands to the driver as "DMA" memory: its address is its bus address
+    void place(uint64_t bus, const void* src, size_t n) {
+        for (size_t i = 0; i < n; ++i) *at(bus + i) = static_cast<const uint8_t*>(src)[i];
+    }
+};
+
+// Pixel address in the four layouts (etna_viv doc/hardware.md: supertile address bits interleave x and y)
+struct Layout {
+    bool tiled = false, super = false, multi = false;
+    uint32_t stride = 0, cpp = 4; // bytes of one pixel row
+    uint64_t base0 = 0, base1 = 0;
+    uint64_t addr(uint32_t x, uint32_t y) const {
+        uint64_t base = base0;
+        if (multi) {
+            // Tile rows alternate between the two halves (UNVERIFIED on hardware)
+            if (y & 4u) base = base1;
+            y = (y >> 3) * 4 + (y & 3u);
+        }
+        if (!tiled) return base + uint64_t{y} * stride + uint64_t{x} * cpp;
+        if (!super) return base + uint64_t{y / 4} * stride * 4 + (uint64_t{x / 4} * 16 + (y % 4) * 4 + x % 4) * cpp;
+        const uint32_t lx = x % 64, ly = y % 64;
+        const uint32_t bits = (lx & 3u) | (ly & 3u) << 2 | (lx >> 2 & 1u) << 4 | (ly >> 2 & 3u) << 5 | (lx >> 3 & 7u) << 7 |
+                              (ly >> 4 & 3u) << 10;
+        return base + uint64_t{y / 64} * stride * 64 + uint64_t{x / 64} * 4096 * cpp + uint64_t{bits} * cpp;
+    }
+};
+
+struct Gpu {
+    Memory mem;
+    // Identity registers the core reports
+    std::map<uint32_t, uint32_t> id_regs;
+    uint32_t mmu_version = 1, pixel_pipes = 1, ts_bits = 2;
+    bool single_buffer = false;
+
+    // Host registers and states (the state space is written by LOAD_STATE, index = address / 4)
+    std::map<uint32_t, uint32_t> regs;
+    std::vector<uint32_t> state = std::vector<uint32_t>(0x10000, 0);
+    uint32_t intr = 0;     // pending interrupt bits, cleared by reading INTR_ACKNOWLEDGE
+    bool fe_on = false;
+    uint64_t fe_pc = 0;    // GPU address of the next command
+    bool mmu2_on = false;
+    uint32_t mtlb = 0, safe = 0;
+    uint32_t tlb_flushes = 0, rs_runs = 0, events = 0;
+    std::vector<std::string> errors;
+    uint64_t steps = 0;
+
+    void error(const std::string& e) {
+        if (errors.size() < 16) errors.push_back(e);
+    }
+
+    // MMIO of the driver
+    uint32_t rd(uint32_t r) {
+        if (auto it = id_regs.find(r); it != id_regs.end()) return it->second;
+        if (r == 0x0010) { const uint32_t v = intr; intr = 0; return v; }
+        if (r == 0x0004) return fe_on && !idle() ? 0x7ffffffeu : 0x7fffffffu;
+        if (r == 0x0000) return (regs[0] & ~0x30000u) | 0x30000u; // 3D and 2D idle
+        if (r == 0x018c) return mmu2_on ? 1u : 0u;
+        if (r == 0x0664) return static_cast<uint32_t>(fe_pc);
+        auto it = regs.find(r);
+        return it == regs.end() ? 0 : it->second;
+    }
+    void wr(uint32_t r, uint32_t v) {
+        regs[r] = v;
+        if (r == 0x0658 && (v & 0x10000u)) fe_on = true, fe_pc = regs[0x0654], waiting = false, run();
+        if (r == 0x018c && (v & 1u)) mmu2_on = true;
+    }
+
+    // GPU address to bus address, false on a fault
+    bool translate(uint64_t va, uint64_t& bus, bool write) {
+        if (mmu_version == 1) {
+            if (va < 0x80000000u) return bus = va + regs[0x041c], true; // linear window (FE base)
+            const uint64_t i = (va - 0x80000000u) / kPg;
+            bus = mem.rd32(regs[0x0400] + i * 4) + va % kPg;
+            return true;
+        }
+        if (!mmu2_on) return bus = va, true;
+        const uint32_t m = mem.rd32(mtlb + (va >> 22) * 4);
+        if (!(m & 1u)) return error("MMU: no slave table for " + hex(va)), false;
+        const uint32_t e = mem.rd32((m & ~0xfffu) + (va >> 12 & 1023u) * 4);
+        if (!(e & 1u)) return error("MMU: page not present " + hex(va)), false;
+        if (write && !(e & 4u)) return error("MMU: write to read-only " + hex(va)), false;
+        bus = (e & 0xfffff000u) | uint64_t{e >> 4 & 0xffu} << 32 | va % kPg;
+        return true;
+    }
+    uint32_t vrd32(uint64_t va) {
+        uint64_t b = 0;
+        return translate(va, b, false) ? mem.rd32(b) : 0;
+    }
+    void vwr32(uint64_t va, uint32_t v) {
+        uint64_t b = 0;
+        if (translate(va, b, true)) mem.wr32(b, v);
+    }
+    void vrd(uint64_t va, uint8_t* p, uint32_t n) {
+        for (uint32_t i = 0; i < n; ++i) {
+            uint64_t b = 0;
+            p[i] = translate(va + i, b, false) ? *mem.at(b) : 0;
+        }
+    }
+    void vwr(uint64_t va, const uint8_t* p, uint32_t n) {
+        for (uint32_t i = 0; i < n; ++i) {
+            uint64_t b = 0;
+            if (translate(va + i, b, true)) *mem.at(b) = p[i];
+        }
+    }
+
+    // The FE runs until it loops idle on a WAIT/LINK pair, ends, or has run too long
+    bool waiting = false;
+    uint64_t wait_at = 0;
+    bool idle() const { return !fe_on || waiting; }
+    void run(uint32_t limit = 1000000) {
+        uint32_t n = 0;
+        waiting = false;
+        while (fe_on && n++ < limit) {
+            const uint64_t pc = fe_pc;
+            if (pc & 7u) return error("FE: command not on a 64-bit word at " + hex(pc));
+            const uint32_t h = vrd32(pc), op = h >> 27;
+            ++steps;
+            switch (op) {
+            case 1: { // LOAD_STATE
+                uint32_t count = h >> 16 & 0x3ffu;
+                if (!count) count = 1024;
+                const uint32_t idx = h & 0xffffu;
+                for (uint32_t i = 0; i < count; ++i) load(idx + i, vrd32(pc + 4 + i * 4));
+                fe_pc = pc + ((1 + count + 1) & ~1u) * 4;
+                break;
+            }
+            case 2: // END
+                if (h & 0x100u) raise(h & 0x1fu);
+                fe_on = false;
+                return;
+            case 3: fe_pc = pc + 8; break;
+            case 5: case 6: draw(pc, op == 6); fe_pc = pc + (op == 6 ? 24 : 16); break;
+            case 7: // WAIT: an idle loop when the LINK behind jumps back here
+                if ((vrd32(pc + 8) >> 27) == 8 && vrd32(pc + 12) == pc) {
+                    waiting = true, wait_at = pc;
+                    return;
+                }
+                fe_pc = pc + 8;
+                break;
+            case 8: fe_pc = vrd32(pc + 4); break;
+            case 9: { // STALL: all work is done in order here; the token has to match the semaphore
+                const uint32_t tok = vrd32(pc + 4);
+                if (tok != state[0x3808 / 4]) error("FE: STALL token " + hex(tok) + " without its semaphore");
+                fe_pc = pc + 8;
+                break;
+            }
+            default: error("FE: unknown opcode " + std::to_string(op) + " at " + hex(pc)), fe_on = false; return;
+            }
+        }
+        if (n >= limit) error("FE: runaway command stream");
+    }
+    // A submit patched the WAIT the FE loops on
+    void kick() {
+        if (waiting) fe_pc = wait_at, run();
+    }
+
+    void raise(uint32_t ev) { intr |= 1u << ev, ++events; }
+
+    void load(uint32_t idx, uint32_t v) {
+        const uint32_t reg = idx * 4;
+        state[idx] = v;
+        switch (reg) {
+        case 0x3804: // GL_EVENT from the PE: everything before is done in this model
+            if (!(v & 0x60u)) error("event without a source");
+            raise(v & 0x1fu);
+            break;
+        case 0x3810: ++tlb_flushes; break;
+        case 0x0184: // MMUv2 configuration: master table address, or a flush with the mode mask
+            if (v & 0x10u) ++tlb_flushes;
+            if (!(v & 0x8u)) mtlb = v & 0xfffffc00u;
+            else if ((v & 0xfffffc00u) && (v & 0xfffffc00u) != mtlb) error("MMUv2 flush with another master table");
+            break;
+        case 0x0180: safe = v; break;
+        case 0x1600: if (v == 0xbeebbeebu) resolve(); else error("RS kicker value " + hex(v)); break;
+        default: break;
+        }
+    }
+    uint32_t st(uint32_t reg) const { return state[reg / 4]; }
+
+    // Resolve engine (Mesa state_3d.xml.h RS_*): copies and clears between layouts, through the source's tile status
+    Layout rs_layout(bool source, uint32_t pipe_base0, uint32_t pipe_base1) const {
+        const uint32_t cfg = st(0x1604), stride = st(source ? 0x160c : 0x1614);
+        Layout l;
+        l.tiled = cfg & (source ? 0x80u : 0x4000u);
+        l.super = stride & 0x80000000u, l.multi = stride & 0x40000000u;
+        l.stride = (stride & 0x3ffffu) >> (l.tiled ? 2 : 0);
+        l.base0 = pipe_base0, l.base1 = pipe_base1;
+        return l;
+    }
+    static uint32_t rs_cpp(uint32_t fmt) { return fmt <= 0x04 || fmt == 0x07 || fmt == 0x18 ? 2 : fmt == 0x15 ? 8 : 4; }
+    void resolve() {
+        ++rs_runs;
+        const uint32_t cfg = st(0x1604), win = st(0x1620);
+        const uint32_t w = win & 0xffffu, h = win >> 16;
+        const uint32_t sfmt = cfg & 0x1fu, dfmt = cfg >> 8 & 0x1fu;
+        if (w % 16 || h % 4 || !w || !h) error("RS window " + std::to_string(w) + "x" + std::to_string(h));
+        if (cfg & 0x60u) error("RS downsampling is not modelled");
+        const bool pipes = pixel_pipes > 1 || new_baseaddr;
+        const uint32_t clear = st(0x163c) >> 16 & 3u;
+        Layout s = rs_layout(true, pipes ? st(0x16c0) : st(0x1608), st(0x16c4));
+        Layout d = rs_layout(false, pipes ? st(0x16e0) : st(0x1610), st(0x16e4));
+        s.cpp = rs_cpp(sfmt), d.cpp = rs_cpp(dfmt);
+        if (!clear && s.cpp != d.cpp) error("RS formats of other sizes");
+        const bool ts_on = !clear && (st(0x1654) & 2u);
+        if (clear && (st(0x163c) & 0xffffu) != 0xffffu) error("RS clear of some byte lanes is not modelled");
+        const uint64_t fill = st(0x1640) | uint64_t{st(0x1644)} << 32;
+        const uint32_t npipes = pixel_pipes > 1 && !single_buffer ? 2 : 1;
+        for (uint32_t p = 0; p < npipes; ++p) {
+            const uint32_t off = pipes ? st(0x1700 + 4 * p) : 0, ox = off & 0xffffu, oy = off >> 16;
+            if (p && !off) continue; // one window for both pipes
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x) {
+                    const uint32_t px = x + ox, py = y + oy;
+                    uint8_t pix[8] = {};
+                    if (clear) {
+                        for (uint32_t b = 0; b < d.cpp; ++b) pix[b] = fill >> (8 * (b % 8)) & 0xffu;
+                    } else {
+                        vrd(s.addr(px, py), pix, s.cpp);
+                        if (ts_on) ts_read(s.addr(px, py), pix, s.cpp);
+                        if (cfg & 0x20000000u) error("RS swap is not modelled");
+                    }
+                    vwr(d.addr(px, py), pix, d.cpp);
+                }
+        }
+    }
+    bool new_baseaddr = false;
+    // Tile status of 64-byte tiles: the cleared state reads the clear value, any other state the memory (UNVERIFIED
+    // which other states exist; 2 bits: 01 cleared, 4 bits: 0001 cleared, as Mesa's clear values say)
+    void ts_read(uint64_t addr, uint8_t* pix, uint32_t cpp) {
+        const uint64_t off = addr - st(0x165c), tile = off / 64;
+        const uint32_t per = 8 / ts_bits;
+        const uint32_t byte = vrd8(st(0x1658) + tile / per), s = byte >> (tile % per * ts_bits) & ((1u << ts_bits) - 1u);
+        if (s != 1u) return;
+        const uint64_t v = st(0x1660) | uint64_t{st(0x16bc)} << 32;
+        for (uint32_t b = 0; b < cpp; ++b) pix[b] = v >> (8 * ((addr + b) % (cpp == 8 ? 8 : 4))) & 0xffu;
+    }
+    uint32_t vrd8(uint64_t va) {
+        uint8_t b = 0;
+        vrd(va, &b, 1);
+        return b;
+    }
+
+    // Draws come with the 3D model
+    void draw(uint64_t pc, bool indexed) { (void)pc, (void)indexed, ++draws; }
+    uint32_t draws = 0;
+
+    static std::string hex(uint64_t v) {
+        char b[24];
+        snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(v));
+        return b;
+    }
+};
+
+} // namespace gcm
