@@ -162,11 +162,26 @@ uint32_t tex_fix(const Ident& id, const P::TexBinding& b) {
         swz[k] = sel <= abi::kPipeSwzA ? f.swz[sel] : sel == abi::kPipeSwz0 ? 4 : 5;
         identity &= swz[k] == k;
     }
-    // HALTI2 compares in the TE (Mesa etnaviv_context.c etna_get_fs)
-    // Unnormalized coordinates scaled in the shader
-    const uint32_t un = b.samp.unnormalized ? kTexUnnormalized : 0;
-    if (b.samp.compare <= static_cast<uint32_t>(abi::PipeCompare::kAlways))
-        return un | (id.halti() >= 2 ? kTexHwCompare : kTexCompare | b.samp.compare << 16 | tex_swizzle(swz));
+    // Unnormalized coordinates scaled in the shader; border colour, GL_CLAMP and mirror-clamp emulated there, the
+    // shader then applying the swizzle
+    uint32_t un = b.samp.unnormalized ? kTexUnnormalized : 0;
+    using W = abi::PipeWrap;
+    using T = abi::PipeTexTarget;
+    const bool cmp = b.samp.compare <= static_cast<uint32_t>(abi::PipeCompare::kAlways);
+    const bool linear = (b.samp.min == abi::PipeFilter::kLinear || b.samp.mag == abi::PipeFilter::kLinear) && !(cmp && id.halti() < 2);
+    const T tt = b.tex.target;
+    const uint32_t naxes = tt == T::k1D || tt == T::k1DArray ? 1 : tt == T::k3D ? 3 : 2;
+    for (uint32_t k = 0; k < naxes; ++k) {
+        const W w = b.samp.wrap[k];
+        if (w == W::kClampToBorder || (w == W::kClamp && linear)) un |= kTexBorder << k;
+        if (w == W::kClamp && linear) un |= kTexGlClamp << k;
+        if (w == W::kMirrorClampToEdge) un |= kTexMirror << k;
+    }
+    if (un & (kTexBorder * 7)) un |= tex_swizzle(swz) | (linear ? kTexLinear : 0);
+    // HALTI2 compares in the TE (Mesa etnaviv_context.c etna_get_fs), the shader the border colour
+    if (cmp)
+        return un | (id.halti() >= 2 && !(un & kTexBorder * 7) ? kTexHwCompare : b.samp.compare << 16 |
+                     (id.halti() >= 2 ? kTexHwCompare : kTexCompare | tex_swizzle(swz)));
     return un | (!identity && id.halti() < 0 ? tex_swizzle(swz) : 0);
 }
 
@@ -200,9 +215,24 @@ const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& 
     // descriptors of HALTI5)
     const bool seamless = cube && !sm.cube_faces;
     uint32_t wu = te::kWrapClamp, wv = te::kWrapClamp, wr = te::kWrapClamp;
-    if (!seamless && (!wrap_mode(sm.wrap[0], wu) || (!one && !wrap_mode(sm.wrap[1], wv)) || (vol && !wrap_mode(sm.wrap[2], wr))))
-        return "texture wrap mode";
-    const bool lin = (sm.min == abi::PipeFilter::kLinear || sm.mag == abi::PipeFilter::kLinear) && !(fix & kTexCompare);
+    // the shader's wraps (border, GL_CLAMP, mirror-clamp) clamp to the edge in the TE
+    auto wrap = [&](uint32_t k, uint32_t& out) {
+        using W = abi::PipeWrap;
+        if (sm.wrap[k] == W::kClampToBorder || sm.wrap[k] == W::kClamp || sm.wrap[k] == W::kMirrorClampToEdge)
+            return out = te::kWrapClamp, (fix & ((kTexBorder | kTexMirror) << k)) || sm.wrap[k] == W::kClamp;
+        return wrap_mode(sm.wrap[k], out);
+    };
+    if (!seamless && (!wrap(0, wu) || (!one && !wrap(1, wv)) || (vol && !wrap(2, wr)))) return "texture wrap mode";
+    // The shader compares one texel: nearest filters (Mesa etnaviv_texture_state.c:160-168), and nearest levels
+    const bool one_texel = fix & kTexCompare;
+    const bool lmin = sm.min == abi::PipeFilter::kLinear && !one_texel, lmag = sm.mag == abi::PipeFilter::kLinear && !one_texel;
+    if (cube && !seamless && (fix & ((kTexBorder | kTexMirror) * 7))) return "border colour or mirror-clamp on cube map faces";
+    if (!cube && (fix & (kTexBorder * 7))) {
+        // the weight inside the level is one filter's of one level
+        if (lmin != lmag) return "border colour with different minification and magnification filters";
+        if (sm.mip != abi::PipeMipFilter::kNone && last > t.base_level) return "border colour with mipmaps";
+    }
+    const bool lin = lmin || lmag;
     if (seamless && lin && !id.has(Feat::kSeamlessCubeMap)) return "seamless cube filtering without SEAMLESS_CUBE_MAP";
     const uint32_t nlod = last - t.base_level + 1;
     const bool mip = sm.mip != abi::PipeMipFilter::kNone && nlod > 1;
@@ -210,9 +240,6 @@ const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& 
     if (!id.has(Feat::kNonPowerOfTwo) && (!pot(t.width) || !pot(t.height) || (vol && !pot(t.depth))) &&
         (wu != te::kWrapClamp || wv != te::kWrapClamp || wr != te::kWrapClamp || mip))
         return "non-power-of-two texture with repeat or mipmaps";
-    // The shader compares one texel: nearest filters (Mesa etnaviv_texture_state.c:160-168), and nearest levels
-    const bool one_texel = fix & kTexCompare;
-    const bool lmin = sm.min == abi::PipeFilter::kLinear && !one_texel, lmag = sm.mag == abi::PipeFilter::kLinear && !one_texel;
     const uint32_t min = lmin ? te::kFilterLinear : te::kFilterNearest, mag = lmag ? te::kFilterLinear : te::kFilterNearest;
     const uint32_t mipf = !mip ? te::kFilterNone
                                : sm.mip == abi::PipeMipFilter::kLinear && !one_texel ? te::kFilterLinear : te::kFilterNearest;

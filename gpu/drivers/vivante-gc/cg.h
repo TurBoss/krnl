@@ -37,7 +37,8 @@ struct Shader {
     // Driver uniforms, a vec4 each, of a sampler unit of the module: kDrvTexSize the base level's width, height
     // (1D arrays: layers), depth or layers, and the level count as integers (TXS at LOD 0); kDrvTexScale 1 / width,
     // 1 / height of the base level as floats
-    enum : uint8_t { kDrvTexSize, kDrvTexScale };
+    // kDrvTexDims the base level's width, height and depth as floats; kDrvBorder the border colour as a texel
+    enum : uint8_t { kDrvTexSize, kDrvTexScale, kDrvTexDims, kDrvBorder };
     struct Drv {
         uint8_t kind, unit;
     };
@@ -71,8 +72,13 @@ struct CgOptions {
 // What the shader does for the TE (Mesa etnaviv_nir_lower_texture.c: nir_lower_tex_shadow, swizzle_result): bits 0-11
 // the result components from the texel, 3 bits each (0-3 x-w, 4 zero, 5 one) with kTexSwizzle; the reference to src2
 // and TEXLDLPCF for TEXLDL with kTexHwCompare; the compare in the shader (PipeCompare in bits 16-18) with kTexCompare;
-// coordinates in texels scaled with kTexUnnormalized
+// coordinates in texels scaled with kTexUnnormalized. Wraps the state TE lacks, per axis k (s, t, r), the TE clamping
+// to the edge: kTexBorder << k mixes the border colour by the filter's weight inside the level (kTexLinear: linear,
+// else nearest), kTexGlClamp << k clamps the coordinate to [0, 1] first (GL_CLAMP), kTexMirror << k takes its
+// absolute value (mirror-clamp; implicit LODs become TEXLDD with the derivatives of the coordinates)
 constexpr uint32_t kTexSwizzle = 1u << 12, kTexHwCompare = 1u << 13, kTexCompare = 1u << 14, kTexUnnormalized = 1u << 15;
+constexpr uint32_t kTexBorder = 1u << 19, kTexGlClamp = 1u << 22, kTexMirror = 1u << 25, kTexLinear = 1u << 28;
+constexpr uint32_t kTexWraps = 0x1ffu << 19;
 constexpr uint32_t tex_swizzle(const uint8_t s[4]) {
     return kTexSwizzle | s[0] | uint32_t{s[1]} << 3 | uint32_t{s[2]} << 6 | uint32_t{s[3]} << 9;
 }

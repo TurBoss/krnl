@@ -32,6 +32,11 @@ ShaderLimits shader_limits(const Ident& id) {
 namespace {
 
 constexpr uint32_t kOneOverPi = 0x3ea2f983u, kTwoOverPi = 0x3f22f983u, kHalf = 0x3f000000u, kOne = 0x3f800000u;
+Src negated(Src s) {
+    s.neg = !s.neg;
+    return s;
+}
+
 constexpr uint32_t kNoTarget = ~0u;
 
 // Target of the coordinates of a shadow target, and the component of its reference (ir.h)
@@ -213,6 +218,10 @@ bool Cg::layout() {
         const bool rect = base_target(in.target) == sh::TexTarget::kRect || (_o.tex[unit] & kTexUnnormalized);
         if ((in.op == sh::Op::kTxs || in.op == sh::Op::kTxf) && !need(Shader::kDrvTexSize, unit)) return fail("out of memory");
         if (rect && in.op != sh::Op::kTxs && in.op != sh::Op::kTxf && !need(Shader::kDrvTexScale, unit))
+            return fail("out of memory");
+        const uint32_t fx = _o.tex[unit];
+        if ((fx & kTexBorder * 7) && in.op != sh::Op::kTxs && in.op != sh::Op::kTxf &&
+            (!need(Shader::kDrvBorder, unit) || ((fx & kTexLinear) && !need(Shader::kDrvTexDims, unit))))
             return fail("out of memory");
         bool have = in.op != sh::Op::kTxf;
         for (const Shader::Fetch& f : _s.fetch) have |= f.unit == unit;
@@ -700,8 +709,18 @@ bool Cg::tex(const sh::Inst& in) {
             emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(rr, 0x1), rs, isa::temp(rq, isa::swiz_rep(0)), {}, Cond::kTrue, true));
         else emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(rr, 0x1), {}, {}, rs, Cond::kTrue, true));
     }
-    const bool gpcf = hwc && op == Opc::kTexldd;
-    if (in.op == sh::Op::kTxp || in.op == sh::Op::kTxf || one || lod_w || layer >= 0 || scaled || gpcf) {
+    const uint32_t naxes = one ? 1 : bt == TT::k3D ? 3 : bt == TT::kCube ? 0 : 2;
+    const uint32_t wraps = in.op == sh::Op::kTxf ? 0 : (fix & kTexWraps) & ((kTexBorder | kTexGlClamp | kTexMirror) * ((1u << naxes) - 1));
+    // GL_CLAMP clamps the coordinate, mirror-clamp folds it at 0; implicit LODs from the unfolded derivatives
+    uint8_t clampm = 0, mirrorm = 0;
+    for (uint32_t k = 0; k < naxes; ++k) {
+        if (wraps & (kTexGlClamp << k)) clampm |= static_cast<uint8_t>(1u << k);
+        if (wraps & (kTexMirror << k)) mirrorm |= static_cast<uint8_t>(1u << k);
+    }
+    if (mirrorm && op == Opc::kTexldb) return fail("mirror-clamp with a LOD bias");
+    const bool mdd = mirrorm && op == Opc::kTexld;
+    const bool gpcf = hwc && (op == Opc::kTexldd || mdd);
+    if (in.op == sh::Op::kTxp || in.op == sh::Op::kTxf || one || lod_w || layer >= 0 || scaled || gpcf || wraps) {
         const uint32_t t = scratch();
         if (in.op == sh::Op::kTxf) {
             // TXL at the texel centres of the level (Mesa etnaviv_nir_lower_texture.c lower_txf)
@@ -733,7 +752,26 @@ bool Cg::tex(const sh::Inst& in) {
         coord = isa::temp(t);
     }
     Inst ti;
-    if (op == Opc::kTexldd) {
+    uint32_t dp[2] = {0, 0};
+    if (mdd)
+        for (uint32_t k = 0; k < 2; ++k) {
+            dp[k] = scratch();
+            emit(alu(k ? Opc::kDsy : Opc::kDsx, Type::kF32, isa::temp_dst(dp[k]), coord, {}, coord));
+        }
+    if (clampm) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(coord.reg, clampm), {}, {}, coord, Cond::kTrue, true));
+    if (mirrorm) {
+        Src a = coord;
+        a.abs = true;
+        emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(coord.reg, mirrorm), {}, {}, a));
+    }
+    if (mdd) {
+        for (uint32_t k = 0; k < 2; ++k) {
+            emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(dp[k]), coord, {}, isa::temp(dp[k])));
+            ti.src[1 + k] = isa::temp(dp[k]);
+        }
+        op = Opc::kTexldd;
+    }
+    if (op == Opc::kTexldd && in.op == sh::Op::kTxd) {
         // Positions one pixel over instead of derivatives (Mesa etnaviv_nir_lower_texture.c legalize_txd_derivatives)
         for (uint32_t k = 0; k < 2; ++k) {
             const uint32_t p = scratch();
@@ -743,6 +781,34 @@ bool Cg::tex(const sh::Inst& in) {
             else emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(p, spatial), coord, {}, dv));
             ti.src[1 + k] = isa::temp(p);
         }
+    }
+    // Border colour: the weight of the filter inside the level per axis, their product mixes in the colour
+    uint8_t borderm = 0;
+    for (uint32_t k = 0; k < naxes; ++k)
+        if (wraps & (kTexBorder << k)) borderm |= static_cast<uint8_t>(1u << k);
+    uint32_t wt = 0;
+    if (borderm) {
+        wt = scratch();
+        const uint32_t q = scratch();
+        if (fix & kTexLinear) {
+            // min(t + 1/2, n + 1/2 - t) of the texel coordinate t = coord * n, in [0, 1]
+            const Src n = drv_src(Shader::kDrvTexDims, in.unit);
+            emit(alu(Opc::kMad, Type::kF32, isa::temp_dst(wt, borderm), coord, n, konst(kHalf)));
+            emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(q, borderm), n, {}, negated(isa::temp(wt))));
+            emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(q, borderm), isa::temp(q), {}, konst(kOne)));
+            emit(alu(Opc::kSelect, Type::kF32, isa::temp_dst(wt, borderm), isa::temp(wt), isa::temp(q), isa::temp(wt), Cond::kGt));
+            emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(wt, borderm), {}, {}, isa::temp(wt), Cond::kTrue, true));
+        } else {
+            // 0 <= coord < 1
+            emit(alu(Opc::kSet, Type::kF32, isa::temp_dst(wt, borderm), coord, konst(0), {}, Cond::kGe));
+            emit(alu(Opc::kSet, Type::kF32, isa::temp_dst(q, borderm), coord, konst(kOne), {}, Cond::kLt));
+            emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(wt, borderm), isa::temp(wt), isa::temp(q), {}));
+        }
+        for (uint32_t k = 1; k < 3; ++k)
+            if (borderm >> k & 1)
+                emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(wt, 0x1), isa::temp(wt, isa::swiz_rep(0)),
+                         isa::temp(wt, isa::swiz_rep(k)), {}));
+        if (!(borderm & 1)) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(wt, 0x1), {}, {}, isa::temp(wt, isa::swiz_rep(__builtin_ctz(borderm)))));
     }
     const bool fixup = fix & kTexSwizzle;
     const uint32_t s = fixup ? scratch() : 0;
@@ -761,13 +827,14 @@ bool Cg::tex(const sh::Inst& in) {
         if (in.dst.sat) emit(alu(Opc::kMov, Type::kF32, d, {}, {}, isa::temp(d.reg), Cond::kTrue, true));
         return true;
     }
-    if (swc) {
-        // compare(ref, texel): SET gives 1.0 or 0.0 (PipeCompare order)
-        static constexpr Cond kCmp[] = {Cond::kTrue, Cond::kLt, Cond::kEq, Cond::kLe, Cond::kGt, Cond::kNe, Cond::kGe, Cond::kTrue};
-        const uint32_t f = fix >> 16 & 7u;
-        if (f == 0 || f == 7) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(s, 0x1), {}, {}, konst(f ? kOne : 0)));
-        else emit(alu(Opc::kSet, Type::kF32, isa::temp_dst(s, 0x1), isa::temp(rr, isa::swiz_rep(0)), isa::temp(s, isa::swiz_rep(0)), {}, kCmp[f]));
-    }
+    // compare(ref, texel): SET gives 1.0 or 0.0 (PipeCompare order)
+    static constexpr Cond kCmp[] = {Cond::kTrue, Cond::kLt, Cond::kEq, Cond::kLe, Cond::kGt, Cond::kNe, Cond::kGe, Cond::kTrue};
+    const uint32_t f = fix >> 16 & 7u;
+    auto compare = [&](Dst x, Src v) {
+        if (f == 0 || f == 7) emit(alu(Opc::kMov, Type::kF32, x, {}, {}, konst(f ? kOne : 0)));
+        else emit(alu(Opc::kSet, Type::kF32, x, isa::temp(rr, isa::swiz_rep(0)), v, {}, kCmp[f]));
+    };
+    if (swc) compare(isa::temp_dst(s, 0x1), isa::temp(s, isa::swiz_rep(0)));
     // The components from the texel in one swizzled MOV, the constants 0 and 1 after
     uint8_t from = 0, zero = 0, one1 = 0, swz = 0;
     for (uint32_t k = 0; k < 4; ++k) {
@@ -777,12 +844,29 @@ bool Cg::tex(const sh::Inst& in) {
         else if (sel == 4) zero |= static_cast<uint8_t>(1u << k);
         else one1 |= static_cast<uint8_t>(1u << k);
     }
+    // with a border colour the swizzled texel goes to x, mixed into d after
+    const uint32_t x = wt ? scratch() : 0;
+    const Dst to = wt ? isa::temp_dst(x, d.mask) : d;
     auto part = [&](uint8_t mask, Src v) {
-        Dst x = d;
-        x.mask = mask;
-        if (mask) emit(alu(Opc::kMov, Type::kF32, x, {}, {}, v, Cond::kTrue, in.dst.sat));
+        Dst y = to;
+        y.mask = mask;
+        if (mask) emit(alu(Opc::kMov, Type::kF32, y, {}, {}, v, Cond::kTrue, in.dst.sat && !wt));
     };
     part(from, isa::temp(s, swz)), part(zero, konst(0)), part(one1, konst(kOne));
+    if (!wt) return true;
+    // The colour swizzled by the driver; comparing samplers compare it where the texel's depth went
+    Src bc = drv_src(Shader::kDrvBorder, in.unit);
+    if ((hwc || swc) && from) {
+        const uint32_t b = scratch();
+        emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(b), {}, {}, bc));
+        compare(isa::temp_dst(b, from), bc);
+        bc = isa::temp(b);
+    }
+    // d = x * w + border * (1 - w)
+    const uint32_t r = scratch();
+    emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(r, 0x1), konst(kOne), {}, negated(isa::temp(wt, isa::swiz_rep(0)))));
+    emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(r, d.mask), bc, isa::temp(r, isa::swiz_rep(0)), {}));
+    emit(alu(Opc::kMad, Type::kF32, d, isa::temp(x), isa::temp(wt, isa::swiz_rep(0)), isa::temp(r), Cond::kTrue, in.dst.sat));
     return true;
 }
 

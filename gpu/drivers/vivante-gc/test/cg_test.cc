@@ -829,6 +829,24 @@ void texture_cases() {
             for (uint32_t ln = 0; ln < 4; ++ln)
                 check(sim.reg(fs.out_reg[0], 0, ln) == (((ln & 1) != ccw) ? yes : 0u), std::string(core.name) + ": front face value");
         }
+    // Mirror-clamp folds the coordinate: implicit LODs become TEXLDD from the unfolded derivatives, a bias is declined
+    for (const Core& core : cores())
+        for (const sh::Op op : {sh::Op::kTex, sh::Op::kTxb}) {
+            sh::Module f;
+            f.stage = sh::Stage::kFragment;
+            const uint32_t c = f.input(sh::Sem::kGeneric, 0), o = f.output(sh::Sem::kColor, 0);
+            f.sampler(0, sh::TexTarget::k2D);
+            sh::Inst& in = f.emit(op, sh::odst(o), sh::isrc(c), sh::isrc(c, sh::swz(3, 3, 3, 3)));
+            in.unit = 0, in.target = sh::TexTarget::k2D;
+            Shader fs;
+            fb::viv::CgOptions opt;
+            opt.tex[0] = fb::viv::kTexMirror << 1;
+            const char* why = fb::viv::cg_compile(core.lim, f, fs, opt);
+            if (!check(!why == (op == sh::Op::kTex), std::string(core.name) + ": mirror-clamp with a bias declined") || why) continue;
+            bool grad = false;
+            for (uint32_t i = 0; i < fs.instructions(); ++i) grad |= (fs.code[4 * i] & 0x3fu) == 0x1au;
+            check(grad, std::string(core.name) + ": mirror-clamp samples with TEXLDD");
+        }
 }
 
 } // namespace

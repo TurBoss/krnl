@@ -396,7 +396,8 @@ bool plan_textures(FbDev* self, const Device& d, const P::State& st, Plan& p) {
             b.samp.min = b.samp.mag = abi::PipeFilter::kNearest, b.samp.mip = abi::PipeMipFilter::kNearest;
             b.samp.wrap[0] = b.samp.wrap[1] = b.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
             b.samp.min_lod = 0.0f, b.samp.cube_faces = true;
-            if (!add(f.tex_id, b, 0)) return false;
+            // the shader applies the swizzle where it does for the unit
+            if (!add(f.tex_id, b, v.opt.tex[f.unit] & (kTexSwizzle | 0xfffu))) return false;
         }
     }
     return true;
@@ -570,6 +571,20 @@ bool uniforms(const P::State& st, const S::Module& ir, const Shader& sh, uint32_
         const uint32_t td = t.depth >> base ? t.depth >> base : 1;
         if (sh.drv[i].kind == Shader::kDrvTexScale) {
             w[0] = fbits(1.0f / static_cast<float>(tw)), w[1] = fbits(1.0f / static_cast<float>(th));
+            continue;
+        }
+        if (sh.drv[i].kind == Shader::kDrvTexDims) {
+            w[0] = fbits(static_cast<float>(tw)), w[1] = fbits(static_cast<float>(th)), w[2] = fbits(static_cast<float>(td));
+            continue;
+        }
+        if (sh.drv[i].kind == Shader::kDrvBorder) {
+            // the texture's swizzle applied to the colour as a texel of the format
+            float bc[4];
+            P::fmt_border(t.fmt, b.samp.border, bc);
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint8_t sel = t.swizzle[c];
+                w[c] = fbits(sel <= abi::kPipeSwzA ? bc[sel] : sel == abi::kPipeSwz0 ? 0.0f : 1.0f);
+            }
             continue;
         }
         w[0] = tw, w[3] = (last > base ? last : base) - base + 1;

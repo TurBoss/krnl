@@ -113,7 +113,15 @@ same plan. A draw:
   (CgOptions::tex). Depth comparison: from HALTI2 in the TE, NTE_SAMPLER_BASELOD COMPARE_ENABLE and COMPARE_FUNC
   (Mesa etnaviv_texture_state.c:156-158); before, the shader compares one texel, which the TE then filters and picks
   nearest, the mip filter nearest as well (Mesa forces the filters, etnaviv_texture_state.c:160-168; GL leaves the
-  combination of compared texels to the implementation). Colour and depth target BOs sample in place when the TE reads their layout: Colour target BOs sample in place when the TE reads their layout:
+  combination of compared texels to the implementation). The state TE has no border colour register (the texture
+  descriptors of HALTI5 bring one, Mesa etnaviv_texture_desc.c:422-449), so CLAMP_TO_BORDER, GL_CLAMP with linear
+  filters and mirror-clamp clamp to the edge in the TE and the shader finishes them: mirror-clamp takes the absolute
+  value of the coordinate (implicit LODs become TEXLDD with positions from the unfolded derivatives); GL_CLAMP
+  saturates it; the border colour is mixed in by the weight the filter gives the texels inside the level, per axis
+  min(t + 1/2, n + 1/2 - t) in [0, 1] with t the coordinate in texels (linear), or 0 <= coordinate < 1 (nearest),
+  their product. That is exact as the TE repeats the edge texels where the border's would be. The colour comes as a
+  driver uniform with the texture's swizzle applied, the shader applying the swizzle to the texel too; comparing
+  samplers compare it to the reference. Colour and depth target BOs sample in place when the TE reads their layout:
   tiled (rows padded to 16 need TEXTURE_HALIGN) or supertiled (SUPERTILED_TEXTURE); their cleared tiles are resolved
   first. Unused units get CONFIG0 0;
 - PA: viewport in 16.16 and float, provoking vertex, cull of CW/CCW (front faces are CCW with kPipeRsFrontCcw, y
@@ -142,8 +150,9 @@ dual source blending, separate stencil targets, FragCoord from the bottom, 32-bi
 restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
 Textures: 3D and array textures before HALTI0 (Mesa etnaviv_screen.c:423-428), cube map arrays, seamless cube map
 filtering without SEAMLESS_CUBE_MAP, views whose layers do not start 64-byte aligned, linear textures, split (two-pipe)
-colour and depth targets, stencil views, comparison without a shadow sampler, unnormalized coordinates, CLAMP_TO_BORDER, GL_CLAMP and mirror-clamp (the state TE has no border colour),
-and without NON_POWER_OF_TWO other wraps than clamp to edge or mipmaps on such textures. The caps report 8 fragment and
+colour and depth targets, stencil views, comparison without a shadow sampler, the border colour (CLAMP_TO_BORDER,
+GL_CLAMP with linear filters) with mipmaps, with different (effective) minification and magnification filters or on
+cube map faces filtered separately, mirror-clamp on such faces or with a LOD bias, and without NON_POWER_OF_TWO other wraps than clamp to edge or mipmaps on such textures. The caps report 8 fragment and
 4 vertex units (none on GC400), or 16 and 16 from HALTI1, cube maps, 3D and array textures from HALTI0, shadow
 samplers, and the TE formats (Z16 and Z24S8 included) as texture and filter formats.
 
@@ -238,8 +247,9 @@ BO. Depth textures sample plain or compare with every function against a referen
 texels often 0 or 1; before HALTI2 the reference sampler has the nearest filters the driver uses. Some 1D and 2D
 samplers take unnormalized coordinates (clamped, one filter, no mipmaps, as Vulkan has them). 3D textures change r along the minor axis below the LOD, cube maps map
 the face coordinates of a random face to directions that may reach the neighbouring faces, array layers change by
-1/8 a pixel with centres 3/32 off the rounding points. Samplers vary wraps, filters, mip filters, bias, LOD range and
-seamless or separate cube faces.
+1/8 a pixel with centres 3/32 off the rounding points. Samplers vary wraps (a quarter of them CLAMP_TO_BORDER,
+mirror-clamp or GL_CLAMP, with a random border colour; rectangles the clamps), filters, mip filters, bias, LOD range
+and seamless or separate cube faces; the combinations the driver declines are predicted.
 They check the format caps, the uploads read back and the declines of what the TE cannot sample; their colour matches
 within 1 everywhere (both filter in float); at most 2 pixels may differ (TXD's positions lose bits in the difference). Some get a second pass of the same vertices that meets the first in depth ties, and
 some ask for something the driver has to decline. Vertices lie on the 1/16 pixel grid and w is a power of two, so
