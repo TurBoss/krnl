@@ -460,6 +460,17 @@ int32_t uid_perm_child(abi::IoRing& ring) {
     return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 0, 0, 0, 0, 209)) == abi::kErrPerm ? 0 : 6;
 }
 
+// As uid 1000: root may open everything.
+bool user_may_open(abi::IoRing& ring, const char* path, uint32_t flags) {
+    const int32_t child = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 206));
+    if (child == 0) {
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 1000, 0, 0, 1000, 207)) != 0) usr::exit(ring, 2);
+        const int32_t fd = usr::p9_open(ring, path, flags);
+        usr::exit(ring, fd >= 0 ? 0 : fd == abi::kErrPerm ? 1 : 3);
+    }
+    return child > 0 && wait_retry(ring, child) == 0;
+}
+
 [[gnu::noinline]] void run_svcdtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     auto create = [&](const char* path, uint32_t mode) {
         const int32_t fd = usr::p9_open(ring, path, abi::kOpenWrite | abi::kOpenCreate | abi::kCreateMode | mode << abi::kCreateModeShift);
@@ -797,7 +808,7 @@ int32_t uid_perm_child(abi::IoRing& ring) {
         rng_ok = (n1 == 16 && n2 == 16 && nz && diff);
     }
 
-    // 2. Verify /net/dhcp endpoint.
+    // 2. Verify /dev/net/dhcp endpoint.
     bool dhcp_ok = false;
     const int32_t dfd = open_retry(ring, "/dev/net/dhcp", abi::kOpenRead);
     if (dfd >= 0) {
@@ -908,7 +919,7 @@ int32_t uid_perm_child(abi::IoRing& ring) {
     sh_print(ring, cons_fd, shm_id, shm_buf,
              (rng_ok && dhcp_ok && backlog_ok)
                  ? "[sh] net2_rng OK (backlog=2 dhcp=OK urandom=OK)\n"
-                 : "[sh] net2_rng FAIL\n");
+                 : !rng_ok ? "[sh] net2_rng FAIL (urandom)\n" : !dhcp_ok ? "[sh] net2_rng FAIL (dhcp)\n" : "[sh] net2_rng FAIL (backlog)\n");
 }
 
 // VM stress (hello mode 20): VA reuse beyond the address space, many mappings, SHM, task cycles, leaks.
@@ -1379,7 +1390,12 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
     // 6. Verify MBR partition device /dev/blk0p2 (when real VirtIO disk is present).
     bool mbr_ok = true;
     bool bin_ok = true;
-    char bin_fail[128] = "";
+    char bin_fail[256]{};
+    auto passed = [&](bool ok, const char* name) { // or its name goes into bin_fail
+        const size_t at = usr::cstr_len(bin_fail);
+        if (!ok && at + usr::cstr_len(name) < sizeof(bin_fail)) bin_fail[usr::append_str(bin_fail, at, name)] = '\0';
+        return ok;
+    };
     {
         const int32_t p2 = usr::p9_open(ring, "/dev/blk0p2", abi::kOpenRead);
         if (p2 >= 0) {
@@ -1577,13 +1593,10 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                 write_path(ring, shm_id, shm_buf, "/perm.txt", "ro-test", false);
                 if (exec_file_elf(ring, shm_id, shm_buf, "/bin/chmod",
                                   "/bin/chmod 0444 /perm.txt", nullptr, 0) == 0) {
-                    int32_t wdeny = open_retry(ring, "/perm.txt", abi::kOpenWrite);
-                    if (wdeny >= 0) usr::close(ring, wdeny);
+                    const bool denied = !user_may_open(ring, "/perm.txt", abi::kOpenWrite) && user_may_open(ring, "/perm.txt", abi::kOpenRead);
                     const bool restored = (exec_file_elf(ring, shm_id, shm_buf, "/bin/chmod",
-                                                         "/bin/chmod 0644 /perm.txt", nullptr, 0) == 0);
-                    int32_t wok = open_retry(ring, "/perm.txt", abi::kOpenWrite);
-                    if (wok >= 0) usr::close(ring, wok);
-                    perm_ok = (wdeny == abi::kErrPerm && restored && wok >= 0);
+                                                         "/bin/chmod 0666 /perm.txt", nullptr, 0) == 0);
+                    perm_ok = denied && restored && user_may_open(ring, "/perm.txt", abi::kOpenWrite);
                 }
                 static constexpr char kPerm[] = "/perm.txt";
                 (void)unlink_retry(ring, kPerm);
@@ -1758,7 +1771,7 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                             char cb[96]{};
                             const int32_t r = usr::p9_read(ring, cfd2, cb, sizeof(cb) - 1);
                             usr::close(ring, cfd2);
-                            c_ok = (r > 0 && starts_with(cb, "arch="));
+                            c_ok = (r > 0 && starts_with(cb, "cpu "));
                         }
                         vdev_ok = (n_ok && z_ok && u_ok && c_ok);
                     }
@@ -1882,18 +1895,19 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                     int32_t u2 = unlink_retry(ring, kD2);
                     rmdir_ok = (m1 && r_nonempty != 0 && rn == 0 && r_e1 == 0 && u1 == 0 && u2 == 0);
                 }
-                ext2_meta_ok = (sym_ok && perm_ok && sync_ok && df_ok && net_tools_ok && sort_ok && sig_job_ok && tind_ok && tdu_ok && diag_ok && hlink_ok && tar_ok && dirent_ok && text_ok && rmdir_ok);
+                ext2_meta_ok = true;
+                const struct { bool ok; const char* name; } meta[] = {
+                    {sym_ok, " symlink"}, {perm_ok, " perm"}, {sync_ok, " sync"}, {df_ok, " df"}, {net_tools_ok, " ifconfig"},
+                    {sort_ok, " sort"}, {sig_job_ok, " jobs"}, {tind_ok, " tind"}, {tdu_ok, " touch"}, {diag_ok, " dmesg"},
+                    {hlink_ok, " link"}, {tar_ok, " tar"}, {dirent_ok, " find"}, {text_ok, " text"}, {rmdir_ok, " rmdir"}};
+                for (const auto& part : meta) ext2_meta_ok &= passed(part.ok, part.name);
             }
 
-            bin_ok = (cat_ok && ls_ok && pci_ok && srv_ok && ed_ok && fetch_ok && dind_ok && redir_ok && cu_ok && ext2_meta_ok);
+            bin_ok = ext2_meta_ok;
             const struct { bool ok; const char* name; } parts[] = {
                 {cat_ok, " cat"}, {ls_ok, " ls"}, {pci_ok, " lspci"}, {srv_ok, " httpd"}, {ed_ok, " ed"},
-                {fetch_ok, " fetch"}, {dind_ok, " dind"}, {redir_ok, " redir"}, {cu_ok, " coreutils"},
-                {ext2_meta_ok, " meta"}};
-            size_t bp = 0;
-            for (const auto& part : parts)
-                if (!part.ok && bp + usr::cstr_len(part.name) < sizeof(bin_fail)) bp = usr::append_str(bin_fail, bp, part.name);
-            bin_fail[bp] = '\0';
+                {fetch_ok, " fetch"}, {dind_ok, " dind"}, {redir_ok, " redir"}, {cu_ok, " coreutils"}};
+            for (const auto& part : parts) bin_ok &= passed(part.ok, part.name);
         }
     }
 
@@ -1916,7 +1930,7 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
         sh_print(ring, cons_fd, shm_id, shm_buf,
                  "[sh] ext2_rw OK (host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK)\n");
     } else {
-        char fb[256];
+        char fb[sizeof(bin_fail) + 64];
         size_t fp = 0;
         fp = usr::append_str(fb, fp, "[sh] ext2_rw FAIL (h=");
         fp = usr::append_uint(fb, fp, host_ok ? 1 : 0);

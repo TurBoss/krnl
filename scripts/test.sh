@@ -73,6 +73,7 @@ test_arch() {
 
     # De-interleave kernel [kern]/[smp] UART prints that preempt cons-srv mid-line.
     sh_out=$(printf '%s\n' "${out}" | tr -d '\r' | python3 -c "import sys,re; print(re.sub(r'\[(kern|smp)\][^\n]*\n', '', sys.stdin.read()))")
+    local missing=""
     # The fault and the watchdog must refer to the server started by restarttest.
     tmpfs_pid=$(sed -nE 's/.*\[sh\] server_restart OK .*respawned=#([0-9]+), read=OK\).*/\1/p' <<<"$sh_out")
     for pattern in \
@@ -84,12 +85,11 @@ test_arch() {
         "\[kern\] spawned task #[78] \(sh\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated, /dev/ttyS0\.\.\)" \
         '\[sh\] \$ ls' \
-        '\[sh\] lost\+found/ bin/ boot/ dev/ drv/ etc/ lib/ mnt/ proc/ srv/ tmp/ var/' \
+        '\[sh\] lost\+found/ bin/ boot/ dev/ drv/ etc/ lib/ mnt/ proc/ srv/ tmp/ usr/ var/' \
         '\[sh\] \$ mounts' \
         'dev /dev devfs rw 0 0' \
         'proc /proc procfs ro 0 0' \
         '\[sh\] \$ cat /dev/bus' \
-        '\[sh\] cons\(kind=' \
         '\[sh\] \$ cat /etc/motd' \
         '\[sh\] \$ cat /proc/version' \
         '\[sh\] \$ cat /tmp/note' \
@@ -122,7 +122,7 @@ test_arch() {
         '\[sh\] elf_exec OK \(bytes=[0-9]+, exit=0\)' \
         '\[sh\] cp OK \(bytes=[0-9]+\)' \
         '\[sh\] disk_exec OK \(/var/tmp/bin/hello, bytes=[0-9]+, exit=0' \
-        '\[sh\] pipeline_out=lines=1 words=[0-9]+ bytes=[0-9]+' \
+        '^(\[sh\] pipeline_out=)?lines=1 words=[0-9]+ bytes=[0-9]+' \
         '\[sh\] \$ smptest' \
         '\[sh\] smp_spawn OK \(tid=[0-9]+, exit=0\)' \
         '\[sh\] smp_xcore_pipe OK \(rx=hello-from-core1! exit=0\)' \
@@ -159,14 +159,14 @@ test_arch() {
         '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
         '\[sh\] pci_bus OK \(devs=[0-9]+ bound=[0-9]+ blk=[01] net=[01] spawn=OK\)' \
         '\[sh\] hid_input OK \(drv=(ps2-i8042|usb-hid) kbd=A mouse=5,2,L\)' \
-        '\[sh\] fb_gfx OK \([0-9]+x[0-9]+x32 pitch=[0-9]+ fmt=xrgb8888 drv=(boot-fb|bochs-vbe|mem-fb) hw=[01] hw_cursor=[01]( [a-z_]+=[^ ]+)* px=0x112233 term=OK\)' \
+        '\[sh\] fb_gfx OK \([0-9]+x[0-9]+x32 pitch=[0-9]+ fmt=xrgb8888 depth=32 depths=[0-9,]+ drv=(boot-fb|bochs-vbe|mem-fb) hw=[01] hw_cursor=[01]( [a-z0-9_]+=[^ ]+)* px=0x112233 term=OK\)' \
         '\[sh\] ipc_bench OK \(fs500=[0-9]+us svc250=[0-9]+us batch512=[0-9]+us\)' \
-        '\[sh\] pipeline_out=last-line-ok' \
+        '^(\[sh\] pipeline_out=)?last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
         '\[sh\] stat /etc kind=2' \
         '\[sh\] reap_stress OK \(reaped=12, unmap=OK\)' \
-        '\[sh\] pipeline_out=MULTI-PROC-PIPE!' \
+        '^(\[sh\] pipeline_out=)?MULTI-PROC-PIPE!' \
         '\[sh\] PIPE-TO-FILE' \
         '\[sh\] bg pid=[0-9]+' \
         '\[sh\] wait pid=[0-9]+ exit=0' \
@@ -180,7 +180,7 @@ test_arch() {
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
         '\[sh\] sleep 20ms OK \(dt_ticks=[1-9][0-9]*\)' \
         '\[sh\] pid=[78] name=sh state=R core=[0-9]+ pages=[0-9]+ caps=0x[0-9a-f]+' \
-        '\[sh\] 0:svc\(/dev/cons\) 1:ticks' \
+        '\[sh\] 0:svc\(/dev/cons\) 1:svc\(/dev/cons\) 2:svc\(/dev/cons\)' \
         '#[78]:sh\(R,c=[0-9]+,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
         '\[sh\] cap_audit OK \(init=0xff cons=0x3 blk=0x6 net=0xa sh=0x70\)' \
         '\[sh\] cons-srv:#1 blk-srv:#2 net-srv:#3 tmpfs-srv:#4 restarts=0' \
@@ -188,13 +188,13 @@ test_arch() {
         '\[filetest\] POSIX tty OK' \
         '\[sh\] tty_sigint OK \(edit=ac raw=OK sigint_exit=130\)' \
         '^\[sh\] \$ env' '^PATH=/bin:/ext2/bin:/boot' '^TMPDIR=/tmp' '^USER=krnl' \
-        '\[sh\] pipeline_out=hello-grep-ok' \
-        '\[sh\] pipeline_out=first-line' \
-        '\[sh\] pipeline_out=(00000000  )?6b 72 6e 6c' \
+        '^(\[sh\] pipeline_out=)?hello-grep-ok' \
+        '^(\[sh\] pipeline_out=)?first-line' \
+        '^(\[sh\] pipeline_out=)?(00000000  )?6b 72 6e 6c' \
         '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
         '\[sh\] rshd_pty OK \(rx=pty-rsh-ok exit=0\)' \
-        '\[sh\] ps mounts args argv env cwd meminfo shm top uptime cmdline version perf loadavg limits taskstats svc 0/ ' \
-        '\[sh\] .*ticks time bus klog rtc pci acpi dt isa null zero urandom power' \
+        '\[sh\] ps mounts args argv env cwd meminfo swaps shm top uptime cmdline version perf loadavg limits taskstats (cpuidle )?svc 0/ ' \
+        '\[sh\] .* bus/ cpu/ null zero random urandom klog kcons power rtc ticks time ' \
         '\[sh\] cd: /nonexistent: no such directory' \
         '\[sh\] cd: /persist: not a directory' \
         '\[sh\] \$ cd /$' \
@@ -208,12 +208,15 @@ test_arch() {
         "\[kern\] all client tasks exited"
     do
         if ! grep -Eq "${pattern}" <<<"${out}" && ! grep -Eq "${pattern}" <<<"${sh_out}"; then
-            echo "FAIL (${arch}): missing expected pattern: ${pattern}"
-            echo "--- Full output ---"
-            echo "${out}"
-            exit 1
+            missing+="FAIL (${arch}): missing expected pattern: ${pattern}"$'\n'
         fi
     done
+    if [[ -n $missing ]]; then
+        echo "--- Full output ---"
+        echo "${out}"
+        echo -n "$missing"
+        exit 1
+    fi
 
     if [[ "${arch}" == "riscv64" || "${arch}" == "riscv32" || "${arch}" == "aarch64" || "${arch}" == "x86_64" ]]; then
         # Both CPUs now run the same scheduler. Check the boot-time IPI
@@ -279,8 +282,8 @@ test_arch() {
             echo "${out}"
             exit 1
         fi
-        if ! grep -Eq "virtio-blk\(.*virtio-net\(" <<<"${out}"; then
-            echo "FAIL (${arch}): missing /dev/bus VirtIO device registry entries"
+        if ! grep -q "blk0: virtio-blk (" <<<"${out}" || ! grep -Eq "eth0 wired .* driver virtio-net " <<<"${out}"; then
+            echo "FAIL (${arch}): the VirtIO disk or network card has no driver"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
@@ -293,7 +296,8 @@ test_arch() {
             "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok" \
             "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1 rx_repost=[0-9]+" \
             "state=ESTABLISHED wire_tcp=1 tx=14( |\))" \
-            "virtio-blk\(.*virtio-net\("
+            "blk0: virtio-blk \(" \
+            "eth0 wired .* driver virtio-net "
         do
             if ! grep -Eq "${netpat}" <<<"${out}" && ! grep -Eq "${netpat}" <<<"${sh_out}"; then
                 echo "FAIL (${arch}): missing real VirtIO-net-pci pattern: ${netpat}"
@@ -390,7 +394,7 @@ fb_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M 
     -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] hid_input OK \(drv=virtio-input kbd=A mouse=5,2,L\)' \
-    '\[sh\] fb_gfx OK \(320x200x32 pitch=1280 fmt=xrgb8888 drv=bochs-vbe hw=1 hw_cursor=[01]( [a-z_]+=[^ ]+)* px=0x112233 term=OK\)' \
+    '\[sh\] fb_gfx OK \(320x200x32 pitch=1280 fmt=xrgb8888 depth=32 depths=[0-9,]+ drv=bochs-vbe hw=1 hw_cursor=[01]( [a-z0-9_]+=[^ ]+)* px=0x112233 term=OK\)' \
     '\[sh\] gpu_drv OK \(drv=bochs-vbe-drv 320x200x32 pitch=1280\)' \
     '\[sh\] hid_drv OK \(drv=virtio-input-drv hw=1\)' \
     '\[sh\] exit 0'
@@ -463,7 +467,7 @@ for pat in \
     '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK net=OK\)' \
     '\[sh\] blk_drv OK \(drv=ahci-drv pid=[0-9]+ caps=0x2 mbr=0x55aa\)' \
     '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
-    '\[sh\] fb_gfx OK .*drv=boot-fb hw=1 hw_cursor=[01]( [a-z_]+=[^ ]+)* px=0x112233 term=OK\)' \
+    '\[sh\] fb_gfx OK .*drv=boot-fb hw=1 hw_cursor=[01]( [a-z0-9_]+=[^ ]+)* px=0x112233 term=OK\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${q35_out}"; then
