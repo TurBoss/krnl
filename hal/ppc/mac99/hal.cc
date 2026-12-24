@@ -603,7 +603,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
     };
     if (fdt_bytes) say("[hal] Open Firmware device tree after the kernel\n");
     else if (hal_prom_fdt_size) say("[hal] Open Firmware device tree does not fit below the page table: none\n");
-    else if (hal_prom_fdt_tried) say("[hal] Open Firmware device tree: no memory claimed for it or larger than 8 MiB: none\n");
+    else if (hal_prom_fdt_tried) say("[hal] Open Firmware device tree: no memory claimed for it: none\n");
     const uintptr_t htab_pa = reinterpret_cast<uintptr_t>(g_htab) - kPhysMapBase;
     g_mem_regions[0] = hal::MemRegion{
         .base = kern_end_pa + fdt_bytes,

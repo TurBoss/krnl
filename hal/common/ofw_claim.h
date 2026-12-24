@@ -2,7 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Shared by the PowerPC Mac99 HALs; nothing but the client interface is called (ppc32 runs it position independent).
+// Shared by the PowerPC Mac99 and sparc64 sun4u HALs; nothing but the client interface is called (ppc32 runs it
+// position independent).
 
 #pragma once
 
@@ -69,16 +70,16 @@ uint64_t claim_in(CallFn& call, uint32_t size, uint64_t want, const ClaimRange& 
 
 } // namespace detail
 
-// A buffer too small fails as a whole: it is released and doubled from 64 KiB up to 8 MiB, the tree never cut.
-// want: the address to try first, kNoClaim for none.
+// A buffer too small fails as a whole: it is released and doubled from 64 KiB until a claim fails or the buffer
+// outgrows the range or 32 bits, the tree never cut. want: the address to try first, kNoClaim for none.
 template <typename Cell, typename CallFn>
 ClaimedTree flatten_claimed(CallFn&& call, uint64_t want, const ClaimRange& r) {
-    constexpr uint32_t kFirstBuf = 64u * 1024, kMaxBuf = 8u * 1024 * 1024;
+    constexpr uint32_t kFirstBuf = 64u * 1024, kLastBuf = 1u << 31;
     ClaimedTree t;
     Cell root[5] = {cell_of<Cell>("finddevice"), 1, 1, cell_of<Cell>("/"), static_cast<Cell>(-1)};
     call(root);
     if (root[4] == static_cast<Cell>(-1) || root[4] == 0) return t;
-    for (uint32_t size = kFirstBuf; size <= kMaxBuf; size *= 2u) {
+    for (uint32_t size = kFirstBuf; r.limit > r.floor && size <= r.limit - r.floor; size *= 2u) {
         t.tried = size;
         const uint64_t base = detail::claim_in<Cell>(call, size, want, r);
         if (base == kNoClaim) return t;
@@ -88,6 +89,7 @@ ClaimedTree flatten_claimed(CallFn&& call, uint64_t want, const ClaimRange& r) {
             return t;
         }
         detail::of_release<Cell>(call, base, size);
+        if (size == kLastBuf) break;
     }
     return t;
 }

@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "hal/common/ofw_claim.h"
 #include "hal/common/ofw_fdt.h"
 
 namespace {
@@ -71,6 +72,11 @@ struct Tree {
 
 const Tree* g_tree = nullptr;
 
+// Memory Open Firmware hands out for claim: a stack in g_arena, exact claims refused
+std::vector<uint8_t>* g_arena = nullptr;
+uint64_t g_top = 0;
+uint64_t arena() { return reinterpret_cast<uint64_t>(g_arena->data()); }
+
 // IEEE 1275 client interface over g_tree; phandle = index + 1, cells 64-bit as on SPARC64
 void of_call(uint64_t* a) {
     const Tree& t = *g_tree;
@@ -127,6 +133,16 @@ void of_call(uint64_t* a) {
         const size_t n = p->val.size() < a[6] ? p->val.size() : a[6];
         std::memcpy(reinterpret_cast<void*>(a[5]), p->val.data(), n);
         a[7] = p->val.size();
+    } else if (svc == "claim") {
+        const uint64_t at = (g_top + 4095u) & ~uint64_t{4095};
+        if (!g_arena || a[5] == 0 || at + a[4] > g_arena->size()) {
+            a[6] = ret(-1);
+            return;
+        }
+        g_top = at + a[4];
+        a[6] = arena() + at;
+    } else if (svc == "release") {
+        if (a[3] + a[4] == arena() + g_top) g_top = a[3] - arena();
     } else {
         a[a[1] + 3] = ret(-1);
     }
@@ -336,6 +352,47 @@ void cases() {
             w.prop(c, "reg", bytes(16, static_cast<uint8_t>(i)));
         }
         run("400 peers", w, v2, false);
+    }
+
+    // Claimed buffers: doubled past 8 MiB while Open Firmware has memory, released when too small
+    {
+        Tree h = mac_like();
+        h.prop(4, "huge", bytes(9u << 20, 5));
+        g_tree = &h;
+        // Open Firmware's memory, the range's size
+        for (const auto [mib, range_mib] : {std::pair{32u, 32u}, {12u, 12u}, {12u, 32u}}) {
+            std::vector<uint8_t> mem(size_t{mib} << 20);
+            g_arena = &mem, g_top = 0;
+            const hal::ofw::ClaimRange r{arena(), arena() + (uint64_t{range_mib} << 20), 0, 0};
+            const hal::ofw::ClaimedTree c = hal::ofw::flatten_claimed<uint64_t>(of_call, hal::ofw::kNoClaim, r);
+            const std::string what =
+                "9 MiB property, " + std::to_string(mib) + " MiB to claim in " + std::to_string(range_mib) + " MiB";
+            if (mib == 32) {
+                std::vector<uint8_t> blob(c.size);
+                if (c.size) std::memcpy(blob.data(), reinterpret_cast<const void*>(c.base), c.size);
+                std::string why;
+                check(c.size > (8u << 20) && c.base == arena() && c.cap == (16u << 20) && c.tried == c.cap &&
+                          g_top == c.cap && same_tree(blob, c.size, h, false, why),
+                      what + ": fits in 16 MiB " + why);
+            } else if (range_mib == 32) {
+                check(!c.size && c.tried == (16u << 20) && g_top == 0, what + ": the 16 MiB claim fails, nothing left claimed");
+            } else {
+                check(!c.size && c.tried == (8u << 20) && g_top == 0, what + ": 16 MiB outgrows the range, nothing left claimed");
+            }
+            g_arena = nullptr;
+        }
+        Tree s = mac_like();
+        g_tree = &s;
+        std::vector<uint8_t> mem(1u << 20);
+        g_arena = &mem, g_top = 0;
+        const hal::ofw::ClaimRange r{arena(), arena() + mem.size(), 0, 0};
+        hal::ofw::ClaimedTree c = hal::ofw::flatten_claimed<uint64_t>(of_call, hal::ofw::kNoClaim, r);
+        check(c.size && c.cap == (64u << 10) && c.tried == c.cap, "small tree: the first buffer");
+        const hal::ofw::ClaimRange tight{arena(), arena() + (32u << 10), 0, 0};
+        g_top = 0;
+        c = hal::ofw::flatten_claimed<uint64_t>(of_call, hal::ofw::kNoClaim, tight);
+        check(!c.size && !c.tried && g_top == 0, "range below the first buffer: nothing claimed");
+        g_arena = nullptr;
     }
 
     Tree e;

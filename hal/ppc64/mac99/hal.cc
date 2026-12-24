@@ -246,7 +246,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         (void)hal::fdt::find_memory(fdt, 0, kern_end + fdt_bytes, ram_end);
     if (kern_end + fdt_bytes > ram_end) fdt_size = 0, fdt_bytes = 0;
     if (tree.tried && !fdt_size) {
-        static constexpr char kNone[] = "[hal] Open Firmware device tree: no memory for it or larger than 8 MiB: none\n";
+        static constexpr char kNone[] = "[hal] Open Firmware device tree: no memory for it: none\n";
         console_write(kNone, sizeof(kNone) - 1u);
     }
     g_mem_regions[0] = hal::MemRegion{
