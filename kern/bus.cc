@@ -790,6 +790,46 @@ void enumerate_device_tree() {
     }
 }
 
+bool full_port_io(const Task* t) {
+    return (t->caps & (kCapConsole | kCapBlk | kCapNet | abi::kCapSuper)) != 0;
+}
+
+// Legacy VGA and bochs VBE ports decode on the console card only; its server holds kCapConsole.
+bool legacy_display_ports(uint64_t port, uint64_t len) {
+    constexpr uint64_t kVga = 0x3B0, kVgaEnd = 0x3E0, kVbe = 0x1CE, kVbeEnd = 0x1D0;
+    return (port < kVgaEnd && port + len > kVga) || (port < kVbeEnd && port + len > kVbe);
+}
+
+bool pci_io_bar_grantable(const kern::pci::Bar& b) {
+    return (b.flags & abi::kPciBarIo) != 0u && b.size != 0 && b.addr != 0 && b.addr < 0x10000u &&
+           b.size <= 0x10000u - b.addr && !legacy_display_ports(b.addr, b.size);
+}
+
+// Opens or closes the I/O BARs of d, and nothing else, in the address space of process pid.
+void pci_io_bars(const PciDevice& d, uint32_t pid, bool allow) {
+    if (!g_hal->aspace_io_allow || pid == 0) return;
+    const Task* t = find_task_by_id(pid);
+    if (!t || t->aspace == hal::kInvalidAspace) return;
+    for (const kern::pci::Bar& b : d.bars) {
+        if (!pci_io_bar_grantable(b)) continue;
+        if (!allow) g_hal->aspace_io_revoke(t->aspace, static_cast<uint32_t>(b.addr), static_cast<uint32_t>(b.size));
+        else if (!g_hal->aspace_io_allow(t->aspace, static_cast<uint32_t>(b.addr), static_cast<uint32_t>(b.size)))
+            kwrite("[kern] pci %02x:%02x.%u: no ports 0x%llx+%llu for #%u\n", d.bus, d.slot, d.func,
+                   static_cast<unsigned long long>(b.addr), static_cast<unsigned long long>(b.size), pid);
+    }
+}
+
+// Whether the I/O window pages [port, port + len) hold no ports but those of d and of devices bound to pid.
+bool pci_io_window_private(const PciDevice& d, uint64_t port, uint64_t len, uint32_t pid) {
+    if (legacy_display_ports(port, len)) return false;
+    for (const PciDevice& o : g_pci_devs) {
+        if (&o == &d || o.owner_pid == pid) continue;
+        for (const kern::pci::Bar& b : o.bars)
+            if ((b.flags & abi::kPciBarIo) != 0u && b.size != 0 && b.addr < port + len && port < b.addr + b.size) return false;
+    }
+    return true;
+}
+
 // Map memory BAR n uncached (or write-combining if requested and prefetchable) and describe it in `out`.
 // Prefetchable apertures shrink to the available device VA; register BARs are mapped whole or not at all.
 void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& out) {
@@ -801,6 +841,11 @@ void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& 
     const uint64_t phys = (io ? g_boot->pci_io_phys : g_boot->pci_mem_phys) + b.addr;
     const hal::PhysAddr pa = static_cast<hal::PhysAddr>(phys & ~(page_sz - 1u));
     const uint64_t sub = phys - pa;
+    // Pages of the I/O window are shared: without full port rights they must not reach the ports of others.
+    if (io && !full_port_io(t) && !pci_io_window_private(d, b.addr - sub, (sub + b.size + page_sz - 1u) & ~(page_sz - 1u), t->pid)) {
+        kwrite("[kern] pci %02x:%02x.%u bar%u: I/O page shared with other ports, not mapped\n", d.bus, d.slot, d.func, n);
+        return;
+    }
     const bool pref = (b.flags & abi::kPciBarPrefetch) != 0u;
     const bool want_wc = wc && !io;
     const uint32_t attr = hal::kMapDevice | (want_wc ? hal::kMapWriteCombine : 0u);

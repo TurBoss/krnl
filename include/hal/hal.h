@@ -380,6 +380,9 @@ struct HalOps {
     // The task traps after its next instruction; null where the CPU cannot do this.
     void (*ctx_set_step)(TaskContext* ctx, bool on) = nullptr;
     void (*task_grant_io)(TaskContext* ctx);
+    // Single port ranges of an address space, for PCI I/O BARs; null where ports are memory windows.
+    bool (*aspace_io_allow)(AspaceId aspace, uint32_t port, uint32_t len) = nullptr;
+    void (*aspace_io_revoke)(AspaceId aspace, uint32_t port, uint32_t len) = nullptr;
     void (*task_set_current)(TaskContext* ctx, AspaceId aspace);
     void (*task_run_current)();
 

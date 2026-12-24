@@ -18,6 +18,7 @@
 #include "../../common/x86_vga.h"
 #include "../../common/x86_rtc.h"
 #include "../../common/aspace_registry.h"
+#include "../../common/x86_iomap.h"
 #include "../../common/x86_fault.h"
 #include "../../common/x86_llc.h"
 #include "../../common/boot_mods.h"
@@ -352,7 +353,8 @@ struct [[gnu::packed]] DescriptorPtr32 { uint16_t limit; uint32_t base; };
 struct [[gnu::packed]] Tss64 {
     uint32_t reserved0; uint64_t rsp0, rsp1, rsp2, reserved1, ist[7], reserved2;
     uint16_t reserved3, iomap_base;
-    uint8_t  iomap[8193];
+    uint8_t  iomap[8193]; // task_grant_io; the byte after the map denies, as the SDM asks
+    uint8_t  iomap_ranges[8193]; // aspace_io_allow, loaded per address space
 };
 
 struct TrapFrame64;
@@ -371,6 +373,7 @@ struct alignas(4096) Cpu {
     hal::AspaceId loaded_aspace; // address space in CR3
     hal::TlbGenerations tlb;
     bool tss_io_open;
+    hal::x86::IoLoaded io_loaded;
     bool vmx_active;
     uint64_t loaded_vmcs_pa;
     volatile uint64_t vmcs_clear_req;
@@ -404,12 +407,13 @@ inline Cpu& this_cpu() {
 
 hal::CpuId current_cpu_id() { return this_cpu().id; }
 
-void tss_set_io_bitmap(Cpu& c, bool allow) {
-    if (allow == c.tss_io_open) return;
-    c.tss_io_open = allow;
-    c.tss.iomap_base = allow
-        ? static_cast<uint16_t>(__builtin_offsetof(Tss64, iomap))
-        : static_cast<uint16_t>(sizeof(Tss64));
+enum class IoMode : uint8_t { kNone, kAll, kRanges };
+
+void tss_set_io_bitmap(Cpu& c, IoMode mode) {
+    c.tss_io_open = mode != IoMode::kNone;
+    c.tss.iomap_base = mode == IoMode::kAll      ? static_cast<uint16_t>(__builtin_offsetof(Tss64, iomap))
+                     : mode == IoMode::kRanges ? static_cast<uint16_t>(__builtin_offsetof(Tss64, iomap_ranges))
+                                               : static_cast<uint16_t>(sizeof(Tss64));
 }
 
 void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
@@ -424,6 +428,7 @@ void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
     c.tss.ist[0] = reinterpret_cast<uint64_t>(&c.fault_stack[sizeof(c.fault_stack)]);
     // Pre-initialize the allowed I/O bitmap once and toggle iomap_base in O(1).
     c.tss.iomap[8192] = 0xFFu;
+    __builtin_memset(c.tss.iomap_ranges, 0xFF, sizeof(c.tss.iomap_ranges));
     auto deny = [&](uint16_t port) { c.tss.iomap[port >> 3] |= static_cast<uint8_t>(1u << (port & 7u)); };
     for (uint16_t p = kPic1Cmd; p <= kPic1Data; ++p) deny(p);
     for (uint16_t p = kPitCh0; p <= kPitCmd; ++p) deny(p);
@@ -464,6 +469,7 @@ struct AspaceRec {
     uint64_t* pd;
     uint64_t tlb_gen;
     bool io_allowed;
+    hal::x86::IoGrant io_ranges;
 };
 hal::AspaceRegistry<AspaceRec> g_aspaces;
 bool g_nxe_enabled = false;
@@ -728,6 +734,15 @@ void free_table(const void* t) {
     if (t && g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(ptr_phys(t));
 }
 
+const hal::x86::IoMapPages& io_map_pages() {
+    static const hal::x86::IoMapPages pages{
+        phys_ptr,
+        []() -> hal::PhysAddr { return g_callbacks && g_callbacks->alloc_pt_page ? g_callbacks->alloc_pt_page() : 0; },
+        [](hal::PhysAddr pa) { if (g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pa); },
+    };
+    return pages;
+}
+
 hal::AspaceId aspace_create() {
     constexpr uint64_t kPresent = 1ULL << 0;
     constexpr uint64_t kRw      = 1ULL << 1;
@@ -773,6 +788,10 @@ void aspace_destroy(hal::AspaceId aspace) {
     }
     free_table(r->pdpt);
     free_table(r->pml4);
+    {
+        hal::x86::IoMapGuard g;
+        r->io_ranges.release(io_map_pages());
+    }
     for (uint32_t c = 0; c < g_cpu.count(); ++c) {
         if (g_cpu[c].loaded_aspace == aspace) g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
     }
@@ -1681,8 +1700,37 @@ void task_grant_io(hal::TaskContext* /*ctx*/) {
     const hal::AspaceId aspace = me.aspace;
     if (AspaceRec* r = g_aspaces.get(aspace)) {
         r->io_allowed = true;
-        tss_set_io_bitmap(me, true);
+        tss_set_io_bitmap(me, IoMode::kAll);
     }
+}
+
+void io_mode_for(Cpu& me, hal::AspaceId aspace) {
+    const AspaceRec* r = g_aspaces.get(aspace);
+    if (r && r->io_allowed) return tss_set_io_bitmap(me, IoMode::kAll);
+    if (!r || !r->io_ranges.any()) return tss_set_io_bitmap(me, IoMode::kNone);
+    me.io_loaded.load(io_map_pages(), me.tss.iomap_ranges, aspace, r->io_ranges);
+    tss_set_io_bitmap(me, IoMode::kRanges);
+}
+
+bool aspace_io_allow(hal::AspaceId aspace, uint32_t port, uint32_t len) {
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return false;
+    {
+        hal::x86::IoMapGuard g;
+        if (!r->io_ranges.allow(io_map_pages(), g_cpu[0].tss.iomap, port, len)) return false;
+    }
+    Cpu& me = this_cpu();
+    if (me.aspace == aspace) io_mode_for(me, aspace);
+    return true;
+}
+
+void aspace_io_revoke(hal::AspaceId aspace, uint32_t port, uint32_t len) {
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return;
+    hal::x86::IoMapGuard g;
+    r->io_ranges.revoke(io_map_pages(), port, len);
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) g_cpu[c].io_loaded.revoke(g_cpu[c].tss.iomap_ranges, aspace, port, len);
+    asm volatile("mfence" ::: "memory");
 }
 
 void fpu_save(uint8_t* area) {
@@ -1747,7 +1795,7 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
         me.task = nullptr;
         me.aspace = hal::kInvalidAspace;
         aspace_switch(hal::kInvalidAspace);
-        tss_set_io_bitmap(me, false);
+        tss_set_io_bitmap(me, IoMode::kNone);
         return;
     }
     me.ctx = ctx;
@@ -1755,9 +1803,7 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     me.task = reinterpret_cast<TrapFrame64*>(ctx->storage);
     me.aspace = aspace;
     aspace_switch(aspace);
-    const AspaceRec* r = g_aspaces.get(aspace);
-    const bool io_ok = r && r->io_allowed;
-    tss_set_io_bitmap(me, io_ok);
+    io_mode_for(me, aspace);
 }
 
 [[noreturn]] void task_run_current() {
@@ -2882,6 +2928,8 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .ctx_set_reg = ctx_set_reg,
         .ctx_set_step = ctx_set_step,
         .task_grant_io = task_grant_io,
+        .aspace_io_allow = aspace_io_allow,
+        .aspace_io_revoke = aspace_io_revoke,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
         .pci_read32 = pci_read32,

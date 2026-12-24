@@ -556,8 +556,13 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     ((d.cls == abi::kPciClassSerial && d.sub == 0x05u) || (d.cls == abi::kPciClassBridge && d.sub == 0x80u));
                 const bool owned_cardbus = d.owner_pid != 0 && d.owner_pid == t->pid &&
                     d.cls == abi::kPciClassBridge && d.sub == abi::kPciSubCardBus;
-                if ((pci_decode_bits(d) & abi::kPciCmdIoSpace) != 0u || is_pata || d.cls == abi::kPciClassDisplay || owned_smbus || owned_cardbus) {
+                // Others get the I/O BARs of the devices bound to them, nothing more.
+                if (full_port_io(t) && ((pci_decode_bits(d) & abi::kPciCmdIoSpace) != 0u || is_pata || d.cls == abi::kPciClassDisplay)) {
                     g_hal->task_grant_io(&t->ctx);
+                } else if (owned_smbus || owned_cardbus) {
+                    g_hal->task_grant_io(&t->ctx); // their ports are not in BARs
+                } else if (d.owner_pid != 0 && d.owner_pid == t->pid) {
+                    pci_io_bars(d, t->pid, true);
                 }
                 // Register BARs first so large prefetchable apertures cannot starve them of device VA.
                 const uint32_t wc_req = static_cast<uint32_t>(sqe.aux[1]);
@@ -1557,6 +1562,7 @@ void release_pci_bindings(uint32_t pid) {
         if (bound || d.owner_pid == 0) pci_stop_dma(d);
         if (d.dma_pid == pid) d.dma_pid = 0;
         if (!bound) continue;
+        pci_io_bars(d, pid, false);
         d.owner_pid = 0;
         d.driver[0] = '\0';
     }

@@ -1676,6 +1676,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     return abi::kErrPerm;
                 }
                 if (is_unbind) {
+                    pci_io_bars(d, d.owner_pid, false);
                     pci_stop_dma(d);
                     if (d.owner_pid == t->pid && (d.usb_hotplug || (d.vendor == 0x8086 && d.device == 0x15d4)))
                         pci_release_usb_msi(d, *t);
@@ -1703,6 +1704,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                         ++pidp;
                     }
                 }
+                if (d.owner_pid != opid) pci_io_bars(d, d.owner_pid, false);
                 d.owner_pid = opid;
                 if (g_hal && g_hal->pci_read32 && g_hal->pci_write32) {
                     pci_enable_bridges(d);
