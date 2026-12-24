@@ -10,9 +10,9 @@ submission proof, the Phase 4 TQ_3D clear proof, the Phase 5 blit proof,
 the Phase 6 persistent runtime and the programmable hardware rasterization
 path (including depth and perspective-correct multi-varying shading).
 The driver still does not expose scanout, DRM/KMS or GL/Vulkan capability
-advertising beyond its raster tier; the DC8200 boot framebuffer and the
-software GL/Vulkan pipe remain the active display and rendering path for
-unsupported state.
+advertising beyond its raster tier; the DC8200 boot framebuffer remains the
+display. State the hardware path does not take is refused with a reason
+(`pipe_native_only`), never drawn in software: see "Refused state" below.
 
 ## Hardware
 
@@ -381,15 +381,15 @@ self-test passes:
   colour clear, depth/stencil clear or combined colour+depth clear, and keeps
   the synchronous TQ_3D colour clear plus CPU packed depth/stencil clear as
   fallbacks for surfaces or masks the raster clear cannot cover.  Anything
-  else returns `kDeclined` so gpu-srv clears it in software.
+  else returns `kDeclined` with a reason and gpu-srv refuses the clear.
 - `pipe_raster_present` maps the scanout framebuffer into the PVR MMU and
   copies the presented surface to it with a full-screen textured GPU draw when
   the surface is a full-screen linear 32-bit image; other presents use the
   2D copy path.
 - `pipe_raster` accepts programmable draws for the supported shader subset
-  (below) and declines unsupported state to the software fallback.
-- `pipe_caps` reports `kSm3` with `kPipeFeatHw | kPipeFeatFallback` and
-  conservative limits; no unsupported features are advertised.
+  (below); gpu-srv refuses what it declines (`pipe_native_only`).
+- `pipe_caps` reports `kSm3` with `kPipeFeatHw` and conservative limits,
+  without `kPipeFeatFallback`, stream output, multisampling or compute.
 
 The runtime selftest also runs 45 consecutive 16x16 clears to cross the 8 KiB
 client CCB wrap (`phase6 wrap=ok`).  With `GPUInit` active the firmware still
@@ -607,14 +607,14 @@ Layers and texture views (`FbDev::pipe_tex_views` set):
   LOD replace, `pco_nir_tex.c:727-730`) and `textureSize` (shader math on
   the meta words: `max(1, trunc((w + 0.5) * 2^-lod))`). Data words follow
   `pco_nir_tex.c:230-350`: coordinates, LOD, TAO address, in that order.
-  3D and cube maps compile but `hook_raster` still sends them to software
-  until they ran on the board; texel offsets and gather are declined.
+  3D and cube maps are drawn like Mesa (`smp` of dimension 3, the image
+  state type picks the cube face); not yet run on the board or in the model.
+  Texel offsets and gather are declined and not advertised.
 - **Conversions:** `F2I`/`F2U` use `pck.s32`/`pck.u32` with round toward
   zero, `I2F`/`U2F` `unpck.s32`/`unpck.u32` (`pco_trans_nir.c:3711-3734`).
-  The group assembler for these (`Group` in `usc.cc`) packs the operand
-  variants of `pco_isa.py`; a host cross-check against the generated Mesa
-  packers gave 0 differences in 57378 random groups, and `enc_smp` emits the
-  same bytes as the verified `enc_smp2d`.
+  The group assembler (`Group` in `usc.cc`) packs the operand variants of
+  `pco_isa.py`; see "Shader instruction encodings" for the cross-check of
+  every encoder against the generated Mesa packers.
 - **Sampler LOD clamp:** without a mipmap filter the clamp is
   `[min(min_lod, 0.25), min(max_lod, 0.25)]` instead of `[0, 0]`: the TPU
   picks the minification filter by the sign of the clamped LOD (Mesa
@@ -661,6 +661,17 @@ UNVERIFIED on hardware (host model and Mesa sources only):
 - The 0.25 LOD clamp of single-level samplers.
 - Cube faces 4 KiB apart without `TAG_CEM_4K_FACE_PACKING_EN`.
 - Already before this: STRIDE textures with a tight linear mip chain.
+- 3D and cube map draws (compiler and layouts from Mesa, no model run).
+- Every instruction group built by the assembler rather than captured from
+  the vendor compiler: integer ALU (`imadd32`, `add64_32`, `imadd64`,
+  logical, shift, integer `min`/`max`, `bcmp`, `bcsel`), `tstz`, `fceil`,
+  `fdsxf`/`fdsyf`, `movi32` in Mesa's form, control flow (`cndst`, `cndef`,
+  `cndsm`, `cndlt`, `cndend`, `br`, control `nop`), `ld`/`st`/`atomic`
+  for compute, `alphaf` discard with the ISPA punch through pass type,
+  `pck`/`unpck`. They match Mesa's packers bit for bit and run in the
+  model; see below.
+- Polygon offset through the ISP depth bias, and draws above
+  `raster::kMaxVertices` as consecutive passes.
 
 Texture destinations may be partial-masked, `kColor0` output or saturated:
 the compiler applies `max`/`min` clamps before writing the output/register.
@@ -737,6 +748,153 @@ CPU reads; `hook_discard` flushes CPU writes before the GPU reads them.
 `pipe_srv` calls `discard_host_targets()` after a software draw or clear so
 the next hardware operation sees the CPU result in the alias/DRAM view.
 
+### Shader instruction encodings
+
+Two kinds of encoders build the USC code in `usc.cc`:
+
+- **Captured templates**, hardware verified with the vendor compiler's
+  output: `enc_end_frag` (control `nop.end`), `enc_end_vert`
+  (`uvsw.emit.endtask`), `enc_wdf` (with alignment padding), `enc_smp2d`,
+  `enc_ditr`, `enc_max`, `enc_min`, `enc_pack_u8888`, `enc_unpck_u8888`,
+  `enc_mov`, `enc_mov_imm`, `enc_fma`, `enc_mul` and the hand assembled
+  `enc_sngl`. Their operand forms are fixed; operands outside the field
+  widths are refused (they were truncated before). The unused
+  `enc_pixiter_w` (DRC in a coefficient bit, count off by one) and
+  `enc_nop` are gone.
+- **Assembled groups** (`Group`): header, phases, sources, ISS and
+  destinations packed field by field after `pco_isa.py`, with the operand
+  routing and ISS selects of Mesa's group maps (`pco_map.py`): `mbyp`,
+  `movi32`, `fdsxf`/`fdsyf`, `imadd32`, `add64_32`, `imadd64`, integer and
+  float `min`/`max`, `fceil`, `bcmp`, `bcsel`, `tstz`, logical, shift,
+  `ld`, `st32`, `atomic`, `alphaf`, `pck`, `unpck`, `smp`, control `nop`,
+  `br` and `cnd*`.
+
+The encoders of e529a6a38 that were not derived from the ISA description
+(alpha/depth feedback, ld/st, barrier, compute end, control flow, integer
+ALU, `tst`, `sel`, derivatives, 3D `smp`, `nop`) were replaced.
+
+**Cross-check against Mesa's packers.** A host tool outside the tree
+composes each group with the packers Mesa 26.3.1 generates from
+`pco_isa.py` (`pco_isa.h`), the source and destination variant selection
+of `pco_map.h` (`pco_igrp_src_variant`, `pco_igrp_dest_variant`), lengths
+and decode assist of `pco_group_instrs.c:26-118` and the byte order and
+alignment padding of `pco_binary.c:25-105`, with the operands of the group
+maps, and compares the bytes with the driver encoder for random operands
+(all register banks, 6/8/11 bit indices, every op, type, condition and
+burst length). Results:
+
+- Assembled groups: 23 encoders, 460000 groups, 402396 compared, 0
+  differences; the other 57604 operand sets the driver refuses
+  (coefficient, shared or pixel output registers in `s1`/`s4`,
+  `ref_src_map_valid` in `pco_internal.h`).
+- Templates, composed from their decoded fields in the vendor's operand
+  forms: all equal except `enc_mov_imm`, whose phase 0 byte is `0x91`
+  where Mesa writes `0x13` (bit 7 `ph0` set, count op CBS instead of BYP;
+  the count result is unused).
+- Where the vendor compiler and Mesa choose different encodings, both
+  decode alike in the model: the vendor uses the 2 byte main header for
+  `rpt` 1 (Mesa's `pco_igrp_hdr_variant` tests `!hdr.rpt` with `rpt`
+  1..4 and always writes 3 bytes; the assembler follows the vendor), the
+  2 byte `fmad` form without its extra fields, `max`/`min` in one phase
+  with the second operand through `is0`/`fte` (Mesa: phases 0 and 1), and
+  `pck` sources through `s0` (Mesa and `enc_pck`: `s2`).
+- Found and fixed: `cndend` carried the predicate field (Mesa writes 0;
+  the driver always passed 0).
+
+**Host model.** `test/rogue_model.h` decodes and executes all of these
+groups from the ISA description, independent of the encoders: control
+groups (branches, conditional ops with per instance execution state,
+`wdf`, `nop`, `ditr`), bitwise phases, main ALU phases with tests, moves,
+packs and the integer unit, and the backend (`vistest.atst`, `uvsw`,
+`smp`, `ld`/`st`/`atomic` on a memory map). `test/isa_test.sh` compiles
+random IR programs (if/else, loops with break and continue, discard,
+float and integer arithmetic, conversions, derivatives, compute loads,
+stores and atomics) as fragment, vertex and compute programs and compares
+the model with the IR interpreter: 3000 programs each, 0 failed, about a
+third with a taken branch, 651 fragment programs with discards, 1.6
+million groups. It found the `min`/`max` ISS select (`0x13` instead of
+`0x10`), destinations overlapping later sources in all three compilers,
+neg/abs applied to `F2I`/`F2U`, lost `-0` in negations and `Ceil`, and
+values cached inside sections that a branch skips.
+
+Mutation checks, integer literals of the encoders (`Piece` tables to
+`enc_alphaf`) and of the model's decoder and executor toggled one at a
+time (host tool outside the tree):
+
+- Encoders, all 759 literals: 1511 compiling mutants, 1362 killed by the
+  Mesa packer comparison (with the decline counts of the unmutated
+  encoders), none more by `isa_test`, 149 survived (90.1 %). The
+  survivors are equivalent (zeroing of already cleared buffers, bits that
+  a later field overwrites or that are not emitted, the `end`/`atom`
+  header flags no assembled group sets, `s3` constant 0 that encodes as
+  Mesa's empty `s3`), refusal limits the random operands never reach
+  (`chans` 0/17, `drc` 2, `dim` 0/4, odd branch offsets) and variant
+  limits for operand shapes no encoder emits.
+- Model, every fourth literal (`isa_test` 150 programs per stage, failure
+  or changed statistics): 491 compiling mutants, 290 killed, 201 survived
+  (59.1 %). 31 survivors are in checks for malformed groups that the
+  driver never emits, 50 in the decoding of register index bits 8-10 and
+  bank bit 2 (the compilers use temps below 256), the rest in forms the
+  compilers do not emit (source modifiers of the extended ALU forms,
+  `madd64`, unused conversion formats, burst lengths). A form test of the
+  model with operands over the whole register range is open.
+
+Interpretations the model makes (not checked on hardware):
+
+- `cndlt`: the pseudocode in the ISA notes lacks a negation; read as "the
+  test fails" (`!cond && S0 == 0`), as Mesa's loops (`pco_cf.c`) need.
+- `br` with `allinst` is taken when no instance has its execution
+  predicate set.
+- Atomics of the instances of a group run in instance order.
+
+**Control flow** follows `pco_cf.c`: an execution mask counter temp,
+`if` as `tstz` + `cndst` (P0 false) + `br allinst` over the section,
+`else` as `cndef`, `endif` as `cndend 1`; loops as `cndst 2` + `br`,
+`continue`/`break` as `cndsm` with nesting + 1/+ 2, the loop end as
+`cndend 1`, `cndst 1`, `cndlt 2` and `br e1_z1` back. Caches of
+immediates, constants and iterated inputs are filled outside control flow
+only. **Discard** collects a kill flag in a temp; the program ends with
+`tstz` to P0 and `alphaf` (`vistest.atst`) under `pe && p0`, and the PPP
+ISPA words select the punch through pass type (`ppp.xml:115-123,252`,
+`pvr_arch_pipeline.c`).
+
+**Code size:** fragment, vertex and compute programs are limited to 4 KiB
+by the USC buffer layout (fragment code at `+0x1000` of the 2 page USC
+buffer, `cdm.cc`); larger programs are refused ("fragment code too
+large").
+
+### Refused state
+
+gpu-srv runs nothing of this driver in software (`pipe_native_only`): a
+declined draw, clear or dispatch fails with the driver's reason in the
+pipe notices, never silently. Refused today, with the reason given:
+
+- Points, lines, polygon modes point/line, polygon stipple, depth clamp,
+  geometry and tessellation shaders, stream output, multisampling, alpha
+  to coverage and shader stores ("vertex or primitive setup": the
+  shared `prepare_triangles` frontend takes filled triangles only).
+  Points and lines are core GL and cannot be withdrawn from the caps;
+  they need hardware primitives or an in-driver expansion.
+- Draws with an active primitive or statistics query ("primitive or
+  statistics queries").
+- Logic ops, dual-source blending, blending with several colour targets
+  ("blending or colour mask", "MRT blending not supported"), depth
+  bounds, separate stencil targets, minimum sample shading.
+- Render targets other than single-sample linear RGBA8/BGRA8 up to
+  4096x4096 ("target layout or format"; `pipe_fmt_caps` offers no other
+  render format), depth targets of another size.
+- Fragment inputs other than generic, colour, texture coordinate, fog and
+  fragment coordinate (point coordinates, front facing), non-finite
+  varyings or positions ("varying or vertex range").
+- Samplers with integer results, texel offsets, gather, `textureSize` of
+  3D textures, projective cube and array lookups, cube `texelFetch` and
+  gradients.
+- Fragment storage buffers, images and arrays; relative addressing;
+  `return` inside control flow; programs above 4 KiB or out of temps.
+- Compute is not advertised: invocation IDs need a PDS input program;
+  images, arrays, shared memory, compare-and-exchange and barriers over
+  32 invocations are refused.
+
 ### Hardware validation and current limits
 
 The raster selftest in `raster.cc` validates (all on hardware):
@@ -781,37 +939,40 @@ source-alpha-saturate, colour mask only, blending with a partial mask and an
 all-masked draw against a CPU reference (within +/-2 LSB); the first two
 perspective lines are within +/-1 LSB of the software reference.
 
-`gltest.elf` reports `29 passed, 0 failed`; `glsuite.elf` reports
+Before the software routing was removed (`pipe_native_only`),
+`gltest.elf` reported `29 passed, 0 failed`; `glsuite.elf` reported
 `104 passed, 1 failed, 96 skipped` with only the pre-existing `cube_edge`
 failure (an earlier run also hit `stream_replacement` and `cube_edge`;
 S3TC DXT1 remains a pre-existing limit), and `glgears --verify` passes
 (`verify=PASS frames=3`, 9-10 tolerance pixels per frame).  `glgears 10`
 renders at ~110 ms/frame (~9.1 fps).  Counters after `glsuite`:
 `pvr_rt_clears=142`, `pvr_rt_clear_fail=0`, `pvr_rt_clear_retry=0`,
-`pvr_raster_retry=0`, `pvr_sys_used_kib=0`.  The expected software fallbacks
-remain `unsupported_shader_op=17`, `fragment_shader_inputs=6`,
+`pvr_raster_retry=0`, `pvr_sys_used_kib=0`.  The software fallbacks
+then were `unsupported_shader_op=17`, `fragment_shader_inputs=6`,
 `vertex_or_primitive_setup=11`, `fragment_sampler_target_or_return_type=4`,
 `fragment_code_too_large=1` and the colour-format clear cases; the remaining
 `fragment_shader_inputs` draws are the point-sprite tests
 (`kPointCoord`/`kFrontFace`); the remaining `unsupported_shader_op` draws are
-alpha test/discard/loops requiring comparisons and control flow.
+alpha test/discard/loops requiring comparisons and control flow.  Comparisons,
+control flow and discard are compiled now; the other cases are refused (see
+"Refused state"), so these runs have to be repeated on the board.
 
 Blending and colour mask stay on hardware for the supported factors and
-equations; logic ops, dual-source factors and multiple colour targets are
-still declined to software.  Texture support is limited to two float
-samplers per fragment shader of 1D, 2D, rectangle, 1D array and 2D array
-targets; more samplers, cube maps, 3D textures, texel offsets and gather
-are declined and covered by `gltest`/software paths.
+equations; logic ops, dual-source factors and blending with several colour
+targets are refused.  Texture support is limited to float samplers of 1D,
+2D, rectangle, 3D, cube, 1D array and 2D array targets; texel offsets and
+gather are refused and not advertised.
 The layered twiddled layout, array sampling, cube and layer views and the
 level/layer targets are host tested only (`test/tex_test.sh`,
 `test/tpu_test.sh`), not yet on the board; see the UNVERIFIED list above.
 
 The driver does not advertise GL/Vulkan capabilities it cannot execute:
-`pipe_caps` reports level `kSm3`, `kPipeFeatHw | kPipeFeatFallback` and
-conservative limits (`max_tex_size=4096`, one colour target, 16
-attributes/varyings, 256 cbuf vec4s, 32 temps, sample count 1, no vertex
-shader units), and unsupported states are declined before any GPU write.
-Scanout remains `drv=boot-fb` and software GL/Vulkan remains the fallback.
+`pipe_caps` reports level `kSm3`, `kPipeFeatHw` and conservative limits
+(`max_tex_size=4096`, 16 attributes/varyings, 256 cbuf vec4s, 32 temps,
+sample count 1, no vertex shader units, no stream output and no compute),
+and unsupported states are declined before any GPU write; gpu-srv then
+refuses the operation with the driver's reason.  Scanout remains
+`drv=boot-fb`.
 The remaining frame time is dominated by the per-draw TA/3D job execution and
 the full-screen GPU present/clear passes; further speedups need batching or a
 more direct present path rather than per-frame full-target draws.
