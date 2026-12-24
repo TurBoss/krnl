@@ -563,6 +563,140 @@ int dma_driver(uint32_t bdf, int how, uint32_t client, int bound, int ready) {
     return 0;
 }
 
+#if defined(__x86_64__) || defined(__i386__)
+constexpr int kPortAnswered = 42;
+
+int probe_port(uint16_t port) {
+    uint8_t v;
+    asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
+    (void)v;
+    return kPortAnswered;
+}
+
+// A driver without rights: maps the device once told, then reads each port it is sent; 0 ends it, 1 runs a new program.
+int io_driver(uint32_t bdf, int cmds, int answers) {
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    uint32_t cmd = 0;
+    if (read(cmds, &cmd, sizeof(cmd)) != sizeof(cmd)) return 7;
+    abi::PciDevInfo info{};
+    abi::Sqe map = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&info), sizeof(info), 3, 1);
+    map.aux[0] = bdf;
+    uint32_t reply[3] = {static_cast<uint32_t>(usr::ring_call(ring, map)), 0, 0};
+    for (const abi::PciBar& b : info.bar)
+        if ((b.flags & abi::kPciBarIo) && b.size) reply[1] = static_cast<uint32_t>(b.addr), reply[2] = static_cast<uint32_t>(b.size);
+    if (write(answers, reply, sizeof(reply)) != sizeof(reply)) return 8;
+    while (read(cmds, &cmd, sizeof(cmd)) == sizeof(cmd) && cmd != 0) {
+        if (cmd == 1) {
+            char port[16];
+            snprintf(port, sizeof(port), "%u", reply[1]);
+            char* const argv[] = {const_cast<char*>("tasktest"), const_cast<char*>("ioprobe"), port, nullptr};
+            execvp("tasktest", argv);
+            return 9;
+        }
+        probe_port(static_cast<uint16_t>(cmd));
+        if (write(answers, &cmd, sizeof(cmd)) != sizeof(cmd)) return 8;
+    }
+    return 0;
+}
+
+struct IoDriver {
+    pid_t pid = -1;
+    int cmds = -1, answers = -1;
+    uint32_t rc = 0, port = 0, len = 0;
+    bool gone = false;
+
+    // Whether the driver read the port and lives on
+    bool reads(uint32_t port) {
+        uint32_t back = 0;
+        const bool ok = !gone && write(cmds, &port, sizeof(port)) == sizeof(port) && read(answers, &back, sizeof(back)) == sizeof(back) && back == port;
+        gone = !ok;
+        return ok;
+    }
+    // Its wait status
+    int end() {
+        const uint32_t zero = 0;
+        if (!gone) (void)write(cmds, &zero, sizeof(zero));
+        close(cmds), close(answers);
+        int st = -1;
+        return pid > 0 && waitpid(pid, &st, 0) == pid ? st : -1;
+    }
+};
+
+IoDriver start_io_driver(abi::IoRing& ring, const char* row, uint32_t bdf, bool bind) {
+    IoDriver d;
+    int cmds[2], answers[2];
+    if (pipe(cmds) != 0 || pipe(answers) != 0) return d;
+    d.pid = fork();
+    if (d.pid == 0) close(cmds[1]), close(answers[0]), _exit(io_driver(bdf, cmds[0], answers[1]));
+    close(cmds[0]), close(answers[1]);
+    d.cmds = cmds[1], d.answers = answers[0];
+    const uint32_t go = 2;
+    uint32_t reply[3] = {};
+    if (d.pid > 0 && (!bind || usr::pci_bind(ring, row, "tasktest", static_cast<uint32_t>(d.pid)) >= 0) &&
+        write(d.cmds, &go, sizeof(go)) == sizeof(go) && read(d.answers, reply, sizeof(reply)) == sizeof(reply))
+        d.rc = reply[0], d.port = reply[1], d.len = reply[2];
+    else
+        d.rc = 0xFFFFFFFFu;
+    return d;
+}
+
+// Port I/O follows the binding: exactly the I/O BARs of the bound device, never the VGA or VBE ports, gone after unbind and exec.
+bool io_ports_follow_binding() {
+    char rows[4096];
+    const int fd = open("/dev/pci", O_RDONLY);
+    size_t len = 0;
+    for (ssize_t n; fd >= 0 && (n = read(fd, rows + len, sizeof(rows) - 1 - len)) > 0;) len += static_cast<size_t>(n);
+    if (fd >= 0) close(fd);
+    rows[len] = 0;
+    const char* const at = strstr(rows, kTestDev);
+    if (!at || at - rows < 7) return printf("[tasktest] io ports: no test device, skipped\n"), true;
+    const auto hex = [&](int i) { return strtoul((const char[]){at[i], at[i + 1], 0}, nullptr, 16); };
+    const uint32_t bdf = abi::pci_encode_bdf(static_cast<uint8_t>(hex(-7)), static_cast<uint8_t>(hex(-4)), static_cast<uint8_t>(at[-1] - '0'));
+    char row[8];
+    memcpy(row, at - 7, 7), row[7] = 0;
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    const auto killed = [](int st) {
+        return st != -1 && !(WIFEXITED(st) && (WEXITSTATUS(st) == 0 || WEXITSTATUS(st) == kPortAnswered || (WEXITSTATUS(st) >= 7 && WEXITSTATUS(st) <= 9)));
+    };
+    // Its own BAR, first and last port, and nothing after it
+    IoDriver a = start_io_driver(ring, row, bdf, true);
+    const uint32_t base = a.port, size = a.len;
+    bool ok = a.rc == 0 && size != 0;
+    const bool own = ok && a.reads(base) && a.reads(base + size - 1u);
+    const bool after = ok && a.reads(base + size);
+    ok = ok && own && !after && killed(a.end());
+    if (!ok) printf("[tasktest] io ports: rc=%d bar=0x%x+%u own=%d after=%d FAILED\n", static_cast<int>(a.rc), base, size, own, after);
+    const auto refused = [&](uint32_t port, bool bind, const char* what) {
+        IoDriver d = start_io_driver(ring, row, bdf, bind);
+        const bool mapped = d.rc == 0, read_it = (mapped || !bind) && d.reads(port), good = mapped == bind && !read_it && killed(d.end());
+        if (!good) printf("[tasktest] io ports: %s 0x%x rc=%d read=%d FAILED\n", what, port, static_cast<int>(d.rc), read_it);
+        return good;
+    };
+    ok = ok && refused(base - 1u, true, "before the bar") && refused(0x3C0, true, "vga") && refused(0x3DA, true, "vga status") &&
+         refused(0x1CE, true, "vbe") && refused(base, false, "without binding");
+    // Unbound while it runs
+    IoDriver u = start_io_driver(ring, row, bdf, true);
+    const bool before = u.rc == 0 && u.reads(base);
+    const bool unbound = usr::pci_unbind(ring, row) >= 0, still = unbound && u.reads(base);
+    if (!before || !unbound || still || !killed(u.end())) printf("[tasktest] io ports: before=%d unbound=%d still=%d FAILED\n", before, unbound, still), ok = false;
+    // A new program keeps the binding, but not the ports
+    IoDriver e = start_io_driver(ring, row, bdf, true);
+    const uint32_t exec = 1;
+    const bool mapped = e.rc == 0 && e.reads(base) && write(e.cmds, &exec, sizeof(exec)) == sizeof(exec);
+    e.gone = true;
+    const int est = e.end();
+    if (!mapped || !killed(est))
+        printf("[tasktest] io ports: after exec status 0x%x FAILED\n", static_cast<unsigned>(est)), ok = false;
+    usr::pci_unbind(ring, row);
+    printf("[tasktest] io ports of a driver are its I/O BARs %s\n", ok ? "ok" : "FAILED");
+    return ok;
+}
+#else
+bool io_ports_follow_binding() { return true; }
+#endif
+
 // A device that nobody stopped keeps the memory of its driver until the next driver says that it stands still.
 bool dma_memory_stays() {
     char row[4096];
@@ -769,9 +903,12 @@ bool replies_in_time() {
 // tasktest [tasks]
 extern "C" int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "super")) {
-        const bool dma = dma_memory_stays();
-        return replies_in_time() && dma ? 0 : 1;
+        const bool dma = dma_memory_stays(), io = io_ports_follow_binding();
+        return replies_in_time() && dma && io ? 0 : 1;
     }
+#if defined(__x86_64__) || defined(__i386__)
+    if (argc > 2 && !strcmp(argv[1], "ioprobe")) return probe_port(static_cast<uint16_t>(strtoul(argv[2], nullptr, 0)));
+#endif
     if (argc > 1 && !strcmp(argv[1], "replies")) return slow_replies() ? 0 : 1;
     const unsigned n = argc > 1 ? static_cast<unsigned>(strtoul(argv[1], nullptr, 0)) : 150u;
     pid_t* pid = static_cast<pid_t*>(calloc(n ? n : 1u, sizeof(pid_t)));
