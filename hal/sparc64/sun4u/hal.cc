@@ -9,7 +9,7 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
-#include "../../common/ofw_fdt.h"
+#include "../../common/ofw_claim.h"
 #include "../../common/fdt_platform.h"
 #include "../../common/percpu.h"
 #include "../../common/report.h"
@@ -590,8 +590,7 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
 
 extern "C" char hal_bootargs[]; // filled by start.S
 // The flattened device tree, in memory claimed from Open Firmware
-static hal::PhysAddr g_ofw_fdt = 0;
-static uint32_t g_ofw_fdt_size = 0, g_ofw_fdt_cap = 0;
+static hal::ofw::ClaimedTree g_tree;
 
 // UPA framebuffers: the board apertures from PROM up to and including DFB24B, buffer B (docs/FFB.md)
 static constexpr uint32_t kFfbApertureBytes = 0x0b000000u;
@@ -600,7 +599,7 @@ static uint32_t g_platform_dev_count = 0;
 
 static void discover_upa_framebuffers() {
     hal::fdt::FdtView fdt{};
-    if (!g_ofw_fdt_size || !hal::fdt::FdtView::parse(phys_ptr(g_ofw_fdt), fdt)) return;
+    if (!g_tree.size || !hal::fdt::FdtView::parse(phys_ptr(g_tree.base), fdt)) return;
     fdt.walk([&](const hal::fdt::Node& n) {
         using hal::fdt::detail::str_eq;
         using hal::fdt::detail::str_starts_with;
@@ -627,28 +626,18 @@ extern "C" void hal_ofw_flatten(uint64_t of_entry) {
     if (!of_entry) return;
     using OfFn = void (*)(uint64_t*);
     const auto fn = reinterpret_cast<OfFn>(static_cast<uintptr_t>(of_entry));
-    const auto cell = [](const char* s) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s)); };
-    // A buffer too small fails as a whole: double it until the tree fits or Open Firmware has no more memory
-    for (uint64_t size = 64u * 1024; size <= UINT32_MAX; size *= 2u) {
-        uint64_t claim[7] = {cell("claim"), 3, 1, 0, size, kPageSize, ~uint64_t{0}};
-        fn(claim);
-        const uint64_t base = claim[6];
-        if (base == ~uint64_t{0}) return;
-        const uint32_t n = hal::ofw::flatten_to_fdt<uint64_t>(reinterpret_cast<uint8_t*>(base), size, fn);
-        if (n) {
-            g_ofw_fdt = base, g_ofw_fdt_size = n, g_ofw_fdt_cap = static_cast<uint32_t>(size);
-            return;
-        }
-        uint64_t release[5] = {cell("release"), 2, 0, base, size};
-        fn(release);
-    }
+    // No exact claim: OpenBIOS demaps what it releases or maps over, locked 4 MiB entries of the image included.
+    // Its claims stay inside RAM (ofmem_claim), so the range has no upper limit.
+    const uint64_t image_hi = (reinterpret_cast<uintptr_t>(_kernel_end) + kLockedPage - 1u) & ~(kLockedPage - 1u);
+    g_tree = hal::ofw::flatten_claimed<uint64_t>(fn, hal::ofw::kNoClaim,
+                                                 {kPageSize, ~uint64_t{0}, reinterpret_cast<uintptr_t>(_kernel_start), image_hi});
 }
 
 // RAM from the /memory nodes: what Open Firmware lists as available, without the kernel image and the tree.
 void discover_ram() {
-    g_direct_end = g_ofw_fdt + g_ofw_fdt_cap;
+    g_direct_end = g_tree.base + g_tree.cap;
     hal::fdt::FdtView fdt{};
-    if (!g_ofw_fdt_size || !hal::fdt::FdtView::parse(phys_ptr(g_ofw_fdt), fdt)) return;
+    if (!g_tree.size || !hal::fdt::FdtView::parse(phys_ptr(g_tree.base), fdt)) return;
     hal::fdt::discover_memory(fdt, 0, [](uint64_t base, uint64_t size) {
         if (base + size > g_direct_end) g_direct_end = base + size;
     });
@@ -658,7 +647,7 @@ void discover_ram() {
     });
     const uint64_t kern = reinterpret_cast<uintptr_t>(_kernel_start);
     g_mem.reserve(kern, reinterpret_cast<uintptr_t>(_kernel_end) - kern, kPageSize);
-    g_mem.reserve(g_ofw_fdt, g_ofw_fdt_cap, kPageSize);
+    g_mem.reserve(g_tree.base, g_tree.cap, kPageSize);
 }
 
 // Valid, locked entries of the ITLB (ASI 0x55) or DTLB (ASI 0x5D) diagnostic data access.
@@ -716,7 +705,7 @@ void boot_report(void (*put)(const char*, size_t)) {
     r.s("[hal] sun4u: kernel ").x(kern).s("-").x(end).s(" locked 4M pages=").u(static_cast<uint32_t>((end - kern + kLockedPage - 1u) / kLockedPage));
     r.s(" itlb/dtlb locked=").u(g_itlb_locked).s("/").u(g_dtlb_locked).s(" of ").u(kTlbEntries).s("\n");
     r.s("[hal] sun4u: direct map end=").x(g_direct_end).s(g_map_check ? " bounds check OK\n" : " bounds check FAILED\n");
-    r.s("[hal] sun4u: OF fdt=").x(g_ofw_fdt).s(" size=").u(g_ofw_fdt_size).s(" buf=").u(g_ofw_fdt_cap);
+    r.s("[hal] sun4u: OF fdt=").x(g_tree.base).s(" size=").u(g_tree.size).s(" buf=").u(g_tree.cap);
     r.s(" usable MiB=").u(static_cast<uint32_t>(usable >> 20)).s(" regions=").u(g_mem.count());
     for (const hal::MemRegion& m : g_mem) r.s(" ").x(m.base).s("+").x(m.size);
     r.s("\n");
@@ -797,7 +786,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t /*of_entry*/) {
         .word_bits = 64,
         .boot_cpu_id = 0,
         .page_size = kPageSize,
-        .platform_blob = g_ofw_fdt_size ? g_ofw_fdt : 0u,
+        .platform_blob = g_tree.size ? g_tree.base : 0u,
         .timer_freq_hz = kSparcTickHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
