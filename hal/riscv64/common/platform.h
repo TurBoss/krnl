@@ -163,8 +163,8 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
     bool uart_seen = false;
     fdt.walk([&](const hal::fdt::Node& n) {
         uint64_t addr = 0, size = 0;
-        if (n.depth == 2 && str_starts_with(n.path, "/cpus/cpu@")) cpu = n.get_reg(0, addr, size) ? addr : ~0ULL;
-        if (n.depth == 3 && cpu == boot_hart && str_starts_with(n.path, "/cpus/cpu@") && n.prop("interrupt-controller"))
+        if (n.depth == 2 && n.path_starts_with("/cpus/cpu@")) cpu = n.get_reg(0, addr, size) ? addr : ~0ULL;
+        if (n.depth == 3 && cpu == boot_hart && n.path_starts_with("/cpus/cpu@") && n.prop("interrupt-controller"))
             hart_intc = n.phandle;
         if (!n.is_okay()) return;
         if (hal::fdt::is_cpu_node(n)) {

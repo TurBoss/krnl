@@ -140,7 +140,7 @@ inline Lookup memory_region(const FdtView& fdt, uint32_t node_off, uint32_t inde
     if (rc != Lookup::kOk) return rc;
     bool ok = false;
     fdt.walk([&](const Node& n) {
-        if (n.offset != t.node || n.depth != 2 || !detail::str_starts_with(n.path, "/reserved-memory/") || !n.is_okay())
+        if (n.offset != t.node || n.depth != 2 || !n.path_starts_with("/reserved-memory/") || !n.is_okay())
             return;
         ok = n.get_reg_phys(0, base, size) && size;
     });

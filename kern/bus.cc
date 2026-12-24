@@ -728,7 +728,7 @@ void enumerate_device_tree() {
                     if (blen == 0) { bname = "dev"; blen = 3; }
                     make_unique_name(d.name, sizeof(d.name), reg_addr, bname, blen);
                     copy_cstr(d.compat, sizeof(d.compat), compat);
-                    copy_cstr(d.dt_path, sizeof(d.dt_path), n.path);
+                    d.dt_node = n.offset + 1u;
                     d.reg_addr = reg_addr;
                     d.reg_size = reg_size;
                     d.irq      = has_irq ? irq : 0u;
@@ -786,7 +786,7 @@ void enumerate_device_tree() {
         DtBusDev d{};
         make_unique_name(d.name, sizeof(d.name), p.phys, bname, blen);
         copy_cstr(d.compat, sizeof(d.compat), compat);
-        d.dt_path[0] = '\0';
+        d.dt_node = 0;
         d.reg_addr = p.phys;
         d.reg_size = p.size;
         d.irq      = p.irq;

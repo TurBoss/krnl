@@ -169,20 +169,21 @@ bool dt_resolve_path(const hal::fdt::FdtView& fdt, const char* rel, size_t rel_l
     const uint32_t strsz = fdt.strings_size();
     if (!sbase || !strs) return false;
 
-    const char* seg_ptr[hal::fdt::kMaxDepth]{};
-    size_t seg_len[hal::fdt::kMaxDepth]{};
-    int32_t nsegs = 0;
-    size_t pos = 0;
-    while (pos < rel_len) {
+    // The path segment to match next, taken from rel as matching goes deeper
+    size_t pos = 0, seg = 0, seg_end = 0;
+    auto next_seg = [&]() {
         while (pos < rel_len && rel[pos] == '/') ++pos;
-        if (pos >= rel_len) break;
-        const size_t start = pos;
+        seg = pos;
         while (pos < rel_len && rel[pos] != '/') ++pos;
-        if (nsegs >= static_cast<int32_t>(hal::fdt::kMaxDepth)) return false;
-        seg_ptr[nsegs] = rel + start;
-        seg_len[nsegs] = pos - start;
-        ++nsegs;
-    }
+        seg_end = pos;
+        return seg_end > seg;
+    };
+    auto last_seg = [&]() {
+        size_t p = pos;
+        while (p < rel_len && rel[p] == '/') ++p;
+        return p == rel_len;
+    };
+    const bool any = next_seg();
 
     int32_t depth = -1;
     int32_t matched = 0;
@@ -203,21 +204,22 @@ bool dt_resolve_path(const hal::fdt::FdtView& fdt, const char* rel, size_t rel_l
             off = (off + nlen + 1u + 3u) & ~3u;
             ++depth;
             if (depth == 0) {
-                if (nsegs == 0) {
+                if (!any) {
                     is_dir = true;
                     struct_off = node_off;
                     prop_len = 0;
                     return true;
                 }
-            } else if (depth == matched + 1 && matched < nsegs) {
-                if (nlen == seg_len[matched] && str_eq(seg_ptr[matched], seg_len[matched], name)) {
+            } else if (depth == matched + 1) {
+                if (nlen == seg_end - seg && str_eq(rel + seg, seg_end - seg, name)) {
                     ++matched;
-                    if (matched == nsegs) {
+                    if (last_seg()) {
                         is_dir = true;
                         struct_off = node_off;
                         prop_len = 0;
                         return true;
                     }
+                    next_seg();
                 }
             }
             continue;
@@ -235,9 +237,9 @@ bool dt_resolve_path(const hal::fdt::FdtView& fdt, const char* rel, size_t rel_l
             const uint32_t noff = abi::rd_be32(sbase + off + 8u);
             const uint32_t aligned = (plen + 3u) & ~3u;
             if (aligned > ssize - (off + 12u)) return false;
-            if (depth == matched && matched + 1 == nsegs && noff < strsz) {
+            if (depth == matched && any && last_seg() && noff < strsz) {
                 const char* pname = strs + noff;
-                if (str_eq(seg_ptr[matched], seg_len[matched], pname)) {
+                if (str_eq(rel + seg, seg_end - seg, pname)) {
                     is_dir = false;
                     struct_off = prop_off;
                     prop_len = plen;
@@ -336,7 +338,7 @@ constexpr Bus kBuses[] = {
 constexpr Bus kCpus = {"cpu", 4, [] { return static_cast<size_t>(g_boot->cpu_count); },
                        [](size_t i, kern::String& out) { out.fmt("cpu%u", static_cast<unsigned>(i)); }, kCpuAttrs, count_of(kCpuAttrs)};
 
-bool has_attr(const Bus& bus, size_t device, uint32_t attr) { return bus.id != 3 || attr != 5 || g_dt_bus_devs[device].dt_path[0] != '\0'; }
+bool has_attr(const Bus& bus, size_t device, uint32_t attr) { return bus.id != 3 || attr != 5 || g_dt_bus_devs[device].dt_node != 0; }
 
 // Reading these moves the task to the CPU, so their size is not known without that.
 bool is_cpu_probe(uint32_t bus, uint32_t attr) { return bus == 4 && (attr == 3 || attr == 5 || attr == 6); }

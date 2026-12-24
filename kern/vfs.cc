@@ -843,6 +843,21 @@ void format_dev_cpu_info(uint32_t cpu, kern::String& out) {
             g_per_cpu[cpu].ipi_count, g_per_cpu[cpu].tlb_flushes);
 }
 
+// "/dev/dt<path>" of the boot device tree node whose FDT_BEGIN_NODE is at node - 1
+static void format_dt_path(uint32_t node, kern::String& out) {
+    hal::fdt::FdtView fdt;
+    if (!node || !open_boot_fdt(fdt)) return;
+    fdt.walk([&](const hal::fdt::Node& n) {
+        if (n.offset + 1u != node) return;
+        const size_t len = n.path(nullptr, 0);
+        out.append("/dev/dt", 7);
+        const size_t at = out.size();
+        for (size_t i = 0; i < len; ++i) out.push_back('/');
+        if (out.size() == at + len) n.path_chars([&](size_t i, char c) { out.data()[at + i] = c; }, len);
+        out.push_back('\n');
+    });
+}
+
 void format_dev_bus_attr(uint32_t bus, uint32_t idx, uint32_t aid, kern::String& out) {
     if (bus == 1 && idx < g_pci_devs.size()) {
         const PciDevice& d = g_pci_devs[idx];
@@ -881,7 +896,7 @@ void format_dev_bus_attr(uint32_t bus, uint32_t idx, uint32_t aid, kern::String&
         else if (aid == 2) out.fmt("0x%llx\n", static_cast<unsigned long long>(d.reg_addr));
         else if (aid == 3) out.fmt("0x%llx\n", static_cast<unsigned long long>(d.reg_size));
         else if (aid == 4) out.fmt("%u\n", d.irq);
-        else if (aid == 5) out.fmt("/dev/dt%s\n", d.dt_path);
+        else if (aid == 5) format_dt_path(d.dt_node, out);
     } else if (bus == 4 && idx < g_boot->cpu_count) {
         if (aid == 1) out.fmt("%s\n", g_boot->arch_name);
         else if (aid == 2) out.fmt("%s\n", g_boot->platform_name);

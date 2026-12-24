@@ -7,5 +7,5 @@ cd "$(dirname "$0")/../../.."
 out=objs/fdt-lookup-test
 mkdir -p "$out"
 ${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-	-Iinclude -Iuser -Iscripts hal/common/test/fdt_lookup_test.cc -o "$out/fdt_lookup_test"
+	-Iinclude -Iuser -Iscripts hal/common/test/fdt_lookup_test.cc -o "$out/fdt_lookup_test" -pthread
 "$out/fdt_lookup_test" "$@"

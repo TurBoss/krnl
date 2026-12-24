@@ -6,6 +6,7 @@
 #include "fake-kernel.h"
 
 #include <map>
+#include <pthread.h>
 #include <memory>
 #include <random>
 #include <vector>
@@ -202,12 +203,171 @@ std::string prop_str(const hal::fdt::FdtView& fdt, uint32_t node, const char* na
 
 void test_walk_offsets(const Tree& t, const hal::fdt::FdtView& fdt) {
     std::map<std::string, uint32_t> got;
-    EXPECT(fdt.walk([&](const hal::fdt::Node& n) { got[n.path] = n.offset; }));
+    EXPECT(fdt.walk([&](const hal::fdt::Node& n) {
+        std::string p(n.path(nullptr, 0), '\0');
+        n.path(p.data(), p.size() + 1u);
+        got[p] = n.offset;
+    }));
     EXPECT(got["/"] == t.root);
     EXPECT(got["/soc"] == t.soc);
     EXPECT(got["/soc/dc@4200000"] == t.dc);
     EXPECT(got["/car@60006000"] == t.car);
     EXPECT(got["/huge"] == t.huge);
+}
+
+// Deeper than the old 16 levels with a path over the old 256 bytes: every node, parents, cells, paths complete
+void test_deep_paths() {
+    Builder f;
+    f.begin("");
+    f.cells("#address-cells", {1});
+    f.cells("#size-cells", {0});
+    const auto ch = f.begin("chosen");
+    f.str("stdout-path", "serial0:115200n8");
+    f.end();
+    f.begin("aliases");
+    f.str("serial0", "/bus-level-0@0/bus-level-1@1000/uart@3f8");
+    f.end();
+    std::string want;
+    std::vector<std::string> paths;
+    constexpr int kLevels = 70;
+    for (int i = 0; i < kLevels; ++i) {
+        const std::string name = "bus-level-" + std::to_string(i) + "@" + std::to_string(i * 4096);
+        want += "/" + name;
+        paths.push_back(want);
+        f.begin(name);
+        f.cells("#address-cells", {static_cast<uint32_t>(1 + i % 2)});
+        if (i == 1) {
+            f.begin("uart@3f8");
+            f.cells("reg", {0x3f8});
+            f.end();
+        }
+    }
+    f.cells("leaf", {1});
+    for (int i = 0; i < kLevels; ++i) f.end();
+    f.end();
+    (void)ch;
+    const Blob b(f.finish());
+    hal::fdt::FdtView fdt;
+    EXPECT(b.parse(fdt));
+    size_t seen = 0, right = 0, cells_ok = 0;
+    bool uart = false, starts = true;
+    EXPECT(fdt.walk([&](const hal::fdt::Node& n) {
+        ++seen;
+        std::string p(n.path(nullptr, 0), '\0');
+        n.path(p.data(), p.size() + 1u);
+        if (hal::fdt::detail::str_starts_with(n.name, "bus-level-") && p == paths[n.depth - 1u]) ++right;
+        hal::fdt::Node a;
+        if (n.depth >= 2 && n.parent_addr_cells == 1u + (n.depth - 2u) % 2u && n.ancestor(n.depth - 1u, a) &&
+            a.addr_cells == n.parent_addr_cells && hal::fdt::detail::str_starts_with(a.name, "bus-level-"))
+            ++cells_ok;
+        if (hal::fdt::detail::str_eq(n.name, "uart@3f8")) uart = n.path_is("/bus-level-0@0/bus-level-1@4096/uart@3f8");
+        if (n.depth >= 2 && !n.path_starts_with("/bus-level-0@0/")) starts = false;
+        if (n.depth == 0 && (!n.path_is("/") || n.path_starts_with("/x"))) starts = false;
+    }));
+    // root, chosen, aliases, the levels, the uart
+    EXPECT(seen == 3u + kLevels + 1u);
+    EXPECT(right == static_cast<size_t>(kLevels));
+    EXPECT(cells_ok == static_cast<size_t>(kLevels)); // levels 1.. and the uart
+    EXPECT(uart && starts);
+    EXPECT(paths.back().size() > 1000u);
+
+    // A path cut by a small buffer stays terminated and reports the full length
+    char small[8];
+    size_t full = 0;
+    fdt.walk([&](const hal::fdt::Node& n) {
+        if (n.depth == 4) full = n.path(small, sizeof(small));
+    });
+    EXPECT(full == std::string("/bus-level-0@0/bus-level-1@4096/bus-level-2@8192/bus-level-3@12288").size() &&
+           std::string(small) == "/bus-le");
+
+    // stdout-path through an alias with ":options"; the alias points at bus-level-1@1000, not @4096
+    const char* sp = nullptr;
+    size_t sl = 0;
+    EXPECT(fdt.stdout_path(sp, sl) && std::string(sp, sl) == "/bus-level-0@0/bus-level-1@1000/uart@3f8");
+}
+
+// Blobs a bootloader could pass: very deep, cut off, unbalanced. walk() takes constant stack, runs on a 64 KiB
+// thread stack here, and refuses a malformed block before the first node.
+struct Walked {
+    bool ok = false;
+    size_t nodes = 0;
+    uint32_t max_depth = 0;
+};
+
+Walked walk_small_stack(const std::vector<uint8_t>& v) {
+    struct Arg {
+        const std::vector<uint8_t>* v;
+        Walked w;
+    } arg{&v, {}};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64u * 1024u);
+    pthread_t th;
+    pthread_create(&th, &attr, [](void* p) -> void* {
+        auto* a = static_cast<Arg*>(p);
+        const Blob b(*a->v);
+        hal::fdt::FdtView fdt;
+        if (!b.parse(fdt)) return nullptr;
+        a->w.ok = fdt.walk([&](const hal::fdt::Node& n) {
+            ++a->w.nodes;
+            if (n.depth > a->w.max_depth) a->w.max_depth = n.depth;
+        });
+        return nullptr;
+    }, &arg);
+    pthread_join(th, nullptr);
+    pthread_attr_destroy(&attr);
+    return arg.w;
+}
+
+void test_crafted() {
+    constexpr uint32_t kDeep = 100000;
+    {
+        Builder f;
+        for (uint32_t i = 0; i < kDeep; ++i) f.begin("");
+        for (uint32_t i = 0; i < kDeep; ++i) f.end();
+        const Walked w = walk_small_stack(f.finish());
+        EXPECT(w.ok && w.nodes == kDeep && w.max_depth == kDeep - 1u);
+    }
+    {
+        Builder f; // never closed
+        for (uint32_t i = 0; i < kDeep; ++i) f.begin("");
+        const Walked w = walk_small_stack(f.finish());
+        EXPECT(!w.ok && w.nodes == 0);
+    }
+    auto bad = [](const char* what, auto&& build) {
+        Builder f;
+        build(f);
+        const Walked w = walk_small_stack(f.finish());
+        expect(!w.ok && w.nodes == 0, what, __LINE__);
+    };
+    bad("END_NODE above the top", [](Builder& f) { f.begin(""); f.end(); f.end(); });
+    bad("END inside a node", [](Builder& f) { f.begin(""); f.begin("a"); f.end(); });
+    bad("property after a subnode", [](Builder& f) { f.begin(""); f.begin("a"); f.end(); f.cells("late", {1}); f.end(); });
+    bad("property outside a node", [](Builder& f) { f.cells("x", {1}); f.begin(""); f.end(); });
+    bad("property past the block", [](Builder& f) { f.begin(""); f.prop_raw(f.name_off("x"), {1, 2, 3, 4}, 0x10000); f.end(); });
+    bad("property length wrapping its alignment", [](Builder& f) { f.begin(""); f.prop_raw(f.name_off("x"), {}, 0xfffffffdu); f.end(); });
+    bad("name offset past the strings", [](Builder& f) { f.begin(""); f.prop_raw(0x7fffffff, {}, 0); f.end(); });
+    bad("unknown token", [](Builder& f) { f.begin(""); f.be32(7); f.end(); });
+    {
+        Builder f; // the block ends inside a node name
+        f.begin("");
+        f.begin("abcdefgh");
+        f.end();
+        f.end();
+        std::vector<uint8_t> v = f.finish();
+        abi::wr_be32(v.data() + 36, 4u + 4u + 4u + 4u);
+        const Walked w = walk_small_stack(v);
+        EXPECT(!w.ok && w.nodes == 0);
+    }
+    {
+        Builder f; // FDT_END missing: the block ends after the root
+        f.begin("");
+        f.end();
+        std::vector<uint8_t> v = f.finish();
+        abi::wr_be32(v.data() + 36, abi::rd_be32(v.data() + 36) - 4u);
+        const Walked w = walk_small_stack(v);
+        EXPECT(!w.ok && w.nodes == 0);
+    }
 }
 
 void test_node_prop(const Tree& t, const hal::fdt::FdtView& fdt) {
@@ -641,6 +801,8 @@ int main(int argc, char** argv) {
     hal::fdt::FdtView fdt;
     EXPECT(b.parse(fdt));
     test_walk_offsets(t, fdt);
+    test_deep_paths();
+    test_crafted();
     test_node_prop(t, fdt);
     test_phandle(t, fdt);
     test_regions(t, fdt);

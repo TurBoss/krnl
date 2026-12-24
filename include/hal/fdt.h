@@ -18,8 +18,6 @@ inline constexpr uint32_t kTokProp       = 0x00000003U;
 inline constexpr uint32_t kTokNop        = 0x00000004U;
 inline constexpr uint32_t kTokEnd        = 0x00000009U;
 
-inline constexpr size_t kMaxDepth        = 16;
-inline constexpr size_t kMaxPathLen      = 256;
 inline constexpr size_t kDefaultMaxSize  = 16u * 1024u * 1024u;
 
 struct Header {
@@ -45,6 +43,12 @@ inline bool str_eq(const char* a, const char* b) {
     return *a == '\0' && *b == '\0';
 }
 
+inline size_t str_len(const char* s) {
+    size_t n = 0;
+    while (s && s[n]) ++n;
+    return n;
+}
+
 inline bool str_starts_with(const char* s, const char* prefix) {
     if (!s || !prefix) return false;
     while (*prefix) {
@@ -61,16 +65,84 @@ inline uint64_t read_cells(const uint8_t* p, uint32_t cells) {
     return v;
 }
 
+// The structure block and the strings, for scans that need no state per level
+struct Block {
+    const uint8_t* st       = nullptr;
+    uint32_t       st_size  = 0;
+    const char*    strs     = nullptr;
+    uint32_t       str_size = 0;
+
+    // The token at off: its kind in tok and the offset after it; ~0u when it is malformed or leaves the block
+    uint32_t next(uint32_t off, uint32_t& tok) const {
+        if (st_size < 4u || off > st_size - 4u) return ~0u;
+        tok = abi::rd_be32(st + off);
+        off += 4u;
+        if (tok == 0x4u || tok == 0x2u || tok == 0x9u) return off; // NOP, END_NODE, END
+        if (tok == 0x1u) { // BEGIN_NODE with a NUL-terminated name
+            uint32_t n = 0;
+            while (off + n < st_size && st[off + n] != 0) ++n;
+            if (off + n >= st_size) return ~0u;
+            const uint32_t aligned = (n + 1u + 3u) & ~3u;
+            return aligned <= st_size - off ? off + aligned : ~0u;
+        }
+        if (tok != 0x3u || off + 8u > st_size) return ~0u;
+        const uint32_t plen = abi::rd_be32(st + off), nameoff = abi::rd_be32(st + off + 4u);
+        off += 8u;
+        if (plen > st_size - off) return ~0u;
+        const uint32_t aligned = (plen + 3u) & ~3u;
+        if (aligned > st_size - off || nameoff >= str_size) return ~0u;
+        uint32_t n = 0;
+        while (nameoff + n < str_size && strs[nameoff + n] != '\0') ++n;
+        return nameoff + n < str_size ? off + aligned : ~0u;
+    }
+
+    // The whole block is well formed: every token in bounds, properties only right after their FDT_BEGIN_NODE,
+    // FDT_END_NODE never below the top, FDT_END with every node closed. Every token advances, so this ends.
+    bool valid() const {
+        uint32_t open = 0, last = 0, tok = 0;
+        for (uint32_t off = 0; off != ~0u;) {
+            off = next(off, tok);
+            if (off == ~0u) return false;
+            if (tok == 0x4u) continue;
+            if (tok == 0x9u) return open == 0;
+            if (tok == 0x1u) ++open;
+            else if (tok == 0x2u) {
+                if (open == 0) return false;
+                --open;
+            } else if (last != 0x1u && last != 0x3u) {
+                return false;
+            }
+            last = tok;
+        }
+        return false;
+    }
+
+    // FDT_BEGIN_NODE offset of the node at depth want that is open at pos, in a valid block; ~0u without
+    uint32_t open_at(uint32_t pos, uint32_t want) const {
+        uint32_t depth = 0, found = ~0u, tok = 0;
+        for (uint32_t off = 0; off < pos;) {
+            const uint32_t at = off;
+            off = next(off, tok);
+            if (off == ~0u || tok == 0x9u) break;
+            if (tok == 0x1u) {
+                if (depth == want) found = at;
+                ++depth;
+            } else if (tok == 0x2u) {
+                --depth;
+            }
+        }
+        return found;
+    }
+};
+
 } // namespace detail
 
 // Parsed summary of a single FDT node, delivered to walk() callbacks once all of
 // the node's properties have been seen (in pre-order, before visiting children).
 struct Node {
-    const char*    path              = "/";
     const char*    name              = "";
     uint32_t       depth             = 0;
     uint32_t       offset            = 0; // FDT_BEGIN_NODE token in the structure block
-    const Node*    parent            = nullptr;
 
     // #address-cells and #size-cells inherited from parent (used to decode this node's reg).
     uint32_t       parent_addr_cells = 2;
@@ -98,7 +170,8 @@ struct Node {
     const uint8_t* interrupts_data   = nullptr;
     uint32_t       interrupts_len    = 0;
 
-    uint32_t       interrupt_parent  = 0;
+    uint32_t       interrupt_parent  = 0; // own or inherited
+    bool           own_interrupt_parent = false;
     uint32_t       phandle           = 0;
     uint32_t       cpu               = 0; // phandle a /cpus/cpu-map leaf refers to
     uint32_t       redist_regions    = 1; // GICv3 #redistributor-regions
@@ -112,9 +185,98 @@ struct Node {
     const uint8_t* props             = nullptr;
     const uint8_t* props_end         = nullptr;
     const char*    strings           = nullptr;
+    // The whole structure block and the size of the strings, to look up ancestors: walk() keeps none
+    const uint8_t* struct_base       = nullptr;
+    uint32_t       struct_size       = 0;
+    uint32_t       strings_size      = 0;
+
+    detail::Block block() const { return {struct_base, struct_size, strings, strings_size}; }
+
+    // The node at FDT_BEGIN_NODE offset off and depth of a valid block with its own properties; the parent's cells
+    // and interrupt-parent stay at their defaults
+    static Node at(const detail::Block& b, uint32_t off, uint32_t depth) {
+        Node n{};
+        n.depth = depth, n.offset = off;
+        n.struct_base = b.st, n.struct_size = b.st_size, n.strings = b.strs, n.strings_size = b.str_size;
+        n.props_end = b.st + b.st_size;
+        uint32_t tok = 0, next = b.next(off, tok);
+        if (next == ~0u || tok != kTokBeginNode) return n;
+        n.name = reinterpret_cast<const char*>(b.st + off + 4u);
+        n.props = b.st + next;
+        for (uint32_t p = next; (next = b.next(p, tok)) != ~0u; p = next) {
+            if (tok == kTokProp) {
+                const uint32_t plen = abi::rd_be32(b.st + p + 4u);
+                n.take_prop(b.strs + abi::rd_be32(b.st + p + 8u), b.st + p + 12u, plen);
+            } else if (tok != kTokNop) {
+                break;
+            }
+        }
+        return n;
+    }
+
+    // The ancestor at depth k (< depth), found by scanning the block, with its parent's cells
+    bool ancestor(uint32_t k, Node& out) const {
+        if (k >= depth || !struct_base) return false;
+        const detail::Block b = block();
+        const uint32_t off = b.open_at(offset, k);
+        if (off == ~0u) return false;
+        out = at(b, off, k);
+        if (k) {
+            const uint32_t poff = b.open_at(off, k - 1u);
+            if (poff == ~0u) return false;
+            const Node p = at(b, poff, k - 1u);
+            out.parent_addr_cells = p.addr_cells, out.parent_size_cells = p.size_cells;
+        }
+        return true;
+    }
+
+    // A property of the node itself; the ones walk() decodes
+    void take_prop(const char* pname, const uint8_t* pdata, uint32_t plen) {
+        if (detail::str_eq(pname, "#address-cells") && plen >= 4u) {
+            addr_cells = abi::rd_be32(pdata);
+        } else if (detail::str_eq(pname, "#size-cells") && plen >= 4u) {
+            size_cells = abi::rd_be32(pdata);
+        } else if (detail::str_eq(pname, "compatible")) {
+            compatible_data = reinterpret_cast<const char*>(pdata);
+            compatible_len  = plen;
+        } else if (detail::str_eq(pname, "reg")) {
+            reg_data = pdata;
+            reg_len  = plen;
+        } else if (detail::str_eq(pname, "ranges")) {
+            ranges_data = pdata;
+            ranges_len  = plen;
+            has_ranges  = true;
+        } else if (detail::str_eq(pname, "dma-ranges")) {
+            dma_ranges_data = pdata;
+            dma_ranges_len  = plen;
+            has_dma_ranges  = true;
+        } else if (detail::str_eq(pname, "interrupts")) {
+            interrupts_data = pdata;
+            interrupts_len  = plen;
+        } else if (detail::str_eq(pname, "interrupt-parent") && plen >= 4u) {
+            interrupt_parent = abi::rd_be32(pdata);
+            own_interrupt_parent = true;
+        } else if ((detail::str_eq(pname, "phandle") || detail::str_eq(pname, "linux,phandle")) && plen >= 4u) {
+            phandle = abi::rd_be32(pdata);
+        } else if (detail::str_eq(pname, "#redistributor-regions") && plen == 4u) {
+            redist_regions = abi::rd_be32(pdata);
+        } else if (detail::str_eq(pname, "riscv,ndev") && plen == 4u) {
+            irq_count = abi::rd_be32(pdata);
+        } else if (detail::str_eq(pname, "cpu") && plen == 4u) {
+            cpu = abi::rd_be32(pdata);
+        } else if (detail::str_eq(pname, "device_type") && plen > 0u) {
+            if (pdata[plen - 1u] == '\0') device_type = reinterpret_cast<const char*>(pdata);
+        } else if (detail::str_eq(pname, "method") && plen > 0u && pdata[plen - 1u] == '\0') {
+            method = reinterpret_cast<const char*>(pdata);
+        } else if (detail::str_eq(pname, "status") && plen > 0u) {
+            if (pdata[plen - 1u] == '\0') status = reinterpret_cast<const char*>(pdata);
+        }
+    }
 
     // Any other property; null without it. walk() has checked their bounds before it delivers the node.
-    const uint8_t* prop(const char* want, uint32_t* len = nullptr) const {
+    const uint8_t* prop(const char* want, uint32_t* len = nullptr) const { return prop(want, detail::str_len(want), len); }
+    // want_len characters of want, which need no NUL
+    const uint8_t* prop(const char* want, size_t want_len, uint32_t* len) const {
         for (const uint8_t* p = props; p + 12 <= props_end;) {
             const uint32_t tok = abi::rd_be32(p);
             if (tok == kTokNop) {
@@ -123,7 +285,10 @@ struct Node {
             }
             if (tok != kTokProp) break;
             const uint32_t n = abi::rd_be32(p + 4);
-            if (detail::str_eq(strings + abi::rd_be32(p + 8), want)) {
+            const char* name = strings + abi::rd_be32(p + 8);
+            size_t i = 0;
+            while (i < want_len && name[i] == want[i]) ++i;
+            if (i == want_len && name[i] == '\0') {
                 if (len) *len = n;
                 return p + 12;
             }
@@ -146,9 +311,10 @@ struct Node {
         return fallback;
     }
 
-    const char* prop_str(const char* want) const {
+    const char* prop_str(const char* want) const { return prop_str(want, detail::str_len(want)); }
+    const char* prop_str(const char* want, size_t want_len) const {
         uint32_t len = 0;
-        const uint8_t* p = prop(want, &len);
+        const uint8_t* p = prop(want, want_len, &len);
         return (p && len > 0u && p[len - 1u] == 0) ? reinterpret_cast<const char*>(p) : nullptr;
     }
 
@@ -161,6 +327,36 @@ struct Node {
         if (!mac || len != 6u) return false;
         for (size_t i = 0; i < 6u; ++i) out[i] = mac[i];
         return true;
+    }
+
+    // Full path ("/" for the root), built from the names of the node and its ancestors: writes at most cap bytes
+    // with the NUL and returns the length without it, so out may be null to size the buffer.
+    size_t path(char* out, size_t cap) const {
+        size_t len = 0;
+        for_each_lineage([&](const char* name) { len += 1u + detail::str_len(name); });
+        if (!len) len = 1;
+        if (out && cap) {
+            path_chars([&](size_t at, char c) {
+                if (at + 1u < cap) out[at] = c;
+            }, len);
+            out[len < cap ? len : cap - 1u] = '\0';
+        }
+        return len;
+    }
+    bool path_is(const char* s, size_t slen) const {
+        if (!s || path(nullptr, 0) != slen) return false;
+        bool same = true;
+        path_chars([&](size_t at, char c) { same = same && s[at] == c; }, slen);
+        return same;
+    }
+    bool path_is(const char* s) const { return s && path_is(s, detail::str_len(s)); }
+    bool path_starts_with(const char* prefix) const {
+        if (!prefix) return false;
+        const size_t plen = detail::str_len(prefix), len = path(nullptr, 0);
+        if (plen > len) return false;
+        bool same = true;
+        path_chars([&](size_t at, char c) { same = same && (at >= plen || prefix[at] == c); }, len);
+        return same;
     }
 
     // Status helper: per spec, absent status means "okay".
@@ -238,7 +434,9 @@ struct Node {
 
     // Translate a child bus address upward through ancestor `ranges` properties to a CPU physical address.
     uint64_t translate_addr(uint64_t addr) const {
-        for (const Node* p = parent; p != nullptr; p = p->parent) {
+        Node a;
+        for (uint32_t k = depth; k-- > 0 && ancestor(k, a);) {
+            const Node* p = &a;
             if (!p->has_ranges || p->ranges_len == 0u) continue;
             const size_t n = p->ranges_count();
             for (size_t i = 0; i < n; ++i) {
@@ -285,7 +483,9 @@ struct Node {
 
     // Translate a CPU physical address into this device's DMA bus address via ancestor `dma-ranges`.
     uint64_t translate_dma_addr(uint64_t cpu_addr) const {
-        for (const Node* p = parent; p != nullptr; p = p->parent) {
+        Node a;
+        for (uint32_t k = depth; k-- > 0 && ancestor(k, a);) {
+            const Node* p = &a;
             if (!p->has_dma_ranges || p->dma_ranges_len == 0u) continue;
             const size_t n = p->dma_ranges_count();
             for (size_t i = 0; i < n; ++i) {
@@ -343,6 +543,36 @@ struct Node {
         out_irq = abi::rd_be32(interrupts_data);
         return true;
     }
+
+    // put(index, char) for every character of the path of length len (path(nullptr, 0)), from the end up through
+    // the ancestors
+    template <typename Put>
+    void path_chars(Put&& put, size_t len) const {
+        if (!depth) {
+            put(0, '/');
+            return;
+        }
+        size_t end = len;
+        for_each_lineage([&](const char* name) {
+            const size_t n = detail::str_len(name);
+            for (size_t i = 0; i < n; ++i) put(end - n + i, name[i]);
+            end -= n + 1u;
+            put(end, '/');
+        });
+    }
+
+    // fn(name) for the node and its ancestors below the root, from the node up
+    template <typename Fn>
+    void for_each_lineage(Fn&& fn) const {
+        if (!depth) return;
+        fn(name);
+        const detail::Block b = block();
+        for (uint32_t k = depth - 1u; k > 0; --k) {
+            const uint32_t off = b.open_at(offset, k);
+            if (off == ~0u) break;
+            fn(reinterpret_cast<const char*>(b.st + off + 4u));
+        }
+    }
 };
 
 class FdtView {
@@ -394,179 +624,45 @@ public:
     uint32_t strings_size() const { return hdr_.size_dt_strings; }
 
     // Walk every node in the FDT in pre-order. Callback signature: `void(const Node&)`.
-    // Returns true if the tree terminated cleanly with FDT_END, false on truncation/malformed data.
+    // Returns false without calling on_node for a malformed block. Constant stack: one loop with a depth count;
+    // a parent's cells and interrupt-parent come back by a scan of the block where a subtree ends.
     template <typename Fn>
     bool walk(Fn&& on_node) const {
         if (!base_) return false;
-
-        const uint8_t* const struct_base = base_ + hdr_.off_dt_struct;
-        const uint32_t struct_size       = hdr_.size_dt_struct;
-        const char*    const str_base    = reinterpret_cast<const char*>(base_ + hdr_.off_dt_strings);
-        const uint32_t str_size          = hdr_.size_dt_strings;
-
-        struct Frame {
-            Node   node;
-            size_t path_prev_len;
-            bool   emitted;
-        };
-
-        Frame stack[kMaxDepth]{};
-        char  path_buf[kMaxPathLen]{};
-        size_t path_len = 0;
-        int32_t sp = -1; // index of active frame (-1 = none)
-
-        uint32_t off = 0;
-        while (off + 4u <= struct_size) {
-            const uint32_t tok = abi::rd_be32(struct_base + off);
-            off += 4u;
-
-            if (tok == kTokNop) {
-                continue;
-            }
-            if (tok == kTokEnd) {
-                return true;
-            }
+        const detail::Block b{base_ + hdr_.off_dt_struct, hdr_.size_dt_struct,
+                              reinterpret_cast<const char*>(base_ + hdr_.off_dt_strings), hdr_.size_dt_strings};
+        if (!b.valid()) return false;
+        Node cur{};
+        bool pending = false;                  // cur begun, not delivered yet
+        uint32_t depth = 0;                    // open nodes
+        uint32_t ac = 2u, sc = 1u, ip = 0u;    // of the innermost open node, for its children
+        bool ctx = true;                       // ac, sc, ip valid
+        uint32_t tok = 0;
+        for (uint32_t off = 0, next = 0; (next = b.next(off, tok)) != ~0u; off = next) {
+            if (tok == kTokEnd) return true;
             if (tok == kTokBeginNode) {
-                const uint32_t node_off = off - 4u;
-                // Emit parent node before descending into its first child.
-                if (sp >= 0 && !stack[sp].emitted) {
-                    stack[sp].node.path = path_buf;
-                    on_node(stack[sp].node);
-                    stack[sp].emitted = true;
+                if (pending) {
+                    on_node(static_cast<const Node&>(cur));
+                    pending = false;
+                    ac = cur.addr_cells, sc = cur.size_cells, ip = cur.interrupt_parent, ctx = true;
+                } else if (!ctx) {
+                    parent_context(b, off, depth, ac, sc, ip);
+                    ctx = true;
                 }
-
-                // Read NUL-terminated node name with strict bounds check.
-                const char* name = reinterpret_cast<const char*>(struct_base + off);
-                uint32_t nlen = 0;
-                while (off + nlen < struct_size && name[nlen] != '\0') ++nlen;
-                if (off + nlen >= struct_size) return false; // unterminated name
-                const uint32_t aligned = (nlen + 1u + 3u) & ~3u;
-                if (aligned > struct_size - off) return false;
-                off += aligned;
-
-                if (sp + 1 >= static_cast<int32_t>(kMaxDepth)) return false;
-
-                const uint32_t parent_ac = (sp >= 0) ? stack[sp].node.addr_cells : 2u;
-                const uint32_t parent_sc = (sp >= 0) ? stack[sp].node.size_cells : 1u;
-                const uint32_t parent_ip = (sp >= 0) ? stack[sp].node.interrupt_parent : 0u;
-
-                ++sp;
-                Frame& f = stack[sp];
-                f = Frame{};
-                f.path_prev_len = path_len;
-                f.emitted = false;
-
-                // Update path_buf.
-                if (sp == 0) {
-                    path_buf[0] = '/';
-                    path_buf[1] = '\0';
-                    path_len = 1;
+                cur = Node::at(b, off, depth);
+                cur.parent_addr_cells = ac, cur.parent_size_cells = sc;
+                if (!cur.own_interrupt_parent) cur.interrupt_parent = ip;
+                pending = true;
+                ++depth;
+            } else if (tok == kTokEndNode) {
+                if (pending) {
+                    on_node(static_cast<const Node&>(cur));
+                    pending = false;
                 } else {
-                    if (path_len > 1 && path_len + 1 < kMaxPathLen) {
-                        path_buf[path_len++] = '/';
-                    }
-                    for (uint32_t i = 0; i < nlen && path_len + 1 < kMaxPathLen; ++i) {
-                        path_buf[path_len++] = name[i];
-                    }
-                    path_buf[path_len] = '\0';
+                    ctx = false; // a node with children ends: its parent's context is gone
                 }
-
-                f.node.path              = path_buf;
-                f.node.name              = name;
-                f.node.depth             = static_cast<uint32_t>(sp);
-                f.node.offset            = node_off;
-                f.node.parent            = (sp > 0) ? &stack[sp - 1].node : nullptr;
-                f.node.parent_addr_cells = parent_ac;
-                f.node.parent_size_cells = parent_sc;
-                // Per Devicetree spec, default #address-cells = 2, #size-cells = 1.
-                f.node.addr_cells        = 2u;
-                f.node.size_cells        = 1u;
-                f.node.interrupt_parent  = parent_ip;
-                f.node.props             = struct_base + off;
-                f.node.props_end         = struct_base + struct_size;
-                f.node.strings           = str_base;
-                continue;
+                if (--depth == 0) ac = 2u, sc = 1u, ip = 0u, ctx = true;
             }
-            if (tok == kTokEndNode) {
-                if (sp < 0) return false;
-                if (!stack[sp].emitted) {
-                    stack[sp].node.path = path_buf;
-                    on_node(stack[sp].node);
-                    stack[sp].emitted = true;
-                }
-                path_len = stack[sp].path_prev_len;
-                path_buf[path_len] = '\0';
-                --sp;
-                continue;
-            }
-            if (tok == kTokProp) {
-                if (sp < 0) return false;
-                if (off + 8u > struct_size) return false;
-                const uint32_t plen    = abi::rd_be32(struct_base + off);
-                const uint32_t nameoff = abi::rd_be32(struct_base + off + 4u);
-                off += 8u;
-
-                if (plen > struct_size - off) return false;
-                const uint32_t aligned = (plen + 3u) & ~3u;
-                if (aligned > struct_size - off) return false;
-                const uint8_t* pdata = struct_base + off;
-                off += aligned;
-
-                if (nameoff >= str_size) return false;
-                const char* pname = str_base + nameoff;
-                // Ensure property name is NUL-terminated within strings block.
-                uint32_t pnl = 0;
-                while (nameoff + pnl < str_size && pname[pnl] != '\0') ++pnl;
-                if (nameoff + pnl >= str_size) return false;
-
-                Node& n = stack[sp].node;
-                if (detail::str_eq(pname, "#address-cells") && plen >= 4u) {
-                    n.addr_cells = abi::rd_be32(pdata);
-                } else if (detail::str_eq(pname, "#size-cells") && plen >= 4u) {
-                    n.size_cells = abi::rd_be32(pdata);
-                } else if (detail::str_eq(pname, "compatible")) {
-                    n.compatible_data = reinterpret_cast<const char*>(pdata);
-                    n.compatible_len  = plen;
-                } else if (detail::str_eq(pname, "reg")) {
-                    n.reg_data = pdata;
-                    n.reg_len  = plen;
-                } else if (detail::str_eq(pname, "ranges")) {
-                    n.ranges_data = pdata;
-                    n.ranges_len  = plen;
-                    n.has_ranges  = true;
-                } else if (detail::str_eq(pname, "dma-ranges")) {
-                    n.dma_ranges_data = pdata;
-                    n.dma_ranges_len  = plen;
-                    n.has_dma_ranges  = true;
-                } else if (detail::str_eq(pname, "interrupts")) {
-                    n.interrupts_data = pdata;
-                    n.interrupts_len  = plen;
-                } else if (detail::str_eq(pname, "interrupt-parent") && plen >= 4u) {
-                    n.interrupt_parent = abi::rd_be32(pdata);
-                } else if ((detail::str_eq(pname, "phandle") ||
-                            detail::str_eq(pname, "linux,phandle")) && plen >= 4u) {
-                    n.phandle = abi::rd_be32(pdata);
-                } else if (detail::str_eq(pname, "#redistributor-regions") && plen == 4u) {
-                    n.redist_regions = abi::rd_be32(pdata);
-                } else if (detail::str_eq(pname, "riscv,ndev") && plen == 4u) {
-                    n.irq_count = abi::rd_be32(pdata);
-                } else if (detail::str_eq(pname, "cpu") && plen == 4u) {
-                    n.cpu = abi::rd_be32(pdata);
-                } else if (detail::str_eq(pname, "device_type") && plen > 0u) {
-                    if (pdata[plen - 1u] == '\0') {
-                        n.device_type = reinterpret_cast<const char*>(pdata);
-                    }
-                } else if (detail::str_eq(pname, "method") && plen > 0u && pdata[plen - 1u] == '\0') {
-                    n.method = reinterpret_cast<const char*>(pdata);
-                } else if (detail::str_eq(pname, "status") && plen > 0u) {
-                    if (pdata[plen - 1u] == '\0') {
-                        n.status = reinterpret_cast<const char*>(pdata);
-                    }
-                }
-                continue;
-            }
-            // Unknown token.
-            return false;
         }
         return false;
     }
@@ -581,7 +677,7 @@ public:
             if (size != 0) fn(base, size);
         }
         walk([&](const Node& n) {
-            if (n.depth != 2 || !detail::str_starts_with(n.path, "/reserved-memory/") || !n.is_okay()) return;
+            if (n.depth != 2 || !n.path_starts_with("/reserved-memory/") || !n.is_okay()) return;
             for (size_t i = 0; i < n.reg_count(); ++i) {
                 uint64_t base = 0, size = 0;
                 if (n.get_reg(i, base, size) && size != 0) fn(base, size);
@@ -589,9 +685,9 @@ public:
         });
     }
 
-    // Resolve /chosen/stdout-path (stripping ":baud" options and expanding /aliases/<name>) into `out`.
-    bool resolve_stdout_path(char* out, size_t cap) const {
-        if (!base_ || !out || cap < 2u) return false;
+    // /chosen/stdout-path without ":options", with an /aliases name expanded: a pointer into the blob and its length.
+    bool stdout_path(const char*& out, size_t& out_len) const {
+        if (!base_) return false;
         const char* raw = nullptr;
         walk([&](const Node& n) {
             if (n.depth == 1 && detail::str_eq(n.name, "chosen")) {
@@ -600,35 +696,45 @@ public:
             }
         });
         if (!raw || raw[0] == '\0') return false;
-
-        // Copy up to ':' or NUL.
         size_t len = 0;
-        while (raw[len] != '\0' && raw[len] != ':' && len + 1u < cap) {
-            out[len] = raw[len];
-            ++len;
+        while (raw[len] != '\0' && raw[len] != ':') ++len;
+        if (raw[0] == '/') {
+            out = raw, out_len = len;
+            return true;
         }
-        out[len] = '\0';
-        if (len == 0) return false;
-        if (out[0] == '/') return true;
-
-        // Expand alias in /aliases.
         const char* resolved = nullptr;
         walk([&](const Node& n) {
-            if (n.depth == 1 && detail::str_eq(n.name, "aliases")) {
-                resolved = n.prop_str(out);
-            }
+            if (n.depth == 1 && detail::str_eq(n.name, "aliases")) resolved = n.prop_str(raw, len);
         });
         if (!resolved || resolved[0] != '/') return false;
-        size_t rlen = 0;
-        while (resolved[rlen] != '\0' && rlen + 1u < cap) {
-            out[rlen] = resolved[rlen];
-            ++rlen;
-        }
-        out[rlen] = '\0';
-        return rlen > 0;
+        out = resolved, out_len = detail::str_len(resolved);
+        return true;
     }
 
 private:
+    // Cells and effective interrupt-parent of the node open at depth - 1 around pos, found by scanning
+    static void parent_context(const detail::Block& b, uint32_t pos, uint32_t depth, uint32_t& ac, uint32_t& sc, uint32_t& ip) {
+        ac = 2u, sc = 1u, ip = 0u;
+        if (!depth) return;
+        const uint32_t off = b.open_at(pos, depth - 1u);
+        if (off == ~0u) return;
+        const Node p = Node::at(b, off, depth - 1u);
+        ac = p.addr_cells, sc = p.size_cells;
+        if (p.own_interrupt_parent) {
+            ip = p.interrupt_parent;
+            return;
+        }
+        for (uint32_t k = depth - 1u; k-- > 0;) {
+            const uint32_t aoff = b.open_at(off, k);
+            if (aoff == ~0u) return;
+            const Node a = Node::at(b, aoff, k);
+            if (a.own_interrupt_parent) {
+                ip = a.interrupt_parent;
+                return;
+            }
+        }
+    }
+
     const uint8_t* base_ = nullptr;
     Header         hdr_{};
 };

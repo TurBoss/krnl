@@ -142,8 +142,9 @@ inline UartKind classify_uart(const Node& n) {
 
 inline bool discover_stdout_uart(const FdtView& fdt, DiscoveredUart& out) {
     out = DiscoveredUart{};
-    char path[kMaxPathLen]{};
-    const bool have_path = fdt.resolve_stdout_path(path, sizeof(path));
+    const char* path = nullptr;
+    size_t path_len = 0;
+    const bool have_path = fdt.stdout_path(path, path_len);
 
     bool matched_stdout = false;
     fdt.walk([&](const Node& n) {
@@ -151,7 +152,7 @@ inline bool discover_stdout_uart(const FdtView& fdt, DiscoveredUart& out) {
         const UartKind k = classify_uart(n);
         if (k == UartKind::kNone) return;
 
-        const bool is_stdout = have_path && detail::str_eq(n.path, path);
+        const bool is_stdout = have_path && n.path_is(path, path_len);
         if (!is_stdout && out.kind != UartKind::kNone) return;
 
         uint64_t base = 0, size = 0;

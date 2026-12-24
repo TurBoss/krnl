@@ -11,7 +11,7 @@ namespace hal::fdt {
 
 inline bool is_cpu_node(const Node& n) {
     return (n.device_type && detail::str_eq(n.device_type, "cpu")) ||
-           (n.depth == 2 && detail::str_starts_with(n.path, "/cpus/cpu@"));
+           (n.depth == 2 && n.path_starts_with("/cpus/cpu@"));
 }
 
 inline uint32_t count_cpus(const FdtView& fdt) {
@@ -60,7 +60,7 @@ inline uint32_t list_cpus(const FdtView& fdt, uint64_t boot_hw_id, CpuNode* cpus
     uint32_t package = 0, core = 0, thread = 0, cluster = 0;
     bool socket_seen = false, cluster_seen = false;
     fdt.walk([&](const Node& node) {
-        if (!detail::str_starts_with(node.path, "/cpus/cpu-map/")) return;
+        if (!node.path_starts_with("/cpus/cpu-map/")) return;
         if (detail::str_starts_with(node.name, "socket")) {
             package = socket_seen ? package + 1u : 0u;
             socket_seen = true;

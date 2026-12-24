@@ -185,8 +185,9 @@ inline bool parse_fdt(const hal::fdt::FdtView& fdt, Config& cfg, hal::PlatformDe
     hal::fdt::DiscoveredUart uart{};
     fdt.walk([&](const hal::fdt::Node& n) {
         if (uart.base || !n.is_okay() || !n.has_compatible("nvidia,tegra20-uart")) return;
-        char path[hal::fdt::kMaxPathLen]{};
-        if (fdt.resolve_stdout_path(path, sizeof(path)) && !hal::fdt::detail::str_eq(n.path, path)) return;
+        const char* path = nullptr;
+        size_t path_len = 0;
+        if (fdt.stdout_path(path, path_len) && !n.path_is(path, path_len)) return;
         uint64_t size = 0;
         if (n.get_reg_phys(0, uart.base, size)) (void)n.first_irq(uart.irq);
     });

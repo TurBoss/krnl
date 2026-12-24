@@ -370,7 +370,7 @@ struct PciDevice {
 struct DtBusDev {
     char     name[48];
     char     compat[32];
-    char     dt_path[96];
+    uint32_t dt_node; // FDT_BEGIN_NODE offset + 1 in the boot device tree, 0 without a node
     uint64_t reg_addr;
     uint64_t reg_size;
     uint32_t irq;
