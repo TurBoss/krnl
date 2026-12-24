@@ -51,6 +51,25 @@ static void test_degenerate_polygon() {
     }
 }
 
+// The restart index is compared with the index as fetched (GL 4.6 section 10.3.6): one that the index type cannot hold
+// never restarts, it is not reduced to the type's bits
+static void test_restart_index() {
+    for (uint32_t bytes : {1u, 2u}) {
+        Scene sc(32, 32, PipeFmt::kR32Float);
+        sc.shaders(vs_pass(0), fs_const(1, 0, 0, 1));
+        sc.verts({-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1}, 1); // a strip of two triangles over the target
+        const uint8_t i8[] = {0, 1, 2, 3};
+        const uint16_t i16[] = {0, 1, 2, 3};
+        sc.st.ib.mem = bytes == 1 ? buf(i8, sizeof i8) : buf(i16, sizeof i16), sc.st.ib.index_bytes = bytes, sc.st.ib.restart = true;
+        sc.st.ib.restart_index = (bytes == 1 ? 0x100u : 0x10000u) | 2u;
+        pipe::Draw d;
+        d.prim = abi::PipePrim::kTriangleStrip, d.indexed = true, d.count = 4;
+        CHECK(sw::sw_pipe_draw(vram.data(), vram.size(), sc.st, d));
+        CHECKM(lit(sc).size() == 32 * 32, "%u-byte indices: %zu pixels", bytes, lit(sc).size());
+    }
+}
+
 static void test_raster_conformance() {
     test_degenerate_polygon();
+    test_restart_index();
 }

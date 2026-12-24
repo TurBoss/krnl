@@ -2090,8 +2090,10 @@ bool draw_list(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, co
     // VDM: vertex shader state, the PPP update and the draw
     desc::VdmState vs;
     vs.has_vs = vs.has_outputs = vs.has_vertex_unknown = true;
-    vs.has_restart = d.indexed && st.ib.restart;
-    vs.restart_index = st.ib.restart_index & (st.ib.index_bytes >= 4 ? ~0u : (1u << (8 * st.ib.index_bytes)) - 1u); // as sw_pipe_geom.cc
+    // an index too large for the type never restarts (GL 4.6 section 10.3.6, as sw_pipe_geom.cc)
+    const uint32_t imax = st.ib.index_bytes >= 4 ? ~0u : (1u << (8 * st.ib.index_bytes)) - 1u;
+    vs.has_restart = d.indexed && st.ib.restart && st.ib.restart_index <= imax;
+    vs.restart_index = st.ib.restart_index;
     vs.vs_counts = counts(vp, vu, vb, 0);
     vs.vs_pipeline = vs_off;
     vs.outputs1 = vs.outputs2 = vp.vs_slots;
@@ -2324,7 +2326,7 @@ bool restart_runs(const Gpu& g, const pp::State& st, const pp::Draw& d, gpu::Vec
     if (ib != 1 && ib != 2 && ib != 4) return false;
     const uint8_t* src = g.cpu(g.ctx, st.ib.mem.vram);
     if (!src) return false;
-    const uint32_t mask = ib == 4 ? ~0u : (1u << (8 * ib)) - 1u, restart = st.ib.restart_index & mask;
+    const uint32_t restart = st.ib.restart_index; // as fetched, not reduced to the type's bits
     uint64_t total = 0;
     uint32_t s = 0;
     for (uint32_t k = 0; k <= d.count; ++k) {

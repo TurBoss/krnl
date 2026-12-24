@@ -739,7 +739,7 @@ static void emit_scene(Client& c, const Objects& o, const Scene& s, bool fixed, 
         std::vector<uint8_t> b(s.idx.size() * s.index_bytes);
         for (size_t i = 0; i < s.idx.size(); ++i) memcpy(&b[i * s.index_bytes], &s.idx[i], s.index_bytes);
         c.write_buffer(o.ib, b.data(), b.size());
-        c.cmd(GpuCmdOp::kPipeSetIndexBuffer).u(o.ib).u(0).u(s.index_bytes).u(s.restart).u(0xffffffff);
+        c.cmd(GpuCmdOp::kPipeSetIndexBuffer).u(o.ib).u(0).u(s.index_bytes).u(s.restart).u(0xffffffffu >> (32u - 8u * s.index_bytes));
     }
     if (s.edges) c.write_buffer(o.edge, s.edge.data(), s.edge.size());
     c.cmd(GpuCmdOp::kPipeSetEdgeFlags).u(s.edges ? o.edge : kPipeNone).u(0).u(1);
@@ -1135,6 +1135,7 @@ static void test_slices(const Objects& o, uint32_t rounds) {
         std::vector<uint8_t> ib(s.idx.size() * s.index_bytes);
         for (size_t i = 0; i < s.idx.size(); ++i) memcpy(&ib[i * s.index_bytes], &s.idx[i], s.index_bytes);
         st.ib.mem = {reinterpret_cast<uintptr_t>(ib.data()), ib.size()}, st.ib.index_bytes = s.index_bytes, st.ib.restart = s.restart;
+        st.ib.restart_index = 0xffffffffu >> (32u - 8u * (s.index_bytes ? s.index_bytes : 4u));
         if (s.edges) st.edge.mem = {reinterpret_cast<uintptr_t>(s.edge.data()), s.edge.size()}, st.edge.stride = 1, st.edge.on = true;
         P::Draw d;
         d.prim = s.prim, d.indexed = s.index_bytes, d.first = 0, d.count = static_cast<uint32_t>(s.index_bytes ? s.idx.size() : s.v.size()), d.instances = 1 + rnd(3);

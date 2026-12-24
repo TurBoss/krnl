@@ -405,7 +405,7 @@ struct IndexBuffer {
     Mem mem;
     uint32_t index_bytes = 0; // 0 = unbound
     bool restart = false;
-    uint32_t restart_index = 0xffffffffu;
+    uint32_t restart_index = 0xffffffffu; // equal to the fetched index, not reduced to index_bytes: one larger never restarts
     uint64_t version = 0; // as for VertexBuffer
 };
 

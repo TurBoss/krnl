@@ -1708,7 +1708,7 @@ static void test_indexed_instanced() {
     sc.st.attrib_value[2][0] = f2u(0.75f);
     // Two quads per instance as strips separated by restart; second strip uses indices 4..7 via base_vertex trick
     const uint16_t idx[] = {0, 1, 2, 3, 0xffff, 0, 1, 2, 3};
-    sc.st.ib.mem = buf(idx, sizeof idx), sc.st.ib.index_bytes = 2, sc.st.ib.restart = true;
+    sc.st.ib.mem = buf(idx, sizeof idx), sc.st.ib.index_bytes = 2, sc.st.ib.restart = true, sc.st.ib.restart_index = 0xffff;
     pipe::Draw d;
     d.prim = abi::PipePrim::kTriangleStrip, d.indexed = true, d.count = 9, d.instances = 2, d.base_instance = 1, d.base_vertex = 0;
     sc.st.rs.flags |= abi::kPipeRsFlatFirst;
@@ -1771,7 +1771,7 @@ static void test_indexed_instanced() {
     CHECKM(bad == 0, "indexed grid bad %d", bad);
     const uint8_t i8[] = {0, 1, uint8_t(G + 1), 0xff};
     sb.clear(0, 0, 0, 0);
-    sb.st.ib.mem = buf(i8, 4), sb.st.ib.index_bytes = 1, sb.st.ib.restart = true;
+    sb.st.ib.mem = buf(i8, 4), sb.st.ib.index_bytes = 1, sb.st.ib.restart = true, sb.st.ib.restart_index = 0xff;
     d2.count = 4;
     CHECK(sw::sw_pipe_draw(vram.data(), vram.size(), sb.st, d2));
     sb.c(0, 0, o);

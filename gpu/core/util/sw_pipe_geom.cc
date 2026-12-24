@@ -456,8 +456,7 @@ void Ctx::run() {
         ip = mem_at(vram, ib.mem.vram);
         isize = ib.mem.size < vram_size - ib.mem.vram ? ib.mem.size : vram_size - ib.mem.vram;
     }
-    const uint32_t imask = ibytes == 4 ? 0xffffffffu : (1u << (8 * ibytes)) - 1;
-    const uint32_t restart_idx = ib.restart_index & imask;
+    const uint32_t restart_idx = ib.restart_index; // compared as is: none of a narrower type equals a larger one (GL 4.6 section 10.3.6)
     for (instance = 0; instance < draw.instances; ++instance) {
         an = 0, aa = ab = af = -1, prim_id = 0;
         for (int32_t& h : hist) h = -1;

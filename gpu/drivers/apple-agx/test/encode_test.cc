@@ -529,25 +529,28 @@ void t_draw_end_to_end(bool blend) {
 }
 
 // Points with a vertex shader without point size: the rasterizer's size from a uniform (agx_state.c:5075)
-// The restart index is compared in the index size as sw_pipe_geom.cc does
+// The restart index is compared with the fetched index as is (GL 4.6 section 10.3.6, pipe::IndexBuffer): one the index
+// size cannot hold never restarts
 void t_restart_index() {
-    for (uint32_t ib : {1u, 2u, 4u}) {
-        Fixture fx;
-        pp::State& st = *fx.st;
-        pp::Draw d;
-        d.count = 3, d.indexed = true;
-        st.ib.mem = {0x28000, 64}, st.ib.index_bytes = ib, st.ib.restart = true, st.ib.restart_index = 0x12345678u;
-        enc::Pass pass;
-        enc::PassWords w;
-        const char* why = nullptr;
-        check("restart pass", enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why) && enc::pass_end(fx.g, pass, w, &why));
-        const uint8_t* stream = fx.mock.at(w.vdm, 8);
-        if (!stream) return check("restart stream", false);
-        Vdm v;
-        decode_draw(stream, v);
-        check("restart enabled", v.has_restart && v.indexed);
-        check_eq("restart index in the index size", v.restart_index, ib == 1 ? 0x78u : ib == 2 ? 0x5678u : 0x12345678u);
-    }
+    for (uint32_t ib : {1u, 2u, 4u})
+        for (uint32_t ri : {0x78u, 0x5678u, 0x12345678u}) {
+            Fixture fx;
+            pp::State& st = *fx.st;
+            pp::Draw d;
+            d.count = 3, d.indexed = true;
+            st.ib.mem = {0x28000, 64}, st.ib.index_bytes = ib, st.ib.restart = true, st.ib.restart_index = ri;
+            enc::Pass pass;
+            enc::PassWords w;
+            const char* why = nullptr;
+            check("restart pass", enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why) && enc::pass_end(fx.g, pass, w, &why));
+            const uint8_t* stream = fx.mock.at(w.vdm, 8);
+            if (!stream) return check("restart stream", false);
+            Vdm v;
+            decode_draw(stream, v);
+            const bool fits = ri <= (ib == 1 ? 0xffu : ib == 2 ? 0xffffu : ~0u);
+            check("restart enabled when the index size holds it", v.indexed && v.has_restart == fits);
+            if (fits) check_eq("restart index as given", v.restart_index, ri);
+        }
 }
 
 void t_points() {
@@ -3113,7 +3116,7 @@ void so_setup(Fixture& fx, pp::State& st, const SoCase& c) {
     std::memset(fx.mock.vram.data() + kSoBuf0, 0xee, kSoVerts * kSoStride0);
     std::memset(fx.mock.vram.data() + kSoBuf1, 0xdd, kSoVerts * kSoStride1);
     st.ib.mem = {kSoIb, 64 * 4}, st.ib.index_bytes = c.index_bytes, st.ib.restart = c.restart != 0;
-    st.ib.restart_index = 0xffffffffu; // compared in the index size (sw_pipe_geom.cc)
+    st.ib.restart_index = c.index_bytes == 1 ? 0xffu : c.index_bytes == 2 ? 0xffffu : 0xffffffffu; // the index type's largest
     st.so.nbuf = 2, st.so.ndecl = sizeof(kSoDecls) / sizeof(kSoDecls[0]), st.so.decl = kSoDecls;
     st.so.buf[0].mem = {kSoBuf0, uint64_t{c.room0} * kSoStride0 + kSoStride0 - 4}, st.so.buf[0].stride = kSoStride0;
     st.so.buf[1].mem = {kSoBuf1, kSoVerts * kSoStride1}, st.so.buf[1].stride = kSoStride1;
@@ -3730,7 +3733,7 @@ void t_so_hooks() {
     const uint16_t idx[8] = {1, 2, 0xffff, 3, 4, 5, 0xffff, 0xffff};
     std::memcpy(fx.mock.vram.data() + kSoIb, idx, sizeof(idx));
     d.indexed = true, d.prim = abi::PipePrim::kTriangleStrip, d.first = 0, d.count = 8;
-    st.ib.mem = {kSoIb, 12}, st.ib.index_bytes = 2, st.ib.restart = true, st.ib.restart_index = 0xffffffffu;
+    st.ib.mem = {kSoIb, 12}, st.ib.index_bytes = 2, st.ib.restart = true, st.ib.restart_index = 0xffffu;
     check("restart with a primitive query", dev.pipe_draw_supported(&dev, st, d));
     check("query reopened for restart", dev.pipe_query_begin(&dev, gen));
     check("restart draw", dev.pipe_draw(&dev, st, d));
