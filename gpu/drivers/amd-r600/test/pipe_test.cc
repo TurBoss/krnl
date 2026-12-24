@@ -423,7 +423,7 @@ struct Scene {
         check(gpu::sw::sw_pipe_clear(g_ref.data(), g_ref.size(), b, cl), "software clear");
     }
     void draw(PipePrim prim, uint32_t count, uint32_t first = 0, uint32_t instances = 1, bool indexed = false,
-              int32_t base_vertex = 0, uint32_t base_instance = 0, P::PrimCount* prims = nullptr) {
+              int32_t base_vertex = 0, uint32_t base_instance = 0, P::PrimCount* prims = nullptr, uint64_t* samples = nullptr) {
         P::Draw d;
         d.prim = prim, d.count = count, d.first = first, d.instances = instances, d.indexed = indexed;
         d.base_vertex = base_vertex, d.base_instance = base_instance;
@@ -435,7 +435,7 @@ struct Scene {
         d.supported = true;
         check(dev()->pipe_draw(dev(), a, d), "draw failed: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
         d.supported = false;
-        check(gpu::sw::sw_pipe_draw(g_ref.data(), g_ref.size(), b, d, nullptr, prims), "software draw");
+        check(gpu::sw::sw_pipe_draw(g_ref.data(), g_ref.size(), b, d, samples, prims), "software draw");
     }
 };
 
@@ -1380,6 +1380,61 @@ void case_stream_out() {
     g_where = base;
 }
 
+// Samples passed of draws behind an occluder: depth and stencil failures, scissored and discarded fragments, a
+// colour mask writing nothing; draws outside the query do not count
+void case_occlusion() {
+    const std::string base = g_where;
+    for (uint32_t variant = 0; variant < 4; ++variant) {
+        char name[64];
+        snprintf(name, sizeof(name), ", occlusion variant %u", variant);
+        g_where = base + name;
+        Prog pr;
+        if (!program(pr, kVsColor, "#version 130\nin vec4 v; out vec4 c;\nvoid main() { if (v.g > 0.8) discard; c = v; }\n")) return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kR8G8B8A8Unorm);
+        const Zs z = depth_target(PipeFmt::kZ24UnormS8Uint, sc.w, sc.h);
+        sc.zs = &z;
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        for (uint32_t k = 0; k < 3 * 24; ++k) {
+            pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), frand(-0.9f, 0.9f), 1.0f});
+            col.push_back(rnd() | 0xff000000u);
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
+        sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil, {0, 0, 0, 1}, 1.0f, 0);
+        if (variant == 1) { // stencil: the first draw marks, the counted ones pass only where it is unmarked
+            sc.st.ds.stencil = true;
+            sc.st.ds.front = sc.st.ds.back = {abi::PipeCompare::kAlways, abi::PipeStencilOp::kKeep, abi::PipeStencilOp::kKeep,
+                                              abi::PipeStencilOp::kReplace, 1, 0xff, 0xff};
+        }
+        if (variant == 2) sc.st.scissor_en = true, sc.st.scissor = {5, 7, 37, 29};
+        sc.draw(PipePrim::kTriangles, 3 * 8); // not counted
+        if (variant == 1)
+            sc.st.ds.front = sc.st.ds.back = {abi::PipeCompare::kNotEqual, abi::PipeStencilOp::kKeep, abi::PipeStencilOp::kKeep,
+                                              abi::PipeStencilOp::kKeep, 1, 0xff, 0};
+        if (variant == 3) sc.st.blend[0].color_mask = 0, sc.st.ds.depth_write = false;
+        P::Query* q = dev()->pipe_query_create(dev(), abi::PipeQueryType::kSamplesPassed, 0);
+        if (!check(q, "occlusion query declined")) return;
+        check(dev()->pipe_query_begin(dev(), q), "query begin");
+        sc.st.count_samples = true;
+        uint64_t want = 0;
+        sc.draw(PipePrim::kTriangles, 3 * 8, 3 * 8, 1, false, 0, 0, nullptr, &want);
+        sc.draw(PipePrim::kTriangleStrip, 3 * 8, 3 * 16, 1, false, 0, 0, nullptr, &want);
+        sc.st.count_samples = false;
+        check(dev()->pipe_query_end(dev(), q), "query end");
+        sc.draw(PipePrim::kTriangles, 3 * 4, 3 * 20); // not counted
+        uint64_t got = ~0ull;
+        check(dev()->pipe_query_result(dev(), q, true, got) == fb::QueryState::kReady, "query result");
+        check(got == want && want > 0, "samples passed %lu, software %lu", static_cast<unsigned long>(got), static_cast<unsigned long>(want));
+        dev()->pipe_query_destroy(dev(), q);
+        compare(sc, "occlusion", 8);
+    }
+    g_where = base;
+}
+
 // Loops, conditions and discard of the fragment shader with uniform bounds
 void case_flow() {
     g_where += ", flow control";
@@ -1728,6 +1783,7 @@ int main(int argc, char** argv) {
             run(case_shadow);
             run(case_clipping);
             run(case_stream_out);
+            run(case_occlusion);
             run(case_flow);
             run(case_raster);
             run(case_targets);

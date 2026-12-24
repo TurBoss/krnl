@@ -274,7 +274,7 @@ uint64_t pipe_tex_align(FbDev* self, const gpu::pipe::Texture& t);
 uint32_t pipe_fmt_caps(FbDev*, abi::PipeFmt f);
 
 // query.cc: queries and stream-out positions
-constexpr uint32_t kQSlotBytes = 32;
+constexpr uint32_t kQSlotBytes = 64; // ZPASS_DONE: 16 bytes for each of up to 4 render backends
 void init_query(R600Dev* d);
 uint32_t next_seq(const R600Dev* d);
 bool slot_alloc(R600Dev* d, uint64_t& off);

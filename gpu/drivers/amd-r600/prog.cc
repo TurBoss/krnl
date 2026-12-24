@@ -131,6 +131,7 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
     c.max_point_size = gpu::fmath::bits(4095.0f), c.max_line_width = gpu::fmath::bits(4095.0f); // 12.4 radii
     c.max_aniso = 1;
     c.sample_counts = 1;
+    c.samples_bits = 64;
     c.max_xfb_components = 64; // UNVERIFIED limit of VGT_STRMOUT_VTX_STRIDE; GL's least
 }
 
@@ -628,7 +629,7 @@ void emit_blend(Commands& c, const P::State& st, const Frame& f, bool multiwrite
     c.set(kCbTargetMask, mask);
 }
 
-void emit_ds(Commands& c, const P::State& st, const Frame& f, bool fill) {
+void emit_ds(Commands& c, const P::State& st, const Frame& f, bool fill, bool r700) {
     uint32_t control = 0;
     if (f.has_z && st.ds.depth_test) {
         control |= 1u << 1 | static_cast<uint32_t>(st.ds.depth_func) << 4;
@@ -645,7 +646,9 @@ void emit_ds(Commands& c, const P::State& st, const Frame& f, bool fill) {
         c.set(kDbStencilRefMaskBf, uint32_t{k.ref} | uint32_t{k.mask} << 8 | uint32_t{k.writemask} << 16);
     }
     c.set(kDbDepthControl, control);
-    c.set(kDbRenderControl, 0u);
+    // occlusion counts: no culling of quads that write nothing (DB_RENDER_OVERRIDE NOOP_CULL_DISABLE)
+    c.set(kDbRenderControl, !st.count_samples ? kDbZpassIncrementDisable : r700 ? kDbR700PerfectZpassCounts : 0u);
+    c.set(kDbRenderOverride, 2u | 2u << 2 | 2u << 4 | (st.count_samples ? kDbNoopCullDisable : 0u));
 }
 
 // Clip space to window: PA_CL_VPORT_*, PA_CL_VTE_CNTL with W itself (VTX_W0_FMT), the guard band within the
@@ -1051,7 +1054,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     const bool multiwrite = st.fs_ir->color0_all && fs->info.color_exports == 1;
     const uint32_t written = multiwrite ? targets : targets & ((1u << fs->info.color_exports) - 1u);
     emit_blend(c, st, f, multiwrite, d->family != Family::kR600);
-    emit_ds(c, st, f, filled(draw.prim));
+    emit_ds(c, st, f, filled(draw.prim), is_r700(d->family));
     emit_viewport(c, st);
     emit_raster(c, st, draw, f, *vs);
     emit_programs(c, d, *vs, *fs, written);
@@ -1185,7 +1188,7 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
         }
         c.set(kDbDepthControl, control);
         c.set(kDbShaderControl, 1u << 4);
-        c.set(kDbRenderControl, 0u);
+        c.set(kDbRenderControl, kDbZpassIncrementDisable);
         c.set(kSxAlphaTestControl, 0u);
         c.set(kPaSuScModeCntl, 0u);
         emit_scissor(c, clip.x, clip.y, clip.x + clip.w, clip.y + clip.h);

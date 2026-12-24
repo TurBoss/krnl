@@ -127,6 +127,7 @@ public:
         regs_[mm::kCpMeCntl / 4] = kMeHalt | kPfpHalt;
         const ChipInfo& in = chip_info(c);
         regs_[mm::kCcGcShaderPipeConfig / 4] = (~((1u << in.pipes) - 1) & 0xffu) << 8 | (~((1u << in.simds) - 1) & 0xffu) << 16;
+        regs_[mm::kCcRbBackendDisable / 4] = (~((1u << in.backends) - 1) & 0xffu) << 16; // fused backends; UNVERIFIED: linux r600.c:2124
     }
 
     Chip chip() const { return chip_; }
@@ -394,6 +395,7 @@ private:
         case 0x46:
             if (!b.empty() && need((b[0] & 0x3f) == 21 || (b[0] & 0x3f) == 32 ? 3 : 1, "EVENT_WRITE")) {
                 if ((b[0] & 0x3f) == 32) so_stats(b);
+                else if ((b[0] & 0x3f) == 21) zpass_done(b);
                 else event(b[0] & 0x3f, false);
             }
             break;
@@ -572,6 +574,35 @@ private:
         const uint64_t v[2] = {so_needed_ | uint64_t{1} << 63, so_written_ | uint64_t{1} << 63};
         for (int i = 0; i < 2; ++i) abi::wr_le32(p + 8 * i, static_cast<uint32_t>(v[i])), abi::wr_le32(p + 8 * i + 4, static_cast<uint32_t>(v[i] >> 32));
         unfenced_ = landing_ = true;
+    }
+
+    // ZPASS_DONE (R6xx registers VGT_EVENT_INITIATOR, 3D guide EVENT_WRITE: quadword address): every enabled render
+    // backend writes its count. UNVERIFIED layout: 64 bits at 16 bytes per backend, bit 63 set (Mesa r600_query.c:1164)
+    void zpass_done(const std::vector<uint32_t>& b) {
+        const uint64_t a = b[1] | uint64_t{b[2] & 0xff} << 32;
+        if (a & 7) return fail("ZPASS_DONE address " + sqi::hex(a) + " not quadword aligned");
+        if (zpass_seen_ && zpass_inexact_) fail(std::string("ZPASS_DONE after draws counting ") + zpass_inexact_);
+        zpass_seen_ = true, zpass_inexact_ = nullptr;
+        const uint32_t off = R(mm::kCcRbBackendDisable) >> 16 & 0xff;
+        for (uint32_t rb = 0; rb < 8; ++rb) {
+            if (off >> rb & 1) continue;
+            uint8_t* p = at(a + 16 * rb, 8);
+            if (!p) return fail("ZPASS_DONE address " + sqi::hex(a + 16 * rb) + " outside VRAM");
+            const uint64_t v = zpass_[rb] | uint64_t{1} << 63;
+            abi::wr_le32(p, static_cast<uint32_t>(v)), abi::wr_le32(p + 4, static_cast<uint32_t>(v >> 32));
+        }
+        unfenced_ = landing_ = true;
+    }
+
+    // The render backend of a pixel: its tile pipe through GB_TILING_CONFIG BACKEND_MAP (UNVERIFIED: linux r600.c:1934
+    // r6xx_remap_render_backend, 2 bits per pipe). UNVERIFIED pipe: one row of 8x8 tiles per pipe, as the macro tile
+    // is 8 * pipes rows high
+    uint32_t backend_of(int32_t y) {
+        const uint32_t gb = R(mm::kGbTilingConfig), pipes = 1u << (gb >> 1 & 3);
+        const uint32_t pipe = static_cast<uint32_t>(y >> 3) % pipes, rb = gb >> (16 + 2 * pipe) & 3;
+        if (R(mm::kCcRbBackendDisable) >> (16 + rb) & 1)
+            fail("GB_TILING_CONFIG BACKEND_MAP sends tile pipe " + std::to_string(pipe) + " to disabled render backend " + std::to_string(rb));
+        return rb;
     }
 
     void event_eop(const std::vector<uint32_t>& b) {
@@ -1142,6 +1173,7 @@ private:
             return;
         if (db_.ok && !db_test(x, y, o)) return;
         if (db_.copy) return db_copy(x, y);
+        if (!(R(kDbRenderControl) >> 11 & 1)) ++zpass_[backend_of(y)]; // ZPASS_INCREMENT_DISABLE
         const uint32_t cc = R(kCbColorControl);
         const uint32_t special = cc >> 4 & 7;
         if (special == 1) return;
@@ -1702,6 +1734,7 @@ private:
             if (r700()) return;
             fail("PA_CL_CLIP_CNTL bit 22 is not an R6xx field");
         }
+        if (!(R(kDbRenderControl) >> 11 & 1)) zpass_check();
         if (chip_ == Chip::kR600 && R(kCbColorControl) >> 7 & 1)
             fail("CB_COLOR_CONTROL PER_MRT_BLEND: the R600 has no per-target blending (UNVERIFIED: mesa r600_state.c:330, 412)");
         if (!kill) {
@@ -1747,6 +1780,9 @@ private:
 
     // --- stream out (UNVERIFIED register semantics: linux r600d.h, Mesa r600_streamout.c) ---
 
+    uint64_t zpass_[8] = {};      // the ZPass count of each render backend
+    bool zpass_seen_ = false;
+    const char* zpass_inexact_ = nullptr;
     uint32_t so_off_[4] = {};     // VGT_STRMOUT_BUFFER_OFFSET of each buffer in dwords: where its next vertex goes
     bool so_stale_ = false;       // drawn since the last SO_VGTSTREAMOUT_FLUSH: the CP's offset copies are old
     uint64_t so_needed_ = 0, so_written_ = 0; // PrimitiveStorageNeeded, NumPrimitivesWritten of stream 0
@@ -1839,6 +1875,16 @@ private:
         } else if (src == 1) {
             fail("STRMOUT_BUFFER_UPDATE OFFSET_FROM_VGT_FILLED_SIZE is not modelled");
         }
+    }
+
+    // A draw that counts: quads that pass but write nothing are kept (DB_RENDER_OVERRIDE NOOP_CULL_DISABLE, R6xx
+    // registers); R7xx counts exactly with PERFECT_ZPASS_COUNTS (UNVERIFIED: Mesa r600_state.c:1614, bit 15). The
+    // next ZPASS_DONE after an earlier one reports the inexact count
+    void zpass_check() {
+        using namespace mm;
+        if (!r700() && R(kDbRenderControl) >> 15 & 1) fail("DB_RENDER_CONTROL bit 15 is not an R6xx field");
+        if (!(R(kDbRenderOverride) >> 9 & 1)) zpass_inexact_ = "without DB_RENDER_OVERRIDE NOOP_CULL_DISABLE: quads writing nothing may go uncounted";
+        else if (r700() && !(R(kDbRenderControl) >> 15 & 1)) zpass_inexact_ = "on R7xx without DB_RENDER_CONTROL PERFECT_ZPASS_COUNTS";
     }
 
     // VGT_PRIMITIVE_TYPE PRIM_TYPE (R6xx registers)

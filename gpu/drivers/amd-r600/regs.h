@@ -111,7 +111,10 @@ constexpr uint32_t kPaScLineCntl = 0x28c00, kPaScAaConfig = 0x28c04, kPaSuVtxCnt
 constexpr uint32_t kDbRenderControl = 0x28d0c, kDbRenderOverride = 0x28d10, kDbHtileSurface = 0x28d24,
                    kDbSresultsCompareState1 = 0x28d2c, kDbPreloadControl = 0x28d30, kDbPrefetchLimit = 0x28d34;
 // DB_RENDER_CONTROL: Z and stencil expansion to colour target 0, the first lit sample of each pixel
-constexpr uint32_t kDbDepthCopy = 1u << 2, kDbStencilCopy = 1u << 3, kDbCopyCentroid = 1u << 7;
+constexpr uint32_t kDbDepthCopy = 1u << 2, kDbStencilCopy = 1u << 3, kDbCopyCentroid = 1u << 7,
+                   kDbZpassIncrementDisable = 1u << 11;
+constexpr uint32_t kDbR700PerfectZpassCounts = 1u << 15; // UNVERIFIED: Mesa r600d.h:778, set at r600_state.c:1614
+constexpr uint32_t kDbNoopCullDisable = 1u << 9;          // DB_RENDER_OVERRIDE
 constexpr uint32_t kPaSuPolyOffsetDbFmtCntl = 0x28df8, kPaSuPolyOffsetClamp = 0x28dfc;
 
 // Constant files
@@ -163,8 +166,8 @@ constexpr uint32_t kCoherCb0DestBase = 1u << 6, kCoherDbDestBase = 1u << 14, kCo
 constexpr uint32_t kCoherSo0DestBase = 1u << 2; // SO0-3_DEST_BASE_ENA 2-5, UNVERIFIED: linux r600d.h
 
 // VGT events (VGT_EVENT_INITIATOR, r600d.h:569)
-constexpr uint32_t kEventCacheFlushAndInvTs = 0x14, kEventCacheFlushAndInv = 0x16, kEventSoVgtStreamoutFlush = 0x1f,
-                   kEventSampleStreamoutStats = 0x20;
+constexpr uint32_t kEventCacheFlushAndInvTs = 0x14, kEventZpassDone = 0x15, kEventCacheFlushAndInv = 0x16,
+                   kEventSoVgtStreamoutFlush = 0x1f, kEventSampleStreamoutStats = 0x20;
 
 // Type-3 packets of the R6xx/R7xx 3D programming guide 5.3 not in common/pm4.h
 constexpr uint32_t kPm4ContextControl = 0x28, kPm4MeInitialize = 0x44, kPm4SurfaceBaseUpdate = 0x73,

@@ -245,7 +245,7 @@ void emit_defaults(Commands& c) {
     c.set(kDbDepthInfo, 0u);
     c.set(kDbDepthControl, 0u);
     c.set(kDbShaderControl, 0u);
-    c.set(kDbRenderControl, 0u);
+    c.set(kDbRenderControl, kDbZpassIncrementDisable);
     c.set(kDbRenderOverride, 2u | 2u << 2 | 2u << 4); // FORCE_DISABLE of HiZ and HiS until depth buffers have them
     c.set(kDbHtileSurface, 0u);
     c.set(kDbPreloadControl, 0u);
@@ -363,7 +363,8 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
         c.set(kDbDepthView, 0u);
         c.set(kDbDepthInfo, db_format(ps.zs_format) | db_array_mode(z.mode));
         c.base_update(1u);
-        c.set(kDbRenderControl, kDbDepthCopy | (ps.zs_format == kDepth8_24 || ps.zs_format == kDepthX24_8_32Float ? kDbStencilCopy : 0u) | kDbCopyCentroid);
+        c.set(kDbRenderControl, kDbDepthCopy | (ps.zs_format == kDepth8_24 || ps.zs_format == kDepthX24_8_32Float ? kDbStencilCopy : 0u) |
+                                    kDbCopyCentroid | kDbZpassIncrementDisable);
     } else {
         c.set(kDbDepthInfo, 0u);
     }
@@ -389,7 +390,7 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
     vertex_buffer(c, vb, bytes, kVertexStride);
     draw_list(c, kPrimTriList, n * 6);
     c.sync(kCoherCbAction | kCoherCb0DestBase, dst.off, uint64_t{dst.pitch} * dst.rows * dst.bpe);
-    if (ps.zs) c.set(kDbRenderControl, 0u);
+    if (ps.zs) c.set(kDbRenderControl, kDbZpassIncrementDisable);
     return c.post();
 }
 

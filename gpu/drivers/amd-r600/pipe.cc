@@ -345,7 +345,7 @@ void emit_ds_state(Commands& c, const P::State& st, const Draw& dr, bool late, b
     }
     c.set(kDbDepthControl, control);
     c.set(kDbShaderControl, (late ? 0u : 1u) << 4); // Z_ORDER LATE_Z or EARLY_Z_THEN_LATE_Z
-    c.set(kDbRenderControl, 0u);
+    c.set(kDbRenderControl, kDbZpassIncrementDisable);
 }
 
 // Front faces as the T&L layer counts them (tnl.cc: counter-clockwise with y down for kPipeRsFrontCcw)
@@ -556,7 +556,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& clr) {
     }
     c.set(kDbDepthControl, control);
     c.set(kDbShaderControl, 1u << 4);
-    c.set(kDbRenderControl, 0u);
+    c.set(kDbRenderControl, kDbZpassIncrementDisable);
     c.set(kSxAlphaTestControl, 0u);
     c.set(kPaSuScModeCntl, 0u);
     emit_scissor(c, dr.clip.x, dr.clip.y, dr.clip.x + dr.clip.w, dr.clip.y + dr.clip.h);

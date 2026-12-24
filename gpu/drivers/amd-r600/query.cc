@@ -1,4 +1,4 @@
-// AMD R600/R700: primitive and fence queries, the write positions of stream buffers
+// AMD R600/R700: occlusion, primitive and fence queries, the write positions of stream buffers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -39,8 +39,19 @@ void emit_streamstats(Commands& c, uint64_t off) {
     c.emit(static_cast<uint32_t>(at >> 32) & 0xff);
 }
 
+// ZPASS_DONE (R6xx registers VGT_EVENT_INITIATOR; EVENT_WRITE with a quadword address, 3D guide 5.3.4.7): each
+// render backend writes its 64-bit count, bit 63 set, 16 bytes apart (UNVERIFIED layout: Mesa r600_query.c:1164)
+void emit_zpass(Commands& c, uint64_t off) {
+    const uint64_t at = mc(&c.d, off);
+    c.packet(kPm4EventWrite, 3);
+    c.emit(kEventZpassDone | 1u << 8);
+    c.emit(static_cast<uint32_t>(at));
+    c.emit(static_cast<uint32_t>(at >> 32) & 0xff);
+}
+
 P::Query* query_create(FbDev* self, abi::PipeQueryType type, uint32_t stream) {
-    if ((type != QT::kPrimsGenerated && type != QT::kPrimsWritten && type != QT::kFence) || stream)
+    if ((type != QT::kPrimsGenerated && type != QT::kPrimsWritten && type != QT::kSamplesPassed && type != QT::kFence) ||
+        stream)
         return pipe_decline(*self, "query type", static_cast<uint32_t>(type)), nullptr;
     R600Query* q = usr::make<R600Query>();
     if (q) q->type = type;
@@ -54,7 +65,13 @@ bool query_begin(FbDev* self, P::Query* hq) {
     if (q->type == QT::kFence) return q->active = true;
     if (!slot_alloc(d, q->open)) return pipe_decline(*self, "query memory");
     Commands c(*d);
-    emit_streamstats(c, q->open);
+    if (q->type == QT::kSamplesPassed) {
+        // fused backends write nothing: their pairs stay without the valid bit
+        for (uint32_t k = 0; k < kQSlotBytes / 4; ++k) reinterpret_cast<volatile uint32_t*>(d->vram + q->open)[k] = 0;
+        emit_zpass(c, q->open);
+    } else {
+        emit_streamstats(c, q->open);
+    }
     if (!c.post()) return d->qfree.push(q->open), false;
     return q->active = true;
 }
@@ -64,7 +81,8 @@ bool query_end(FbDev* self, P::Query* hq) {
     R600Query* q = rq(hq);
     if (!q->active || !d->ready) return false;
     Commands c(*d);
-    if (q->type != QT::kFence) emit_streamstats(c, q->open + 16);
+    if (q->type == QT::kSamplesPassed) emit_zpass(c, q->open + 8);
+    else if (q->type != QT::kFence) emit_streamstats(c, q->open + 16);
     const uint32_t seq = c.fence();
     if (!seq) return false;
     q->active = false;
@@ -97,8 +115,12 @@ QueryState query_result(FbDev* self, P::Query* hq, bool wait, uint64_t& value) {
             }
             auto* p = reinterpret_cast<volatile uint32_t*>(d->vram + s.off);
             auto u64 = [&](uint32_t k) { return abi::le32_to_cpu(p[k]) | uint64_t{abi::le32_to_cpu(p[k + 1])} << 32; };
-            const uint64_t b = u64(w), e = u64(w + 4);
-            if (b >> 63 && e >> 63) q->total += (e - b) & ~(uint64_t{1} << 63);
+            auto add = [&](uint64_t b, uint64_t e) {
+                if (b >> 63 && e >> 63) q->total += (e - b) & ~(uint64_t{1} << 63);
+            };
+            if (q->type != QT::kSamplesPassed) add(u64(w), u64(w + 4));
+            else
+                for (uint32_t k = 0; k < config(d->family).backends; ++k) add(u64(4 * k), u64(4 * k + 2));
             (void)d->qfree.push(s.off);
             q->pend[i] = q->pend.back();
             q->pend.pop();
