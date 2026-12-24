@@ -531,7 +531,7 @@ void run_setup(const fb::glint::SetupVtx* v, const std::function<void(int, int, 
 }
 void test_setup_dda(uint32_t rounds) {
     g_where = "host setup";
-    uint32_t cover = 0, outside = 0, value = 0, fans = 0;
+    uint32_t cover = 0, outside = 0, value = 0, fans = 0, steep = 0;
     for (uint32_t r = 0; r < rounds; ++r) {
         constexpr int kW = 160, kH = 120;
         std::vector<uint8_t> hits(kW * kH);
@@ -569,12 +569,14 @@ void test_setup_dda(uint32_t rounds) {
                 const double c0 = p[0] / 32768.0 - 0.5, z = p[4] / 65536.0 - 0.5, f = p[5] / 4194304.0;
                 // the 16 fraction bits of the dominant edge's start, not added up over its scanlines: a ten
                 // thousandth of a pixel times the gradient on top
-                auto off = [&](double got, double p0, double p1, double p2, double tol) {
-                    const double want = plane(p0, p1, p2, fx, fy);
-                    const double g = std::fabs(plane(p0, p1, p2, fx + 1, fy) - want) + std::fabs(plane(p0, p1, p2, fx, fy + 1) - want);
+                // d/dx of 9.15 colour and 10.22 fog (PRM appendix A) saturates on slivers at 256 and 512 a pixel
+                auto off = [&](double got, double p0, double p1, double p2, double tol, double range) {
+                    const double want = plane(p0, p1, p2, fx, fy), gx = std::fabs(plane(p0, p1, p2, fx + 1, fy) - want);
+                    if (gx >= range) return void(++steep), false;
+                    const double g = gx + std::fabs(plane(p0, p1, p2, fx, fy + 1) - want);
                     return std::fabs(got - want) > tol + g * 1e-4;
                 };
-                value += off(c0, 255, 0, 0, 0.1) || off(z, 0.015 * 65535, 0.45 * 65535, 0.9 * 65535, 0.1) || off(f, 0.5, 0, 1, 1e-3);
+                value += off(c0, 255, 0, 0, 0.1, 256) || off(z, 0.015 * 65535, 0.45 * 65535, 0.9 * 65535, 0.1, 1u << 31) || off(f, 0.5, 0, 1, 1e-3, 512);
             });
             // centres well inside each triangle are drawn
             for (int y = 0; y < kH; ++y)
@@ -583,7 +585,8 @@ void test_setup_dda(uint32_t rounds) {
         }
         for (const uint8_t h : hits) fans += h > 1;
     }
-    check(!cover && !outside && !value && !fans, "host setup: %u pixels missing, %u outside, %u values off, %u drawn twice", cover, outside, value, fans);
+    check(!cover && !outside && !value && !fans, "host setup: %u pixels missing, %u outside, %u values off (%u beyond the d/dx range), %u drawn twice",
+          cover, outside, value, steep, fans);
 }
 
 int main(int argc, char** argv) {
