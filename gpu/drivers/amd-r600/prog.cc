@@ -389,6 +389,7 @@ bool bind_image(const R600Dev* d, const P::Texture& t, Image& img) {
 
 struct Unit {
     Image img;
+    bool seamless = false; // a cube map filtered across faces
     uint32_t samp[3];
     uint32_t border[4];
 };
@@ -404,7 +405,7 @@ bool prepare_units(R600Dev* d, const P::State& st, uint32_t stage, uint32_t mask
         if (tb.tex.target == abi::PipeTexTarget::kCube) {
             const bool lin = tb.samp.min == abi::PipeFilter::kLinear || tb.samp.mag == abi::PipeFilter::kLinear;
             if (tb.samp.cube_faces) cube |= 1u;
-            else if (lin) cube |= 2u, u[i].samp[0] &= ~0x1ffu; // CLAMP_X/Y/Z wrap, as the TA forces (Mesa r600_state.c:1865)
+            else if (lin) cube |= 2u, u[i].seamless = true, u[i].samp[0] &= ~0x1ffu; // CLAMP_X/Y/Z wrap, as the TA forces (Mesa r600_state.c:1865)
         }
         if (tb.tex.target == abi::PipeTexTarget::k3D) { // Z_FILTER of the slices
             const bool lin = tb.samp.min == abi::PipeFilter::kLinear || tb.samp.mag == abi::PipeFilter::kLinear;
@@ -774,7 +775,12 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     uint32_t cube = 0;
     if (!prepare_units(d, st, 0, vs->info.samplers, vu, cube) || !prepare_units(d, st, 1, fs->info.samplers, fu, cube))
         return false;
-    if (cube == 3) return pipe_decline(*self, "draw: cube maps filtered per face and across faces");
+    if (cube == 3) { // one TA_CNTL_AUX for the draw: the cube maps asking for seamless filtering are filtered per face
+        for (Unit* u : {vu, fu})
+            for (uint32_t i = 0; i < kProgUnits; ++i)
+                if (u[i].seamless) u[i].samp[0] |= 2u | 2u << 3 | 2u << 6; // CLAMP_LAST_TEXEL: GL's CLAMP_TO_EDGE
+        cube = 1;
+    }
 
     // Vertex buffers in place, moved by the base instance for per-instance data
     struct Vb {
