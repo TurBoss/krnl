@@ -1684,13 +1684,16 @@ bool fixed_sw_target(fb::FbDev* dev, const pipe::Surface& s, const fb::ColorSurf
     return sw_visible(dev, s.mem);
 }
 
-// Texels the CPU reaches: in place in the driver's layout (cpu_tex_view) or linear in mapped memory
+// Texels the CPU reaches: in place in the driver's layout (cpu_tex_view) or linear in mapped memory; the views of all
+// levels have rows, or all decode texels
 bool fixed_sw_texture(fb::FbDev* dev, const pipe::Texture& t, Vec<pipe::TexelView>* views) {
     if (!t.driver_layout) return !t.driver_zs && !t.tiling && sw_binding(dev, t.mem);
     if (!dev->cpu_tex_view) return false;
+    bool decode = false;
     for (uint32_t l = 0; l < t.levels; ++l) {
         pipe::TexelView v;
-        if (!dev->cpu_tex_view(dev, t, l, v)) return false;
+        if (!dev->cpu_tex_view(dev, t, l, v) || (l && (v.texel != nullptr) != decode)) return false;
+        decode = v.texel != nullptr;
         if (!v.texel && (!v.pitch || !g_sw_backend.fmt_caps || !(g_sw_backend.fmt_caps(v.fmt) & abi::kFmtCapFilter))) return false;
         if (views && !views->push(v)) return false;
     }
