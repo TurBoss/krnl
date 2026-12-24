@@ -640,11 +640,10 @@ uint32_t Ctx::depth_stencil(const float* z, int32_t qx, int32_t qy, uint32_t mas
     return ds.quad(ds, qx, qy, in, mask, front);
 }
 
-// Coverage and the early tests of a quad
-void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2) {
-    // Stipples (GL 2.1 sections 3.4.2, 3.5.6): the line counter counts fragments along the major axis
+// Coverage of a quad by smooth points and lines and the stipples (GL 2.1 sections 3.4.2, 3.5.6): the line counter
+// counts fragments along the major axis
+uint32_t Ctx::coverage(const Tri& t, int32_t qx, int32_t qy, uint32_t cov, float* aa_cov) const {
     const pipe::Raster& rs = st->rs;
-    float* const aa_cov = frags.aa[frags.n];
     if (t.aa) {
         for (uint32_t l = 0; l < 4; ++l)
             if (aa_cov[l] = 1.0f; cov >> l & 1 && !(aa_cov[l] = t.kind == kPrimPoint ? point_coverage(t, qx + int32_t(l & 1), qy + int32_t(l >> 1))
@@ -663,7 +662,12 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
             if (!(rs.poly_stipple[gy & 31] >> (31 - (x & 31)) & 1)) cov &= ~(1u << l);
         }
     }
-    if (!cov) return;
+    return cov;
+}
+
+// Coverage and the early tests of a quad
+void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2) {
+    if (!(cov = coverage(t, qx, qy, cov, frags.aa[frags.n]))) return;
     const uint32_t g = frags.n;
     float* const z = frags.z[g];
     const VF zv = s.z0 + b1 * s.dz1 + b2 * s.dz2;
@@ -734,7 +738,7 @@ void Ctx::flush_impl(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrag
                 for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
                     const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
                     float ps = 0.0f, pt = 0.0f;
-                    if (is_main && t.kind == kPrimPoint) {
+                    if (t.kind == kPrimPoint) {
                         ps = 0.5f + (static_cast<float>(wfrags.x[g] + int32_t(l & 1)) + 0.5f - t.px) / t.psize;
                         pt = 0.5f + (static_cast<float>(wfrags.y[g] + int32_t(l >> 1)) + 0.5f - t.py) / t.psize;
                         if (pc_lower) pt = 1.0f - pt;
@@ -813,20 +817,7 @@ void Ctx::output_impl(const Tri& t, uint32_t g, uint32_t mask, ip::Machine& wf, 
 }
 
 void Ctx::quad_w(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2, ip::Machine& wf, Frags& wfrags) const {
-    const pipe::Raster& rs = st->rs;
-    float* const aa_cov = wfrags.aa[wfrags.n];
-    if (t.aa) {
-        for (uint32_t l = 0; l < 4; ++l)
-            if (aa_cov[l] = 1.0f; cov >> l & 1 && !(aa_cov[l] = t.kind == kPrimPoint ? point_coverage(t, qx + int32_t(l & 1), qy + int32_t(l >> 1))
-                                                                   : line_coverage(t, rs, qx + int32_t(l & 1), qy + int32_t(l >> 1))))
-                cov &= ~(1u << l);
-    } else if (t.kind == kPrimTri && (rs.flags & abi::kPipeRsPolyStipple)) {
-        for (uint32_t l = 0; l < 4; ++l) {
-            const int32_t x = qx + int32_t(l & 1), y = qy + int32_t(l >> 1), gy = fc_lower ? fbh - 1 - y : y;
-            if (!(rs.poly_stipple[gy & 31] >> (31 - (x & 31)) & 1)) cov &= ~(1u << l);
-        }
-    }
-    if (!cov) return;
+    if (!(cov = coverage(t, qx, qy, cov, wfrags.aa[wfrags.n]))) return;
     const uint32_t g = wfrags.n;
     float* const z = wfrags.z[g];
     const VF zv = s.z0 + b1 * s.dz1 + b2 * s.dz2;

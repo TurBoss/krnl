@@ -355,6 +355,7 @@ struct Ctx {
     void raster(Tri& t);
     void prim_setup(const Tri& t);
     void interp(shader::Op op, uint32_t input, const ip::Reg* at, ip::Reg* dst) const;
+    uint32_t coverage(const Tri& t, int32_t qx, int32_t qy, uint32_t cov, float* aa_cov) const;
     void quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2);
     void quad_w(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2, ip::Machine& wf, Frags& wfrags) const;
     uint32_t depth_stencil(const float* z, int32_t qx, int32_t qy, uint32_t mask, bool front) const;

@@ -881,7 +881,40 @@ static void test_points_lines() {
         for (uint32_t x = 0; x < 24; ++x) { sc.c(x, 2, o); bad += (o[0] > 0) != (((x / 2) & 15) < 8); }
         for (uint32_t y = 2; y < 40; ++y) { sc.c(24, y, o); bad += (o[0] > 0) != ((((22 + y) / 2) & 15) < 8); }
         CHECKM(bad == 0, "line stipple mismatches %d", bad);
+        // A line wide enough for the band-parallel workers: the stipple on every row
+        sc.clear(0, 0, 0, 0);
+        sc.st.rs.line_width = 40;
+        v = P(2.5f, 32.5f), w = P(62.5f, 32.5f);
+        v.insert(v.end(), w.begin(), w.end());
+        sc.verts(v, 1);
+        sc.draw(abi::PipePrim::kLines, 2);
+        bad = 0;
+        for (uint32_t y = 14; y < 51; ++y)
+            for (uint32_t x = 2; x < 62; ++x) { sc.c(x, y, o); bad += (o[0] > 0) != ((((x - 2) / 2) & 15) < 8); }
+        CHECKM(bad == 0, "wide line stipple mismatches %d", bad);
+        sc.st.rs.line_width = 1;
         sc.st.rs.flags &= ~abi::kPipeRsLineStipple;
+    }
+    // PointCoord of a point large enough for the band-parallel workers
+    {
+        Scene sc(64, 64);
+        sc.shaders(vs_pass(0), fs_custom([](Module& m) {
+            const uint32_t pc = m.input(Sem::kPointCoord), o = m.output(Sem::kColor, 0);
+            m.emit(Op::kMov, odst(o, 0x3), isrc(pc));
+            m.emit(Op::kMov, odst(o, 0xc), msrc(m.imm_f(0, 0, 0, 1)));
+        }));
+        sc.st.rs.point_size = 48;
+        sc.verts({0, 0, 0, 1}, 1);
+        sc.draw(abi::PipePrim::kPoints, 1);
+        int bad = 0;
+        for (uint32_t y = 8; y < 56; ++y)
+            for (uint32_t x = 8; x < 56; ++x) {
+                float o[4];
+                sc.c(x, y, o);
+                const float s = 0.5f + (static_cast<float>(x) + 0.5f - 32.0f) / 48.0f, t = 0.5f + (static_cast<float>(y) + 0.5f - 32.0f) / 48.0f;
+                bad += o[3] != 1 || std::fabs(o[0] - s) > 1e-6f || std::fabs(o[1] - t) > 1e-6f;
+            }
+        CHECKM(bad == 0, "PointCoord of a large point: %d pixels wrong", bad);
     }
     // Polygon stipple: window-anchored rows, bit 31 - x; row 0 at the bottom with the lower-left origin
     {
