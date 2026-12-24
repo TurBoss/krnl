@@ -8,6 +8,7 @@
 #include "core/fixed.h"
 #include "core/shader/fmath.h"
 #include "drivers/common/fixed_util.h"
+#include "core/util/sw_tex.h"
 
 namespace fb::riva::nv3 {
 
@@ -453,6 +454,35 @@ uint32_t nv3_fmt_caps(FbDev*, PipeFmt f) {
     return f == PipeFmt::kZ16Unorm ? c | abi::kFmtCapRender : c;
 }
 
+// FbDev::fixed_exact: the notes of prepare, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool nv3_fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"GL_CLAMP with a linear filter", "linear filter between levels", nullptr};
+    return fixed_exact_by_notes(*self, [&] {
+        Draw dr;
+        bool failed;
+        prepare(dev_of(self), st, dr, failed);
+    }, kKept);
+}
+
+// A texel of a level: squares of the longer side in Morton order, the shorter side's texels repeated
+void square_texel(const pipe::TexelView& v, uint32_t x, uint32_t y, uint32_t, float out[4]) {
+    RivaDev* d = static_cast<RivaDev*>(const_cast<void*>(v.ctx));
+    const uint32_t log2 = fixed::log2_floor(v.width > v.height ? v.width : v.height), side = 1u << (log2 > kTexMinLog2 ? log2 : kTexMinLog2);
+    uint8_t px[2];
+    vram_bytes(d, static_cast<uint32_t>(v.off) + 2 * morton(x * (side / v.width), y * (side / v.height)), px, 2, false);
+    if (!gpu::sw::texel_unpack(v.fmt, px, out)) out[0] = out[1] = out[2] = 0.0f, out[3] = 1.0f;
+}
+
+// FbDev::cpu_tex_view: Morton squares, texel by texel
+bool nv3_cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    TexFmt f;
+    Layout l;
+    if (!t.driver_layout || !tex_fmt(t.fmt, f) || !l.init(t) || level >= l.levels || t.mem.vram + l.bytes > self->vram_bytes) return false;
+    v.off = t.mem.vram + l.off[level], v.width = dim(t.width, level), v.height = dim(t.height, level), v.fmt = t.fmt;
+    v.slice = 2u << 2 * l.log2[level], v.texel = square_texel, v.ctx = dev_of(self);
+    return true;
+}
+
 } // namespace
 
 void nv3_init_pipe(FbDev& b) {
@@ -461,6 +491,7 @@ void nv3_init_pipe(FbDev& b) {
     b.pipe_tex_size = nv3_tex_size, b.pipe_zs_size = nullptr;
     b.pipe_tex_write = nv3_tex_write, b.pipe_tex_read = nv3_tex_read;
     b.pipe_clear = nv3_pipe_clear, b.pipe_blit = nv3_pipe_blit, b.draw_tris = nv3_draw_tris;
+    b.fixed_exact = nv3_fixed_exact, b.cpu_tex_view = nv3_cpu_tex_view;
 }
 
 } // namespace fb::riva::nv3

@@ -44,11 +44,13 @@ void open_nv3() {
     // what the engine has not: bilinear filters of levels it holds stretched (not square, below 4x4), filters between
     // levels, a weighted source over a destination not weighted by its complement, secondary colours, GL_DECAL of textures
     // with alpha
+    // One scene in four leaves secondary colours, blend factors and GL_DECAL to the software draws.
     g_rig.scene = [](P::State& st, P::Fixed& f) {
         using F = abi::PipeBlendFactor;
-        f.frag_flags &= ~abi::kPipeFragColorSum;
+        const bool hw = !one_in(4);
+        if (hw) f.frag_flags &= ~abi::kPipeFragColorSum;
         P::Blend& b = st.blend[0];
-        if ((b.dst_rgb == F::kOne || b.dst_rgb == b.src_rgb) && (b.src_rgb == F::kSrcAlpha || b.src_rgb == F::kOneMinusSrcAlpha)) b.dst_rgb = b.dst_a = F::kZero;
+        if (hw && (b.dst_rgb == F::kOne || b.dst_rgb == b.src_rgb) && (b.src_rgb == F::kSrcAlpha || b.src_rgb == F::kOneMinusSrcAlpha)) b.dst_rgb = b.dst_a = F::kZero;
         P::TexBinding& tb = st.tex[1][0];
         P::Sampler& s = tb.samp;
         if (s.mip == abi::PipeMipFilter::kLinear) s.mip = abi::PipeMipFilter::kNearest;
@@ -58,7 +60,7 @@ void open_nv3() {
         if (linear) tb.tex.max_level = std::min(tb.tex.max_level, top - 2);
         for (abi::PipeWrap& w : s.wrap)
             if (w == abi::PipeWrap::kClamp && linear) w = abi::PipeWrap::kClampToEdge;
-        if (f.unit[0].env.op_rgb == static_cast<uint32_t>(PipeEnvOp::kInterpolate) && tb.tex.fmt != PipeFmt::kB5G6R5Unorm) classic_env(f.unit[0].env, kReplaceEnv, 1);
+        if (hw && f.unit[0].env.op_rgb == static_cast<uint32_t>(PipeEnvOp::kInterpolate) && tb.tex.fmt != PipeFmt::kB5G6R5Unorm) classic_env(f.unit[0].env, kReplaceEnv, 1);
     };
     g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
     g_rig.open = [] { open_card(); };
@@ -162,6 +164,7 @@ void note_nv3(const char* name, const P::Texture* tex, const std::function<void(
     const bool ok = dev()->draw_tris(dev(), *st, tri.b);
     g_rig.finish();
     check(ok && g_notes.size() == 1 && g_notes.count(name) && g_emu3.triangles >= before + 1, "note \"%s\"", name);
+    note_in_software(name, *st, tri);
 }
 
 void test_notes_nv3() {
@@ -185,6 +188,7 @@ void test_notes_nv3() {
     note_nv3("GL_CLAMP with a linear filter", &sq, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClamp, s.tex[1][0].samp.mag = abi::PipeFilter::kLinear; });
     note_nv3("linear filter between levels", &sq, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.mip = abi::PipeMipFilter::kLinear; });
     note_nv3("linear filter of a texture that is not square", &tall, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.mag = s.tex[1][0].samp.min = abi::PipeFilter::kLinear; });
+    printf("notes: %u states drawn in software\n", g_note_software);
 }
 
 // --- the probe of tools/nv03-3dtest: a 64x64 X1R5G5B5 target cleared blue, the D3D state of the vendor, records ---

@@ -98,7 +98,7 @@ void open_card() {
     g_rig.tiled_color = g_chipset >= 0x10 && !getenv("RIVA_LINEAR");
     g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm}, g_rig.persp_mip = true, g_rig.second_at = 12 << 20;
     g_rig.lod_clamps = g_rig.lod_bias = true, g_rig.bias_below = g_rig.bias_above = 8;
-    g_rig.mixed_clamps = true, g_rig.stipple4 = false, g_rig.one_env_color = true;
+    g_rig.mixed_clamps = true, g_rig.stipple4 = false; // a constant colour of each unit in software
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv | 1u << kAddEnv;
     g_rig.depth_for = [](PipeFmt c) { return P::fmt_info(c).bytes == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm; };
     // Filtered texels and the first stage's result are rounded to 8 bits: an alpha half a step off each time, so the
@@ -226,6 +226,7 @@ void test_notes() {
         run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_a = abi::PipeBlendEq::kMax; });
         run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kBump); });
         run("depth buffer of another size than the colour pixels", false, [](P::State& s, P::Fixed&) { s.zs = window(PipeFmt::kZ16Unorm, kDepthAt), s.ds.depth_test = true; });
+        printf("notes: %u states drawn in software\n", g_note_software);
         return;
     }
     run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].src_rgb = s.blend[0].src_a = abi::PipeBlendFactor::kConstColor; });
@@ -241,6 +242,7 @@ void test_notes() {
         classic_env(f.unit[0].env, kBlendEnv, 3), classic_env(f.unit[1].env, kBlendEnv, 3);
         f.unit[0].env.constant[0] = 0, f.unit[1].env.constant[0] = 1;
     });
+    printf("notes: %u states drawn in software\n", g_note_software);
 }
 
 // Many small fills: the push buffer wraps around many times, each fill lands

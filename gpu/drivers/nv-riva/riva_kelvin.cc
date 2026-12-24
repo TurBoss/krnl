@@ -275,10 +275,10 @@ bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
     return true;
 }
 
-bool target(RivaDev* d, const pipe::Surface& cs, const pipe::State& st, bool want_z, Ctx& c) {
+bool target(RivaDev* d, const pipe::Surface& cs, const pipe::State& st, bool want_z, Ctx& c, bool touch = true) {
     const FbDev* dev = &d->base;
     const uint32_t cfmt = rt_code(cs.fmt);
-    if (!cfmt || !place_of(d, cs, c.color) || cs.width > kMaxCoord || cs.height > kMaxCoord)
+    if (!cfmt || !place_of(d, cs, c.color, touch) || cs.width > kMaxCoord || cs.height > kMaxCoord)
         return pipe_decline(*dev, "riva kelvin: colour target", static_cast<uint32_t>(cs.fmt));
     const uint32_t cpp = pipe::fmt_info(cs.fmt).bytes;
     const PipeFmt zf = cpp == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
@@ -288,7 +288,7 @@ bool target(RivaDev* d, const pipe::Surface& cs, const pipe::State& st, bool wan
     if (want_z) {
         if (st.zs.fmt != zf) {
             note(dev, "depth buffer of another size than the colour pixels");
-        } else if (!place_of(d, st.zs, c.zeta) || c.zeta.swz != c.color.swz || st.zs.width < cs.width || st.zs.height < cs.height ||
+        } else if (!place_of(d, st.zs, c.zeta, touch) || c.zeta.swz != c.color.swz || st.zs.width < cs.width || st.zs.height < cs.height ||
                    (c.zeta.swz && (c.zeta.log2w != c.color.log2w || c.zeta.log2h != c.color.log2h))) {
             return pipe_decline(*dev, "riva kelvin: depth target");
         } else if (d->hierz_off && (cs.width > kv::kHierzMaxW || cs.height > kv::kHierzMaxH)) {
@@ -309,14 +309,15 @@ bool target(RivaDev* d, const pipe::Surface& cs, const pipe::State& st, bool wan
     return true;
 }
 
-bool build(RivaDev* d, const pipe::State& st, Ctx& c) {
+// touch false: the query of fixed_exact, no tile regions are taken
+bool build(RivaDev* d, const pipe::State& st, Ctx& c, bool touch = true) {
     const FbDev* dev = &d->base;
     c = {};
     if (!st.ncolor || !st.color[0].valid()) return pipe_decline(*dev, "riva kelvin: no colour target");
     const pipe::Surface& cs = st.color[0];
     const pipe::Fixed& f = *st.ff;
     const bool want_z = st.zs.valid() && (st.ds.depth_test || st.ds.stencil);
-    if (!target(d, cs, st, want_z, c)) return false;
+    if (!target(d, cs, st, want_z, c, touch)) return false;
     const bool zs = want_z && st.zs.fmt == (pipe::fmt_info(cs.fmt).bytes == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm);
 
     // Alpha test, blending, depth and stencil in GL terms
@@ -547,6 +548,14 @@ void kelvin_pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.fixed_flags = abi::kPipeFixedColorMask | abi::kPipeFixedCrossbar | abi::kPipeFixedLogicOp | abi::kPipeFixedPolyStipple;
 }
 
+// FbDev::fixed_exact: the notes of build (docs/gpu-3d-interface.md)
+bool kelvin_fixed_exact(FbDev* self, const pipe::State& st) {
+    return fixed_exact_by_notes(*self, [&] {
+        Ctx c;
+        build(dev_of(self), st, c, false);
+    });
+}
+
 } // namespace
 } // namespace kelvin
 
@@ -683,7 +692,7 @@ void kelvin_channel(RivaDev* d) {
 
 void kelvin_pipe(FbDev& b) {
     b.pipe_caps = kelvin::kelvin_pipe_caps;
-    b.pipe_clear = kelvin::kelvin_pipe_clear, b.draw_tris = kelvin::kelvin_draw_tris;
+    b.pipe_clear = kelvin::kelvin_pipe_clear, b.draw_tris = kelvin::kelvin_draw_tris, b.fixed_exact = kelvin::kelvin_fixed_exact;
 }
 
 } // namespace fb::riva

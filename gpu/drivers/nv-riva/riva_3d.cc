@@ -8,6 +8,7 @@
 #include "core/fixed.h"
 #include "core/shader/fmath.h"
 #include "drivers/common/fixed_util.h"
+#include "core/util/sw_tex.h"
 
 namespace fb::riva {
 
@@ -184,13 +185,14 @@ bool texture(RivaDev* d, Ctx& c, uint32_t unit, const pipe::TexBinding& tb) {
     return true;
 }
 
-bool build(RivaDev* d, const pipe::State& st, Ctx& c) {
+// touch false: the query of fixed_exact, no tile regions are taken
+bool build(RivaDev* d, const pipe::State& st, Ctx& c, bool touch = true) {
     const FbDev* dev = &d->base;
     c = {};
     if (!st.ncolor || !st.color[0].valid()) return pipe_decline(*dev, "riva: no colour target");
     const pipe::Surface& cs = st.color[0];
     const uint32_t cfmt = target_format(cs.fmt);
-    if (!cfmt || !place_of(d, cs, c.color) || cs.width > kMaxCoord || cs.height > kMaxCoord) return pipe_decline(*dev, "riva: colour target", static_cast<uint32_t>(cs.fmt));
+    if (!cfmt || !place_of(d, cs, c.color, touch) || cs.width > kMaxCoord || cs.height > kMaxCoord) return pipe_decline(*dev, "riva: colour target", static_cast<uint32_t>(cs.fmt));
     const pipe::Fixed& f = *st.ff;
     const uint32_t cpp = pipe::fmt_info(cs.fmt).bytes;
 
@@ -202,7 +204,7 @@ bool build(RivaDev* d, const pipe::State& st, Ctx& c) {
     if (want_z || want_s) {
         if (st.zs.fmt != zf) {
             note(dev, "depth buffer of another size than the colour pixels");
-        } else if (!place_of(d, st.zs, c.zeta) || c.zeta.swz != c.color.swz || st.zs.width < cs.width || st.zs.height < cs.height ||
+        } else if (!place_of(d, st.zs, c.zeta, touch) || c.zeta.swz != c.color.swz || st.zs.width < cs.width || st.zs.height < cs.height ||
                    (c.zeta.swz && (c.zeta.log2w != c.color.log2w || c.zeta.log2h != c.color.log2h))) {
             return pipe_decline(*dev, "riva: depth target");
         } else {
@@ -535,6 +537,32 @@ uint32_t riva_pipe_fmt_caps(FbDev*, PipeFmt f) {
     return is_depth(f) ? c | abi::kFmtCapRender : c;
 }
 
+// FbDev::fixed_exact: the notes of build, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool riva_fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"GL_CLAMP with a linear filter", nullptr};
+    return fixed_exact_by_notes(*self, [&] {
+        Ctx c;
+        build(dev_of(self), st, c, false);
+    }, kKept);
+}
+
+// A texel of a swizzled level through the aperture
+void swizzled_texel(const pipe::TexelView& v, uint32_t x, uint32_t y, uint32_t, float out[4]) {
+    const uint32_t cpp = pipe::fmt_info(v.fmt).bytes;
+    uint8_t px[4];
+    vram_bytes(static_cast<RivaDev*>(const_cast<void*>(v.ctx)), static_cast<uint32_t>(v.off + uint64_t{swizzle(v.width, v.height, x, y)} * cpp), px, cpp, false);
+    if (!gpu::sw::texel_unpack(v.fmt, px, out)) out[0] = out[1] = out[2] = 0.0f, out[3] = 1.0f;
+}
+
+// FbDev::cpu_tex_view of the NV04 to NV2x: swizzled levels, texel by texel; depth stays with pipe_tex_read
+bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    Layout l;
+    if (!t.driver_layout || t.pitch || is_depth(t.fmt) || !l.init(t.fmt, t.width, t.height, t.levels) || level >= t.levels) return false;
+    v.off = t.mem.vram + l.off[level], v.width = t.width >> level ? t.width >> level : 1u, v.height = t.height >> level ? t.height >> level : 1u, v.fmt = t.fmt;
+    v.slice = l.off[level + 1] - l.off[level], v.texel = swizzled_texel, v.ctx = dev_of(self);
+    return v.off + v.slice <= self->vram_bytes;
+}
+
 } // namespace
 
 void init_pipe(FbDev& b) {
@@ -543,6 +571,7 @@ void init_pipe(FbDev& b) {
     b.pipe_tex_size = riva_pipe_tex_size, b.pipe_zs_size = riva_pipe_zs_size;
     b.pipe_tex_write = riva_pipe_tex_write, b.pipe_tex_read = riva_pipe_tex_read;
     b.pipe_clear = riva_pipe_clear, b.pipe_blit = riva_pipe_blit, b.draw_tris = riva_draw_tris;
+    b.fixed_exact = riva_fixed_exact, b.cpu_tex_view = cpu_tex_view;
 }
 
 } // namespace fb::riva
