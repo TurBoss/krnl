@@ -52,8 +52,8 @@ struct Memory {
 struct Quad {
     static constexpr uint32_t kLanes = 4;
     uint32_t temp[256][kLanes]{};
-    uint32_t vtxin[256][kLanes]{};
-    uint32_t shared[512]{};
+    uint32_t vtxin[2048][kLanes]{}; // operand indices are 11 bits
+    uint32_t shared[2048]{};
     uint32_t coeff[256]{};    // iterator coefficients A, B, C per component, 4 apart
     uint32_t pixout[4][kLanes]{};
     float x[kLanes]{}, y[kLanes]{}; // sample positions the iterators evaluate at
@@ -137,13 +137,13 @@ private:
             if (r.num >= 256u) return fail("temp out of range");
             return v = q_.temp[r.num][lane], true;
         case 2:
-            if (r.num >= 256u) return fail("vertex input out of range");
+            if (r.num >= 2048u) return fail("vertex input out of range");
             return v = q_.vtxin[r.num][lane], true;
         case 3:
             if (r.num >= 256u) return fail("coefficient out of range");
             return v = q_.coeff[r.num], true;
         case 4:
-            if (r.num >= 512u) return fail("shared out of range");
+            if (r.num >= 2048u) return fail("shared out of range");
             return v = q_.shared[r.num], true;
         default: return fail("read of bank " + std::to_string(r.bank));
         }

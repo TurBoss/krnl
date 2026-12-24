@@ -836,8 +836,17 @@ time (host tool outside the tree):
   driver never emits, 50 in the decoding of register index bits 8-10 and
   bank bit 2 (the compilers use temps below 256), the rest in forms the
   compilers do not emit (source modifiers of the extended ALU forms,
-  `madd64`, unused conversion formats, burst lengths). A form test of the
-  model with operands over the whole register range is open.
+  `madd64`, unused conversion formats, burst lengths).
+- `test/form_test.sh` runs the integer and move groups of the encoders
+  (`mbyp`, `imadd32`, logical, shift, `min`/`max`, `bcsel`) with sources
+  over the whole register range (vertex inputs and shared registers up
+  to 2047, coefficients) on the model against the host's results; the
+  model's register files hold 2048 vertex inputs and shared registers.
+  Operand decoding (`rd` to `dsts`), every third literal mutant: 168
+  compiling, `isa_test` alone kills 103 (61.3 %), with the form test 127
+  (75.6 %). The survivors are mostly in the destination forms (two
+  destinations, index bits 8-10 of destinations: the compilers write
+  temps below 256 only) and range limits no test reaches.
 
 Interpretations the model makes (not checked on hardware):
 
@@ -861,7 +870,18 @@ ISPA words select the punch through pass type (`ppp.xml:115-123,252`,
 **Code size:** fragment, vertex and compute programs are limited to 4 KiB
 by the USC buffer layout (fragment code at `+0x1000` of the 2 page USC
 buffer, `cdm.cc`); larger programs are refused ("fragment code too
-large").
+large"). A larger upload is the way out, not splitting: the USC buffer
+at `kUscCapVa` (`+0x18000` of the USC heap) has room for 8 pages up to
+`kUscCsVa` (`+0x20000`), so the fragment program could take 28 KiB with
+`alloc_dma(..., 8, ...)`, 8 PTEs in `map_region` and the flush of all
+pages; the DOUTU address of the pixel kick stays `+0x1000`. Splitting a
+program needs a second USC task with the state in registers that
+survive it, which the PDS pixel kick cannot express. `FragProgram::code`
+then has to become a `gpu::Vec` (the fragment cache keeps 32 programs;
+fixed 28 KiB arrays would be 896 KiB); `FragProgram` is copied by value
+in the tests and the blit path, so this is its own change. Branch
+offsets of the control flow encoders are byte offsets and reach
+across 28 KiB. Not done yet.
 
 ### Converted primitives
 
