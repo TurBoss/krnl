@@ -1194,7 +1194,7 @@ int32_t vm_map_shm(Task* t, VmObject& vm, const abi::VmMapReq& req) {
     if (req.gpa >= max_gpa) return abi::kErrInval;
     if (req.flags & abi::kVmMapNone) {
         const uint64_t pages = req.size / 4096u + ((req.size & 0xFFFu) != 0);
-        if (req.size > UINT32_MAX || pages > (max_gpa - req.gpa) / 4096u) return abi::kErrInval;
+        if (pages > (max_gpa - req.gpa) / 4096u) return abi::kErrInval;
         if (!vm.lazy.reserve(vm.lazy.size() + 1u)) return abi::kErrNoMem;
         const bool ok = g_hal->vm_map(*vm.hal, req.gpa, 0, static_cast<size_t>(pages), false);
         if (ok) (void)vm_cut_lazy(vm, req.gpa, pages);

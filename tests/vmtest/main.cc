@@ -32,6 +32,28 @@ inline bool run_guest(abi::IoRing&, int32_t, uint8_t*, uint32_t) { return false;
 
 } // namespace
 
+// Memory of a guest that 32 bits do not count: pages come with their use, so the object costs two of them.
+// Only x86-64 gives a process the address space for it.
+#if defined(__x86_64__)
+bool big_memory(abi::IoRing& ring) {
+    constexpr size_t kBytes = size_t{5} << 30, kHigh = (size_t{4} << 30) + 4096;
+    const int32_t id = usr::shm_create(ring, kBytes, abi::kShmLazy);
+    uint64_t mapped = 0;
+    auto* const p = id > 0 ? reinterpret_cast<volatile uint8_t*>(usr::shm_map(ring, static_cast<uint32_t>(id), kBytes, 0, &mapped)) : nullptr;
+    bool ok = p && mapped == kBytes;
+    if (ok) {
+        p[0] = 0x5A;
+        p[kHigh] = 0xA5;
+        ok = p[0] == 0x5A && p[kHigh] == 0xA5 && p[kHigh - 4096] == 0;
+    }
+    if (id > 0) (void)usr::shm_unmap(ring, static_cast<uint32_t>(id));
+    printf("[vmtest] memory of 5 GiB: id=%d mapped=%llu %s\n", id, static_cast<unsigned long long>(mapped), ok ? "OK" : "FAIL");
+    return ok;
+}
+#else
+bool big_memory(abi::IoRing&) { return true; }
+#endif
+
 extern "C" int main(int /*argc*/, char** /*argv*/) {
     abi::IoRing ring{};
     usr::ring_init(ring);
@@ -79,9 +101,10 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
         return 1;
     }
 
-    const bool ok = run_guest(ring, vm_fd, guest_mem, static_cast<uint32_t>(shm_id));
+    bool ok = run_guest(ring, vm_fd, guest_mem, static_cast<uint32_t>(shm_id));
     (void)usr::shm_unmap(ring, static_cast<uint32_t>(shm_id));
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(vm_fd), 0, 0, 0, 302));
+    ok = big_memory(ring) && ok;
     printf("[vmtest] %s %s\n", backend, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

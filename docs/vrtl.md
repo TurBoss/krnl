@@ -18,7 +18,8 @@ vrtl -m 128 --kernel krnl.bzImage --disk root.img --append root=/dev/blk0
 ```
 
 `--smp` gives a kernel several CPUs, each on a thread of the host.
-`--memory` is limited to 4 GiB less a page: the kernel's shared memory objects have a length of 32 bits.
+`--memory` is what `vrtl` can map: a process of the RISC-V and AArch64 kernels has 1 GiB of address space, so a guest
+there has less; the PC has up to 3072 MiB, below its PCI memory.
 `--disk` takes an image or a block device of the host, with `,ro` read-only.
 `--share` and `--9p` give the guest a directory of the host, `--net` connects it to the host's network, see below.
 

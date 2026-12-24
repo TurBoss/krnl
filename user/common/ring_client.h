@@ -136,12 +136,20 @@ inline void still_working(abi::IoRing& ring) {
     ring_call(ring, s);
 }
 
+// A new SHM object of any size the address space holds; returns its id, or an error (<= 0)
+inline int32_t shm_create(abi::IoRing& ring, size_t bytes, uint32_t flags = 0) {
+    abi::Sqe sqe = make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, flags, 199);
+    abi::set_shm_bytes(sqe, bytes);
+    return ring_call(ring, sqe);
+}
+
 // Maps SHM object id at a kernel-chosen VA (len 0 = whole object); returns the VA or 0.
 // bytes_out receives the mapped length: len capped to the object size.
-inline uintptr_t shm_map(abi::IoRing& ring, uint32_t id, uint32_t len = 0, uint32_t flags = 0,
+inline uintptr_t shm_map(abi::IoRing& ring, uint32_t id, size_t len = 0, uint32_t flags = 0,
                          uint64_t* bytes_out = nullptr) {
     uint64_t va = 0;
-    abi::Sqe sqe = make_sqe(abi::OpCode::kShmMap, id, 0, len, flags, 200);
+    abi::Sqe sqe = make_sqe(abi::OpCode::kShmMap, id, 0, 0, flags, 200);
+    abi::set_shm_bytes(sqe, len);
     sqe.aux[0] = reinterpret_cast<uintptr_t>(&va);
     sqe.aux[1] = reinterpret_cast<uintptr_t>(bytes_out);
     return ring_call(ring, sqe) == 0 ? static_cast<uintptr_t>(va) : 0;

@@ -1187,9 +1187,8 @@ void release_pending_path_shm(Task* t) {
 int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
     const uint32_t page_sz = g_boot->page_size;
     const uint32_t page_shift = static_cast<uint32_t>(__builtin_ctz(page_sz));
-    const uint64_t npages64 = (sqe.len > page_sz)
-        ? ((static_cast<uint64_t>(sqe.len) + page_sz - 1ULL) >> page_shift)
-        : 1ULL;
+    const uint64_t bytes = abi::shm_bytes(sqe);
+    const uint64_t npages64 = bytes > page_sz ? (bytes >> page_shift) + ((bytes & (page_sz - 1u)) != 0) : 1u;
     const bool dma = (sqe.op_flags & abi::kShmDma) != 0, pages = (sqe.op_flags & abi::kShmDmaPages) != 0;
     if (dma && (pages || npages64 > abi::kDmaAllocMaxPages || sqe.aux[0] == 0)) return abi::kErrInval;
     const uint64_t group = (sqe.op_flags & abi::kShmDmaGroup) ? sqe.aux[1] : 1u;
@@ -1263,13 +1262,9 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
     }
     const uint32_t page_sz = g_boot->page_size;
     size_t map_pages = total_pages;
-    if (sqe.len > 0) {
-        if (sqe.len > total_pages * page_sz) {
-            map_pages = total_pages;
-        } else {
-            const size_t req_pages = (sqe.len + page_sz - 1u) / page_sz;
-            if (req_pages < map_pages) map_pages = req_pages;
-        }
+    if (const uint64_t bytes = abi::shm_bytes(sqe); bytes > 0) {
+        const uint64_t req_pages = bytes / page_sz + (bytes % page_sz != 0);
+        if (req_pages < map_pages) map_pages = static_cast<size_t>(req_pages);
     }
     const bool guard = (sqe.op_flags & abi::kMapGuard) != 0;
     hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
