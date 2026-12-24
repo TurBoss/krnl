@@ -3,6 +3,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 .set USER_VIRT_SHIFT, 30           /* kUserVirtSize in hal.cc */
+.set DIRECT_MAP_SHIFT, 43          /* kDirectBase = -1 << 43 in hal.cc */
 
 .section .text.traptable, "ax"
 .balign 32768
@@ -331,6 +332,15 @@ hal_immu_miss:
     rdpr    %tstate, %g4
     andcc   %g4, 0x400, %g0         /* TSTATE.PSTATE.PRIV (bit 10) */
     bz      %xcc, .Limmu_fault
+    /* Only the kernel image runs at its identity address */
+    sethi   %hi(_kernel_start), %g5
+    or      %g5, %lo(_kernel_start), %g5
+    cmp     %g3, %g5
+    blu,pn  %xcc, .Limmu_fault
+    sethi   %hi(_kernel_end), %g5
+    or      %g5, %lo(_kernel_end), %g5
+    cmp     %g3, %g5
+    bgeu,pn %xcc, .Limmu_fault
     nop
     /* Kernel identity map: V(63) | PA | CV(5) | CP(4) | P(2) | W(1) | G(0) = 0x8000000000000037 */
     mov     1, %g4
@@ -383,7 +393,32 @@ hal_dmmu_miss:
     rdpr    %tstate, %g4
     andcc   %g4, 0x400, %g0         /* TSTATE.PSTATE.PRIV (bit 10) */
     bz      %xcc, .Ldmmu_fault
+    mov     -1, %g5
+    sllx    %g5, DIRECT_MAP_SHIFT, %g5
+    cmp     %g3, %g5
+    blu,pn  %xcc, 2f
     nop
+    /* RAM at kDirectBase + PA up to g_direct_end, I/O space never */
+    sub     %g3, %g5, %g3
+    sethi   %hi(g_direct_end), %g7
+    or      %g7, %lo(g_direct_end), %g7
+    ldxa    [%g7] 0x14, %g7
+    cmp     %g3, %g7
+    bgeu,pn %xcc, .Ldmmu_fault
+    nop
+    ba,pt   %xcc, 3f
+    nop
+2:  /* The kernel image at its identity address */
+    sethi   %hi(_kernel_start), %g5
+    or      %g5, %lo(_kernel_start), %g5
+    cmp     %g3, %g5
+    blu,pn  %xcc, .Ldmmu_fault
+    sethi   %hi(_kernel_end), %g5
+    or      %g5, %lo(_kernel_end), %g5
+    cmp     %g3, %g5
+    bgeu,pn %xcc, .Ldmmu_fault
+    nop
+3:
     mov     1, %g4
     sllx    %g4, 63, %g4
     or      %g3, %g4, %g4
@@ -525,7 +560,11 @@ hal_trap_common:
     wrpr    %g0, 0, %canrestore
     wrpr    %g0, 0, %otherwin
     wrpr    %g0, 6, %cleanwin
-    wrpr    %g0, 1, %wstate         /* user mode uses WSTATE.NORMAL=1 (ASI_AIUP spill/fill) */
+    /* WSTATE.NORMAL=1 (ASI_AIUP spill/fill) for user mode, 0 when a kernel fault resumes */
+    srlx    %g6, 10, %g3
+    and     %g3, 1, %g3
+    xor     %g3, 1, %g3
+    wrpr    %g3, 0, %wstate
 
     ldx     [%g1 + 64],  %o0
     ldx     [%g1 + 72],  %o1
@@ -585,3 +624,17 @@ hal_enter_user_mode_asm:
     clr     %o5
     clr     %o7
     retry
+
+.section .text
+/* uint64_t hal_probe_load(uint64_t va): 1 after a load from va; a DTLB fault there resumes at hal_probe_fail (hal.cc) */
+.global hal_probe_load
+.global hal_probe_insn
+.global hal_probe_fail
+hal_probe_load:
+hal_probe_insn:
+    ldx     [%o0], %g0
+    retl
+    mov     1, %o0
+hal_probe_fail:
+    retl
+    mov     0, %o0

@@ -12,7 +12,7 @@ PHDRS
 
 SECTIONS
 {
-    /* QEMU sun4u OpenBIOS loads ELF64 kernels at physical 0x00400000 (4 MiB). */
+    /* QEMU sun4u loads the ELF at its physical address; OpenBIOS maps it at VA 0x40000000 + 0x4000 too. */
     . = 0x00400000;
     _kernel_start = .;
 
@@ -50,7 +50,12 @@ SECTIONS
 
     . = ALIGN(8192);
     _kernel_end = .;
-    ASSERT(_kernel_end <= 0x02000000, "Kernel image exceeds 32 MiB region")
+    /* start.S locks a 4 MiB ITLB and DTLB entry per 4 MiB of image. Of the 64 entries of each UltraSPARC IIi TLB,
+       OpenBIOS keeps up to 8 locked (5 seen) and 16 stay for the 8 KiB working set (kMinUnlocked in hal.cc). */
+    ASSERT((ALIGN(_kernel_end, 0x400000) - _kernel_start) / 0x400000 <= 64 - 8 - 16,
+           "Kernel image needs more locked 4 MiB TLB entries than the UltraSPARC IIi has")
+    /* The image runs at its identity address, below the user window (kUserVirtBase in hal.cc). */
+    ASSERT(_kernel_end <= 0x10000000, "Kernel image reaches the user window at 0x10000000")
 
     /DISCARD/ : {
         *(.eh_frame)

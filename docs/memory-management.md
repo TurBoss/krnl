@@ -234,6 +234,26 @@ machine: the DMA engine INTL9C60 of its I2C controllers has `_STA` 0xF and is no
 
 GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
 
+### Memory of the Open Firmware (sparc64 sun4u)
+
+`hal/sparc64/sun4u/hal.cc` takes RAM from the `available` property of `/memory` in the flattened tree
+(`hal::fdt::discover_available_memory`), without physical page 0, the kernel image and the tree. The kernel reaches
+all RAM at `kDirectBase` (0xfffff80000000000, above the VA hole) + PA: the DTLB miss handler in `trap.S` maps it, so
+RAM above 256 MiB no longer collides with the user window at 0x10000000. Facts from QEMU 11.1.4 and its OpenBIOS:
+
+- QEMU loads the kernel ELF at its physical address, at most up to the end of RAM (`hw/sparc64/sun4u.c:172`
+  `load_elf`); OpenBIOS maps it at VA 0x40000000 too (`roms/openbios/arch/sparc64/openbios.c:568`), but does not claim
+  it: `OFMEM_FILL_RANGE` is off (`libopenbios/ofmem_common.c:28`), so `available` includes the image.
+- OpenBIOS runs from ROM and keeps its data and heap at the top of RAM (`arch/sparc64/entry.S:135-160`), claimed, so
+  outside `available` (1.5 MiB with 128 MiB, the tree included).
+- Client `claim` with an alignment takes memory from the top of RAM, mapped at VA = PA
+  (`libopenbios/ofmem_common.c:634-638`). The tree goes there, in a buffer doubled until it fits, as on ppc32 mac99.
+  A range released or mapped over is demapped page by page, which also drops locked 4 MiB entries over it
+  (`ofmem_common.c:713`, `target/sparc/ldst_helper.c:186`): nothing is claimed next to the kernel.
+- Each TLB of the UltraSPARC IIi has 64 entries (`target/sparc/cpu.h:498`); the lock bit keeps an entry from
+  replacement, except entry 63 when all are locked (`target/sparc/ldst_helper.c:231-299`). OpenBIOS leaves 2 ITLB and
+  5 DTLB entries locked; `start.S` locks one 4 MiB entry per 4 MiB of kernel image in both.
+
 ## Remaining limits
 
 | Limit | Where | Effect |
@@ -249,6 +269,7 @@ GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
 | `mprotect()` in libc is a no-op | `user/libc/libc.cc` | |
 | kernel device mappings (`map_mmio`) on i386: 12 MiB | `hal/x86/pc-bios/hal.cc` | they grow into free kernel PDEs, but the 3G/1G layout leaves only one beside the two boot PDEs: the direct map runs to PDE 1017. Ending the direct map at the top of RAM lifts this |
 | libc heap (`grow_heap`) maps eagerly and never unmaps | `user/libc/libc.cc` | |
+| sparc64 kernel image: 40 locked 4 MiB TLB entries (160 MiB from 0x400000) | `hal/sparc64/sun4u/linker.ld` | 64 entries, up to 8 for OpenBIOS, 16 kept unlocked; the link fails beyond. The embedded programs in `.rodata` count, but need no locked entry |
 
 ## Target design
 

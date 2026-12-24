@@ -99,6 +99,30 @@ inline bool discover_memory(const FdtView& fdt, uint64_t reserved_end, OnRegion&
     return found;
 }
 
+// Open Firmware: the "available" ranges of each /memory node (IEEE 1275 3.7.6), its reg without one.
+template <typename OnRegion>
+inline bool discover_available_memory(const FdtView& fdt, OnRegion&& on_region) {
+    bool found = false;
+    fdt.walk([&](const Node& n) {
+        if (!n.is_okay() || !n.device_type || !detail::str_eq(n.device_type, "memory")) return;
+        uint32_t len = 0;
+        const uint8_t* avail = n.prop("available", &len);
+        const uint32_t ac = n.parent_addr_cells, sc = n.parent_size_cells;
+        if (!avail || ac == 0 || ac > 2 || sc == 0 || sc > 2) {
+            for (size_t i = 0; i < n.reg_count(); ++i) {
+                uint64_t base = 0, size = 0;
+                if (n.get_reg_phys(i, base, size) && size) on_region(base, size), found = true;
+            }
+            return;
+        }
+        for (const uint8_t* p = avail; p + (ac + sc) * 4u <= avail + len; p += (ac + sc) * 4u) {
+            const uint64_t size = detail::read_cells(p + ac * 4u, sc);
+            if (size) on_region(n.translate_addr(detail::read_cells(p, ac)), size), found = true;
+        }
+    });
+    return found;
+}
+
 inline UartKind classify_uart(const Node& n) {
     if (n.has_compatible("arm,pl011") || n.has_compatible("arm,primecell")) {
         if (n.has_compatible("arm,pl011")) return UartKind::kPl011;
