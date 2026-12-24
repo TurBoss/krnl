@@ -260,7 +260,7 @@ void test_pll() {
     check(!bad && worst <= 100, "RGB640 PLL: %u settings outside the ranges, largest error %u/10000", bad, worst);
 }
 
-// Local buffer sizes from the EDO bank setup (Linux glint_probe_lb)
+// Local buffer sizes from the EDO bank setup (Linux glint_probe_lb, bank sizes in pixels of 500TX HRM 3.2.2)
 void test_lb_size() {
     open_card(2);
     g_where = "local buffer size";
@@ -268,7 +268,8 @@ void test_lb_size() {
         uint32_t ctl, edo;
         uint64_t bytes;
     };
-    static constexpr Case kCases[] = {{0, 0, 0}, {0, 1 | 1u << 1, 256u << 10}, {1, 1 | 3u << 1, 2u << 20}, {1, 1 | 6u << 1, 16u << 20}, {0, 3u << 1, 0}};
+    // bank sizes of 256K pixels << (n - 1), one LB pixel 8 bytes of the GPU-only memory
+    static constexpr Case kCases[] = {{0, 0, 0}, {0, 1 | 1u << 1, 2u << 20}, {1, 1 | 3u << 1, 16u << 20}, {1, 1 | 6u << 1, 128u << 20}, {0, 3u << 1, 0}};
     for (const Case& c : kCases)
         for (uint32_t n = 0; n < 2; ++n) {
             g_emu.mx[n].ctl[GL::kLbMemoryCtl / 4] = c.ctl, g_emu.mx[n].ctl[GL::kLbMemoryEdo / 4] = c.edo;

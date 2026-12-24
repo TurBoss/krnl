@@ -162,8 +162,8 @@ void claim_irq(GlDev* d) {
     glint::w32(d->mmio, kGDelayTimer, kDelayTimer);
 }
 
-// Local buffer of MX n from its EDO bank setup (Linux glint_probe_lb); a 500TX or 300SX from its strapped visible
-// region in pixels of 64 or 32 bit bypass steps
+// Local buffer of MX n from its EDO bank setup (Linux glint_probe_lb), the bank size in LB pixels (500TX HRM 3.2.2);
+// a 500TX or 300SX from its strapped visible region in pixels of 64 or 32 bit bypass steps
 uint64_t lb_bytes(const GlDev* d, uint32_t n) {
     if (!gamma(d)) {
         const uint32_t ctl = mx_rd(d, n, kLbMemoryCtl), vis = ctl >> kLbVisibleShift & 7;
@@ -172,7 +172,7 @@ uint64_t lb_bytes(const GlDev* d, uint32_t n) {
     }
     const uint32_t ctl = mx_rd(d, n, kLbMemoryCtl), edo = mx_rd(d, n, kLbMemoryEdo), bank = (edo & kLbEdoBankMask) >> kLbEdoBankShift;
     if (!(edo & kLbEdoEnabled) || !bank) return 0;
-    return (uint64_t{256} << 10 << (bank - 1)) * (ctl & kLbTwoBanks ? 2 : 1);
+    return (uint64_t{256} << 10 << (bank - 1)) * kLbPixelBytes * (ctl & kLbTwoBanks ? 2 : 1);
 }
 
 // The local buffer all rasterizers have, and whether it is wide enough for 24-bit depth with stencil
