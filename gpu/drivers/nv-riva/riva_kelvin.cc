@@ -131,17 +131,17 @@ struct Ctx {
     bool fog_on = false, none = false;
 };
 
-// --- register combiners: the texture environments as nouveau_vieux sets them up, one stage per unit ---
+// --- register combiners: the texture environments as nouveau_vieux sets them up, one stage per unit, two for DOT3_RGBA with its own alpha scale ---
 
 struct Combiner {
-    uint32_t stage;
+    uint32_t unit;
     bool ok = true;
     uint32_t source(uint32_t src) {
         switch (static_cast<PipeEnvSrc>(src)) {
-        case PipeEnvSrc::kTexture: return kv::kRcTexture0 + stage;
+        case PipeEnvSrc::kTexture: return kv::kRcTexture0 + unit;
         case PipeEnvSrc::kConstant: return kv::kRcConst0;
         case PipeEnvSrc::kPrimary: return kv::kRcPrimary;
-        case PipeEnvSrc::kPrevious: return stage ? kv::kRcSpare0 : kv::kRcPrimary;
+        case PipeEnvSrc::kPrevious: return unit ? kv::kRcSpare0 : kv::kRcPrimary;
         default:
             if (src >= static_cast<uint32_t>(PipeEnvSrc::kTexture0) && src < static_cast<uint32_t>(PipeEnvSrc::kTexture0) + kv::kUnits)
                 return kv::kRcTexture0 + src - static_cast<uint32_t>(PipeEnvSrc::kTexture0);
@@ -192,30 +192,43 @@ struct Combiner {
 
 void combiners(const FbDev* dev, const pipe::Fixed& f, uint32_t units, bool sum, Ctx& c) {
     const uint32_t n = units ? 32u - static_cast<uint32_t>(__builtin_clz(units)) : 1u;
-    for (uint32_t s = 0; s < n; ++s) {
-        if (!(units >> s & 1u)) { // previous to spare0
-            const uint32_t prev = s ? kv::kRcSpare0 : kv::kRcPrimary;
+    uint32_t s = 0; // stage
+    for (uint32_t u = 0; u < n; ++u, ++s) {
+        if (!(units >> u & 1u)) { // previous to spare0
+            const uint32_t prev = u ? kv::kRcSpare0 : kv::kRcPrimary;
             c.rc_in_rgb[s] = prev << kv::kRcShiftA | Combiner::one(false) << kv::kRcShiftB;
             c.rc_in_a[s] = (prev | kv::kRcAlpha) << kv::kRcShiftA | Combiner::one(false) << kv::kRcShiftB;
             c.rc_out_rgb[s] = c.rc_out_a[s] = kv::kRcSpare0 << kv::kRcOutAbShift;
             continue;
         }
-        const abi::PipeTexEnv& e = f.unit[s].env;
-        Combiner cb{s};
-        cb.build(e.op_rgb, e.src_rgb, e.operand_rgb, e.shift_rgb, false, c.rc_in_rgb[s], c.rc_out_rgb[s]);
-        if (static_cast<PipeEnvOp>(e.op_rgb) == PipeEnvOp::kDot3Rgba) { // alpha comes from the dot product, at the colour scale
-            c.rc_in_a[s] = c.rc_out_a[s] = 0;
-            if (e.shift_a != e.shift_rgb) note(dev, "alpha scale of DOT3_RGBA");
-        } else cb.build(e.op_a, e.src_a, e.operand_a, e.shift_a, true, c.rc_in_a[s], c.rc_out_a[s]);
-        if (!cb.ok) note(dev, "texture environment");
+        const abi::PipeTexEnv& e = f.unit[u].env;
+        Combiner cb{u};
         c.rc_const[s] = fixed::pack_constant(e.constant);
+        if (static_cast<PipeEnvOp>(e.op_rgb) == PipeEnvOp::kDot3Rgba && e.shift_a != e.shift_rgb) {
+            // the alpha portion has no dot product: one stage makes it at the alpha scale in spare1, the next one
+            // the colour at its scale, with alpha from spare1
+            uint32_t in, out;
+            cb.build(e.op_rgb, e.src_rgb, e.operand_rgb, e.shift_a, false, in, out);
+            c.rc_in_rgb[s] = in, c.rc_out_rgb[s] = (out & ~(15u << kv::kRcOutAbShift)) | kv::kRcSpare1 << kv::kRcOutAbShift;
+            c.rc_in_a[s] = c.rc_out_a[s] = 0;
+            ++s, c.rc_const[s] = c.rc_const[s - 1];
+            c.rc_in_a[s] = (kv::kRcSpare1 | kv::kRcAlpha) << kv::kRcShiftA | Combiner::one(false) << kv::kRcShiftB;
+            c.rc_out_a[s] = kv::kRcSpare0 << kv::kRcOutAbShift;
+            cb.build(e.op_rgb, e.src_rgb, e.operand_rgb, e.shift_rgb, false, c.rc_in_rgb[s], c.rc_out_rgb[s]);
+            c.rc_out_rgb[s] &= ~kv::kRcAbBlueToAlpha;
+        } else {
+            cb.build(e.op_rgb, e.src_rgb, e.operand_rgb, e.shift_rgb, false, c.rc_in_rgb[s], c.rc_out_rgb[s]);
+            if (static_cast<PipeEnvOp>(e.op_rgb) == PipeEnvOp::kDot3Rgba) c.rc_in_a[s] = c.rc_out_a[s] = 0; // alpha from the dot product
+            else cb.build(e.op_a, e.src_a, e.operand_a, e.shift_a, true, c.rc_in_a[s], c.rc_out_a[s]);
+        }
+        if (!cb.ok) note(dev, "texture environment");
     }
     // x = A * B + (1 - A) * C + D, alpha G: fog between the colour (with the secondary one) and the fog colour
     const uint32_t a = c.fog_on ? kv::kRcFog | kv::kRcAlpha : Combiner::one(false), cc = c.fog_on ? kv::kRcFog : kv::kRcZero;
     const uint32_t b = sum ? kv::kRcSpare0PlusSecondary : kv::kRcSpare0, g = kv::kRcSpare0 | kv::kRcAlpha;
     c.rc_final[0] = a << kv::kRcShiftA | b << kv::kRcShiftB | cc << kv::kRcShiftC;
     c.rc_final[1] = g << kv::kRcShiftC | (sum ? kv::kRcFinalClampSum : 0u);
-    c.rc_enable = n | kv::kRcUniqueC0;
+    c.rc_enable = s | kv::kRcUniqueC0;
 }
 
 uint32_t wrap_code(PipeWrap w) {

@@ -85,7 +85,7 @@ constexpr uint32_t kShaderTexture2d = 1;
 
 // Register combiners: one input byte is source | usage | mapping
 constexpr uint32_t kRcZero = 0x0, kRcConst0 = 0x1, kRcFog = 0x3, kRcPrimary = 0x4, kRcSecondary = 0x5, kRcTexture0 = 0x8;
-constexpr uint32_t kRcSpare0 = 0xc, kRcSpare0PlusSecondary = 0xe;
+constexpr uint32_t kRcSpare0 = 0xc, kRcSpare1 = 0xd, kRcSpare0PlusSecondary = 0xe;
 constexpr uint32_t kRcAlpha = 0x10; // RGB portion: alpha replicated; alpha portion: alpha, else blue
 constexpr uint32_t kRcIdentity = 0x00, kRcInvert = 0x20, kRcExpand = 0x40, kRcExpandNegate = 0x60;
 constexpr uint32_t kRcShiftA = 24, kRcShiftB = 16, kRcShiftC = 8, kRcShiftD = 0;

@@ -542,6 +542,12 @@ Closest modes a driver keeps on common paths, where a software draw would cost t
 - nv-nv1: painter's order instead of a depth buffer, the NV1 has none; every draw with depth would go to the CPU.
 - sis-315: GL_CLAMP with linear filters.
 
+DOT3_RGBA with an `ALPHA_SCALE` of its own: the alpha portions of register combiners have no dot product. nv-riva NV2x
+draws it in hardware with two stages, the first the dot product at the alpha scale into spare1 with its blue to alpha
+(`kRcAbBlueToAlpha`), the second the colour at its scale with alpha from spare1; four units take at most eight stages.
+sis-315 draws it in software: the alpha word of its DOT3_RGBA is known only as the traced constant of the ICD, whose
+fields, the scale included, are open (docs of the Mesa driver, DRIVER-NOTES.md).
+
 Silent deviations the rigs show (no note, so no software draw): matrox-mga levels beyond five on the G200 and after one
 of 32 bytes on the G400, and fractional `min_lod` as the level selection.
 

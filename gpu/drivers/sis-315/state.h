@@ -245,7 +245,7 @@ inline void combiner_regs(const FbDev* dev, const pipe::State& st, const Stages&
         uint32_t cw = kPassColor, aw = kPassAlpha;
         if (static_cast<PipeEnvOp>(e.op_rgb) > PipeEnvOp::kDot3Rgba || static_cast<PipeEnvOp>(e.op_a) > PipeEnvOp::kSubtract)
             note(dev, "texture environment operation");
-        if (static_cast<PipeEnvOp>(e.op_rgb) == PipeEnvOp::kDot3Rgba && e.shift_a != e.shift_rgb) note(dev, "alpha scale of DOT3_RGBA"); // the dot at the colour scale
+        if (static_cast<PipeEnvOp>(e.op_rgb) == PipeEnvOp::kDot3Rgba && e.shift_a != e.shift_rgb) note(dev, "alpha scale of DOT3_RGBA"); // traced alpha word, scale open
         if (env.usable()) env.words(cw, aw); // a crossbar source without a texture disables the stage (ARB spec)
         bool uses = false;
         for (uint32_t i = 0; i < 3; ++i)
