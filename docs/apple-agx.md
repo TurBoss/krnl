@@ -127,6 +127,10 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   (load unless cleared, store always), plane addresses and strides, ZLS pixels, clear depth (Z16 as unorm with the
   integer flag) and 0x300 | clear stencil. A pass with a clear processes empty tiles. `zs_copy` converts between
   packed rows and the planes for `pipe_tex_read/write`.
+- Occlusion queries: draws with `count_samples` set visibility mode "counting" and the FRAGMENT_OCCLUSION_QUERY
+  index of a 64-bit slot (agx_state.c:3565-3700); consecutive counting draws share a slot, a non-counting draw or
+  `pass_query_boundary()` (to be called at query begin and end) starts the next one. `PassWords::oq_slots` sizes
+  the zeroed visibility buffer of the render command (`isp_oclqry_base`, agx_pipe.c:1393); a query sums its slots.
 - The pipe hooks are installed by `attach_pipe` once a `Backend` submits render commands; until then gpu-srv keeps
   its software pipeline (`driver.cc` leaves `hw_3d_accel` off).
 
@@ -154,6 +158,8 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
 - Lossless compression of targets and depth (kept off while the CPU copies tile and detile).
 - Spilled programs: the render command's vertex and fragment helper programs and the per-core scratch buffer that
   back the stack (Mesa agx_scratch.c with the libagx helper), sized from `PassWords::scratch_vs/fs`.
+- Occlusion queries: the visibility buffer of `PassWords::oq_slots` slots in the render command, query objects
+  recording their slot ranges from `pass_query_boundary()` and summing them after the pass.
 
 ## UNVERIFIED
 
@@ -190,3 +196,5 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
 - Clip distances: the hardware clipping against the clip group slots is not exercised by the interpreter (only
   the slots the vertex shader writes and the output select bits are tested); whether sparse plane bits compact
   the slots (planes up to the highest enabled one are always selected here, as Mesa does).
+- Occlusion: whether the hardware adds to the slot or stores the pass count (the buffer is zeroed first, which is
+  right for both), the slot size of 8 bytes, the counting mode values.

@@ -225,7 +225,7 @@ size_t decode_draw(const uint8_t* p, Vdm& v) {
 // PPP update (cmdbuf.xml:419-641): blocks in header bit order
 struct Ppp {
     uint32_t header = 0, views = 0;
-    uint32_t fc = 0, face = 0, face2 = 0, dbs = 0, osel = 0, counts32 = 0, cull = 0, output_size = 0;
+    uint32_t fc = 0, face = 0, face2 = 0, dbs = 0, osel = 0, counts32 = 0, cull = 0, output_size = 0, oq = ~0u;
     float vp[6] = {};
     uint32_t region[2] = {};
     uint32_t fs[4] = {};
@@ -254,7 +254,7 @@ Ppp decode_ppp(const uint8_t* p) {
         for (int i = 0; i < 4; ++i) s.fs[i] = w32(p + o + 4 * i);
         o += 16;
     }
-    word(24, nullptr), word(25, nullptr), word(26, nullptr), word(27, &s.output_size), word(28, nullptr, 8);
+    word(24, &s.oq), word(25, nullptr), word(26, nullptr), word(27, &s.output_size), word(28, nullptr, 8);
     s.bytes = o;
     return s;
 }
@@ -547,6 +547,40 @@ void t_points() {
     for (uint32_t l = 0; l < 3; ++l) vsim.s32(2 * kVsVertexIdReg, l, l), vsim.s32(2 * kVsInstanceIdReg, l, 0);
     check("points vertex shader runs", vsim.run(code_at(fx.mock, kUscBase + vu.code)));
     for (uint32_t l = 0; l < 3; ++l) check_f("point size", f(vsim.vary[l][16]), 3.5f);
+}
+
+// Occlusion queries: counting draws of one query share a slot, a boundary starts the next one
+void t_occlusion() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    pp::Draw d;
+    d.count = 3;
+    enc::Pass pass;
+    const char* why = nullptr;
+    check("occlusion pass", enc::pass_begin(st, pass, &why));
+    const bool counting[6] = {false, true, true, false, true, true};
+    for (int i = 0; i < 6; ++i) {
+        if (i == 5) check_eq("boundary: next slot", enc::pass_query_boundary(pass), 2);
+        st.count_samples = counting[i];
+        check("occlusion draw", enc::draw(fx.g, pass, st, d, &why));
+    }
+    enc::PassWords w;
+    check("occlusion pass end", enc::pass_end(fx.g, pass, w, &why));
+    check_eq("occlusion slots", w.oq_slots, 3);
+    const uint8_t* stream = fx.mock.at(w.vdm, 8);
+    size_t o = 0;
+    const uint32_t want_mode[6] = {0, 2, 2, 0, 2, 2}, want_index[6] = {0, 0, 0, 0, 1, 2};
+    for (int i = 0; stream && i < 6; ++i) {
+        Vdm v;
+        o += decode_draw(stream + o, v);
+        const uint8_t* pw = fx.mock.at(v.ppp, v.ppp_words * 4);
+        if (!pw) return check("occlusion ppp", false);
+        const Ppp s = decode_ppp(pw);
+        check_eq("visibility mode", s.fc >> 14 & 3, want_mode[i]);
+        check_eq("occlusion index", s.oq >> 17, want_index[i]);
+    }
+    st.count_prims = true;
+    check("primitive queries declined", !enc::supported(fx.g, st, d, &why));
 }
 
 // Clip distances: output select planes up to the highest enabled one, their slots after the varyings
@@ -1034,6 +1068,7 @@ int main() {
     t_lod_bias();
     t_border();
     t_clip();
+    t_occlusion();
     t_vertex_formats();
     t_tex_layout();
     t_load_pass();

@@ -718,7 +718,7 @@ bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir) return fail(why, "needs vertex and fragment shaders");
     if (st.gs || st.tcs || st.tes || st.ff) return fail(why, "geometry, tessellation or fixed function stage");
     if (st.so.nbuf) return fail(why, "stream output");
-    if (st.count_samples || st.count_prims || st.count_stats) return fail(why, "queries");
+    if (st.count_prims || st.count_stats) return fail(why, "primitive and statistics queries");
     if (st.gfx_stores) return fail(why, "storage writes");
     if (st.rs.clip_mask >> 8) return fail(why, "clip distances past 8");
     if (st.ds.bounds) return fail(why, "depth bounds");
@@ -1083,6 +1083,7 @@ bool pass_begin(const pp::State& st, Pass& p, const char** why) {
     }
     if (!p.width || !p.height) return fail(why, "no render target");
     p.vdm.clear(), p.scissors.clear(), p.depth_bias.clear(), p.draws = 0, p.scratch_vs = p.scratch_fs = 0;
+    p.oq_slots = 0, p.oq_run = false;
     p.clear = 0, p.clear_depth = 1.0f, p.clear_stencil = 0;
     return tib_of(st, p.tib, why);
 }
@@ -1097,6 +1098,11 @@ bool pass_matches(const Pass& p, const pp::State& st) {
     for (uint32_t i = 0; i < n; ++i)
         if (!same(p.color[i], st.color[i])) return false;
     return true;
+}
+
+uint32_t pass_query_boundary(Pass& p) {
+    p.oq_run = false;
+    return p.oq_slots;
 }
 
 bool pass_clear(Pass& p, const pp::State& st, const pp::Clear& c) {
@@ -1196,6 +1202,17 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
     fc.stencil = fc.two_sided_stencil = st.ds.stencil;
     fc.tag_write_disable = st.rs.flags & abi::kPipeRsDiscard;
     fc.disable_tri_merging = points || lines;
+    // agx_state.c:3565-3700: counting visibility into the pass slot of the open query
+    ppp.has_occlusion_query = true;
+    if (st.count_samples) {
+        if (!p.oq_run) {
+            if (p.oq_slots >= 1u << 15) return fail(why, "occlusion query slots");
+            p.oq_run = true, ++p.oq_slots;
+        }
+        fc.visibility = desc::VisibilityMode::kCounting, ppp.occlusion_index = p.oq_slots - 1;
+    } else {
+        p.oq_run = false;
+    }
     // agx_linker.c:219-226
     fc.pass = fp.reads_tib ? (fp.kills ? desc::PassType::kTranslucentPunchThrough : desc::PassType::kTranslucent)
                            : (fp.kills ? desc::PassType::kPunchThrough : desc::PassType::kOpaque);
@@ -1326,7 +1343,7 @@ bool pass_end(const Gpu& g, Pass& p, PassWords& w, const char** why) {
     for (uint32_t i = 0; i < p.ncolor; ++i)
         if (p.color[i].valid()) targets |= 1u << i;
     const uint32_t clear = p.clear & abi::kPipeClearColor ? targets : 0u;
-    w.scratch_vs = p.scratch_vs, w.scratch_fs = p.scratch_fs;
+    w.scratch_vs = p.scratch_vs, w.scratch_fs = p.scratch_fs, w.oq_slots = p.oq_slots;
     w.process_empty_tiles = p.clear != 0; // agx_pipe.c:1404: a clear that is stored, every target is
     return background(g, p, targets & ~clear, clear, w.bg_usc, w.bg_counts, why) &&
            background(g, p, targets, 0, w.partial_bg_usc, w.partial_bg_counts, why) && zls(g, p, w.zls, why);

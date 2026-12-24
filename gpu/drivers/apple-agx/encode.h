@@ -72,6 +72,9 @@ struct Pass {
     gpu::Vec<uint8_t> depth_bias; // desc::kDepthBiasBytes each
     uint32_t draws = 0;
     uint32_t scratch_vs = 0, scratch_fs = 0; // largest Program::scratch_dwords of the draws
+    // Occlusion: draws with State::count_samples count into 64-bit slot oq_slots - 1 while oq_run holds
+    uint32_t oq_slots = 0;
+    bool oq_run = false;
 };
 
 // Depth/stencil load and store of a pass for the render command (agx_pipe.c:1244-1356)
@@ -102,6 +105,9 @@ struct PassWords {
     // Stack of spilled registers per thread in dwords: the render command's vertex and fragment helper programs
     // and scratch buffers have to provide it (agx_scratch.c), 0 when no program spills
     uint32_t scratch_vs = 0, scratch_fs = 0;
+    // Visibility counters: 8 bytes per slot at isp_oclqry_base (agx_pipe.c:1393), zeroed before the pass; a
+    // query sums the slots pass_query_boundary() reported for it
+    uint32_t oq_slots = 0;
 };
 
 // False with why set for targets the encoder cannot render to
@@ -110,6 +116,8 @@ bool pass_begin(const gpu::pipe::State& st, Pass& p, const char** why);
 bool pass_matches(const Pass& p, const gpu::pipe::State& st);
 // Records a clear of the whole targets; false once the pass has draws or for a partial (scissored) clear
 bool pass_clear(Pass& p, const gpu::pipe::State& st, const gpu::pipe::Clear& c);
+// At query begin and end: later counting draws use a new slot, whose index is returned
+uint32_t pass_query_boundary(Pass& p);
 // Vertex attribute formats the shaders fetch
 bool vertex_format(abi::PipeFmt f);
 
