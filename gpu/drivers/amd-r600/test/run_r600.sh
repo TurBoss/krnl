@@ -11,7 +11,7 @@ srcs="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu
       gpu/core/util/sw_pipe.cc $(echo gpu/core/util/sw_pipe_*.cc) gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc gpu/core/util/sw_2d.cc
       gpu/core/util/sw_2d_jit.cc gpu/core/util/sw_compute.cc gpu/core/pipe.cc gpu/drivers/common/tnl.cc gpu/drivers/common/mode.cc
       i2c/core/algo_bit.cc i2c/core/core.cc gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/sw_backend.cc gpu/gpu-srv/draw2d.cc
-      gpu/gpu-srv/draw2d_fs.cc gpu/drivers/amd-r600/test/r600_test.cc"
+      gpu/gpu-srv/draw2d_fs.cc gpu/drivers/amd-r600/compile.cc gpu/drivers/amd-r600/test/r600_test.cc"
 # A makefile with the header dependencies of each object, rivr's system headers included: at most 4 compiles at a time, only what changed
 mk=$out/Makefile
 objs=""

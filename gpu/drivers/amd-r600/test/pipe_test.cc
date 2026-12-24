@@ -1,0 +1,1296 @@
+// Host test of the AMD R600/R700 programmable pipe (prog.cc) on the card model emu.h: GLSL programs drawn by the
+// driver and by the software pipe, compared pixel by pixel, on an R600-class (RV670) and an R700-class (RV730) card
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "gpu-srv/test/mock_kernel.h"
+#include "core/shader/glsl.h"
+#include "core/util/sw_pipe.h"
+#include "drivers/amd-r600/driver.cc"
+#include "drivers/amd-r600/cp.cc"
+#include "drivers/amd-r600/engine.cc"
+#include "drivers/amd-r600/fixed.cc"
+#include "drivers/amd-r600/pipe.cc"
+#include "drivers/amd-r600/prog.cc"
+#include "drivers/amd-r600/r600_2d.cc"
+#include "drivers/amd-r600/r600_display.cc"
+namespace fb { using namespace r600; }
+#include "drivers/amd-r600/test/emu.h"
+
+#include <cmath>
+#include <cstdarg>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+extern "C" {
+char __user_image_end[16]; // for the probe, which is not part of this test
+}
+fb::FbDev* fb::probe_fb(abi::IoRing&) { return nullptr; }
+namespace i2c {
+void udelay(uint32_t) {}
+} // namespace i2c
+
+static emu::r600::Card g_emu;
+
+namespace fb::r600 {
+uint32_t r32(uintptr_t, uintptr_t off) { return g_emu.read(static_cast<uint32_t>(off)); }
+void w32(uintptr_t, uintptr_t off, uint32_t v) { g_emu.write(static_cast<uint32_t>(off), v); }
+} // namespace fb::r600
+
+namespace {
+
+namespace P = gpu::pipe;
+namespace S = gpu::shader;
+namespace G = gpu::shader::glsl;
+using abi::PipeFmt;
+using abi::PipePrim;
+using Chip = emu::r600::Chip;
+using fb::r600::Family;
+
+int g_checks, g_failed;
+std::string g_where;
+uint64_t g_pixels; // compared
+
+bool check(bool ok, const char* fmt, ...) {
+    ++g_checks;
+    if (ok) return true;
+    if (++g_failed <= 60) {
+        va_list ap;
+        va_start(ap, fmt);
+        printf("FAIL %s: ", g_where.c_str());
+        vprintf(fmt, ap);
+        printf("\n");
+        va_end(ap);
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- the card and its memory
+
+constexpr uint64_t kMcBase = 0xa0000000;
+constexpr size_t kVramBytes = 32u << 20;
+constexpr uint64_t kBufEnd = 20u << 20; // test buffers below, programs above
+
+enum CardKind { kRv670, kRv730, kCards };
+const struct {
+    const char* name;
+    Chip chip;
+    Family family;
+    uint16_t device;
+    uint32_t ramcfg;
+} kCard[kCards] = {
+    {"RV670", Chip::kRv670, Family::kRv670, abi::kPciDevAmdRv670Xt, 1u | 2u << 2},
+    {"RV730", Chip::kRv730, Family::kRv730, abi::kPciDevAmdRv730Xt, 1u | 2u << 3},
+};
+
+fb::FbDev* dev() { return &fb::g_r600.base; }
+uint64_t g_next;                     // bump allocator of the test's buffers
+std::map<uint64_t, uint64_t> g_free; // the programs' memory: offset -> bytes
+std::vector<uint8_t> g_ref(kVramBytes);
+
+uint64_t fake_clock(fb::R600Dev*) {
+    static uint64_t t;
+    return t += 100;
+}
+
+std::vector<uint8_t> firmware(size_t words, uint32_t seed) {
+    std::vector<uint8_t> v(words * 4);
+    for (size_t i = 0; i < words; ++i) abi::wr_be32(&v[i * 4], static_cast<uint32_t>(i * 0x9e3779b9u) ^ seed);
+    return v;
+}
+
+bool vram_take(fb::FbDev*, uint64_t bytes, uint64_t align, uint64_t& off) {
+    for (auto it = g_free.begin(); it != g_free.end(); ++it) {
+        const uint64_t at = (it->first + align - 1) & ~(align - 1), end = it->first + it->second;
+        if (at + bytes > end) continue;
+        const uint64_t start = it->first;
+        g_free.erase(it);
+        if (at > start) g_free[start] = at - start;
+        if (end > at + bytes) g_free[at + bytes] = end - at - bytes;
+        off = at;
+        return true;
+    }
+    return false;
+}
+
+void vram_give(fb::FbDev*, uint64_t off, uint64_t bytes) {
+    auto it = g_free.emplace(off, bytes).first;
+    auto next = std::next(it);
+    if (next != g_free.end() && off + bytes == next->first) it->second += next->second, g_free.erase(next);
+    if (it != g_free.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second == it->first) prev->second += it->second, g_free.erase(it);
+    }
+}
+
+uint64_t alloc(uint64_t bytes, uint64_t align = 4096) {
+    const uint64_t at = (g_next + align - 1) & ~(align - 1);
+    g_next = at + bytes;
+    if (!check(g_next <= kBufEnd, "test memory full")) return 0;
+    return at;
+}
+
+bool open_card(CardKind k) {
+    g_emu.reset(kCard[k].chip, kVramBytes, kMcBase, kCard[k].ramcfg);
+    g_emu.error = [](const std::string& s) { check(false, "card: %s", s.c_str()); };
+    fb::R600Dev& d = fb::g_r600;
+    d = fb::R600Dev{};
+    d.mmio = 0x1000, d.family = kCard[k].family, d.device_id = kCard[k].device, d.clock_us = fake_clock;
+    d.vram_mc_base = kMcBase;
+    d.area = static_cast<uint32_t>((kVramBytes - fb::r600::kAreaBytes) & ~uint64_t{0xffff});
+    d.vram = g_emu.vram.data();
+    d.base.name = fb::r600::chip_name(d.family), d.base.hw_present = true;
+    d.base.pixels = reinterpret_cast<volatile uint32_t*>(d.vram), d.base.vram_bytes = d.area;
+    d.base.width = 64, d.base.height = 48, d.base.pitch = 256, d.base.bpp = 32;
+    d.base.vram_take = vram_take, d.base.vram_give = vram_give;
+    g_next = 0, g_free.clear(), g_free[kBufEnd] = d.area - kBufEnd;
+    std::fill(g_ref.begin(), g_ref.end(), 0);
+    const bool r7 = fb::r600::is_r700(d.family);
+    const std::vector<uint8_t> pfp = firmware(r7 ? 848 : 576, 0x50465000), me = firmware(r7 ? 1360 : 1792 * 3, 0x4d450000);
+    g_where = std::string(kCard[k].name) + ", start";
+    const bool ok = fb::r600::start(&d, pfp.data(), pfp.size(), me.data(), me.size());
+    check(ok, "driver start failed in state %s", d.state);
+    if (ok) fb::r600::init_prog(&d);
+    return ok;
+}
+
+void finish() {
+    fb::r600::wait_idle(dev());
+    std::string why;
+    check(g_emu.clean(&why), "%s", why.c_str());
+}
+
+// Bytes at the same offset in the card's memory and the reference's
+uint64_t buffer(const void* data, size_t n, uint64_t align = 256) {
+    const uint64_t at = alloc(n, align);
+    memcpy(g_emu.vram.data() + at, data, n);
+    memcpy(g_ref.data() + at, data, n);
+    return at;
+}
+template <class T> P::Mem buf(const std::vector<T>& v) {
+    const size_t n = v.size() * sizeof(T);
+    return {buffer(v.data(), n), n};
+}
+
+// ---------------------------------------------------------------- textures and targets
+
+struct Tex {
+    P::Texture card, ref;
+};
+
+// Texel bytes of (level, layer, x, y)
+using TexelFn = std::function<void(uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint8_t* out)>;
+
+Tex texture(PipeFmt fmt, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels, const TexelFn& fn) {
+    Tex t;
+    P::Texture& c = t.card;
+    c.fmt = fmt, c.target = target, c.width = w, c.height = h, c.depth = depth, c.levels = levels, c.driver_layout = true;
+    const uint64_t bytes = dev()->pipe_tex_size(dev(), c);
+    check(bytes != 0, "pipe_tex_size of format %u target %u", static_cast<uint32_t>(fmt), static_cast<uint32_t>(target));
+    const uint64_t align = dev()->pipe_tex_align ? dev()->pipe_tex_align(dev(), c) : 4096;
+    c.mem = {alloc(bytes, align ? align : 4096), bytes};
+    t.ref = c;
+    t.ref.driver_layout = false;
+    const uint64_t rbytes = P::linear_size(fmt, target, w, h, depth, levels);
+    t.ref.mem = {alloc(rbytes), rbytes};
+    const uint32_t bpe = P::fmt_info(fmt).bytes;
+    const bool vol = target == abi::PipeTexTarget::k3D;
+    for (uint32_t l = 0; l < levels; ++l) {
+        const uint32_t lw = std::max(1u, w >> l), lh = std::max(1u, h >> l), ld = vol ? std::max(1u, depth >> l) : depth;
+        std::vector<uint8_t> rows(size_t{lw} * lh * bpe);
+        for (uint32_t z = 0; z < ld; ++z) {
+            for (uint32_t y = 0; y < lh; ++y)
+                for (uint32_t x = 0; x < lw; ++x) fn(l, z, x, y, &rows[(size_t{y} * lw + x) * bpe]);
+            check(dev()->pipe_tex_write(dev(), c, l, z, 0, 0, lw, lh, rows.data()), "pipe_tex_write level %u layer %u", l, z);
+            const uint64_t at = t.ref.mem.vram + P::linear_offset(t.ref, l, z);
+            const uint32_t pitch = P::linear_pitch(t.ref, l);
+            for (uint32_t y = 0; y < lh; ++y) memcpy(&g_ref[at + uint64_t{y} * pitch], &rows[size_t{y} * lw * bpe], size_t{lw} * bpe);
+        }
+    }
+    return t;
+}
+
+P::Surface target(PipeFmt fmt, uint32_t w, uint32_t h) {
+    P::Surface s;
+    const uint32_t bpe = P::fmt_info(fmt).bytes;
+    s.fmt = fmt, s.width = w, s.height = h, s.pitch = ((w + 63) & ~63u) * bpe;
+    s.mem = {alloc(uint64_t{s.pitch} * ((h + 7) & ~7u)), uint64_t{s.pitch} * h};
+    return s;
+}
+
+struct Zs {
+    P::Surface card, ref;
+};
+
+Zs depth_target(PipeFmt fmt, uint32_t w, uint32_t h) {
+    Zs z;
+    const uint32_t bpe = fmt == PipeFmt::kZ16Unorm ? 2 : 4;
+    z.card.fmt = z.ref.fmt = fmt, z.card.width = z.ref.width = w, z.card.height = z.ref.height = h;
+    const uint64_t bytes = dev()->pipe_zs_size(dev(), fmt, w, h, w * bpe);
+    check(bytes != 0, "pipe_zs_size");
+    const uint64_t align = dev()->pipe_zs_align ? dev()->pipe_zs_align(dev(), fmt, w, h, w * bpe) : 4096;
+    z.card.driver_zs = true, z.card.mem = {alloc(bytes, align ? align : 4096), bytes};
+    z.ref.pitch = w * bpe, z.ref.mem = {alloc(uint64_t{w} * bpe * h), uint64_t{w} * bpe * h};
+    return z;
+}
+
+// ---------------------------------------------------------------- programs
+
+struct Prog {
+    G::Program p;
+    P::Shader *cvs = nullptr, *cfs = nullptr, *svs = nullptr, *sfs = nullptr;
+    std::vector<uint32_t> cb[2];
+    bool ok = false;
+    ~Prog() {
+        if (cvs) dev()->pipe_shader_destroy(dev(), cvs);
+        if (cfs) dev()->pipe_shader_destroy(dev(), cfs);
+        if (svs) gpu::sw::sw_shader_destroy(svs);
+        if (sfs) gpu::sw::sw_shader_destroy(sfs);
+    }
+};
+
+bool program(Prog& pr, const char* vs, const char* fs) {
+    G::Options opt;
+    opt.max_version = 130, opt.instancing = true, opt.texture_array = true, opt.uniform_blocks = true;
+    opt.texture_lod = true, opt.max_uniform_vec4s = 247;
+    G::Shader v, f;
+    auto log = [](const auto& l) { return l.size() ? l.data() : "-"; };
+    if (!check(G::compile(S::Stage::kVertex, vs, strlen(vs), opt, v), "GLSL vertex shader: %s", log(v.log)) ||
+        !check(G::compile(S::Stage::kFragment, fs, strlen(fs), opt, f), "GLSL fragment shader: %s", log(f.log)) ||
+        !check(G::link(v, f, nullptr, 0, pr.p), "GLSL link: %s", log(pr.p.log)))
+        return false;
+    for (uint32_t s = 0; s < 2; ++s) {
+        pr.cb[s].assign(size_t{pr.p.uniform_vec4s[s]} * 4 + 4, 0);
+        for (uint32_t i = 0; i < pr.p.defaults[s].size() && i < pr.cb[s].size(); ++i) pr.cb[s][i] = pr.p.defaults[s][i];
+    }
+    dev()->pipe_reason = nullptr;
+    pr.cvs = dev()->pipe_shader_create(dev(), pr.p.vs);
+    check(pr.cvs, "vertex shader declined: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+    pr.cfs = dev()->pipe_shader_create(dev(), pr.p.fs);
+    check(pr.cfs, "fragment shader declined: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+    pr.svs = gpu::sw::sw_shader_create(pr.p.vs), pr.sfs = gpu::sw::sw_shader_create(pr.p.fs);
+    return pr.ok = pr.cvs && pr.cfs && pr.svs && pr.sfs;
+}
+
+bool named(const G::Program& p, uint32_t name, const char* want) {
+    const char* n = p.str(name);
+    const size_t l = strlen(want);
+    return !strncmp(n, want, l) && (n[l] == 0 || n[l] == '[');
+}
+
+// Words of a uniform: elements, columns, rows in that order
+void set_uniform(Prog& pr, const char* name, const std::vector<uint32_t>& w) {
+    for (const G::Uniform& u : pr.p.uniforms) {
+        if (!named(pr.p, u.name, name) || u.block != G::kNoSlot) continue;
+        for (uint32_t s = 0; s < 2; ++s) {
+            if (u.offset.v[s] == G::kNoSlot) continue;
+            uint32_t i = 0;
+            for (uint32_t k = 0; k < u.array; ++k)
+                for (uint32_t c = 0; c < u.cols; ++c)
+                    for (uint32_t r = 0; r < u.rows && i < w.size(); ++r, ++i) {
+                        const size_t at = u.offset.v[s] + (size_t{k} * u.cols + c) * u.col_slots() * 4 + r;
+                        if (at < pr.cb[s].size()) pr.cb[s][at] = w[i];
+                    }
+        }
+        return;
+    }
+    check(false, "no uniform %s", name);
+}
+uint32_t fbits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+void set_f(Prog& pr, const char* name, std::initializer_list<float> v) {
+    std::vector<uint32_t> w;
+    for (float f : v) w.push_back(fbits(f));
+    set_uniform(pr, name, w);
+}
+void set_i(Prog& pr, const char* name, std::initializer_list<int32_t> v) {
+    std::vector<uint32_t> w;
+    for (int32_t i : v) w.push_back(static_cast<uint32_t>(i));
+    set_uniform(pr, name, w);
+}
+
+int32_t attrib_loc(const Prog& pr, const char* name) {
+    for (const G::Attribute& a : pr.p.attribs)
+        if (named(pr.p, a.name, name)) return a.location;
+    check(false, "no attribute %s", name);
+    return -1;
+}
+
+// ---------------------------------------------------------------- scenes
+
+struct Scene {
+    P::State st;
+    Prog* prog = nullptr;
+    const Zs* zs = nullptr;
+    struct Bind {
+        uint32_t stage, unit;
+        const Tex* tex;
+        P::Sampler samp;
+        uint8_t swizzle[4] = {0, 1, 2, 3};
+    };
+    std::vector<Bind> tex;
+    struct Ubo {
+        uint32_t stage, binding;
+        P::Mem mem;
+    };
+    std::vector<Ubo> ubo;
+    uint32_t w = 64, h = 48;
+    explicit Scene(uint32_t width = 64, uint32_t height = 48) : w(width), h(height) {
+        st.vp = {0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
+    }
+    void color(uint32_t i, PipeFmt f) {
+        st.color[i] = target(f, w, h);
+        st.ncolor = std::max(st.ncolor, i + 1);
+    }
+    void attrib(const char* name, uint32_t slot, PipeFmt f, uint32_t offset = 0) {
+        const int32_t loc = attrib_loc(*prog, name);
+        if (loc < 0) return;
+        P::Attrib& a = st.attrib[st.nattrib++];
+        a.location = static_cast<uint8_t>(loc), a.slot = static_cast<uint8_t>(slot), a.fmt = f, a.offset = offset;
+    }
+    void vbuf(uint32_t slot, P::Mem m, uint32_t stride, uint32_t divisor = 0) { st.vb[slot] = {m, stride, divisor, 0}; }
+    // The texture of a sampler uniform in both stages that use it
+    void sampler(const char* name, const Tex& t, const P::Sampler& s, const uint8_t* swz = nullptr) {
+        for (const G::Uniform& u : prog->p.uniforms) {
+            if (!named(prog->p, u.name, name) || u.sampler == G::kNoSlot) continue;
+            bind(prog->p.samplers[u.sampler], t, s, swz);
+            return;
+        }
+        check(false, "no sampler %s", name);
+    }
+    void bind(const G::SamplerUnit& su, const Tex& t, const P::Sampler& s, const uint8_t* swz) {
+        for (uint32_t st_ = 0; st_ < 2; ++st_) {
+            if (!(su.stages >> st_ & 1)) continue;
+            Bind b;
+            b.stage = st_, b.unit = su.unit[st_], b.tex = &t, b.samp = s;
+            if (swz) memcpy(b.swizzle, swz, 4);
+            tex.push_back(b);
+        }
+    }
+    void block(const char* name, P::Mem m) {
+        for (const G::UniformBlock& b : prog->p.blocks)
+            if (named(prog->p, b.name, name)) {
+                for (uint32_t s = 0; s < 2; ++s)
+                    if (b.cbuf[s]) ubo.push_back({s, b.cbuf[s], m});
+                return;
+            }
+        check(false, "no block %s", name);
+    }
+    // The states of both sides
+    void states(P::State& a, P::State& b) const {
+        a = st, b = st;
+        a.vs = prog->cvs, a.fs = prog->cfs, b.vs = prog->svs, b.fs = prog->sfs;
+        a.vs_ir = b.vs_ir = &prog->p.vs, a.fs_ir = b.fs_ir = &prog->p.fs;
+        for (uint32_t s = 0; s < 2; ++s) {
+            P::CBuf c;
+            c.cpu = reinterpret_cast<const uint8_t*>(prog->cb[s].data()), c.bytes = static_cast<uint32_t>(prog->cb[s].size() * 4);
+            a.cb[s][0] = b.cb[s][0] = c;
+        }
+        for (const Ubo& u : ubo) {
+            P::CBuf c;
+            c.mem = u.mem, c.bytes = static_cast<uint32_t>(u.mem.size);
+            a.cb[u.stage][u.binding] = b.cb[u.stage][u.binding] = c;
+        }
+        for (const Bind& t : tex) {
+            a.tex[t.stage][t.unit] = {t.tex->card, t.samp};
+            b.tex[t.stage][t.unit] = {t.tex->ref, t.samp};
+            memcpy(a.tex[t.stage][t.unit].tex.swizzle, t.swizzle, 4);
+            memcpy(b.tex[t.stage][t.unit].tex.swizzle, t.swizzle, 4);
+        }
+        if (zs) a.zs = zs->card, b.zs = zs->ref;
+    }
+    void clear(uint32_t mask, std::initializer_list<float> c = {0, 0, 0, 0}, float depth = 1.0f, uint8_t stencil = 0,
+               const uint32_t* bits = nullptr) {
+        P::State a, b;
+        states(a, b);
+        P::Clear cl;
+        cl.mask = mask | abi::kPipeClearNoMasks, cl.depth = depth, cl.stencil = stencil;
+        uint32_t i = 0;
+        for (float f : c) cl.color[i] = f, cl.color_bits[i] = fbits(f), ++i;
+        if (bits) memcpy(cl.color_bits, bits, 16);
+        a.scissor_en = b.scissor_en = false;
+        check(dev()->pipe_clear(dev(), a, cl), "clear declined: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+        check(gpu::sw::sw_pipe_clear(g_ref.data(), g_ref.size(), b, cl), "software clear");
+    }
+    void draw(PipePrim prim, uint32_t count, uint32_t first = 0, uint32_t instances = 1, bool indexed = false,
+              int32_t base_vertex = 0, uint32_t base_instance = 0) {
+        P::Draw d;
+        d.prim = prim, d.count = count, d.first = first, d.instances = instances, d.indexed = indexed;
+        d.base_vertex = base_vertex, d.base_instance = base_instance;
+        P::State a, b;
+        states(a, b);
+        dev()->pipe_reason = nullptr;
+        const bool ok = dev()->pipe_draw_supported(dev(), a, d);
+        if (!check(ok, "draw declined: %s %u", dev()->pipe_reason ? dev()->pipe_reason : "-", dev()->pipe_reason_val)) return;
+        d.supported = true;
+        check(dev()->pipe_draw(dev(), a, d), "draw failed: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+        d.supported = false;
+        check(gpu::sw::sw_pipe_draw(g_ref.data(), g_ref.size(), b, d), "software draw");
+    }
+};
+
+// ---------------------------------------------------------------- comparison
+
+double half_to_float(uint16_t h) {
+    const int e = h >> 10 & 31, m = h & 1023;
+    const double v = e == 0 ? std::ldexp(m, -24) : e == 31 ? (m ? NAN : INFINITY) : std::ldexp(m + 1024, e - 25);
+    return h & 0x8000 ? -v : v;
+}
+
+// Component c of a texel as a number, its tolerance next to it
+double component(PipeFmt f, const uint8_t* p, uint32_t c, double& tol) {
+    const P::FmtInfo& fi = P::fmt_info(f);
+    const uint32_t size = fi.bytes / fi.comps;
+    uint64_t raw = 0;
+    memcpy(&raw, p + c * size, size);
+    switch (fi.kind) {
+    case P::kUnorm: tol = size == 1 ? 2.5 / 255 : 8.0 / 65535; return double(raw) / double((1ull << (8 * size)) - 1);
+    case P::kSnorm: {
+        const int64_t s = static_cast<int64_t>(raw << (64 - 8 * size)) >> (64 - 8 * size);
+        tol = size == 1 ? 2.5 / 127 : 8.0 / 32767;
+        return std::max(-1.0, double(s) / double((1ll << (8 * size - 1)) - 1));
+    }
+    case P::kSint: tol = 0; return double(static_cast<int64_t>(raw << (64 - 8 * size)) >> (64 - 8 * size));
+    case P::kUint: tol = 0; return double(raw);
+    case P::kFloat:
+        if (size == 2) return tol = 2e-3, half_to_float(static_cast<uint16_t>(raw));
+        {
+            float v;
+            memcpy(&v, &raw, 4);
+            tol = 2e-5;
+            return v;
+        }
+    default: tol = 0; return double(raw);
+    }
+}
+
+// Each target of the scene on the card against the software; at most `allowed` pixels differ
+// tol: the components' tolerance as a multiple of the format's
+void compare(const Scene& sc, const char* what, uint32_t allowed = 0, double tol_scale = 1.0, bool need_change = true) {
+    finish();
+    for (uint32_t t = 0; t < sc.st.ncolor; ++t) {
+        const P::Surface& s = sc.st.color[t];
+        if (!s.valid()) continue;
+        const P::FmtInfo& fi = P::fmt_info(s.fmt);
+        uint32_t bad = 0, shown = 0, changed = 0;
+        for (uint32_t y = 0; y < s.height; ++y)
+            for (uint32_t x = 0; x < s.width; ++x) {
+                const uint64_t at = s.mem.vram + uint64_t{y} * s.pitch + uint64_t{x} * fi.bytes;
+                const uint8_t *c = g_emu.vram.data() + at, *r = g_ref.data() + at;
+                bool same = true;
+                for (uint32_t k = 0; k < fi.comps; ++k) {
+                    double tol;
+                    const double a = component(s.fmt, c, k, tol), b = component(s.fmt, r, k, tol);
+                    tol *= tol_scale;
+                    const double lim = fi.kind == P::kFloat ? tol * std::max(1.0, std::fabs(b)) : tol + 1e-9;
+                    if (!(std::fabs(a - b) <= lim) && !(std::isnan(a) && std::isnan(b))) same = false;
+                }
+                if (memcmp(r, g_ref.data() + s.mem.vram, fi.bytes)) ++changed;
+                ++g_pixels;
+                if (same) continue;
+                ++bad;
+                if (bad > allowed && shown++ < 4) {
+                    std::string cs, rs;
+                    for (uint32_t k = 0; k < fi.comps; ++k) {
+                        double tol;
+                        char b[64];
+                        snprintf(b, sizeof(b), " %g", component(s.fmt, c, k, tol)), cs += b;
+                        snprintf(b, sizeof(b), " %g", component(s.fmt, r, k, tol)), rs += b;
+                    }
+                    printf("  %s target %u (%u,%u): card%s, software%s\n", what, t, x, y, cs.c_str(), rs.c_str());
+                }
+            }
+        check(bad <= allowed, "%s: target %u, %u pixels differ (%u allowed)", what, t, bad, allowed);
+        if (need_change && t == 0) check(changed > 0, "%s: nothing drawn", what);
+    }
+}
+
+// ---------------------------------------------------------------- vertex data helpers
+
+uint32_t g_rng = 1;
+uint32_t rnd() { return g_rng = g_rng * 1664525u + 1013904223u; }
+float frand(float lo, float hi) { return lo + (hi - lo) * float(rnd() >> 8) / float(1u << 24); }
+
+// x, y in pixels of a w x h target to clip space
+void ndc(float px, float py, uint32_t w, uint32_t h, float& x, float& y) {
+    x = px / float(w) * 2.0f - 1.0f, y = py / float(h) * 2.0f - 1.0f;
+}
+
+const char* kVsColor = "#version 130\nin vec4 pos; in vec4 col; out vec4 v;\nvoid main() { v = col; gl_Position = pos; }\n";
+const char* kFsColor = "#version 130\nin vec4 v; out vec4 c;\nvoid main() { c = v; }\n";
+
+// ---------------------------------------------------------------- cases
+
+// Random triangles in and beyond the view volume, perspective, RGBA8 colours: clipping and interpolation
+void case_triangles() {
+    g_where += ", triangles";
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 3 * 24; ++i) {
+        const float w = frand(0.5f, 2.0f);
+        pos.insert(pos.end(), {frand(-1.4f, 1.4f) * w, frand(-1.4f, 1.4f) * w, frand(-1.3f, 1.3f) * w, w});
+        col.push_back(rnd());
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.clear(abi::kPipeClearColor, {0.1f, 0.2f, 0.3f, 1.0f});
+    sc.draw(PipePrim::kTriangles, 3 * 24);
+    compare(sc, "triangles", 6);
+}
+
+// One point per vertex at a pixel centre, the attribute in the colour of an RGBA32F target
+struct AttrCase {
+    PipeFmt fmt;
+    uint32_t bytes;
+    const char* type; // GLSL type of the input
+};
+
+void case_attributes() {
+    const AttrCase cases[] = {
+        {PipeFmt::kR32Float, 4, "vec4"}, {PipeFmt::kR32G32Float, 8, "vec4"}, {PipeFmt::kR32G32B32Float, 12, "vec4"},
+        {PipeFmt::kR16G16Float, 4, "vec4"}, {PipeFmt::kR16G16B16A16Float, 8, "vec4"}, {PipeFmt::kR8Unorm, 1, "vec4"},
+        {PipeFmt::kR8G8Unorm, 2, "vec4"}, {PipeFmt::kB8G8R8A8Unorm, 4, "vec4"}, {PipeFmt::kR8G8B8A8Snorm, 4, "vec4"},
+        {PipeFmt::kR16G16Snorm, 4, "vec4"}, {PipeFmt::kR16G16B16A16Unorm, 8, "vec4"}, {PipeFmt::kR8G8B8A8Uscaled, 4, "vec4"},
+        {PipeFmt::kR16G16B16A16Sscaled, 8, "vec4"}, {PipeFmt::kR8G8B8A8Uint, 4, "uvec4"}, {PipeFmt::kR16G16Sint, 4, "ivec4"},
+        {PipeFmt::kR32G32B32A32Sint, 16, "ivec4"}, {PipeFmt::kR32Uint, 4, "uvec4"}, {PipeFmt::kR32G32B32Sint, 12, "ivec4"},
+    };
+    const std::string base = g_where;
+    for (const AttrCase& ac : cases) {
+        char name[64];
+        snprintf(name, sizeof(name), ", attribute format %u", static_cast<uint32_t>(ac.fmt));
+        g_where = base + name;
+        char vs[400];
+        snprintf(vs, sizeof(vs),
+                 "#version 130\nin vec2 pos; in %s a; out vec4 v;\nvoid main() { v = vec4(a) * 0.01; gl_Position = vec4(pos, 0.0, 1.0); }\n",
+                 ac.type);
+        Prog pr;
+        if (!program(pr, vs, kFsColor)) continue;
+        Scene sc(16, 8);
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kR32G32B32A32Float);
+        std::vector<float> pos;
+        std::vector<uint8_t> data(16 * 8 * ac.bytes);
+        for (uint32_t i = 0; i < 16 * 8; ++i) {
+            float x, y;
+            ndc(float(i % 16) + 0.5f, float(i / 16) + 0.5f, 16, 8, x, y);
+            pos.insert(pos.end(), {x, y});
+        }
+        for (auto& b : data) b = static_cast<uint8_t>(rnd() >> 24);
+        if (P::fmt_info(ac.fmt).kind == P::kFloat && ac.bytes / P::fmt_info(ac.fmt).comps == 4)
+            for (size_t i = 0; i < data.size(); i += 4) {
+                const float f = frand(-100, 100);
+                memcpy(&data[i], &f, 4);
+            }
+        if (P::fmt_info(ac.fmt).kind == P::kFloat && ac.bytes / P::fmt_info(ac.fmt).comps == 2)
+            for (size_t i = 0; i < data.size(); i += 2) data[i + 1] &= 0x5f; // finite halves
+        sc.vbuf(0, buf(pos), 8), sc.vbuf(1, buf(data), ac.bytes);
+        sc.attrib("pos", 0, PipeFmt::kR32G32Float), sc.attrib("a", 1, ac.fmt);
+        sc.clear(abi::kPipeClearColor, {-7, -7, -7, -7});
+        sc.draw(PipePrim::kPoints, 16 * 8);
+        compare(sc, "attribute");
+    }
+    g_where = base;
+}
+
+// Locations without an attribute read State::attrib_value
+void case_attrib_value() {
+    g_where += ", attribute values";
+    Prog pr;
+    if (!program(pr, "#version 130\nin vec2 pos; in vec4 k; in ivec4 n; out vec4 v;\n"
+                     "void main() { v = k + vec4(n); gl_Position = vec4(pos, 0.0, 1.0); }\n",
+                 kFsColor))
+        return;
+    Scene sc(16, 8);
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kR32G32B32A32Float);
+    std::vector<float> pos = {-0.9f, -0.9f, 0.1f, 0.3f, 0.6f, -0.2f};
+    sc.vbuf(0, buf(pos), 8);
+    sc.attrib("pos", 0, PipeFmt::kR32G32Float);
+    const int32_t k = attrib_loc(pr, "k"), n = attrib_loc(pr, "n");
+    const float kv[4] = {0.25f, -1.5f, 3.0f, 0.125f};
+    for (int c = 0; c < 4; ++c) sc.st.attrib_value[k][c] = fbits(kv[c]), sc.st.attrib_value[n][c] = static_cast<uint32_t>(c * 7 - 5);
+    sc.clear(abi::kPipeClearColor, {0, 0, 0, 0});
+    sc.draw(PipePrim::kTriangles, 3);
+    compare(sc, "attribute values", 2);
+}
+
+// Index sizes, base vertex, first index, primitive restart
+void case_indices() {
+    const std::string base = g_where;
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 40; ++i) {
+        pos.insert(pos.end(), {frand(-1, 1), frand(-1, 1), frand(-0.9f, 0.9f), 1.0f});
+        col.push_back(rnd() | 0xff000000u);
+    }
+    for (uint32_t bytes : {1u, 2u, 4u})
+        for (uint32_t restart = 0; restart < 2; ++restart) {
+            char name[64];
+            snprintf(name, sizeof(name), ", %u-byte indices%s", bytes, restart ? " with restart" : "");
+            g_where = base + name;
+            Prog pr;
+            if (!program(pr, kVsColor, kFsColor)) return;
+            Scene sc;
+            sc.prog = &pr;
+            sc.color(0, PipeFmt::kR8G8B8A8Unorm);
+            sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+            sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+            const uint32_t n = 30, cut = bytes == 1 ? 0xff : bytes == 2 ? 0xffff : 0xffffffffu;
+            std::vector<uint8_t> idx(size_t{n + 4} * bytes);
+            for (uint32_t i = 0; i < n + 4; ++i) {
+                uint32_t v = rnd() % 30;
+                if (restart && i % 7 == 6) v = cut;
+                memcpy(&idx[size_t{i} * bytes], &v, bytes);
+            }
+            sc.st.ib.mem = buf(idx), sc.st.ib.index_bytes = bytes, sc.st.ib.restart = restart, sc.st.ib.restart_index = cut;
+            sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+            sc.draw(restart ? PipePrim::kTriangleStrip : PipePrim::kTriangles, n, 2, 1, true, restart ? 0 : 7);
+            compare(sc, "indices", 8);
+        }
+    g_where = base;
+}
+
+// Every primitive type, points and lines in several sizes
+void case_primitives() {
+    const std::string base = g_where;
+    struct Pr {
+        PipePrim prim;
+        uint32_t count;
+        float size;
+        uint32_t allowed;
+    } const prims[] = {
+        {PipePrim::kPoints, 40, 1, 0},       {PipePrim::kPoints, 40, 5, 4},       {PipePrim::kLines, 40, 1, 32},
+        {PipePrim::kLines, 40, 3, 40},       {PipePrim::kLineStrip, 30, 1, 20},   {PipePrim::kLineLoop, 20, 1, 20},
+        {PipePrim::kTriangleStrip, 20, 1, 8}, {PipePrim::kTriangleFan, 12, 1, 8}, {PipePrim::kQuads, 24, 1, 8},
+        {PipePrim::kQuadStrip, 14, 1, 8},     {PipePrim::kPolygon, 8, 1, 6},
+    };
+    for (const Pr& p : prims) {
+        char name[64];
+        snprintf(name, sizeof(name), ", primitive %u size %g", static_cast<uint32_t>(p.prim), p.size);
+        g_where = base + name;
+        Prog pr;
+        if (!program(pr, kVsColor, kFsColor)) return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        const bool quads = p.prim == PipePrim::kQuads || p.prim == PipePrim::kQuadStrip;
+        std::vector<float> fcol;
+        for (uint32_t i = 0; quads && i < p.count; ++i) {
+            float px, py;
+            if (p.prim == PipePrim::kQuads) { // convex: corners at rising angles around a centre
+                const float cx = 8.0f + float(i / 4 % 3) * 20.0f, cy = 8.0f + float(i / 12) * 24.0f;
+                const float a = 1.5707963f * float(i % 4) + frand(0.1f, 1.2f), r = frand(4, 9);
+                px = cx + r * std::cos(a), py = cy + r * std::sin(a);
+            } else { // a band with x rising
+                px = 2.0f + float(i / 2) * 9.0f + frand(0, 3), py = i % 2 ? frand(30, 46) : frand(2, 18);
+            }
+            float x, y;
+            ndc(px, py, 64, 48, x, y);
+            pos.insert(pos.end(), {x, y, 0.25f * x, 1.0f});
+            fcol.insert(fcol.end(), {0.5f + 0.4f * x, 0.5f + 0.4f * y, 0.5f - 0.3f * x + 0.2f * y, 1.0f});
+        }
+        for (uint32_t i = 0; !quads && i < p.count; ++i) {
+            float x, y;
+            if (p.prim == PipePrim::kPolygon || p.prim == PipePrim::kTriangleFan) { // convex: a circle
+                const float a = 6.2831853f * float(i) / float(p.count);
+                x = 0.8f * std::cos(a), y = 0.8f * std::sin(a);
+            } else {
+                // off any grid: x- or y-major ties and pixel-centre ties are not compared
+                ndc(frand(2.0f, 62.0f), frand(2.0f, 46.0f), 64, 48, x, y);
+            }
+            pos.insert(pos.end(), {x, y, frand(-0.5f, 0.5f), 1.0f});
+            col.push_back(rnd() | 0xff000000u);
+        }
+        sc.vbuf(0, buf(pos), 16);
+        if (quads) sc.vbuf(1, buf(fcol), 16);
+        else sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, quads ? PipeFmt::kR32G32B32A32Float : PipeFmt::kR8G8B8A8Unorm);
+        sc.st.rs.point_size = p.size, sc.st.rs.line_width = p.size;
+        sc.st.rs.flags |= abi::kPipeRsFlatFirst;
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.draw(p.prim, p.count);
+        // wide lines: the parameters of the pixels beside the line come from different points of it (UNVERIFIED model)
+        compare(sc, "primitive", p.allowed, p.size > 1 && p.prim != PipePrim::kPoints ? 4.0 : 1.0);
+    }
+    g_where = base;
+}
+
+// Per-instance attributes with divisors, gl_InstanceID, gl_VertexID, base instance
+void case_instancing() {
+    g_where += ", instancing";
+    Prog pr;
+    if (!program(pr, "#version 130\n#extension GL_ARB_draw_instanced : require\nin vec4 pos; in vec2 off; in vec4 col; out vec4 v;\n"
+                     "void main() { v = col * vec4(float(gl_InstanceID % 3) * 0.3 + 0.4, float(gl_VertexID % 5) * 0.2, 1.0, 1.0);\n"
+                     "  gl_Position = pos + vec4(off, 0.0, 0.0); }\n",
+                 kFsColor))
+        return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    std::vector<float> pos = {-1, -1, 0, 1, -0.6f, -1, 0, 1, -1, -0.5f, 0, 1, -0.7f, -0.6f, 0, 1, -0.95f, -0.7f, 0, 1, -0.5f, -0.9f, 0, 1};
+    std::vector<float> off;
+    for (uint32_t i = 0; i < 16; ++i) off.insert(off.end(), {float(i % 4) * 0.45f, float(i / 4) * 0.45f});
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 16; ++i) col.push_back(rnd() | 0xff000000u);
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(off), 8, 1), sc.vbuf(2, buf(col), 4, 2);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("off", 1, PipeFmt::kR32G32Float);
+    sc.attrib("col", 2, PipeFmt::kR8G8B8A8Unorm);
+    sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+    sc.draw(PipePrim::kTriangles, 6, 0, 10, false, 0, 3);
+    compare(sc, "instancing", 8);
+}
+
+// Matrices, arrays, integer uniforms and a uniform block in video memory
+void case_uniforms() {
+    g_where += ", uniforms";
+    Prog pr;
+    if (!program(pr, "#version 130\n#extension GL_ARB_uniform_buffer_object : require\n"
+                     "in vec4 pos; in vec4 col; out vec4 v; uniform mat4 m; uniform vec4 k[3]; uniform int sel;\n"
+                     "layout(std140) uniform B { vec4 tint; mat2 r; };\n"
+                     "void main() { v = col * k[sel] + tint; vec4 p = m * pos; p.xy = r * p.xy; gl_Position = p; }\n",
+                 "#version 130\nin vec4 v; out vec4 c; uniform vec4 bias; uniform ivec2 q;\n"
+                 "void main() { c = v + bias * float(q.x - q.y); }\n"))
+        return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kR16G16B16A16Float);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 3 * 8; ++i) {
+        pos.insert(pos.end(), {frand(-1, 1), frand(-1, 1), frand(-0.5f, 0.5f), 1.0f});
+        col.push_back(rnd());
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    set_f(pr, "m", {0.9f, 0.1f, 0, 0, -0.1f, 0.8f, 0, 0, 0, 0, 1, 0, 0.05f, -0.1f, 0, 1});
+    set_f(pr, "k", {1, 0, 0, 1, 0.5f, 0.5f, 2, 1, 0.1f, 0.9f, 0.4f, 0.5f});
+    set_i(pr, "sel", {1});
+    set_f(pr, "bias", {0.125f, -0.25f, 0.5f, 0});
+    set_i(pr, "q", {5, 3});
+    const std::vector<float> block = {0.1f, 0.0f, -0.2f, 0.0f, 0.95f, 0.2f, 0, 0, -0.2f, 0.95f, 0, 0};
+    sc.block("B", buf(block));
+    sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+    sc.draw(PipePrim::kTriangles, 3 * 8);
+    compare(sc, "uniforms", 6);
+}
+
+// A full-target quad of two triangles with texture coordinates from -0.6 to 1.6
+void quad(Scene& sc, float lo = -0.6f, float hi = 1.6f) {
+    const std::vector<float> v = {-1, -1, lo, lo, 1, -1, hi, lo, -1, 1, lo, hi, 1, -1, hi, lo, 1, 1, hi, hi, -1, 1, lo, hi};
+    sc.vbuf(0, buf(v), 16);
+    sc.attrib("pos", 0, PipeFmt::kR32G32Float, 0), sc.attrib("uv", 0, PipeFmt::kR32G32Float, 8);
+}
+
+void rgba8_texel(uint32_t l, uint32_t z, uint32_t x, uint32_t y, uint8_t* o) {
+    o[0] = static_cast<uint8_t>(x * 37 + l * 80), o[1] = static_cast<uint8_t>(y * 23 + z * 50);
+    o[2] = static_cast<uint8_t>((x ^ y) * 16), o[3] = static_cast<uint8_t>(255 - l * 40);
+}
+
+// 2D textures: mipmaps, filters, wrap modes, swizzles, float and integer formats; 3D, cube and array textures;
+// vertex shader texture fetches
+void case_textures() {
+    const std::string base = g_where;
+    const char* vs2 = "#version 130\nin vec2 pos; in vec2 uv; out vec2 t;\nvoid main() { t = uv; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    struct W {
+        abi::PipeWrap wrap;
+        abi::PipeFilter filter;
+        abi::PipeMipFilter mip;
+        float bias;
+    } const ws[] = {
+        {abi::PipeWrap::kRepeat, abi::PipeFilter::kNearest, abi::PipeMipFilter::kNone, 0},
+        {abi::PipeWrap::kRepeat, abi::PipeFilter::kLinear, abi::PipeMipFilter::kNone, 0},
+        {abi::PipeWrap::kClampToEdge, abi::PipeFilter::kLinear, abi::PipeMipFilter::kNearest, 1.3f},
+        {abi::PipeWrap::kMirroredRepeat, abi::PipeFilter::kLinear, abi::PipeMipFilter::kLinear, 0.6f},
+        {abi::PipeWrap::kClampToBorder, abi::PipeFilter::kNearest, abi::PipeMipFilter::kNearest, 2.0f},
+    };
+    {
+        Tex t2 = texture(PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k2D, 32, 16, 1, 6, rgba8_texel);
+        uint32_t i = 0;
+        for (const W& w : ws) {
+            g_where = base + ", 2D texture " + std::to_string(i++);
+            Prog pr;
+            if (!program(pr, vs2, "#version 130\nin vec2 t; out vec4 c; uniform sampler2D s; uniform float b;\n"
+                                  "void main() { c = texture(s, t, b); }\n"))
+                return;
+            Scene sc;
+            sc.prog = &pr;
+            sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+            quad(sc);
+            P::Sampler s;
+            s.wrap[0] = s.wrap[1] = s.wrap[2] = w.wrap, s.min = s.mag = w.filter, s.mip = w.mip;
+            s.border[0] = 0.25f, s.border[1] = 0.5f, s.border[2] = 0.75f, s.border[3] = 1.0f;
+            const uint8_t swz[4] = {abi::kPipeSwzB, abi::kPipeSwzR, abi::kPipeSwzG, i == 3 ? abi::kPipeSwz1 : abi::kPipeSwzA};
+            sc.sampler("s", t2, s, i >= 3 ? swz : nullptr);
+            set_f(pr, "b", {w.bias});
+            sc.clear(abi::kPipeClearColor);
+            sc.draw(PipePrim::kTriangles, 6);
+            compare(sc, "2D texture", 24);
+        }
+    }
+    struct Fmt {
+        PipeFmt fmt;
+        const char* fs;
+        PipeFmt target;
+    } const fmts[] = {
+        {PipeFmt::kR32Float, "#version 130\nin vec2 t; out vec4 c; uniform sampler2D s;\nvoid main() { c = texture(s, t); }\n",
+         PipeFmt::kR32G32B32A32Float},
+        {PipeFmt::kR16G16B16A16Float, "#version 130\nin vec2 t; out vec4 c; uniform sampler2D s;\nvoid main() { c = texture(s, t); }\n",
+         PipeFmt::kR32G32B32A32Float},
+        {PipeFmt::kR16G16Snorm, "#version 130\nin vec2 t; out vec4 c; uniform sampler2D s;\nvoid main() { c = texture(s, t); }\n",
+         PipeFmt::kR32G32B32A32Float},
+        {PipeFmt::kR8G8B8A8Uint,
+         "#version 130\nin vec2 t; out vec4 c; uniform usampler2D s;\nvoid main() { c = vec4(texelFetch(s, ivec2(t * 8.0) & 7, 0)) / 255.0; }\n",
+         PipeFmt::kR32G32B32A32Float},
+        {PipeFmt::kR16G16B16A16Sint,
+         "#version 130\nin vec2 t; out vec4 c; uniform isampler2D s;\nvoid main() { c = vec4(texture(s, t)) * 0.001; }\n",
+         PipeFmt::kR32G32B32A32Float},
+    };
+    for (const Fmt& f : fmts) {
+        g_where = base + ", texture format " + std::to_string(static_cast<uint32_t>(f.fmt));
+        const uint32_t bpe = P::fmt_info(f.fmt).bytes;
+        Tex t = texture(f.fmt, abi::PipeTexTarget::k2D, 8, 8, 1, 1, [&](uint32_t, uint32_t, uint32_t x, uint32_t y, uint8_t* o) {
+            for (uint32_t i = 0; i < bpe; ++i) o[i] = static_cast<uint8_t>((x * 131 + y * 71 + i * 29) & 0xff);
+            if (f.fmt == PipeFmt::kR32Float) {
+                const float v = float(x) * 0.7f - float(y) * 1.3f;
+                memcpy(o, &v, 4);
+            }
+            if (f.fmt == PipeFmt::kR16G16B16A16Float)
+                for (uint32_t i = 1; i < 8; i += 2) o[i] &= 0x3f;
+        });
+        Prog pr;
+        if (!program(pr, vs2, f.fs)) return;
+        Scene sc(32, 32);
+        sc.prog = &pr;
+        sc.color(0, f.target);
+        quad(sc, 0.0f, 1.0f);
+        P::Sampler s;
+        s.min = s.mag = abi::PipeFilter::kNearest, s.mip = abi::PipeMipFilter::kNone;
+        sc.sampler("s", t, s);
+        sc.clear(abi::kPipeClearColor);
+        sc.draw(PipePrim::kTriangles, 6);
+        compare(sc, "texture format", 4);
+    }
+    // 3D, cube and 2D array textures
+    {
+        g_where = base + ", 3D texture";
+        Tex t = texture(PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k3D, 8, 8, 4, 1, rgba8_texel);
+        Prog pr;
+        if (!program(pr, vs2, "#version 130\nin vec2 t; out vec4 c; uniform sampler3D s;\n"
+                              "void main() { c = texture(s, vec3(t, t.x * 0.7 + t.y * 0.2)); }\n"))
+            return;
+        Scene sc(32, 32);
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kR8G8B8A8Unorm);
+        quad(sc, 0.0f, 1.0f);
+        P::Sampler s;
+        s.min = s.mag = abi::PipeFilter::kLinear, s.mip = abi::PipeMipFilter::kNone;
+        sc.sampler("s", t, s);
+        sc.clear(abi::kPipeClearColor);
+        sc.draw(PipePrim::kTriangles, 6);
+        compare(sc, "3D texture", 16);
+    }
+    {
+        g_where = base + ", cube texture";
+        Tex t = texture(PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::kCube, 8, 8, 6, 1, rgba8_texel);
+        Prog pr;
+        if (!program(pr, vs2, "#version 130\nin vec2 t; out vec4 c; uniform samplerCube s;\n"
+                              "void main() { vec2 a = t * 6.2831853; c = texture(s, vec3(cos(a.x) * sin(a.y), sin(a.x) * sin(a.y), cos(a.y))); }\n"))
+            return;
+        Scene sc(32, 32);
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kR8G8B8A8Unorm);
+        quad(sc, 0.0f, 1.0f);
+        P::Sampler s;
+        s.min = s.mag = abi::PipeFilter::kNearest, s.mip = abi::PipeMipFilter::kNone;
+        s.wrap[0] = s.wrap[1] = s.wrap[2] = abi::PipeWrap::kClampToEdge;
+        sc.sampler("s", t, s);
+        sc.clear(abi::kPipeClearColor);
+        sc.draw(PipePrim::kTriangles, 6);
+        compare(sc, "cube texture", 16);
+    }
+    {
+        g_where = base + ", 2D array texture";
+        Tex t = texture(PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k2DArray, 8, 8, 5, 1, rgba8_texel);
+        Prog pr;
+        if (!program(pr, vs2, "#version 130\n#extension GL_EXT_texture_array : require\nin vec2 t; out vec4 c; uniform sampler2DArray s;\n"
+                              "void main() { c = texture(s, vec3(t, floor(t.x * 5.0))); }\n"))
+            return;
+        Scene sc(32, 32);
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kR8G8B8A8Unorm);
+        quad(sc, 0.0f, 1.0f);
+        P::Sampler s;
+        s.min = s.mag = abi::PipeFilter::kNearest, s.mip = abi::PipeMipFilter::kNone;
+        sc.sampler("s", t, s);
+        sc.clear(abi::kPipeClearColor);
+        sc.draw(PipePrim::kTriangles, 6);
+        compare(sc, "2D array texture", 4);
+    }
+    {
+        g_where = base + ", vertex texture";
+        Tex t = texture(PipeFmt::kR32Float, abi::PipeTexTarget::k2D, 4, 4, 1, 1, [](uint32_t, uint32_t, uint32_t x, uint32_t y, uint8_t* o) {
+            const float v = float(x + y * 4) * 0.05f - 0.4f;
+            memcpy(o, &v, 4);
+        });
+        Prog pr;
+        if (!program(pr, "#version 130\nin vec2 pos; in vec2 uv; out vec4 v; uniform sampler2D h;\n"
+                         "void main() { float z = textureLod(h, uv, 0.0).x; v = vec4(z + 0.5, uv, 1.0); gl_Position = vec4(pos + z * 0.3, 0.0, 1.0); }\n",
+                     kFsColor))
+            return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        quad(sc, 0.1f, 0.9f);
+        P::Sampler s;
+        s.min = s.mag = abi::PipeFilter::kNearest, s.mip = abi::PipeMipFilter::kNone;
+        sc.sampler("h", t, s);
+        sc.clear(abi::kPipeClearColor);
+        sc.draw(PipePrim::kTriangles, 6);
+        compare(sc, "vertex texture", 8);
+    }
+    g_where = base;
+}
+
+// Four targets of different formats with blending of their own, and one colour written to all of three targets
+void case_mrt() {
+    const std::string base = g_where;
+    {
+        g_where = base + ", MRT";
+        Prog pr;
+        if (!program(pr, kVsColor, "#version 130\nin vec4 v;\nvoid main() { gl_FragData[0] = v; gl_FragData[1] = v.yzxw * 2.0 - 0.5;\n"
+                                   "  gl_FragData[2] = vec4(v.x * 100.0); gl_FragData[3] = v.wzyx; }\n"))
+            return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm), sc.color(1, PipeFmt::kR16G16B16A16Float), sc.color(2, PipeFmt::kR32Float);
+        sc.color(3, PipeFmt::kR16G16Unorm);
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        for (uint32_t i = 0; i < 3 * 10; ++i) {
+            pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), 0, 1});
+            col.push_back(rnd());
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        P::Blend& b0 = sc.st.blend[0];
+        b0.enable = true, b0.src_rgb = b0.src_a = abi::PipeBlendFactor::kSrcAlpha;
+        b0.dst_rgb = b0.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+        P::Blend& b1 = sc.st.blend[1];
+        b1.enable = true, b1.src_rgb = b1.dst_rgb = b1.src_a = b1.dst_a = abi::PipeBlendFactor::kOne;
+        sc.st.blend[3].color_mask = 0x5;
+        sc.clear(abi::kPipeClearColor, {0.2f, 0.4f, 0.6f, 0.8f});
+        sc.draw(PipePrim::kTriangles, 3 * 10);
+        compare(sc, "MRT", 8);
+    }
+    {
+        g_where = base + ", colour to all targets";
+        Prog pr;
+        if (!program(pr, kVsColor, "#version 120\nvarying vec4 v;\nvoid main() { gl_FragColor = v * 0.5 + 0.25; }\n")) return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kR8G8B8A8Unorm), sc.color(1, PipeFmt::kR16G16B16A16Float), sc.color(2, PipeFmt::kB8G8R8A8Unorm);
+        std::vector<float> pos = {-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 0.5f, 0.9f, 0, 1, 0.9f, -0.8f, 0, 1, -0.2f, 0.1f, 0, 1};
+        std::vector<uint32_t> col = {0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0x80808080u, 0x40c0a020u, 0xffffffffu};
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 0});
+        sc.draw(PipePrim::kTriangles, 6);
+        compare(sc, "colour to all targets", 6);
+    }
+    g_where = base;
+}
+
+// Blend equations and factors, the constant colour, colour masks, logic operations
+void case_blend() {
+    const std::string base = g_where;
+    using F = abi::PipeBlendFactor;
+    using E = abi::PipeBlendEq;
+    struct B {
+        F src, dst;
+        E eq;
+        bool logic;
+        abi::PipeLogicOp op;
+    } const bs[] = {
+        {F::kSrcAlpha, F::kOneMinusSrcAlpha, E::kAdd, false, {}}, {F::kOne, F::kOne, E::kSubtract, false, {}},
+        {F::kDstColor, F::kSrcColor, E::kReverseSubtract, false, {}}, {F::kOne, F::kOne, E::kMin, false, {}},
+        {F::kOne, F::kOne, E::kMax, false, {}}, {F::kConstColor, F::kOneMinusConstAlpha, E::kAdd, false, {}},
+        {F::kSrcAlphaSaturate, F::kOneMinusDstAlpha, E::kAdd, false, {}}, {F::kOne, F::kZero, E::kAdd, true, abi::PipeLogicOp::kXor},
+        {F::kOne, F::kZero, E::kAdd, true, abi::PipeLogicOp::kAndInverted},
+    };
+    uint32_t i = 0;
+    for (const B& b : bs) {
+        g_where = base + ", blend " + std::to_string(i++);
+        Prog pr;
+        if (!program(pr, kVsColor, kFsColor)) return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        // logic operations on exact source bytes: one colour per triangle
+        for (uint32_t k = 0; k < 3 * 8; ++k) {
+            pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), 0, 1});
+            col.push_back(b.logic && k % 3 ? col.back() : rnd());
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        P::Blend& bl = sc.st.blend[0];
+        bl.enable = !b.logic, bl.src_rgb = b.src, bl.dst_rgb = b.dst, bl.eq_rgb = b.eq;
+        bl.src_a = b.src == F::kSrcAlphaSaturate ? F::kOne : b.src, bl.dst_a = b.dst, bl.eq_a = b.eq;
+        bl.logic = b.logic, bl.logic_op = b.op, bl.color_mask = i == 3 ? 0xb : 0xf;
+        sc.st.blend_color[0] = 0.3f, sc.st.blend_color[1] = 0.6f, sc.st.blend_color[2] = 0.9f, sc.st.blend_color[3] = 0.4f;
+        sc.clear(abi::kPipeClearColor, {0.3f, 0.5f, 0.7f, 0.5f});
+        sc.draw(PipePrim::kTriangles, 3 * 8);
+        compare(sc, "blend", 8);
+    }
+    g_where = base;
+}
+
+// Depth tests on each depth format, stencil writes then tests, polygon offset
+void case_depth_stencil() {
+    const std::string base = g_where;
+    for (PipeFmt zf : {PipeFmt::kZ16Unorm, PipeFmt::kZ24UnormS8Uint, PipeFmt::kZ32Float}) {
+        g_where = base + ", depth format " + std::to_string(static_cast<uint32_t>(zf));
+        Prog pr;
+        if (!program(pr, kVsColor, kFsColor)) return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        const Zs z = depth_target(zf, sc.w, sc.h);
+        sc.zs = &z;
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        for (uint32_t k = 0; k < 3 * 16; ++k) {
+            pos.insert(pos.end(), {frand(-1.1f, 1.1f), frand(-1.1f, 1.1f), frand(-0.95f, 0.95f), 1});
+            col.push_back(rnd() | 0xff000000u);
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil, {0, 0, 0, 1}, 0.9f, 0);
+        sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
+        const bool stencil = zf == PipeFmt::kZ24UnormS8Uint;
+        if (stencil) {
+            sc.st.ds.stencil = true;
+            sc.st.ds.front.func = abi::PipeCompare::kAlways, sc.st.ds.front.zpass = abi::PipeStencilOp::kIncrSat;
+            sc.st.ds.front.zfail = abi::PipeStencilOp::kInvert, sc.st.ds.front.ref = 3;
+            sc.st.ds.back = sc.st.ds.front, sc.st.ds.back.zpass = abi::PipeStencilOp::kReplace;
+        }
+        sc.draw(PipePrim::kTriangles, 3 * 12);
+        if (stencil) { // the last triangles only where the stencil is 1
+            sc.st.ds.front.func = sc.st.ds.back.func = abi::PipeCompare::kEqual;
+            sc.st.ds.front.ref = sc.st.ds.back.ref = 1;
+            sc.st.ds.front.zpass = sc.st.ds.back.zpass = abi::PipeStencilOp::kKeep;
+            sc.st.ds.depth_func = abi::PipeCompare::kAlways;
+        } else { // offset towards the viewer: equal depths pass
+            sc.st.ds.depth_func = abi::PipeCompare::kLessEqual;
+            sc.st.rs.flags |= abi::kPipeRsOffsetFill, sc.st.rs.offset_units = -4, sc.st.rs.offset_factor = -1;
+        }
+        sc.draw(PipePrim::kTriangles, 3 * 4, 3 * 12);
+        compare(sc, "depth and stencil", 12);
+    }
+    g_where = base;
+}
+
+// Clip distances, primitives crossing every plane of the view volume, the D3D depth range
+void case_clipping() {
+    const std::string base = g_where;
+    for (uint32_t half_z = 0; half_z < 2; ++half_z) {
+        g_where = base + (half_z ? ", clipping with half z" : ", clipping");
+        Prog pr;
+        if (!program(pr, "#version 130\nin vec4 pos; in vec4 col; out vec4 v; uniform vec4 plane[2];\n"
+                         "void main() { v = col; gl_Position = pos; gl_ClipDistance[0] = dot(pos, plane[0]);\n"
+                         "  gl_ClipDistance[1] = dot(pos, plane[1]); }\n",
+                     kFsColor))
+            return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        const Zs z = depth_target(PipeFmt::kZ24UnormS8Uint, sc.w, sc.h);
+        sc.zs = &z;
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        for (uint32_t k = 0; k < 3 * 20; ++k) {
+            const float w = frand(-0.3f, 2.0f);
+            pos.insert(pos.end(), {frand(-2, 2), frand(-2, 2), frand(-2.5f, 2.5f), w});
+            col.push_back(rnd() | 0xff000000u);
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        set_f(pr, "plane", {0.6f, 0.3f, 0, 0.5f, -0.2f, 0.7f, 0.1f, 0.6f});
+        sc.st.rs.clip_mask = half_z ? 1u : 3u;
+        if (half_z) sc.st.rs.flags |= abi::kPipeRsClipHalfZ;
+        sc.st.vp.znear = 0.2f, sc.st.vp.zfar = 0.8f;
+        sc.st.ds.depth_test = sc.st.ds.depth_write = true;
+        sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0, 0, 0, 1}, 1.0f);
+        sc.draw(PipePrim::kTriangles, 3 * 20);
+        compare(sc, "clipping", 16);
+    }
+    g_where = base;
+}
+
+// Loops, conditions and discard of the fragment shader with uniform bounds
+void case_flow() {
+    g_where += ", flow control";
+    Prog pr;
+    if (!program(pr, kVsColor,
+                 "#version 130\nin vec4 v; out vec4 c; uniform int n;\n"
+                 "void main() { vec4 s = vec4(0.0); for (int i = 0; i < n; ++i) { if (i == 2) continue; s += v * float(i);\n"
+                 "    if (s.x > 3.0) break; }\n"
+                 "  if (fract(gl_FragCoord.x * 0.25) < 0.3 && v.y > 0.5) discard;\n"
+                 "  c = s.x > 1.5 ? s * 0.1 : vec4(v.zyx, 1.0); }\n"))
+        return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kR8G8B8A8Unorm);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t k = 0; k < 3 * 10; ++k) {
+        pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), 0, 1});
+        col.push_back(rnd());
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    set_i(pr, "n", {7});
+    sc.clear(abi::kPipeClearColor, {0.5f, 0.5f, 0.5f, 1});
+    sc.draw(PipePrim::kTriangles, 3 * 10);
+    compare(sc, "flow control", 8);
+}
+
+// Culling, front faces, two-sided colours, flat and linear interpolation, provoking vertex, gl_FragCoord with both
+// origins, point sprites, viewport and scissor
+void case_raster() {
+    const std::string base = g_where;
+    struct R {
+        const char* name;
+        uint32_t flags;
+        abi::PipeCull cull;
+        bool sprite, scissor;
+        abi::PipePolyMode front = abi::PipePolyMode::kFill, back = abi::PipePolyMode::kFill;
+    } const rs[] = {
+        {"polygon modes", abi::kPipeRsFrontCcw, abi::PipeCull::kNone, false, false, abi::PipePolyMode::kLine, abi::PipePolyMode::kPoint},
+        {"cull back", abi::kPipeRsFrontCcw, abi::PipeCull::kBack, false, false},
+        {"cull front, clockwise", 0, abi::PipeCull::kFront, false, false},
+        {"two-sided", abi::kPipeRsFrontCcw | abi::kPipeRsTwoSide, abi::PipeCull::kNone, false, false},
+        {"flat colours, first vertex", abi::kPipeRsFrontCcw | abi::kPipeRsFlatShade | abi::kPipeRsFlatFirst, abi::PipeCull::kNone, false, false},
+        {"frag coord lower left, scissor", abi::kPipeRsFrontCcw | abi::kPipeRsFragCoordLowerLeft, abi::PipeCull::kNone, false, true},
+        {"point sprites", abi::kPipeRsFrontCcw | abi::kPipeRsPointSprite | abi::kPipeRsProgPointSize, abi::PipeCull::kNone, true, false},
+        {"point sprites lower left", abi::kPipeRsFrontCcw | abi::kPipeRsPointSprite | abi::kPipeRsPointSpriteLowerLeft, abi::PipeCull::kNone,
+         true, false},
+    };
+    for (const R& r : rs) {
+        g_where = base + ", " + r.name;
+        Prog pr;
+        const char* vs = "#version 130\nin vec4 pos; in vec4 col; noperspective out vec4 lin; flat out vec4 fl;\n"
+                         "void main() { gl_FrontColor = col; gl_BackColor = col.zxyw; lin = col.yzxw; fl = col.wzyx;\n"
+                         "  gl_PointSize = 2.0 + col.x * 6.0; gl_Position = pos; }\n";
+        const char* fs = r.sprite ? "#version 130\nvoid main() { gl_FragColor = vec4(gl_PointCoord, gl_Color.z, 1.0); }\n"
+                         : !strcmp(r.name, "frag coord lower left, scissor")
+                             ? "#version 130\nnoperspective in vec4 lin; flat in vec4 fl;\n"
+                               "void main() { gl_FragColor = vec4(gl_FragCoord.xy / vec2(64.0, 48.0), gl_FragCoord.z, 1.0) * 0.5 + lin * 0.25 + fl * 0.25; }\n"
+                             : "#version 130\nnoperspective in vec4 lin;\nvoid main() { gl_FragColor = gl_FrontFacing ? gl_Color : gl_Color * 0.5 + lin * 0.5; }\n";
+        if (!program(pr, vs, fs)) return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        const uint32_t n = r.sprite ? 30 : 3 * 12;
+        for (uint32_t k = 0; k < n; ++k) {
+            const float w = frand(0.6f, 1.8f);
+            pos.insert(pos.end(), {frand(-1.1f, 1.1f) * w, frand(-1.1f, 1.1f) * w, frand(-0.9f, 0.9f) * w, w});
+            col.push_back(rnd() | 0xff000000u);
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.st.rs.flags = r.flags, sc.st.rs.cull = r.cull, sc.st.rs.point_size = r.back == abi::PipePolyMode::kPoint ? 3 : 7;
+        sc.st.rs.poly_front = r.front, sc.st.rs.poly_back = r.back;
+        if (r.scissor) {
+            sc.st.scissor_en = true, sc.st.scissor = {5, 7, 41, 30};
+            sc.st.vp = {4, -3, 50, 44, 0, 1};
+        }
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.draw(r.sprite ? PipePrim::kPoints : PipePrim::kTriangles, n);
+        compare(sc, r.name, r.sprite ? 24 : r.front != abi::PipePolyMode::kFill ? 32 : 10);
+    }
+    g_where = base;
+}
+
+// Integer and wide float targets: their clears and integer fragment outputs
+void case_targets() {
+    g_where += ", integer targets";
+    Prog pr;
+    if (!program(pr, "#version 130\nin vec4 pos; in ivec4 col; flat out ivec4 v;\nvoid main() { v = col; gl_Position = pos; }\n",
+                 "#version 130\nflat in ivec4 v; out ivec4 c;\nvoid main() { c = v * 3 - 100; }\n"))
+        return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kR32G32B32A32Sint);
+    std::vector<float> pos;
+    std::vector<int32_t> col;
+    for (uint32_t k = 0; k < 3 * 6; ++k) {
+        pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), 0, 1});
+        for (int c = 0; c < 4; ++c) col.push_back(static_cast<int32_t>(rnd()) >> 4);
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 16);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR32G32B32A32Sint);
+    const uint32_t bits[4] = {7, 0xfffffff0u, 123456, 0x80000000u};
+    sc.clear(abi::kPipeClearColor, {0, 0, 0, 0}, 1, 0, bits);
+    sc.draw(PipePrim::kTriangles, 3 * 6);
+    compare(sc, "integer targets", 6);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 1;
+    g_rng = argc > 2 ? static_cast<uint32_t>(atoi(argv[2])) : 1;
+    for (uint32_t round = 0; round < rounds; ++round)
+        for (uint32_t k = 0; k < kCards; ++k) {
+            if (!open_card(static_cast<CardKind>(k))) continue;
+            abi::PipeCaps caps{};
+            dev()->pipe_caps(dev(), caps);
+            check(caps.level == static_cast<uint32_t>(abi::PipeLevel::kSm4), "level %u", caps.level);
+            const std::string card = kCard[k].name;
+            auto run = [&](void (*f)()) {
+                g_where = card;
+                f();
+            };
+            run(case_triangles);
+            run(case_attributes);
+            run(case_attrib_value);
+            run(case_indices);
+            run(case_primitives);
+            run(case_instancing);
+            run(case_uniforms);
+            run(case_textures);
+            run(case_mrt);
+            run(case_blend);
+            run(case_depth_stencil);
+            run(case_clipping);
+            run(case_flow);
+            run(case_raster);
+            run(case_targets);
+            g_where = card;
+            finish();
+            const auto& c = g_emu.count;
+            printf("%s: %lu packets, %lu draws, %lu triangles, %lu lines, %lu points, %lu pixels\n", kCard[k].name,
+                   static_cast<unsigned long>(c.packets), static_cast<unsigned long>(c.draws), static_cast<unsigned long>(c.triangles),
+                   static_cast<unsigned long>(c.lines), static_cast<unsigned long>(c.points), static_cast<unsigned long>(c.pixels));
+        }
+    printf("%lu pixels compared\n", static_cast<unsigned long>(g_pixels));
+    printf("R600 PIPE TEST %s (%d checks, %d failed)\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+}

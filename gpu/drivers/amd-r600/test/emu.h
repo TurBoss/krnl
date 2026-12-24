@@ -11,6 +11,7 @@
 #include "tiling.h"
 
 #include <array>
+#include <list>
 #include <set>
 #include <unordered_map>
 
@@ -85,6 +86,15 @@ constexpr uint32_t kDbRenderControl = 0x28d0c, kDbRenderOverride = 0x28d10;
 constexpr uint32_t kPaScAaConfig = 0x28c04, kPaSuVtxCntl = 0x28c08, kCbClrcmpControl = 0x28c30,
                    kCbClrcmpSrc = 0x28c34, kCbClrcmpDst = 0x28c38, kCbClrcmpMsk = 0x28c3c, kPaScAaMask = 0x28c48;
 
+constexpr uint32_t kVgtMultiPrimIbResetIndx = 0x2840c, kVgtMultiPrimIbResetEn = 0x28a94, kSpiInputZ = 0x286d8;
+constexpr uint32_t kPaClVsOutCntl = 0x2881c, kPaSuPointSize = 0x28a00, kPaSuPointMinmax = 0x28a04, kPaSuLineCntl = 0x28a08,
+                   kPaScLineCntl = 0x28c00;
+constexpr uint32_t kPaClGbVertClipAdj = 0x28c0c, kPaClGbVertDiscAdj = 0x28c10, kPaClGbHorzClipAdj = 0x28c14,
+                   kPaClGbHorzDiscAdj = 0x28c18;
+constexpr uint32_t kPaSuPolyOffsetDbFmtCntl = 0x28df8, kPaSuPolyOffsetClamp = 0x28dfc,
+                   kPaSuPolyOffsetFrontScale = 0x28e00; // FRONT_SCALE, FRONT_OFFSET, BACK_SCALE, BACK_OFFSET
+constexpr uint32_t kPaClUcp0X = 0x28e20;               // 6 planes of X, Y, Z, W
+
 constexpr uint32_t kAluConst = 0x30000, kResource = 0x38000, kSampler = 0x3c000, kCtlConst = 0x3cff0,
                    kLoopConst = 0x3e200, kBoolConst = 0x3e380, kRegEnd = 0x40000;
 } // namespace mm
@@ -95,7 +105,7 @@ public:
     std::function<void(const std::string&)> error;
     struct Counts {
         uint64_t kicks = 0, packets = 0, draws = 0, triangles = 0, culled = 0, quads = 0, pixels = 0, syncs = 0,
-                 fences = 0;
+                 fences = 0, lines = 0, points = 0;
     } count;
 
     // ramcfg: MC_ARB_RAMCFG (R700) or RAMCFG (R600) as the memory controller reports it
@@ -368,13 +378,20 @@ private:
             if (need(5, "EVENT_WRITE_EOP")) event_eop(b);
             break;
         case 0x2a:
-            if (need(1, "INDEX_TYPE")) R(mm::kVgtIndexType) = b[0] & 3, index_type_ = true;
+            if (need(1, "INDEX_TYPE")) R(mm::kVgtIndexType) = b[0] & 3, index_swap_ = b[0] >> 2 & 3, index_type_ = true;
             break;
         case 0x2f:
             if (need(1, "NUM_INSTANCES")) num_instances_ = b[0] ? b[0] : 1, instances_ = true;
             break;
         case 0x2d:
             if (need(2, "DRAW_INDEX_AUTO")) draw_auto(b[0], b[1]);
+            break;
+        case 0x2b:
+            if (need(4, "DRAW_INDEX")) draw_index(b);
+            break;
+        case 0x2e:
+            if (b.size() < 2) fail("DRAW_INDEX_IMMD without INDEX_COUNT and DRAW_INITIATOR");
+            else draw_index_immd(b);
             break;
         case 0x73:
             if (need(1, "SURFACE_BASE_UPDATE")) base_update(b[0]);
@@ -577,6 +594,8 @@ private:
         uint32_t param[32][4] = {};
         uint32_t params = 0; // mask of exported parameters
         bool has_pos = false;
+        float misc[4] = {}, cc[8] = {}; // VS_OUT_MISC_VEC, VS_OUT_CCDIST0/1
+        uint8_t pos_got = 0;            // ClipState::slot kinds the VS exported
     };
 
     Stage stage(bool pixel) {
@@ -617,36 +636,21 @@ private:
         if (s.stack > stack)
             fail(std::string(pixel ? "PS" : "VS") + " STACK_SIZE " + std::to_string(s.stack) +
                  " exceeds SQ_STACK_RESOURCE_MGMT_1 " + std::to_string(stack));
+        if (pixel && res >> 31 & 1) fail("SQ_PGM_RESOURCES_PS CLAMP_CONSTS is not modelled");
         if (pixel && chip_ == Chip::kR600 && !(res >> 28 & 1))
             fail("SQ_PGM_RESOURCES_PS UNCACHED_FIRST_INST must be set on the R600 (R6xx registers)");
         return s;
     }
 
     void draw_auto(uint32_t n, uint32_t init) {
-        using namespace mm;
-        ++count.draws;
-        check_base_updates("a draw");
-        if ((init & 3) != 2) return fail("DRAW_INDEX_AUTO SOURCE_SELECT " + std::to_string(init & 3));
-        if (init & 0x1c) return fail("DRAW_INITIATOR MAJOR_MODE 1 and SPRITE_EN are not modelled");
-        if (!index_type_ || !instances_)
-            fail("draw before INDEX_TYPE and NUM_INSTANCES (3D guide 5.3.2.2, 5.3.2.6)");
-        if (R(kVgtGsMode) & 3) return fail("VGT_GS_MODE is not modelled");
-        const uint32_t prim = R(kVgtPrimitiveType) & 0x3f;
-        if (prim != 4) return fail("VGT primitive type " + std::to_string(prim) + " is not modelled");
-        if (R(kSxMisc) & 1) return; // MULTIPASS: kill all primitives
-        for (uint32_t t = 0; t < 8; ++t) cb_surface(t, cb_[t]);
-        db_surface();
-        for (uint32_t inst = 0; inst < num_instances_; ++inst) {
-            std::vector<Vtx> v(n);
-            run_vs(v, inst);
-            for (uint32_t t = 0; t + 3 <= n; t += 3) {
-                const Vtx* tri[3] = {&v[t], &v[t + 1], &v[t + 2]};
-                triangle(tri);
-            }
-        }
+        if (!draw_start(init, 2, "DRAW_INDEX_AUTO")) return;
+        std::vector<uint32_t> idx(n);
+        for (uint32_t i = 0; i < n; ++i) idx[i] = i;
+        draw_prims(idx, false);
     }
 
-    void run_vs(std::vector<Vtx>& v, uint32_t inst) {
+    // ids: vertex indices after VGT_INDX_OFFSET and the VGT_MIN/MAX_VTX_INDX clamp
+    void run_vs(std::vector<Vtx>& v, uint32_t inst, const std::vector<uint32_t>& ids) {
         using namespace mm;
         Stage s = stage(false);
         const uint32_t exports = (R(kSpiVsOutConfig) >> 1 & 31) + 1;
@@ -657,18 +661,17 @@ private:
             const uint32_t n = std::min<uint32_t>(wave, static_cast<uint32_t>(v.size()) - first);
             l.resize(n);
             for (uint32_t i = 0; i < n; ++i) {
-                // auto index: offset, then the clamp (VGT_INDX_OFFSET, VGT_MIN/MAX_VTX_INDX)
-                uint32_t idx = first + i + R(kVgtIndxOffset);
-                idx = std::clamp(idx, R(kVgtMinVtxIndx), R(kVgtMaxVtxIndx));
-                l.reg(i, 0)[0] = idx; // 3D guide 2.5.3: R0 holds the vertex ID
+                l.reg(i, 0)[0] = ids[first + i]; // 3D guide 2.5.3: R0 holds the vertex ID
                 l.reg(i, 0)[3] = inst; // UNVERIFIED: mesa sfn_shader_vs.cpp:520 instance ID in R0.w
             }
             s.exp = [&](uint32_t type, uint32_t base, uint32_t lane, const uint32_t c[4], uint32_t mask) {
                 Vtx& x = v[first + lane];
-                if (mask != 0xf) fail("VS export with a component mask");
+                if (mask != 0xf && !(type == 1 && base > 60)) fail("VS export with a component mask");
                 if (type == 1 && base == 60) {
                     for (int k = 0; k < 4; ++k) x.pos[k] = sqi::uf(c[k]);
                     x.has_pos = true;
+                } else if (type == 1 && base > 60 && base < 64) {
+                    pos_export(x, base - 60, c, mask);
                 } else if (type == 2) {
                     if (base >= exports) fail("VS exports parameter " + std::to_string(base) + " beyond VS_EXPORT_COUNT");
                     std::copy(c, c + 4, x.param[base]);
@@ -734,45 +737,105 @@ private:
         const Vtx* v;
     };
 
-    void triangle(const Vtx* const* in) {
+    // PA_CL_VTE_CNTL (R6xx registers): VTX_W0_FMT 0 takes W as 1/W; VTX_XY_FMT, VTX_Z_FMT: already divided.
+    // Window x, y with pixel centres on the grid of .5 (PA_SU_VTX_CNTL PIX_CENTER), window z and 1/W.
+    void window_f(const Vtx& v, double& x, double& y, double& z, double& rw) {
         using namespace mm;
-        ++count.triangles;
-        const uint32_t clip = R(kPaClClipCntl), vte = R(kPaClVteCntl), mode = R(kPaSuScModeCntl), vtx = R(kPaSuVtxCntl);
-        if (!(clip & 1u << 16) || clip & 0x3f) fail("PA_CL_CLIP_CNTL: clipping is not modelled");
-        if (mode & 0x18) fail("PA_SU_SC_MODE_CNTL POLY_MODE is not modelled");
-        if (R(kPaScModeCntl) & 1 || R(kPaScAaConfig) & 3) fail("multisampling is not modelled");
-        if ((R(kClipRectRule) & 0xffff) != 0xffff) fail("PA_SC_CLIPRECT_RULE: clip rectangles are not modelled");
+        const uint32_t vte = R(kPaClVteCntl), mode = R(kPaSuScModeCntl), vtx = R(kPaSuVtxCntl), wo = R(kWindowOffset);
         float vp[6];
         for (int i = 0; i < 6; ++i) vp[i] = sqi::uf(R(kPaClVportXscale + 4 * i));
-        const uint32_t wo = R(kWindowOffset);
-        SVtx s[3];
-        for (int i = 0; i < 3; ++i) {
-            const float* p = in[i]->pos;
-            // PA_CL_VTE_CNTL: VTX_W0_FMT 0 takes W as 1/W; VTX_XY_FMT, VTX_Z_FMT: already divided
-            const double rw = vte >> 10 & 1 ? 1.0 / p[3] : p[3];
-            double x = vte >> 8 & 1 ? p[0] : p[0] * rw, y = vte >> 8 & 1 ? p[1] : p[1] * rw;
-            double z = vte >> 9 & 1 ? p[2] : p[2] * rw;
-            if (vte & 1) x *= vp[0];
-            if (vte & 2) x += vp[1];
-            if (vte & 4) y *= vp[2];
-            if (vte & 8) y += vp[3];
-            if (vte & 16) z *= vp[4];
-            if (vte & 32) z += vp[5];
-            if (mode >> 16 & 1) x += sext(wo & 0x7fff, 15), y += sext(wo >> 16 & 0x7fff, 15);
-            if (!(vtx & 1)) x += 0.5, y += 0.5; // PIX_CENTER 0: centres at 0.0 move onto the grid of .5
-            s[i] = {quantize(x, vtx), quantize(y, vtx), z, rw, in[i]};
-        }
-        int64_t area = (s[1].x - s[0].x) * (s[2].y - s[0].y) - (s[2].x - s[0].x) * (s[1].y - s[0].y);
+        const float* p = v.pos;
+        rw = vte >> 10 & 1 ? 1.0 / p[3] : p[3];
+        x = vte >> 8 & 1 ? p[0] : p[0] * rw, y = vte >> 8 & 1 ? p[1] : p[1] * rw;
+        z = vte >> 9 & 1 ? p[2] : p[2] * rw;
+        if (vte & 1) x *= vp[0];
+        if (vte & 2) x += vp[1];
+        if (vte & 4) y *= vp[2];
+        if (vte & 8) y += vp[3];
+        if (vte & 16) z *= vp[4];
+        if (vte & 32) z += vp[5];
+        if (mode >> 16 & 1) x += sext(wo & 0x7fff, 15), y += sext(wo >> 16 & 0x7fff, 15);
+        if (!(vtx & 1)) x += 0.5, y += 0.5; // PIX_CENTER 0: centres at 0.0 move onto the grid of .5
+    }
+
+    // UNVERIFIED: primitives with a NaN or infinite window coordinate are dropped (PA_CL_NANINF_CNTL is not modelled)
+    bool window_ok(double x, double y, double z, double rw) {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(rw)) return false;
+        if (std::fabs(x) < 0x1p24 && std::fabs(y) < 0x1p24) return true;
+        return fail("window coordinates beyond +-2^24 are not modelled"), false;
+    }
+
+    bool window(const Vtx* v, SVtx& s) {
+        double x, y, z, rw;
+        window_f(*v, x, y, z, rw);
+        if (!window_ok(x, y, z, rw)) return false;
+        const uint32_t vtx = R(mm::kPaSuVtxCntl);
+        s = {quantize(x, vtx), quantize(y, vtx), z, rw, v};
+        return true;
+    }
+
+    static int64_t cross(const SVtx& a, const SVtx& b, const SVtx& c) {
+        return (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+    }
+
+    // edges: bit e set when edge (e, e + 1) belongs to the primitive's outline (quads and polygons have inner ones)
+    void triangle(const Vtx* const* in, const Vtx* provoking, uint8_t edges = 7) {
+        using namespace mm;
+        ++count.triangles;
+        const uint32_t mode = R(kPaSuScModeCntl);
+        if (R(kPaScModeCntl) & 1 || R(kPaScAaConfig) & 3) fail("multisampling is not modelled");
+        if ((R(kClipRectRule) & 0xffff) != 0xffff) fail("PA_SC_CLIPRECT_RULE: clip rectangles are not modelled");
+        std::list<Vtx> pool;
+        std::vector<const Vtx*> poly(in, in + 3);
+        if (!cl_.off && !clip_polygon(poly, pool)) return;
+        std::vector<SVtx> w(poly.size());
+        for (size_t i = 0; i < poly.size(); ++i)
+            if (!window(poly[i], w[i])) return;
+        size_t f = 1;
+        int64_t area = 0;
+        for (; f + 1 < w.size() && !(area = cross(w[0], w[f], w[f + 1])); ++f) {}
         if (!area) return;
         // UNVERIFIED reading of FACE "0 - positive cross product is front (CCW)": counter-clockwise as seen on the
         // screen with y down, which is a negative cross product of the window coordinates (mesa r600_state.c
         // S_028814_FACE(!front_ccw) for window surfaces)
         const bool front = (area < 0) != static_cast<bool>(mode >> 2 & 1);
         if ((front && mode & 1) || (!front && mode & 2)) return void(++count.culled);
-        const uint32_t pv = mode >> 19 & 1 ? 2 : 0; // PROVOKING_VTX_LAST
-        const Vtx* provoking = s[pv].v;
-        if (area < 0) std::swap(s[1], s[2]), area = -area;
-        raster(s, area, front, provoking);
+        // POLY_OFFSET_FRONT_ENABLE 11, POLY_OFFSET_BACK_ENABLE 12
+        const bool offset = mode >> (front ? 11 : 12) & 1;
+        double dz = 0;
+        if (offset) {
+            const SVtx t[3] = {w[0], w[f], w[f + 1]};
+            double zmax = 0;
+            for (const SVtx& x : w) zmax = std::max(zmax, std::fabs(x.z));
+            dz = poly_offset(z_slope(t), zmax, !front);
+        }
+        // POLY_MODE 4:3 (0 off, 1 dual), POLYMODE_FRONT_PTYPE 7:5, POLYMODE_BACK_PTYPE 10:8 (0 points, 1 lines, 2 triangles)
+        const uint32_t pm = mode >> 3 & 3;
+        if (pm > 1) return fail("PA_SU_SC_MODE_CNTL POLY_MODE " + std::to_string(pm) + " is reserved");
+        const uint32_t type = pm ? mode >> (front ? 5 : 8) & 7 : 2;
+        if (type > 2)
+            return fail(std::string("PA_SU_SC_MODE_CNTL POLYMODE_") + (front ? "FRONT" : "BACK") + "_PTYPE " +
+                        std::to_string(type) + " is reserved");
+        if (type < 2) {
+            // UNVERIFIED, GL rule: the outline of the unclipped polygon; edges made by clipping and the inner
+            // edges of quads and polygons are not drawn, points only at its vertices
+            for (uint32_t e = 0; e < 3; ++e)
+                if (edges >> e & 1) {
+                    if (type) line(in[e], in[(e + 1) % 3], provoking, front, offset ? &dz : nullptr);
+                    else point(in[e], provoking, front, offset ? &dz : nullptr);
+                }
+            return;
+        }
+        prim_ = PrimCtx{};
+        for (size_t i = 1; i + 1 < w.size(); ++i) {
+            SVtx s[3] = {w[0], w[i], w[i + 1]};
+            int64_t a = cross(s[0], s[1], s[2]);
+            if (!a) continue;
+            if (offset)
+                for (SVtx& x : s) x.z += dz;
+            if (a < 0) std::swap(s[1], s[2]), a = -a;
+            raster(s, a, front, provoking);
+        }
     }
 
     // Top-left fill rule at pixel centres (UNVERIFIED: not in the documents; GL and D3D rule)
@@ -837,7 +900,10 @@ private:
         if (c0 >> 15 & 0xf) fail("SPI_PS_IN_CONTROL_0 PARAM_GEN is not modelled");
         if (c1 & 1 || c1 >> 24 & 1) fail("SPI_PS_IN_CONTROL_1 GEN_INDEX_PIX and FIXED_PT_POSITION are not modelled");
         if (R(kSpiFogCntl) & 1) fail("SPI_FOG_CNTL PASS_FOG_THROUGH_PS is not modelled");
-        if (R(kSpiInterpControl0) & 2) fail("point sprites are not modelled");
+        if (c0 >> 8 & 1 && !(R(kSpiInputZ) & 1))
+            fail("SPI_PS_IN_CONTROL_0 POSITION_ENA without SPI_INPUT_Z PROVIDE_Z_TO_SPI (UNVERIFIED: mesa r600_state.c:2607)");
+        const bool persp_off = R(kPaSuScModeCntl) >> 20 & 1; // PERSP_CORR_DIS
+        const std::vector<uint32_t> sprite_ins = sprite_inputs(ninterp);
         const bool linear_ok = c0 >> 29 & 1, persp_ok = c0 >> 28 & 1 || !linear_ok;
         const uint32_t vs_exports = (R(kSpiVsOutConfig) >> 1 & 31) + 1;
         // Input i: GPR i (3D guide 3.7), the VS parameter of its SEMANTIC or DEFAULT_VAL
@@ -856,7 +922,8 @@ private:
             in.flat = R(kSpiInterpControl0) & 1 && c >> 10 & 1;
             in.linear = c >> 12 & 1;
             in.def = c >> 8 & 3;
-            if (c >> 11 & 1 || c >> 13 & 0xf || c >> 17 & 3) fail("SPI_PS_INPUT_CNTL centroid, cylindrical wrap, point sprite or sample selection is not modelled");
+            // SEL_CENTROID 11 and SEL_SAMPLE 18: one sample at the pixel centre without multisampling
+            if (c >> 13 & 0xf) fail("SPI_PS_INPUT_CNTL CYL_WRAP is not modelled");
             if (in.param >= 0)
                 for (int k = 0; k < 3; ++k)
                     if (!(s[k].v->params >> in.param & 1))
@@ -910,17 +977,20 @@ private:
                                 g[c] = provoking->param[in.param][c];
                                 continue;
                             }
-                            const double* w = in.linear ? b : bp;
+                            const double* w = in.linear || persp_off ? b : bp;
                             const double v = lerp(w, sqi::uf(s[0].v->param[in.param][c]), sqi::uf(s[1].v->param[in.param][c]),
                                                   sqi::uf(s[2].v->param[in.param][c]));
                             g[c] = sqi::fu(static_cast<float>(v));
                         }
                     }
-                    if (c0 >> 8 & 1) { // POSITION_ENA; UNVERIFIED: x, y at the pixel centre, interpolated z and 1/W
+                    for (uint32_t i : sprite_ins) sprite_coords(l.reg(lane, i), px, py);
+                    // POSITION_ENA; UNVERIFIED: x, y at the pixel centre, interpolated z and W (mesa sfn_nir.cpp:808
+                    // nir_lower_fragcoord_wtrans: the shader computes 1/W)
+                    if (c0 >> 8 & 1) {
                         uint32_t* g = l.reg(lane, c0 >> 10 & 31);
                         const double z = lerp(b, s[0].z, s[1].z, s[2].z), rw = lerp(b, s[0].rw, s[1].rw, s[2].rw);
                         g[0] = sqi::fu(static_cast<float>(px) / 256), g[1] = sqi::fu(static_cast<float>(py) / 256);
-                        g[2] = sqi::fu(static_cast<float>(z)), g[3] = sqi::fu(static_cast<float>(rw));
+                        g[2] = sqi::fu(static_cast<float>(z)), g[3] = sqi::fu(static_cast<float>(1.0 / rw));
                     }
                     if (c1 >> 8 & 1) { // FRONT_FACE_ENA
                         uint32_t* g = l.reg(lane, c1 >> 12 & 31);
@@ -1008,12 +1078,16 @@ private:
         cs = CbSurf{};
         if (!(R(kCbColor0Info + 4 * n) >> 2 & 0x3f) || !(R(kCbShaderMask) >> (4 * n) & 15)) return false;
         const uint32_t info = R(kCbColor0Info + 4 * n), size = R(kCbColor0Size + 4 * n), view = R(kCbColor0View + 4 * n);
-        const uint32_t format = info >> 2 & 0x3f, mode = info >> 8 & 0xf, number = info >> 12 & 7;
+        // NUMBER_TYPE "is ignored if FORMAT specifies a number type": the _FLOAT formats are float
+        const uint32_t format = info >> 2 & 0x3f, mode = info >> 8 & 0xf;
+        const uint32_t number = sqi::fmt_info(format).flt ? 7 : info >> 12 & 7;
         const std::string name = "CB_COLOR" + std::to_string(n);
         cs.info = info;
         cs.fmt = sqi::fmt_info(format);
         if (!cs.fmt.bytes || cs.fmt.bc || format == 17 || format == 19) return fail(name + "_INFO FORMAT " + std::to_string(format) + " is not modelled"), false;
         if (number == 2 || number == 3 || number == 6) return fail(name + "_INFO NUMBER_TYPE " + std::to_string(number) + " is not modelled"), false;
+        if ((format == 13 || format == 29 || format == 34) && number != 4 && number != 5 && number != 7)
+            return fail(name + "_INFO FORMAT " + std::to_string(format) + " is float, UINT or SINT only (R6xx registers)"), false;
         if (info >> 18 & 3) return fail(name + "_INFO TILE_MODE (CMASK/FMASK) is not modelled"), false;
         if (info >> 26 & 1) return fail(name + "_INFO TILE_COMPACT is not modelled"), false;
         const bool integer = number == 4 || number == 5, flt = number == 7;
@@ -1160,7 +1234,7 @@ private:
         uint8_t* p = at(addr, s.bpe);
         if (!p) return fail(name() + ": pixels outside VRAM");
         const sqi::Fmt& f = cs.fmt;
-        const uint32_t number = info >> 12 & 7, swap = info >> 16 & 3, endian = info & 3;
+        const uint32_t number = f.flt ? 7 : info >> 12 & 7, swap = info >> 16 & 3, endian = info & 3;
         const bool integer = number == 4 || number == 5, flt = number == 7;
         const bool bypass = info >> 22 & 1, clamp = info >> 20 & 1, f32 = info >> 23 & 1, truncate = info >> 25 & 1;
         const uint32_t cc = R(kCbColorControl);
@@ -1356,6 +1430,551 @@ private:
             cache_wrote(1, addr, s.bpe, 2);
         }
         return zpass && spass;
+    }
+
+    // --- indexed draws, primitive assembly, clipping, points and lines ---
+
+    uint32_t index_swap_ = 0; // INDEX_TYPE SWAP_MODE (VGT_DMA_INDEX_TYPE 3:2)
+
+    // PA_CL_CLIP_CNTL and PA_CL_VS_OUT_CNTL of the draw (R6xx registers)
+    struct ClipState {
+        bool off = true, dx = false, linear = false; // CLIP_DISABLE, DX_CLIP_SPACE_DEF, DX_LINEAR_ATTR_CLIP_ENA
+        uint32_t ucp_mode = 0;                       // PS_UCP_MODE
+        double clip[2] = {1, 1}, disc[2] = {1, 1};   // PA_CL_GB_HORZ/VERT_CLIP_ADJ and _DISC_ADJ
+        float ucp[6][4] = {};
+        std::vector<uint8_t> clip_planes, cull_planes, point_planes;
+        uint32_t linear_params = 0;              // VS parameters the PS interpolates without perspective
+        uint8_t slot[4] = {0, 0xff, 0xff, 0xff}; // POS export 60 + k: 0 position, 1 misc, 2 ccdist0, 3 ccdist1
+        uint8_t need = 0;                        // the misc and ccdist vectors each vertex must export
+    } cl_;
+
+    // Plane ids: 0-3 x/y at the clip guard band, 4 near, 5 far, 6-11 UCP, 12-19 clip/cull distances, 20 W > 0,
+    // 21-24 x/y at the discard guard band
+    static constexpr uint8_t kPlaneW = 20, kPlaneDisc = 21;
+
+    struct PrimCtx {
+        enum Kind : uint8_t { kTri, kLine, kPoint } kind = kTri;
+        int64_t x = 0, y = 0, rx = 0, ry = 0; // point centre and half sizes in 1/256 pixel
+    } prim_;
+
+    // VGT_DRAW_INITIATOR (R6xx registers): SOURCE_SELECT 1:0 (0 DMA, 1 immediate, 2 auto), MAJOR_MODE 3:2,
+    // SPRITE_EN 4, NOT_EOP 5, USE_OPAQUE 6
+    bool draw_start(uint32_t init, uint32_t source, const char* name) {
+        using namespace mm;
+        ++count.draws;
+        check_base_updates("a draw");
+        if ((init & 3) != source) return fail(std::string(name) + " SOURCE_SELECT " + std::to_string(init & 3)), false;
+        if (init & 0x1c) return fail("DRAW_INITIATOR MAJOR_MODE 1 and SPRITE_EN are not modelled"), false;
+        if (!index_type_ || !instances_)
+            fail("draw before INDEX_TYPE and NUM_INSTANCES (3D guide 5.3.2.2, 5.3.2.6)");
+        if (R(kVgtGsMode) & 3) return fail("VGT_GS_MODE is not modelled"), false;
+        return true;
+    }
+
+    // DRAW_INDEX (3D guide 5.3.2.3): INDEX_BASE_LO [31:1], INDEX_BASE_HI [7:0], INDEX_COUNT, DRAW_INITIATOR
+    void draw_index(const std::vector<uint32_t>& b) {
+        if (!draw_start(b[3], 0, "DRAW_INDEX")) return;
+        std::vector<uint32_t> idx;
+        if (fetch_indices(b[0] | uint64_t{b[1] & 0xff} << 32, b[2], idx)) draw_prims(idx, true);
+    }
+
+    // DRAW_INDEX_IMMD (3D guide 5.3.2.5): INDEX_COUNT, DRAW_INITIATOR, then [indx16 #1 | indx16 #0] or [indx32]
+    void draw_index_immd(const std::vector<uint32_t>& b) {
+        if (!draw_start(b[1], 1, "DRAW_INDEX_IMMD") || !index_size_ok()) return;
+        const bool i32 = R(mm::kVgtIndexType) & 1;
+        const uint64_t n = b[0], words = i32 ? n : (n + 1) / 2;
+        if (b.size() != words + 2)
+            return fail("DRAW_INDEX_IMMD with " + std::to_string(b.size() - 2) + " index words, INDEX_COUNT " +
+                        std::to_string(n) + " needs " + std::to_string(words));
+        // UNVERIFIED: SWAP_MODE applies to the DMA only ("DMA Swap mode", VGT_DMA_INDEX_TYPE)
+        std::vector<uint32_t> idx(n);
+        for (uint64_t i = 0; i < n; ++i) idx[i] = i32 ? b[2 + i] : b[2 + i / 2] >> (16 * (i & 1)) & 0xffff;
+        draw_prims(idx, true);
+    }
+
+    // VGT_INDEX_TYPE INDEX_TYPE 1:0: 0 16 bits, 1 32 bits
+    bool index_size_ok() {
+        if ((R(mm::kVgtIndexType) & 3) < 2) return true;
+        return fail("VGT_INDEX_TYPE " + std::to_string(R(mm::kVgtIndexType) & 3) + " is reserved"), false;
+    }
+
+    // Indices of the VGT DMA, byte swapped per dword (VGT_DMA_INDEX_TYPE SWAP_MODE)
+    bool fetch_indices(uint64_t base, uint32_t n, std::vector<uint32_t>& out) {
+        if (!index_size_ok()) return false;
+        if (base & 1) return fail("DRAW_INDEX base " + sqi::hex(base) + " is not 16-bit aligned (VGT_DMA_BASE)"), false;
+        const uint32_t size = R(mm::kVgtIndexType) & 1 ? 4 : 2;
+        const uint64_t lo = base & ~uint64_t{3}, hi = (base + uint64_t{n} * size + 3) & ~uint64_t{3};
+        const uint8_t* p = at(lo, hi - lo);
+        if (!p) return fail("DRAW_INDEX indices at " + sqi::hex(base) + " outside VRAM"), false;
+        vgt_read(lo, hi - lo);
+        std::vector<uint8_t> buf(p, p + (hi - lo));
+        for (size_t i = 0; i < buf.size(); i += 4) {
+            uint32_t v = abi::rd_le32(&buf[i]);
+            switch (index_swap_) {
+            case 1: v = (v & 0x00ff00ffu) << 8 | (v >> 8 & 0x00ff00ffu); break; // 0xAABBCCDD -> 0xBBAADDCC
+            case 2: v = __builtin_bswap32(v); break;                            // 0xAABBCCDD -> 0xDDCCBBAA
+            case 3: v = v << 16 | v >> 16; break;                               // 0xAABBCCDD -> 0xCCDDAABB
+            }
+            abi::wr_le32(&buf[i], v);
+        }
+        out.resize(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint8_t* q = &buf[base - lo + uint64_t{i} * size];
+            out[i] = size == 4 ? abi::rd_le32(q) : abi::rd_le16(q);
+        }
+        return true;
+    }
+
+    // The documents name no cache for the VGT DMA (3D guide 2.1.1, 2.3.1) and SURFACE_SYNC has no VGT action:
+    // an uncached read, which sees memory but no CB/DB data still in their caches
+    void vgt_read(uint64_t addr, uint64_t bytes) {
+        const uint64_t a = addr - mc_base_;
+        for (uint64_t l = a / kLine; l * kLine < a + bytes; ++l) {
+            const uint64_t from = std::max(a, l * kLine) - l * kLine, to = std::min(a + bytes, (l + 1) * kLine) - l * kLine;
+            const uint64_t used = (to - from == 64 ? ~uint64_t{0} : ((uint64_t{1} << (to - from)) - 1)) << from;
+            for (int u = 0; u < 2; ++u)
+                if (dirty_[u][l] & used)
+                    fail("VGT index read of " + sqi::hex(mc_base_ + l * kLine) + " that the " + (u ? "DB" : "CB") +
+                         " wrote, without a SURFACE_SYNC or cache flush event flushing it");
+        }
+    }
+
+    // raw: indices as the VGT reads them; from_ib: restart indices apply (VGT_MULTI_PRIM_IB_RESET_INDX "matches an
+    // index in the IB")
+    void draw_prims(const std::vector<uint32_t>& raw, bool from_ib) {
+        using namespace mm;
+        const uint32_t prim = R(kVgtPrimitiveType) & 0x3f;
+        if (!prim) return; // DI_PT_NONE: no draw trigger
+        if (!prim_modelled(prim)) return;
+        if (R(kSxMisc) & 1) return; // MULTIPASS: kill all primitives
+        if (R(kPaClClipCntl) >> 22 & 1) { // UNVERIFIED: mesa r600_state.c:515 DX_RASTERIZATION_KILL, R700 only
+            if (r700()) return;
+            fail("PA_CL_CLIP_CNTL bit 22 is not an R6xx field");
+        }
+        if (chip_ == Chip::kR600 && R(kCbColorControl) >> 7 & 1)
+            fail("CB_COLOR_CONTROL PER_MRT_BLEND: the R600 has no per-target blending (UNVERIFIED: mesa r600_state.c:330, 412)");
+        for (uint32_t t = 0; t < 8; ++t) cb_surface(t, cb_[t]);
+        db_surface();
+        pa_setup();
+        // VGT_MULTI_PRIM_IB_RESET_EN RESET_EN 0; the PA_SU_SC_MODE_CNTL MULTI_PRIM_IB_ENA copy is not needed
+        // (UNVERIFIED: mesa r600_state_common.c:3031 programs only the VGT registers)
+        const bool restart = from_ib && R(kVgtMultiPrimIbResetEn) & 1;
+        const uint32_t reset = R(kVgtMultiPrimIbResetIndx), offset = R(kVgtIndxOffset);
+        const uint32_t lo = R(kVgtMinVtxIndx), hi = R(kVgtMaxVtxIndx);
+        std::vector<uint32_t> ids;
+        std::vector<size_t> ends; // end of each primitive set in ids
+        ids.reserve(raw.size());
+        for (uint32_t r : raw) {
+            // UNVERIFIED: a 16-bit index matches the zero-extended RESET_INDX
+            if (restart && r == reset) {
+                ends.push_back(ids.size());
+                continue;
+            }
+            // offset, then the clamp (VGT_INDX_OFFSET, VGT_MIN/MAX_VTX_INDX)
+            ids.push_back(std::min(std::max(r + offset, lo), hi));
+        }
+        ends.push_back(ids.size());
+        for (uint32_t inst = 0; inst < num_instances_; ++inst) {
+            std::vector<Vtx> v(ids.size());
+            run_vs(v, inst, ids);
+            for (const Vtx& x : v)
+                if ((x.pos_got & cl_.need) != cl_.need) {
+                    fail("VS did not export every position vector that PA_CL_VS_OUT_CNTL VS_OUT_*_VEC_ENA enables");
+                    break;
+                }
+            size_t first = 0;
+            for (size_t e : ends) assemble(prim, v, first, e), first = e;
+        }
+    }
+
+    // VGT_PRIMITIVE_TYPE PRIM_TYPE (R6xx registers)
+    bool prim_modelled(uint32_t prim) {
+        switch (prim) {
+        case 1: case 2: case 3: case 4: case 5: case 6: case 18: case 19: case 20: case 21: return true;
+        case 10: case 11: case 12: case 13: fail("VGT primitive type " + std::to_string(prim) + " (adjacency) is not modelled"); break;
+        case 7: case 8: case 9: case 14: case 15: fail("VGT primitive type " + std::to_string(prim) + " is reserved"); break;
+        default: fail("VGT primitive type " + std::to_string(prim) + " is not modelled"); break;
+        }
+        return false;
+    }
+
+    // Primitives of the vertices [first, end) as GL assembles them. Provoking vertices (PROVOKING_VTX_LAST)
+    // UNVERIFIED: GL 4.6 compatibility table 13.2; the R6xx registers (VGT_GROUP_PRIM_TYPE PRIM_ORDER) only say
+    // that the VGT reorders strips, fans, loops and polygons for the correct provoking vertex
+    void assemble(uint32_t prim, const std::vector<Vtx>& v, size_t first, size_t end) {
+        const size_t n = end - first;
+        const bool last = R(mm::kPaSuScModeCntl) >> 19 & 1;
+        auto V = [&](size_t i) { return &v[first + i]; };
+        auto tri = [&](size_t a, size_t b, size_t c, size_t pv, uint8_t edges) {
+            const Vtx* t[3] = {V(a), V(b), V(c)};
+            triangle(t, V(pv), edges);
+        };
+        // RETAIN_QUADS 0 "Decompose quads into triangles"; UNVERIFIED which diagonal
+        auto quad = [&](size_t a, size_t b, size_t c, size_t d, size_t pv) { tri(a, b, c, pv, 3), tri(a, c, d, pv, 6); };
+        switch (prim) {
+        case 1:
+            for (size_t i = 0; i < n; ++i) point(V(i), V(i));
+            break;
+        case 2:
+            for (size_t i = 0; i + 2 <= n; i += 2) line(V(i), V(i + 1), V(last ? i + 1 : i));
+            break;
+        case 3:
+        case 18:
+            for (size_t i = 0; i + 1 < n; ++i) line(V(i), V(i + 1), V(last ? i + 1 : i));
+            if (prim == 18 && n >= 2) line(V(n - 1), V(0), V(last ? 0 : n - 1));
+            break;
+        case 4:
+            for (size_t i = 0; i + 3 <= n; i += 3) tri(i, i + 1, i + 2, last ? i + 2 : i, 7);
+            break;
+        case 5:
+            for (size_t i = 1; i + 2 <= n; ++i) tri(0, i, i + 1, last ? i + 1 : i, 7);
+            break;
+        case 6: // odd triangles in the order i + 1, i, i + 2 keep the winding
+            for (size_t i = 0; i + 3 <= n; ++i) tri(i & 1 ? i + 1 : i, i & 1 ? i : i + 1, i + 2, last ? i + 2 : i, 7);
+            break;
+        case 19:
+            for (size_t i = 0; i + 4 <= n; i += 4) quad(i, i + 1, i + 2, i + 3, last ? i + 3 : i);
+            break;
+        case 20:
+            for (size_t i = 0; i + 4 <= n; i += 2) quad(i, i + 1, i + 3, i + 2, last ? i + 3 : i);
+            break;
+        case 21: // a fan around vertex 0, which is the provoking vertex in both conventions
+            for (size_t i = 1; i + 2 <= n; ++i) tri(0, i, i + 1, 0, (i == 1 ? 1 : 0) | 2 | (i + 2 == n ? 4 : 0));
+            break;
+        }
+    }
+
+    int vs_param(uint32_t sem) {
+        const uint32_t exports = (R(mm::kSpiVsOutConfig) >> 1 & 31) + 1;
+        int param = -1;
+        for (uint32_t k = 0; k < exports; ++k)
+            if ((R(mm::kSpiVsOutId0 + k / 4 * 4) >> (k % 4 * 8) & 0xff) == sem) param = static_cast<int>(k);
+        return param;
+    }
+
+    // PA_CL_CLIP_CNTL: UCP_ENA_0-5 0-5, PS_UCP_MODE 15:14, CLIP_DISABLE 16, UCP_CULL_ONLY_ENA 17,
+    // DX_CLIP_SPACE_DEF 19, DX_LINEAR_ATTR_CLIP_ENA 24, ZCLIP_NEAR_DISABLE 26, ZCLIP_FAR_DISABLE 27.
+    // PA_CL_VS_OUT_CNTL: CLIP_DIST_ENA_0-7 7:0, CULL_DIST_ENA_0-7 15:8, USE_VTX_POINT_SIZE 16, USE_VTX_EDGE_FLAG 17,
+    // USE_VTX_RENDER_TARGET_INDX 18, USE_VTX_VIEWPORT_INDX 19, USE_VTX_KILL_FLAG 20, VS_OUT_MISC_VEC_ENA 21,
+    // VS_OUT_CCDIST0_VEC_ENA 22, VS_OUT_CCDIST1_VEC_ENA 23
+    void pa_setup() {
+        using namespace mm;
+        const uint32_t clip = R(kPaClClipCntl), out = R(kPaClVsOutCntl);
+        cl_ = ClipState{};
+        if (out & 0x1e0000u)
+            fail("PA_CL_VS_OUT_CNTL USE_VTX_EDGE_FLAG, _RENDER_TARGET_INDX, _VIEWPORT_INDX and _KILL_FLAG are not modelled");
+        if (out >> 16 & 1 && !(out >> 21 & 1)) fail("PA_CL_VS_OUT_CNTL USE_VTX_POINT_SIZE without VS_OUT_MISC_VEC_ENA");
+        for (uint32_t i = 0; i < 8; ++i)
+            if (out >> i & 0x101 && !(out >> (22 + i / 4) & 1))
+                fail("PA_CL_VS_OUT_CNTL CLIP_DIST_ENA_" + std::to_string(i) + " or CULL_DIST_ENA_" + std::to_string(i) +
+                     " without VS_OUT_CCDIST" + std::to_string(i / 4) + "_VEC_ENA");
+        // UNVERIFIED: POS exports 61-63 fill the enabled vectors in the order misc, ccdist0, ccdist1
+        // (mesa sfn_shader_vs.cpp:235)
+        uint32_t k = 1;
+        for (uint32_t vec = 0; vec < 3; ++vec)
+            if (out >> (21 + vec) & 1) cl_.slot[k++] = static_cast<uint8_t>(vec + 1), cl_.need |= static_cast<uint8_t>(2u << vec);
+        const bool all = R(kPaSuScModeCntl) >> 20 & 1; // PERSP_CORR_DIS
+        const uint32_t ninterp = std::min<uint32_t>(R(kSpiPsInControl0) & 0x3f, 32);
+        for (uint32_t i = 0; i < ninterp; ++i) {
+            const uint32_t c = R(kSpiPsInputCntl0 + 4 * i);
+            const int param = vs_param(c & 0xff);
+            if (param >= 0 && (all || c >> 12 & 1)) cl_.linear_params |= 1u << param;
+        }
+        cl_.off = clip >> 16 & 1;
+        if (cl_.off) {
+            if (clip & 0x3f || out & 0xffff)
+                fail("UCP_ENA, CLIP_DIST_ENA or CULL_DIST_ENA with PA_CL_CLIP_CNTL CLIP_DISABLE: the documents leave open whether they apply");
+            return;
+        }
+        cl_.dx = clip >> 19 & 1, cl_.linear = clip >> 24 & 1, cl_.ucp_mode = clip >> 14 & 3;
+        // Guard band: x and y clip at +-CLIP_ADJ * W, primitives wholly beyond +-DISC_ADJ * W are dropped; 1.0 is
+        // no guard band. Beyond the viewport only the scissors limit what is drawn. UNVERIFIED reading of the names.
+        const uint32_t gb[4] = {R(kPaClGbHorzClipAdj), R(kPaClGbVertClipAdj), R(kPaClGbHorzDiscAdj), R(kPaClGbVertDiscAdj)};
+        for (uint32_t i = 0; i < 4; ++i) {
+            const float f = sqi::uf(gb[i]);
+            if (!(f > 0) || std::isinf(f)) fail("PA_CL_GB_*_ADJ " + sqi::hex(gb[i]) + " is not a positive float");
+            (i < 2 ? cl_.clip : cl_.disc)[i & 1] = f;
+        }
+        for (uint8_t p = 0; p < 4; ++p) cl_.clip_planes.push_back(p);
+        for (uint8_t p = 4; p < 6; ++p)
+            if (!(clip >> (22 + p) & 1)) cl_.clip_planes.push_back(p), cl_.point_planes.push_back(p);
+        for (uint8_t d = 0; d < 4; ++d) cl_.cull_planes.push_back(kPlaneDisc + d), cl_.point_planes.push_back(kPlaneDisc + d);
+        // UCP_CULL_ONLY_ENA: cull against the user planes, no clipping; UNVERIFIED: planes in clip space
+        for (uint8_t i = 0; i < 6; ++i)
+            if (clip >> i & 1) {
+                for (uint32_t c = 0; c < 4; ++c) cl_.ucp[i][c] = sqi::uf(R(kPaClUcp0X + 16 * i + 4 * c));
+                (clip >> 17 & 1 ? cl_.cull_planes : cl_.clip_planes).push_back(6 + i);
+                cl_.point_planes.push_back(6 + i);
+            }
+        // CULL_DIST: "If all verts of a primitive are outside (culldist<0), then primitive is discarded"
+        for (uint8_t i = 0; i < 8; ++i) {
+            if (out >> i & 1) cl_.clip_planes.push_back(12 + i), cl_.point_planes.push_back(12 + i);
+            if (out >> (8 + i) & 1) cl_.cull_planes.push_back(12 + i), cl_.point_planes.push_back(12 + i);
+        }
+        // UNVERIFIED: W > 0, which the x/y planes imply except at x = y = W = 0
+        cl_.clip_planes.push_back(kPlaneW), cl_.point_planes.push_back(kPlaneW);
+    }
+
+    // POS export 60 + k after the position
+    void pos_export(Vtx& x, uint32_t k, const uint32_t c[4], uint32_t mask) {
+        const uint8_t kind = cl_.slot[k];
+        if (kind == 0xff)
+            return fail("VS exports position " + std::to_string(60 + k) +
+                        " beyond the vectors PA_CL_VS_OUT_CNTL VS_OUT_*_VEC_ENA enables");
+        float* d = kind == 1 ? x.misc : x.cc + (kind - 2) * 4;
+        for (int i = 0; i < 4; ++i)
+            if (mask >> i & 1) d[i] = sqi::uf(c[i]);
+        x.pos_got |= static_cast<uint8_t>(1u << kind);
+    }
+
+    // Signed distance to plane p; inside >= 0. Frustum: x, y within +-W, z within -W..W (GL) or 0..W
+    // (DX_CLIP_SPACE_DEF) as PA_CL_CLIP_CNTL defines the clip space
+    double plane(const Vtx& v, uint32_t p) const {
+        const double x = v.pos[0], y = v.pos[1], z = v.pos[2], w = v.pos[3];
+        if (p < 4) return cl_.clip[p >> 1] * w + ((p & 1) ? 1 : -1) * ((p >> 1) ? y : x);
+        if (p == 4) return cl_.dx ? z : z + w;
+        if (p == 5) return w - z;
+        if (p < 12) {
+            const float* u = cl_.ucp[p - 6];
+            return u[0] * x + u[1] * y + u[2] * z + u[3] * w;
+        }
+        if (p < 20) return v.cc[p - 12];
+        if (p == kPlaneW) return w - std::numeric_limits<float>::min();
+        const uint32_t d = p - kPlaneDisc;
+        return cl_.disc[d >> 1] * w + ((d & 1) ? 1 : -1) * ((d >> 1) ? y : x);
+    }
+
+    // A vertex at t from a to b in clip space: perspective correct for the interpolation that follows. With
+    // DX_LINEAR_ATTR_CLIP_ENA linear parameters use the screen-space position (UNVERIFIED reading of the name).
+    Vtx lerp_vtx(const Vtx& a, const Vtx& b, double t) const {
+        auto mix = [](double x, double y, double u) { return x + u * (y - x); };
+        Vtx r;
+        for (int k = 0; k < 4; ++k) r.pos[k] = static_cast<float>(mix(a.pos[k], b.pos[k], t));
+        const double den = (1 - t) * a.pos[3] + t * b.pos[3];
+        const double ts = cl_.linear && den != 0 ? t * b.pos[3] / den : t;
+        r.params = a.params & b.params;
+        for (uint32_t k = 0; k < 32; ++k) {
+            if (!(r.params >> k & 1)) continue;
+            const double u = cl_.linear_params >> k & 1 ? ts : t;
+            for (int c = 0; c < 4; ++c)
+                r.param[k][c] = sqi::fu(static_cast<float>(mix(sqi::uf(a.param[k][c]), sqi::uf(b.param[k][c]), u)));
+        }
+        for (int c = 0; c < 4; ++c) r.misc[c] = static_cast<float>(mix(a.misc[c], b.misc[c], t));
+        for (int c = 0; c < 8; ++c) r.cc[c] = static_cast<float>(mix(a.cc[c], b.cc[c], t));
+        r.has_pos = a.has_pos && b.has_pos, r.pos_got = a.pos_got & b.pos_got;
+        return r;
+    }
+
+    // Sutherland-Hodgman against the clip planes; new vertices from the inside vertex so that shared edges match
+    bool clip_polygon(std::vector<const Vtx*>& poly, std::list<Vtx>& pool) {
+        for (uint8_t p : cl_.cull_planes)
+            if (std::all_of(poly.begin(), poly.end(), [&](const Vtx* v) { return plane(*v, p) < 0; })) return false;
+        std::vector<const Vtx*> out;
+        for (uint8_t p : cl_.clip_planes) {
+            out.clear();
+            for (size_t i = 0; i < poly.size(); ++i) {
+                const Vtx *a = poly[i], *b = poly[(i + 1) % poly.size()];
+                const double da = plane(*a, p), db = plane(*b, p);
+                if (da >= 0) out.push_back(a);
+                if ((da >= 0) == (db >= 0)) continue;
+                pool.push_back(da >= 0 ? lerp_vtx(*a, *b, da / (da - db)) : lerp_vtx(*b, *a, db / (db - da)));
+                out.push_back(&pool.back());
+            }
+            poly.swap(out);
+            if (poly.size() < 3) return false;
+        }
+        return true;
+    }
+
+    // max(|dz/dx|, |dz/dy|) of the window z plane, per pixel
+    static double z_slope(const SVtx* s) {
+        const double x1 = (s[1].x - s[0].x) / 256.0, y1 = (s[1].y - s[0].y) / 256.0;
+        const double x2 = (s[2].x - s[0].x) / 256.0, y2 = (s[2].y - s[0].y) / 256.0;
+        const double z1 = s[1].z - s[0].z, z2 = s[2].z - s[0].z, det = x1 * y2 - x2 * y1;
+        if (det == 0) return 0;
+        return std::max(std::fabs((z1 * y2 - z2 * y1) / det), std::fabs((x1 * z2 - x2 * z1) / det));
+    }
+
+    // PA_SU_POLY_OFFSET_*: SCALE * slope + OFFSET * r, clamped by CLAMP ("maximum (if clamp is positive) or minimum
+    // (if clamp is negative)"). DB_FMT_CNTL: POLY_OFFSET_NEG_NUM_DB_BITS 7:0 (signed), POLY_OFFSET_DB_IS_FLOAT_FMT 8.
+    // UNVERIFIED equation, the registers name only the fields: GL r = 2^NEG_NUM_DB_BITS (fixed) or
+    // 2^(exponent of max |z| + NEG_NUM_DB_BITS) (float); SCALE per 1/16 pixel (mesa r600_state.c:522 writes
+    // offset_scale * 16); a CLAMP of 0 does not clamp (GL)
+    double poly_offset(double slope, double zmax, bool back) {
+        using namespace mm;
+        const uint32_t at = kPaSuPolyOffsetFrontScale + (back ? 8 : 0), fmt = R(kPaSuPolyOffsetDbFmtCntl);
+        const int32_t bits = sext(fmt & 0xff, 8);
+        if (db_.ok) {
+            // "for fixed point formats ... -16, -24, for float formats ... mantissa bits (i.e. -23)"
+            const bool flt = db_.format == 6;
+            const int32_t want = flt ? -23 : db_.format == 1 ? -16 : -24;
+            if (bits != want || static_cast<bool>(fmt >> 8 & 1) != flt)
+                fail("PA_SU_POLY_OFFSET_DB_FMT_CNTL does not match DB_DEPTH_INFO FORMAT " + std::to_string(db_.format));
+        }
+        int e = 0;
+        if (fmt >> 8 & 1) {
+            if (zmax > 0) std::frexp(zmax, &e), e -= 1;
+            else e = -126;
+        }
+        double o = sqi::uf(R(at)) / 16.0 * slope + sqi::uf(R(at + 4)) * std::ldexp(1.0, e + bits);
+        const float clamp = sqi::uf(R(kPaSuPolyOffsetClamp));
+        if (clamp > 0) o = std::min<double>(o, clamp);
+        else if (clamp < 0) o = std::max<double>(o, clamp);
+        return o;
+    }
+
+    // Two triangles (0, 1, 2), (0, 2, 3) of a point square or line parallelogram, in the fill rule of triangles
+    void quad_raster(const SVtx* q, bool front, const Vtx* provoking) {
+        static const int kTri[2][3] = {{0, 1, 2}, {0, 2, 3}};
+        for (const auto& t : kTri) {
+            SVtx s[3] = {q[t[0]], q[t[1]], q[t[2]]};
+            int64_t a = cross(s[0], s[1], s[2]);
+            if (!a) continue;
+            if (a < 0) std::swap(s[1], s[2]), a = -a;
+            raster(s, a, front, provoking);
+        }
+    }
+
+    // A line: clipped in clip space, then PA_SU_LINE_CNTL WIDTH 15:0 "1/2 width of line, in subpixels; (16.0)
+    // fixed" (UNVERIFIED: a subpixel is 1/16 pixel, mesa r600_state.c:569 writes 12.4). PA_SC_LINE_CNTL
+    // EXPAND_LINE_WIDTH 9 "expanded by the 1/cos(a)": a rectangle of the width; without it the width along the minor
+    // axis. UNVERIFIED, GL rule: no extension at the ends, attributes of the pixel centre projected onto the line.
+    void line(const Vtx* a, const Vtx* b, const Vtx* provoking, bool front = true, const double* dz = nullptr) {
+        using namespace mm;
+        ++count.lines;
+        const uint32_t lc = R(kPaScLineCntl);
+        if (R(kPaScModeCntl) >> 2 & 1) fail("PA_SC_MODE_CNTL LINE_STIPPLE_ENABLE is not modelled");
+        if (lc >> 8 & 1 || lc >> 10 & 1) fail("PA_SC_LINE_CNTL USE_BRES_CNTL and LAST_PIXEL are not modelled");
+        if (R(kPaScModeCntl) & 1 || R(kPaScAaConfig) & 3) fail("multisampling is not modelled");
+        if ((R(kClipRectRule) & 0xffff) != 0xffff) fail("PA_SC_CLIPRECT_RULE: clip rectangles are not modelled");
+        Vtx ca, cb;
+        if (!cl_.off) {
+            for (uint8_t p : cl_.cull_planes)
+                if (plane(*a, p) < 0 && plane(*b, p) < 0) return;
+            double t0 = 0, t1 = 1;
+            for (uint8_t p : cl_.clip_planes) {
+                const double da = plane(*a, p), db = plane(*b, p);
+                if (da < 0 && db < 0) return;
+                if (da < 0) t0 = std::max(t0, da / (da - db));
+                else if (db < 0) t1 = std::min(t1, da / (da - db));
+            }
+            if (t0 >= t1) return;
+            if (t0 > 0) ca = lerp_vtx(*a, *b, t0);
+            if (t1 < 1) cb = lerp_vtx(*a, *b, t1);
+            if (t0 > 0) a = &ca;
+            if (t1 < 1) b = &cb;
+        }
+        double x0, y0, z0, rw0, x1, y1, z1, rw1;
+        window_f(*a, x0, y0, z0, rw0), window_f(*b, x1, y1, z1, rw1);
+        if (!window_ok(x0, y0, z0, rw0) || !window_ok(x1, y1, z1, rw1)) return;
+        const uint32_t vtx = R(kPaSuVtxCntl);
+        const int64_t X0 = quantize(x0, vtx), Y0 = quantize(y0, vtx), X1 = quantize(x1, vtx), Y1 = quantize(y1, vtx);
+        const int64_t dx = X1 - X0, dy = Y1 - Y0, h = int64_t{R(kPaSuLineCntl) & 0xffff} * 16;
+        if ((!dx && !dy) || !h) return;
+        int64_t ox = 0, oy = 0;
+        if (lc >> 9 & 1) {
+            const double len = std::hypot(static_cast<double>(dx), static_cast<double>(dy));
+            ox = std::llround(static_cast<double>(-dy * h) / len), oy = std::llround(static_cast<double>(dx * h) / len);
+        } else if (std::llabs(dx) >= std::llabs(dy)) {
+            oy = h;
+        } else {
+            ox = h;
+        }
+        // POLY_OFFSET_PARA_ENABLE 13 "for non-triangle primitives", FRONT registers (UNVERIFIED), no slope
+        double off = dz ? *dz : 0;
+        if (!dz && R(kPaSuScModeCntl) >> 13 & 1) off = poly_offset(0, std::max(std::fabs(z0), std::fabs(z1)), false);
+        const int64_t cx[4] = {X0 - ox, X0 + ox, X1 + ox, X1 - ox}, cy[4] = {Y0 - oy, Y0 + oy, Y1 + oy, Y1 - oy};
+        const double len2 = static_cast<double>(dx) * static_cast<double>(dx) + static_cast<double>(dy) * static_cast<double>(dy);
+        std::array<Vtx, 4> cv;
+        SVtx q[4];
+        for (int k = 0; k < 4; ++k) {
+            const double t = (static_cast<double>(cx[k] - X0) * static_cast<double>(dx) +
+                              static_cast<double>(cy[k] - Y0) * static_cast<double>(dy)) / len2;
+            const double rw = rw0 + t * (rw1 - rw0);
+            cv[k] = line_vtx(*a, *b, t, rw0, rw1, rw);
+            q[k] = {cx[k], cy[k], z0 + t * (z1 - z0) + off, rw, &cv[k]};
+        }
+        prim_ = PrimCtx{PrimCtx::kLine};
+        quad_raster(q, front, provoking);
+    }
+
+    // Parameters at t along a window-space line: perspective correct, or linear for linear parameters
+    Vtx line_vtx(const Vtx& a, const Vtx& b, double t, double rwa, double rwb, double rw) const {
+        auto mix = [](double x, double y, double u) { return x + u * (y - x); };
+        Vtx r;
+        r.params = a.params & b.params, r.has_pos = true;
+        for (uint32_t k = 0; k < 32; ++k) {
+            if (!(r.params >> k & 1)) continue;
+            const bool lin = cl_.linear_params >> k & 1 || rw == 0;
+            for (int c = 0; c < 4; ++c) {
+                const double pa = sqi::uf(a.param[k][c]), pb = sqi::uf(b.param[k][c]);
+                r.param[k][c] = sqi::fu(static_cast<float>(lin ? mix(pa, pb, t) : mix(pa * rwa, pb * rwb, t) / rw));
+            }
+        }
+        return r;
+    }
+
+    // A point: dropped when its vertex is outside a plane (no clipping). Square of PA_SU_POINT_SIZE HEIGHT 15:0,
+    // WIDTH 31:16 (half sizes, 12.4 pixels) or with USE_VTX_POINT_SIZE the VS_OUT_MISC_VEC x clamped to
+    // PA_SU_POINT_MINMAX MIN_SIZE 15:0, MAX_SIZE 31:16 (radii, 12.4). UNVERIFIED: the vertex size is the diameter
+    // (mesa r600_state.c:566 programs MINMAX as size / 2); round to nearest 1/16; fill rule of triangles.
+    void point(const Vtx* v, const Vtx* provoking, bool front = true, const double* dz = nullptr) {
+        using namespace mm;
+        ++count.points;
+        if (R(kPaScModeCntl) & 1 || R(kPaScAaConfig) & 3) fail("multisampling is not modelled");
+        if ((R(kClipRectRule) & 0xffff) != 0xffff) fail("PA_SC_CLIPRECT_RULE: clip rectangles are not modelled");
+        if (!cl_.off)
+            for (uint8_t p : cl_.point_planes) {
+                // PS_UCP_MODE 0 "Cull using distance from center of point"
+                if (p >= 6 && p < 20 && cl_.ucp_mode)
+                    return fail("PA_CL_CLIP_CNTL PS_UCP_MODE " + std::to_string(cl_.ucp_mode) + " is not modelled");
+                if (plane(*v, p) < 0) return;
+            }
+        const uint32_t size = R(kPaSuPointSize);
+        int64_t rx = size >> 16, ry = size & 0xffff;
+        if (R(kPaClVsOutCntl) >> 16 & 1) {
+            const uint32_t minmax = R(kPaSuPointMinmax);
+            double r = v->misc[0] * 8.0; // diameter / 2 in 1/16 pixel
+            if (!(r > (minmax & 0xffff))) r = minmax & 0xffff;
+            if (r > (minmax >> 16)) r = minmax >> 16;
+            rx = ry = std::llround(r);
+        }
+        if (!rx || !ry) return;
+        SVtx c;
+        if (!window(v, c)) return;
+        if (dz) c.z += *dz;
+        else if (R(kPaSuScModeCntl) >> 13 & 1) c.z += poly_offset(0, std::fabs(c.z), false);
+        rx *= 16, ry *= 16;
+        prim_ = PrimCtx{PrimCtx::kPoint, c.x, c.y, rx, ry};
+        SVtx q[4] = {c, c, c, c};
+        q[0].x -= rx, q[0].y -= ry, q[1].x += rx, q[1].y -= ry, q[2].x += rx, q[2].y += ry, q[3].x -= rx, q[3].y += ry;
+        quad_raster(q, front, provoking);
+    }
+
+    // SPI_INTERP_CONTROL_0 PNT_SPRITE_ENA 1 and SPI_PS_INPUT_CNTL PT_SPRITE_TEX 17: inputs replaced on points
+    std::vector<uint32_t> sprite_inputs(uint32_t ninterp) {
+        using namespace mm;
+        std::vector<uint32_t> r;
+        const uint32_t ic = R(kSpiInterpControl0);
+        if (prim_.kind != PrimCtx::kPoint || !(ic >> 1 & 1)) return r;
+        for (uint32_t c = 0; c < 4; ++c)
+            if ((ic >> (2 + 3 * c) & 7) > 4) fail("SPI_INTERP_CONTROL_0 PNT_SPRITE_OVRD_" + std::string(1, "XYZW"[c]) + " is reserved");
+        for (uint32_t i = 0; i < std::min<uint32_t>(ninterp, 32); ++i)
+            if (R(kSpiPsInputCntl0 + 4 * i) >> 17 & 1) r.push_back(i);
+        return r;
+    }
+
+    // PNT_SPRITE_OVRD_X/Y/Z/W 4:2, 7:5, 10:8, 13:11: 0 0.0, 1 1.0, 2 S, 3 T, 4 keep; S 0 at the left;
+    // PNT_SPRITE_TOP_1 14: "T is 1.0 at top of primitive", else at the bottom (window y grows downwards)
+    void sprite_coords(uint32_t* g, int64_t px, int64_t py) {
+        const uint32_t ic = R(mm::kSpiInterpControl0);
+        const double s = static_cast<double>(px - (prim_.x - prim_.rx)) / static_cast<double>(2 * prim_.rx);
+        double t = static_cast<double>(py - (prim_.y - prim_.ry)) / static_cast<double>(2 * prim_.ry);
+        if (ic >> 14 & 1) t = 1 - t;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t sel = ic >> (2 + 3 * c) & 7;
+            if (sel < 4) g[c] = sel == 0 ? 0u : sel == 1 ? sqi::kOne : sqi::fu(static_cast<float>(sel == 2 ? s : t));
+        }
     }
 };
 

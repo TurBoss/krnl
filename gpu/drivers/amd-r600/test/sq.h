@@ -2473,6 +2473,7 @@ private:
                 lod += c[3];
             if (op == 19 || op == 27)
                 lod = 0;
+            // UNVERIFIED: MIN_LOD/MAX_LOD clamp before the magnification test, the order of GL 2.1 3.8.8 eq. 3.20
             lod = std::clamp(lod, double(m.min_lod), double(std::max(m.min_lod, m.max_lod)));
             bool mag = lod <= 0;
             bool linear = (mag ? m.mag : m.min) == 1;
