@@ -407,6 +407,9 @@ struct HalOps {
     // Offsets 0x100..0xFFF (PCIe extended space) are only reachable through ECAM.
     uint32_t (*pci_read32)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset);
     void (*pci_write32)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val);
+    // Narrow config writes where the bus has them (x86); without them callers read-modify-write the dword.
+    void (*pci_write16)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint16_t val) = nullptr;
+    void (*pci_write8)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint8_t val) = nullptr;
     // False where a config access would never complete (e.g. empty slots on the PLDA root complex).
     bool (*pci_addr_valid)(uint8_t bus, uint8_t slot) = nullptr;
 

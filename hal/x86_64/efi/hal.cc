@@ -2512,6 +2512,21 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint3
     outl(kPciConfigData, val);
 }
 
+// Byte lanes of the ECAM dword, or of the data port
+template <class T> void pci_write_narrow(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, T val) {
+    if (offset >= 0x1000u || (offset & (sizeof(T) - 1u))) return;
+    if (volatile uint32_t* r = ecam_reg(bus, slot, func, offset)) {
+        *reinterpret_cast<volatile T*>(reinterpret_cast<volatile uint8_t*>(r) + (offset & 3u)) = val;
+        return;
+    }
+    if (offset >= 0x100u) return;
+    outl(kPciConfigAddr, pci_config_addr(bus, slot, func, offset));
+    if constexpr (sizeof(T) == 1) outb(static_cast<uint16_t>(kPciConfigData + (offset & 3u)), val);
+    else outw(static_cast<uint16_t>(kPciConfigData + (offset & 2u)), val);
+}
+void pci_write16(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint16_t val) { pci_write_narrow(bus, slot, func, offset, val); }
+void pci_write8(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint8_t val) { pci_write_narrow(bus, slot, func, offset, val); }
+
 // The 8259A only has the ISA interrupts, and the firmware has set their modes.
 hal::IrqId irq_of_line(uint32_t line) {
     return g_ioapic.active() ? g_ioapic.irq_of(line) : line < 16u ? line : 0u;
@@ -2936,6 +2951,8 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .task_run_current = task_run_current,
         .pci_read32 = pci_read32,
         .pci_write32 = pci_write32,
+        .pci_write16 = pci_write16,
+        .pci_write8 = pci_write8,
         .cpu_id = current_cpu_id,
         .cpu_start = cpu_start,
         .ipi_send = ipi_send,
