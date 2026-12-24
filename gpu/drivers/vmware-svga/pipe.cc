@@ -32,6 +32,7 @@ struct Variant {
 struct Shader {
     S::Module ir;
     gpu::Vec<Variant*> vars;
+    Shader* inst = nullptr; // VS: a copy that passes the instance id on (kSm4InstVar)
 };
 
 // A geometry shader of the driver (expand.h) and the one variant of it
@@ -52,6 +53,11 @@ struct Px {
     gpu::Vec<Expand*> expands;
     uint32_t gs_set = kInvalidId; // the shader bound to the GS stage
     uint32_t words_view = kInvalidId; // the ring's uints, the triangle words of the driver's GS (expand.h)
+    // Stippled strips: the stream output buffers of the counts and scan passes, their views of uints, the stream
+    // output definitions of the counting GS and the scan VS
+    SysBo* scan_bo[2] = {};
+    Res* scan_res[2] = {};
+    uint32_t scan_view[2] = {kInvalidId, kInvalidId}, so_count = kInvalidId, so_scan = kInvalidId;
     uint32_t draws = 0; // draw commands issued
     uint32_t fdrv[kSm4DriverVec4s * 4] = {}; // the FS's driver constants (large: not on the stack)
     // Surfaces bound to the context, unbound before they are destroyed
@@ -128,11 +134,11 @@ uint32_t co_take(SvgaDev& d, uint32_t type) {
 constexpr uint32_t kDestroyOf[kCoCount] = {kCmdDxDestroyRenderTargetView, kCmdDxDestroyDsView, kCmdDxDestroySrView,
                                            kCmdDxDestroyElementLayout, kCmdDxDestroyBlendState,
                                            kCmdDxDestroyDepthStencilState, kCmdDxDestroyRasterizerState,
-                                           kCmdDxDestroySamplerState, 0, 0, kCmdDxDestroyShader, 0};
+                                           kCmdDxDestroySamplerState, kCmdDxDestroyStreamOutput, 0, kCmdDxDestroyShader, 0};
 constexpr uint32_t kDefineOf[kCoCount] = {kCmdDxDefineRenderTargetView, kCmdDxDefineDsView, kCmdDxDefineSrView,
                                           kCmdDxDefineElementLayout, kCmdDxDefineBlendState,
                                           kCmdDxDefineDepthStencilState, kCmdDxDefineRasterizerState,
-                                          kCmdDxDefineSamplerState, 0, 0, 0, 0};
+                                          kCmdDxDefineSamplerState, kCmdDxDefineStreamOutput, 0, 0, 0};
 
 // The id of an object of the type with this body (the words after the id), defined when new
 uint32_t obj_get(SvgaDev& d, uint32_t type, const uint32_t* w, uint32_t n, uint32_t sid = kInvalidId) {
@@ -259,8 +265,27 @@ void shader_destroy(FbDev* self, P::Shader* p) {
     SvgaDev& d = dev(self);
     Shader* sh = reinterpret_cast<Shader*>(p);
     if (!sh) return;
-    for (Variant* v : sh->vars) variant_free(d, v);
-    usr::destroy(sh);
+    Shader* both[2] = {sh->inst, sh};
+    for (Shader* x : both) {
+        if (!x) continue;
+        for (Variant* v : x->vars) variant_free(d, v);
+        usr::destroy(x);
+    }
+}
+
+// The VS with its instance id as the first instruction's output kSm4InstVar
+Shader* inst_vs(Shader& vs) {
+    if (vs.inst) return vs.inst;
+    Shader* x = usr::make<Shader>();
+    if (!x || !x->ir.copy_header(vs.ir)) return usr::destroy(x), nullptr;
+    uint32_t in = ~0u;
+    for (uint32_t i = 0; i < x->ir.inputs.size(); ++i)
+        if (x->ir.inputs[i].sem == S::Sem::kInstanceId) in = i;
+    if (in == ~0u) in = x->ir.input(S::Sem::kInstanceId);
+    const uint32_t o = x->ir.output(kSm4InstVar.sem, kSm4InstVar.index, 0x1);
+    x->ir.emit(S::Op::kMov, S::odst(o, 0x1), S::isrc(in, S::swz_rep(0)));
+    if (!x->ir.code.append(vs.ir.code.data(), vs.ir.code.size()) || x->ir.failed()) return usr::destroy(x), nullptr;
+    return vs.inst = x;
 }
 
 // --- surfaces of the state ---
@@ -743,13 +768,28 @@ void expand_free(SvgaDev& d, Expand* e) {
     usr::destroy(e);
 }
 
-// The driver's GS between a VS variant and the FS, made once per key
-Expand* expand_variant(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8_t kind, bool stipple, bool aa,
-                        const S::Module& vs, const Variant& vv, const S::Module& fs) {
+// A shader of the driver (expand.h) after the outputs of a VS variant, or none, made once per key
+Expand* expand_get(SvgaDev& d, const ExpandKey& k, const Variant* vv) {
     Px& p = px(d);
+    for (Expand* e : p.expands)
+        if (e->key.same(k)) return e;
+    Expand* e = usr::make<Expand>();
+    if (!e || !p.expands.reserve(p.expands.size() + 1) || !e->key.copy(k) || expand_gs(k, e->sh.ir)) return usr::destroy(e), nullptr;
+    Sm4Key gk;
+    sm4_key_init(gk);
+    gk.sm41 = p.sm41, gk.raw_pos = true;
+    if ((vv && !gk.link.append(vv->outputs.data(), vv->outputs.size())) || !variant(d, e->sh, gk)) return expand_free(d, e), nullptr;
+    (void)p.expands.push(e);
+    return e;
+}
+
+// The driver's GS between a VS variant and the FS; kExpandLineCount without the FS
+Expand* expand_variant(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8_t kind, bool stipple, bool aa, bool strip,
+                        const S::Module& vs, const Variant& vv, const S::Module& fs) {
     const P::Raster& r = st.rs;
     ExpandKey k;
-    k.kind = kind, k.stipple = stipple, k.aa = aa, k.first = provoking_first(r, prim);
+    const bool counting = kind == kExpandLineCount;
+    k.kind = kind, k.stipple = stipple, k.aa = aa, k.strip = strip && !counting, k.first = provoking_first(r, prim);
     k.offset = (kind == kExpandTriLines && (r.flags & abi::kPipeRsOffsetLine)) ||
                (kind == kExpandTriPoints && (r.flags & abi::kPipeRsOffsetPoint));
     k.sprite_lower = r.flags & abi::kPipeRsPointSpriteLowerLeft;
@@ -758,7 +798,9 @@ Expand* expand_variant(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8
         (void)k.vin.push(ExpandIn{vv.outputs[i].sem, vv.outputs[i].index, vs.outputs[i].mask});
         k.prog_size |= vv.outputs[i].sem == S::Sem::kPointSize && (r.flags & abi::kPipeRsProgPointSize);
     }
-    for (const S::Io& io : fs.inputs) {
+    if (counting) k.first = k.stipple = false, k.sprite_lower = false;
+    for (uint32_t n = 0; n < (counting ? 0u : fs.inputs.size()); ++n) {
+        const S::Io& io = fs.inputs[n];
         k.sprite |= io.sem == S::Sem::kPointCoord, k.prim_id |= io.sem == S::Sem::kPrimitiveId;
         const bool flat = io.interp == S::Interp::kFlat || ((r.flags & abi::kPipeRsFlatShade) && io.sem == S::Sem::kColor);
         for (uint32_t i = 0; i < k.vin.size(); ++i)
@@ -767,16 +809,7 @@ Expand* expand_variant(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8
                 else if (io.interp == S::Interp::kNoPerspective) k.nopersp |= uint64_t{1} << i;
             }
     }
-    for (Expand* e : p.expands)
-        if (e->key.same(k)) return e;
-    Expand* e = usr::make<Expand>();
-    if (!e || !p.expands.reserve(p.expands.size() + 1) || !e->key.copy(k) || expand_gs(k, e->sh.ir)) return usr::destroy(e), nullptr;
-    Sm4Key gk;
-    sm4_key_init(gk);
-    gk.sm41 = p.sm41, gk.raw_pos = true;
-    if (!gk.link.append(vv.outputs.data(), vv.outputs.size()) || !variant(d, e->sh, gk)) return expand_free(d, e), nullptr;
-    (void)p.expands.push(e);
-    return e;
+    return expand_get(d, k, &vv);
 }
 
 // Depth-stencil and rasterizer state of a draw (cull GL's) or of its pass of one face (cull the other face); the
@@ -794,6 +827,15 @@ bool face_state(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8_t xk, 
 
 // D3D10 has one stencil reference and mask and one fill mode for both faces: GL's that differ per face draw the front
 // faces, then the back faces (the order of overlapping front and back fragments changes, the vertices run twice)
+bool words_view(SvgaDev& d) {
+    Px& p = px(d);
+    if (p.words_view == kInvalidId) {
+        const uint32_t w[] = {p.ring_vb->sid, svga_fmt(PipeFmt::kR32Uint), kResBuffer, 0u, kRingBytes / 4u, 0u, 0u};
+        p.words_view = obj_get(d, kCoSrView, w, 7, p.ring_vb->sid);
+    }
+    return p.words_view != kInvalidId;
+}
+
 bool face_passes(const P::State& st, abi::PipePrim prim) {
     const P::DepthStencil& z = st.ds;
     if (!tri_prim(prim) || st.rs.cull != abi::PipeCull::kNone) return false;
@@ -802,19 +844,28 @@ bool face_passes(const P::State& st, abi::PipePrim prim) {
            (stencil && (z.front.ref != z.back.ref || z.front.mask != z.back.mask || z.front.writemask != z.back.writemask));
 }
 
+// The passes of a stippled strip (expand.h): counting, or the draw with the scan's view; segments per instance
+struct StripPass {
+    bool counting = false;
+    uint32_t view = kInvalidId, segs = 0;
+};
+
 // Everything but the draw command itself for the faces a pass draws (cull, their polygon mode); xk the expansion
-// (expansion()), words the first ring element of its triangle words, which the FS reads with fs_words. False before
-// anything the device would draw
+// (expansion()), words the first ring element of its triangle or strip words, which the FS reads with fs_words. False
+// before anything the device would draw
 bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias, Bound& b, abi::PipeCull cull,
-                abi::PipePolyMode mode, uint8_t xk, uint32_t words, bool fs_words) {
+                abi::PipePolyMode mode, uint8_t xk, uint32_t words, bool fs_words, const StripPass* sp = nullptr,
+                bool inst = false) {
     Px& p = px(d);
     Shader* vs = reinterpret_cast<Shader*>(st.vs);
     Shader* fs = reinterpret_cast<Shader*>(st.fs);
     if (!vs || !fs || st.gs || st.tcs || st.ff || st.views > 1) return false;
+    if (inst && !(vs = inst_vs(*vs))) return false;
+    const bool counting = sp && sp->counting;
 
-    // Targets
+    // Targets; none while counting
     uint32_t rt[8], nrt = 0, level, layer;
-    for (uint32_t i = 0; i < st.ncolor && i < 8; ++i) {
+    for (uint32_t i = 0; i < st.ncolor && i < 8 && !counting; ++i) {
         rt[i] = kInvalidId;
         if (!st.color[i].valid()) continue;
         if (st.color[i].layers > 1 || st.color[i].samples > 1) return false;
@@ -826,7 +877,7 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
         nrt = i + 1;
     }
     uint32_t ds = kInvalidId;
-    if (st.zs.valid()) {
+    if (st.zs.valid() && !counting) {
         if (st.stencil.valid() && st.stencil.mem.vram != st.zs.mem.vram) return false;
         Res* r = target_res(d, st.zs, level, layer);
         if (!r || !b.add(r)) return false;
@@ -850,21 +901,24 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     fkey.line_stipple = stipple && !fkey.aa;
     fkey.poly_stipple = tri && (r.flags & abi::kPipeRsPolyStipple) && mode == abi::PipePolyMode::kFill;
     fkey.prim_words = fs_words;
-    if (!bind_textures(d, st, 0, vs->ir, kShaderVs, vkey, b) || !bind_textures(d, st, P::kStageFs, fs->ir, kShaderPs, fkey, b))
+    if (!bind_textures(d, st, 0, vs->ir, kShaderVs, vkey, b) ||
+        (!counting && !bind_textures(d, st, P::kStageFs, fs->ir, kShaderPs, fkey, b)))
         return false;
     Variant* vv = variant(d, *vs, vkey);
-    Expand* ge = vv && xk ? expand_variant(d, st, prim, xk, stipple, fkey.aa != 0, vs->ir, *vv, fs->ir) : nullptr;
+    Expand* ge = vv && xk ? expand_variant(d, st, prim, counting ? uint8_t{kExpandLineCount} : xk, stipple, fkey.aa != 0, sp != nullptr,
+                                           vs->ir, *vv, fs->ir)
+                          : nullptr;
     Variant* gv = ge ? ge->sh.vars[0] : nullptr;
     const Variant* last = gv ? gv : vv;
     if (!vv || (xk && !gv) || !fkey.link.append(last->outputs.data(), last->outputs.size())) return false;
-    Variant* fv = variant(d, *fs, fkey);
-    if (!fv) return false;
+    Variant* fv = counting ? nullptr : variant(d, *fs, fkey);
+    if (!fv && !counting) return false;
 
     // Constants: the driver's, then the IR's
     const P::Viewport& vp = st.vp;
     const bool up = vp.h < 0, half_z = r.flags & abi::kPipeRsClipHalfZ;
     uint32_t tw = 0, th = 0;
-    for (uint32_t i = 0; i < nrt; ++i)
+    for (uint32_t i = 0; i < st.ncolor && i < 8; ++i)
         if (st.color[i].valid()) tw = st.color[i].width, th = st.color[i].height;
     if (!th && st.zs.valid()) tw = st.zs.width, th = st.zs.height;
     uint32_t drv[kSm4DriverVec4s * 4] = {};
@@ -900,15 +954,18 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
         drv[4 * kSm4RowGs + 18] = cull == abi::PipeCull::kFront ? 1u : cull == abi::PipeCull::kBack ? 2u : 0u;
         drv[4 * kSm4RowGs + 19] = words;
         g[20] = vp.w != 0.0f ? fm::fabs(sz / g[2]) : 0.0f, g[21] = vp.h != 0.0f ? fm::fabs(sz / g[3]) : 0.0f, g[22] = cz;
+        drv[4 * kSm4RowGs + 24] = sp ? sp->segs : 0u;
         if (!upload_consts(d, st, P::kStageGs, ge->sh.ir, kShaderGs, drv, b)) return false;
     }
     if (tri_expansion(xk) || fs_words) { // the triangle words: one view of the whole ring as uints
-        if (p.words_view == kInvalidId) {
-            const uint32_t w[] = {p.ring_vb->sid, svga_fmt(PipeFmt::kR32Uint), kResBuffer, 0u, kRingBytes / 4u, 0u, 0u};
-            p.words_view = obj_get(d, kCoSrView, w, 7, p.ring_vb->sid);
-        }
+        if (!words_view(d)) return false;
         const uint32_t body[3] = {fs_words ? kSm4WordsUnit : 0u, fs_words ? kShaderPs : kShaderGs, p.words_view};
         if (p.words_view == kInvalidId || !put3dv(d, true, kCmdDxSetShaderResources, body, 3)) return false;
+    }
+    if (sp && !counting) { // strip words and the scan
+        if (!words_view(d)) return false;
+        const uint32_t body[4] = {0u, kShaderGs, p.words_view, sp->view};
+        if (!put3dv(d, true, kCmdDxSetShaderResources, body, 4)) return false;
     }
     // FS: FragCoord.y = row * x + y of SV_Position.y, the row's centre; stipple rows and the line pattern
     const P::CoordRows cr = P::coord_rows(r.flags, r.coord_row, th);
@@ -919,7 +976,7 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     fdrv[2] = lower ? ~0u : 1u, fdrv[3] = lower ? th - 1u : 0u;
     fdrv[4] = r.line_pattern, fdrv[5] = r.line_factor ? r.line_factor : 1u, fdrv[6] = words;
     for (uint32_t k = 0; k < 32; ++k) fdrv[4 * (kSm4RowStipple + k)] = r.poly_stipple[k];
-    if (!upload_consts(d, st, P::kStageFs, fs->ir, kShaderPs, fdrv, b)) return false;
+    if (!counting && !upload_consts(d, st, P::kStageFs, fs->ir, kShaderPs, fdrv, b)) return false;
 
     // Vertex input: one element per VS input register, unbound locations from a constant buffer of the ring
     gpu::Vec<uint32_t> el, cvals;
@@ -993,7 +1050,7 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     if (gid != p.gs_set && !put3d(d, true, kCmdDxSetShader, gid, kShaderGs)) return false;
     p.gs_set = gid;
     return put3dv(d, true, kCmdDxSetRenderTargets, tb, 1 + nrt) && put3d(d, true, kCmdDxSetShader, vv->shid, kShaderVs) &&
-           put3d(d, true, kCmdDxSetShader, fv->shid, kShaderPs);
+           put3d(d, true, kCmdDxSetShader, fv ? fv->shid : kInvalidId, kShaderPs);
 }
 
 // Every surface the draw reads is current on the device, the targets hold the device's newest copy after it
@@ -1011,17 +1068,14 @@ bool tri_gs_fits(const P::State& st) {
     return n * 12 <= 1024;
 }
 
-bool supported(const Px& p, const P::State& st, const P::Draw& dr) {
+bool supported(const Px&, const P::State& st, const P::Draw& dr) {
     const P::Raster& r = st.rs;
     if (!st.vs || !st.fs || st.gs || st.tcs || st.ff || st.views > 1 || st.so.nbuf || st.gfx_stores) return false;
     if (!topology(dr.prim).topo) return false;
     if (r.flags & abi::kPipeRsClampFragColor) return false;
-    // Lines the driver's GS draws: strips and loops stippled by the device only
     using M = abi::PipePolyMode;
     const bool tri = tri_prim(dr.prim);
     const bool tri_lines = tri && (r.poly_front == M::kLine || r.poly_back == M::kLine);
-    if (line_prim(dr.prim) && !hw_lines(p, r) && (r.flags & abi::kPipeRsLineStipple) && dr.prim != abi::PipePrim::kLines)
-        return false;
     if (tri && (tri_lines || r.poly_front == M::kPoint || r.poly_back == M::kPoint) && !tri_gs_fits(st)) return false;
     const P::DepthStencil& z = st.ds;
     if (z.bounds) return false;
@@ -1031,6 +1085,96 @@ bool supported(const Px& p, const P::State& st, const P::Draw& dr) {
 
 bool draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) {
     return dev(self).gb.px && supported(px(dev(self)), st, dr);
+}
+
+// Stream output buffers of at least bytes for the counts and scans of stippled strips, grown by doubling
+bool scan_buffers(SvgaDev& d, uint64_t bytes) {
+    Px& p = px(d);
+    if (p.scan_bo[0] && p.scan_bo[0]->bytes >= bytes) return true;
+    uint64_t n = p.scan_bo[0] ? p.scan_bo[0]->bytes : 64u << 10;
+    while (n < bytes) n *= 2;
+    if (n > 1u << 30) return false;
+    for (uint32_t k = 0; k < 2; ++k) {
+        if (p.scan_bo[k]) bo_give(d, p.scan_bo[k]);
+        p.scan_res[k] = nullptr, p.scan_view[k] = kInvalidId;
+        p.scan_bo[k] = bo_take(d, static_cast<uint32_t>(n));
+        if (!p.scan_bo[k]) return false;
+        p.scan_res[k] = res_get(d, *p.scan_bo[k], buffer_desc(static_cast<uint32_t>(n), kSurfBindStreamOutput | kSurfBindShaderResource));
+        if (!p.scan_res[k]) return false;
+        const uint32_t sid = p.scan_res[k]->sid;
+        const uint32_t w[] = {sid, svga_fmt(PipeFmt::kR32Uint), kResBuffer, 0u, static_cast<uint32_t>(n / 4u), 0u, 0u};
+        if ((p.scan_view[k] = obj_get(d, kCoSrView, w, 7, sid)) == kInvalidId) return false;
+    }
+    return true;
+}
+
+// D:1466-1503 a stream output of the x of one output register into buffer 0, four bytes per vertex
+uint32_t so_define(SvgaDev& d, uint32_t reg) {
+    uint32_t w[2 + 64 * 4 + 4] = {};
+    w[0] = 1, w[2] = reg, w[3] = 0x1, w[1 + 64 * 4] = 4u;
+    return obj_get(d, kCoStreamOutput, w, sizeof w / 4u);
+}
+
+bool so_targets(SvgaDev& d, const Res* r, uint32_t bytes) {
+    const uint32_t body[4] = {0u, r ? r->sid : kInvalidId, 0u, r ? bytes : ~0u}; // D:521-533
+    return put3dv(d, true, kCmdDxSetSoTargets, body, 4);
+}
+
+// The stipple counters of the segments of stippled strips (expand.h): counted by stream output from the line list in
+// the ring at ioff (2 segs indices), then scanned within their strips; last: the buffer with the inclusive sums
+bool strip_scan(SvgaDev& d, P::State& st, const P::Draw& dr, uint32_t vid_bias, abi::PipeCull cull, abi::PipePolyMode mode,
+                uint32_t words, uint32_t ioff, uint32_t segs, uint32_t longest, uint32_t& last) {
+    Px& p = px(d);
+    const uint32_t inst = dr.instances ? dr.instances : 1;
+    const uint64_t bytes = uint64_t{segs} * inst * 4u;
+    if (!scan_buffers(d, bytes)) return false;
+    const bool aa = st.rs.flags & abi::kPipeRsLineSmooth;
+    StripPass cp;
+    cp.counting = true, cp.segs = segs;
+    Bound b;
+    if (!draw_state(d, st, dr.prim, vid_bias, b, cull, mode, kExpandLines, words, false, &cp)) return false;
+    if (p.so_count == kInvalidId) p.so_count = so_define(d, 0); // the counting GS has one output
+    if (p.so_count == kInvalidId || !put3d(d, true, kCmdDxSetStreamOutput, p.so_count) ||
+        !so_targets(d, p.scan_res[0], static_cast<uint32_t>(bytes)) || !put3d(d, true, kCmdDxSetTopology, kPrimLineList) ||
+        !put3d(d, true, kCmdDxSetIndexBuffer, p.ring_vb->sid, 77u, ioff) || !use_all(d, b))
+        return false;
+    p.ib_sid = p.ring_vb->sid;
+    const uint32_t bv = static_cast<uint32_t>(dr.base_vertex);
+    if (!(inst > 1 || dr.base_instance ? put3d(d, true, kCmdDxDrawIndexedInstanced, 2 * segs, inst, 0u, bv, dr.base_instance)
+                                       : put3d(d, true, kCmdDxDrawIndexed, 2 * segs, 0u, bv)))
+        return false;
+    res_wrote(*p.scan_res[0]);
+    ExpandKey sk;
+    sk.kind = kExpandScan, sk.aa = aa;
+    Expand* sv = expand_get(d, sk, nullptr);
+    if (!sv) return false;
+    const Variant& v = *sv->sh.vars[0];
+    uint32_t reg = ~0u;
+    for (uint32_t i = 0; i < v.outputs.size(); ++i)
+        if (v.outputs[i].sem == kSm4CountVar.sem && v.outputs[i].index == kSm4CountVar.index) reg = i;
+    if (p.so_scan == kInvalidId) p.so_scan = so_define(d, reg);
+    if (p.so_scan == kInvalidId || !put3d(d, true, kCmdDxSetStreamOutput, p.so_scan) ||
+        !put3d(d, true, kCmdDxSetShader, kInvalidId, kShaderGs) || !put3d(d, true, kCmdDxSetShader, kInvalidId, kShaderPs) ||
+        !put3d(d, true, kCmdDxSetShader, v.shid, kShaderVs) || !put3d(d, true, kCmdDxSetInputLayout, kInvalidId) ||
+        !put3d(d, true, kCmdDxSetTopology, kPrimPointList) || !words_view(d))
+        return false;
+    p.gs_set = kInvalidId;
+    uint32_t src = 0;
+    for (uint64_t step = 1; step < longest; step *= kExpandScanRadix, src ^= 1) {
+        uint32_t drv[kSm4DriverVec4s * 4] = {};
+        drv[4 * kSm4RowGs + 19] = words, drv[4 * kSm4RowGs + 24] = segs, drv[4 * kSm4RowGs + 25] = static_cast<uint32_t>(step);
+        Bound sb;
+        const uint32_t views[4] = {0u, kShaderVs, p.words_view, p.scan_view[src]};
+        if (!upload_consts(d, st, 0, sv->sh.ir, kShaderVs, drv, sb) || !so_targets(d, nullptr, 0) ||
+            !put3dv(d, true, kCmdDxSetShaderResources, views, 4) ||
+            !so_targets(d, p.scan_res[src ^ 1], static_cast<uint32_t>(bytes)) || !res_use(d, *p.scan_res[src]))
+            return false;
+        if (!(inst > 1 ? put3d(d, true, kCmdDxDrawInstanced, segs, inst, 0u, 0u) : put3d(d, true, kCmdDxDraw, segs, 0u)))
+            return false;
+        res_wrote(*p.scan_res[src ^ 1]);
+    }
+    last = src;
+    return so_targets(d, nullptr, 0) && put3d(d, true, kCmdDxSetStreamOutput, kInvalidId) && res_use(d, *p.scan_res[src]);
 }
 
 // The faces of a draw with one polygon mode and cull (draw() below)
@@ -1043,14 +1187,16 @@ bool draw_pass(SvgaDev& d, P::State& st, const P::Draw& dr, abi::PipeCull cull, 
     // D3D counts the triangles of translated quads and polygons: the FS takes GL's primitive from their words
     const bool fsw = !xk && tri_prim(dr.prim) && pr.translate && reads(fir, S::Sem::kPrimitiveId);
     const bool tgs = tri_expansion(xk) || fsw;
+    // Stippled strips and loops the driver's GS draws: line lists with the segment's number in its strip as word
+    const bool scnt = xk == kExpandLines && (st.rs.flags & abi::kPipeRsLineStipple) && dr.prim != abi::PipePrim::kLines;
     const uint32_t full = ib.index_bytes == 2 ? 0xffffu : 0xffffffffu;
     // D3D10 cuts strips at the all-ones index only and knows neither byte indices nor restart in lists; the driver's
     // GS for triangles takes lists with a word per triangle
     const bool strip = dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kTriangleStrip;
-    const bool tr = tgs || pr.translate ||
+    const bool tr = tgs || scnt || pr.translate ||
                     (dr.indexed && (ib.index_bytes == 1 || (ib.restart && (!strip || ib.restart_index != full))));
     Bound b;
-    uint32_t topo = pr.topo, count = dr.count, first = dr.first, words = 0;
+    uint32_t topo = pr.topo, count = dr.count, first = dr.first, words = 0, segs = 0, longest = 0;
     bool indexed = dr.indexed;
     Res* ires = nullptr;
     uint32_t ifmt = ib.index_bytes == 2 ? 89u : 77u, ioff = 0; // R16_UINT, R32_UINT
@@ -1085,11 +1231,13 @@ bool draw_pass(SvgaDev& d, P::State& st, const P::Draw& dr, abi::PipeCull cull, 
         gpu::Vec<uint32_t> run;
         uint32_t n = 0, nw = 0, prims = 0;
         // Restart splits the indices into runs, each expanded on its own
-        const uint64_t most = tgs ? uint64_t{dr.count} * 3 : uint64_t{expanded(dr.prim, dr.count)} + uint64_t{dr.count} * 2;
-        if ((most + (tgs ? dr.count : 0)) * 4 > kRingBytes / 2) return false; // UNVERIFIED limit: larger ones need a BO
+        const uint64_t most = tgs ? uint64_t{dr.count} * 3 : scnt ? uint64_t{dr.count} * 2
+                                                          : uint64_t{expanded(dr.prim, dr.count)} + uint64_t{dr.count} * 2;
+        const bool wd = tgs || scnt;
+        if ((most + (wd ? dr.count : 0)) * 4 > kRingBytes / 2) return false; // UNVERIFIED limit: larger ones need a BO
         uint32_t woff = 0;
-        uint8_t* wdst = tgs ? ring_alloc(d, dr.count * 4u, woff) : nullptr;
-        uint8_t* dst = !tgs || wdst ? ring_alloc(d, static_cast<uint32_t>(most * 4), ioff) : nullptr;
+        uint8_t* wdst = wd ? ring_alloc(d, dr.count * 4u, woff) : nullptr;
+        uint8_t* dst = !wd || wdst ? ring_alloc(d, static_cast<uint32_t>(most * 4), ioff) : nullptr;
         if (!dst) return false;
         auto put = [&](uint32_t v) {
             __builtin_memcpy(dst + 4u * n++, &v, 4); // little-endian hosts; BE: open (docs/coding-style.md)
@@ -1105,19 +1253,28 @@ bool draw_pass(SvgaDev& d, P::State& st, const P::Draw& dr, abi::PipeCull cull, 
             if (end || (dr.indexed && ib.restart && v == ib.restart_index)) {
                 const uint32_t rn = static_cast<uint32_t>(run.size());
                 if (tgs) outline(dr.prim, pfirst, run.data(), rn, [&](uint32_t k) { return flag(run[k]); }, put_tri);
-                else expand(dr.prim, pfirst, run.data(), rn, put);
+                else if (scnt && rn >= 2) { // the segments of the strip, a loop's closing one last
+                    const uint32_t ns = dr.prim == abi::PipePrim::kLineLoop ? rn : rn - 1;
+                    for (uint32_t k = 0; k < ns; ++k) put(run[k]), put(run[(k + 1) % rn]), __builtin_memcpy(wdst + 4u * nw++, &k, 4);
+                    longest = ns > longest ? ns : longest;
+                } else if (!scnt) expand(dr.prim, pfirst, run.data(), rn, put);
                 prims += gl_prims(dr.prim, rn);
                 run.clear();
             } else if (!run.push(v)) return false;
         }
         if (!ring_push(d, p.ring_vb, ioff, n * 4u) || (nw && !ring_push(d, p.ring_vb, woff, nw * 4u))) return false;
-        ires = p.ring_vb, ifmt = 77u, indexed = true, count = n, first = 0, words = woff / 4u;
-        topo = tgs || dr.prim == abi::PipePrim::kTriangleStrip ? kPrimTriList : topo;
+        ires = p.ring_vb, ifmt = 77u, indexed = true, count = n, first = 0, words = woff / 4u, segs = nw;
+        topo = tgs || dr.prim == abi::PipePrim::kTriangleStrip ? kPrimTriList : scnt ? kPrimLineList : topo;
         if (!count) return true;
     }
     // UNVERIFIED: SV_VertexID counts without BaseVertexLocation and StartVertexLocation (as Mesa's svga assumes)
     const uint32_t vid_bias = dr.indexed ? static_cast<uint32_t>(dr.base_vertex) : tr ? 0u : dr.first;
-    if (!draw_state(d, st, dr.prim, vid_bias, b, cull, mode, xk, words, fsw)) return false;
+    StripPass sp;
+    sp.segs = segs;
+    if (scnt && !strip_scan(d, st, dr, vid_bias, cull, mode, words, ioff, segs, longest, sp.view)) return false;
+    if (scnt) sp.view = px(d).scan_view[sp.view];
+    if (!draw_state(d, st, dr.prim, vid_bias, b, cull, mode, xk, words, fsw, scnt ? &sp : nullptr, scnt && dr.instances > 1))
+        return false;
     if (indexed && !tr) {
         ires = buffer_res(d, ib.mem, kBufFlags, ioff);
         if (!ires || !b.add(ires)) return false;
@@ -1606,6 +1763,7 @@ void pipe_fini(SvgaDev& d) {
             usr::destroy(x);
         }
     for (Expand* e : p->expands) expand_free(d, e);
+    for (SysBo* bo : p->scan_bo) bo_give(d, bo);
     while (p->objs.size()) obj_destroy(d, p->objs.size() - 1);
     SysBo* ring = p->ring;
     d.gb.px = nullptr;

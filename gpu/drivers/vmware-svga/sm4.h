@@ -32,6 +32,8 @@ constexpr Sm4Var kSm4StippleVar = {gpu::shader::Sem::kGeneric, 0xff}, kSm4Sprite
 // Antialiased lines and points: the pixel centre in the line's frame (along, across from its start) or from the point's
 // centre, without perspective; flat the line's length, half width and stipple counter at its start, or the radius
 constexpr Sm4Var kSm4AaVar = {gpu::shader::Sem::kTexCoord, 0xfd}, kSm4AaFlat = {gpu::shader::Sem::kTexCoord, 0xfc};
+// The instance id a VS passes to the driver's GS of stippled strips; the count of a segment the counting GS writes
+constexpr Sm4Var kSm4InstVar = {gpu::shader::Sem::kGeneric, 0xfb}, kSm4CountVar = {gpu::shader::Sem::kGeneric, 0};
 
 // What a variant of a shader depends on besides the IR
 struct Sm4Key {

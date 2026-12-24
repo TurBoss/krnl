@@ -56,7 +56,8 @@ enum Cmd3d : uint32_t {
     kCmdDxDefineBlendState = 1193, kCmdDxDestroyBlendState = 1194, kCmdDxDefineDepthStencilState = 1195,
     kCmdDxDestroyDepthStencilState = 1196, kCmdDxDefineRasterizerState = 1197, kCmdDxDestroyRasterizerState = 1198,
     kCmdDxDefineSamplerState = 1199, kCmdDxDestroySamplerState = 1200, kCmdDxDefineShader = 1201,
-    kCmdDxDestroyShader = 1202, kCmdDxBindShader = 1203, kCmdDxBufferCopy = 1209,
+    kCmdDxDestroyShader = 1202, kCmdDxBindShader = 1203, kCmdDxBufferCopy = 1209, kCmdDxSetSoTargets = 1173,
+    kCmdDxDefineStreamOutput = 1204, kCmdDxDestroyStreamOutput = 1205, kCmdDxSetStreamOutput = 1206,
 };
 // T:1240-1247 shader types; T:1145-1157 primitives
 constexpr uint32_t kShaderVs = 1, kShaderPs = 2, kShaderGs = 3;

@@ -404,7 +404,7 @@ bool Emitter::declare() {
     ctl(kDclGlobalFlags);
 
     for (const S::ConstBuf& c : m.cbufs) {
-        if (gs && key.raw_pos && c.binding == kSm4DriverCb && c.vec4s <= kSm4DriverVec4s) continue; // the driver's GS
+        if (key.raw_pos && c.binding == kSm4DriverCb && c.vec4s <= kSm4DriverVec4s) continue; // the driver's shaders
         if (c.binding >= kSm4DriverCb || c.vec4s > 4096) return fail("constant buffer slot or size");
         bool dyn = false;
         for (const S::Inst& in : m.code)

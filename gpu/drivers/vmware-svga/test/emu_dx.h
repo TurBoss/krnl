@@ -54,6 +54,7 @@ struct DxModel {
     struct Shader { uint32_t type = 0, bytes = 0; bool bound = false; gpu::shader::Module m; };
     struct Cb { uint32_t sid = kInvalid, off = 0, size = 0; };
     struct Vb { uint32_t sid = kInvalid, stride = 0, off = 0; };
+    struct So { uint32_t sid = kInvalid, off = 0, size = 0; };
     struct State {
         uint32_t vs = kInvalid, ps = kInvalid, gs = kInvalid, layout = kInvalid, topo = 0, dsv = kInvalid, nrt = 0, rtv[8] = {};
         Cb cb[3][16]; // VS, PS, GS (T:1253-1262 shader types 1, 2, 3)
@@ -63,6 +64,8 @@ struct DxModel {
         uint32_t blend = kInvalid, bmask = ~0u, ds = kInvalid, sref = 0, rs = kInvalid;
         float bf[4] = {}, vp[6] = {};
         int32_t sc[4] = {};
+        uint32_t so = kInvalid; // stream output definition, D:1497-1527
+        So sot[4];
         State() {
             for (auto& s : srv) for (uint32_t& v : s) v = kInvalid;
             for (auto& s : samp) for (uint32_t& v : s) v = kInvalid;
@@ -71,7 +74,7 @@ struct DxModel {
     std::map<uint32_t, std::vector<uint32_t>> obj[12]; // definitions by table, D:1492-1506 order
     std::map<uint32_t, Shader> shaders;
     State st;
-    uint32_t draws = 0, decoded = 0, gs_draws = 0;
+    uint32_t draws = 0, decoded = 0, gs_draws = 0, so_draws = 0;
     std::string decode_error;
 
     explicit DxModel(Gb3d& gb) : g(gb) {}
@@ -107,6 +110,31 @@ struct DxModel {
         case 1198: return destroy(6);
         case 1199: return define(7, 11);
         case 1200: return destroy(7);
+        case 1204: { // DX_DEFINE_STREAMOUTPUT {soid, entries, decl[64] {slot, register, mask, stream}, strides[4], rasterized}
+            if (n != 263 || b[1] > 64) return g.fail("stream output definition", n), false;
+            for (uint32_t i = 0; i < b[1]; ++i) {
+                const uint32_t* e = b + 2 + 4 * i, mk = e[2] & 255;
+                if (e[0] >= 4 || !mk || ((mk >> __builtin_ctz(mk)) & ((mk >> __builtin_ctz(mk)) + 1)) || e[3])
+                    return g.fail("stream output declaration", i), false;
+            }
+            return define(8, 263);
+        }
+        case 1205: if (st.so == b[0]) st.so = kInvalid; return destroy(8);
+        case 1206: // DX_SET_STREAMOUTPUT {soid}
+            if (n != 1 || (b[0] != kInvalid && !obj[8].count(b[0]))) return g.fail("stream output to set", b[0]), false;
+            st.so = b[0];
+            return true;
+        case 1173: // DX_SET_SOTARGETS {pad, {sid, offset, size}...} D:521-533
+            if (n < 1 || (n - 1) % 3 || (n - 1) / 3 > 4) return g.fail("stream output targets", n), false;
+            for (uint32_t i = 0; i < 4; ++i) st.sot[i] = So{};
+            for (uint32_t i = 0; i < (n - 1) / 3; ++i) {
+                const uint32_t* t = b + 1 + 3 * i;
+                if (t[0] != kInvalid && (!g.surfaces.count(t[0]) || !(g.surfaces[t[0]].flags & (1u << 26)) ||
+                                         uint64_t{t[1]} + t[2] > g.surfaces[t[0]].img.size())) // T:330-389 BIND_STREAM_OUTPUT
+                    return g.fail("stream output target", t[0]), false;
+                st.sot[i] = So{t[0], t[1], t[2]};
+            }
+            return true;
         case 1201: // DX_DEFINE_SHADER {shid, type, bytes}
             if (!c || n != 3 || !fit(c, 10, b[0]) || shaders.count(b[0]) || b[1] < 1 || b[1] > 3)
                 return g.fail("shader to define", b[0]), false;
@@ -306,12 +334,16 @@ struct DxModel {
         if (!c) return g.fail("draw outside a DX buffer", id), false;
         const uint32_t want = id == 1152 ? 2 : id == 1153 ? 3 : id == 1154 ? 4 : 5;
         if (n != want) return g.fail("draw body", id), false;
-        if (!shaders.count(st.vs) || !shaders.count(st.ps) || !shaders[st.vs].bound || !shaders[st.ps].bound)
+        // Without a PS only stream output: no targets (depth-only draws are not modelled)
+        bool targets = st.dsv != kInvalid;
+        for (uint32_t i = 0; i < st.nrt; ++i) targets |= st.rtv[i] != kInvalid;
+        const bool no_ps = st.ps == kInvalid && !targets;
+        if (!shaders.count(st.vs) || !shaders[st.vs].bound || (!no_ps && (!shaders.count(st.ps) || !shaders[st.ps].bound)))
             return g.fail("draw without shaders", id), false;
         std::vector<uint8_t> vram;
         auto ps = std::make_unique<P::State>();
         P::State& s = *ps;
-        s.vs_ir = &shaders[st.vs].m, s.fs_ir = &shaders[st.ps].m;
+        s.vs_ir = &shaders[st.vs].m, s.fs_ir = no_ps ? nullptr : &shaders[st.ps].m;
         if (st.gs != kInvalid) {
             if (!shaders.count(st.gs) || !shaders[st.gs].bound) return g.fail("geometry shader", st.gs), false;
             s.gs_ir = &shaders[st.gs].m, ++gs_draws;
@@ -341,6 +373,7 @@ struct DxModel {
         if (!rs) return g.fail("rasterizer state", st.rs), false;
         const uint32_t r0 = (*rs)[0];
         s.rs.flags = abi::kPipeRsClipHalfZ | (byte(r0, 2) ? abi::kPipeRsFrontCcw : 0u) | (byte(r0, 3) ? 0u : abi::kPipeRsFlatFirst);
+        if (no_ps) s.rs.flags |= abi::kPipeRsDiscard;
         s.rs.clip_mask = 0xff; // every clip distance the shader writes
         s.rs.cull = byte(r0, 1) == 2 ? abi::PipeCull::kFront : byte(r0, 1) == 3 ? abi::PipeCull::kBack : abi::PipeCull::kNone;
         s.rs.poly_front = s.rs.poly_back = byte(r0, 0) == 2 ? abi::PipePolyMode::kLine : abi::PipePolyMode::kFill;
@@ -399,6 +432,7 @@ struct DxModel {
         // Constant buffers, views and samplers of the stages, those the shaders declare
         const uint32_t stage_of[3] = {0, P::kStageFs, P::kStageGs};
         for (uint32_t t = 0; t < 3; ++t) {
+            if (t == 1 && no_ps) continue;
             if (t == 2 && !s.gs_ir) break;
             const gpu::shader::Module& m = t == 0 ? *s.vs_ir : t == 1 ? *s.fs_ir : *s.gs_ir;
             for (const gpu::shader::ConstBuf& decl : m.cbufs) {
@@ -411,8 +445,43 @@ struct DxModel {
                 const uint32_t o = place(vram, &img[cb.off], cb.size);
                 s.cb[stage_of[t]][k].mem = {o, cb.size}, s.cb[stage_of[t]][k].bytes = cb.size;
             }
-            for (const gpu::shader::Sampler& sm : m.samplers)
+            for (const gpu::shader::Sampler& sm : m.samplers) {
                 if (!texture(vram, t, sm.unit, sm.target, s.tex[stage_of[t]][sm.unit])) return false;
+                for (const So& o : st.sot) // D3D unbinds a resource from input that is bound for output
+                    if (st.so != kInvalid && o.sid != kInvalid && obj[2][st.srv[t][sm.unit]][0] == o.sid)
+                        return g.fail("view of a stream output target", o.sid), false;
+            }
+        }
+
+        // Stream output of the last stage before the rasterizer: register r of the decoder is kGeneric r
+        std::vector<P::StreamDecl> sdecl;
+        if (st.so != kInvalid) {
+            const auto& so = obj[8][st.so];
+            const gpu::shader::Module& last = s.gs_ir ? *s.gs_ir : *s.vs_ir;
+            uint16_t at[4] = {};
+            for (uint32_t i = 0; i < so[0]; ++i) {
+                const uint32_t* e = &so[1 + 4 * i], mk = e[2] & 255;
+                bool found = false;
+                for (const auto& o : last.outputs) found |= o.sem == gpu::shader::Sem::kGeneric && o.index == e[1];
+                if (!found) return g.fail("stream output of an unwritten register", e[1]), false;
+                P::StreamDecl dc;
+                dc.sem = gpu::shader::Sem::kGeneric, dc.index = static_cast<uint8_t>(e[1]);
+                dc.first = static_cast<uint8_t>(__builtin_ctz(mk)), dc.count = static_cast<uint8_t>(__builtin_popcount(mk));
+                dc.buffer = static_cast<uint8_t>(e[0]), dc.offset = at[e[0]];
+                at[e[0]] = static_cast<uint16_t>(at[e[0]] + 4 * dc.count);
+                sdecl.push_back(dc);
+            }
+            for (uint32_t k = 0; k < 4; ++k) {
+                if (!at[k]) continue;
+                const So& o = st.sot[k];
+                if (o.sid == kInvalid) return g.fail("stream output without its target", k), false;
+                const uint32_t stride = so[1 + 64 * 4 + k];
+                if (stride < at[k]) return g.fail("stream output stride", stride), false;
+                const uint32_t off = place(vram, &g.surfaces[o.sid].img[o.off], o.size);
+                s.so.buf[k].mem = {off, o.size}, s.so.buf[k].stride = stride;
+                s.so.nbuf = k + 1;
+            }
+            s.so.decl = sdecl.data(), s.so.ndecl = static_cast<uint32_t>(sdecl.size());
         }
 
         // Vertex input, D:1119-1135
@@ -469,6 +538,9 @@ struct DxModel {
         }
         if (!gpu::sw::sw_pipe_draw(vram.data(), vram.size(), s, dr)) return g.fail("draw refused by the pipe", id), false;
         for (const Img& im : outs) put_back(vram, im);
+        for (uint32_t k = 0; k < s.so.nbuf; ++k)
+            if (s.so.buf[k].stride) memcpy(&g.surfaces[st.sot[k].sid].img[st.sot[k].off], &vram[s.so.buf[k].mem.vram], st.sot[k].size);
+        so_draws += st.so != kInvalid;
         ++draws;
         return true;
     }

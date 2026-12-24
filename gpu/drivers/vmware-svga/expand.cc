@@ -21,7 +21,8 @@ struct Gen {
     const ExpandKey& k;
     S::Module& m;
     gpu::Vec<uint32_t> in, out; // IR input and output of each VS output register, ~0 for none
-    uint32_t pos = ~0u, psize = ~0u, prim_in = ~0u, prim_out = ~0u, sprite = ~0u, stip = ~0u, aa = ~0u;
+    uint32_t pos = ~0u, psize = ~0u, prim_in = ~0u, prim_out = ~0u, sprite = ~0u, stip = ~0u, aa = ~0u, inst = ~0u;
+    uint32_t count = ~0u; // kExpandLineCount: the temp of the segment's advance
     gpu::Vec<uint32_t> clips, culls; // VS output registers of clip and cull distances
     uint32_t word = ~0u, off = ~0u; // triangles: their word, the polygon offset (x)
     uint32_t snx = ~0u, sny = ~0u, snz = ~0u, snv = ~0u; // triangles: snapped window x, y, z / w per vertex, all w > 0
@@ -39,7 +40,9 @@ struct Gen {
 
     // The VS outputs pass on, but the point size and the distances, which apply here
     bool io(S::GsPrim gs_in, uint32_t max_vertices) {
-        m.stage = S::Stage::kGeometry, m.gs_in = gs_in, m.gs_out = S::GsPrim::kTriangles, m.gs_max_vertices = max_vertices;
+        const bool counting = k.kind == kExpandLineCount;
+        m.stage = S::Stage::kGeometry, m.gs_in = gs_in, m.gs_max_vertices = max_vertices;
+        m.gs_out = counting ? S::GsPrim::kPoints : S::GsPrim::kTriangles;
         m.cbuf(kSm4DriverCb, kSm4DriverVec4s);
         if (!in.resize(k.vin.size()) || !out.resize(k.vin.size())) return false;
         for (uint32_t r = 0; r < k.vin.size(); ++r) {
@@ -47,18 +50,21 @@ struct Gen {
             in[r] = out[r] = ~0u;
             if (v.sem == Sem::kLayer || v.sem == Sem::kViewport || v.sem == Sem::kPrimitiveId) continue;
             in[r] = m.input(v.sem, v.index);
-            if (v.sem == Sem::kPosition) pos = r, out[r] = m.output(Sem::kPosition);
+            if (v.sem == Sem::kPosition) pos = r, out[r] = counting ? ~0u : m.output(Sem::kPosition);
             else if (v.sem == Sem::kPointSize) psize = r;
             else if (v.sem == Sem::kClipDist) (void)clips.push(r);
             else if (v.sem == Sem::kCullDist) (void)culls.push(r);
-            else out[r] = m.output(v.sem, v.index);
+            else if (v.sem == kSm4InstVar.sem && v.index == kSm4InstVar.index) inst = r;
+            else if (!counting) out[r] = m.output(v.sem, v.index);
         }
-        if (k.prim_id || tri()) prim_in = m.input(Sem::kPrimitiveId);
+        if (counting) count = m.temp(), out[pos] = m.output(kSm4CountVar.sem, kSm4CountVar.index, 0x1);
+        if (k.prim_id || tri() || k.strip) prim_in = m.input(Sem::kPrimitiveId);
         if (k.prim_id) prim_out = m.output(Sem::kPrimitiveId);
         if (k.sprite) sprite = m.output(kSm4SpriteVar.sem, kSm4SpriteVar.index);
         if (k.stipple && !k.aa) stip = m.output(kSm4StippleVar.sem, kSm4StippleVar.index, 0x7);
-        if (k.aa) aa = m.output(kSm4AaVar.sem, kSm4AaVar.index), (void)m.output(kSm4AaFlat.sem, kSm4AaFlat.index);
-        if (tri()) m.sampler(0, S::TexTarget::kBuffer, S::TexRet::kUint);
+        if (k.aa && !counting) aa = m.output(kSm4AaVar.sem, kSm4AaVar.index), (void)m.output(kSm4AaFlat.sem, kSm4AaFlat.index);
+        if (tri() || k.strip) m.sampler(0, S::TexTarget::kBuffer, S::TexRet::kUint);
+        if (k.strip) m.sampler(1, S::TexTarget::kBuffer, S::TexRet::kUint);
         return pos != ~0u && !m.failed();
     }
 
@@ -185,6 +191,48 @@ struct Gen {
         if (tri()) m.emit(Op::kEndPrim);
     }
 
+    // The centre of the first pixel the rasteriser lights along the major axis (geom_rules.h line_span) in sp.x, with
+    // number their count in se.y (a uint)
+    void span(uint32_t xm, uint32_t wa, uint32_t wb, uint32_t dd, uint32_t sp, uint32_t se, bool number) {
+        // major coordinates of both ends, snapped to sub-pixels with halves away from zero: sp.z at a, se.z at b
+        op(Op::kSel, S::rdst(sp, 0x1), S::rsrc(xm, S::swz_rep(0)), S::rsrc(wa, S::swz_rep(0)), S::rsrc(wa, S::swz_rep(1)));
+        op(Op::kSel, S::rdst(se, 0x1), S::rsrc(xm, S::swz_rep(0)), S::rsrc(wb, S::swz_rep(0)), S::rsrc(wb, S::swz_rep(1)));
+        op(Op::kSel, S::rdst(sp, 0x2), S::rsrc(xm, S::swz_rep(0)), S::rsrc(dd, S::swz_rep(0)), S::rsrc(dd, S::swz_rep(1)));
+        const uint32_t ends[2] = {sp, se};
+        for (uint32_t t : ends) {
+            op(Op::kMax, S::rdst(t, 0x1), S::rsrc(t, S::swz_rep(0)), f1(-131072.0f));
+            op(Op::kMin, S::rdst(t, 0x1), S::rsrc(t, S::swz_rep(0)), f1(131072.0f));
+            op(Op::kMad, S::rdst(t, 0x4), S::abs(S::rsrc(t, S::swz_rep(0))), f1(256.0f), f1(0.5f));
+            op(Op::kFloor, S::rdst(t, 0x4), S::rsrc(t, S::swz_rep(2)));
+            op(Op::kSlt, S::rdst(t, 0x8), S::rsrc(t, S::swz_rep(0)), f1(0));
+            op(Op::kSel, S::rdst(t, 0x4), S::rsrc(t, S::swz_rep(3)), S::neg(S::rsrc(t, S::swz_rep(2))), S::rsrc(t, S::swz_rep(2)));
+        }
+        // forward: pixels ceil((a - 129) / 256) to floor((b - 130) / 256), backward floor((a - 128) / 256) down to
+        // ceil((b - 127) / 256); the first one's centre in sp.x, their number in se.y
+        op(Op::kSlt, S::rdst(sp, 0x8), f1(0), S::rsrc(sp, S::swz_rep(1)));
+        op(Op::kSel, S::rdst(sp, 0x2), S::rsrc(sp, S::swz_rep(3)), f1(-129.0f), f1(-128.0f));
+        op(Op::kAdd, S::rdst(sp, 0x2), S::rsrc(sp, S::swz_rep(2)), S::rsrc(sp, S::swz_rep(1)));
+        op(Op::kMul, S::rdst(sp, 0x2), S::rsrc(sp, S::swz_rep(1)), f1(1.0f / 256.0f));
+        op(Op::kCeil, S::rdst(sp, 0x4), S::rsrc(sp, S::swz_rep(1)));
+        op(Op::kFloor, S::rdst(sp, 0x1), S::rsrc(sp, S::swz_rep(1)));
+        op(Op::kSel, S::rdst(sp, 0x1), S::rsrc(sp, S::swz_rep(3)), S::rsrc(sp, S::swz_rep(2)), S::rsrc(sp, S::swz_rep(0)));
+        if (number) {
+            op(Op::kSel, S::rdst(se, 0x2), S::rsrc(sp, S::swz_rep(3)), f1(-130.0f), f1(-127.0f));
+            op(Op::kAdd, S::rdst(se, 0x2), S::rsrc(se, S::swz_rep(2)), S::rsrc(se, S::swz_rep(1)));
+            op(Op::kMul, S::rdst(se, 0x2), S::rsrc(se, S::swz_rep(1)), f1(1.0f / 256.0f));
+            op(Op::kFloor, S::rdst(se, 0x1), S::rsrc(se, S::swz_rep(1)));
+            op(Op::kCeil, S::rdst(se, 0x4), S::rsrc(se, S::swz_rep(1)));
+            // the last pixel minus the first one, both ways, plus one
+            op(Op::kSel, S::rdst(se, 0x2), S::rsrc(sp, S::swz_rep(3)), S::rsrc(se, S::swz_rep(0)), S::rsrc(sp, S::swz_rep(0)));
+            op(Op::kSel, S::rdst(se, 0x8), S::rsrc(sp, S::swz_rep(3)), S::rsrc(sp, S::swz_rep(0)), S::rsrc(se, S::swz_rep(2)));
+            op(Op::kAdd, S::rdst(se, 0x2), S::rsrc(se, S::swz_rep(1)), S::neg(S::rsrc(se, S::swz_rep(3))));
+            op(Op::kAdd, S::rdst(se, 0x2), S::rsrc(se, S::swz_rep(1)), f1(1.0f));
+            op(Op::kMax, S::rdst(se, 0x2), S::rsrc(se, S::swz_rep(1)), f1(0.0f));
+            op(Op::kF2U, S::rdst(se, 0x2), S::rsrc(se, S::swz_rep(1)));
+        }
+        op(Op::kAdd, S::rdst(sp, 0x1), S::rsrc(sp, S::swz_rep(0)), f1(0.5f));
+    }
+
     // A line from input vertex ia to ib: clipped to the view volume, near, far, w and the enabled clip planes, then the
     // parallelogram of its width along the minor axis with both ends one sub-pixel back along the major axis (line_prim
     // and line of the software pipe). Flat values of the provoking vertex, the others of the clipped ends. Triangles:
@@ -280,6 +328,20 @@ struct Gen {
         m.emit(Op::kIf, {}, S::rsrc(q, S::swz_rep(0)));
         // x major: the offset (0, h) and the ends a sub-pixel back along x; else (h, 0) and along y
         op(Op::kSge, S::rdst(xm, 0x1), S::abs(S::rsrc(dd, S::swz_rep(0))), S::abs(S::rsrc(dd, S::swz_rep(1))));
+        if (count != ~0u) { // the advance of the stipple counter: the fragments, or the length of antialiased lines
+            const uint32_t sp = m.temp(), se = m.temp();
+            if (k.aa) {
+                op(Op::kMul, S::rdst(se, 0x3), S::rsrc(dd), S::rsrc(dd));
+                op(Op::kAdd, S::rdst(se, 0x1), S::rsrc(se, S::swz_rep(0)), S::rsrc(se, S::swz_rep(1)));
+                op(Op::kSqrt, S::rdst(count, 0x1), S::rsrc(se, S::swz_rep(0)));
+            } else {
+                span(xm, wa, wb, dd, sp, se, true);
+                op(Op::kMov, S::rdst(count, 0x1), S::rsrc(se, S::swz_rep(1)));
+            }
+            m.emit(Op::kEndIf);
+            m.emit(Op::kEndIf);
+            return;
+        }
         op(Op::kSel, S::rdst(o, 0x1), S::rsrc(xm, S::swz_rep(0)), f1(0), c(kSm4RowGs + 1, S::swz_rep(2)));
         op(Op::kSel, S::rdst(o, 0x2), S::rsrc(xm, S::swz_rep(0)), c(kSm4RowGs + 1, S::swz_rep(2)), f1(0));
         const uint32_t ln = m.temp();
@@ -310,45 +372,7 @@ struct Gen {
             op(Op::kSel, S::rdst(sh, 0x2), S::rsrc(xm, S::swz_rep(0)), f1(0), S::rsrc(sh, S::swz_rep(1)));
         }
         const uint32_t sp = m.temp(), se = m.temp();
-        if (stip != ~0u) { // the centre of the first pixel the rasteriser lights along the major axis (geom_rules.h line_span)
-            // major coordinates of both ends, snapped to sub-pixels with halves away from zero: sp.z at a, se.z at b
-            op(Op::kSel, S::rdst(sp, 0x1), S::rsrc(xm, S::swz_rep(0)), S::rsrc(wa, S::swz_rep(0)), S::rsrc(wa, S::swz_rep(1)));
-            op(Op::kSel, S::rdst(se, 0x1), S::rsrc(xm, S::swz_rep(0)), S::rsrc(wb, S::swz_rep(0)), S::rsrc(wb, S::swz_rep(1)));
-            op(Op::kSel, S::rdst(sp, 0x2), S::rsrc(xm, S::swz_rep(0)), S::rsrc(dd, S::swz_rep(0)), S::rsrc(dd, S::swz_rep(1)));
-            const uint32_t ends[2] = {sp, se};
-            for (uint32_t t : ends) {
-                op(Op::kMax, S::rdst(t, 0x1), S::rsrc(t, S::swz_rep(0)), f1(-131072.0f));
-                op(Op::kMin, S::rdst(t, 0x1), S::rsrc(t, S::swz_rep(0)), f1(131072.0f));
-                op(Op::kMad, S::rdst(t, 0x4), S::abs(S::rsrc(t, S::swz_rep(0))), f1(256.0f), f1(0.5f));
-                op(Op::kFloor, S::rdst(t, 0x4), S::rsrc(t, S::swz_rep(2)));
-                op(Op::kSlt, S::rdst(t, 0x8), S::rsrc(t, S::swz_rep(0)), f1(0));
-                op(Op::kSel, S::rdst(t, 0x4), S::rsrc(t, S::swz_rep(3)), S::neg(S::rsrc(t, S::swz_rep(2))), S::rsrc(t, S::swz_rep(2)));
-            }
-            // forward: pixels ceil((a - 129) / 256) to floor((b - 130) / 256), backward floor((a - 128) / 256) down to
-            // ceil((b - 127) / 256); the first one's centre in sp.x, their number in se.y
-            op(Op::kSlt, S::rdst(sp, 0x8), f1(0), S::rsrc(sp, S::swz_rep(1)));
-            op(Op::kSel, S::rdst(sp, 0x2), S::rsrc(sp, S::swz_rep(3)), f1(-129.0f), f1(-128.0f));
-            op(Op::kAdd, S::rdst(sp, 0x2), S::rsrc(sp, S::swz_rep(2)), S::rsrc(sp, S::swz_rep(1)));
-            op(Op::kMul, S::rdst(sp, 0x2), S::rsrc(sp, S::swz_rep(1)), f1(1.0f / 256.0f));
-            op(Op::kCeil, S::rdst(sp, 0x4), S::rsrc(sp, S::swz_rep(1)));
-            op(Op::kFloor, S::rdst(sp, 0x1), S::rsrc(sp, S::swz_rep(1)));
-            op(Op::kSel, S::rdst(sp, 0x1), S::rsrc(sp, S::swz_rep(3)), S::rsrc(sp, S::swz_rep(2)), S::rsrc(sp, S::swz_rep(0)));
-            if (cnt != ~0u) {
-                op(Op::kSel, S::rdst(se, 0x2), S::rsrc(sp, S::swz_rep(3)), f1(-130.0f), f1(-127.0f));
-                op(Op::kAdd, S::rdst(se, 0x2), S::rsrc(se, S::swz_rep(2)), S::rsrc(se, S::swz_rep(1)));
-                op(Op::kMul, S::rdst(se, 0x2), S::rsrc(se, S::swz_rep(1)), f1(1.0f / 256.0f));
-                op(Op::kFloor, S::rdst(se, 0x1), S::rsrc(se, S::swz_rep(1)));
-                op(Op::kCeil, S::rdst(se, 0x4), S::rsrc(se, S::swz_rep(1)));
-                // the last pixel minus the first one, both ways, plus one
-                op(Op::kSel, S::rdst(se, 0x2), S::rsrc(sp, S::swz_rep(3)), S::rsrc(se, S::swz_rep(0)), S::rsrc(sp, S::swz_rep(0)));
-                op(Op::kSel, S::rdst(se, 0x8), S::rsrc(sp, S::swz_rep(3)), S::rsrc(sp, S::swz_rep(0)), S::rsrc(se, S::swz_rep(2)));
-                op(Op::kAdd, S::rdst(se, 0x2), S::rsrc(se, S::swz_rep(1)), S::neg(S::rsrc(se, S::swz_rep(3))));
-                op(Op::kAdd, S::rdst(se, 0x2), S::rsrc(se, S::swz_rep(1)), f1(1.0f));
-                op(Op::kMax, S::rdst(se, 0x2), S::rsrc(se, S::swz_rep(1)), f1(0.0f));
-                op(Op::kF2U, S::rdst(se, 0x2), S::rsrc(se, S::swz_rep(1)));
-            }
-            op(Op::kAdd, S::rdst(sp, 0x1), S::rsrc(sp, S::swz_rep(0)), f1(0.5f));
-        }
+        if (stip != ~0u) span(xm, wa, wb, dd, sp, se, cnt != ~0u);
         // b - o, a - o, b + o, a + o
         const uint32_t prov = tri() ? (k.first ? 0 : 2) : k.first ? ia : ib;
         for (uint32_t v = 0; v < 4; ++v) {
@@ -483,11 +507,76 @@ const char* points(const ExpandKey& k, S::Module& m) {
     return m.failed() ? "out of memory" : nullptr;
 }
 
+// A line; of a strip with the stipple counter at its start: 0 for the first segment, else the inclusive sum of the
+// scan before it (unit 1) at the instance's segments plus the primitive id
 const char* lines(const ExpandKey& k, S::Module& m) {
     Gen g(k, m);
     if (!g.io(S::GsPrim::kLines, 4)) return "geometry shader inputs";
-    g.segment(0, 1, ~0u, ~0u);
+    uint32_t cnt = ~0u;
+    if (k.strip) {
+        const uint32_t w = m.temp(), q = m.temp(), x = m.temp();
+        cnt = m.temp();
+        g.op(Op::kIAdd, S::rdst(q, 0x1), S::isrc(g.prim_in, S::swz_rep(0)), g.c(kSm4RowGs + 4, S::swz_rep(3)));
+        S::Inst& lw = m.emit(Op::kTxf, S::rdst(w, 0x1), S::rsrc(q, S::swz_rep(0)), g.u1(0));
+        lw.unit = 0, lw.target = S::TexTarget::kBuffer;
+        if (g.inst != ~0u) {
+            g.op(Op::kIMul, S::rdst(q, 0x2), Gen::rep(S::gsrc(0, g.in[g.inst]), 0), g.c(kSm4RowGs + 6, S::swz_rep(0)));
+            g.op(Op::kIAdd, S::rdst(q, 0x2), S::rsrc(q, S::swz_rep(1)), S::isrc(g.prim_in, S::swz_rep(0)));
+        } else {
+            g.op(Op::kMov, S::rdst(q, 0x2), S::isrc(g.prim_in, S::swz_rep(0)));
+        }
+        g.op(Op::kIAdd, S::rdst(q, 0x2), S::rsrc(q, S::swz_rep(1)), g.u1(~0u));
+        S::Inst& ls = m.emit(Op::kTxf, S::rdst(x, 0x1), S::rsrc(q, S::swz_rep(1)), g.u1(0));
+        ls.unit = 1, ls.target = S::TexTarget::kBuffer;
+        g.op(Op::kSel, S::rdst(cnt, 0x1), S::rsrc(w, S::swz_rep(0)), S::rsrc(x, S::swz_rep(0)), g.u1(0));
+    }
+    g.segment(0, 1, ~0u, cnt);
     return m.failed() || g.oom ? "out of memory" : nullptr;
+}
+
+// The stipple advance of a segment as one point of stream output, 0 where nothing of it is drawn
+const char* line_count(const ExpandKey& k, S::Module& m) {
+    Gen g(k, m);
+    if (!g.io(S::GsPrim::kLines, 1)) return "geometry shader inputs";
+    g.op(Op::kMov, S::rdst(g.count, 0x1), g.u1(0));
+    g.segment(0, 1, ~0u, ~0u);
+    g.op(Op::kMov, S::odst(g.out[g.pos], 0x1), S::rsrc(g.count, S::swz_rep(0)));
+    m.emit(Op::kEmit);
+    return m.failed() || g.oom ? "out of memory" : nullptr;
+}
+
+// A pass of the segmented scan (expand.h): the value of the instance's segment plus those kExpandScanRadix - 1 steps
+// back within its strip, by stream output of a point list; floats for antialiased lines
+const char* scan(const ExpandKey& k, S::Module& m) {
+    Gen g(k, m);
+    m.stage = S::Stage::kVertex;
+    m.cbuf(kSm4DriverCb, kSm4DriverVec4s);
+    const uint32_t vid = m.input(Sem::kVertexId), iid = m.input(Sem::kInstanceId);
+    const uint32_t pos = m.output(Sem::kPosition), val = m.output(kSm4CountVar.sem, kSm4CountVar.index, 0x1);
+    m.sampler(0, S::TexTarget::kBuffer, S::TexRet::kUint), m.sampler(1, S::TexTarget::kBuffer, S::TexRet::kUint);
+    const uint32_t t = m.temp(), v = m.temp(), q = m.temp(), x = m.temp();
+    auto ld = [&](uint32_t dst, uint8_t mask, S::Src at, uint32_t unit) {
+        S::Inst& in = m.emit(Op::kTxf, S::rdst(dst, mask), at, g.u1(0));
+        in.unit = unit, in.target = S::TexTarget::kBuffer;
+    };
+    // t.x the segment's number in its strip, t.y the element of the instance's segment
+    g.op(Op::kIAdd, S::rdst(t, 0x1), S::isrc(vid, S::swz_rep(0)), g.c(kSm4RowGs + 4, S::swz_rep(3)));
+    ld(t, 0x1, S::rsrc(t, S::swz_rep(0)), 0); // the texel's x into x
+    g.op(Op::kIMul, S::rdst(t, 0x2), S::isrc(iid, S::swz_rep(0)), g.c(kSm4RowGs + 6, S::swz_rep(0)));
+    g.op(Op::kIAdd, S::rdst(t, 0x2), S::rsrc(t, S::swz_rep(1)), S::isrc(vid, S::swz_rep(0)));
+    ld(v, 0x1, S::rsrc(t, S::swz_rep(1)), 1);
+    for (uint32_t r = 1; r < kExpandScanRadix; ++r) {
+        g.op(Op::kIMul, S::rdst(q, 0x1), g.c(kSm4RowGs + 6, S::swz_rep(1)), g.u1(r));
+        g.op(Op::kUGe, S::rdst(q, 0x2), S::rsrc(t, S::swz_rep(0)), S::rsrc(q, S::swz_rep(0)));
+        m.emit(Op::kIf, {}, S::rsrc(q, S::swz_rep(1)));
+        g.op(Op::kISub, S::rdst(q, 0x1), S::rsrc(t, S::swz_rep(1)), S::rsrc(q, S::swz_rep(0)));
+        ld(x, 0x1, S::rsrc(q, S::swz_rep(0)), 1);
+        g.op(k.aa ? Op::kAdd : Op::kIAdd, S::rdst(v, 0x1), S::rsrc(v, S::swz_rep(0)), S::rsrc(x, S::swz_rep(0)));
+        m.emit(Op::kEndIf);
+    }
+    g.op(Op::kMov, S::odst(val, 0x1), S::rsrc(v, S::swz_rep(0)));
+    g.op(Op::kMov, S::odst(pos), g.f(2.0f, 2.0f, 0.0f, 1.0f)); // outside the view volume: stream output only
+    return m.failed() ? "out of memory" : nullptr;
 }
 
 // A triangle in polygon mode line or point (GL 3.2 section 3.6.4): its facing from the clip positions (the sign of the
@@ -608,7 +697,7 @@ const char* tris(const ExpandKey& k, S::Module& m) {
 } // namespace
 
 bool ExpandKey::same(const ExpandKey& o) const {
-    if (kind != o.kind || aa != o.aa || prog_size != o.prog_size || sprite != o.sprite || sprite_lower != o.sprite_lower ||
+    if (kind != o.kind || aa != o.aa || strip != o.strip || prog_size != o.prog_size || sprite != o.sprite || sprite_lower != o.sprite_lower ||
         prim_id != o.prim_id || first != o.first || stipple != o.stipple || offset != o.offset || flat != o.flat ||
         nopersp != o.nopersp || vin.size() != o.vin.size())
         return false;
@@ -620,6 +709,7 @@ bool ExpandKey::same(const ExpandKey& o) const {
 bool ExpandKey::copy(const ExpandKey& o) {
     kind = o.kind, prog_size = o.prog_size, sprite = o.sprite, sprite_lower = o.sprite_lower, prim_id = o.prim_id;
     first = o.first, stipple = o.stipple, offset = o.offset, flat = o.flat, nopersp = o.nopersp, aa = o.aa;
+    strip = o.strip;
     vin.clear();
     return vin.append(o.vin.data(), o.vin.size());
 }
@@ -627,7 +717,8 @@ bool ExpandKey::copy(const ExpandKey& o) {
 const char* expand_gs(const ExpandKey& k, S::Module& m) {
     m = S::Module{};
     const char* e = k.kind == kExpandPoints ? points(k, m) : k.kind == kExpandLines ? lines(k, m)
-                  : k.kind == kExpandTriLines || k.kind == kExpandTriPoints ? tris(k, m) : "expansion kind";
+                  : k.kind == kExpandTriLines || k.kind == kExpandTriPoints ? tris(k, m)
+                  : k.kind == kExpandLineCount ? line_count(k, m) : k.kind == kExpandScan ? scan(k, m) : "expansion kind";
     const char* verr = nullptr;
     if (!e && !S::validate(m, &verr)) e = verr ? verr : "invalid geometry shader";
     return e;

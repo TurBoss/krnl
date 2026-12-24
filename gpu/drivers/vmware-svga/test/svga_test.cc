@@ -777,6 +777,7 @@ template <class T> T pick(std::mt19937& rng, std::initializer_list<T> l) { retur
 
 struct DrawStats {
     uint32_t draws = 0, face_passes = 0, left_out = 0, declined = 0, clears = 0, pixels = 0, differ = 0, zdiffer = 0, exact_scenes = 0, scenes = 0, worst = 0;
+    uint32_t strips = 0, strips_declined = 0; // stippled line strips and loops
 };
 
 // One scene: targets, a texture, vertices and indices, then a few draws with random state on both sides
@@ -1118,8 +1119,9 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
                                                    abi::PipePrim::kTriangleStrip, abi::PipePrim::kTriangleFan,
                                                    abi::PipePrim::kQuads, abi::PipePrim::kQuadStrip, abi::PipePrim::kPolygon};
         dr.prim = kPrims[rng() % 10];
-        if (grid && rng() % 2) { // stippled lines from pixel centres
-            dr.prim = abi::PipePrim::kLines;
+        if (grid && rng() % 2) { // stippled lines, strips and loops from pixel centres (the latter by a side stream)
+            std::mt19937 side(ds.scenes * 977u + k);
+            dr.prim = pick(side, {abi::PipePrim::kLines, abi::PipePrim::kLineStrip, abi::PipePrim::kLineLoop});
             for (P::State* q : {&st, &rs}) q->rs.flags |= abi::kPipeRsLineStipple, q->rs.line_pattern = 0x5555;
         }
         dr.indexed = rng() % 2;
@@ -1140,7 +1142,10 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         }
         if (rng() % 4 == 0) dr.instances = 1 + rng() % 3;
         const bool ok_sup = b->pipe_draw_supported(b, st, dr);
-        if (!ok_sup) { ++ds.declined; continue; }
+        const bool sstrip = (dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kLineLoop) &&
+                            (st.rs.flags & abi::kPipeRsLineStipple);
+        if (!ok_sup) { ++ds.declined, ds.strips_declined += sstrip; continue; }
+        ds.strips += sstrip;
         dr.supported = true;
         const uint32_t ran = S::px(d).draws;
         check(b->pipe_draw(b, st, dr), "pipe_draw (prim %u, indexed %u)", static_cast<uint32_t>(dr.prim), dr.indexed);
@@ -1521,10 +1526,12 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines) {
     // vertex order of split primitives): edge pixels and depth ties
     const double rate = ds.pixels ? static_cast<double>(ds.differ) / ds.pixels : 0;
     check(rate < 0.0002, "%u of %u pixels differ", ds.differ, ds.pixels);
-    printf("%-12s %u scenes (%u exact), %u draws (%u by the driver's GS, %u in two face passes), %u declined, %u clears, %u "
-           "shaders decoded, %u of %u pixels differ (%u depth), worst %u\n", g_where.c_str(), ds.scenes, ds.exact_scenes, ds.draws,
-           dx.gs_draws, ds.face_passes, ds.declined,
-           ds.clears, dx.decoded, ds.differ, ds.pixels, ds.zdiffer, ds.worst);
+    check(!ds.strips_declined, "%u of %u stippled strips and loops declined", ds.strips_declined,
+          ds.strips + ds.strips_declined);
+    printf("%-12s %u scenes (%u exact), %u draws (%u by the driver's GS, %u in two face passes, %u stippled strips, %u with "
+           "stream output), %u declined, %u clears, %u shaders decoded, %u of %u pixels differ (%u depth), worst %u\n",
+           g_where.c_str(), ds.scenes, ds.exact_scenes, ds.draws, dx.gs_draws, ds.face_passes, ds.strips, dx.so_draws,
+           ds.declined, ds.clears, dx.decoded, ds.differ, ds.pixels, ds.zdiffer, ds.worst);
     S::SvgaDev& d = S::dev(b);
     S::gb_fini(d);
     S::cb_fini(d);
