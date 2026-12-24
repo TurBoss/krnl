@@ -2,9 +2,10 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Register names and fields as xf86-video-i740 1.4.0 (i740_reg.h) and Linux i740fb give them; no vendor manual is at
-// hand. BAR0: the local memory, BAR1: 512 KiB of registers with the VGA ports at their numbers. The blitter takes
-// its registers through the low priority FIFO; the 3D engine is not documented on disk and not driven.
+// PCI configuration, the DRAM registers XR50-XR56 and the supported modes from the Intel740 datasheet 290618-002; the
+// other register names and fields as xf86-video-i740 1.4.0 (i740_reg.h) and Linux i740fb give them, the datasheet
+// leaves them out. BAR0 (LMADR): the local memory, BAR1 (MMADR): 512 KiB of registers with the VGA ports at their
+// numbers. The blitter takes its registers through the low priority FIFO; the 3D instructions are not documented.
 
 #pragma once
 
@@ -30,7 +31,7 @@ constexpr uint16_t kXrIdx = 0x16, kMrIdx = 0x12; // 0x3d6 and 0x3d2 from 0x3c0
 
 // Extension registers (XR)
 constexpr uint8_t kXrIoCtl = 0x09, kXrAddrMap = 0x0a, kXrBltCntl = 0x20, kXrDisplayCntl = 0x40;
-constexpr uint8_t kXrDramRowType = 0x50, kXrDramRowCntlLo = 0x51, kXrDramExtCntl = 0x53, kXrRowBndry0 = 0x55, kXrRowBndry1 = 0x56;
+constexpr uint8_t kXrDramRowCntlLo = 0x51, kXrDramExtCntl = 0x53, kXrRowBndry1 = 0x56;
 constexpr uint8_t kXrDpms = 0x61, kXrDdcDrive = 0x62, kXrDdcState = 0x63;
 constexpr uint8_t kXrPixPipe0 = 0x80, kXrPixPipe1 = 0x81, kXrPixPipe2 = 0x82;
 constexpr uint8_t kXrCurCntl = 0xa0, kXrCurBaseLo = 0xa2, kXrCurBaseHi = 0xa3, kXrCurXLo = 0xa4, kXrCurXHi = 0xa5, kXrCurYLo = 0xa6;
@@ -41,7 +42,7 @@ constexpr uint8_t kMrColKey1 = 0x3c, kBlankOverlay = 0x20;
 // Fields
 constexpr uint8_t kIoExtCrtc = 0x01, kIoExtAttr = 0x02, kMapLinear = 0x02, kMapPage = 0x01;
 constexpr uint8_t kColexpMask = 0x30, kBltBusy = 0x01, kHiresMode = 0x01, kVgaWrap = 0x02;
-constexpr uint8_t kRowMask1 = 0x38, kRowSdram1 = 0x00, kRasTiming = 0x08, kRasPrecharge = 0x04;
+constexpr uint8_t kRasTiming = 0x08, kRasPrecharge = 0x04;
 constexpr uint8_t kRefreshOff = 0x00, kRefresh60Hz = 0x01, kColorMode = 0x0f, kGammaDisplay = 0x08;
 constexpr uint8_t kDdcScl = 0x08, kDdcSda = 0x04;
 constexpr uint8_t kCurOriginDisplay = 0x10, kCurMode64x3 = 0x04, kCurNeg = 0x80;
@@ -55,7 +56,7 @@ constexpr uint32_t kRopSrc = 0xcc, kRopPat = 0xf0;
 constexpr uint32_t kMaxBlt = 0x1fff; // bytes of a row, rows and pitches: 13 bits
 
 // Memory: the cursor 4 KiB aligned below 4 MiB (CURSOR_BASEADDR holds bits 21:12)
-constexpr uint32_t kPage = 4096, kCursorReach = 4u << 20, kVramMin = 1u << 20;
+constexpr uint32_t kPage = 4096, kCursorReach = 4u << 20, kVramMin = 1u << 20, kVramMax = 8u << 20;
 
 enum class Bus : uint8_t { kAgp, kPci };
 

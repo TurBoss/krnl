@@ -71,14 +71,12 @@ void hw_status(FbDev* self, gpu::Vec<char>& out) {
 
 vga::Io vga_of(I740Dev* d) { return vga::Io{d, kRegVga, vga_in, vga_out}; }
 
-// The row boundary of the last populated row in MiB (xf86-video-i740 I740PreInit masks it to 4 bits, i740fb does not);
-// SDRAM when RAS timing and precharge are both clear in DRAM_ROW_CNTL_LO
+// DRB1 holds both rows in MiB in bits 3:0 (datasheet 290618-002 3.2.8, Table 4-4), up to 8 MiB (4.8). No register
+// tells SGRAM from SDRAM: the X driver takes the fast RAS timing and precharge of XR51 (3.2.3) as SGRAM.
 bool size_memory(I740Dev* d) {
-    const uint8_t type = xr(d, kXrDramRowType);
-    const uint8_t mb = xr(d, (type & kRowMask1) == kRowSdram1 ? kXrRowBndry1 : kXrRowBndry0) & 0x0fu;
-    const uint8_t cntl = xr(d, kXrDramRowCntlLo);
-    d->sgram = !(cntl & (kRasTiming | kRasPrecharge));
-    d->vram = uint32_t{mb} << 20;
+    const uint32_t bytes = uint32_t{xr(d, kXrRowBndry1) & 0x0fu} << 20;
+    d->sgram = !(xr(d, kXrDramRowCntlLo) & (kRasTiming | kRasPrecharge));
+    d->vram = bytes < kVramMax ? bytes : kVramMax;
     return d->vram >= kVramMin;
 }
 

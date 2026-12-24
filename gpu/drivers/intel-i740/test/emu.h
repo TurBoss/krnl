@@ -44,13 +44,15 @@ struct I740 {
         error(t);
     }
 
-    // Memory configuration: rows of SDRAM or SGRAM, the boundary of row 0 at mb0, of row 1 at mb1 (0: empty)
+    // Memory as the BIOS configured it (datasheet 290618-002 3.2, Table 4-4): row 0 of mb0 MiB, row 1 of mb1 MiB;
+    // DRB1 is the total even with row 1 empty. SGRAM with the fast RAS timings, SDRAM with the defaults (XR51 1Ch).
     void configure(uint32_t mb0, uint32_t mb1, bool sg) {
-        mem.assign(size_t{mb1 ? mb1 : mb0} << 20, 0);
+        mem.assign(size_t{mb0 + mb1} << 20, 0);
         sgram = sg;
-        xr[0x50] = mb1 ? 0x00 : 0x38;
-        xr[0x51] = sg ? 0x10 : 0x08 | 0x04;
-        xr[0x55] = static_cast<uint8_t>(mb0), xr[0x56] = static_cast<uint8_t>(mb1);
+        xr[0x50] = static_cast<uint8_t>((mb0 ? 0u : 7u) | (mb1 ? 0u : 7u << 3));
+        xr[0x51] = sg ? 0x10 : 0x1c;
+        xr[0x52] = 0x10, xr[0x54] = 0x78;
+        xr[0x55] = static_cast<uint8_t>(mb0), xr[0x56] = static_cast<uint8_t>(mb0 + mb1);
         xr[0x53] = 0x01, xr[0xce] = 0x03;
     }
 

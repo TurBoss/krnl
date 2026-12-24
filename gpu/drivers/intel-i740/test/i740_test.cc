@@ -79,10 +79,11 @@ void test_memory() {
         uint32_t mb0, mb1;
         bool sgram;
     };
-    for (const C c : {C{2, 0, false}, C{4, 0, true}, C{8, 0, false}, C{4, 8, true}}) {
+    // the rows of datasheet Table 4-4
+    for (const C c : {C{2, 0, false}, C{0, 2, true}, C{2, 2, false}, C{4, 0, true}, C{0, 4, false}, C{4, 4, true}, C{8, 0, false}, C{0, 8, true}}) {
         g_where = "memory " + std::to_string(c.mb0) + "+" + std::to_string(c.mb1);
         open_card(c.mb0, c.mb1, c.sgram, false);
-        const uint32_t mb = c.mb1 ? c.mb1 : c.mb0;
+        const uint32_t mb = c.mb0 + c.mb1;
         const fb::FbDev& b = *dev();
         check(g_i740.vram == mb << 20 && g_i740.sgram == c.sgram, "%s: %u KiB", g_where.c_str(), g_i740.vram >> 10);
         const bool big = mb > 4;
@@ -92,9 +93,11 @@ void test_memory() {
     }
     g_where = "memory boundary high bits";
     open_card(4, 0, false, false);
-    g_emu.xr[0x55] = 0xf4; // only the low 4 bits count (I740PreInit)
+    g_emu.xr[0x56] = 0xf4; // bits 7:4 are reserved (3.2.8)
     check(I::size_memory(&g_i740) && g_i740.vram == 4u << 20, "%s", g_where.c_str());
-    g_emu.xr[0x55] = 0;
+    g_emu.xr[0x56] = 0x0c; // up to 8 MiB (4.8)
+    check(I::size_memory(&g_i740) && g_i740.vram == 8u << 20, "memory above 8 MiB: %u KiB", g_i740.vram >> 10);
+    g_emu.xr[0x56] = 0;
     check(!I::size_memory(&g_i740), "no memory");
 }
 
