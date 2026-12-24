@@ -21,12 +21,14 @@
 #include "drivers/common/tnl.h"
 #include "drivers/common/vga_io.h"
 #include "drivers/fb_drv.h"
+#include "drivers/intel-common/vga_ext.h"
 #include "drivers/intel-i810/mmio.h"
 
 namespace fb::i810 {
 
 namespace pipe = gpu::pipe;
 namespace fm = gpu::fmath;
+namespace vx = fb::intel::vga_ext;
 using abi::PipeFmt;
 using namespace fb::fixed;
 
@@ -42,14 +44,13 @@ constexpr uint32_t kRegDisplayCntl = 0x70008, kRegPixConf0 = 0x70009, kRegPixCon
 constexpr uint32_t kRegBltCntl = 0x7000c, kRegCurCntl = 0x70080, kRegCurBase = 0x70084, kRegCurPos = 0x70088;
 constexpr uint32_t kRegVga = 0x3c0; // the VGA registers at their port numbers
 
-// VGA extensions: CRTC, graphics controller
-constexpr uint8_t kCrExtVTotal = 0x30, kCrExtVDisp = 0x31, kCrExtVSync = 0x32, kCrExtVBlank = 0x33, kCrExtHTotal = 0x35;
-constexpr uint8_t kCrExtHBlank = 0x39, kCrExtStart = 0x40, kCrExtOffset = 0x41, kCrExtStartHi = 0x42, kCrInterlace = 0x70;
+// VGA extensions beyond the CRTC ones of vga_ext.h: I/O control, graphics controller
 constexpr uint8_t kCrIoCtl = 0x80, kGrAddrMap = 0x10;
-constexpr uint8_t kExtStartEnable = 0x80, kIoExtCrtc = 0x01, kIoExtAttr = 0x02, kMapLinear = 0x02, kMapGtt = 0x08;
+constexpr uint8_t kIoExtCrtc = 0x01, kIoExtAttr = 0x02, kMapLinear = 0x02, kMapGtt = 0x08;
 
 // Display control and pixel pipe bytes, BITBLT_CNTL, DRAM_ROW_CNTL_HI, FWATER_BLC
-constexpr uint8_t kHiresMode = 0x01, kVgaWrap = 0x02, kDac8Bit = 0x80, kHwCursorEnable = 0x10, kExtPalette = 0x01;
+using vx::kDac8Bit, vx::kHwCursorEnable, vx::kExtPalette;
+constexpr uint8_t kHiresMode = 0x01, kVgaWrap = 0x02;
 constexpr uint8_t kNoCrtBlankDelay = 0x10, kGammaEnable = 0x08, kColorMode = 0x0f;
 constexpr uint8_t kColexpMask = 0x30, kRefreshMask = 0x18, kRefreshOff = 0x00, kRefresh60Hz = 0x08;
 constexpr uint32_t kFwBlcMask = 0x00700000u | 0x0001f000u | 0x00000700u | 0x0000001fu;

@@ -2,14 +2,13 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/common/vga_crtc.h"
 #include "drivers/intel-i810/i810_internal.h"
 
 namespace fb::i810 {
 
 namespace {
 
-constexpr uint32_t kRefKhz = 24000, kMaxVcoKhz = 600000, kMaxN = 30;
+constexpr vx::Pll kPll{24000, 1, 600000, kMaxDotKhz};
 
 struct Wm {
     uint32_t khz, value;
@@ -69,15 +68,8 @@ void load_dac(I810Dev* d, uint32_t depth) {
     d->vga.dac(0, rgb, 256);
 }
 
-// Start address in dwords: CR0D, CR0C, CR40 with the enable, CR42 (I810AdjustFrame); its CR40 mask 0x00ef0000 has
-// no bit 20, so bits 16 to 21 go to CR40 bits 0 to 5 here
 void write_start(I810Dev* d, uint32_t off) {
-    const uint32_t base = off >> 2;
-    const vga::Io& v = d->vga;
-    v.cr(0x0d, static_cast<uint8_t>(base));
-    v.cr(0x0c, static_cast<uint8_t>(base >> 8));
-    v.cr(kCrExtStartHi, static_cast<uint8_t>(base >> 22));
-    v.cr(kCrExtStart, static_cast<uint8_t>((base >> 16 & 0x3fu) | kExtStartEnable));
+    vx::write_start(d->vga, off);
     d->disp.scanout = off;
 }
 
@@ -99,30 +91,9 @@ uint8_t colexp(uint32_t bpp) { return bpp == 8 ? 0x00 : bpp == 16 ? 0x10 : 0x20;
 
 vga::Io vga_of(I810Dev* d) { return vga::Io{d, kRegVga, vga_in, vga_out}; }
 
-uint32_t vclk_khz(uint32_t m, uint32_t n, uint32_t p) { return n ? static_cast<uint32_t>(uint64_t{m} * 4u * kRefKhz / (uint64_t{n} << p)) : 0u; }
+uint32_t vclk_khz(uint32_t m, uint32_t n, uint32_t p) { return vx::vclk_khz(kPll, m, n, p); }
 
-// I810CalcVCLK: f = m / (n * 2^p) * 4 * 24 MHz, the VCO at most 600 MHz; within 0.5 %, stops below 0.1 %
-bool calc_vclk(uint32_t khz, uint32_t& m_out, uint32_t& n_out, uint32_t& p_out) {
-    if (!khz || khz > kMaxDotKhz) return false;
-    uint32_t p = 0;
-    while (p < 5u && uint64_t{khz} << (p + 1u) <= kMaxVcoKhz) ++p;
-    const uint64_t vco = uint64_t{khz} << p;
-    uint32_t best_m = 0, best_n = 0;
-    int64_t best_err = -1, err = 0;
-    for (uint32_t n = 3;; ++n) {
-        uint64_t m = (vco * n * 2u / (kRefKhz * 4u) + 1u) / 2u;
-        if (m < 3u) m = 3u;
-        if (m > 0x3ffu + 2u) break;
-        const int64_t f = vclk_khz(static_cast<uint32_t>(m), n, p);
-        err = f > khz ? f - khz : khz - f; // in units of khz / 1000 below
-        if (err * 200 < static_cast<int64_t>(khz) && (best_err < 0 || err < best_err))
-            best_m = static_cast<uint32_t>(m), best_n = n, best_err = err;
-        if (err * 1000 < static_cast<int64_t>(khz) || n >= 0x3ffu + 2u || (n >= kMaxN && best_err >= 0)) break;
-    }
-    if (best_err < 0) return false;
-    m_out = best_m, n_out = best_n, p_out = p;
-    return true;
-}
+bool calc_vclk(uint32_t khz, uint32_t& m, uint32_t& n, uint32_t& p) { return vx::calc_vclk(kPll, khz, m, n, p); }
 
 uint32_t watermark(uint32_t bpp, uint32_t khz) {
     const Wm* t = bpp == 8 ? kWm8 : bpp == 16 ? kWm16 : kWm24;
@@ -153,12 +124,8 @@ bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
     if (!modes::mode_pick(e, width, height, kMaxDotKhz, t) || (t.flags & modes::kModeInterlace)) return false;
     vga::Crtc c;
     Display disp;
-    if (!vga::crtc_from_mode(t, pitch >> 3, c) || !calc_vclk(t.clock, disp.m, disp.n, disp.p)) return false;
+    if (!vx::crtc_for(t, pitch, c) || !calc_vclk(t.clock, disp.m, disp.n, disp.p)) return false;
     disp.mode = t, disp.pitch = pitch, disp.watermark = watermark(bpp, t.clock);
-    // The KGA fix of vgaHW leaves the first scanline and character blank on the i810: CR03, CR05, CR16 as computed
-    c.r[0x03] = static_cast<uint8_t>((c.hblank_end & 0x1fu) | 0x80u);
-    c.r[0x05] = static_cast<uint8_t>((c.hblank_end & 0x20u) << 2 | (c.hsync_end & 0x1fu));
-    c.r[0x16] = static_cast<uint8_t>(c.vblank_end);
 
     hw_wait_idle(self);
     const uintptr_t mmio = d->mmio;
@@ -172,25 +139,7 @@ bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
     w16(mmio, kRegVclk2N, static_cast<uint16_t>((disp.n - 2u) & 0x3ffu));
     w8(mmio, kRegVclk2Div, static_cast<uint8_t>(disp.p << 4));
     w8(mmio, kRegPixConf0, static_cast<uint8_t>((r8(mmio, kRegPixConf0) & 0x7fu) | kDac8Bit));
-    v.misc(static_cast<uint8_t>(c.misc | 0x0cu)); // VCLK2
-    v.sr(0x00, 0x01);
-    v.sr(0x01, 0x21), v.sr(0x02, 0x0f), v.sr(0x03, 0x00), v.sr(0x04, 0x0e);
-    v.sr(0x00, 0x03);
-    v.unlock_crtc();
-    for (uint8_t i = 0; i < 25u; ++i) v.cr(i, c.r[i]);
-    static constexpr uint8_t kGr[9] = {0, 0, 0, 0, 0, 0x40, 0x05, 0x0f, 0xff};
-    for (uint8_t i = 0; i < 9u; ++i) v.gr(i, kGr[i]);
-    for (uint8_t i = 0; i < 16u; ++i) v.attr(i, i);
-    v.attr(0x10, 0x41), v.attr(0x11, 0), v.attr(0x12, 0x0f), v.attr(0x13, 0), v.attr(0x14, 0);
-    v.attr_enable();
-    v.cr(kCrExtVTotal, static_cast<uint8_t>(c.vtotal >> 8));
-    v.cr(kCrExtVDisp, static_cast<uint8_t>(c.vdisplay >> 8));
-    v.cr(kCrExtVSync, static_cast<uint8_t>(c.vsync_start >> 8));
-    v.cr(kCrExtVBlank, static_cast<uint8_t>(c.vblank_start >> 8));
-    v.cr(kCrExtHTotal, static_cast<uint8_t>(c.htotal >> 8));
-    v.cr(kCrExtHBlank, static_cast<uint8_t>(c.hblank_end >> 6 & 1u));
-    v.cr(kCrExtOffset, static_cast<uint8_t>(c.offset >> 8 & 0x0fu));
-    v.cr_rmw(kCrInterlace, 0x7f, 0);
+    vx::write_crtc(v, c);
     v.gr(kGrAddrMap, static_cast<uint8_t>((v.gr(kGrAddrMap) & 0xe0u) | kMapLinear | kMapGtt));
     w32(mmio, kRegOvrAct, (uint32_t{t.hdisplay} - 32u) << 16 | (uint32_t{t.htotal} - 32u));
     w8(mmio, kRegDramCh, static_cast<uint8_t>((r8(mmio, kRegDramCh) & ~kRefreshMask) | kRefresh60Hz));
@@ -235,31 +184,14 @@ bool hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     return true;
 }
 
-// 64x64 in two planes per row, MSB first: 8 bytes AND (1 transparent), 8 bytes colour (1 entry 5, 0 entry 4)
 bool hw_cursor_set(FbDev* self, const uint32_t* argb, uint32_t hot_x, uint32_t hot_y) {
     I810Dev* d = dev_of(self);
-    auto* img = reinterpret_cast<volatile uint8_t*>(d->cursor_cpu);
-    for (uint32_t y = 0; y < 64u; ++y) {
-        uint8_t mask[8], color[8];
-        for (uint32_t b = 0; b < 8u; ++b) mask[b] = 0xff, color[b] = 0;
-        for (uint32_t x = 0; x < 64u; ++x) {
-            const uint8_t k = argb ? abi::cursor::classify_argb(argb[y * 64u + x]) : 0u;
-            const uint8_t bit = static_cast<uint8_t>(0x80u >> (x & 7u));
-            if (k) mask[x >> 3] &= static_cast<uint8_t>(~bit);
-            if (k == 2u) color[x >> 3] |= bit;
-        }
-        for (uint32_t b = 0; b < 8u; ++b) {
-            img[y * 16u + b] = mask[b];
-            img[y * 16u + 8u + b] = color[b];
-        }
-    }
+    vx::cursor_image(argb, reinterpret_cast<volatile uint8_t*>(d->cursor_cpu));
     i810_mb();
     const uintptr_t mmio = d->mmio;
     const uint8_t pc0 = r8(mmio, kRegPixConf0);
     w8(mmio, kRegPixConf0, pc0 | kExtPalette);
-    static constexpr uint8_t kColors[6] = {0, 0, 0, 0xff, 0xff, 0xff}; // entry 4 black, entry 5 white
-    d->vga.wr(vga::kPelMask, 0xff);
-    d->vga.dac(4, kColors, 2);
+    vx::cursor_colors(d->vga);
     w8(mmio, kRegPixConf0, static_cast<uint8_t>(pc0 & ~kExtPalette));
     w32(mmio, kRegCurBase, static_cast<uint32_t>(d->cursor_pa));
     w8(mmio, kRegCurCntl, static_cast<uint8_t>(kCurOriginDisplay | kCurMode64x3));

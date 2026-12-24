@@ -3562,7 +3562,7 @@ $(USER_DIR)/fb_r128_%.o: gpu/drivers/ati-rage128/%.cc $(R128_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-I810_HDRS := $(wildcard gpu/drivers/intel-i810/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+I810_HDRS := $(wildcard gpu/drivers/intel-i810/*.h) gpu/drivers/intel-common/vga_ext.h gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
 $(USER_DIR)/fb_i810.o: gpu/drivers/intel-i810/driver.cc $(I810_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
