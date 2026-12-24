@@ -934,6 +934,22 @@ grid, planes from the snapped vertices), compared with `sw_pipe_draw`
 (+/-2 per channel, +/-3 for smooth lines). Without the conversion 389 of
 the cases are declined or wrong.
 
+Mutation checks against `prim_test` (operators and integer literals, one
+at a time): the batch conversion of `sw_pipe_geom.cc` (`line()` batch
+paths to `point()`) 460 compiling, 331 killed (72.0 %);
+`poly_stipple_fs` and `stipple_texels` 40, 23 killed (57.5 %); front
+facing and `persp_ctl` 18, 11 killed (61.1 %); the logic op epilogue 47,
+27 killed (57.4 %). The survivors of the conversion are mostly
+equivalent (array sizes, the orientation test after a zero area check,
+run merging that lights the same pixels), the winding of the quads (the
+card culls nothing and the facing is the CPU's) and the vertex depth:
+the model has no ISP, so the interpolated depth and the baked polygon
+offset of lines and points are checked by construction only. The other
+survivors are register range checks and temp group sizes no program
+reaches, `persp_ctl` 2 against 3 (the same values in the model), and
+untested paths: the free sampler unit search with a textured program
+under the stipple and the decline with early fragment tests.
+
 UNVERIFIED on hardware: the 1/16 vertex grid and the top-left fill rule
 of the ISP, coefficients from the snapped positions, `persp_ctl` 2/3 and
 the mixed DOUTI iterators, the R8 stipple texture, the logic op chain
