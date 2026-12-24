@@ -97,6 +97,10 @@ resolves the cleared tiles in place (an RS copy of the surface onto itself throu
 pipe_draw works out a plan first and emits nothing until the whole draw is known to work; pipe_draw_supported runs the
 same plan. A draw:
 
+- counts primitives in DRAW_PRIMITIVES and DRAW_INDEXED_PRIMITIVES (Mesa etnaviv_context.c:404 and 652); draws of no
+  whole primitive, or of polygons with both faces culled, emit nothing (GL culls polygons only). The FE is taken to
+  read the indices of those primitives, restarts included (UNVERIFIED): restarted line or triangle lists whose index
+  count leaves a partial primitive are declined, as restarts may shift those indices into a whole one;
 - picks the shader variants by `CgOptions`: GL's clip range unless kPipeRsClipHalfZ, R/B swapped colour for R8G8B8A8
   targets, and attribute locations without a bound attribute read as uniforms (their `attrib_value`), so constant
   attributes need neither a stream nor an upload;
@@ -325,7 +329,7 @@ target resolved through its tile status.
 cmdstream.xml) and Mesa's documented use of the states, not from the driver. Masked fields (the `*_MASK` bits of the
 PA and PE states) keep their old value. A draw goes through:
 
-- FE: DRAW_PRIMITIVES and DRAW_INDEXED_PRIMITIVES (start, count, index offset added to each index), 8/16/32-bit
+- FE: DRAW_PRIMITIVES and DRAW_INDEXED_PRIMITIVES (start, primitive count, index offset added to each index), 8/16/32-bit
   indices with primitive restart; vertex elements from FE_VERTEX_ELEMENT_CONFIG (byte, short, int, their unsigned
   forms, normalized or not, float, half), streams at 0x064c (one stream), 0x0680 (several) or 0x14600 (HALTI2).
   A stretch of NONCONSECUTIVE-terminated elements must lie within its END bytes.

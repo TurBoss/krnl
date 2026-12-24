@@ -277,13 +277,16 @@ inline void Gpu::pe_ts_touch(bool depth, uint64_t addr, bool write) {
     vwr(status + tile / per, &nb, 1);
 }
 
+// The count is of primitives (Mesa etnaviv_context.c:404 and 652): the vertices that make them
 inline void Gpu::draw(uint64_t pc, bool indexed) {
     ++draws;
     tex_ok_ps = tex_flushed_ps, tex_ok_vs = tex_flushed_vs, tex_flushed_ps = tex_flushed_vs = false;
-    const uint32_t prim = vrd32(pc + 4) & 0xffu, start = vrd32(pc + 8), count = vrd32(pc + 12);
+    const uint32_t prim = vrd32(pc + 4) & 0xffu, start = vrd32(pc + 8), prims = vrd32(pc + 12);
     const uint32_t offset = indexed ? vrd32(pc + 16) : 0;
     if (st(0x3800) != 0) return error("draw with the 2D pipe selected");
     if (prim < 1 || prim > 7) return error("primitive type " + std::to_string(prim) + " is not modelled");
+    if (!prims) return error("draw of no primitives");
+    const uint32_t count = prim == 1 || prim == 7 ? prims : prim == 2 ? 2 * prims : prim == 3 ? prims + 1 : prim == 4 ? 3 * prims : prims + 2;
     if (prim == 7 && !core.line_loop) return error("line loop without LINE_LOOP");
     const bool psz = st(0x0a34) & 4u;
     if ((st(0x0a34) & 0x400000u) && !core.wide_line) return error("PA_CONFIG WIDE_LINE without the feature");

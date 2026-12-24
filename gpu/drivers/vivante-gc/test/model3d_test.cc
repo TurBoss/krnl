@@ -64,9 +64,13 @@ struct Stream {
         pad();
     }
     void st(uint32_t reg, uint32_t v) { sts(reg, &v, 1); }
-    void draw(uint32_t prim, uint32_t start, uint32_t count) { w.insert(w.end(), {5u << 27, prim, start, count}); }
+    // The commands count primitives: those of count vertices
+    static uint32_t prims(uint32_t prim, uint32_t n) {
+        return prim == 1 || prim == 7 ? n : prim == 2 ? n / 2 : prim == 3 ? n - 1 : prim == 4 ? n / 3 : n - 2;
+    }
+    void draw(uint32_t prim, uint32_t start, uint32_t count) { w.insert(w.end(), {5u << 27, prim, start, prims(prim, count)}); }
     void draw_indexed(uint32_t prim, uint32_t start, uint32_t count, uint32_t offset) {
-        w.insert(w.end(), {6u << 27, prim, start, count, offset, 0});
+        w.insert(w.end(), {6u << 27, prim, start, prims(prim, count), offset, 0});
     }
 };
 

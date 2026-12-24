@@ -42,6 +42,18 @@ constexpr uint32_t kVsCode = 0x4000, kVsUniforms = 0x5000, kPsCode = 0x6000, kPs
 constexpr uint32_t kUnifiedCode = 0xc000, kUnifiedUniforms = 0x30000;
 constexpr uint32_t kPrimPoints = 1, kPrimLines = 2, kPrimLineStrip = 3, kPrimTriangles = 4, kPrimStrip = 5, kPrimFan = 6;
 constexpr uint32_t kPrimLineLoop = 7;
+// DRAW_PRIMITIVES and DRAW_INDEXED_PRIMITIVES count primitives (Mesa etnaviv_context.c:404 and 652,
+// u_decomposed_prims_for_vertices)
+constexpr uint32_t prims_of(uint32_t prim, uint32_t n) {
+    switch (prim) {
+    case kPrimPoints: return n;
+    case kPrimLines: return n / 2;
+    case kPrimLineStrip: return n >= 2 ? n - 1 : 0;
+    case kPrimLineLoop: return n >= 2 ? n : 0;
+    case kPrimTriangles: return n / 3;
+    default: return n >= 3 ? n - 2 : 0;
+    }
+}
 } // namespace r3
 
 constexpr uint32_t kMaxVaryings = 16;
@@ -529,6 +541,9 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     default: return decline(self, "primitive type", static_cast<uint32_t>(dr.prim));
     }
     const bool tris = p.prim >= r3::kPrimTriangles && p.prim <= r3::kPrimFan, points = p.prim == r3::kPrimPoints;
+    // The FE takes the indices of whole primitives (UNVERIFIED): restarts may shift the last partial one into a whole
+    const uint32_t per = p.prim == r3::kPrimLines ? 2 : p.prim == r3::kPrimTriangles ? 3 : 1;
+    if (dr.indexed && st.ib.restart && dr.count % per) return decline(self, "restarted list ending in a partial primitive", dr.count);
     if (tris && (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill))
         return decline(self, "polygon mode");
     // Points and lines are front facing (the shaders' front face, the stencil state); smooth points cover by the
@@ -617,7 +632,7 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
         if (!reachable(p.color[k].off, p.color[k].bytes)) return decline(self, "display memory not mapped");
     if (p.has_zs && !reachable(p.zs.off, p.zs.bytes)) return decline(self, "display memory not mapped");
     const abi::PipeCull cull = st.rs.cull;
-    p.nothing = cull == abi::PipeCull::kFrontAndBack ||
+    p.nothing = !r3::prims_of(p.prim, dr.count) || (tris && cull == abi::PipeCull::kFrontAndBack) ||
                 (st.scissor_en && (!st.scissor.w || !st.scissor.h || st.scissor.x >= p.width || st.scissor.y >= p.height));
     return true;
 }
@@ -1020,8 +1035,9 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
             if (p.inst_uniform >= 0) c->state(uni, inst);
             // the model asks for a texture cache flush ahead of every draw that samples (UNVERIFIED)
             if (p.ntex && inst) c->state(gl::kFlushCache, gl::kFlushTexture), c->state(gl::kFlushCache, gl::kFlushTextureVs);
-            if (dr.indexed) c->draw_indexed(p.prim, dr.first, dr.count, static_cast<uint32_t>(dr.base_vertex));
-            else c->draw(p.prim, dr.first, dr.count);
+            const uint32_t prims = r3::prims_of(p.prim, dr.count);
+            if (dr.indexed) c->draw_indexed(p.prim, dr.first, prims, static_cast<uint32_t>(dr.base_vertex));
+            else c->draw(p.prim, dr.first, prims);
         } while (++inst < dr.instances && c->room() >= per);
         if (c->full()) return false;
     }

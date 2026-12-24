@@ -208,7 +208,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     // Raster, depth, stencil and blend state
     st.rs.flags = (rnd(2) ? abi::kPipeRsFrontCcw : 0u) | (rnd(4) == 0 ? abi::kPipeRsFlatFirst : 0u) |
                   (rnd(4) == 0 ? abi::kPipeRsClipHalfZ : 0u);
-    st.rs.cull = static_cast<abi::PipeCull>(rnd(3));
+    st.rs.cull = static_cast<abi::PipeCull>(rnd(4)); // front and back culls polygons only
     // Polygon stipple, its rows from the top or the bottom
     if (rnd(6) == 0) {
         st.rs.flags |= abi::kPipeRsPolyStipple | (rnd(2) ? abi::kPipeRsFragCoordLowerLeft : 0u);
@@ -423,7 +423,11 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     if (unsup == 3) ust.rs.flags |= abi::kPipeRsDiscard | abi::kPipeRsPolyStipple;
     if (unsup == 4) ust.rs.poly_front = abi::PipePolyMode::kLine;
     r.fb.pipe_reason = nullptr;
-    if ((unsup >= 1 && unsup <= 4) || emu || sides) {
+    // Restarted lists whose last primitive is partial: the primitive count of the draw commands misses the indices
+    // that restarts shift into whole primitives
+    const uint32_t per = dr.prim == abi::PipePrim::kLines ? 2 : dr.prim == abi::PipePrim::kTriangles ? 3 : 1;
+    const bool partial = dr.indexed && st.ib.restart && dr.count % per;
+    if ((unsup >= 1 && unsup <= 4) || emu || sides || partial) {
         check(!r.fb.pipe_draw_supported(&r.fb, ust, udr) && r.fb.pipe_reason, "unsupported draw declined", unsup);
         check(!r.fb.pipe_draw(&r.fb, ust, udr), "declined draw not drawn", unsup);
         ++stats.declined;
