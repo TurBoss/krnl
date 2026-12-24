@@ -15,7 +15,7 @@
 #include "hal/common/x86_cache.h"
 
 namespace kern::agp {
-extern const Family kIntel, kAli, kAmdK7;
+extern const Family kIntel, kAli, kAmdK7, kSis, kVia, kAti, kEfficeon, kServerWorks;
 }
 
 using namespace kern::agp;
@@ -317,12 +317,118 @@ std::vector<Case> cases() {
         0, 0xe0000000u, 128u << 20, Dir::kMemAbsolute, 1ull << 32, kErr1x,
         {{'m', 4, 4, kTable}, {'c', 0xb0, 1, 0x80}, {'c', 0xb2, 1, 0}, {'m', 2, 2, 7}, {'c', 0xac, 4, 5}, {'m', 0xc, 4, 1}},
         {{'m', 0xc, 4, 1}}, {}, {{'m', 2, 2, 3}, {'c', 0xac, 4, 4}}, {}, {}, 0x7654001u, {}});
+    auto base = [](const char* name, const Chipset* row, uint64_t aper, uint32_t mib) {
+        Case k{};
+        k.name = name, k.row = row, k.aper_bus = aper, k.aper_size = uint64_t{mib} << 20;
+        k.fill = [aper, mib](Ctx& c) { bar(c, 0, aper, uint64_t{mib} << 20); };
+        return k;
+    };
+    // the AGP command of an AGP 2.0 bridge (cap 0xa0) and of an AGP 3.0 one in 3.0 mode: bridge, then card
+    const std::vector<W> cmd2{{'c', 0xa8, 4, kCmd}, {'c', 0x68, 4, kCmd}};
+    // VIA AGP 2.0: byte APSIZE, GARTCTRL, ATTBASE with its low bits; disable writes the size again
+    {
+        Case k = base("via MVP3", find(kVia, 0x0598), 0xe0000000u, 32);
+        k.setup = [](Model& m) { m.at(kHost, 0xa0) = 0x00200002u, m.at(kHost, 0x84) = 224u; };
+        k.enable = {{'c', 0x84, 1, 224}, {'c', 0x80, 4, 0xf}, {'c', 0x88, 4, kTable | 3u}};
+        k.flush = {{'c', 0x80, 4, 0x8f}, {'c', 0x80, 4, 0x0f}};
+        k.disable = {{'c', 0x84, 1, 224}};
+        k.pte = kBoundPage;
+        v.push_back(k);
+    }
+    // VIA AGP 3.0 register set: an AGP 3.0 bridge out of 2.0 mode, and a KT400 with a KT266 ID
+    auto via3 = [&](const char* name, uint16_t device, uint32_t hdr, uint16_t subsys) {
+        Case k = base(name, find(kVia, device), 0xd0000000u, 32);
+        k.setup = [hdr](Model& m) { m.at(kHost, 0xa0) = hdr, m.at(kHost, 0x94) = 0x0f38u, m.at(kHost, 0xfc) = 0x01000000u; };
+        k.fill = [subsys](Ctx& c) { bar(c, 0, 0xd0000000u, 32u << 20), c.subsys_device = subsys; };
+        k.enable = {{'c', 0x98, 4, kTable}, {'c', 0x90, 4, 0x180}};
+        k.flush = {{'c', 0x90, 4, 0x100}, {'c', 0x90, 4, 0x180}};
+        k.pte = kBoundPage;
+        v.push_back(k);
+    };
+    via3("via KT400 AGP 3.0", 0x3189, 0x00300002u, 0);
+    via3("via KT266 as KT400", 0x3099, 0x00200002u, 0x3189);
+    // SiS: byte APSIZE matched without bit 2, the 648/746 wait 10 ms after the bridge's command
+    auto sis2 = [&](const char* name, uint16_t device, bool delayed) {
+        Case k = base(name, find(kSis, device), 0xe8000000u, 32);
+        k.setup = [](Model& m) { m.at(kHost, 0xa0) = 0x00200002u, m.at(kHost, 0x94) = 0x37u; };
+        k.enable = {{'c', 0x97, 1, 5}, {'c', 0x90, 4, kTable}, {'c', 0x94, 1, 51}};
+        k.flush = {{'c', 0x98, 1, 2}};
+        k.disable = {{'c', 0x94, 1, 48}};
+        k.pte = kBoundPage;
+        k.command = cmd2;
+        if (delayed) k.command.insert(k.command.begin() + 1, W{'d', 10000, 0, 0});
+        v.push_back(k);
+    };
+    sis2("sis 735", 0x0735, false);
+    sis2("sis 648", 0x0648, true);
+    // SiS AGP 3.5: the registers of the AGP 3.0 capability
+    auto sis3 = [&](const char* name, uint16_t device, bool delayed) {
+        Case k = base(name, find(kSis, device), 0xe0000000u, 64);
+        k.setup = [](Model& m) {
+            m.at(kHost, 0xa0) = 0x00350002u, m.at(kHost, 0xa4) = 0x1f004e1bu, m.at(kHost, 0xb0) = 0x00000000u, m.at(kHost, 0xb4) = 0x0f30u;
+        };
+        k.enable = {{'c', 0xb4, 2, 0xf30}, {'c', 0xb8, 4, kTable}, {'c', 0xb0, 4, 0x180}};
+        k.flush = {{'c', 0xb0, 4, 0x100}, {'c', 0xb0, 4, 0x180}};
+        k.disable = {{'c', 0xb0, 4, 0x080}};
+        k.pte = kBoundPage;
+        k.command = cmd2;
+        if (delayed) k.command.insert(k.command.begin() + 1, W{'d', 10000, 0, 0});
+        v.push_back(k);
+    };
+    sis3("sis 655 AGP 3.5", 0x0655, false);
+    sis3("sis 746 AGP 3.5", 0x0746, true);
+    // ATI IGP: size and mode in config space, the rest in BAR 1; a directory by bus address
+    auto ati = [&](const char* name, uint16_t device, uint16_t apsize, uint16_t mode) {
+        Case k = base(name, find(kAti, device), 0xe0000000u, 128);
+        k.setup = [apsize](Model& m) { m.at(kHost, apsize) = 0x4u, m.at(kHost, 0x04) = 0x00000006u; };
+        k.fill = [](Ctx& c) { bar(c, 0, 0xe0000000u, 128u << 20), bar(c, 1, 0xf0000000u, 4096); };
+        k.dir = Dir::kMemAbsolute;
+        k.enable = {{'c', apsize, 4, 5}, {'c', mode, 4, 0x20000}, {'m', 0, 4, 0x60000}, {'c', 0x04, 4, 0x4006}, {'m', 4, 4, kTable}};
+        k.flush = {{'m', 0xc, 4, 1}};
+        k.disable = {{'c', apsize, 4, 4}};
+        k.pte = 0x7654001u;
+        v.push_back(k);
+    };
+    ati("ati IGP340", 0xcab2, 0xac, 0xb0);
+    ati("ati IGP9100", 0x5830, 0xf8, 0xfc);
+    // Efficeon: the leaves in on-chip slots, NBXCFG, the high byte of ERRSTS
+    {
+        Case k = base("efficeon", find(kEfficeon, 0x0060), 0xe0000000u, 32);
+        k.setup = [](Model& m) { m.at(kHost, 0xb4) = 56u, m.at(kHost, 0x50) = 0x00000400u; };
+        k.dir = Dir::kOnChip;
+        k.enable = {{'c', 0xb8, 4, kTable | 0x100u}, {'c', 0xb0, 4, 0x2280}, {'c', 0x50, 2, 0x0a00}, {'c', 0x92, 1, 7}};
+        k.flush = {{'c', 0xb0, 4, 0x2200}, {'c', 0xb0, 4, 0x2280}};
+        k.disable = {{'c', 0x50, 2, 0x0800}};
+        for (uint32_t i = 0; i < 64; ++i) k.disable.push_back({'c', 0xb8, 4, i});
+        k.pte = 0x7654001u;
+        v.push_back(k);
+    }
+    // ServerWorks: aperture size from the BAR, registers in the next BAR, AGP on function 1, a relative directory
+    {
+        Case k = base("serverworks HE", find(kServerWorks, 0x0008), 0xe0000000u, 64);
+        k.setup = [](Model& m) {
+            m.at(kHost, 0x10) = 0xe0000008u;
+            const Bdf f1{0, 0, 1};
+            m.at(f1, 0x00) = 0x00091166u, m.at(f1, 0x04) = 0x00100000u, m.at(f1, 0x34) = 0xa0u, m.at(f1, 0xa0) = 0x00200002u;
+            m.mmio[0xf0000004u] = 0x00000003u;
+            m.on_mmio_write = [&m](uint32_t off, uint32_t) {
+                if (off == 0x14 || off == 0x0c) m.mmio[0xf0000000u + off] = 0; // flushes finish at once
+            };
+        };
+        k.fill = [](Ctx& c) { bar(c, 0, 0xe0000000u, 64u << 20), bar(c, 1, 0xf0000000u, 4096); };
+        k.dir = Dir::kMemRelative;
+        k.enable = {{'m', 2, 1, 0xa}, {'m', 4, 4, kTable}, {'m', 4, 2, 4}, {'c', 0x60, 1, 1}, {'m', 0x14, 1, 1}, {'m', 0x0c, 4, 1},
+                    {'c', 0x4b, 1, 0}, {'c', 0x68, 1, 0x40}};
+        k.flush = {{'m', 0x14, 1, 1}, {'m', 0x0c, 4, 1}};
+        k.pte = 0x7654001u;
+        v.push_back(k);
+    }
     return v;
 }
 
 // Every entry of every family has a case of its ops and parameters, and each case fails with all the others
 void entries() {
-    const Family* fams[] = {&kIntel, &kAli, &kAmdK7};
+    const Family* fams[] = {&kIntel, &kAli, &kAmdK7, &kSis, &kVia, &kAti, &kEfficeon, &kServerWorks};
     const std::vector<Case> all = cases();
     for (const Case& k : all) check(k.row && run(k, *k.row, true), std::string(k.name) + " on its own entry");
     for (const Family* f : fams)
@@ -469,6 +575,37 @@ void table() {
     check(bl[0] == __builtin_bswap32(kScratch | 0x17u) && b.entry(0) == (kScratch | 0x17u), "table: big-endian entries");
 }
 
+// Revoke on a chipset that keeps translating: before its tables are kept, every entry at the scratch page and flushed,
+// then every reference dropped; the directory still lists only leaves of scratch entries
+void sealed_tables() {
+    const Ops& sw = *find(kServerWorks, 0x0008)->ops;
+    check(sw.keeps_translation, "sealed: ServerWorks keeps translating");
+    constexpr uint32_t kEntries = 2048;
+    std::vector<std::vector<uint32_t>> leaf(2, std::vector<uint32_t>(kLeafEntries));
+    std::vector<uint32_t*> lp{leaf[0].data(), leaf[1].data()};
+    std::vector<uint32_t> tags(kEntries), dir(kLeafEntries), scratch_leaf(kLeafEntries);
+    const uint64_t leaf_pa[2] = {0x100000, 0x101000};
+    Table t;
+    t.init(&sw, lp.data(), kEntries, 0, kEntries, tags.data(), kScratch);
+    t.init_dir(dir.data(), Dir::kMemRelative, 0, leaf_pa, 2, scratch_leaf.data(), 0x200000);
+    t.bind(10, 5, 7, [](uint32_t i) { return 0x40000000ull + i * kPage; });
+    t.bind(1020, 9, 8, [](uint32_t i) { return 0x50000000ull + i * kPage; });
+    const uint32_t free = sw.pte(kScratch);
+    bool left_named = false, flushed_clean = false, dropped_early = false, flushed = false;
+    uint32_t refs = 0;
+    t.unbind(0, t.count(), [&](uint32_t, uint32_t) { left_named = t.entry(10) == sw.pte(0x40000000u); },
+             [&](uint32_t, uint32_t) {
+                 flushed_clean = refs == 0, flushed = true;
+                 for (uint32_t i = 0; i < kEntries; ++i) flushed_clean = flushed_clean && t.raw(i) == free;
+             },
+             [&](uint32_t tag, uint32_t n) { dropped_early = dropped_early || !flushed, refs += tag == 7 || tag == 8 ? n : 0; });
+    bool scratch_only = true;
+    for (uint32_t i = 0; i < kEntries; ++i) scratch_only = scratch_only && t.raw(i) == free && !t.tag(i);
+    check(left_named && flushed_clean && !dropped_early, "sealed: entries at scratch and flushed before any reference goes");
+    check(scratch_only && refs == 14, "sealed: after revoke no entry outside scratch, all shm refs released");
+    check(dir[0] == sw.pde(leaf_pa[0]) && dir[1] == sw.pde(leaf_pa[1]) && dir[2] == sw.pde(0x200000), "sealed: directory kept");
+}
+
 // Revoked tables of a chipset that keeps translating: closed to every pid, binds by nobody, until another enable
 void aperture() {
     const Aperture on{0xe0000000u, 64u << 20, 42}, sealed{0xe0000000u, 64u << 20, 0}, blind{0, 0, 42};
@@ -479,6 +616,16 @@ void aperture() {
           "aperture: sealed tables closed to every pid");
     check(on.binds(42) && !on.binds(7) && !sealed.binds(42) && !sealed.binds(0), "aperture: binds by the owner only, none sealed");
     check(!blind.closed_to(7, 0, ~0ull) && blind.binds(42), "aperture: no CPU view, nothing to close");
+    uint32_t n = 0;
+    const Family* const* f = families(&n);
+    bool keeps = false;
+    for (uint32_t i = 0; i < n; ++i)
+        for (uint32_t j = 0; j < f[i]->n; ++j) keeps = keeps || f[i]->rows[j].ops->keeps_translation;
+    check(keeps == (n > 1), "aperture: chipsets that keep translating are built");
+    check(find(kVia, 0x0598)->ops->keeps_translation && find(kServerWorks, 0x0008)->ops->keeps_translation &&
+              !find(kIntel, 0x7190)->ops->keeps_translation && !find(kSis, 0x0735)->ops->keeps_translation,
+          "aperture: VIA and ServerWorks keep translating");
+    check(find(kServerWorks, 0x0008)->flags & kPeerRoot && !(find(kVia, 0x0598)->flags & kPeerRoot), "kPeerRoot on ServerWorks only");
     check(agp3_sizes().n == 11 && agp3_sizes().find(0xf3f) == 10 && agp3_sizes().find(0xf3d) < 0, "AGP 3.0 sizes");
     Model m;
     g = &m;
@@ -505,6 +652,7 @@ int main() {
     rmw();
     negotiation();
     table();
+    sealed_tables();
     aperture();
     cache();
     std::printf("%s: %d checks, %d failed\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);

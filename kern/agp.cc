@@ -13,20 +13,20 @@
 namespace kern::agp {
 
 #if defined(__i386__) || defined(__x86_64__)
-extern const Family kIntel;
+extern const Family kIntel, kSis, kVia;
 #endif
 #if defined(__i386__)
-extern const Family kAli, kAmdK7;
+extern const Family kAli, kAmdK7, kAti, kEfficeon, kServerWorks;
 #endif
 
 namespace {
 
 constexpr const Family* kFamilies[] = {
 #if defined(__i386__) || defined(__x86_64__)
-    &kIntel,
+    &kIntel, &kSis, &kVia,
 #endif
 #if defined(__i386__)
-    &kAli, &kAmdK7,
+    &kAli, &kAmdK7, &kAti, &kEfficeon, &kServerWorks,
 #endif
     nullptr,
 };
