@@ -442,16 +442,14 @@ echo "=== Testing x86_64 UEFI Q35 (ACPI MADT + IOAPIC + AHCI + GOP) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86_64 DISK_IMG=build/test-disk.img build/test-disk.img
 cp build/test-disk.img build/test-spare.img
-# PCI discovery sees the add-in controller first. The onboard ICH9
-# carries both the spare disk and the FAT disk.
+# PCI discovery sees the add-in controller first, with the root disk. The spare disk is alone on the onboard
+# ICH9: blk-srv lets the controller go when the self test detaches it, for the standalone ahci-drv.
 q35_out="$(timeout 60 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-reboot -m 128M \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -drive file=build/test-spare.img,format=raw,if=none,id=hd1 \
     -device ahci,id=bootahci -device ide-hd,drive=hd0,bus=bootahci.0 \
     -device ide-hd,drive=hd1,bus=ide.0 \
-    -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=none,id=esp0 \
-    -device ide-hd,drive=esp0,bus=ide.1 \
     -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI -append root=/dev/blk0p2 \
     -device pcie-root-port,id=rp0,slot=1 -device pci-testdev \
     -device pcie-root-port,id=rp1,slot=2 \
