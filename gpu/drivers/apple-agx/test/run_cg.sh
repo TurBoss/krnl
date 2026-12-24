@@ -25,6 +25,4 @@ ${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined
     -Iinclude -Iuser -Igpu -isystem rivr -isystem rivr/comp $cg $src/test/cg_test.cc \
     gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc rivr/build/librivr.a -lpthread \
     -o $out/cg_test || exit 1
-# the shared interpreter's JIT target stays allocated (rivr targetX86_64)
-printf 'leak:targetX86_64\n' > $out/lsan.supp
-LSAN_OPTIONS=suppressions=$PWD/$out/lsan.supp exec $out/cg_test "$@"
+exec $out/cg_test "$@"

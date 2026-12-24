@@ -16,9 +16,6 @@
 #include "drivers/amd-r300/r300_fs.h"
 #include "drivers/amd-r300/test/emu.h"
 
-// shared caches that live until the end: GLSL preludes and preprocessor state, the interpreter's code generator target
-extern "C" const char* __lsan_default_suppressions() { return "leak:prelude_put\nleak:pp_put\nleak:targetX86_64\n"; }
-
 namespace usr {
 void* malloc(size_t n) { return std::malloc(n); }
 void free(void* p) { std::free(p); }

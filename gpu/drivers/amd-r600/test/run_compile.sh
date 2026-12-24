@@ -30,7 +30,4 @@ objs=""
 } > $mk.new
 cmp -s $mk.new $mk && rm $mk.new || mv $mk.new $mk
 nice -n 10 make -s -j4 -f $mk $out/compile_test || exit 1
-# Kept on purpose or not freed outside of this test: the rivr x86-64 target of each JIT compile (rivr
-# codegen/x86/emit.cc targetX86_64) and the GLSL frontend's tables allocated outside of a session (session.h outside)
-printf 'leak:targetX86_64\nleak:prelude_put\nleak:pp_put\n' > $out/lsan.supp
-LSAN_OPTIONS=suppressions=$out/lsan.supp exec $out/compile_test "$@"
+exec $out/compile_test "$@"
