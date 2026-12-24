@@ -22,7 +22,7 @@ private:
         uint8_t mode = 0, access = 3;
         bool gate = true, counting = false, high_next = false, latched = false;
         uint8_t low = 0;
-        uint16_t latch = 0;
+        uint16_t latch = 0, held = 0; // held: where a control word has stopped it
         uint32_t reload = 0;     // 1 .. 65536
         uint64_t start = 0;      // when it began to count, or counted ticks while the gate is low
         uint64_t due = kNever;   // the next rising edge of its output

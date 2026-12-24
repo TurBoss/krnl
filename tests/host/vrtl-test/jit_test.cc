@@ -4,8 +4,8 @@
 //
 // jit_test [programs [seed]]: both have to end each program with the same registers and memory.
 
+#include "host_vm.h"
 #include "hw/x86_regs.h"
-#include "vrtl/machine.h"
 
 #include <random>
 #include <stdio.h>
@@ -15,26 +15,6 @@
 #include <vector>
 
 using namespace vrtl;
-
-namespace vrtl {
-
-// A VM without a kernel: its CPU never runs.
-static abi::VmRegs g_regs;
-Vm::~Vm() { free(_ram); }
-bool Vm::create(uint64_t bytes, bool) {
-    _ram = static_cast<uint8_t*>(calloc(1, bytes));
-    _ram_size = bytes;
-    return _ram;
-}
-bool Vm::map(uint64_t, uint64_t, bool) { return true; }
-int32_t Vm::call(abi::IoRing&, abi::VmOp op, void* arg, uint32_t) {
-    op == abi::kVmGetRegs ? memcpy(arg, &g_regs, sizeof(g_regs)) : memcpy(&g_regs, arg, sizeof(g_regs));
-    return 0;
-}
-bool Vm::add_vcpu() { return false; }
-void Vm::kick(uint32_t) {}
-
-} // namespace vrtl
 
 namespace {
 

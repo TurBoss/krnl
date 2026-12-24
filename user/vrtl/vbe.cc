@@ -1,0 +1,101 @@
+// vrtl: the modes of VBE and their linear memory
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "vbe.h"
+
+#include "libc/string.h"
+#include "vga.h"
+
+#include <iterator>
+
+namespace vrtl {
+
+// Up to 11Bh those of the standard, behind them what else cards have
+static constexpr VbeMode kModes[] = {
+    {0x100, 640, 400, 8},     {0x101, 640, 480, 8},    {0x102, 800, 600, 4},    {0x103, 800, 600, 8},    {0x104, 1024, 768, 4},   {0x105, 1024, 768, 8},   {0x106, 1280, 1024, 4},
+    {0x107, 1280, 1024, 8},   {0x108, 80, 60, 0},      {0x109, 132, 25, 0},     {0x10A, 132, 43, 0},     {0x10B, 132, 50, 0},     {0x10C, 132, 60, 0},     {0x10D, 320, 200, 15},
+    {0x10E, 320, 200, 16},    {0x10F, 320, 200, 24},   {0x110, 640, 480, 15},   {0x111, 640, 480, 16},   {0x112, 640, 480, 24},   {0x113, 800, 600, 15},   {0x114, 800, 600, 16},
+    {0x115, 800, 600, 24},    {0x116, 1024, 768, 15},  {0x117, 1024, 768, 16},  {0x118, 1024, 768, 24},  {0x119, 1280, 1024, 15}, {0x11A, 1280, 1024, 16}, {0x11B, 1280, 1024, 24},
+    {0x140, 320, 200, 32},    {0x141, 640, 400, 32},   {0x142, 640, 480, 32},   {0x143, 800, 600, 32},   {0x144, 1024, 768, 32},  {0x145, 1280, 1024, 32}, {0x146, 320, 200, 8},
+    {0x147, 320, 240, 8},     {0x148, 400, 300, 8},    {0x149, 512, 384, 8},    {0x14A, 320, 240, 16},   {0x14B, 400, 300, 16},   {0x14C, 512, 384, 16},   {0x14D, 640, 400, 16},
+    {0x14E, 320, 240, 32},    {0x14F, 400, 300, 32},   {0x150, 512, 384, 32},
+};
+
+const VbeMode* Vbe::modes(uint32_t& count) { return count = std::size(kModes), kModes; }
+
+const VbeMode* Vbe::find(uint32_t number) {
+    for (const VbeMode& m : kModes)
+        if (m.number == number) return &m;
+    return nullptr;
+}
+
+bool Vbe::open(Vm& vm) {
+    constexpr uint32_t kMost = 8u << 20, kLeast = 1u << 20;
+    constexpr uint64_t kTop = 0xF0000000;
+    for (uint32_t n = kMost; !_memory.host && n >= kLeast; n /= 2)
+        if (vm.create_memory(n, _memory)) {
+            const uint64_t top = vm.caps().max_gpa < kTop ? vm.caps().max_gpa : kTop, at = (top - n) & ~uint64_t{kMost - 1u};
+            if (top > n && at >= vm.ram_size() && vm.show(at, n, _memory, 0)) _address = at;
+        }
+    return _memory.host != nullptr;
+}
+
+bool Vbe::set_pitch(uint32_t bytes) {
+    if (bytes < _mode->width * _mode->bytes() || uint64_t{bytes} * _mode->height > this->bytes()) return false;
+    _pitch = bytes;
+    if (!set_start(_start)) _start = 0;
+    return true;
+}
+
+bool Vbe::set_start(uint32_t offset) {
+    if (uint64_t{offset} + uint64_t{_pitch} * (_mode->height - 1u) + _mode->width * _mode->bytes() > bytes()) return false;
+    _start = offset;
+    return true;
+}
+
+uint8_t* Vbe::pixel_at(uint32_t x, uint32_t y) const { return x < _mode->width && y < _mode->height ? at(_start + y * _pitch + x * _mode->bytes(), _mode->bytes()) : nullptr; }
+
+uint32_t Vbe::pixel(uint32_t x, uint32_t y) const {
+    uint32_t v = 0;
+    if (const uint8_t* p = pixel_at(x, y)) memcpy(&v, p, _mode->bytes());
+    return v;
+}
+
+void Vbe::set_pixel(uint32_t x, uint32_t y, uint32_t v) {
+    if (uint8_t* p = pixel_at(x, y)) memcpy(p, &v, _mode->bytes());
+}
+
+void Vbe::render(const uint32_t (&colors)[256], Picture& p) const {
+    const uint32_t w = p.width = _mode->width;
+    p.height = _mode->height;
+    p.sx = p.sy = w <= 512 ? 2 : 1;
+    p.pixels.resize(size_t{w} * p.height);
+    uint32_t* to = p.pixels.data();
+    for (uint32_t y = 0; y < p.height; ++y, to += w) {
+        const uint8_t* from = _memory.host + _start + y * _pitch;
+        auto direct = [&](uint32_t green) { // 5 bits of blue, then green, then 5 of red
+            auto wide = [](uint32_t v, uint32_t bits) { return (v << (8u - bits) | v >> (2u * bits - 8u)) & 0xFFu; };
+            for (uint32_t x = 0; x < w; ++x) {
+                uint16_t v;
+                memcpy(&v, from + x * 2u, 2);
+                to[x] = wide(v >> (5u + green) & 31u, 5) << 16 | wide(v >> 5 & ((1u << green) - 1u), green) << 8 | wide(v & 31u, 5);
+            }
+        };
+        switch (_mode->bits) {
+        case 8:
+            for (uint32_t x = 0; x < w; ++x) to[x] = colors[from[x]];
+            break;
+        case 15: direct(5); break;
+        case 16: direct(6); break;
+        case 24:
+            for (uint32_t x = 0; x < w; ++x, from += 3) to[x] = static_cast<uint32_t>(from[2]) << 16 | static_cast<uint32_t>(from[1]) << 8 | from[0];
+            break;
+        default:
+            memcpy(to, from, w * 4u);
+            for (uint32_t x = 0; x < w; ++x) to[x] &= 0xFFFFFFu;
+        }
+    }
+}
+
+} // namespace vrtl

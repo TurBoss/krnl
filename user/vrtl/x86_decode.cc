@@ -36,6 +36,7 @@ uint8_t form(uint16_t op, bool code64) {
     case 0x69: return kKnown | kModrm | kImm;
     case 0x6A: return kKnown | kImm8 | kStack;
     case 0x6B: return kKnown | kModrm | kImm8;
+    case 0x6C: case 0x6D: case 0x6E: case 0x6F: return kKnown | byte;
     case 0x80: return kKnown | kModrm | kImm8 | kByte;
     case 0x81: return kKnown | kModrm | kImm;
     case 0x83: return kKnown | kModrm | kImm8;

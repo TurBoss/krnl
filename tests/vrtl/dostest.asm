@@ -206,6 +206,30 @@ flags_done:
         mov dx, ok_flags
         call print
 
+        push ds                         ; single steps, also of what the monitor carries out
+        mov ax, cs
+        mov ds, ax
+        mov ax, 0x2501
+        mov dx, OFF(step_irq)
+        int 0x21
+        pop ds
+        pushf
+        pop bx
+        or bh, 1
+        push bx
+        popf
+        mov cx, bx
+        cli
+        in al, 0x61
+        pushf
+        pop bx
+        and bh, 0xFE
+        push bx
+        popf
+        cmp byte [cs:OFF(steps)], 8     ; of the last one, too, which clears the flag
+        jne fail
+        sti
+
         xor ax, ax                      ; 4 ticks of the timer
         mov es, ax
         mov bx, [es:0x46C]
@@ -214,6 +238,37 @@ wait_:  hlt
         sub ax, bx
         cmp ax, 4
         jb wait_
+        mov al, 0xB4                    ; a control word stops channel 2 where it is
+        out 0x43, al
+        mov al, 0xFF
+        out 0x42, al
+        out 0x42, al
+        in al, 0x61
+        or al, 1
+        out 0x61, al
+        mov cx, 64                      ; about 1 ms, by the refresh bit
+refresh: in al, 0x61
+        and al, 0x10
+        cmp al, ah
+        je refresh
+        mov ah, al
+        loop refresh
+        mov al, 0xB4
+        out 0x43, al
+        in al, 0x42
+        mov ah, al
+        in al, 0x42
+        cmp al, 0xFF
+        je fail
+        xchg al, ah
+        mov bx, ax
+        hlt
+        in al, 0x42
+        cmp al, bl
+        jne fail
+        in al, 0x42
+        cmp al, bh
+        jne fail
         mov dx, ok_timer
         call print
 
@@ -274,6 +329,10 @@ fpu_irq:
         pop ax
         iret
 fpu_irqs: db 0
+step_irq:
+        inc byte [cs:OFF(steps)]
+        iret
+steps:  db 0
 psp:    dw 0
         align 16, db 0
 code_end:

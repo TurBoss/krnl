@@ -64,7 +64,11 @@ void Dos::dos(uint32_t vector) {
     case 0x06: {
         const uint32_t sp = linear(_g->ss.selector, _g->rsp);
         _console.flush();
-        fprintf(stderr, "\r\nvrtl: %s at %04X:%04X\r\n", vector == 6 ? "invalid instruction" : vector ? "floating-point error" : "division error", _vm.get<uint16_t>(sp + 2u), _vm.get<uint16_t>(sp));
+        const uint16_t ip = _vm.get<uint16_t>(sp), cs = _vm.get<uint16_t>(sp + 2u);
+        fprintf(stderr, "\r\nvrtl: %s at %04X:%04X:", vector == 6 ? "invalid instruction" : vector ? "floating-point error" : "division error", cs, ip);
+        constexpr uint32_t kShown = 8;
+        for (uint32_t i = 0; i < kShown; ++i) fprintf(stderr, " %02X", _vm.get<uint8_t>(linear(cs, ip + i)));
+        fputs("\r\n", stderr);
         return end(255, 2);
     }
     case 0x20: return end(0, 0);

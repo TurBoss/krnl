@@ -1,0 +1,47 @@
+// vrtl: the VGA's picture in the text modes
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "vga.h"
+
+#include "libc/string.h"
+#include "vm.h"
+
+namespace vrtl {
+
+using namespace hw;
+
+void Vga::render_text(Vm& vm, uint64_t now, Picture& p) const {
+    constexpr uint64_t kBlinkNs = 266'000'000;
+    const uint32_t columns = _crtc[kVgaCrtcColumns] + 1u, dots = _seq[kVgaSeqClock] & kVgaSeqDots8 ? 8 : 9, height = scans();
+    const uint32_t cursor = static_cast<uint32_t>(_crtc[kVgaCrtcCursorHigh]) << 8 | _crtc[kVgaCrtcCursorLow], first = _crtc[kVgaCrtcCursorStart] & 0x1Fu, last = _crtc[kVgaCrtcCursorEnd] & 0x1Fu;
+    const uint32_t underline = _crtc[kVgaCrtcUnderline] & 0x1Fu;
+    const bool phase = now / kBlinkNs & 1u, slow = now / kBlinkNs & 2u, blinks = _attr[kVgaAttrMode] & kVgaAttrBlink, shown = phase && !(_crtc[kVgaCrtcCursorStart] & kVgaCrtcCursorOff);
+    // Bit 3 of the attribute selects one of two fonts.
+    const uint8_t map = _seq[kVgaSeqFont];
+    const uint32_t fonts[2] = {font((map & 3u) | (map >> 2 & 4u)), font((map >> 2 & 3u) | (map >> 3 & 4u))};
+    uint32_t colors[16];
+    for (uint32_t i = 0; i < 16; ++i) colors[i] = palette(i);
+
+    p.width = columns * dots, p.sy = doubled(), p.height = lines() / p.sy;
+    p.pixels.resize(size_t{p.width} * p.height);
+    std::vector<uint32_t> wide(size_t{columns + 1u} * dots); // a line, and what panning brings in
+    for (uint32_t y = 0; y < p.height; ++y) {
+        const Row r = row(y, p.sy, height);
+        uint32_t* to = wide.data();
+        for (uint32_t column = 0; column <= columns; ++column, to += dots) {
+            const uint32_t at = (r.address + column) & 0x3FFFu;
+            const uint16_t cell = vm.get<uint16_t>(base() + at * 2u);
+            const uint8_t a = static_cast<uint8_t>(cell >> 8), c = static_cast<uint8_t>(cell);
+            const uint32_t back = colors[a >> 4 & (blinks ? 7u : 15u)], fore = blinks && (a & 0x80u) && slow ? back : colors[a & 15u];
+            uint32_t bits = (_cells[fonts[a >> 3 & 1u] + c * kGlyph + r.scan] >> 16 & 0xFFu) << 1;
+            if ((c & 0xE0u) == 0xC0u && (_attr[kVgaAttrMode] & kVgaAttrLines)) bits |= bits >> 1 & 1u; // joins line drawing
+            if ((r.scan == underline && (a & 0x77u) == 1u) || (shown && at == cursor && r.scan >= first && r.scan <= last)) bits = 0x1FF;
+            for (uint32_t x = 0; x < dots; ++x) to[x] = bits & 0x100u >> x ? fore : back;
+        }
+        const uint32_t pan = dots == 8 ? r.pan & 7u : r.pan >= 8 ? 0 : r.pan + 1u;
+        memcpy(&p.pixels[size_t{y} * p.width], wide.data() + pan, p.width * sizeof(uint32_t));
+    }
+}
+
+} // namespace vrtl

@@ -8,12 +8,31 @@ namespace vrtl {
 
 using namespace hw;
 
-// 400 lines at 70 Hz: 449 lines of 800 dots at 25.175 MHz, the picture in the first 640
-static uint8_t beam(uint64_t now) {
-    constexpr uint64_t kLineNs = 31'778, kLines = 449, kShown = 400, kRetrace = 412, kRetraceEnd = 414, kShownNs = kLineNs * 640 / 800;
-    const uint64_t t = now % (kLineNs * kLines), line = t / kLineNs;
-    if (line >= kRetrace && line < kRetraceEnd) return kVgaStatusBlank | kVgaStatusRetrace;
-    return line >= kShown || t % kLineNs >= kShownNs ? kVgaStatusBlank : 0;
+uint32_t Vga::lines() const { return (_crtc[kVgaCrtcLines] | (_crtc[kVgaCrtcOverflow] & 0x02u) << 7 | (_crtc[kVgaCrtcOverflow] & 0x40u) << 3) + 1u; }
+
+// 25.175 or 28.322 MHz, and the CRTC's counters
+Vga::Beam Vga::beam() const {
+    const uint64_t dots = (_seq[kVgaSeqClock] & kVgaSeqDots8 ? 8u : 9u) * (_seq[kVgaSeqClock] & kVgaSeqHalfClock ? 2u : 1u), khz = _misc & kVgaMiscClock28 ? 28'322 : 25'175;
+    const uint8_t over = _crtc[kVgaCrtcOverflow];
+    const uint32_t columns = _crtc[kVgaCrtcTotal] + 5u > 100u ? 100u : _crtc[kVgaCrtcTotal] + 5u; // wider ones have a faster clock
+    Beam b{.line_ns = columns * dots * 1'000'000u / khz, .shown_ns = 0, .total = (_crtc[kVgaCrtcLineTotal] | (over & 1u) << 8 | (over & 0x20u) << 4) + 2u, .shown = lines(),
+           .retrace = _crtc[kVgaCrtcRetrace] | (over & 4u) << 6 | (over & 0x80u) << 2, .retrace_end = 0};
+    b.shown_ns = b.line_ns * 4u / 5u;
+    b.retrace_end = b.retrace + ((_crtc[kVgaCrtcRetraceEnd] - b.retrace) & 15u);
+    return b;
+}
+
+uint8_t Vga::status(uint64_t now) const {
+    const Beam b = beam();
+    const uint64_t t = now % (b.line_ns * b.total), line = t / b.line_ns;
+    if (line >= b.retrace && line < b.retrace_end) return kVgaStatusBlank | kVgaStatusRetrace;
+    return line >= b.shown || t % b.line_ns >= b.shown_ns ? kVgaStatusBlank : 0;
+}
+
+uint64_t Vga::retrace(uint64_t now) const {
+    const Beam b = beam();
+    const uint64_t frame = b.line_ns * b.total, at = b.line_ns * b.retrace, t = now % frame;
+    return now - t + at + (t < at ? 0 : frame);
 }
 
 void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
@@ -61,7 +80,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         }
         return reg(_crtc, kVgaCrtcRegs, _crtc_index);
     case kVgaStatus:
-        if (in) v = beam(now), _attr_data = false;
+        if (in) v = status(now), _attr_data = false;
         return;
     case kVgaDacMask: return in ? void(v = _dac_mask) : void(_dac_mask = v);
     case kVgaDacRead:
@@ -76,7 +95,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         uint8_t& index = in ? _dac_read : _dac_write;
         uint8_t& part = _dac[index][_dac_part];
         if (in) v = part;
-        else part = v & 0x3Fu;
+        else part = _dac_bits == 8 ? v : v & 0x3Fu;
         if (++_dac_part == 3) _dac_part = 0, ++index;
         return;
     }

@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <vector>
 
 namespace vrtl {
 
@@ -24,8 +25,22 @@ public:
     const abi::VmCaps& caps() const { return _caps; }
     uint64_t ram_size() const { return _ram_size; }
 
-    // Guest memory at gpa, or nullptr if not all of it is RAM
-    uint8_t* at(uint64_t gpa, uint64_t bytes) { return bytes <= _ram_size && gpa <= _ram_size - bytes ? _ram + gpa : nullptr; }
+    // Memory of a device that the guest can use like RAM
+    struct Memory {
+        uint8_t* host = nullptr;
+        uint64_t bytes = 0;
+        uint32_t shm = 0;
+    };
+    bool create_memory(uint64_t bytes, Memory& m);
+    // Shows a part of it at gpa, instead of what was there, until map() there.
+    bool show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset);
+
+    // Guest memory at gpa, or nullptr if not all of it is RAM or shown memory
+    uint8_t* at(uint64_t gpa, uint64_t bytes) {
+        for (const Shown& s : _shown)
+            if (gpa >= s.gpa && gpa - s.gpa < s.bytes) return bytes <= s.bytes - (gpa - s.gpa) ? s.host + (gpa - s.gpa) : nullptr;
+        return bytes <= _ram_size && gpa <= _ram_size - bytes ? _ram + gpa : nullptr;
+    }
     template <class T> bool put(uint64_t gpa, const T& v) {
         uint8_t* p = at(gpa, sizeof(v));
         if (p) __builtin_memcpy(p, &v, sizeof(v));
@@ -53,7 +68,12 @@ public:
     void kick(uint32_t vcpu);
 
 private:
+    struct Shown {
+        uint64_t gpa, bytes;
+        uint8_t* host;
+    };
     int32_t op(abi::VmOp op, void* arg) { return call(_ring, op, arg, 0); }
+    void hide(uint64_t gpa);
 
     abi::IoRing _ring{};
     abi::VmCaps _caps{};
@@ -61,6 +81,7 @@ private:
     uint32_t _shm = 0;
     uint8_t* _ram = nullptr;
     uint64_t _ram_size = 0;
+    std::vector<Shown> _shown{};
 };
 
 } // namespace vrtl

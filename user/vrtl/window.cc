@@ -140,7 +140,7 @@ void Window::frame(Machine& machine, uint64_t now) {
         if (_surface) close();
         return;
     }
-    if (!machine.vga().render(machine.vm(), now, _picture)) return;
+    machine.vga().render(machine.vm(), now, _picture);
     if (!_drm.open()) return fail();
     if (!_surface) connect();
     fit();

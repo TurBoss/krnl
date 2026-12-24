@@ -33,7 +33,30 @@ bool Vm::query(abi::VmCaps& caps) {
     return vm.op(abi::kVmQuery, &caps) == 0;
 }
 
+bool Vm::create_memory(uint64_t bytes, Memory& m) {
+    const bool lazy = _caps.backend != abi::kVmBackendVm86; // which has no exits for missing pages
+    const int32_t shm = usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes), lazy ? abi::kShmLazy : 0u, 1));
+    if (shm <= 0) return false;
+    m.host = reinterpret_cast<uint8_t*>(usr::shm_map(_ring, static_cast<uint32_t>(shm), static_cast<uint32_t>(bytes)));
+    m.shm = static_cast<uint32_t>(shm), m.bytes = m.host ? bytes : 0;
+    return m.host != nullptr;
+}
+
+void Vm::hide(uint64_t gpa) {
+    for (size_t i = 0; i < _shown.size(); ++i)
+        if (_shown[i].gpa == gpa) return void(_shown.erase(_shown.begin() + static_cast<ptrdiff_t>(i)));
+}
+
+bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
+    abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = m.shm, .flags = abi::kVmMapWritable, .offset = offset};
+    hide(gpa);
+    if (op(abi::kVmMapMem, &req) != 0) return false;
+    _shown.push_back({gpa, bytes, m.host + offset});
+    return true;
+}
+
 bool Vm::map(uint64_t gpa, uint64_t bytes, bool present) {
+    hide(gpa);
     abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = _shm, .flags = present ? abi::kVmMapWritable : abi::kVmMapNone, .offset = gpa};
     return op(abi::kVmMapMem, &req) == 0;
 }

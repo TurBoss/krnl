@@ -17,7 +17,7 @@ uint64_t to_ns(uint64_t ticks) { return ticks / kPitBaseHz * kSecond + (ticks % 
 uint64_t Pit::Channel::ticks(uint64_t now) const { return gate ? to_ticks(now - start) : start; }
 
 uint16_t Pit::Channel::count(uint64_t now) const {
-    if (!counting) return static_cast<uint16_t>(reload);
+    if (!counting) return held;
     const uint64_t t = ticks(now);
     if (mode == 2) return static_cast<uint16_t>(reload - t % reload);
     if (mode == 3) return static_cast<uint16_t>(reload - 2u * t % reload);
@@ -97,6 +97,7 @@ bool Pit::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         if (!c.latched) c.latch = c.count(now), c.latched = true;
         return true;
     }
+    c.held = c.count(now);
     c.access = (v >> 4) & 3u;
     c.mode = (v >> 1) & 7u;
     if (c.mode > 5) c.mode &= 3u;

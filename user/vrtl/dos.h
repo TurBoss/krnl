@@ -23,6 +23,7 @@ public:
     // Puts the ROM, the vectors and the data area into the memory.
     void install(Machine& machine);
     void service(Machine& machine, abi::VmRegs& regs) final;
+    void video_service(Machine& machine, abi::VmRegs& regs, uint8_t function) final;
     void type(Machine& machine, uint8_t c) override;
     bool room(Machine& machine) const override;
 
@@ -53,19 +54,35 @@ protected:
     bool _extended = true; // memory above the first megabyte is for the programs
 
 private:
+    // How the BIOS finds the pixels of the mode
+    enum class Layout : uint8_t { kText, kCga, kPlanes, k256, kLinear };
+
     void video();
     void palette();
     void fonts();
     void set_mode(uint8_t mode);
+    void enter_mode(uint8_t number, Layout layout, uint32_t width, uint32_t height, uint32_t char_height, bool clear);
     void show_cursor();
-    bool text_mode() const;
+    void video_state();
+    uint32_t save_video(uint32_t at, bool save, bool restore); // returns the bytes of the state
+    void install_video();
+    bool text_mode() const { return _layout == Layout::kText; }
+    uint32_t text_base() const;
+    bool vbe(); // false if there is no such function
+    bool vbe_mode_info(uint32_t number, uint32_t at);
+    bool vbe_set_mode(uint32_t number);
+    void vbe_info(uint32_t at);
+    bool vbe_window(bool wide);
+    bool vbe_pitch();
+    bool vbe_start();
+    void vbe_palette(uint32_t at);
+    void wait_retrace();
     uint32_t columns() const;
     uint32_t rows() const;
     uint32_t cell(uint8_t page, uint32_t row, uint32_t column) const;
-    uint32_t pixel_at(uint32_t x, uint32_t y, uint32_t& bits, uint32_t& shift) const; // its address, or 0
-    uint8_t pixel(uint32_t x, uint32_t y) const;
-    void plot(uint32_t x, uint32_t y, uint8_t color);
-    void draw(uint8_t c, uint8_t color, uint32_t row, uint32_t column);
+    uint8_t pixel(uint8_t page, uint32_t x, uint32_t y) const;
+    void plot(uint8_t page, uint32_t x, uint32_t y, uint8_t color);
+    void draw(uint8_t page, uint8_t c, uint8_t color, uint32_t row, uint32_t column);
     void scroll(uint8_t lines, uint8_t attribute, uint32_t top, uint32_t left, uint32_t bottom, uint32_t right, bool down);
     void teletype(uint8_t c, uint8_t color);
     void keyboard_irq();
@@ -74,6 +91,9 @@ private:
     void clock();
     void move_block();
 
+    Layout _layout = Layout::kText;
+    uint32_t _width = 0, _height = 0; // pixels of graphics modes
+    uint16_t _vbe_mode = 0;           // or 0
     uint64_t _wait_until = 0;
     std::vector<uint8_t> _escape;
 };

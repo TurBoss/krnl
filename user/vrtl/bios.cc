@@ -45,6 +45,7 @@ void Bios::install(Machine& machine) {
     set_bda(kHead, static_cast<uint16_t>(kKeys)), set_bda(kTail, static_cast<uint16_t>(kKeys));
     set_bda(kKeysStart, static_cast<uint16_t>(kKeys)), set_bda(kKeysStop, static_cast<uint16_t>(kKeysEnd));
     set_bda(kTicks, static_cast<uint32_t>(static_cast<uint64_t>(time(nullptr)) % 86400u * kTicksPerDay / 86400u));
+    install_video();
     set_mode(3);
     machine.start_devices();
 }

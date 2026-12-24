@@ -14,22 +14,24 @@ inline constexpr uint16_t kVgaDacWrite = 0x3C8, kVgaDacData = 0x3C9, kVgaMiscRea
 
 inline constexpr uint32_t kVgaSeqRegs = 5, kVgaCrtcRegs = 25, kVgaGcRegs = 9, kVgaAttrRegs = 21;
 
-inline constexpr uint8_t kVgaMiscColor = 0x01;
+inline constexpr uint8_t kVgaMiscColor = 0x01, kVgaMiscClock28 = 0x04;
 inline constexpr uint8_t kVgaStatusBlank = 0x01, kVgaStatusRetrace = 0x08;
 inline constexpr uint8_t kVgaAttrOn = 0x20; // of the index: the palette goes to the display
 
 // Sequencer
-inline constexpr uint32_t kVgaSeqMap = 2, kVgaSeqMemory = 4;
-inline constexpr uint8_t kVgaSeqChain4 = 0x08;
+inline constexpr uint32_t kVgaSeqClock = 1, kVgaSeqMap = 2, kVgaSeqFont = 3, kVgaSeqMemory = 4;
+inline constexpr uint8_t kVgaSeqDots8 = 0x01, kVgaSeqHalfClock = 0x08, kVgaSeqScreenOff = 0x20, kVgaSeqChain4 = 0x08;
 // Graphics controller
 inline constexpr uint32_t kVgaGcSet = 0, kVgaGcSetEnable = 1, kVgaGcCompare = 2, kVgaGcRotate = 3, kVgaGcReadMap = 4, kVgaGcMode = 5, kVgaGcMisc = 6, kVgaGcCare = 7, kVgaGcMask = 8;
 inline constexpr uint8_t kVgaGcReadCompare = 0x08, kVgaGcShift2 = 0x20, kVgaGcShift256 = 0x40, kVgaGcGraphics = 0x01;
 // CRTC
-inline constexpr uint32_t kVgaCrtcColumns = 0x01, kVgaCrtcOverflow = 0x07, kVgaCrtcMaxScan = 0x09, kVgaCrtcCursorStart = 0x0A, kVgaCrtcCursorEnd = 0x0B, kVgaCrtcStartHigh = 0x0C, kVgaCrtcStartLow = 0x0D;
-inline constexpr uint32_t kVgaCrtcCursorHigh = 0x0E, kVgaCrtcCursorLow = 0x0F, kVgaCrtcRetraceEnd = 0x11, kVgaCrtcLines = 0x12, kVgaCrtcOffset = 0x13, kVgaCrtcUnderline = 0x14, kVgaCrtcMode = 0x17;
+inline constexpr uint32_t kVgaCrtcTotal = 0x00, kVgaCrtcColumns = 0x01, kVgaCrtcLineTotal = 0x06, kVgaCrtcOverflow = 0x07, kVgaCrtcPreset = 0x08, kVgaCrtcMaxScan = 0x09, kVgaCrtcCursorStart = 0x0A;
+inline constexpr uint32_t kVgaCrtcCursorEnd = 0x0B, kVgaCrtcStartHigh = 0x0C, kVgaCrtcStartLow = 0x0D, kVgaCrtcCursorHigh = 0x0E, kVgaCrtcCursorLow = 0x0F, kVgaCrtcRetrace = 0x10, kVgaCrtcRetraceEnd = 0x11;
+inline constexpr uint32_t kVgaCrtcLines = 0x12, kVgaCrtcOffset = 0x13, kVgaCrtcUnderline = 0x14, kVgaCrtcBlank = 0x15, kVgaCrtcBlankEnd = 0x16, kVgaCrtcMode = 0x17, kVgaCrtcCompare = 0x18;
 inline constexpr uint8_t kVgaCrtcProtect = 0x80, kVgaCrtcDoubleScan = 0x80, kVgaCrtcCursorOff = 0x20, kVgaCrtcDwords = 0x40, kVgaCrtcBytes = 0x40; // of the underline and the mode register
+inline constexpr uint8_t kVgaCrtcNoCga = 0x01; // of the mode register: address bit 13 is not the lowest bit of the scan line
 // Attribute controller
-inline constexpr uint32_t kVgaAttrMode = 0x10, kVgaAttrSelect = 0x14;
-inline constexpr uint8_t kVgaAttrBlink = 0x08;
+inline constexpr uint32_t kVgaAttrMode = 0x10, kVgaAttrBorder = 0x11, kVgaAttrPlanes = 0x12, kVgaAttrPan = 0x13, kVgaAttrSelect = 0x14;
+inline constexpr uint8_t kVgaAttrLines = 0x04, kVgaAttrBlink = 0x08, kVgaAttrPanTop = 0x20, kVgaAttrSelect54 = 0x80; // 9th dot of line drawing, panning only above the split, palette bits 4 and 5 by the select register
 
 } // namespace hw

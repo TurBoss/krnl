@@ -8,14 +8,17 @@ namespace vrtl {
 
 using namespace hw;
 
-// A cell holds the byte of each plane at one address, plane 0 lowest.
 static constexpr uint32_t repeat(uint8_t v) { return v * 0x01010101u; }
 static constexpr uint32_t planes(uint8_t mask) { return ((mask & 15u) * 0x00204081u & 0x01010101u) * 0xFFu; } // FFh for each plane of the mask
 
-bool Vga::planar() const { return graphics() && !(_seq[kVgaSeqMemory] & kVgaSeqChain4) && (_gc[kVgaGcMisc] >> 2 & 3u) < 2; }
+Vga::View Vga::view() const {
+    if (_vbe.mode()) return View::kBank;
+    if ((_gc[kVgaGcMisc] >> 2 & 3u) >= 2) return View::kRam; // it is at B0000h
+    return _seq[kVgaSeqMemory] & kVgaSeqChain4 ? View::kChained : View::kPlanes;
+}
 
 uint8_t Vga::load(uint32_t at) {
-    _latch = _cells[at & (kPlane - 1u)];
+    _latch = _cells[cells(at + _bank * kPlane)];
     if (!(_gc[kVgaGcMode] & kVgaGcReadCompare)) return static_cast<uint8_t>(_latch >> (_gc[kVgaGcReadMap] & 3u) * 8u);
     uint32_t differ = (_latch ^ planes(_gc[kVgaGcCompare])) & planes(_gc[kVgaGcCare]);
     differ |= differ >> 16;
@@ -44,19 +47,25 @@ void Vga::store(uint32_t at, uint8_t v) {
         }
         data = (data & mask) | (_latch & ~mask);
     }
-    uint32_t& cell = _cells[at & (kPlane - 1u)];
+    uint32_t& cell = _cells[cells(at + _bank * kPlane)];
     const uint32_t written = planes(_seq[kVgaSeqMap]);
     cell = (cell & ~written) | (data & written);
 }
 
 // With chain 4 the low bits of an address select the plane and are 0 in the plane's address.
 void Vga::unchain(const uint8_t* from) {
-    _cells.resize(kPlane);
     for (uint32_t i = 0; i < kPlane; i += 4) __builtin_memcpy(&_cells[i], from + i, 4);
 }
 
 void Vga::chain(uint8_t* to) const {
-    for (uint32_t i = 0; i < kPlane && i < _cells.size(); i += 4) __builtin_memcpy(to + i, &_cells[i], 4);
+    for (uint32_t i = 0; i < kPlane; i += 4) __builtin_memcpy(to + i, &_cells[i], 4);
+}
+
+uint8_t Vga::pixel(uint32_t cell, uint32_t bit) const { return static_cast<uint8_t>((_cells[cells(cell)] >> bit & 0x01010101u) * 0x10204080u >> 28); }
+
+void Vga::set_pixel(uint32_t cell, uint32_t bit, uint8_t color) {
+    uint32_t& c = _cells[cells(cell)];
+    c = (c & ~(0x01010101u << bit)) | (planes(color) & 0x01010101u << bit);
 }
 
 } // namespace vrtl

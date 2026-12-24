@@ -80,6 +80,7 @@ private:
     bool step(const Insn& in);
     bool step_0f(const Insn& in);
     bool string(const Insn& in);
+    bool string_io(const Insn& in);
     bool multiply(const Insn& in, const Operand& o);
     bool ports_allowed() const;
     bool port(const Insn& in, uint16_t port, bool input);

@@ -169,13 +169,20 @@ void Machine::device_store(uint64_t gpa, uint32_t bytes, uint64_t v) {
 }
 
 bool Machine::update_window() {
-    if (_vga.planar() == _window) return false;
-    _window = !_window;
-    uint8_t* const ram = _vm.at(Vga::kWindow, Vga::kPlane);
-    _window ? _vga.unchain(ram) : _vga.chain(ram);
-    if (!_vm.map(Vga::kWindow, Vga::kPlane, !_window)) {
+    using View = Vga::View;
+    const View view = _vga.view(), was = _view;
+    if (view == was && (view != View::kBank || _vga.bank() == _bank)) return false;
+    const bool ram = view == View::kRam || view == View::kChained, was_ram = was == View::kRam || was == View::kChained;
+    if (was == View::kChained && view == View::kPlanes) _vga.unchain(_vm.at(Vga::kWindow, Vga::kPlane));
+    _view = view, _bank = _vga.bank();
+    bool ok = true;
+    if (view == View::kBank) ok = _vm.show(Vga::kWindow, Vbe::kBank, _vga.vbe().memory(), uint64_t{_bank} * Vbe::kBank);
+    else if (ram != was_ram || was == View::kBank) ok = _vm.map(Vga::kWindow, Vga::kPlane, ram);
+    if (!ok) {
         fprintf(stderr, "vrtl: the kernel cannot map the VGA's memory\n");
         stop(Stop::kError);
+    } else if (view == View::kChained && was == View::kPlanes) {
+        _vga.chain(_vm.at(Vga::kWindow, Vga::kPlane));
     }
     return true;
 }

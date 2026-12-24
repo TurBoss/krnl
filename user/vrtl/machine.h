@@ -24,10 +24,11 @@ namespace vrtl {
 
 // Services of a BIOS in the host: an OUT to this port calls it.
 class Machine;
-constexpr uint16_t kFirmwarePort = 0xE5;
+constexpr uint16_t kFirmwarePort = 0xE5, kVideoPort = 0xE6; // the latter for the code of VBE that programs call in protected mode
 class Firmware {
 public:
     virtual void service(Machine& machine, abi::VmRegs& regs) = 0;
+    virtual void video_service(Machine& machine, abi::VmRegs& regs, uint8_t function) = 0;
     virtual void type(Machine& machine, uint8_t c) = 0; // a byte of the terminal, which is the keyboard
     virtual bool room(Machine& machine) const = 0;      // for such a byte
     // Protected mode in ring 3 (kVmCapUser32), where the CPU leaves all interrupts and exceptions to the firmware
@@ -76,7 +77,7 @@ public:
     const KvmClock& clock() const { return _clock; }
 
     // Memory of a device, or of nothing, and the ports; true if the devices' memory has changed its place
-    bool device(uint64_t gpa) const { return in_window(gpa) || gpa >= _vm.ram_size(); }
+    bool device(uint64_t gpa) const { return in_window(gpa) || (gpa >= _vm.ram_size() && !_vm.at(gpa, 1)); }
     uint64_t device_load(uint64_t gpa, uint32_t bytes);
     void device_store(uint64_t gpa, uint32_t bytes, uint64_t v);
     bool port_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
@@ -103,7 +104,7 @@ private:
     void run_cpus();
     void take_input(int ms); // waiting for it up to ms (-1: until there is some)
     void show_frame(uint64_t now);
-    bool in_window(uint64_t gpa) const { return _window && gpa - Vga::kWindow < Vga::kPlane; }
+    bool in_window(uint64_t gpa) const { return _view == Vga::View::kPlanes && gpa - Vga::kWindow < Vga::kPlane; }
     bool port_byte(uint16_t port, bool in, uint8_t& v);
     bool power_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
     void set_irq(uint32_t irq, bool on);
@@ -124,7 +125,8 @@ private:
     Rtc _rtc;
     Vga _vga;
     Waker _waker; // of the thread of the console
-    bool _window = false; // the VGA has the memory at Vga::kWindow
+    Vga::View _view = Vga::View::kRam; // at Vga::kWindow
+    uint32_t _bank = 0;
     bool _apic = false, _pic_pending = false, _full = false; // _full: input waits for room in the UART
     uint8_t _port92 = 2; // A20 is open
     uint16_t _power_enable = 0;

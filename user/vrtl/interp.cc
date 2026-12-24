@@ -79,6 +79,11 @@ bool Interpreter::ports_allowed() const {
 bool Interpreter::port(const Insn& in, uint16_t port, bool input) {
     if (!ports_allowed() || port == kFirmwarePort) return false;
     uint32_t v = static_cast<uint32_t>(_g.rax & low(in.size));
+    if (port == kVideoPort && !input && _machine.firmware()) {
+        _machine.firmware()->video_service(_machine, _g, static_cast<uint8_t>(v));
+        flush();
+        return true;
+    }
     if (_machine.port_io(port, input, in.size, v)) flush();
     if (input) set_reg(kAx, in.size, true, v);
     _device = Vga::has(port);
@@ -112,6 +117,33 @@ bool Interpreter::string(const Insn& in) {
         if (compares && ((_g.rflags & kEflagsZf) != 0) != (in.rep == 0xF3)) break;
     }
     _g.rip = next;
+    return true;
+}
+
+// INS and OUTS, by the same rules
+bool Interpreter::string_io(const Insn& in) {
+    constexpr uint32_t kRounds = 4096;
+    const uint16_t port = static_cast<uint16_t>(_g.rdx);
+    const bool input = !(in.op & 2u);
+    const uint32_t n = in.size == 8 ? 4 : in.size;
+    if (!ports_allowed() || port == kFirmwarePort || port == kVideoPort) return false;
+    const uint64_t next = _g.rip + in.len, step = _g.rflags & kEflagsDf ? 0 - uint64_t{n} : n;
+    const uint32_t index = input ? kDi : kSi;
+    for (uint32_t round = 0;; ++round) {
+        if (in.rep && (_g.rcx & low(in.address)) == 0) break;
+        if (round == kRounds) return true;
+        const uint64_t at = (input ? _g.rdi : _g.rsi) & low(in.address), address = linear(input ? kEs : in.seg, at, n, input);
+        uint32_t v = static_cast<uint32_t>(load(address, n)); // also before input: what faults must not take from the port
+        if (_ok) {
+            if (_machine.port_io(port, input, n, v)) flush();
+            if (input) store(address, n, v);
+        }
+        if (!_ok) return _ok = round != 0;
+        set_reg(index, in.address, true, at + step);
+        if (!in.rep) break;
+        set_reg(kCx, in.address, true, _g.rcx - 1u);
+    }
+    _g.rip = next, _device = Vga::has(port);
     return true;
 }
 
@@ -332,6 +364,7 @@ bool Interpreter::step(const Insn& in) {
         break;
     }
     case 0xA4: case 0xA5: case 0xA6: case 0xA7: case 0xAA: case 0xAB: case 0xAC: case 0xAD: case 0xAE: case 0xAF: return string(in);
+    case 0x6C: case 0x6D: case 0x6E: case 0x6F: return string_io(in);
     case 0xA8: case 0xA9: alu.logic(reg(kAx, n, true) & imm); break;
     case 0xB0: case 0xB1: case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7:
     case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF: set_reg(in.rm, n, in.rex, imm); break;

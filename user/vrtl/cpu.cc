@@ -34,10 +34,12 @@ bool Cpu::handle(abi::VmRun& r, uint64_t until) {
         r.event = abi::kVmEventSoftInt | static_cast<uint32_t>(ex.mmio_gpa & 0xFFu);
         return true;
     case abi::kVmExitIo: {
-        if (firmware && ex.io_port == kFirmwarePort && !ex.io_is_in) {
+        if (!ex.io_size) return r.exit.irq_ready = 0, _interpreter.run(until);
+        if (firmware && (ex.io_port == kFirmwarePort || ex.io_port == kVideoPort) && !ex.io_is_in) {
             abi::VmRegs regs{};
             if (!get_regs(regs)) return false;
-            firmware->service(_machine, regs);
+            if (ex.io_port == kFirmwarePort) firmware->service(_machine, regs);
+            else firmware->video_service(_machine, regs, static_cast<uint8_t>(ex.io_data));
             r.exit.irq_ready = 0;
             return set_regs(regs);
         }
