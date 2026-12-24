@@ -43,10 +43,10 @@ constexpr uint8_t kMrColKey1 = 0x3c, kBlankOverlay = 0x20;
 constexpr uint8_t kIoExtCrtc = 0x01, kIoExtAttr = 0x02, kMapLinear = 0x02, kMapPage = 0x01;
 constexpr uint8_t kColexpMask = 0x30, kBltBusy = 0x01, kHiresMode = 0x01, kVgaWrap = 0x02;
 constexpr uint8_t kRasTiming = 0x08, kRasPrecharge = 0x04;
-constexpr uint8_t kRefreshOff = 0x00, kRefresh60Hz = 0x01, kColorMode = 0x0f, kGammaDisplay = 0x08;
+constexpr uint8_t kRefreshMask = 0x03, kRefreshOff = 0x00, kRefresh60Hz = 0x01, kColorMode = 0x0f, kGammaDisplay = 0x08;
 constexpr uint8_t kDdcScl = 0x08, kDdcSda = 0x04;
 constexpr uint8_t kCurOriginDisplay = 0x10, kCurMode64x3 = 0x04, kCurNeg = 0x80;
-constexpr uint8_t kVcoNMsbs = 0x30, kVcoMMsbs = 0x03, kRefDiv1 = 0x01, kMemClk100 = 0x03;
+constexpr uint8_t kVcoNMsbs = 0x30, kVcoMMsbs = 0x03, kRefDiv1 = 0x01;
 constexpr uint32_t kFwLmiMask = 0x7f3f0000u;
 
 // The blitter: one packet of 11 registers through the FIFO, BR08 (the size) last starts it

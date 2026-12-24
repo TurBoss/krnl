@@ -99,6 +99,12 @@ void test_memory() {
     check(I::size_memory(&g_i740) && g_i740.vram == 8u << 20, "memory above 8 MiB: %u KiB", g_i740.vram >> 10);
     g_emu.xr[0x56] = 0;
     check(!I::size_memory(&g_i740), "no memory");
+    // a BIOS that runs the memory slower, reserved bits of the DRAM extended control set
+    g_where = "BIOS memory clock";
+    open_card(2, 0, false, false);
+    g_emu.xr[0xce] = 0x01, g_emu.xr[0x53] = 0x81;
+    check(dev()->hw_set_mode(dev(), 640, 480, 8) && g_emu.xr[0xce] == 0x01 && g_emu.xr[0x53] == 0x81, "%s: XRCE %x, XR53 %x", g_where.c_str(),
+          g_emu.xr[0xce], g_emu.xr[0x53]);
 }
 
 // --- clocks ---

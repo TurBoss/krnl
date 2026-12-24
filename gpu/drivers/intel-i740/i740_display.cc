@@ -104,8 +104,9 @@ bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
     v.screen_off(true);
     mr(d, kMrColKey1, static_cast<uint8_t>(mr(d, kMrColKey1) | kBlankOverlay));
     delay_ms(d, 50);
-    // DoRestore: refresh off, VCLK2, 8 bit DAC, VGA, extensions, memory clock, pixel pipe, watermark, refresh on
-    xr(d, kXrDramExtCntl, kRefreshOff);
+    // DoRestore: refresh off, VCLK2, 8 bit DAC, VGA, extensions, pixel pipe, watermark, refresh on; the memory clock
+    // stays as the BIOS found it working (datasheet 4.8.3), the X drivers' forced 100 MHz would overclock slower boards
+    xr_rmw(d, kXrDramExtCntl, static_cast<uint8_t>(~kRefreshMask), kRefreshOff);
     delay_ms(d, 1);
     const uint32_t m = disp.m - 2u, n = disp.n - 2u;
     xr(d, kXrVclkM, static_cast<uint8_t>(m)), xr(d, kXrVclkN, static_cast<uint8_t>(n));
@@ -118,10 +119,9 @@ bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
     xr_rmw(d, kXrDisplayCntl, static_cast<uint8_t>(~(kVgaWrap | kHiresMode)), kHiresMode);
     xr_rmw(d, kXrPixPipe0, 0x64, vx::kDac8Bit);
     xr_rmw(d, kXrPixPipe2, 0xf3, kGammaDisplay);
-    xr(d, kXrPllCntl, kMemClk100);
     xr_rmw(d, kXrPixPipe1, static_cast<uint8_t>(~kColorMode), color_mode(depth));
     w32(d->mmio, kRegFwBlc, (r32(d->mmio, kRegFwBlc) & ~kFwLmiMask) | disp.watermark);
-    xr(d, kXrDramExtCntl, kRefresh60Hz);
+    xr_rmw(d, kXrDramExtCntl, static_cast<uint8_t>(~kRefreshMask), kRefresh60Hz);
     mr(d, kMrColKey1, static_cast<uint8_t>(mr(d, kMrColKey1) & ~kBlankOverlay));
     xr_rmw(d, kXrIoCtl, static_cast<uint8_t>(~(kIoExtAttr | kIoExtCrtc)), kIoExtCrtc);
 

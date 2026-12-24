@@ -142,7 +142,7 @@ FbDev* probe_intel_i740_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     if (pinfo.bar[0].map_size < d.vram) d.vram = static_cast<uint32_t>(pinfo.bar[0].map_size) & ~(kPage - 1u);
     usr::KlogLine(ring).s("[i740] ").s(d.base.name).s(" [").x(pinfo.vendor, 4).s(":").x(pinfo.device, 4).s("], ").u(d.vram >> 10).s(" KiB ")
-        .s(d.sgram ? "SGRAM" : "SDRAM");
+        .s(d.sgram ? "SGRAM" : "SDRAM").s(", memory clock XRCE ").x(xr(&d, kXrPllCntl), 2);
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(fb_va);
     init_hooks(&d);
     if (read_edid(&d)) d.base.edid_data = d.edid.data(), d.base.edid_len = d.edid.size();
