@@ -1699,6 +1699,11 @@ struct Isel {
             if (f16) d[c] = clamp_to(t.kind, ov(fadd(ov16(g + c), kflt(0.0f))));
         }
     }
+    static bool one_minus_factor(BF f) {
+        return f == BF::kOneMinusSrcColor || f == BF::kOneMinusDstColor || f == BF::kOneMinusSrcAlpha || f == BF::kOneMinusDstAlpha ||
+               f == BF::kOneMinusConstColor || f == BF::kOneMinusConstAlpha || f == BF::kOneMinusSrc1Color ||
+               f == BF::kOneMinusSrc1Alpha;
+    }
     Opd factor(BF f, uint32_t c, const Opd* s, const Opd* s1, const Opd* d, const Opd* k) {
         switch (f) {
         case BF::kZero: return kflt(0.0f);
@@ -1736,7 +1741,13 @@ struct Isel {
             return ov(fcsel(cc, s[c], d[c], s[c], d[c]));
         }
         // x * 1 is x and x * 0 drops the term
-        auto term = [&](Opd x, BF f) { return f == BF::kZero ? Opd{} : f == BF::kOne ? x : ov(fmul(x, factor(f, c, s, s1, d, k))); };
+        // Signed normalized targets clamp the factors to [-1, 1] (GL 4.6 section 17.3.6): only 1 - x of x in [-1, 1] exceeds
+        auto fac = [&](BF f) {
+            const Opd r = factor(f, c, s, s1, d, k);
+            if (t.kind != RtKind::kSnorm || !one_minus_factor(f)) return r;
+            return ov(fcsel(FCond::kLt, r, fbits(1.0f), r, fbits(1.0f)));
+        };
+        auto term = [&](Opd x, BF f) { return f == BF::kZero ? Opd{} : f == BF::kOne ? x : ov(fmul(x, fac(f))); };
         Opd ts = term(s[c], c == 3 ? b.src_a : b.src_rgb), td = term(d[c], c == 3 ? b.dst_a : b.dst_rgb);
         if (eq == Eq::kReverseSubtract) {
             const Opd x = ts;
