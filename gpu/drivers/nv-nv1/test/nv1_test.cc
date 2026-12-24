@@ -81,6 +81,9 @@ void open_rig() {
         P::Blend& b = st.blend[0];
         if (!b.enable) return;
         static constexpr F kPairs[][2] = {{F::kSrcAlpha, F::kOneMinusSrcAlpha}, {F::kConstAlpha, F::kOneMinusConstAlpha}, {F::kOne, F::kZero}, {F::kZero, F::kOne}};
+        bool pair = false; // other factors: one scene in four in software
+        for (const auto& p : kPairs) pair |= b.src_rgb == p[0] && b.dst_rgb == p[1];
+        if (!pair && one_in(4)) return;
         const uint32_t k = rnd(4);
         b.src_rgb = b.src_a = kPairs[k][0], b.dst_rgb = b.dst_a = kPairs[k][1];
         if (k) return;
@@ -339,6 +342,7 @@ void test_notes() {
         const bool ok = dev()->draw_tris(dev(), *st, tri.b);
         g_rig.finish();
         check(ok && g_notes.size() == 1 && g_notes.count(name) && g_emu.triangles + g_emu.patches > before, "note \"%s\"", name);
+        note_in_software(name, *st, tri);
     };
     run("depth buffer", [](P::State& s, P::Fixed&) { s.ds.depth_test = true, s.ds.depth_func = PipeCompare::kLess; });
     run("stencil", [](P::State& s, P::Fixed&) { s.ds.stencil = true; });
@@ -348,6 +352,7 @@ void test_notes() {
         s.blend[0].enable = true, s.blend[0].src_rgb = abi::PipeBlendFactor::kSrcAlpha, s.blend[0].dst_rgb = abi::PipeBlendFactor::kOneMinusSrcAlpha;
         s.blend[0].eq_rgb = abi::PipeBlendEq::kSubtract;
     });
+    printf("notes: %u states drawn in software\n", g_note_software);
     // targets the engine cannot draw to are declined with a reason
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));

@@ -619,9 +619,12 @@ uint32_t rop3(abi::PipeLogicOp lop) {
     return r;
 }
 
-// Context state of a draw; false declines it, none: nothing shows
-bool setup(Nv1Dev* d, const pipe::State& st, Draw& g, bool& none) {
+// Context state of a draw; false declines it, none: nothing shows; query: the notes alone, no register is written
+bool setup(Nv1Dev* d, const pipe::State& st, Draw& g, bool& none, bool query = false) {
     FbDev* self = &d->base;
+    auto set = [&](GrReg r, uint32_t v) {
+        if (!query) gr_set(d, r, v);
+    };
     const pipe::Surface& cs = st.color[0];
     uint64_t start;
     none = false;
@@ -635,19 +638,19 @@ bool setup(Nv1Dev* d, const pipe::State& st, Draw& g, bool& none) {
     const pipe::Blend& bl = st.blend[0];
     const uint32_t plane = fixed::plane_mask(cs.fmt, bl.color_mask) & 0x7fffu;
     if (!plane) return none = true;
-    target(d, g.c);
-    gr_set(d, kGrUxmin, g.c.x0 + r.x), gr_set(d, kGrUxmax, g.c.x0 + r.x + r.w);
-    gr_set(d, kGrUymin, g.c.y0 + r.y), gr_set(d, kGrUymax, g.c.y0 + r.y + r.h);
+    if (!query) target(d, g.c);
+    set(kGrUxmin, g.c.x0 + r.x), set(kGrUxmax, g.c.x0 + r.x + r.w);
+    set(kGrUymin, g.c.y0 + r.y), set(kGrUymax, g.c.y0 + r.y + r.h);
     g.cx0 = static_cast<float>(g.c.x0 + r.x), g.cy0 = static_cast<float>(g.c.y0 + r.y);
     g.cx1 = static_cast<float>(g.c.x0 + r.x + r.w), g.cy1 = static_cast<float>(g.c.y0 + r.y + r.h);
     g.op = kOpPlain | kOpUserClip;
-    if (plane != 0x7fffu) g.op |= kOpPlaneMask, gr_set(d, kGrPlane, plane);
+    if (plane != 0x7fffu) g.op |= kOpPlaneMask, set(kGrPlane, plane);
     if (st.ds.stencil) note(self, "stencil");
     if (st.ds.depth_test && st.ds.depth_func != PipeCompare::kAlways) note(self, "depth buffer");
     if (st.rs.flags & abi::kPipeRsPolyStipple) note(self, "polygon stipple");
     if (bl.logic) {
         if (bl.logic_op == abi::PipeLogicOp::kNoop) return none = true;
-        g.op = (g.op & ~0x1fu) | kOpRopSrcDst, gr_set(d, kGrRop, rop3(bl.logic_op));
+        g.op = (g.op & ~0x1fu) | kOpRopSrcDst, set(kGrRop, rop3(bl.logic_op));
     } else if (bl.enable) {
         const PipeBlendFactor s = bl.src_rgb, dst = bl.dst_rgb;
         if (s == PipeBlendFactor::kZero && dst == PipeBlendFactor::kOne) return none = true;
@@ -661,7 +664,7 @@ bool setup(Nv1Dev* d, const pipe::State& st, Draw& g, bool& none) {
         if (bl.eq_rgb != abi::PipeBlendEq::kAdd) note(self, "blend equation");
         if (g.beta_const) {
             if (!(g.beta > 0.0f)) return none = true;
-            if (g.beta < 1.0f) g.op = (g.op & ~0x1fu) | kOpBeta, gr_set(d, kGrBetaReg, s1d31(g.beta));
+            if (g.beta < 1.0f) g.op = (g.op & ~0x1fu) | kOpBeta, set(kGrBetaReg, s1d31(g.beta));
             else g.blend = false;
         } else if (g.blend) {
             g.op = (g.op & ~0x1fu) | kOpBeta;
@@ -680,7 +683,7 @@ bool setup(Nv1Dev* d, const pipe::State& st, Draw& g, bool& none) {
     for (int c = 0; c < 3; ++c) g.fog_color[c] = fm::clamp(g.ff->fog_color[c], 0.0f, 1.0f);
     g.sum = pipe::color_sum(*g.ff);
     g.alpha_test = g.ff->alpha_func != PipeCompare::kAlways;
-    gr_set(d, kGrKey, kKey);
+    set(kGrKey, kKey);
     return true;
 }
 
@@ -858,6 +861,27 @@ uint32_t nv1_pipe_fmt_caps(FbDev* self, PipeFmt f) {
     return f == PipeFmt::kZ16Unorm ? c | abi::kFmtCapRender : c;
 }
 
+// FbDev::fixed_exact: the notes of setup, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool nv1_fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"depth buffer", nullptr};
+    return fixed_exact_by_notes(*self, [&] {
+        Draw g;
+        bool none;
+        setup(dev_of(self), st, g, none, true);
+    }, kKept);
+}
+
+// FbDev::cpu_tex_view: levels in rows one after the other
+bool nv1_cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    Layout l;
+    if (!t.driver_layout || t.pitch || t.depth != 1 || !l.init(t.fmt, t.width, t.height, t.levels) || level >= t.levels ||
+        t.mem.vram + l.off[t.levels] > self->vram_bytes)
+        return false;
+    v.off = t.mem.vram + l.off[level], v.slice = l.off[t.levels], v.pitch = l.w[level] * tex_bytes(t.fmt), v.width = l.w[level], v.height = l.h[level];
+    v.fmt = t.fmt;
+    return true;
+}
+
 } // namespace
 
 void init_pipe(FbDev& b) {
@@ -865,6 +889,7 @@ void init_pipe(FbDev& b) {
     b.pipe_caps = nv1_pipe_caps, b.pipe_fmt_caps = nv1_pipe_fmt_caps;
     b.pipe_tex_size = nv1_pipe_tex_size, b.pipe_tex_write = nv1_pipe_tex_write, b.pipe_tex_read = nv1_pipe_tex_read;
     b.pipe_clear = nv1_pipe_clear, b.pipe_blit = nv1_pipe_blit, b.draw_tris = nv1_draw_tris;
+    b.fixed_exact = nv1_fixed_exact, b.cpu_tex_view = nv1_cpu_tex_view;
 }
 
 } // namespace fb::nv1
