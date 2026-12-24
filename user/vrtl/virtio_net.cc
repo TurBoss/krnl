@@ -305,7 +305,7 @@ bool VirtioNet::Lane::send(const Frame& f) {
     Virtqueue& q = card->queue(qi);
     Guard guard(q.mutex);
     const size_t head = card->header(), all = head + f.head_bytes + f.bytes;
-    size_t at = head;
+    size_t at;
     auto fill = [&](Chain& chain, size_t from) { // with the rest of the frame
         const size_t start = at;
         while (from < chain.writable() && at < all) {
@@ -317,24 +317,32 @@ bool VirtioNet::Lane::send(const Frame& f) {
         }
         return at - start;
     };
-    if (!q.pop(vm, first)) return false;
-    used.clear();
-    const uint32_t first_len = static_cast<uint32_t>(first.writable() > head ? head + fill(first, head) : 0);
-    if (!used.push({first.head(), first_len})) {
-        q.unpop(1);
-        return false;
-    }
-    while (at < all && card->accepted(kVirtioNetFMergeable) && first_len && used.size() < q.size && used.size() < 0xFFFFu && q.pop(vm, more)) {
-        const size_t got = fill(more, 0);
-        if (!used.push({more.head(), static_cast<uint32_t>(got)})) {
-            q.unpop(static_cast<uint16_t>(used.size() + 1u));
+    for (;;) {
+        at = head;
+        if (!q.pop(vm, first)) return false;
+        used.clear();
+        const uint32_t first_len = static_cast<uint32_t>(first.writable() > head ? head + fill(first, head) : 0);
+        if (!used.push({first.head(), first_len})) {
+            q.unpop(1);
             return false;
         }
-        if (got == 0) break;
-    }
-    if (at < all) {
+        bool dry = false; // the queue ran out of buffers
+        while (at < all && card->accepted(kVirtioNetFMergeable) && first_len && used.size() < q.size && used.size() < 0xFFFFu) {
+            if (!q.pop(vm, more)) {
+                dry = true;
+                break;
+            }
+            const size_t got = fill(more, 0);
+            if (!used.push({more.head(), static_cast<uint32_t>(got)})) {
+                q.unpop(static_cast<uint16_t>(used.size() + 1u));
+                return false;
+            }
+            if (got == 0) break;
+        }
+        if (at >= all) break;
+        const uint16_t seen = q.popped();
         q.unpop(static_cast<uint16_t>(used.size()));
-        return false;
+        if (!dry || !q.ask_beyond(vm, seen)) return false;
     }
     VirtioNetHdr h{};
     if (f.checksum_at) {

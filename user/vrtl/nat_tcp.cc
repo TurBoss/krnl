@@ -169,6 +169,8 @@ void Nat::tcp_input(Tcp& c, uint32_t seq, uint32_t ack, uint8_t flags, uint32_t 
     if (window && !c.window) c.timer = c.una == c.top ? kNoTime : _now + kRto, c.nxt = c.una;
     c.window = window;
 
+    // An empty segment that is not the next one asks for the window (a probe, a keepalive): RFC 9293, 3.10.7.4
+    if (!n && !(flags & kFin) && seq != c.rcv) c.ack_due = true;
     if (n || (flags & kFin)) {
         const uint32_t end = seq + static_cast<uint32_t>(n);
         c.ack_due = true;
@@ -206,10 +208,17 @@ void Nat::tcp_output(Tcp& c) {
             largest = c.mss; // the guest has few buffers
             continue;
         }
+        const uint32_t from = c.nxt;
         c.nxt += static_cast<uint32_t>(n) + fin;
         if (fin) c.fin_sent = true;
         if (before(c.top, c.nxt)) c.top = c.nxt;
         if (c.timer == kNoTime) c.timer = _now + kRto;
+        // The byte that probes a closed window is not sent yet for what follows: a receiver with no window takes
+        // an empty segment, and so our acknowledgments, only at the number it expects (RFC 9293, 3.10.7.4).
+        if (n > c.window - (c.window > sent ? sent : c.window)) {
+            c.nxt = from;
+            break;
+        }
     }
     if (c.timer == kNoTime && c.to_guest.size() && c.window == 0) c.timer = _now + kRto;
     // The guest hears of a window that has opened by a good part.

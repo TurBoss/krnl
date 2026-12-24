@@ -128,6 +128,14 @@ bool Virtqueue::ask(Vm& vm, bool wanted) {
     return static_cast<uint16_t>(load_at<uint16_t>(_avail_ptr, kVringIdx) - _next) != 0;
 }
 
+bool Virtqueue::ask_beyond(Vm& vm, uint16_t seen) {
+    if (!ensure_rings(vm)) return false;
+    if (event_idx) store_at(_used_ptr, kVringEntries + size * sizeof(VirtqUsedElem), seen);
+    else store_at(_used_ptr, 0, uint16_t{0});
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return load_at<uint16_t>(_avail_ptr, kVringIdx) != seen;
+}
+
 bool Virtqueue::wants_irq(Vm& vm) {
     const uint16_t old = _told;
     if (!ensure_rings(vm) || old == _used) return false;

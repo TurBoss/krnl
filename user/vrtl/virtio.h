@@ -68,6 +68,10 @@ public:
     // The next request, or false: none, or the queue is broken
     bool pop(Vm& vm, Chain& chain);
     void unpop(uint16_t n) { _next = static_cast<uint16_t>(_next - n); } // the last ones
+    uint16_t popped() const { return _next; }
+    // After an unpop() of chains that were too few, popped() of before it: the driver tells of the next one it adds,
+    // which the index ask() left may be behind of. True if one came meanwhile.
+    bool ask_beyond(Vm& vm, uint16_t seen);
     void push(Vm& vm, const Chain& chain, size_t written) { put(vm, chain.head(), written), publish(vm); }
     // Several at once: the guest sees them at publish().
     void put(Vm& vm, uint16_t head, size_t written);
