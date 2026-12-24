@@ -1,6 +1,7 @@
-// Model of the Intel i740 for host tests, from the register definitions of xf86-video-i740 1.4.0 (i740_reg.h) and the
-// programming sequences of its i740_driver.c and i740_accel.c and of Linux i740fb: local memory and its configuration
-// registers, the VGA, XR and MR registers, VCLK2, DAC, cursor, the DDC lines and the blitter behind the FIFO.
+// Model of the Intel i740 for host tests: the DRAM registers, memory clock and refresh as the Intel740 datasheet
+// 290618-002 and the specification update 290622-002 describe them; the other VGA, XR and MR registers, VCLK2, DAC,
+// cursor, the DDC lines and the blitter behind the FIFO from the register definitions of xf86-video-i740 1.4.0
+// (i740_reg.h), the programming sequences of its i740_driver.c and i740_accel.c and of Linux i740fb.
 // It stands for the documented behaviour, not for a real chip: packets run when the driver looks at the FIFO count or
 // the busy bit, copies run byte by byte in the programmed directions, and what the sources leave open is rejected.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
@@ -83,7 +84,7 @@ struct I740 {
             fifo.push_back(v);
             return;
         }
-        if (off >= kBltData && off < kBltData + 0x10000) return fail("BLTDATA write: CPU colour expansion locks the engine up");
+        if (off >= kBltData && off < kBltData + 0x10000) return fail("BLTDATA write: immediate data locks the engine up (erratum 6)");
         fail("write of register %x", off);
     }
 
@@ -160,7 +161,7 @@ struct I740 {
             ++vclk_writes;
         }
         if (i == 0xcb && ((v & 0x87) != kRefDiv1 || (v >> 4 & 7) > 5)) fail("VCLK2 divisor select %x", v); // loop /4M, reference /1
-        if (i == 0x20 && (v & 0x30) == 0x30) fail("colour expansion depth reserved: no 32 bpp blitter");
+        if (i == 0x20 && (v & 0x30) == 0x30) fail("colour expansion depth reserved: the blitter has 8, 16 and 24 bpp (4.4.1)");
         xr[i] = v;
         if (i == 0x62 || i == 0x63) {
             const uint8_t drive = xr[0x62];

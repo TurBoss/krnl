@@ -55,7 +55,7 @@ constexpr uint32_t kBr04SolidPat = 1u << 19, kBr04PatMono = 1u << 18, kBr04BotTo
 constexpr uint32_t kRopSrc = 0xcc, kRopPat = 0xf0;
 constexpr uint32_t kMaxBlt = 0x1fff; // bytes of a row, rows and pitches: 13 bits
 
-// Memory: the cursor 4 KiB aligned below 4 MiB (CURSOR_BASEADDR holds bits 21:12)
+// Memory: the 4 KiB cursor area (datasheet 4.4.3) aligned below 4 MiB (CURSOR_BASEADDR holds bits 21:12), up to 8 MiB
 constexpr uint32_t kPage = 4096, kCursorReach = 4u << 20, kVramMin = 1u << 20, kVramMax = 8u << 20;
 
 enum class Bus : uint8_t { kAgp, kPci };

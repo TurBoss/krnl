@@ -2,9 +2,11 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// The blitter works at the depth of BITBLT_CNTL, set with the mode; widths are in bytes, so copies of other pixel sizes
-// work when a row is a whole number of its pixels. No colour expansion from the CPU: the X driver keeps it off because
-// the engine locked up waiting for BLTDATA writes it had lost (i740_accel.c, I740SubsequentCPUToScreenColorExpandFill).
+// The blitter works at the depth of BITBLT_CNTL, set with the mode (8, 16 or 24 bpp, datasheet 290618-002 4.4.1); widths
+// are in bytes, so copies of other pixel sizes work when a row is a whole number of its pixels. No colour expansion
+// from the CPU: the X driver keeps it off because the engine locked up waiting for BLTDATA writes it had lost
+// (i740_accel.c), and monochrome source with immediate data locks up at 24 bpp (specification update 290622-002,
+// erratum 6), which has no Y decrement either (specification change 6).
 
 #include "drivers/intel-i740/i740.h"
 

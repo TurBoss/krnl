@@ -40,7 +40,8 @@ template <size_t N> uint32_t wm_of(const Wm (&t)[N], uint32_t khz) {
     return t[N - 1].value;
 }
 
-// i740fb DDC: XR62 drives a line, XR63 holds the level to drive or reads the line back once released
+// i740fb DDC: XR62 drives a line, XR63 holds the level to drive or reads the line back once released; bits 3 and 2
+// as the datasheet's DDC pins GPIO3 (clock) and GPIO2 (data), Table 2-6; GPIO1/0 are the TV/decoder I2C bus
 void ddc_set(void* ctx, bool sda, bool scl) {
     const I740Dev* d = static_cast<I740Dev*>(ctx);
     xr_rmw(d, kXrDdcDrive, static_cast<uint8_t>(~(kDdcScl | kDdcSda)), kDdcScl | kDdcSda);
