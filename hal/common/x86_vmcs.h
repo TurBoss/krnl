@@ -93,6 +93,7 @@ struct Vmcs {
     static constexpr uint32_t kVmcsGuestLdtrAr       = 0x4820u;
     static constexpr uint32_t kVmcsGuestTrAr         = 0x4822u;
     static constexpr uint32_t kVmcsGuestIntState     = 0x4824u;
+    static constexpr uint32_t kVmcsGuestPendingDbg   = 0x6822u;
     static constexpr uint32_t kVmcsGuestActState     = 0x4826u;
     static constexpr uint32_t kVmcsGuestSysenterCs   = 0x482Au;
     static constexpr uint32_t kVmcsHostSysenterCs    = 0x4C00u;

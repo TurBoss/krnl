@@ -571,6 +571,7 @@ struct IntelVmx : Vmcs {
         const uint64_t len = vmread(kVmcsExitInstrLen);
         vmwrite(kVmcsGuestRip, vmread(kVmcsGuestRip) + len);
         vmwrite(kVmcsGuestIntState, vmread(kVmcsGuestIntState) & ~kShadow);
+        if (vmread(kVmcsGuestRflags) & hw::kEflagsTf) vmwrite(kVmcsGuestPendingDbg, vmread(kVmcsGuestPendingDbg) | hw::kDr6Bs); // the CPU does not trap after intercepted ones
         return static_cast<uint8_t>(len);
     }
 
@@ -801,8 +802,8 @@ private:
             vcpu.uses_dr = true;
             return true;
         case kExitIo:
-            if (qual & (1u << 4)) break; // string instruction
             out->reason = abi::kVmExitIo;
+            if (qual & (1u << 4)) return false; // string instruction
             out->io_size = static_cast<uint8_t>((qual & 7u) + 1u);
             out->io_is_in = static_cast<uint8_t>((qual >> 3) & 1u);
             out->io_port = static_cast<uint32_t>((qual >> 16) & 0xFFFFu);

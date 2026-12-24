@@ -393,11 +393,15 @@ struct AmdSvm {
     }
 
     // Moves the guest behind the instruction that caused the exit, which ends the shadow of an STI before it.
-    uint8_t finish_insn(SvmVmcb* vmcb, uint32_t bytes) const {
-        const uint64_t len = next_rip && vmcb->next_rip > vmcb->rip ? vmcb->next_rip - vmcb->rip : bytes;
-        vmcb->rip += len;
+    static constexpr uint64_t kStep = abi::kVmEventFault | hw::kVecDb;
+    uint8_t finish_insn(Vcpu& v, SvmVmcb* vmcb, uint32_t bytes) const { return skip_to(v, vmcb, next_rip && vmcb->next_rip > vmcb->rip ? vmcb->next_rip : vmcb->rip + bytes); }
+    // Behind an instruction that was intercepted, after which the CPU does not trap for a guest that single-steps
+    static uint8_t skip_to(Vcpu& v, SvmVmcb* vmcb, uint64_t rip) {
+        const uint8_t len = static_cast<uint8_t>(rip - vmcb->rip);
+        vmcb->rip = rip;
         vmcb->interrupt_shadow &= ~kShadow;
-        return static_cast<uint8_t>(len);
+        if (vmcb->rflags & hw::kEflagsTf) v.pending = kStep, vmcb->dr6 |= hw::kDr6Bs;
+        return len;
     }
 
     static void load_dr(const uint64_t* v) { asm volatile("mov %0, %%dr0; mov %1, %%dr1; mov %2, %%dr2; mov %3, %%dr3" : : "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3])); }
@@ -413,6 +417,7 @@ struct AmdSvm {
             vmcb->rip = io->rip;
         }
         if (io->event & abi::kVmEventValid) {
+            if (v.pending == kStep && (io->event & 0x700u) == (abi::kVmEventFault & 0x700u)) v.pending = 0; // the instruction faults instead
             if (v.pending != 0 || ((io->event & 0x700u) == 0 && !irq_ready())) return false;
             v.pending = io->event | (static_cast<uint64_t>(io->event_error) << 32);
         }
@@ -477,32 +482,30 @@ private:
             v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
             return true;
         case kExitInvd: // would drop dirty lines of the host
-            (void)finish_insn(vmcb, 2u);
+            (void)finish_insn(v, vmcb, 2u);
             return true;
         case kExitCpuid:
             out->reason = abi::kVmExitCpuid;
-            out->insn_len = finish_insn(vmcb, 2u);
+            out->insn_len = finish_insn(v, vmcb, 2u);
             break;
         case kExitHlt:
             out->reason = abi::kVmExitHlt;
-            out->insn_len = finish_insn(vmcb, 1u);
+            out->insn_len = finish_insn(v, vmcb, 1u);
             break;
         case kExitIoio:
-            if (info & kIoString) break;
             out->reason = abi::kVmExitIo;
+            if (info & kIoString) break;
             out->io_is_in = static_cast<uint8_t>(info & 1u);
             out->io_size = (info & (1u << 6)) ? 4u : (info & (1u << 5)) ? 2u : 1u;
             out->io_port = static_cast<uint32_t>((info >> 16) & 0xFFFFu);
             out->io_data = static_cast<uint32_t>(vmcb->rax);
-            out->insn_len = static_cast<uint8_t>(vmcb->exitinfo2 - vmcb->rip);
-            vmcb->rip = vmcb->exitinfo2;
-            vmcb->interrupt_shadow &= ~kShadow;
+            out->insn_len = skip_to(v, vmcb, vmcb->exitinfo2);
             break;
         case kExitMsr:
             out->reason = abi::kVmExitMsr;
             out->io_is_in = info == 0 ? 1u : 0u;
             out->mmio_gpa = v.regs.rcx & 0xFFFFFFFFu;
-            out->insn_len = finish_insn(vmcb, 2u);
+            out->insn_len = finish_insn(v, vmcb, 2u);
             break;
         case kExitFerrFreeze:
             out->reason = abi::kVmExitFpu;
@@ -512,7 +515,7 @@ private:
             break;
         case kExitVmmcall:
             out->reason = abi::kVmExitVmmcall;
-            out->insn_len = finish_insn(vmcb, 3u);
+            out->insn_len = finish_insn(v, vmcb, 3u);
             break;
         case kExitNpf:
             out->reason = abi::kVmExitMmio;

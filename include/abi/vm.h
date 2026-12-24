@@ -100,7 +100,7 @@ struct VmExit {
     uint32_t reason;       // VmExitReason
     uint32_t io_port;      // kVmExitIo: I/O port
     uint32_t io_data;      // kVmExitIo: OUT value
-    uint8_t  io_size;      // kVmExitIo: 1, 2, or 4 bytes
+    uint8_t  io_size;      // kVmExitIo: 1, 2, or 4 bytes; 0 = INS or OUTS at rip, for the caller to carry out
     uint8_t  io_is_in;     // kVmExitIo: 1 = IN, 0 = OUT
     uint8_t  insn_len;     // Io, Hlt, Cpuid, Msr, Vmmcall, Int: rip is behind this instruction already
     uint8_t  irq_ready;    // the guest can take an external interrupt with the next kVmRun
