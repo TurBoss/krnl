@@ -2951,6 +2951,7 @@ static void test_stream_out() {
 #include "tess.inc"
 #include "frag_conf.inc"
 #include "jit_conv.inc"
+#include "raster_conf.inc"
 
 int main(int argc, char** argv) {
     const bool perf = !(argc > 1 && !strcmp(argv[1], "noperf"));
@@ -3006,6 +3007,7 @@ int main(int argc, char** argv) {
     test_blit();
     test_frag_conformance();
     jit_conv::test();
+    test_raster_conformance();
     if (perf) bench();
     shaders.clear();
     printf(fails ? "SWPIPE TEST FAILED (%d of %d)\n" : "SWPIPE TEST PASS (%d checks)\n", fails ? fails : checks, checks);

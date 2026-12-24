@@ -591,8 +591,11 @@ const char* tris(const ExpandKey& k, S::Module& m) {
     g.op(Op::kIAdd, S::rdst(q, 0x1), S::isrc(g.prim_in, S::swz_rep(0)), g.c(kSm4RowGs + 4, S::swz_rep(3)));
     S::Inst& ld = m.emit(Op::kTxf, S::rdst(w), S::rsrc(q, S::swz_rep(0)), g.u1(0));
     ld.unit = 0, ld.target = S::TexTarget::kBuffer;
-    // Facing: fc.x the area's sign as the face of D3D's strips wants it (1 front, -1 back), fc.y drawn
+    // Facing: fc.x the area's sign as the face of D3D's strips wants it (1 front, -1 back), fc.y drawn; zero area
+    // is back-facing (GL 4.6 section 14.6.1)
     g.facing(fc);
+    g.op(Op::kSeq, S::rdst(q, 0x1), S::rsrc(fc, S::swz_rep(0)), g.f1(0));
+    g.op(Op::kSel, S::rdst(fc, 0x1), S::rsrc(q, S::swz_rep(0)), g.f1(-1), S::rsrc(fc, S::swz_rep(0)));
     g.op(Op::kSlt, S::rdst(q, 0x1), g.f1(0), S::rsrc(fc, S::swz_rep(0)));
     g.op(Op::kSlt, S::rdst(q, 0x2), S::rsrc(fc, S::swz_rep(0)), g.f1(0));
     g.op(Op::kAnd, S::rdst(q, 0xc), g.c(kSm4RowGs + 4, S::swz_rep(2)), g.u(0, 0, 1, 2));

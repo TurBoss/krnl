@@ -1078,17 +1078,19 @@ void Engine::polygon(TV* const* v, const uint8_t* fl, uint32_t n, TV* prov) {
             if (fm::fabs(a) > best) best = fm::fabs(a), bi = i;
         }
     }
-    if (!(area != 0.0f)) return;
-    const bool front = (area < 0.0f) == ((flags & abi::kPipeRsFrontCcw) != 0u); // y down
+    if (area != area) return;
+    // zero area is back-facing, drawn in polygon modes line and point (GL 4.6 section 14.6.1)
+    const bool front = area != 0.0f && (area < 0.0f) == ((flags & abi::kPipeRsFrontCcw) != 0u); // y down
     if (st->rs.cull == (front ? abi::PipeCull::kFront : abi::PipeCull::kBack)) return;
     const uint32_t face = front || !two_side ? 0 : 1;
     const abi::PipePolyMode mode = front ? st->rs.poly_front : st->rs.poly_back;
+    if (area == 0.0f && mode == abi::PipePolyMode::kFill) return;
     float offset = 0.0f;
     if (flags & (mode == abi::PipePolyMode::kFill ? abi::kPipeRsOffsetFill
                  : mode == abi::PipePolyMode::kLine ? abi::kPipeRsOffsetLine : abi::kPipeRsOffsetPoint)) {
         const float *p = v[0]->win, *q = v[bi]->win, *r = v[bi + 1]->win;
         const float ax = q[0] - p[0], ay = q[1] - p[1], az = q[2] - p[2], bx = r[0] - p[0], by = r[1] - p[1], bz = r[2] - p[2];
-        const float k = 1.0f / (ax * by - bx * ay);
+        const float det = ax * by - bx * ay, k = det != 0.0f ? 1.0f / det : 0.0f;
         const float slope = fm::max(fm::fabs((az * by - bz * ay) * k), fm::fabs((bz * ax - az * bx) * k));
         offset = slope * st->rs.offset_factor + zunit * st->rs.offset_units;
         if (st->rs.offset_clamp > 0.0f) offset = fm::min(offset, st->rs.offset_clamp);

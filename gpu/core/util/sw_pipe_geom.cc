@@ -795,13 +795,14 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
     }
     uint32_t bi;
     const int64_t area = gr::fan_area(X, Y, n, bi);
-    if (!area) return;
-    const bool front = (area < 0) == front_ccw; // negative area is counter-clockwise with y down
+    // negative area is counter-clockwise with y down; zero area is back-facing (GL 4.6 section 14.6.1)
+    const bool front = area && (area < 0) == front_ccw;
     const abi::PipeCull cull = st->rs.cull;
     if (cull == abi::PipeCull::kFrontAndBack || (cull == abi::PipeCull::kFront && front) ||
         (cull == abi::PipeCull::kBack && !front))
         return;
     const PipePolyMode mode = front ? st->rs.poly_front : st->rs.poly_back;
+    if (!area && mode == PipePolyMode::kFill) return;
     const uint32_t oflag = mode == PipePolyMode::kFill   ? abi::kPipeRsOffsetFill
                            : mode == PipePolyMode::kLine ? abi::kPipeRsOffsetLine
                                                          : abi::kPipeRsOffsetPoint;
