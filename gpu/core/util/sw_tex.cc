@@ -802,7 +802,9 @@ void tex_sample(void* stage, const TexReq& q) {
                 }
                 const float max_d = static_cast<float>(u.last_level - u.base_level);
                 if (u.samp.mip == PipeMipFilter::kNearest) {
-                    const uint32_t lv_i = u.base_level + static_cast<uint32_t>(fm::clamp(fm::floor(cl + 0.5f), 0.0f, max_d));
+                    // the preferred nearest() of GL 4.6 equation 8.14, as select_levels(): lambda = 1.5 selects level 1
+                    const float d = cl <= 0.5f ? 0.0f : fm::ceil(cl + 0.5f) - 1.0f;
+                    const uint32_t lv_i = u.base_level + static_cast<uint32_t>(fm::clamp(d, 0.0f, max_d));
                     if (u.lv[lv_i].ok) {
                         const TexLevel& lv = u.lv[lv_i];
                         alignas(16) float out4[16];
