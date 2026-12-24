@@ -1,15 +1,15 @@
-// Tegra vertex program compiler: vector and scalar dual issue, branch targets and instruction words
+// NV40-format vertex program compiler: vector and scalar dual issue, branch targets and instruction words
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/nvidia-tegra/vp/lir.h"
+#include "drivers/nv-common/vp/lir.h"
 
 // A vector and a scalar operation (or a branch) share an instruction when they agree on the shared fields:
 // the constant and attribute fetch, saturation, the export, the condition fields and source C. Both read their
 // sources before either writes, so the later operation must not read what the earlier one writes. A scalar or
 // vector operation moves up within its block past operations it does not depend on; a branch takes only the
 // operation right before it.
-namespace fb::tegra::vp::lir {
+namespace fb::nv::vp::lir {
 namespace {
 
 using gpu::Vec;
@@ -134,7 +134,7 @@ void put_sca(const Inst& s, isa::Insn& h) {
 
 } // namespace
 
-bool emit(const Code& code, Program& out, const char** why) {
+bool emit(const Code& code, const Target& t, Program& out, const char** why) {
     const uint32_t ni = static_cast<uint32_t>(code.insts.size());
     Vec<isa::Insn> hw;
     Vec<uint32_t> at_label, branch_label; // instruction of each label, label of each instruction's branch
@@ -204,13 +204,13 @@ bool emit(const Code& code, Program& out, const char** why) {
         branch_label.push(kNone);
     }
     hw.back().end = true;
-    if (hw.size() > kMaxInsns) return *why = "vertex program longer than 256 instructions", false;
+    if (hw.size() > t.insns) return *why = "vertex program longer than the instruction memory", false;
     if (hw.failed() || !out.words.resize(hw.size() * 4)) return *why = "out of memory", false;
     for (uint32_t i = 0; i < hw.size(); ++i) {
         if (branch_label[i] != kNone) hw[i].target = static_cast<uint16_t>(at_label[branch_label[i]]);
-        isa::encode(hw[i], &out.words[size_t(i) * 4]);
+        isa::encode(hw[i], t.branch_bits, &out.words[size_t(i) * 4]);
     }
     return true;
 }
 
-} // namespace fb::tegra::vp::lir
+} // namespace fb::nv::vp::lir

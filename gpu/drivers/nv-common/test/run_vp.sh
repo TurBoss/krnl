@@ -1,10 +1,10 @@
 #!/bin/sh
-# Builds and runs the host test of the Tegra vertex program compiler against the VP model: run_vp.sh [-v] [seed]
+# Builds and runs the host test of the NV40-format vertex program compiler against the VP model: run_vp.sh [-v] [seed]
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 cd "$(dirname "$0")/../../../.." || exit 1
-out=objs/nvidia-tegra-vp
-d=gpu/drivers/nvidia-tegra
+out=objs/nv-common-vp
+d=gpu/drivers/nv-common
 vp="$d/vp/compile.cc $d/vp/ra.cc $d/vp/emit.cc gpu/core/shader/webs.cc"
 mkdir -p $out/tmp || exit 1
 export TMPDIR=$PWD/$out/tmp

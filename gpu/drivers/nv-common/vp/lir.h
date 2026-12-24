@@ -1,4 +1,4 @@
-// Tegra vertex program compiler: low-level code between instruction selection, register allocation and encoding
+// NV40-format vertex program compiler: low-level code between instruction selection, register allocation and encoding
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -7,12 +7,12 @@
 #include <stdint.h>
 
 #include "core/vec.h"
-#include "drivers/nvidia-tegra/vp/isa.h"
-#include "drivers/nvidia-tegra/vp/vp.h"
+#include "drivers/nv-common/vp/isa.h"
+#include "drivers/nv-common/vp/vp.h"
 
 // One LIR instruction is one vector or scalar operation, a branch or a label. Registers are virtual until
 // allocate() replaces them by temps; component c of a register stays component c of its temp.
-namespace fb::tegra::vp::lir {
+namespace fb::nv::vp::lir {
 
 constexpr uint32_t kNone = 0xffffffffu;
 
@@ -77,6 +77,6 @@ constexpr bool writes_reg(const Inst& in) {
 }
 
 bool allocate(Code& code, const char** why);
-bool emit(const Code& code, Program& out, const char** why);
+bool emit(const Code& code, const Target& t, Program& out, const char** why);
 
-} // namespace fb::tegra::vp::lir
+} // namespace fb::nv::vp::lir

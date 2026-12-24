@@ -46,7 +46,7 @@ ShaderObj* make_pass(Gr3d& g, const ShaderObj& vs, const S::Module& ir, const gp
     ShaderObj* o = usr::make<ShaderObj>();
     if (!o) return *why = "out of memory", nullptr;
     o->stage = S::Stage::kVertex, o->id = new_id(g), o->colors_clamped = vs.colors_clamped;
-    o->ok = vp::compile(m, o->vp, &o->why);
+    o->ok = vp::compile(m, vp::kTegra, o->vp, &o->why);
     if (!o->ok) {
         *why = o->why ? o->why : "fallback program";
         usr::destroy(o);

@@ -28,7 +28,7 @@ export GR3D_FLAGS="-std=c++20 -O1 -g -Wall -Wextra -Werror -Wno-missing-field-in
       -fno-sanitize=vptr -fno-sanitize-recover=undefined -Iinclude -Iuser -Igpu -I. -isystem rivr -isystem rivr/comp"
 core="gpu/core/pipe.cc gpu/core/shader/ir.cc gpu/core/shader/webs.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc
       $(ls gpu/core/shader/glsl/*.cc | tr '\n' ' ')"
-drv="$d/soc.cc $d/mmu.cc $d/host1x.cc $d/device.cc $d/gr2d.cc $d/accel2d.cc $(ls $d/fp/*.cc $d/vp/*.cc | tr '\n' ' ')"
+drv="$d/soc.cc $d/mmu.cc $d/host1x.cc $d/device.cc $d/gr2d.cc $d/accel2d.cc $(ls $d/fp/*.cc gpu/drivers/nv-common/vp/*.cc | tr '\n' ' ')"
 srcs="$core $drv $gr3d $d/test/gr3d_test.cc"
 obj() { echo "$out/$(echo "$1" | tr / _).o"; }
 for f in $srcs; do host_stale "$(obj "$f")" && echo "$f"; done | xargs -r -P "${JOBS:-6}" -I{} sh -c '

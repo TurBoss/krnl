@@ -1,13 +1,13 @@
-// Tegra vertex program compiler: liveness and register allocation into the 32 temps
+// NV40-format vertex program compiler: liveness and register allocation into the 32 temps
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/nvidia-tegra/vp/lir.h"
+#include "drivers/nv-common/vp/lir.h"
 
 // Liveness per register component over the branch graph, an interference graph of registers whose components
 // overlap in time, and Chaitin-Briggs colouring with 32 colours biased towards the registers moves connect.
 // There is no memory to spill to: a program that needs more temps fails.
-namespace fb::tegra::vp::lir {
+namespace fb::nv::vp::lir {
 namespace {
 
 using gpu::Vec;
@@ -179,4 +179,4 @@ bool allocate(Code& code, const char** why) {
     return true;
 }
 
-} // namespace fb::tegra::vp::lir
+} // namespace fb::nv::vp::lir

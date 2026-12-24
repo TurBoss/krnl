@@ -1,4 +1,4 @@
-// NVIDIA Tegra 2/3 vertex processor instruction encoding (NV40 vertex program format)
+// NV40 vertex program instruction encoding, as run by Tegra 2/3 and NV4x
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -8,8 +8,8 @@
 
 // Field positions: grate docs/vertex-shader-isa.md "Instruction word encoding" and nouveau nv40_vertprog.h
 // (mesa-grate src/gallium/drivers/grate/vp/nv40_vertprog.h:37-170); checked against NVIDIA cgc output and the
-// hardware-tested grate assembler programs (test/vp_test.cc). Word 0 holds bits 127..96.
-namespace fb::tegra::vp::isa {
+// hardware-tested grate assembler programs (nv-common/test/vp_test.cc). Word 0 holds bits 127..96.
+namespace fb::nv::vp::isa {
 
 // Opcodes: mesa-grate vp/nvfx_vp.h:24-56 (nouveau nvfx_shader.h), grate src/libgrate/vpe_vliw.h:15-61
 enum VecOp : uint8_t {
@@ -61,7 +61,7 @@ constexpr uint32_t src_field(const Src& s) {
 // Mask and condition swizzle bit orders run from x at the top
 constexpr uint32_t hw_mask(uint8_t m) { return (m & 1) << 3 | (m & 2) << 1 | (m & 4) >> 1 | (m & 8) >> 3; }
 
-inline void encode(const Insn& in, uint32_t w[4]) {
+inline void encode(const Insn& in, uint8_t branch_bits, uint32_t w[4]) {
     const uint32_t a = src_field(in.s[0]), b = src_field(in.s[1]), c = src_field(in.s[2]);
     uint32_t ccs = 0;
     for (uint32_t k = 0; k < 4; ++k) ccs |= static_cast<uint32_t>((in.cc_swz >> (2 * k)) & 3) << (8 - 2 * k);
@@ -75,10 +75,11 @@ inline void encode(const Insn& in, uint32_t w[4]) {
     w[2] = (a & 0x1ff) << 23 | b << 6 | c >> 11;
     w[3] = (c & 0x7ff) << 21 | hw_mask(in.smask) << 17 | hw_mask(in.vmask) << 13 | static_cast<uint32_t>(in.sdst & 63) << 7 |
            static_cast<uint32_t>(in.exp & 31) << 2 | (in.const_rel ? 2u : 0) | (in.end ? 1u : 0);
-    if (in.sop == kSBra || in.sop == kSCal) { // address bits 36..29 (grate vpe_vliw.h:122)
-        w[2] = (w[2] & ~0x1fu) | (in.target >> 3 & 0x1f);
+    if (in.sop == kSBra || in.sop == kSCal) { // address from bit 29: Tegra 36..29 (grate vpe_vliw.h:122)
+        const uint32_t hi = (1u << (branch_bits - 3)) - 1;
+        w[2] = (w[2] & ~hi) | (in.target >> 3 & hi);
         w[3] = (w[3] & 0x1fffffffu) | static_cast<uint32_t>(in.target & 7) << 29;
     }
 }
 
-} // namespace fb::tegra::vp::isa
+} // namespace fb::nv::vp::isa

@@ -3,8 +3,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/nvidia-tegra/vp/vp.h"
-#include "drivers/nvidia-tegra/vp/isa.h"
+#include "drivers/nv-common/vp/vp.h"
+#include "drivers/nv-common/vp/isa.h"
 #include "core/shader/glsl.h"
 #include "core/shader/interp.h"
 #include "vp_sim.h"
@@ -24,8 +24,8 @@ void* malloc(size_t n) { return std::malloc(n); }
 void free(void* p) { std::free(p); }
 } // namespace usr
 
-namespace vp = fb::tegra::vp;
-namespace isa = fb::tegra::vp::isa;
+namespace vp = fb::nv::vp;
+namespace isa = fb::nv::vp::isa;
 namespace S = gpu::shader;
 namespace ip = gpu::shader::interp;
 using vpsim::f;
@@ -74,7 +74,7 @@ void dump(const vp::Program& p) {
 
 bool words_equal(const isa::Insn& in, const uint32_t (&want)[4]) {
     uint32_t w[4];
-    isa::encode(in, w);
+    isa::encode(in, vp::kTegra.branch_bits, w);
     const bool ok = !std::memcmp(w, want, sizeof(w));
     if (!ok)
         std::printf("  got %08x %08x %08x %08x, want %08x %08x %08x %08x\n", w[0], w[1], w[2], w[3], want[0], want[1],
@@ -254,7 +254,7 @@ bool build(const std::string& vs, Built& b) {
         return b.err = std::string("fs: ") + (fr->log.data() ? fr->log.data() : "?") + "\n" + fs, false;
     if (!S::glsl::link(*v, *fr, nullptr, 0, *b.prog))
         return b.err = std::string("link: ") + (b.prog->log.data() ? b.prog->log.data() : "?"), false;
-    b.ok = vp::compile(b.prog->vs, b.vp, &b.why);
+    b.ok = vp::compile(b.prog->vs, vp::kTegra, b.vp, &b.why);
     return true;
 }
 
@@ -536,7 +536,7 @@ void diff_ir(const std::string& name, const S::Module& m, std::function<void(Env
     begin(name);
     vp::Program p;
     const char* why = nullptr;
-    const bool ok = vp::compile(m, p, &why);
+    const bool ok = vp::compile(m, vp::kTegra, p, &why);
     EXPECT(ok, "refused: %s", why ? why : "?");
     if (!ok) return;
     if (verbose) {
@@ -897,7 +897,7 @@ void test_cases() {
         m.output(S::Sem::kViewport);
         vp::Program p;
         const char* why = nullptr;
-        EXPECT(!vp::compile(m, p, &why) && why, "viewport index output compiled");
+        EXPECT(!vp::compile(m, vp::kTegra, p, &why) && why, "viewport index output compiled");
     }
 
     // ---- Differential tests against the IR interpreter
@@ -1179,7 +1179,7 @@ void test_cases() {
         std::string vs = "#version 120\nattribute vec4 p;\nvarying vec4 g;\nvoid main() { vec4 a = p;\n";
         for (int i = 0; i < 300; ++i) vs += "  a = a * a.yzwx + p.wzyx;\n";
         vs += "  g = a; gl_Position = p; }\n";
-        refuse("too long", vs, "256 instructions");
+        refuse("too long", vs, "instruction memory");
     }
     {
         std::string vs = "#version 120\nattribute vec4 p;\nvarying vec4 g;\nvoid main() {\n";
@@ -1191,5 +1191,5 @@ void test_cases() {
     }
     refuse("relative constants beyond 256", "#version 120\nuniform vec4 c[300];\nattribute vec4 p;\n"
                                              "void main() { gl_Position = c[int(p.x)]; }\n",
-           "256");
+           "constant memory");
 }

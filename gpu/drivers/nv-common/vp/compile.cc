@@ -1,12 +1,12 @@
-// Tegra vertex program compiler: value analysis and instruction selection from the krnl shader IR
+// NV40-format vertex program compiler (Tegra 2/3, NV4x, RSX): value analysis and instruction selection from the krnl shader IR
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/nvidia-tegra/vp/lir.h"
+#include "drivers/nv-common/vp/lir.h"
 #include "core/shader/webs.h"
 
 // Values, their kinds and virtual registers come from the shared webs analysis (core/shader/webs.h)
-namespace fb::tegra::vp {
+namespace fb::nv::vp {
 namespace {
 
 namespace ir = gpu::shader;
@@ -40,6 +40,7 @@ uint8_t rep(uint8_t c) { return ir::swz_rep(c); }
 
 // Constant slots
 struct Slots {
+    uint32_t max = 0; // the target's constant slots
     Vec<Const> list;
     Vec<uint8_t> imm_used; // per slot: components holding immediates (kImmediate slots only)
     struct Block {
@@ -55,7 +56,7 @@ struct Slots {
         return nullptr;
     }
     uint32_t add(const Const& c, uint8_t imm_mask) {
-        if (list.size() >= kConsts) return kNone;
+        if (list.size() >= max) return kNone;
         list.push(c);
         imm_used.push(imm_mask);
         return static_cast<uint32_t>(list.size() - 1);
@@ -107,6 +108,7 @@ struct Isel {
     Front& a;
     lir::Code& code;
     Program& out;
+    const Target& t;
     Slots slots;
     Vec<uint8_t> exp_of;    // IR output -> export register
     Vec<uint8_t> unsat;     // per export: written without saturation
@@ -119,7 +121,9 @@ struct Isel {
     uint32_t a0_reg = 0, a0_comp = 0, a0_index = 0, a0_buf = 0;
     bool rel_copy = false; // the instruction reads constants at several relative addresses
 
-    Isel(const ir::Module& mod, Front& f, lir::Code& c, Program& p) : m(mod), a(f), code(c), out(p) {}
+    Isel(const ir::Module& mod, Front& f, lir::Code& c, Program& p, const Target& tg) : m(mod), a(f), code(c), out(p), t(tg) {
+        slots.max = t.consts;
+    }
 
     bool fail(const char* w) {
         if (!why) why = w;
@@ -441,7 +445,7 @@ void Isel::find_clamps() {
 }
 
 bool Isel::run() {
-    if (!sat_fold.resize(m.code.size()) || !unsat.resize(kExports)) return fail("out of memory");
+    if (!sat_fold.resize(m.code.size()) || !unsat.resize(t.exports)) return fail("out of memory");
     find_clamps();
     end_label = label();
     code.regs = a.vregs;
@@ -460,7 +464,7 @@ bool Isel::run() {
             uint32_t n = 0;
             for (const ir::ConstBuf& cb : m.cbufs)
                 if (cb.binding == s.buf) n = cb.vec4s;
-            if (slots.list.size() + n + 2 > kConsts) return fail("relatively addressed constants beyond 256 vec4");
+            if (slots.list.size() + n + 2 > t.consts) return fail("relatively addressed constants beyond the constant memory");
             Slots::Block b{s.buf, static_cast<uint32_t>(slots.list.size()), n};
             slots.blocks.push(b);
             for (uint32_t v = 0; v < n + 2; ++v) {
@@ -968,7 +972,7 @@ void fold_exports(lir::Code& code) {
     while (code.insts.size() > o) code.insts.pop();
 }
 
-bool exports(const ir::Module& m, Program& out, Vec<uint8_t>& exp_of, const char** why) {
+bool exports(const ir::Module& m, const Target& t, Program& out, Vec<uint8_t>& exp_of, const char** why) {
     bool psize = false;
     for (const ir::Io& o : m.outputs) psize = psize || o.sem == ir::Sem::kPointSize;
     Export pos;
@@ -987,7 +991,7 @@ bool exports(const ir::Module& m, Program& out, Vec<uint8_t>& exp_of, const char
         case ir::Sem::kPointSize: e = kPointSizeExport; break;
         case ir::Sem::kGeneric: case ir::Sem::kColor: case ir::Sem::kBackColor: case ir::Sem::kTexCoord:
         case ir::Sem::kFog: case ir::Sem::kClipDist: {
-            if (out.exports.size() >= kExports) return *why = "more than 16 vertex exports", false;
+            if (out.exports.size() >= t.exports) return *why = "more vertex exports than the hardware has", false;
             Export x;
             x.sem = o.sem, x.index = o.index;
             e = static_cast<uint8_t>(out.exports.size());
@@ -1008,7 +1012,7 @@ bool exports(const ir::Module& m, Program& out, Vec<uint8_t>& exp_of, const char
 
 } // namespace
 
-bool compile(const ir::Module& vs, Program& out, const char** why) {
+bool compile(const ir::Module& vs, const Target& t, Program& out, const char** why) {
     const char* dummy = nullptr;
     if (!why) why = &dummy;
     *why = nullptr;
@@ -1023,19 +1027,19 @@ bool compile(const ir::Module& vs, Program& out, const char** why) {
         for (uint32_t k = 0; k < ir::op_info(in.op).srcs; ++k)
             if (in.src[k].file == ir::File::kOutput) return *why = "vertex output read back", false;
     Vec<uint8_t> exp_of;
-    if (!exports(vs, out, exp_of, why)) return false;
+    if (!exports(vs, t, out, exp_of, why)) return false;
     Front f(vs);
     if (!f.run()) return *why = f.why, false;
     lir::Code code;
-    Isel sel(vs, f, code, out);
+    Isel sel(vs, f, code, out, t);
     sel.exp_of.swap(exp_of);
     if (!sel.run()) return *why = sel.why, false;
     fold_tests(code);
     fold_exports(code);
     for (uint32_t x = 0; x < out.exports.size(); ++x) out.exports[x].clamped = out.exports[x].mask && !sel.unsat[x];
     if (!out.consts.copy_from(sel.slots.list)) return *why = "out of memory", false;
-    if (!lir::allocate(code, why) || !lir::emit(code, out, why)) return false;
+    if (!lir::allocate(code, why) || !lir::emit(code, t, out, why)) return false;
     return true;
 }
 
-} // namespace fb::tegra::vp
+} // namespace fb::nv::vp

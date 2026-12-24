@@ -8,7 +8,11 @@
 #include "drivers/nvidia-tegra/fp/fp.h"
 #include "drivers/nvidia-tegra/gr3d_job.h"
 #include "drivers/nvidia-tegra/gr3d_regs.h"
-#include "drivers/nvidia-tegra/vp/vp.h"
+#include "drivers/nv-common/vp/vp.h"
+
+namespace fb::tegra {
+namespace vp = fb::nv::vp;
+}
 
 namespace fb::tegra::gr3d {
 

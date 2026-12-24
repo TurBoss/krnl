@@ -497,7 +497,7 @@ void test_first_job() {
     // the VP program and its constants
     vp::Program vp;
     const char* why = nullptr;
-    CHECK(vp::compile(p.p->vs, vp, &why));
+    CHECK(vp::compile(p.p->vs, vp::kTegra, vp, &why));
     CHECK(r.g3.vp_inst.w.size() >= vp.words.size());
     bool same = true;
     for (size_t i = 0; i < vp.words.size(); ++i) same &= r.g3.vp_inst.w[i] == vp.words[i];
@@ -679,7 +679,7 @@ void test_instancing() {
     CHECK_EQ(r.g3.draws.size(), 3u);
     vp::Program vp;
     const char* why = nullptr;
-    CHECK(vp::compile(p.p->vs, vp, &why));
+    CHECK(vp::compile(p.p->vs, vp::kTegra, vp, &why));
     int slot = -1;
     for (size_t i = 0; i < vp.consts.size(); ++i)
         if (vp.consts[i].kind == vp::ConstKind::kInstanceId) slot = static_cast<int>(i);

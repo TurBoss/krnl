@@ -38,9 +38,9 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.max_vs_units = 0;
     c.max_targets = fp::kMaxRts;
     c.max_attribs = vp::kAttribs;
-    c.max_varyings = vp::kExports - 1u;
+    c.max_varyings = vp::kTegra.exports - 1u;
     c.max_cbuf_vec4s = 128 + 8;
-    c.max_vs_insts = vp::kMaxInsns, c.max_fs_insts = 0, c.max_temps = 16;
+    c.max_vs_insts = vp::kTegra.insns, c.max_fs_insts = 0, c.max_temps = 16;
     c.max_point_size = f2u(8192.0f), c.max_line_width = f2u(8192.0f);
     c.point_size_gran = c.line_width_gran = f2u(0.1f);
     c.sample_counts = 1;
@@ -69,7 +69,7 @@ P::Shader* shader_create(FbDev* fb, const S::Module& ir) {
     if (!o) return nullptr;
     o->stage = ir.stage, o->id = new_id(g);
     if (ir.stage == S::Stage::kVertex) {
-        o->ok = vp::compile(ir, o->vp, &o->why);
+        o->ok = vp::compile(ir, vp::kTegra, o->vp, &o->why);
         o->colors_clamped = true;
         for (size_t e = 0; o->ok && e < o->vp.exports.size(); ++e) {
             const vp::Export& x = o->vp.exports[e];

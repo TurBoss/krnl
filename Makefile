@@ -2915,13 +2915,13 @@ GPU_CORE_OBJS := \
 	$(USER_DIR)/gpu_prim_aa.o \
 	$(USER_DIR)/gpu_fallback_geom.o
 
-# Code shared by the NVIDIA Tesla, Fermi and Kepler drivers: VBIOS, init scripts, PLLs, DDC/AUX, the NV50 and GF119 EVO
-# displays, GF100 VM and PGRAPH helpers.
-NVC_SRCS := bios init pll ddc disp vm_gf100 gr_gf100 dpaux disp_gf119 disp_gf119_dp
+# Code shared by the NVIDIA drivers: VBIOS, init scripts, PLLs, DDC/AUX, the NV50 and GF119 EVO
+# displays, GF100 VM and PGRAPH helpers, the NV40-format vertex program compiler (NV4x, Tegra 2/3).
+NVC_SRCS := bios init pll ddc disp vm_gf100 gr_gf100 dpaux disp_gf119 disp_gf119_dp vp/compile vp/emit vp/ra
 NVC_OBJS := $(patsubst %,$(USER_DIR)/fb_nvc_%.o,$(NVC_SRCS))
 NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/drivers/nv-common/bios.h gpu/drivers/nv-common/vm_gf100.h gpu/drivers/nv-common/gr_gf100.h \
 	gpu/drivers/nv-common/g80_state.h gpu/drivers/nv-common/img_fmt.h gpu/drivers/nv-common/gf100_layout.h gpu/drivers/nv-common/gf100_3d.h gpu/drivers/nv-common/seg_ring.h \
-	gpu/drivers/nv-common/init.h gpu/drivers/nv-common/pll.h gpu/drivers/nv-common/ddc.h \
+	gpu/drivers/nv-common/init.h gpu/drivers/nv-common/pll.h gpu/drivers/nv-common/ddc.h $(wildcard gpu/drivers/nv-common/vp/*.h) \
 	gpu/drivers/nv-common/disp.h gpu/drivers/nv-common/disp_gf119.h gpu/drivers/nv-common/dpaux.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) \
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h $(FB_DRV_H) $(ABI_HDRS)
 
@@ -2983,7 +2983,7 @@ BCM_V3D_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_v3d_%.o,driver device mem job se
 	draw clear blit query cg_isel cg_ra cg_sched)
 VIVANTE_GC_OBJS := $(patsubst %,$(USER_DIR)/fb_vivante_gc_%.o,driver hwdb device mem batch selftest cg tex pipe draw)
 NVIDIA_TEGRA_SRCS := driver core_krnl mem_krnl accel2d soc mmu host1x device gr2d dc hdmi ddc disp_clk \
-	gr3d_tex gr3d_job gr3d_prog gr3d_draw gr3d_pipe gr3d_fallback fp/gfp_emit fp/gfp_front fp/gfp_opt fp/gfp_sched vp/compile vp/emit vp/ra
+	gr3d_tex gr3d_job gr3d_prog gr3d_draw gr3d_pipe gr3d_fallback fp/gfp_emit fp/gfp_front fp/gfp_opt fp/gfp_sched
 NVIDIA_TEGRA_OBJS := $(patsubst %,$(USER_DIR)/fb_nvidia_tegra_%.o,$(NVIDIA_TEGRA_SRCS))
 # Platform (SoC and machine) display drivers and render engines, built and probed only on the arches of their
 # platforms. Each has its objects, and a probe.cc entry: FB_PROBE_ X(kind, probe) or FB_RENDER_ X(attach, displays).
@@ -3715,7 +3715,7 @@ $(USER_DIR)/fb_gcn_%.o: gpu/drivers/amd-gcn/gcn_%.cc $(GCN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-NVIDIA_TEGRA_HDRS := $(wildcard gpu/drivers/nvidia-tegra/*.h gpu/drivers/nvidia-tegra/fp/*.h gpu/drivers/nvidia-tegra/vp/*.h) gpu/drivers/common/mode.h gpu/drivers/common/edid.h \
+NVIDIA_TEGRA_HDRS := $(wildcard gpu/drivers/nvidia-tegra/*.h gpu/drivers/nvidia-tegra/fp/*.h gpu/drivers/nv-common/vp/*.h) gpu/drivers/common/mode.h gpu/drivers/common/edid.h \
 	gpu/core/util/fallback_geom.h gpu/core/util/prim_convert.h \
 	gpu/core/util/range_heap.h $(I2C_CORE_HDRS) $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h user/common/pci_client.h \
 	user/common/ring_client.h

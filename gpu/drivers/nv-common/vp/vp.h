@@ -1,4 +1,4 @@
-// NVIDIA Tegra 2/3 GR3D vertex program compiler: krnl shader IR to vertex processor programs
+// NV40-format vertex program compiler: krnl shader IR to vertex programs of Tegra 2/3 GR3D and NV4x
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -9,13 +9,24 @@
 #include "core/shader/ir.h"
 #include "core/vec.h"
 
-// The vertex processor (VP) runs the NV40 vertex program encoding: 128-bit instructions with a vector and a
-// scalar operation, 32 temps, 16 attributes, 16 exports, 256 vec4 constants. It has no integers: integer IR values
+// The NV40 vertex program encoding: 128-bit instructions with a vector and a scalar operation, up to 32 temps,
+// 16 attributes, vec4 constants and output registers as the Target says. It has no integers: integer IR values
 // are kept as floats and stay exact within +-2^24; booleans are 1.0 / 0.0.
-namespace fb::tegra::vp {
+namespace fb::nv::vp {
 
-constexpr uint32_t kMaxInsns = 256, kConsts = 256, kAttribs = 16, kExports = 16, kTemps = 32;
+constexpr uint32_t kAttribs = 16, kTemps = 32, kMaxExports = 16;
 constexpr uint32_t kPositionExport = 0, kPointSizeExport = 1; // point size in .x, right after the position
+
+// How module outputs take output registers
+enum class Outputs : uint8_t {
+    kList, // position 0, point size 1 when written, the others in module order after them (Tegra)
+};
+struct Target {
+    uint32_t insns, consts, exports;
+    uint8_t branch_bits; // width of the branch and call address, from instruction bit 29 up
+    Outputs outputs;
+};
+inline constexpr Target kTegra{256, 256, 16, 8, Outputs::kList};
 
 // Constant slot: the driver uploads slot i to VP constant i (from address 0) before the draw
 enum class ConstKind : uint8_t {
@@ -54,6 +65,6 @@ struct Program {
 };
 
 // Fails with a reason in *why for what the hardware cannot run exactly; out is undefined then.
-bool compile(const gpu::shader::Module& vs, Program& out, const char** why);
+bool compile(const gpu::shader::Module& vs, const Target& t, Program& out, const char** why);
 
-} // namespace fb::tegra::vp
+} // namespace fb::nv::vp
