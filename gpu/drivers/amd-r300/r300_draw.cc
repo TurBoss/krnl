@@ -561,7 +561,7 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
     link(st, o, pl);
     vertex_regs(d, pl.v->fs, pl);
     if (!expand(g, st, pl, o)) return pipe_decline(d->base, "draw: out of memory");
-    send_state(d, pl.regs);
+    send_state(d, pl.regs, st.count_samples);
     const uint32_t* w = g.verts.data();
     send_tris(d, pl.vsize, g.verts.size() / pl.vsize, [&](uint32_t i, auto& out) {
         for (uint32_t k = 0; k < pl.vsize; ++k) out(w[i * pl.vsize + k]);

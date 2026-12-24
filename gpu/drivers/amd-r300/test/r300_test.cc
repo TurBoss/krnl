@@ -636,6 +636,81 @@ void test_programs(CardKind kind, uint32_t rounds) {
     }
 }
 
+// Occlusion queries: the samples of counted draws through HiZ, clears and uncounted draws between them, a draw
+// without a depth buffer, and enough intervals that the slots of the counts are collected while queries are open
+void test_queries(CardKind kind) {
+    open_card(kind);
+    g_where = std::string(kCard[kind].name) + ", queries";
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
+    plain_env(f->unit[0].env);
+    auto draw = [&](bool count, float z, uint32_t color, float x0, float x1, float h) {
+        std::vector<float> d;
+        quad(d, 0, x0, x1, h, z, color, nullptr);
+        fb::tnl::Batch b;
+        b.data = d.data(), b.verts = 6, b.stride = 6, b.units = 0;
+        st->ds.depth_test = st->zs.valid(), st->ds.depth_write = true, st->ds.depth_func = PipeCompare::kLess, st->count_samples = count;
+        check(dev()->draw_tris(dev(), *st, b), "%s: draw", g_where.c_str());
+        st->count_samples = false;
+        on_reference(*st, nullptr, &b);
+    };
+    auto clear = [&](float z, P::Rect part) {
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = z;
+        st->scissor_en = part.w != kW || part.h != kH, st->scissor = part;
+        check(clear_both(*st, c), "%s: clear", g_where.c_str());
+        st->scissor_en = false;
+    };
+    auto result = [&](P::Query* q, uint64_t want, const char* what) {
+        uint64_t got = ~uint64_t{0};
+        check(dev()->pipe_query_result(dev(), q, true, got) == fb::QueryState::kReady && got == want, "%s, %s: %llu samples, want %llu",
+              g_where.c_str(), what, static_cast<unsigned long long>(got), static_cast<unsigned long long>(want));
+    };
+    clear(1.0f, {0, 0, kW, kH});
+    P::Query* q = dev()->pipe_query_create(dev(), abi::PipeQueryType::kSamplesPassed, 0);
+    check(q && dev()->pipe_query_begin(dev(), q), "%s: begin", g_where.c_str());
+    draw(true, 0.5f, 0xff0000ffu, 0, kW, kH);
+    draw(true, 0.9f, 0xff00ff00u, 0, 100, 100); // fails the depth test, HiZ prunes it
+    clear(0.6f, {40, 30, 120, 80});             // a draw of the 3D engine, not counted
+    draw(false, 0.1f, 0xff808080u, 0, 50, 50);  // of another context
+    draw(true, 0.2f, 0xffff0000u, 0, 200, 150);
+    check(dev()->pipe_query_end(dev(), q), "%s: end", g_where.c_str());
+    result(q, uint64_t{kW} * kH + (200 * 150 - 50 * 50), "draws, clears and uncounted draws");
+    // the same query again adds to its result
+    check(dev()->pipe_query_begin(dev(), q), "%s: begin again", g_where.c_str());
+    draw(true, 0.05f, 0xffffff00u, 0, 30, 20);
+    check(dev()->pipe_query_end(dev(), q), "%s: end again", g_where.c_str());
+    result(q, uint64_t{kW} * kH + (200 * 150 - 50 * 50) + 30 * 20, "a second interval");
+    dev()->pipe_query_destroy(dev(), q);
+    // without a depth buffer every sample of the draw counts
+    const P::Surface zs = st->zs;
+    st->zs = {};
+    q = dev()->pipe_query_create(dev(), abi::PipeQueryType::kSamplesPassed, 0);
+    check(dev()->pipe_query_begin(dev(), q), "%s: begin", g_where.c_str());
+    draw(true, 0.5f, 0xff00ffffu, 10, 90, 70);
+    check(dev()->pipe_query_end(dev(), q), "%s: end", g_where.c_str());
+    result(q, 80 * 70, "no depth buffer");
+    dev()->pipe_query_destroy(dev(), q);
+    st->zs = zs;
+    // intervals of many queries, more than the slots hold
+    std::vector<P::Query*> qs(200);
+    clear(1.0f, {0, 0, kW, kH});
+    const uint64_t writes = g_emu.zpass_writes;
+    for (uint32_t round = 0; round < 2; ++round)
+        for (uint32_t i = 0; i < qs.size(); ++i) {
+            if (!round) qs[i] = dev()->pipe_query_create(dev(), abi::PipeQueryType::kSamplesPassed, 0);
+            check(dev()->pipe_query_begin(dev(), qs[i]), "%s: begin %u", g_where.c_str(), i);
+            draw(true, 1.0f - static_cast<float>(round * qs.size() + i + 1) / 1024.0f, 0xff000000u | i, 0, 1 + i % kW, 1);
+            check(dev()->pipe_query_end(dev(), qs[i]), "%s: end %u", g_where.c_str(), i);
+        }
+    for (uint32_t i = 0; i < qs.size(); ++i) {
+        result(qs[i], 2 * (1 + i % kW), "many intervals");
+        dev()->pipe_query_destroy(dev(), qs[i]);
+    }
+    check(g_emu.zpass_writes - writes == 2 * qs.size() * g_emu.pipes(), "%s: counts of every pipe", g_where.c_str());
+}
+
 // The family of each ID (Linux include/drm/drm_pciids.h, lines in the comments)
 void test_probe() {
     using F = R300Family;
@@ -700,7 +775,7 @@ int main(int argc, char** argv) {
         test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds);
         const bool hiz = kCard[k].chip != emu::Card::kRv350 && kCard[k].chip != emu::Card::kRs480;
         check(g_emu.zmask_clears && g_emu.resolves && !hiz == !g_emu.hiz_clears, "%s: HyperZ in the pictures", kCard[k].name);
-        test_max_lod(), test_alpha_tie(), test_hyperz(k);
+        test_max_lod(), test_alpha_tie(), test_hyperz(k), test_queries(k);
     }
     // the debug switch: depth without zmask and HiZ
     g_hyperz = false;

@@ -4,6 +4,7 @@
 
 #include "r300_internal.h"
 #include "drivers/amd-r300/r300_pipe.h"
+#include "common/mem.h"
 
 namespace fb::r300 {
 
@@ -230,9 +231,118 @@ void bypass_regs(const R300Dev* d, Regs& r) {
     r[kGaColorCntl] = kGouraud, r[kGaColorPs3] = kGouraudPs3;
 }
 
-void send_state(R300Dev* d, const Regs& to) {
+// --- Occlusion queries: per-pipe counts of ZB_ZPASS_DATA written to the reserved VRAM (r3xx ZB_ZPASS_ADDR) ---
+
+namespace {
+
+uint32_t zpass_slot_off(const R300Dev* d, uint32_t slot) { return d->ring_vram_off - kRingOffRel + kZpassOffRel + slot * 4u; }
+
+// The counts of the closed intervals into their queries; a reset while waiting loses them
+void zpass_collect(R300Dev* d) {
+    R300Pipe& g = *d->pipe;
+    if (!g.zpass_runs.empty()) {
+        const uint32_t resets = d->cp_reset_count;
+        r300_hw_wait_idle(&d->base);
+        const auto* px = reinterpret_cast<const volatile uint32_t*>(reinterpret_cast<const volatile uint8_t*>(d->base.pixels) + zpass_slot_off(d, 0));
+        for (const ZpassRun& r : g.zpass_runs) {
+            if (!r.q) continue;
+            r.q->lost |= resets != d->cp_reset_count;
+            for (uint32_t p = 0; p < r.pipes; ++p) r.q->total += px[r.slot + p];
+        }
+        g.zpass_runs.clear();
+    }
+    g.zpass_next = 0;
+}
+
+// Each pipe writes its count of the open interval to a slot of its own (Mesa r300_emit.c:765-848); the second pipe of
+// the R300 to RV380 is bit 3 of SU_REG_DEST (UNVERIFIED, Mesa r300_emit.c:798-803)
+void zpass_close(R300Dev* d) {
+    R300Pipe& g = *d->pipe;
+    g.zpass_live = false;
+    const bool rv530 = d->chip->family == R300Family::kRV530;
+    const uint32_t n = rv530 ? d->z_pipes : d->gb_pipes;
+    if (g.zpass_next + n > kZpassSlots) zpass_collect(d);
+    if (!g.zpass_runs.push({g.query, g.zpass_next, n})) return (void)(g.query->lost = true);
+    const uintptr_t dest = rv530 ? kRegRv530FgZbregDest : kRegSuRegDest;
+    for (uint32_t p = 0; p < n; ++p) {
+        r300_emit_reg(d, dest, 1u << (p == 1 && d->gen == R300Gen::kR300 ? 3u : p));
+        r300_emit_reg(d, kRegZbZpassAddr, d->mc_fb_base + zpass_slot_off(d, g.zpass_next + p));
+    }
+    r300_emit_reg(d, dest, rv530 ? 3u : d->gen == R300Gen::kR300 ? 0xfu : (1u << d->gb_pipes) - 1u);
+    g.zpass_next += n;
+}
+
+// The card counts the samples of the draws that follow for the open query, or stops
+void zpass_count(R300Dev* d, bool on) {
+    R300Pipe& g = *d->pipe;
+    on = on && g.query;
+    if (on && !g.zpass_live) r300_emit_reg(d, kRegZbZpassData, 0u), g.zpass_live = true;
+    else if (!on && g.zpass_live) zpass_close(d);
+}
+
+ZpassQuery* zq(pipe::Query* q) { return reinterpret_cast<ZpassQuery*>(q); }
+
+pipe::Query* query_create(FbDev* self, abi::PipeQueryType type, uint32_t stream) {
+    if (type != abi::PipeQueryType::kSamplesPassed || stream) return nullptr;
+    ZpassQuery* q = usr::make<ZpassQuery>();
+    if (q) q->resets = reinterpret_cast<R300Dev*>(self)->cp_reset_count;
+    return reinterpret_cast<pipe::Query*>(q);
+}
+
+bool query_begin(FbDev* self, pipe::Query* q) {
+    R300Pipe& g = *reinterpret_cast<R300Dev*>(self)->pipe;
+    if (g.query) return false;
+    g.query = zq(q), g.zpass_live = false;
+    return true;
+}
+
+bool query_end(FbDev* self, pipe::Query* q) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    R300Pipe& g = *d->pipe;
+    if (g.query != zq(q)) return false;
+    if (g.zpass_live) zpass_close(d);
+    g.query = nullptr;
+    zq(q)->lost |= zq(q)->resets != d->cp_reset_count;
+    return true;
+}
+
+bool query_pending(const R300Pipe& g, const ZpassQuery* q) {
+    for (const ZpassRun& r : g.zpass_runs)
+        if (r.q == q) return true;
+    return false;
+}
+
+void query_destroy(FbDev* self, pipe::Query* q) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    R300Pipe& g = *d->pipe;
+    if (!q) return;
+    if (g.query == zq(q)) query_end(self, q);
+    for (ZpassRun& r : g.zpass_runs)
+        if (r.q == zq(q)) r.q = nullptr; // its slots stay taken until the next collection
+    usr::destroy(zq(q));
+}
+
+QueryState query_result(FbDev* self, pipe::Query* q, bool wait, uint64_t& value) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    R300Pipe& g = *d->pipe;
+    if (query_pending(g, zq(q))) {
+        if (!wait) {
+            (void)r300_cp_flush(d);
+            if (r32(d, kRegRbbmStatus) & kRbbmGuiActive) return QueryState::kPending;
+        }
+        zpass_collect(d);
+    }
+    if (zq(q)->lost) return QueryState::kLost;
+    value = zq(q)->total;
+    return QueryState::kReady;
+}
+
+} // namespace
+
+void send_state(R300Dev* d, const Regs& to, bool count) {
     R300Pipe& g = *d->pipe;
     Regs& has = g.has;
+    zpass_count(d, count);
     bool target = !g.valid;
     for (uint32_t i = 0; i < kTargetRegs && !target; ++i) target = has[i] != to[i];
     r300_sync_2d_to_3d(d);
@@ -463,7 +573,7 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     Draw dr;
     bool failed;
     if (!prepare(d, st, b, dr, failed)) return !failed;
-    send_state(d, dr.regs);
+    send_state(d, dr.regs, st.count_samples);
     send_tris(d, dr.vsize, b.verts, [&](uint32_t i, auto& put) {
         const tnl::Vertex& v = b.vertex(i);
         put(fm::bits(v.x)), put(fm::bits(v.y)), put(fm::bits(v.z)), put(fm::bits(v.rhw)), put(v.argb);
@@ -704,11 +814,13 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
         c.max_attribs = pipe::kMaxAttribs, c.max_varyings = kRsSlots, c.max_cbuf_vec4s = l.consts;
         c.max_fs_insts = l.alu, c.max_temps = l.temps, c.max_vs_insts = 4096;
         c.max_point_size = c.max_line_width = fm::bits(64.0f);
+        c.samples_bits = 32;
         return;
     }
     c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
     c.max_tex_size = c.max_cube_size = max_dim(d), c.max_fs_units = kUnits, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
     c.max_point_size = c.max_line_width = fm::bits(64.0f);
+    c.samples_bits = 32;
     c.env_ops = 0xff;
     c.blend_src = 0x7fff, c.blend_dst = 0x3fff, c.blend_eqs = 0x1f;
     c.stencil_ops = 0xff;
@@ -788,6 +900,8 @@ bool r300_init_pipe(R300Dev* d) {
     b.pipe_zs_size = pipe_zs_size;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
     b.hw_vram_free = vram_free, b.hw_set = hw_set;
+    b.pipe_query_create = query_create, b.pipe_query_destroy = query_destroy, b.pipe_query_begin = query_begin;
+    b.pipe_query_end = query_end, b.pipe_query_result = query_result;
     r300_init_programmable(d);
     b.color_layout = color_layout, b.color_show = color_show, b.color_cpu_begin = color_cpu_begin, b.color_cpu_end = color_cpu_end;
     b.tnl_coord_min = -1024.0f, b.tnl_coord_max = 4096.0f; // UNVERIFIED: the SC range around its offset of 1440

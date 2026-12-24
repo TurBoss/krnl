@@ -155,6 +155,9 @@ constexpr uint32_t kZcFlushFree = 3u; // ZC_FLUSH and ZC_FREE
 // ZB_BW_CNTL (r3xx/r5xx: bit 1 HIZ_MIN, 1 = update with the minimum; Mesa names it HIZ_MAX)
 constexpr uint32_t kBwHizEnable = 1u << 0, kBwHizMin = 1u << 1, kBwFastFill = 1u << 2, kBwRdComp = 1u << 3, kBwWrComp = 1u << 4;
 // HiZ RAM (r5xx 9.3) and zmask RAM: the zmask registers are not in the AMD docs (Linux r300_reg.h:1528-1532, UNVERIFIED)
+// occlusion counts per raster pipe (r3xx ZB_ZPASS_DATA, ZB_ZPASS_ADDR); the RV530 selects its Z pipes with FG_ZBREG_DEST
+// (r5xx 10.1.15; address from Mesa r300_reg.h:2233, UNVERIFIED)
+constexpr uintptr_t kRegZbZpassData = 0x4f58, kRegZbZpassAddr = 0x4f5c, kRegRv530FgZbregDest = 0x4be8;
 constexpr uintptr_t kRegZbZmaskOffset = 0x4f30, kRegZbZmaskPitch = 0x4f34, kRegZbHizOffset = 0x4f44, kRegZbHizPitch = 0x4f54;
 constexpr uintptr_t kRegGbZPeqConfig = 0x4028; // Z_PEQ_SIZE: 8x8 plane equations, RV350 and later (r5xx 10.4.9)
 constexpr uintptr_t kRegRv530GbPipeSelect2 = 0x4124; // Z pipes of the RV530 (Linux radeon_reg.h:3708, r420.c:150-159)

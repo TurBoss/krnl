@@ -566,6 +566,10 @@ struct Card {
     std::vector<int16_t> hram;
     bool hstale = false;           // the HiZ owner's depth changed without HiZ
     std::vector<uint64_t> hwritten; // depth buffers changed without HiZ since its clear, while it has no owner
+    // ZB_ZPASS_DATA of each raster pipe: samples that passed the ZB, whether or not it tests (UNVERIFIED, Mesa
+    // r300_emit.c:721-761 counts without depth test)
+    uint32_t zpass[4] = {};
+    uint64_t zpass_writes = 0;
     UsQuad quad;
 
     uint32_t R(uint32_t off) const { return reg[off / 4]; }
@@ -636,7 +640,7 @@ struct Card {
             return true;
         if (r500() && (off == 0x2088 || in(0x2500, 0x257c))) return true;
         if (in(0x4e2c, 0x4e34) || in(0x4e3c, 0x4e44)) return true; // RB3D_COLOROFFSET1-3, COLORPITCH1-3 (r5xx 10.3.2.2)
-        if (r400_up() && off == 0x42c8) return true;
+        if (off == 0x42c8 || off == 0x4f58 || off == 0x4f5c) return true; // SU_REG_DEST (Mesa r300_reg.h:1198), ZB_ZPASS_DATA/ADDR
         if (r500())
             return off == 0x208c || off == 0x2218 || off == 0x4258 || off == 0x4250 || off == 0x4254 || off == 0x4624 || off == 0x4630 || off == 0x4634 || off == 0x4638 ||
                    off == 0x4ef8 || off == 0x4efc || off == 0x4fd4 || in(0x4074, 0x40b0) || in(0x4320, 0x435c) || in(0x4640, 0x467c);
@@ -671,6 +675,7 @@ struct Card {
         case 0x2200: pvs_set_index(v); break;
         case 0x2204: case 0x2208: pvs_data(v, off == 0x2208); break;
         case 0x2284: pvs_busy = false; break;
+        case 0x4f58: case 0x4f5c: zpass_reg(off, v); break;
         case 0x4250: us_index = v & 0x1ff, us_word = 0; break;
         case 0x4254: us_data(v); break;
         default: break;
@@ -791,6 +796,27 @@ struct Card {
         for (const Surface& s : surf)
             if (s.mapped && s.lower < hi && lo <= s.upper) return true;
         return false;
+    }
+
+    // --- occlusion counts (r3xx ZB_ZPASS_ADDR: each pipe writes its count, selected one at a time) ---
+    // SU_REG_DEST: pipe 1 of the R300/R350/RV350/RV380 is bit 3 (Mesa r300_emit.c:782-806, UNVERIFIED)
+    uint32_t pipe_mask() {
+        const uint32_t v = R(0x42c8), n = pipes();
+        uint32_t m = 0;
+        for (uint32_t p = 0; p < n; ++p) m |= (v >> (p == 1 && !r400_up() ? 3 : p) & 1u) << p;
+        return v ? m : (1u << n) - 1u;
+    }
+    static uint32_t pipe_of(int x, int y, uint32_t n) { return static_cast<uint32_t>((x >> 4) + (y >> 4)) % n; }
+    void zpass_reg(uint32_t off, uint32_t v) {
+        const uint32_t m = pipe_mask();
+        if (off == 0x4f58) {
+            for (uint32_t p = 0; p < 4; ++p)
+                if (m >> p & 1) zpass[p] = v;
+            return;
+        }
+        if (__builtin_popcount(m) != 1) return fail("ZB_ZPASS_ADDR to pipes %x, which write the same address", m);
+        if (v & 3) return fail("ZB_ZPASS_ADDR %x", v);
+        store(v, zpass[__builtin_ctz(m)], 4), ++zpass_writes;
     }
 
     // --- HyperZ ---
@@ -2309,6 +2335,7 @@ struct Card {
                 hwritten.push_back(R(0x4f20));
             if (!sp || !zpass) return;
         }
+        ++this->zpass[pipe_of(x, y, pipes())];
         const uint32_t mask = R(0x4e0c) & 15;
         if (!mask || (R(0x46a4) & 31) == 15) return; // the CB discards the quads; target A unused
         const uint32_t cp = R(0x4e38), cf = cp >> 21 & 15, of = R(0x46a4);

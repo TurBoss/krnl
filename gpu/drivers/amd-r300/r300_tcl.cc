@@ -685,7 +685,7 @@ bool draw(R300Dev* d, const pipe::State& st, const pipe::Draw& dr, const Vs& v, 
         if ((e.stride ? last * e.stride * 4u : 0u) + e.f.dwords * 4u > e.room) return false;
     }
     if (!streams(d, st, v.p, g)) return false;
-    send_state(d, r);
+    send_state(d, r, st.count_samples);
     send(d, g.pvs_code, g.pvs_code_loaded);
     send(d, g.pvs_const, g.pvs_const_loaded);
     const bool wide = max > 0xffffu;

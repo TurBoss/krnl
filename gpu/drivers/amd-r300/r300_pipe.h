@@ -17,6 +17,18 @@ struct ZRam {
     bool big = false; // zmask tiles of 8x8 pixels
 };
 
+// A kSamplesPassed query: the counts of its closed intervals, those the CPU has added up
+struct ZpassQuery {
+    uint64_t total = 0;
+    uint32_t resets = 0; // R300Dev::cp_reset_count when it began
+    bool lost = false;
+};
+// An interval's counts in the slots of the reserved VRAM, one per pipe
+struct ZpassRun {
+    ZpassQuery* q;
+    uint32_t slot, pipes;
+};
+
 // What the card has of the draw state and the fragment program
 struct R300Pipe {
     Regs has;
@@ -43,6 +55,11 @@ struct R300Pipe {
     bool poly_stipple_valid = false, line_stipple_valid = false;
     uint32_t attr_used = 0; // vectors of the constant attributes taken in the reserved VRAM
     uint32_t shader_ids = 0;
+    // occlusion queries: the open one, whether the card counts for it since ZB_ZPASS_DATA was reset, intervals not added up
+    ZpassQuery* query = nullptr;
+    bool zpass_live = false;
+    gpu::Vec<ZpassRun> zpass_runs;
+    uint32_t zpass_next = 0; // slot
 };
 
 struct Target {
@@ -64,7 +81,8 @@ void bypass_regs(const R300Dev* d, Regs& r);
 bool program_regs(R300Dev* d, const us::Program& p, Regs& r);
 // Blending, masks, depth, stencil and with st.ff the alpha test
 void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r);
-void send_state(R300Dev* d, const Regs& to);
+// count: the draw adds its samples to the open query (State::count_samples)
+void send_state(R300Dev* d, const Regs& to, bool count = false);
 void hyperz_begin(R300Dev* d, const pipe::Surface& zs);
 void hyperz_regs(const R300Dev* d, const pipe::Surface& zs, Regs& r);
 void hiz_draw(R300Dev* d, const pipe::State& st, Regs& r);
