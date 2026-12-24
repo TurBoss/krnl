@@ -246,7 +246,7 @@ void fixed_program(const FixedIn& in, Program& p) {
         if (static_cast<PipeEnvOp>(e.op_rgb) == PipeEnvOp::kDot3Rgba) { // the alpha of the dot product
             Half h;
             h.op = kDp, h.a = h.b = h.c = inl(kZero), h.dst = static_cast<uint8_t>(result), h.clamp = true;
-            h.omod = static_cast<uint8_t>(e.shift_rgb < 3u ? e.shift_rgb : 0u);
+            h.omod = static_cast<uint8_t>(e.shift_a < 3u ? e.shift_a : 0u);
             alpha.add(h), start = rgb.n - 1u;
         } else {
             unit.half(true, result, alpha);
