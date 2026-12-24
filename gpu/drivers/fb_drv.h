@@ -508,6 +508,7 @@ FbDev* probe_valkyrie_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_next_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_x68k_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_samsung_magic2_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_sony_rsx(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sgi_vpro(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sgi_impact(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sgi_crime(abi::IoRing& ring, const abi::PlatformDevInfo& dev);

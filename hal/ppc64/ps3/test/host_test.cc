@@ -13,6 +13,7 @@
 #include "../repository.h"
 #include "../sysmgr.h"
 #include "hw/ps3av.h"
+#include "drivers/sony-rsx/modes.h"
 #include "../../../common/cmdline.h"
 #include "../../../common/fb_text.h"
 
@@ -329,6 +330,39 @@ void test_dirty() {
     expect("next row", t.take_dirty(top, bottom) && top == 16 && bottom == 32, 1);
 }
 
+// The RSX driver's mode choice by size and its DRM list
+void test_rsx_modes() {
+    namespace rsx = fb::rsx;
+    expect("keep current 1080i", rsx::pick(1920, 1080, 4), 4);
+    expect("720p in 60 Hz", rsx::pick(1280, 720, 4), 3);
+    expect("720p in 50 Hz", rsx::pick(1280, 720, 9), 8);
+    expect("1080 progressive", rsx::pick(1920, 1080, 3), 5);
+    expect("480 progressive", rsx::pick(720, 480, 3), 2);
+    expect("576 from 60 Hz", rsx::pick(720, 576, 3), 7);
+    expect("1360x768 refused", rsx::pick(1360, 768, 3), 0);
+    expect("1360x768 current", rsx::pick(1360, 768, 17), 17);
+    expect("no size", rsx::pick(800, 600, 3), 0);
+
+    std::vector<abi::DrmModeInfo> list;
+    rsx::modes(5, 256u << 20, [&](const abi::DrmModeInfo& m) { list.push_back(m); });
+    expect("list size", list.size(), 9); // 720x480@60, 1280x720@60, 1920x1080@60, 720x576@50, 1280x720@50, 1920x1080@50, WXGA, SXGA, WUXGA
+    uint32_t current = 0;
+    for (const auto& m : list)
+        if (m.flags & abi::kDrmModeFlagCurrent) {
+            ++current;
+            expect("current 1080p60", m.width == 1920 && m.height == 1080 && m.refresh_hz == 60 && m.clock_khz == 148346, 1);
+            expect("1080p60 htotal", m.htotal, 2200);
+            expect("1080p60 vtotal", m.vtotal, 1125);
+        }
+    expect("one current", current, 1);
+    list.clear();
+    rsx::modes(1, 256u << 20, [&](const abi::DrmModeInfo& m) { list.push_back(m); });
+    expect("480i current listed instead of 480p", list.size() == 9 && (list[0].flags & abi::kDrmModeFlagCurrent) && list[0].clock_khz == 13500, 1);
+    list.clear();
+    rsx::modes(5, 4u << 20, [&](const abi::DrmModeInfo& m) { list.push_back(m); });
+    expect("small memory", list.size(), 5); // 480p, 720p60, 576p, 720p50, WXGA
+}
+
 int main() {
     test_repository();
     test_packets();
@@ -337,6 +371,7 @@ int main() {
     test_sysmgr();
     test_cmdline();
     test_dirty();
+    test_rsx_modes();
     test_display_filter();
     std::printf("%s: %d checks, %d failed\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);
     return g_failed ? 1 : 0;

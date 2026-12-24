@@ -2987,6 +2987,7 @@ FB_PLATFORM_arm := bcm-vc4 nvidia-tegra vivante-gc
 FB_PLATFORM_aarch64 := apple-dcp apple-agx bcm-vc4 bcm-v3d sunxi-de2 rk-vop mali-400 mali-bifrost mali-valhall qcom-adreno vivante-gc
 FB_PLATFORM_riscv64 := sunxi-de2 pvr-rogue
 FB_PLATFORM_ppc := nubus-fb
+FB_PLATFORM_ppc64 := sony-rsx
 FB_PLATFORM_sparc64 := sun-ffb
 FB_PLATFORM_m68k := next-fb x68k-fb
 FB_PLATFORM_mips64 := sgi-vpro sgi-impact sgi-crime
@@ -3030,6 +3031,8 @@ FB_PROBE_sgi-impact := X(kPlatformSgiImpact,probe_sgi_impact)
 FB_OBJS_sgi-crime := $(USER_DIR)/fb_sgi_crime.o $(patsubst %,$(USER_DIR)/fb_sgi_crime_crime_%.o,display 2d)
 FB_PROBE_sgi-crime := X(kPlatformSgiCrime,probe_sgi_crime)
 FB_OBJS_samsung-magic2-fb := $(USER_DIR)/fb_samsung_magic2_fb.o
+FB_OBJS_sony-rsx := $(USER_DIR)/fb_sony_rsx.o
+FB_PROBE_sony-rsx := X(kPlatformSonyRsx,probe_sony_rsx)
 FB_PROBE_samsung-magic2-fb := X(kPlatformMagicst2Fb,probe_samsung_magic2_fb)
 FB_OBJS_vivante-gc := $(VIVANTE_GC_OBJS)
 FB_RENDER_vivante-gc := X(attach_vivante_gc,kOnPlatformFb|kOnBootFb)
@@ -3350,6 +3353,10 @@ $(USER_DIR)/fb_x68k_fb.o: gpu/drivers/x68k-fb/driver.cc $(FB_DRV_H) user/common/
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_samsung_magic2_fb.o: gpu/drivers/samsung-magic2-fb/driver.cc $(FB_DRV_H) user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_sony_rsx.o: gpu/drivers/sony-rsx/driver.cc gpu/drivers/sony-rsx/modes.h include/hw/ps3av.h $(FB_DRV_H) user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
