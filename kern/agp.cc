@@ -15,6 +15,9 @@ namespace kern::agp {
 #if defined(__i386__) || defined(__x86_64__)
 extern const Family kIntel, kSis, kVia, kAmd64;
 #endif
+#if defined(__powerpc__)
+extern const Family kUniNorth;
+#endif
 #if defined(__i386__)
 extern const Family kAli, kAmdK7, kAti, kEfficeon, kNvidia, kServerWorks;
 #endif
@@ -24,6 +27,9 @@ namespace {
 constexpr const Family* kFamilies[] = {
 #if defined(__i386__) || defined(__x86_64__)
     &kIntel, &kSis, &kVia, &kAmd64,
+#endif
+#if defined(__powerpc__)
+    &kUniNorth,
 #endif
 #if defined(__i386__)
     &kAli, &kAmdK7, &kAti, &kEfficeon, &kNvidia, &kServerWorks,

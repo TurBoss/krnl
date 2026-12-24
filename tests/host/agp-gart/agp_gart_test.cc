@@ -15,7 +15,7 @@
 #include "hal/common/x86_cache.h"
 
 namespace kern::agp {
-extern const Family kIntel, kAli, kAmdK7, kSis, kVia, kAti, kEfficeon, kNvidia, kServerWorks, kAmd64;
+extern const Family kIntel, kAli, kAmdK7, kSis, kVia, kAti, kEfficeon, kNvidia, kServerWorks, kAmd64, kUniNorth;
 }
 
 using namespace kern::agp;
@@ -60,6 +60,7 @@ struct Model {
     std::vector<std::map<uint32_t, uint64_t>> msr; // per CPU
     int fail_cpu = -1;                              // this CPU refuses writes of fail_msr
     uint32_t fail_msr = 0;
+    std::map<std::string, uint32_t> revs; // device-rev by device tree node name
 
     uint32_t& at(Bdf d, uint16_t reg) { return cfg[key(d)][reg / 4u & 63u]; }
     void store(Bdf d, uint16_t reg, uint32_t v) {
@@ -118,8 +119,13 @@ bool m_msr(uint32_t cpu, uint32_t msr, uint64_t* v, bool write) {
 void* m_alloc(size_t bytes) { return std::calloc(1, bytes); }
 void m_release(void* p, size_t) { std::free(p); }
 
+uint32_t m_platform_rev(const char* node) {
+    const auto it = g->revs.find(node);
+    return it == g->revs.end() ? ~0u : it->second;
+}
+
 constexpr Hw kHw{m_read, m_write, m_write16, m_write8, m_present, m_mmio_read, m_mmio_write, m_map, m_unmap, m_delay,
-                 m_cpu_count, m_msr, m_alloc, m_release, nullptr};
+                 m_cpu_count, m_msr, m_alloc, m_release, m_platform_rev};
 
 constexpr Bdf kHost{0, 0, 0};
 constexpr uint64_t kTable = 0x01230000u, kScratch = 0x00777000u, kSyncPage = 0x5000u, kBoundPage = 0x7654000u;
@@ -503,12 +509,38 @@ std::vector<Case> cases() {
         k.pte = 0x7654003u;
         v.push_back(k);
     }
+    // UniNorth/U3: a table at bus address 0 the CPU does not see, flushes with the 2x reset up to revision 3.0, the
+    // bridge's command between two of them
+    auto uni = [&](const char* name, uint16_t device, const char* node, uint32_t rev, uint32_t ctl, bool reset) {
+        Case k = base(name, find(kUniNorth, device), 0, 256);
+        k.fill = nullptr;
+        k.setup = [node, rev](Model& m) { m.at(kHost, 0xa0) = 0x00200002u, m.revs[node] = rev; };
+        const bool u3 = ctl & 0x80000u;
+        k.table_reach = u3 ? 1ull << 36 : 1ull << 32;
+        std::vector<W> fr{{'c', 0x94, 4, ctl | 1u}, {'c', 0x94, 4, ctl}};
+        if (reset) fr.insert(fr.end(), {{'c', 0x94, 4, ctl | 0x10000u}, {'c', 0x94, 4, ctl}});
+        k.enable = {{'c', 0x8c, 4, kTable | 64u}, {'c', 0x90, 4, 0}};
+        if (u3) k.enable.push_back({'c', 0xa4, 4, kScratch >> 12});
+        k.enable.insert(k.enable.end(), fr.begin(), fr.end());
+        k.flush = {{'c', 0x94, 4, ctl | 1u}, {'c', 0x94, 4, ctl}};
+        k.disable = {{'c', 0x94, 4, ctl | 1u}, {'c', 0x94, 4, 0}};
+        if (reset) k.disable.insert(k.disable.end(), {{'c', 0x94, 4, 0x10000u}, {'c', 0x94, 4, 0}});
+        k.errata = kErrFastWrite;
+        k.pte = u3 ? 0x80007654u : 0x7654001u;
+        k.command = fr;
+        k.command.insert(k.command.end(), {{'c', 0xa8, 4, kCmd}, {'c', 0x68, 4, kCmd}});
+        k.command.insert(k.command.end(), fr.begin(), fr.end());
+        v.push_back(k);
+    };
+    uni("uninorth 2", 0x0034, "uni-n", 0x24, 0x100, true);
+    uni("u3", 0x004b, "u3", 0x70, 0x80100, true); // device-rev 0x70: revision 0x30
+    uni("u3h", 0x0059, "u3", 0x35, 0x80100, false);
     return v;
 }
 
 // Every entry of every family has a case of its ops and parameters, and each case fails with all the others
 void entries() {
-    const Family* fams[] = {&kIntel, &kAli, &kAmdK7, &kSis, &kVia, &kAmd64, &kAti, &kEfficeon, &kNvidia, &kServerWorks};
+    const Family* fams[] = {&kIntel, &kAli, &kAmdK7, &kSis, &kVia, &kAmd64, &kUniNorth, &kAti, &kEfficeon, &kNvidia, &kServerWorks};
     const std::vector<Case> all = cases();
     for (const Case& k : all) check(k.row && run(k, *k.row, true), std::string(k.name) + " on its own entry");
     for (const Family* f : fams)
@@ -772,6 +804,30 @@ void k8() {
     check(nf.ops->probe(c) == abi::kErrNoEnt, "amd64: nForce3 without a size for the aperture");
 }
 
+// UniNorth commands: no 4x on revision 0x21, request depth 7 on U3 1.0-2.3; revision 0 without a device tree
+void uninorth() {
+    auto cmd = [](uint16_t device, const char* node, uint32_t rev, uint32_t hdr, uint32_t* got_rev) {
+        Model m;
+        g = &m;
+        m.at(kHost, 0xa0) = hdr;
+        if (node) m.revs[node] = rev;
+        const Chipset& row = *find(kUniNorth, device);
+        Ctx c;
+        c.hw = &kHw, c.row = &row, c.ops = row.ops, c.dev = kHost, c.agp = kHost, c.cap = 0xa0;
+        check(row.ops->probe(c) == 0, "uninorth: probe");
+        *got_rev = *reinterpret_cast<const uint32_t*>(&c.st);
+        return command(c, 0x1f000207u, 0x1f000207u, 0);
+    };
+    uint32_t rev = 0;
+    check((cmd(0x0034, "uni-n", 0x21, 0x00200002u, &rev) & 7u) == 2u, "uninorth: no 4x on revision 0x21");
+    check((cmd(0x0034, "uni-n", 0x24, 0x00200002u, &rev) & 7u) == 4u, "uninorth: 4x on revision 0x24");
+    check(cmd(0x004b, "u3", 0x31, 0x00300002u, &rev) >> kRqShift == 7u, "uninorth: request depth 7 on U3 2.1");
+    check(cmd(0x0059, "u3", 0x35, 0x00300002u, &rev) >> kRqShift == 0x1fu, "uninorth: request depth kept on U3H");
+    check((cmd(0x0034, nullptr, 0, 0x00200002u, &rev) & 7u) == 2u && rev == 0, "uninorth: unknown revision: 0, no 4x");
+    cmd(0x0034, "u3", 0x35, 0x00200002u, &rev);
+    check(rev == 0, "uninorth: the revision of the uni-n node, not the u3's");
+}
+
 // Revoke on a chipset that keeps translating: before its tables are kept, every entry at the scratch page and flushed,
 // then every reference dropped; the directory still lists only leaves of scratch entries
 void sealed_tables() {
@@ -852,6 +908,7 @@ int main() {
     nforce_iorr();
     sealed_tables();
     k8();
+    uninorth();
     aperture();
     cache();
     std::printf("%s: %d checks, %d failed\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);
