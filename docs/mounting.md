@@ -114,8 +114,7 @@ new data is not compressed. A volume is mounted read only, with the reason in th
 
 - a log tree that cannot be replayed,
 - a feature newer than `no-holes`, `free-space-tree` and `block-group-tree`, or a free space tree that is marked as not valid,
-- an extent tree without the blocks of the trees. Versions until 2026-12-23 left it so after any change: copy the files from such a volume
-  and make a new one.
+- an extent tree without the blocks of the trees. Versions until 2026-12-23 left it so after any change: `fsck.btrfs -y` makes it again.
 
 Operations are collected in a transaction, which is committed 5 s after its first change at the latest, as the journal of ext4. `sync`, `fsync`,
 `umount`, `poweroff` and `reboot` commit at once, and so does a volume that runs out of space, as freed blocks can only be used after a commit.
@@ -142,9 +141,19 @@ that by the generation in their tree, and `btrfs quota rescan` counts them again
 If Linux crashed after an `fsync`, the changes since the last commit are in the log tree. A mount with `rw` replays it in one transaction. A mount
 that is read only leaves it alone, and shows the files as of the last commit.
 
+`mkfs.btrfs /dev/blk0p2` makes a volume on one device: `-L` sets the label, `-m` and `-d` take `single` or `dup` for metadata and data, `-n` and
+`-s` the size of nodes and sectors, `-c` `crc32c` or `xxhash`, `-O ^free-space-tree` and `-O ^block-group-tree` leave these out. `-b` gives the
+size of a device that does not tell it, as those in `/dev/mapper`. `-f` is needed where there is a file system.
+
+`fsck.btrfs /dev/blk0p2` checks a volume that is not mounted, with `-d` also the data against its checksums. `-y` repairs what follows from the
+other contents: damaged superblocks and nodes from their other copy, the extent, free space and block group trees from all other trees, and
+inodes, names, link counts and sizes from each other. Files without a name get into `lost+found`. Nodes without a good copy are reported, and
+then only the superblocks and nodes with a good copy are written. When the space trees are made again, a log tree is replayed as well.
+
 `scripts/test-btrfs.sh` changes volumes of several formats at random, with snapshots and with power cuts that lose any of the blocks written
 since the last flush, for `btrfs check` and `btrfs restore` to judge. `scripts/test-btrfs-log.py` lets Linux crash while it changes files, and
-compares what its replay of the log makes of them with that of the service.
+compares what its replay of the log makes of them with that of the service and of `fsck.btrfs`. `scripts/test-btrfs-tools.sh` makes volumes with
+`mkfs.btrfs`, damages volumes at random, and has `btrfs check` judge the repair.
 
 ## FAT12, FAT16 and FAT32
 
@@ -164,6 +173,16 @@ root is taken as FAT32 with any count, as nothing else can read it.
 - The service neither reads nor writes the flags for a clean shutdown (in FAT[1] of FAT16 and FAT32, FAT12 has none; and the state
   byte of the boot sector): a volume that was not unmounted elsewhere is mounted without a check, and a volume that krnl did not unmount
   is not marked. `sync` and `umount` store all changes.
+
+`mkfs.fat /dev/blk1p1` makes a volume, of the type that is usual for the size: `-F` sets 12, 16 or 32, `-s` the sectors of a cluster, `-n` the
+label, `-i` the volume ID, `-f`, `-r` and `-R` the FATs, root entries and reserved sectors. A size can follow the device, in KiB or with a suffix.
+`-I` is needed where there is a file system. `fsck.fat /dev/blk1p1` checks a volume that is not mounted: boot sector, FATs, chains, directories
+and long names. `-y` repairs it, and with `-f` lost clusters become files `FSCKnnnn.REC` instead of free space.
+
+Both `fsck` programs only check without an option, and end with 0 for a clean volume, 1 for a repaired one, 4 for a damaged one and 8 if they
+cannot run. They and the `mkfs` programs refuse a mounted volume. They share the format with the services by `include/fs/fat.h` and
+`include/fs/btrfs.h`; those for btrfs also use the trees and transactions of `btrfs-srv`. `scripts/test-volume-tools.py` runs them in a QEMU
+guest, `scripts/test-fat-tools.sh` damages FAT volumes at random and has dosfstools and mtools judge the repair.
 
 `scripts/test-fat.py` changes volumes of `mkfs.fat` and `mkfs.exfat` in a QEMU guest (1.44 MB and 720 KB disks, one FAT, a root of 16
 entries, bad clusters, FAT16, FAT32, exFAT) and checks them with `fsck.fat`, `fsck.exfat` and mtools on the host. One of the FAT12

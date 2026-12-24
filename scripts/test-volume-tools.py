@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+"""mkfs.fat, mkfs.btrfs, mkfs.ext2, fsck.fat and fsck.btrfs in an x86_64 guest: make volumes, use them, check them, and repair damaged ones.
+fsck.fat, btrfs check, e2fsck and Linux judge on the host.
+
+Needs make ARCH=x86_64 INTERACTIVE=1 with the programs in TOOLS and those named below, dosfstools, btrfs-progs, mtools, e2fsprogs, a C++ compiler with
+ASan, a static C library and the kernel of the host with its modules. The damage is that of test-fat-tools.sh and test-btrfs-tools.sh."""
+
+import importlib
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+
+import sys
+sys.path.insert(0, "scripts")
+fat = importlib.import_module("test-fat")
+links = importlib.import_module("test-readonly-links")
+
+TOOLS = ("cat", "cp", "sync", "cmp", "ls", "mkdir", "rm", "seq", "mkfs.ext2", "mkfs.fat", "mkfs.btrfs", "fsck.fat", "fsck.btrfs", "btrfs")
+FLAGS = "-std=c++20 -O1 -fsanitize=address,undefined -I. -Ifs/btrfs-srv -Iinclude -Iuser".split()
+MIB = 1 << 20
+
+
+class Disk:
+    floppy = False
+
+    def __init__(self, directory, name, size, parted=False):
+        self.name, self.image, self.start = name, directory / f"{name}.img", 0
+        with open(self.image, "wb") as f:
+            f.truncate(size * MIB)
+            if parted:
+                self.start = 2048
+                f.seek(446)
+                f.write(struct.pack("<8B2I", 0, 0, 0, 0, 0x0C, 0, 0, 0, 2048, size * MIB // 512 - 2048) + bytes(48) + b"\x55\xaa")
+
+    def plain(self):
+        """The file system without the partition table"""
+        if not self.start:
+            return self.image
+        out = self.image.with_suffix(".part")
+        fat.host("dd", f"if={self.image}", f"of={out}", "bs=1M", "skip=1", "conv=sparse", "status=none")
+        return out
+
+
+def judge(*args):
+    r = subprocess.run([str(a) for a in args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if r.returncode:
+        raise RuntimeError(f"{' '.join(map(str, args))}: {r.stdout.decode(errors='replace')}")
+
+
+def damaged(directory, tools):
+    """Volumes with files, damaged in ways that a repair can solve"""
+    files = directory / "files"
+    (files / "below").mkdir(parents=True)
+    for i in range(30):
+        (files / f"f{i}").write_text("x" * i * 997)
+        (files / "below" / f"a longer name {i}").write_text("y" * i * 499)
+    disks = []
+    for name, seed in ("fat-a", 3), ("fat-b", 8):
+        d = Disk(directory, name, 40)
+        fat.host("mkfs.fat", "-F", 32, "-s", 1, d.image)
+        fat.host("mcopy", "-s", "-i", d.image, *files.iterdir(), "::/")
+        fat.host(tools["fat"], "damage", d.image, seed)
+        d.check = "fsck.fat"
+        disks.append(d)
+    for name, kind, seed in ("btrfs-space", "space", 5), ("btrfs-files", "files", 6):
+        d = Disk(directory, name, 160)
+        fat.host("mkfs.btrfs", "-q", "-r", files, d.image)
+        fat.host(tools["btrfs"], "damage", d.image, seed, kind)
+        d.check = "fsck.btrfs"
+        disks.append(d)
+    for d in disks:
+        if subprocess.run([tools[d.check[5:]], "check", d.image], stdout=subprocess.DEVNULL).returncode != 4:
+            raise RuntimeError(f"{d.name}: not damaged")
+    return disks
+
+
+def make_and_use(guest, disk, device, mkfs, force, fsck):
+    at = f"/{disk.name}"
+    guest.run(f"{mkfs} {device}", timeout=60)
+    guest.run(f"{mkfs} {device}", f"use {force} to overwrite", status=1)
+    guest.run(f"{mkfs} {force} {device}", timeout=60)
+    guest.run(f"(echo mount {device} {at} rw > /proc/svc)")
+    guest.run(f"cp /ext2/new {at}/new.bin") # waits for the server to have the device
+    guest.run(f"{mkfs} {force} {device}", "in use", status=1)
+    guest.run(f"mkdir {at}/d")
+    guest.run(f"for i in {' '.join(map(str, range(30)))}; do echo $i > '{at}/d/Entry number '$i || break; done")
+    if fsck == "fsck.btrfs":
+        guest.run(f"btrfs subvolume snapshot {at} {at}/snap")
+        guest.run(f"rm {at}/new.bin")
+        guest.run(f"cp /ext2/new {at}/new.bin")
+    if fsck:
+        guest.run(f"{fsck} {device}", "in use", status=1)
+    guest.run(f"(echo umount {at} > /proc/svc)")
+    if fsck:
+        guest.run(f"{fsck} {device}")
+    if fsck == "fsck.btrfs":
+        guest.run(f"{fsck} -d {device}", "2 subvolumes")
+    guest.run(f"(echo mount {device} {at} > /proc/svc)")
+    guest.run(f"cmp /ext2/new {at}/new.bin")
+    guest.run(f"cat '{at}/d/Entry number 29'", "29")
+    guest.run(f"(echo umount {at} > /proc/svc)")
+    fat.passed(f"{disk.name}: {mkfs}, used{', ' + fsck if fsck else ''}")
+
+
+def main(directory):
+    tools = {kind: directory / f"{kind}-tools" for kind in ("fat", "btrfs")}
+    builds = [subprocess.Popen(["c++", *FLAGS, f"tests/{kind}_tools.cc", "-o", tool]) for kind, tool in tools.items()]
+    if any([b.wait() for b in builds]):
+        raise RuntimeError("cannot build the tools for the host")
+    root, system = directory / "root", directory / "system.img"
+    (root / "bin").mkdir(parents=True)
+    for tool in TOOLS:
+        shutil.copy(f"build/x86_64/user/ext2_{tool}.elf", root / "bin" / tool)
+    (root / "new").write_bytes(os.urandom(700077))
+    fat.host("mke2fs", "-q", "-t", "ext2", "-F", "-d", root, system, "64M")
+    new = [Disk(directory, "part", 100, parted=True), Disk(directory, "small", 8), Disk(directory, "btrfs", 300), Disk(directory, "second", 40)]
+    broken = damaged(directory, tools)
+
+    for disks in new, broken:
+        guest = fat.Guest(system, disks)
+        try:
+            if disks is new:
+                make_and_use(guest, new[0], new[0].device + "p1", "mkfs.fat -F 32 -n KRNL", "-I", "fsck.fat")
+                make_and_use(guest, new[1], new[1].device, "mkfs.fat", "-I", "fsck.fat")
+                make_and_use(guest, new[2], new[2].device, "mkfs.btrfs -L krnl", "-f", "fsck.btrfs")
+                make_and_use(guest, new[3], new[3].device, "mkfs.ext2 -L krnl", "-F", None)
+                guest.run(f"mkfs.fat -F 12 {new[2].device}", "a btrfs file system", status=1)
+                guest.run(f"fsck.fat {new[2].device}", "no FAT", status=1)
+                guest.run(f"fsck.btrfs {new[1].device}", "no btrfs", status=1)
+                continue
+            for d in broken:
+                guest.run(f"{d.check} {d.device}", status=1)
+                guest.run(f"{d.check} -y {d.device}; test $? -eq 1")
+                guest.run(f"{d.check} {d.device}")
+                fat.passed(f"{d.name}: damage found and repaired")
+        finally:
+            guest.run("sync")
+            guest.stop()
+
+    part = new[0].plain()
+    if struct.unpack_from("<I", part.read_bytes(), 28)[0] != new[0].start:
+        raise RuntimeError("the FAT volume does not know where its partition starts")
+    for image in part, new[1].image, broken[0].image, broken[1].image:
+        judge("fsck.fat", "-n", image)
+    if "KRNL" not in fat.host("mlabel", "-s", "-i", part, "::"):
+        raise RuntimeError("no label")
+    judge("e2fsck", "-fn", new[3].image)
+    btrfs = [new[2], *broken[2:]]
+    for d in btrfs:
+        judge("btrfs", "check", "--check-data-csum", d.image)
+    fat.passed("fsck.fat, btrfs check and e2fsck find no damage")
+    links.fill_with_linux(directory, [("btrfs", d.image) for d in btrfs])
+    for d in btrfs:
+        judge("btrfs", "check", d.image)
+        judge(tools["btrfs"], "data", d.image)
+    fat.passed("Linux writes on the btrfs volumes, and fsck.btrfs agrees with what it wrote")
+
+
+if __name__ == "__main__":
+    os.makedirs("build", exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="volumes-", dir="build") as work:
+        main(Path(work).resolve())

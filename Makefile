@@ -716,7 +716,7 @@ TEST_IMAGE ?= 1
 else
 TEST_IMAGE ?= 0
 endif
-EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg env fetch httpd fw ifconfig wg luks tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 btrfs swapon swapoff
+EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg env fetch httpd fw ifconfig wg luks tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 mkfs.fat mkfs.btrfs fsck.fat fsck.btrfs btrfs swapon swapoff
 
 ifeq ($(TEST_IMAGE),1)
 TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS)
@@ -2331,7 +2331,12 @@ $(USER_DIR)/ext2_cpupower.elf: user/ext2bin/cpupower.cc $(ACPI_HDRS) $(USER_DIR)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $(USER_DIR)/ext2_cpupower.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_cpupower.o $(USER_DIR)/power_cpu_perf.o $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/ext2_mkfs.ext2.elf: user/common/disk_size.h user/common/parse_num.h user/common/vec.h user/ext2bin/mkfs_ext2.h include/fs/ext2.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+VOLUME_TOOLS := $(patsubst %,$(USER_DIR)/ext2_%.elf,mkfs.ext2 mkfs.fat mkfs.btrfs fsck.fat fsck.btrfs)
+$(VOLUME_TOOLS): user/common/block_dev.h user/common/volume_io.h user/common/disk_size.h user/common/parse_num.h user/common/vec.h user/common/sort.h include/fs/btrfs.h include/fs/ext2.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h
+$(USER_DIR)/ext2_mkfs.fat.elf $(USER_DIR)/ext2_fsck.fat.elf: user/ext2bin/mkfs_fat.h user/ext2bin/fsck_fat.h include/fs/fat.h
+$(USER_DIR)/ext2_mkfs.btrfs.elf $(USER_DIR)/ext2_fsck.btrfs.elf: user/ext2bin/mkfs_btrfs.h user/ext2bin/fsck_btrfs.h $(wildcard fs/btrfs-srv/*.h) user/common/crc32c.h user/common/decompress.h user/common/lru_cache.h user/common/mem.h
+$(USER_DIR)/ext2_mkfs.btrfs.elf $(USER_DIR)/ext2_fsck.btrfs.elf: private USER_CXXFLAGS += -I.
 
 $(USER_DIR)/ext2_tcpdump.elf $(USER_DIR)/ext2_fw.elf: user/common/ring_client.h $(ABI_HDRS)
 $(USER_DIR)/ext2_df.elf: user/common/fs_space.h $(ABI_HDRS)
@@ -2378,7 +2383,7 @@ $(SYSINFO_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_sysinfo.elf
 	cp $< $@
 
 # These have the heap of libusr besides libc.
-$(USER_DIR)/ext2_login.elf $(USER_DIR)/ext2_chown.elf $(USER_DIR)/ext2_sysinfo.elf $(USER_DIR)/ext2_mkfs.ext2.elf: $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/ext2_login.elf $(USER_DIR)/ext2_chown.elf $(USER_DIR)/ext2_sysinfo.elf $(VOLUME_TOOLS): $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_$*.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_$*.o $(LIBC_LIB) $(USER_LIB)

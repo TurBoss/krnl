@@ -19,12 +19,30 @@ from pathlib import Path
 users = importlib.import_module("test-users")
 links = importlib.import_module("test-readonly-links")
 FORMATS = [[], ["-n", "4096"], ["-O", "^no-holes"], ["-O", "^free-space-tree,^block-group-tree"], ["-M"], ["--csum", "xxhash"]]
-FLAGS = "-std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -Ifs/btrfs-srv -Iinclude -Iuser".split()
+FLAGS = "-std=c++20 -g -O2 -Wall -Wextra -fsanitize=address,undefined -I. -Ifs/btrfs-srv -Iinclude -Iuser".split()
 
 
 def dumps(work, images):
     out = links.fill_with_linux(work, [("btrfs", i) for i in images], "dump")
     return [re.findall(rf"^dump /dev/vd{chr(ord('a') + i)}: (.+)$", out.replace("\r", ""), re.M) for i in range(len(images))]
+
+
+def check_and_repair(work, image, copy, seed):
+    """fsck.btrfs accepts what Linux left, and replays the log when it makes damaged trees again. Returns what is wrong."""
+    run = lambda *args: subprocess.run([str(a) for a in args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    first = run(work / "tools", "check", image)
+    if first.returncode:
+        return first.stdout[-1500:]
+    shutil.copy(image, copy)
+    run(work / "tools", "damage", copy, seed, "space")
+    done = run(work / "tools", "repair", copy)
+    if done.returncode not in (0, 1):
+        return done.stdout[-1500:]
+    for args in (work / "tools", "check", copy), (users.tool("btrfs"), "check", copy):
+        after = run(*args)
+        if after.returncode:
+            return (done.stdout + after.stdout)[-2500:]
+    return None
 
 
 def compare(work, action, seed, count, formats):
@@ -35,7 +53,7 @@ def compare(work, action, seed, count, formats):
         os.truncate(image, 160 << 20)
         subprocess.run([users.tool("mkfs.btrfs"), "-q", *formats[i % len(formats)], image], check=True, capture_output=True)
     links.fill_with_linux(work, [("btrfs", i) for i in images], action, seed)
-    copies = [i.with_suffix(".ours") for i in images]
+    copies, repaired = [i.with_suffix(".ours") for i in images], [i.with_suffix(".repaired") for i in images]
     found = files = 0
     for image, copy in zip(images, copies):
         shutil.copy(image, copy)
@@ -51,14 +69,21 @@ def compare(work, action, seed, count, formats):
     with ThreadPoolExecutor(4) as pool:
         runs = list(pool.map(lambda c: subprocess.run([work / "fuzz", c], capture_output=True, text=True, env=env), copies))
         good = [i for i, r in enumerate(runs) if r.returncode == 0]
+        mended = list(pool.map(lambda i: check_and_repair(work, images[i], repaired[i], seed + i), good))
         for i in sorted(set(range(count)) - set(good)):
             print(f"FAIL: {action} {i} ({' '.join(formats[i % len(formats)])}): {(runs[i].stdout + runs[i].stderr)[-1500:]}")
             check = Path(f"{copies[i]}.log")
             print(check.read_text()[:1500] if check.exists() else "")
-        a, b = pool.submit(dumps, work, [images[i] for i in good]), pool.submit(dumps, work, [copies[i] for i in good])
+        for i, trouble in zip(list(good), mended):
+            if trouble:
+                print(f"FAIL: fsck.btrfs, {action} {i} ({' '.join(formats[i % len(formats)])}): {trouble}")
+                good.remove(i)
+        a, b, c = [pool.submit(dumps, work, [kind[i] for i in good]) for kind in (images, copies, repaired)]
         failed = count - len(good)
-        for i, linux, ours in zip(good, a.result(), b.result()):
+        for i, linux, ours, after in zip(good, a.result(), b.result(), c.result()):
             files += len(linux)
+            if linux != after:
+                ours = after
             if linux == ours and linux:
                 continue
             failed += 1
@@ -74,7 +99,7 @@ def main():
     os.makedirs("build", exist_ok=True)
     with tempfile.TemporaryDirectory(dir="build", delete=not os.environ.get("KEEP")) as tmp, ThreadPoolExecutor(2) as pool:
         work = Path(tmp).resolve()
-        subprocess.run(["c++", *FLAGS, "tests/btrfs_fuzz.cc", "-o", work / "fuzz"], check=True)
+        list(pool.map(lambda name: subprocess.run(["c++", *FLAGS, f"tests/btrfs_{name}.cc", "-o", work / name], check=True), ("fuzz", "tools")))
         logs = pool.submit(compare, work, "fsync", seed, count, FORMATS)
         drops = pool.submit(compare, work, "drop", seed, 6, FORMATS[1:2])
         (failed, found, files), (drop_failed, drop_found, _) = logs.result(), drops.result()
