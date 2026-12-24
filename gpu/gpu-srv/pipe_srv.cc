@@ -540,6 +540,7 @@ bool surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uin
     }
     if (view != PipeFmt::kNone) {
         if (!pipe::fmt_view_ok(s.fmt, view)) return false;
+        if (view != s.fmt) s.storage_fmt = s.fmt;
         s.fmt = view;
     }
     return (pipe::fmt_info(s.fmt).kind == pipe::kDepth) == depth;
@@ -649,6 +650,7 @@ int32_t resolve_images(fb::FbDev* dev, FileId file, const shader::Module& m, con
         const pipe::Mem mem = im.tex.mem;
         im.tex = v.tex;
         im.tex.mem = mem, im.tex.fmt = f, im.level = b.level;
+        if (f != v.tex.fmt) im.tex.storage_fmt = v.tex.fmt;
         im.slice = slice;
         if (!is3d || slice) im.tex.first_layer = first, im.tex.layers = n;
     }
@@ -729,7 +731,7 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t s, c
         if (!caps_texture(dev, stencil ? PipeFmt::kS8Uint : b.fmt != PipeFmt::kNone ? b.fmt : v.tex.fmt, &pc)) return abi::kErrNotImpl;
         tb.tex = v.tex;
         tb.tex.mem = m;
-        if (b.fmt != PipeFmt::kNone && !stencil) tb.tex.fmt = b.fmt;
+        if (b.fmt != PipeFmt::kNone && !stencil && b.fmt != v.tex.fmt) tb.tex.storage_fmt = v.tex.fmt, tb.tex.fmt = b.fmt;
         tb.tex.stencil = stencil;
         tb.tex.target = vt, tb.tex.first_layer = first, tb.tex.layers = n;
         for (uint32_t k = 0; k < 4; ++k) tb.tex.swizzle[k] = b.swizzle[k];

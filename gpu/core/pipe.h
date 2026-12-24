@@ -98,6 +98,7 @@ struct Surface {
     uint32_t layers = 1;        // render targets: above 1, the geometry shader selects one from layer on
     uint64_t layer_stride = 0;  // linear: bytes from one of these to the next
     const DepthCodec* codec = nullptr; // software pipe: linear depth words of a driver's encoding
+    PipeFmt storage_fmt = PipeFmt::kNone; // fmt views the texture in another format: the format it was created with
     bool valid() const { return fmt != PipeFmt::kNone; }
 };
 // One sample of a linear surface as a surface of its own
@@ -125,6 +126,7 @@ struct Texture {
     // (0 = all), never for 3D.
     uint32_t first_layer = 0, layers = 0;
     uint32_t use = 0; // abi::kTexUse* of the storage as the client foresaw it: a layout hint (0: not known)
+    PipeFmt storage_fmt = PipeFmt::kNone; // fmt views the texture in another format: the format it was created with
 };
 
 inline uint32_t view_layers(const Texture& t) {
