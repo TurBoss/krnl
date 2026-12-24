@@ -35,7 +35,7 @@ struct R300Pipe {
     fallback::Output fallback;
     gpu::Vec<uint32_t> verts, line_ends; // window space vertices of a draw; the moved ends of a line
     // vertex shaders on the card: packets of the PVS code and constants, those the card has; indices of a draw
-    gpu::Vec<uint32_t> pvs_code, pvs_code_loaded, pvs_const, pvs_const_loaded, indices;
+    gpu::Vec<uint32_t> pvs_code, pvs_code_loaded, pvs_const, pvs_const_loaded, indices, tris;
     uint32_t attr_used = 0; // vectors of the constant attributes taken in the reserved VRAM
     uint32_t shader_ids = 0;
 };

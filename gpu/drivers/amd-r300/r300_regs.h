@@ -68,6 +68,11 @@ constexpr uintptr_t kRegGaPointSize = 0x421c, kRegGaUsVectorIndex = 0x4250, kReg
 constexpr uintptr_t kRegGaEnhance = 0x4274, kRegGaColorControl = 0x4278, kRegGaPolyMode = 0x4288, kRegGaRoundMode = 0x428c;
 constexpr uintptr_t kRegGaOffset = 0x4290, kRegSuTexWrap = 0x42a0, kRegSuPolyOffsetEnable = 0x42b4, kRegSuCullMode = 0x42b8;
 constexpr uintptr_t kRegSuDepthScale = 0x42c0, kRegSuDepthOffset = 0x42c4;
+constexpr uintptr_t kRegGaPointS0 = 0x4200, kRegGaPointMinmax = 0x4230, kRegGaLineCntl = 0x4234, kRegGaLineStippleConfig = 0x4238;
+constexpr uintptr_t kRegGaLineStippleValue = 0x4260, kRegSuPolyOffsetFrontScale = 0x42a4; // S0, T0, S1, T1; front, back scale and offset
+constexpr uint32_t kGaFlat = 1u | 1u << 2 | 1u << 4 | 1u << 6 | 1u << 8 | 1u << 10 | 1u << 12 | 1u << 14; // GA_COLOR_CONTROL
+constexpr uint32_t kGaProvokingShift = 16, kGaPolyDual = 1u, kGaLineEndSquare = 2u << 16;
+constexpr uint32_t kGbPointStuff = 1u << 0, kGbTexSourceShift = 16, kGbTexSt = 1u; // GB_ENABLE
 constexpr uintptr_t kRegScHyperzEn = 0x43a4, kRegScEdgeRule = 0x43a8, kRegScClip0A = 0x43b0, kRegScClip0B = 0x43b4;
 constexpr uintptr_t kRegScClipRule = 0x43d0, kRegScScissor0 = 0x43e0, kRegScScissor1 = 0x43e4, kRegScScreenDoor = 0x43e8;
 // GB_TILE_CONFIG; 1/16 subpixels (r3xx and r5xx: SUBPIXEL bit 16) are the software pipe's 1/256 exactly, where Linux

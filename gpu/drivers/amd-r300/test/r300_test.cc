@@ -281,12 +281,20 @@ struct ProgCase {
     bool edges = false; // a precision tie on a pixel moves an edge of the picture (see below)
     uint32_t rs = 0;    // rasterizer flags
     uint32_t draw = 0;  // kDrawIndexed: 16-bit indices with restarts; kDrawConstColor: a_col without an array
+    abi::PipePolyMode front = abi::PipePolyMode::kFill, back = abi::PipePolyMode::kFill;
+    abi::PipeCull cull = abi::PipeCull::kNone;
+    float line_width = 1.0f;
+    bool offset = false; // polygon offset; the depth is compared too
 };
 constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2;
 const char* const kProgVs =
     "#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1; uniform vec4 vk[2]; varying vec4 v0, v1;\n"
     "void main() { gl_Position = a_pos; gl_FrontColor = a_col; gl_TexCoord[0] = a_tc0; gl_TexCoord[1] = a_tc1;\n"
-    " v0 = a_tc0 * vk[0] + vk[1]; v1 = a_col.wzyx; gl_PointSize = 1.0 + 6.0 * abs(a_tc1.x); }\n";
+    " v0 = a_tc0 * vk[0] + vk[1]; v1 = a_col.wzyx; gl_PointSize = 1.0 + floor(abs(a_tc1.x) * 48.0) / 8.0; }\n";
+const char* const kTwoVs =
+    "#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1;\n"
+    "void main() { gl_Position = a_pos; gl_FrontColor = a_col; gl_BackColor = a_col.zxyw; gl_FrontSecondaryColor = a_tc0;\n"
+    " gl_BackSecondaryColor = a_tc0.wzyx; gl_TexCoord[0] = a_tc0; gl_PointSize = 3.0; }\n";
 const ProgCase kProgCases[] = {
     {"colour", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangles, 0},
     {"arith", kProgVs,
@@ -319,6 +327,29 @@ const ProgCase kProgCases[] = {
     {"fan indexed", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangleFan, 0, false, 0, kDrawIndexed},
     {"list indexed", kProgVs, "varying vec4 v0;\nvoid main() { gl_FragColor = clamp(v0 * 0.25 + 0.5, 0.0, 1.0); }", PipePrim::kTriangles, 0, false, 0, kDrawIndexed},
     {"const colour", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangles, 0, false, 0, kDrawConstColor},
+    {"line strip", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kLineStrip, 0},
+    {"loop indexed", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kLineLoop, 0, false, 0, kDrawIndexed},
+    {"wide lines", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kLines, 0, false, 0, 0,
+     abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 3.0f},
+    {"flat lines", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kLineStrip, 0, false, abi::kPipeRsFlatShade},
+    {"quads", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kQuads, 0, false, abi::kPipeRsFlatShade},
+    {"quad strip", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kQuadStrip, 0},
+    {"polygon", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kPolygon, 0, false, abi::kPipeRsFlatShade},
+    {"flat", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangleStrip, 0, false, abi::kPipeRsFlatShade},
+    {"two-sided", kTwoVs, "void main() { gl_FragColor = gl_Color * 0.75 + gl_SecondaryColor * 0.25; }", PipePrim::kTriangles, 0, false, abi::kPipeRsTwoSide},
+    {"two-sided primary", kTwoVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangleStrip, 0, false, abi::kPipeRsTwoSide},
+    {"fragcoord lines", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 16.0), gl_FragCoord.z, 1.0); }", PipePrim::kLines, 0},
+    {"back unused", kTwoVs, "void main() { gl_FragColor = gl_Color * 0.5 + gl_SecondaryColor * 0.25 + gl_TexCoord[0] * 0.125; }", PipePrim::kTriangles, 0},
+    {"two-sided flat", kTwoVs, "void main() { gl_FragColor = gl_Color * 0.75 + gl_SecondaryColor * 0.25; }", PipePrim::kTriangleFan, 0, false,
+     abi::kPipeRsTwoSide | abi::kPipeRsFlatShade},
+    {"unfilled", kTwoVs, "void main() { gl_FragColor = gl_Color * 0.75 + gl_SecondaryColor * 0.25; }", PipePrim::kTriangles, 0, false, abi::kPipeRsTwoSide, 0,
+     abi::PipePolyMode::kLine, abi::PipePolyMode::kPoint},
+    {"unfilled culled", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangleStrip, 0, false, 0, 0,
+     abi::PipePolyMode::kFill, abi::PipePolyMode::kLine, abi::PipeCull::kFront},
+    {"culled", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangles, 0, false, 0, 0,
+     abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kBack},
+    {"offset", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangles, 0, false, abi::kPipeRsOffsetFill, 0,
+     abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 1.0f, true},
 };
 
 void test_programs(CardKind kind, uint32_t rounds) {
@@ -339,6 +370,11 @@ void test_programs(CardKind kind, uint32_t rounds) {
         st->vp = {0, 0, 512, 256, 0, 1}; // larger than the target: normalized coordinates of grid positions are exact
         // no depth test: overlapping triangles in the order of the draw, without ties of their depths
         st->rs.flags |= abi::kPipeRsProgPointSize | pc.rs;
+        st->rs.poly_front = pc.front, st->rs.poly_back = pc.back, st->rs.cull = pc.cull, st->rs.line_width = pc.line_width;
+        if (pc.offset) { // the last draw's depth at every pixel
+            st->rs.offset_factor = 1.5f, st->rs.offset_units = 64.0f;
+            st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = abi::PipeCompare::kAlways;
+        }
         P::Clear c;
         c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = 1.0f;
         clear_both(*st, c);
@@ -372,11 +408,25 @@ void test_programs(CardKind kind, uint32_t rounds) {
         const uint32_t per = pc.prim == PipePrim::kTriangles ? 3 : pc.prim == PipePrim::kLines ? 2 : 1;
         const uint32_t n = per * (4 + rounds) + (per == 1 && pc.prim != PipePrim::kPoints ? 2u : 0u);
         std::vector<float> data(size_t{n} * kF);
+        // quads and polygons convex, whose split into triangles GL leaves open otherwise
+        float cx = 0.0f, cy = 0.0f, rad = 0.0f, a0 = 0.0f, top = 0.0f, bottom = 0.0f;
+        auto snap = [](float v) { return std::round(v * 16.0f) / 16.0f; };
         for (uint32_t i = 0; i < n; ++i) {
             float* o = &data[size_t{i} * kF];
             // window positions on the card's subpixel grid, w a power of two: clip coordinates that divide exactly
             const float w = static_cast<float>(1u << rnd(3)) * 0.5f;
-            const float xw = grid(0.0f, kW), yw = grid(0.0f, kH); // in the target: no clipping, which moves vertices off the grid
+            float xw = grid(0.0f, kW), yw = grid(0.0f, kH); // in the target: no clipping, which moves vertices off the grid
+            if (pc.prim == PipePrim::kQuads) {
+                if (i % 4 == 0) cx = frnd(45.0f, kW - 45.0f), cy = frnd(45.0f, kH - 45.0f), rad = frnd(8.0f, 40.0f), a0 = frnd(0.0f, 6.28f);
+                const float a = a0 + static_cast<float>(i % 4) * 1.5708f + frnd(-0.4f, 0.4f);
+                xw = snap(cx + rad * std::cos(a)), yw = snap(cy + rad * std::sin(a));
+            } else if (pc.prim == PipePrim::kQuadStrip) {
+                if (i % 2 == 0) top = frnd(4.0f, kH * 0.5f - 4.0f), bottom = frnd(kH * 0.5f + 4.0f, kH - 4.0f);
+                xw = snap(4.0f + (kW - 8.0f) * static_cast<float>(i / 2) / static_cast<float>(n / 2)), yw = snap(i % 2 ? bottom : top);
+            } else if (pc.prim == PipePrim::kPolygon) {
+                const float a = 6.2832f * static_cast<float>(i) / static_cast<float>(n);
+                xw = snap(kW * 0.5f + kH * 0.45f * std::cos(a)), yw = snap(kH * 0.5f + kH * 0.45f * std::sin(a));
+            }
             o[0] = (xw / 256.0f - 1.0f) * w, o[1] = (yw / 128.0f - 1.0f) * w, o[2] = frnd(-0.9f, 0.9f) * w, o[3] = w;
             for (int k = 4; k < 8; ++k) o[k] = frnd(0.0f, 1.0f);
             for (int k = 8; k < 16; ++k) o[k] = frnd(-1.0f, 2.0f);
@@ -416,9 +466,8 @@ void test_programs(CardKind kind, uint32_t rounds) {
         }
         check(gpusrv::g_sw_backend.draw(nullptr, ~uint64_t{0}, *rs, d, nullptr, nullptr), "%s: reference", g_where.c_str());
         g_rig.finish();
-        // the PVS runs the vertex stage where it can: triangles without FragCoord, on chips with vertex engines
-        const bool tri = pc.prim == PipePrim::kTriangles || pc.prim == PipePrim::kTriangleStrip || pc.prim == PipePrim::kTriangleFan;
-        const bool tcl = kind != kRs480 && tri && !strstr(pc.fs, "gl_FragCoord");
+        // the PVS runs the vertex stage of every draw on chips with vertex engines, but FragCoord on lines
+        const bool tcl = kind != kRs480 && !(strstr(pc.fs, "gl_FragCoord") && pc.prim == PipePrim::kLines);
         check((g_emu.tcl_vertices > tcl_before) == tcl, "%s: vertex stage on the %s", g_where.c_str(), tcl ? "PVS" : "CPU");
         const std::vector<uint32_t> got = pixels(st->color[0], true), want = pixels(st->color[0], false);
         const uint32_t tol = kCard[kind].chip == emu::Card::kRv515 || kCard[kind].chip == emu::Card::kR520 ? 1 : 3;
@@ -431,7 +480,7 @@ void test_programs(CardKind kind, uint32_t rounds) {
         // software pipe in steps of 1/256, which decides pixel centres on their edges; branches: fp24 against fp32
         // decides compares near the boundary. A pixel passes when the edge moved by one: its colour is at a neighbour
         // in the other picture, within the colour steps to its neighbours in its own
-        const bool edges = pc.edges || pc.prim != PipePrim::kTriangles;
+        const bool edges = pc.edges || pc.prim != PipePrim::kTriangles || pc.front != abi::PipePolyMode::kFill || pc.back != abi::PipePolyMode::kFill;
         auto at = [&](int x, int y) { return x >= 0 && y >= 0 && x < int(kW) && y < int(kH); };
         auto near = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, size_t i) {
             const int x = static_cast<int>(i % kW), y = static_cast<int>(i / kW);
@@ -452,10 +501,20 @@ void test_programs(CardKind kind, uint32_t rounds) {
             if (e > tol && ++bad <= 4 && getenv("R300_DIFF")) printf("  %zu,%zu: %08x want %08x\n", i % kW, i / kW, got[i], want[i]);
             if (e > tol) worst = std::max(worst, e);
         }
+        if (pc.offset) {
+            const std::vector<uint32_t> hz = pixels(st->zs, true), sz = pixels(st->zs, false);
+            uint32_t zbad = 0;
+            for (size_t i = 0; i < hz.size(); ++i)
+                if (got[i] == want[i] && distance(st->zs.fmt, hz[i], sz[i]) > g_rig.z24_tolerance && ++zbad <= 4 && getenv("R300_DIFF"))
+                    printf("  %zu,%zu: depth %08x want %08x\n", i % kW, i / kW, hz[i], sz[i]);
+            check(zbad == 0, "%s: depth of %u pixels differs", g_where.c_str(), zbad);
+        }
         printf("%-10s program %-12s %6u pixels, %4u differ (largest %u), %u on moved edges\n", kCard[kind].name, pc.name, drawn, bad, worst, moved);
         check(bad == 0, "%s: %u of %u pixels differ, by up to %u", g_where.c_str(), bad, drawn, worst);
         // ties only: up to 2% of the pixels, 4% of thin lines and points
-        check(moved * (pc.prim == PipePrim::kLines || pc.prim == PipePrim::kPoints ? 25u : 50u) <= drawn, "%s: %u of %u pixels on moved edges", g_where.c_str(), moved, drawn);
+        const bool thin = pc.prim == PipePrim::kLines || pc.prim == PipePrim::kLineStrip || pc.prim == PipePrim::kLineLoop || pc.prim == PipePrim::kPoints ||
+                          pc.front != abi::PipePolyMode::kFill || pc.back != abi::PipePolyMode::kFill;
+        check(moved * (thin ? 25u : 50u) <= drawn, "%s: %u of %u pixels on moved edges", g_where.c_str(), moved, drawn);
         for (P::Shader* h : hw) dev()->pipe_shader_destroy(dev(), h);
         for (void* p : sw) gpusrv::g_sw_backend.shader_destroy(p);
     }

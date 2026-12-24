@@ -28,6 +28,7 @@ struct Shader {
     S::Stage stage = S::Stage::kVertex;
     ip::Program* cpu = nullptr; // vertex shader: the CPU's program
     tcl::Vs* card = nullptr;    // and the PVS's
+    tcl::Vs* card_wpos = nullptr; // with a copy of the position for gl_FragCoord
     gpu::Vec<Variant*> variants;
 };
 
@@ -396,7 +397,7 @@ void shader_destroy(FbDev*, pipe::Shader* sh) {
     Shader* s = obj(sh);
     if (!s) return;
     if (s->cpu) ip::destroy(s->cpu);
-    tcl::destroy(s->card);
+    tcl::destroy(s->card), tcl::destroy(s->card_wpos);
     for (Variant* v : s->variants) usr::destroy(v);
     usr::destroy(s);
 }
@@ -421,12 +422,14 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
     if (!plan(d, st, pl, why, skip)) return pipe_decline(d->base, why);
     if (skip) return true;
     // the vertex stage on the card's PVS, else on the CPU
-    if (d->chip->vert_fpus && !vs->card) vs->card = tcl::create(*st.vs_ir, d->is_r500);
-    if (tcl::usable(d, st, dr, vs->card, pl.v->fs, why) && tcl::draw(d, st, dr, *vs->card, pl.v->fs, pl.regs)) return true;
+    const bool wpos = tcl::wants_wpos(pl.v->fs);
+    tcl::Vs*& card = wpos ? vs->card_wpos : vs->card;
+    if (d->chip->vert_fpus && !card) card = tcl::create(*st.vs_ir, d->is_r500, wpos);
+    if (tcl::usable(d, st, dr, card, pl.v->fs, why) && tcl::draw(d, st, dr, *card, pl.v->fs, pl.regs)) return true;
     if (!vs->cpu && !(vs->cpu = ip::create(*st.vs_ir))) return pipe_decline(d->base, "draw: out of memory");
     fallback::Params fp;
     fp.mem = mem_cpu, fp.cbuf = cbuf_cpu;
-    fp.zres = (st.zs.fmt == PipeFmt::kZ16Unorm ? 1.0f / 65535.0f : 1.0f / 16777215.0f); // one step of the depth buffer
+    fp.zres = (st.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : 2.0f / 16777216.0f); // two steps of the depth buffer, as the sw pipe
     fallback::Output& o = g.fallback;
     if (!fallback::run(st, dr, vs->cpu, fp, o)) return pipe_decline(d->base, "draw: vertices");
     if (o.runs.empty()) return true;

@@ -623,7 +623,10 @@ struct Card {
                                             0x42b8, 0x42c0, 0x42c4, 0x43a4, 0x43a8, 0x43d0, 0x43e0, 0x43e4, 0x43e8, 0x4300, 0x4304, 0x4100, 0x4104,
                                             0x4600, 0x4604, 0x46b4, 0x4bc0, 0x4bd4, 0x4bd8, 0x4e00, 0x4e04, 0x4e08, 0x4e0c, 0x4e10, 0x4e18, 0x4e28,
                                             0x4e38, 0x4e4c, 0x4e50, 0x4e88, 0x4f00, 0x4f04, 0x4f08, 0x4f10, 0x4f14, 0x4f18, 0x4f1c, 0x4f20, 0x4f24,
-                                            0x4f28, 0x4f30, 0x4f34, 0x4f44, 0x4f54, 0x4028};
+                                            0x4f28, 0x4f30, 0x4f34, 0x4f44, 0x4f54, 0x4028,
+                                            // points, lines, polygon offset (GA, SU)
+                                            0x4200, 0x4204, 0x4208, 0x420c, 0x421c, 0x4230, 0x4234, 0x4238, 0x4260, 0x4264, 0x4268,
+                                            0x42a4, 0x42a8, 0x42ac, 0x42b0};
         for (const uint16_t a : kAll)
             if (off == a) return true;
         if (in(0x2150, 0x216c) || in(0x21e0, 0x21fc) || in(0x2220, 0x222c) || in(0x4400, 0x45fc) || in(0x46a4, 0x46b0)) return true;
@@ -1182,6 +1185,7 @@ struct Card {
     struct Vtx {
         double x, y, z, w;
         Vec4 col[4], tex[8];
+        double psize = 0; // x of the PVS point size output
     };
     uint32_t ncol = 0, ntex = 0, tex_comps[8] = {};
     void draw(const uint32_t* p, uint32_t dwords) {
@@ -1275,8 +1279,7 @@ struct Card {
         auto want = [&](uint32_t off, uint32_t v) {
             if (R(off) != v) fail("register %x is %x", off, R(off));
         };
-        want(0x4288, 0);
-        if (!tcl) want(0x42b8, 0);
+        if (!tcl) want(0x4288, 0), want(0x42b4, 0), want(0x42b8, 0), want(0x4008, 0);
         want(0x4290, 0), want(0x43d0, 0xffff), want(0x43e8, 0xffffff), want(0x42c0, 0x4b7fffff), want(0x42c4, 0);
         if (!tcl && (R(0x4278) & 0xffff) != 0xaaaa) fail("GA_COLOR_CONTROL %x", R(0x4278));
         if (tcl) check_tcl_state();
@@ -1297,7 +1300,12 @@ struct Card {
     }
     void triangle(const Vtx* v) {
         ++triangles;
-        for (int i = 0; i < 3; ++i)
+        raster(v, 3);
+    }
+    // A convex polygon of n vertices, a triangle or the parallelogram of a point or line, by the rules of the rasterizer;
+    // attributes from the plane of the first three
+    void raster(const Vtx* v, size_t n) {
+        for (size_t i = 0; i < n; ++i)
             if (v[i].x < -1440 || v[i].x > 6751 || v[i].y < -1440 || v[i].y > 6751) return fail("vertex outside of the range");
         auto edge = [](const Vtx& a, const Vtx& b, double x, double y) { return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x); };
         const double area = edge(v[0], v[1], v[2].x, v[2].y);
@@ -1306,15 +1314,14 @@ struct Card {
         const int sx0 = static_cast<int>(s0 & 0x1fff) - static_cast<int>(off), sy0 = static_cast<int>(s0 >> 13 & 0x1fff) - static_cast<int>(off);
         const int sx1 = static_cast<int>(s1 & 0x1fff) - static_cast<int>(off), sy1 = static_cast<int>(s1 >> 13 & 0x1fff) - static_cast<int>(off);
         if (sx0 < 0 || sy0 < 0 || sx1 > 4095 || sy1 > 4095) return fail("scissor %x %x", s0, s1);
-        const double sub = R(0x4018) & 1u << 16 ? 16 : 12, ox = (R(0x4010) & 15) / sub, oy = (R(0x4010) >> 4 & 15) / sub; // the sample of a pixel
-        const int x0 = std::max(static_cast<int>(std::floor(std::min({v[0].x, v[1].x, v[2].x}))), sx0) & ~1;
-        const int y0 = std::max(static_cast<int>(std::floor(std::min({v[0].y, v[1].y, v[2].y}))), sy0) & ~1;
-        const int x1 = std::min(static_cast<int>(std::ceil(std::max({v[0].x, v[1].x, v[2].x}))), sx1);
-        const int y1 = std::min(static_cast<int>(std::ceil(std::max({v[0].y, v[1].y, v[2].y}))), sy1);
+        const double sub = this->sub(), ox = (R(0x4010) & 15) / sub, oy = (R(0x4010) >> 4 & 15) / sub; // the sample of a pixel
+        double lx = v[0].x, hx = v[0].x, ly = v[0].y, hy = v[0].y, lz = v[0].z, hz = v[0].z;
+        for (size_t i = 1; i < n; ++i)
+            lx = std::min(lx, v[i].x), hx = std::max(hx, v[i].x), ly = std::min(ly, v[i].y), hy = std::max(hy, v[i].y), lz = std::min(lz, v[i].z), hz = std::max(hz, v[i].z);
+        const int x0 = std::max(static_cast<int>(std::floor(lx)), sx0) & ~1, y0 = std::max(static_cast<int>(std::floor(ly)), sy0) & ~1;
+        const int x1 = std::min(static_cast<int>(std::ceil(hx)), sx1), y1 = std::min(static_cast<int>(std::ceil(hy)), sy1);
         const uint32_t er = R(0x43a8) & 15; // a sample on an edge: bit 3 left, 2 right, 1 top, 0 bottom out
-        auto weights = [&](double x, double y, double* w) {
-            for (int i = 0; i < 3; ++i) w[i] = edge(v[(i + 1) % 3], v[(i + 2) % 3], x, y) / area;
-        };
+        const double sign = area > 0 ? 1 : -1;
         for (int qy = y0; qy <= y1; qy += 2)
             for (int qx = x0; qx <= x1; qx += 2) {
                 bool cover[kLanes];
@@ -1322,24 +1329,25 @@ struct Card {
                 bool any = false;
                 for (int l = 0; l < kLanes; ++l) {
                     const int x = qx + (l & 1), y = qy + (l >> 1);
-                    weights(x + ox, y + oy, w[l]);
+                    for (int i = 0; i < 3; ++i) w[l][i] = edge(v[(i + 1) % 3], v[(i + 2) % 3], x + ox, y + oy) / area;
                     bool in = x >= sx0 && x <= sx1 && y >= sy0 && y <= sy1;
-                    for (int i = 0; i < 3 && in; ++i) {
-                        const Vtx &a = v[(i + 1) % 3], &b = v[(i + 2) % 3];
-                        const double ex = (b.x - a.x) * (area > 0 ? 1 : -1), ey = (b.y - a.y) * (area > 0 ? 1 : -1);
+                    for (size_t i = 0; i < n && in; ++i) {
+                        const Vtx &a = v[i], &b = v[(i + 1) % n];
+                        const double e = edge(a, b, x + ox, y + oy) * sign, ex = (b.x - a.x) * sign, ey = (b.y - a.y) * sign;
                         const bool keep = ey < 0 ? !(er & 8) : ey > 0 ? !(er & 4) : ex > 0 ? !(er & 2) : !(er & 1);
-                        in = w[l][i] > 0 || (w[l][i] == 0 && keep);
+                        in = e > 0 || (e == 0 && keep);
                     }
                     cover[l] = in, any |= in;
                 }
                 if (!any) continue;
-                if (hiz_prunes(std::min({v[0].z, v[1].z, v[2].z}), std::max({v[0].z, v[1].z, v[2].z}), qx, qy)) {
+                if (hiz_prunes(lz, hz, qx, qy)) {
                     ++pruned;
                     continue;
                 }
                 shade_quad(v, w, cover, qx, qy);
             }
     }
+    double sub() const { return R(0x4018) & 1u << 16 ? 16 : 12; } // subpixels of a pixel (GB_TILE_CONFIG)
     // The fragment program of the registers. R300/R400: US_CONFIG.NLEVEL levels in US_CODE_ADDR_(3-NLEVEL) to 3, each its
     // TEX then its ALU instructions; FIRST_TEX enables the first level's TEX (r3xx US_CONFIG, US_CODE_ADDR_0-3).
     bool us_prog(R300Prog& p) {
@@ -1393,6 +1401,7 @@ struct Card {
             for (uint32_t i = 0; i < insts; ++i) {
                 const uint32_t ip = r500() ? R(0x4074 + 4 * i) : R(0x4310 + 4 * i), in = r500() ? R(0x4320 + 4 * i) : R(0x4330 + 4 * i);
                 const bool tex_cn = r500() ? in >> 4 & 1 : in >> 3 & 1, col_cn = r500() ? (in >> 16 & 3) == 1 : in >> 14 & 1;
+                if (r500() && (in >> 16 & 3) > 1) return fail("RS_INST %x: COL_CN write fbuffer or backface not modelled", in);
                 const uint32_t tex_addr = r500() ? in >> 5 & 127 : in >> 6 & 31, col_addr = r500() ? in >> 18 & 127 : in >> 17 & 31;
                 const uint32_t col_ptr = r500() ? ip >> 24 & 7 : ip >> 6 & 7, col_fmt = r500() ? ip >> 27 & 15 : ip >> 9 & 15;
                 if ((tex_cn && tex_addr >= temps) || (col_cn && col_addr >= temps)) return fail("RS writes beyond US_PIXSIZE, %u temporaries", temps);
@@ -1455,8 +1464,10 @@ struct Card {
     } indx_wait;                    // a 3D_DRAW_INDX_2 without indices waits for INDX_BUFFER (6.2.3.11)
     bool tcl_strict_outputs = true; // fail on never written components of outputs the GA takes
     std::function<bool(uint64_t at, uint64_t bytes)> fetch_ok; // the test's vertex buffers; empty: memory bounds only
-    std::function<bool(const Vtx*)> tcl_tap;                   // each triangle after VTE and culling; false: not drawn
-    uint64_t tcl_vertices = 0, tcl_clipped = 0, tcl_culled = 0;
+    std::function<bool(const Vtx*)> tcl_tap; // each triangle after VTE, culling, two-sided colours and offset; false: not drawn
+    std::function<bool(const Vtx*, size_t, int)> ga_tap; // the parallelogram of each point (0) and line (1); false: not drawn
+    uint64_t tcl_vertices = 0, tcl_clipped = 0, tcl_culled = 0, ga_points = 0, ga_lines = 0;
+    uint32_t ga_vcol = 0; // colours the VAP sends the GA
 
     float Rf(uint32_t off) const {
         float f;
@@ -1562,8 +1573,9 @@ struct Card {
         if ((vf & 1u << 12) && walk != 1) return failf("VAP_VF_CNTL %x: VTX_REUSE_DIS without indices", vf);
         if ((vf & 1u << 14) && !r500()) return failf("VAP_VF_CNTL %x: USE_ALT_NUM_VERTS of the R500", vf);
         const uint32_t n = vf & 1u << 14 ? R(0x2088) & 0xffffff : vf >> 16;
-        if (prim < 4 || prim > 6) return failf("primitive type %u not modelled in TCL mode", prim);
-        if (!n || (prim == 4 && n % 3)) return failf("VAP_VF_CNTL %x: %u vertices", vf, n);
+        // quads, quad strips and polygons: the documents give no decomposition or provoking vertex
+        if (!prim || prim == 7 || prim > 12 || (prim > 6 && prim < 12)) return failf("primitive type %u not modelled in TCL mode", prim);
+        if (!n || (prim == 4 && n % 3) || (prim == 2 && n % 2)) return failf("VAP_VF_CNTL %x: %u vertices", vf, n);
         std::vector<uint32_t> idx;
         if (walk == 1) {
             if (dwords == 1) {
@@ -1743,12 +1755,26 @@ struct Card {
             if ((cc >> (2 * k) & 3) != 1 && (cc >> (2 * k) & 3) != 2) failf("GA_COLOR_CONTROL %x: shading of field %u, the model has flat and Gouraud", cc, k);
         if (cc >> 18) failf("GA_COLOR_CONTROL %x", cc);
         if (r500() && R(0x2218)) failf("VAP_TEX_TO_COLOR_CNTL %x not modelled", R(0x2218));
+        // GA_POLY_MODE: POLY_MODE 1:0 (2, 3 reserved), FRONT_PTYPE 6:4, BACK_PTYPE 9:7 (3-7 reserved)
+        const uint32_t pm = R(0x4288);
+        if ((pm & ~0x3f3u) || (pm & 3) > 1 || ((pm & 3) && ((pm >> 4 & 7) > 2 || (pm >> 7 & 7) > 2))) failf("GA_POLY_MODE %x", pm);
+        if (R(0x42b4) & ~7u) failf("SU_POLY_OFFSET_ENABLE %x", R(0x42b4));
+        if (R(0x4234) >> (r500() ? 19 : 18)) failf("GA_LINE_CNTL %x", R(0x4234)); // SORT 18 on the R520 and up
+        if ((R(0x4238) & 3) == 3) failf("GA_LINE_STIPPLE_CONFIG %x: LINE_RESET 3", R(0x4238));
+        // GB_ENABLE: point and line stuffing, sources 0 replicate, 1 (S,T), 2 (S,T,R); 7.4.5: a stuffed set has no VAP output
+        const uint32_t gb = R(0x4008), f1 = R(0x2094);
+        if (gb & 0xfffcu) failf("GB_ENABLE %x: triangle stuffing (polygon stipple), STENCIL_AUTO or reserved bits not modelled", gb);
+        for (uint32_t k = 0; k < 8; ++k) {
+            const uint32_t src = gb >> (16 + 2 * k) & 3;
+            if (src == 3) failf("GB_ENABLE %x: TEX%u_SOURCE 3", gb, k);
+            else if (src && (f1 >> (3 * k) & 7)) failf("GB_ENABLE %x: TEX%u_SOURCE stuffs a set VAP_OUT_VTX_FMT_1 has", gb, k);
+        }
     }
 
     // Planes as (a, b, c, d): inside where a x + b y + c z + d w >= 0
     struct ClipSetup {
         bool on = false;
-        std::vector<Vec4> clip, discard;
+        std::vector<Vec4> clip, discard, ucp; // clip: the six frustum planes first; ucp: the enabled user planes
     };
     // The frustum per DX_CLIP_SPACE_DEF with the guard band of VAP_GB_*_CLIP_ADJ for clipping and of *_DISC_ADJ for
     // discarding whole triangles, and the user planes of VAP_CLIP_CNTL from the clip vectors. Where the hardware clips
@@ -1772,7 +1798,7 @@ struct Card {
             if (!(cl >> k & 1)) continue;
             if (pvs_clip_loaded[k] != 15) return fail("user clip plane %u enabled, it was not uploaded", k), false;
             const Vec4 p{{pvs_clip[k * 4], pvs_clip[k * 4 + 1], pvs_clip[k * 4 + 2], pvs_clip[k * 4 + 3]}};
-            cs.discard.push_back(p);
+            cs.discard.push_back(p), cs.ucp.push_back(p);
             if (!(cl & 1u << 17)) cs.clip.push_back(p); // UCP_CULL_ONLY_ENA
         }
         return true;
@@ -1780,23 +1806,26 @@ struct Card {
     static double plane(const Vec4& p, const Vtx& v) { return p.v[0] * v.x + p.v[1] * v.y + p.v[2] * v.z + p.v[3] * v.w; }
     static Vtx lerp(const Vtx& a, const Vtx& b, double t) {
         auto l = [t](double x, double y) { return x + (y - x) * t; };
-        Vtx r{l(a.x, b.x), l(a.y, b.y), l(a.z, b.z), l(a.w, b.w), {}, {}};
+        Vtx r{l(a.x, b.x), l(a.y, b.y), l(a.z, b.z), l(a.w, b.w), {}, {}, l(a.psize, b.psize)};
         for (int k = 0; k < 4; ++k)
             for (int c = 0; c < 4; ++c) r.col[k].v[c] = l(a.col[k].v[c], b.col[k].v[c]);
         for (int k = 0; k < 8; ++k)
             for (int c = 0; c < 4; ++c) r.tex[k].v[c] = l(a.tex[k].v[c], b.tex[k].v[c]);
         return r;
     }
-    // Sutherland-Hodgman against one plane, interpolated from the inside vertex so shared edges get the same point
-    static std::vector<Vtx> clip_poly(const std::vector<Vtx>& p, const Vec4& pl) {
+    // Sutherland-Hodgman against one plane, interpolated from the inside vertex so shared edges get the same point. f: the
+    // edge flag of the edge from each vertex (7.4.3): fragments of an edge keep its flag, edges along the plane get boundary.
+    static void clip_poly(std::vector<Vtx>& p, std::vector<uint8_t>& f, const Vec4& pl, bool boundary) {
         std::vector<Vtx> o;
+        std::vector<uint8_t> of;
         for (size_t i = 0; i < p.size(); ++i) {
             const Vtx &a = p[i], &b = p[(i + 1) % p.size()];
             const double da = plane(pl, a), db = plane(pl, b);
-            if (da >= 0) o.push_back(a);
-            if ((da >= 0) != (db >= 0)) o.push_back(da >= 0 ? lerp(a, b, da / (da - db)) : lerp(b, a, db / (db - da)));
+            if (da >= 0) o.push_back(a), of.push_back(f[i]);
+            if ((da >= 0) != (db >= 0))
+                o.push_back(da >= 0 ? lerp(a, b, da / (da - db)) : lerp(b, a, db / (db - da))), of.push_back(da >= 0 ? boundary : f[i]);
         }
-        return o;
+        p.swap(o), f.swap(of);
     }
     // VAP_VTE_CNTL (register reference, 7.4.17): 1/W0, perspective divide, viewport scale and offset; then subpixels as
     // the bypass path has them. w becomes 1/W0, the weight of perspective-correct interpolation.
@@ -1818,16 +1847,121 @@ struct Card {
         return true;
     }
     // SU_CULL_MODE: FACE XOR the sign of the cross product gives the facing. The doc has no formula for the cross
-    // product: the model takes the one of its rasterizer, positive with FACE 0 for front (UNVERIFIED).
-    bool culled(const Vtx* t) const {
+    // product: the model takes the one of its rasterizer, positive with FACE 0 for front (UNVERIFIED). Zero area is front.
+    bool back_facing(double area) const { return area != 0 && (area > 0) == ((R(0x42b8) & 4) != 0); }
+    bool culled(double area) const {
         const uint32_t m = R(0x42b8);
-        const double area = (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[1].y - t[0].y) * (t[2].x - t[0].x);
-        if (!(m & 3) || area == 0) return false;
-        const bool front = (area > 0) != ((m & 4) != 0);
-        return front ? m & 1 : m & 2;
+        return area != 0 && (back_facing(area) ? m & 2 : m & 1);
     }
+    static double area(const Vtx* t) { return (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[1].y - t[0].y) * (t[2].x - t[0].x); }
+    // Two-sided colours (7.5.1): back faces take colours 2/3 for 0/1, always when present, the RS gets 0 and 1 (UNVERIFIED,
+    // the doc names no enable; Mesa r300_state_derived.c:362-385 leaves 2/3 out when it wants no selection)
+    void two_sided(Vtx& v, bool back) const {
+        for (uint32_t k = 0; back && k < 2 && k + 2 < ga_vcol; ++k) v.col[k] = v.col[k + 2];
+    }
+    // SU_POLY_OFFSET_*: scale * slope per subpixel + offset in the 0 to 2^24-1 range, as a 0-1 depth change; face 2 a
+    // parallelogram (PARA with FRONT_ENABLE). Slope max(|dz/dx|, |dz/dy|) (UNVERIFIED, no formula in the doc; GL 2.1 3.5.5)
+    double poly_offset(const Vtx* t, int face) const {
+        static constexpr double kZRange = 16777215.0;
+        const uint32_t en = R(0x42b4), at = face == 1 ? 0x42ac : 0x42a4;
+        if (face == 2 ? (en & 5) != 5 : !(en >> face & 1)) return 0;
+        const double a = area(t);
+        double m = 0;
+        if (a != 0) {
+            const double dzdx = ((t[1].z - t[0].z) * (t[2].y - t[0].y) - (t[2].z - t[0].z) * (t[1].y - t[0].y)) / a;
+            const double dzdy = ((t[2].z - t[0].z) * (t[1].x - t[0].x) - (t[1].z - t[0].z) * (t[2].x - t[0].x)) / a;
+            m = std::max(std::fabs(dzdx), std::fabs(dzdy)) * kZRange / sub();
+        }
+        return (Rf(at) * m + Rf(at + 4)) / kZRange;
+    }
+    // GB_ENABLE stuffing (10.7.1-10.7.5) of corners q, st their (S, T): source 1 (S, T) of points with POINT_STUFF;
+    // source 2 (S, T, 0) of points, (S, T, 1) of lines, S and T 0 without POINT_STUFF / LINE_STUFF
+    bool ga_stuff(Vtx* q, bool line, const double (*st)[2]) {
+        const uint32_t gb = R(0x4008);
+        const bool on = gb >> (line ? 1 : 0) & 1;
+        for (uint32_t k = 0; k < 8; ++k) {
+            const uint32_t src = gb >> (16 + 2 * k) & 3;
+            if (!src) continue;
+            if (src == 1 && (line || !on))
+                return failf("GB_ENABLE %x: TEX%u_SOURCE (S,T) on %s, the doc gives no values", gb, k, line ? "lines" : "points without POINT_STUFF_ENABLE"), false;
+            for (int i = 0; i < 4; ++i) q[i].tex[k] = {{on ? st[i][0] : 0, on ? st[i][1] : 0, line ? 1.0 : 0.0, 1}};
+        }
+        return true;
+    }
+    // Subpixels of a float as the GA takes geometry, GA_ROUND_MODE.GEOMETRY_ROUND (UNVERIFIED for the point size output)
+    double ga_fixed(double v) const { return R(0x428c) & 3 ? std::floor(v + 0.5) : std::floor(v); }
+    // GA point (10.7.1): GA_POINT_SIZE half height 15:0, half width 31:16 in subpixels, or PT_SIZE_PRESENT x as a diameter
+    // in pixels to a radius clamped to GA_POINT_MINMAX (UNVERIFIED unit, Mesa r300_vs.c:39-40 and r300_state.c:1500-1516).
+    // V0 LLC (min x, max y), V1, V2 URC, V3 (UNVERIFIED y direction, Mesa r300_render.c:1296-1300); zoff of poly mode.
+    void ga_point(const Vtx& c, const double* zoff) {
+        double hw, hh;
+        if (R(0x2090) >> 16 & 1) {
+            const uint32_t mm = R(0x4230), lo = mm & 0xffff, hi = mm >> 16;
+            if (std::isnan(c.psize) && tcl_strict_outputs) return fail("point size output never written");
+            if (lo > hi) return fail("GA_POINT_MINMAX %x: MIN_SIZE above MAX_SIZE", mm);
+            const double r = std::isnan(c.psize) ? lo : std::clamp(ga_fixed(c.psize * sub() / 2), double(lo), double(hi));
+            hw = hh = r / sub();
+        } else {
+            hh = (R(0x421c) & 0xffff) / sub(), hw = (R(0x421c) >> 16) / sub();
+        }
+        Vtx q[4] = {c, c, c, c};
+        static constexpr int kX[4] = {-1, 1, 1, -1}, kY[4] = {1, 1, -1, -1};
+        for (int i = 0; i < 4; ++i) q[i].x = c.x + kX[i] * hw, q[i].y = c.y + kY[i] * hh;
+        const double s0 = Rf(0x4200), t0 = Rf(0x4204), s1 = Rf(0x4208), t1 = Rf(0x420c);
+        const double st[4][2] = {{s0, t0}, {s1, t0}, {s1, t1}, {s0, t1}};
+        if (!ga_stuff(q, false, st)) return;
+        const double dz = zoff ? *zoff : poly_offset(q, 2);
+        for (Vtx& v : q) v.z += dz;
+        if (ga_tap && !ga_tap(q, 4, 0)) return;
+        ++ga_points;
+        raster(q, 4);
+    }
+    // GA line a to b: half width o in subpixels along the ends, END_TYPE 0 in x, 1 in y, 2 in y if |dx| >= |dy| else x, 3
+    // perpendicular; V0 a - o, V1 a + o, V2 b + o, V3 b - o. S from LINE_S0 at V0 to S1 at V2, across; T the accumulator in
+    // subpixels of the major axis times STIPPLE_SCALE, reset to 0 (UNVERIFIED: shape, tie, S direction, length, reset value).
+    void ga_line(Vtx a, Vtx b, const double* zoff) {
+        const uint32_t lc = R(0x4234), sc = R(0x4238);
+        if ((lc >> 18 & 1) && (b.x < a.x || (b.x == a.x && b.y < a.y))) std::swap(a, b); // SORT (R520+)
+        const double dx = b.x - a.x, dy = b.y - a.y, hw = (lc & 0xffff) / sub(), len = std::hypot(dx, dy);
+        const uint32_t et = lc >> 16 & 3;
+        double ox = 0, oy = 0;
+        if (et == 3) ox = len ? -dy / len * hw : 0, oy = len ? dx / len * hw : 0;
+        else if (et == 0 || (et == 2 && std::fabs(dx) < std::fabs(dy))) ox = hw;
+        else oy = hw;
+        Vtx q[4] = {a, a, b, b};
+        static constexpr int kSide[4] = {-1, 1, 1, -1};
+        for (int i = 0; i < 4; ++i) q[i].x += kSide[i] * ox, q[i].y += kSide[i] * oy;
+        if ((sc & 3) == 1) reg[0x4260 / 4] = 0;
+        float scale;
+        const uint32_t sb = sc & ~3u;
+        memcpy(&scale, &sb, 4);
+        const uint32_t acc = R(0x4260) & 0xffffff, steps = static_cast<uint32_t>(std::lround(std::max(std::fabs(dx), std::fabs(dy)) * sub()));
+        const double ta = acc * double(scale), tb = (double(acc) + steps) * double(scale), ls0 = Rf(0x4264), ls1 = Rf(0x4268);
+        reg[0x4260 / 4] = (acc + steps) & 0xffffff;
+        const double st[4][2] = {{ls0, ta}, {ls1, ta}, {ls1, tb}, {ls0, tb}};
+        if (!ga_stuff(q, true, st)) return;
+        const double dz = zoff ? *zoff : poly_offset(q, 2);
+        for (Vtx& v : q) v.z += dz;
+        if (ga_tap && !ga_tap(q, 4, 1)) return;
+        ++ga_lines;
+        raster(q, 4);
+    }
+    // A filled triangle after facing: colours, offset, the test's tap, the rasterizer
+    void fill_triangle(const Vtx* t, bool back) {
+        Vtx q[3] = {t[0], t[1], t[2]};
+        if (R(0x4008) & 0xffff0000u) return fail("GB_ENABLE %x: stuffed texture coordinates of triangles not modelled", R(0x4008));
+        for (Vtx& v : q) two_sided(v, back);
+        const double dz = poly_offset(q, back ? 1 : 0);
+        for (Vtx& v : q) v.z += dz;
+        if (tcl_tap && !tcl_tap(q)) return;
+        triangle(q);
+    }
+    // A triangle: clipping with edge flags, VTE, filled, or with GA_POLY_MODE the FRONT/BACK_PTYPE of the clipped polygon's
+    // facing: points and lines of set edge flags with its colours and offset, front with PARA (UNVERIFIED beyond 7.4.3;
+    // GL 2.1 3.5.4-3.5.5, Mesa r300_state.c:1537-1543 enables FRONT/BACK offset for point and line mode)
     void tcl_triangle(const Vtx* in, const ClipSetup& cs) {
         std::vector<Vtx> poly(in, in + 3);
+        std::vector<uint8_t> flag(3, 1); // 7.4.3: all three set for triangles
         if (cs.on) {
             for (const Vec4& p : cs.discard)
                 if (plane(p, poly[0]) < 0 && plane(p, poly[1]) < 0 && plane(p, poly[2]) < 0) {
@@ -1838,22 +1972,94 @@ struct Card {
             for (size_t k = 0; k < cs.clip.size() && poly.size() >= 3; ++k) {
                 bool out = false;
                 for (const Vtx& v : poly) out |= plane(cs.clip[k], v) < 0;
-                if (out) poly = clip_poly(poly, cs.clip[k]), clipped = true;
+                if (out) clip_poly(poly, flag, cs.clip[k], R(0x221c) >> 18 & 1), clipped = true;
             }
             tcl_clipped += clipped;
         }
         if (poly.size() < 3) return;
         for (Vtx& v : poly)
             if (!vte(v)) return;
-        for (size_t i = 1; i + 1 < poly.size(); ++i) {
-            const Vtx t[3] = {poly[0], poly[i], poly[i + 1]};
-            if (culled(t)) {
-                ++tcl_culled;
-                continue;
+        const uint32_t pm = R(0x4288);
+        if (!(pm & 3)) {
+            for (size_t i = 1; i + 1 < poly.size(); ++i) {
+                const Vtx t[3] = {poly[0], poly[i], poly[i + 1]};
+                const double a = area(t);
+                if (culled(a)) {
+                    ++tcl_culled;
+                    continue;
+                }
+                fill_triangle(t, back_facing(a));
             }
-            if (tcl_tap && !tcl_tap(t)) continue;
-            triangle(t);
+            return;
         }
+        double a = 0;
+        for (size_t i = 0; i < poly.size(); ++i) {
+            const Vtx &p = poly[i], &q = poly[(i + 1) % poly.size()];
+            a += p.x * q.y - q.x * p.y;
+        }
+        if (culled(a)) {
+            ++tcl_culled;
+            return;
+        }
+        const bool back = back_facing(a);
+        const uint32_t type = back ? pm >> 7 & 7 : pm >> 4 & 7;
+        if (type == 2) {
+            for (size_t i = 1; i + 1 < poly.size(); ++i) {
+                const Vtx t[3] = {poly[0], poly[i], poly[i + 1]};
+                fill_triangle(t, back);
+            }
+            return;
+        }
+        size_t pi = 1;
+        for (; pi + 2 < poly.size(); ++pi) {
+            const Vtx t[3] = {poly[0], poly[pi], poly[pi + 1]};
+            if (area(t) != 0) break;
+        }
+        const Vtx pt[3] = {poly[0], poly[pi], poly[pi + 1]};
+        const double dz = poly_offset(pt, R(0x42b4) & 4 ? 2 : back ? 1 : 0);
+        for (Vtx& v : poly) two_sided(v, back);
+        for (size_t i = 0; i < poly.size(); ++i) {
+            if (!flag[i]) continue;
+            if (type == 1) ga_line(poly[i], poly[(i + 1) % poly.size()], &dz);
+            else ga_point(poly[i], &dz);
+        }
+    }
+    // A point: culled by its centre against the clip band frustum (UNVERIFIED) and user planes (PS_UCP_MODE 0); modes 1-3
+    // need the point sprite vector of the clip memory, not modelled
+    void tcl_point(Vtx v, const ClipSetup& cs) {
+        if (cs.on) {
+            if (!cs.ucp.empty() && (R(0x221c) >> 14 & 3)) return failf("VAP_CLIP_CNTL %x: points with user planes in PS_UCP_MODE %u not modelled", R(0x221c), R(0x221c) >> 14 & 3);
+            bool out = false;
+            for (size_t k = 0; k < 6; ++k) out |= plane(cs.clip[k], v) < 0;
+            for (const Vec4& p : cs.ucp) out |= plane(p, v) < 0;
+            if (out) {
+                ++tcl_culled;
+                return;
+            }
+        }
+        if (vte(v)) ga_point(v, nullptr);
+    }
+    // A line: discarded with both ends outside a discard plane, else clipped at each clip plane from the inside end
+    void tcl_line(Vtx a, Vtx b, const ClipSetup& cs) {
+        if (cs.on) {
+            for (const Vec4& p : cs.discard)
+                if (plane(p, a) < 0 && plane(p, b) < 0) {
+                    ++tcl_culled;
+                    return;
+                }
+            bool clipped = false;
+            for (const Vec4& p : cs.clip) {
+                const double da = plane(p, a), db = plane(p, b);
+                if (da < 0 && db < 0) {
+                    ++tcl_culled;
+                    return;
+                }
+                if (da < 0) a = lerp(b, a, db / (db - da)), clipped = true;
+                else if (db < 0) b = lerp(a, b, da / (da - db)), clipped = true;
+            }
+            tcl_clipped += clipped;
+        }
+        if (vte(a) && vte(b)) ga_line(a, b, nullptr);
     }
 
     // Vertices of a TCL draw: imm the data of 3D_DRAW_IMMD_2 (words dwords), else idx the indices into the arrays
@@ -1886,11 +2092,12 @@ struct Card {
         // outputs (7.4.5, 7.5.1): position, point size, colours, texture coordinates, each a vector in this order
         const uint32_t f0 = R(0x2090), f1 = R(0x2094);
         if (!(f0 & 1) || (f0 & ~0x1001fu) || (f1 >> 24)) return failf("VAP_OUT_VTX_FMT_0 %x, _1 %x", f0, f1);
-        ncol = 0;
-        while (ncol < 4 && (f0 >> (1 + ncol) & 1)) ++ncol;
-        if (f0 >> (1 + ncol) & 15) return failf("VAP_OUT_VTX_FMT_0 %x: colours not from 0 up, not modelled", f0);
-        uint32_t vec = f0 >> 16 & 1 ? 2 : 1, col_vec[4] = {}, tex_vec[8] = {};
-        for (uint32_t k = 0; k < ncol; ++k) col_vec[k] = vec++;
+        uint32_t vcol = 0;
+        while (vcol < 4 && (f0 >> (1 + vcol) & 1)) ++vcol;
+        if (f0 >> (1 + vcol) & 15) return failf("VAP_OUT_VTX_FMT_0 %x: colours not from 0 up, not modelled", f0);
+        const bool psize = f0 >> 16 & 1;
+        uint32_t vec = psize ? 2 : 1, col_vec[4] = {}, tex_vec[8] = {};
+        for (uint32_t k = 0; k < vcol; ++k) col_vec[k] = vec++;
         ntex = 0;
         for (uint32_t k = 0; k < 8; ++k) {
             tex_comps[k] = f1 >> (3 * k) & 7;
@@ -1934,13 +2141,13 @@ struct Card {
             m.code.swap(code), m.consts.swap(consts);
             if (!ok) return failf("vertex shader, vertex %u: %s", i, m.err.c_str());
             Vtx& o = cv[i];
-            o = Vtx{m.out[0][0], m.out[0][1], m.out[0][2], m.out[0][3], {}, {}};
+            o = Vtx{m.out[0][0], m.out[0][1], m.out[0][2], m.out[0][3], {}, {}, psize ? m.out[1][0] : 0};
             if (!std::isfinite(o.x) || !std::isfinite(o.y) || !std::isfinite(o.z) || !std::isfinite(o.w))
                 return failf("vertex %u: position (%g %g %g %g) not finite or not written", i, o.x, o.y, o.z, o.w);
             for (uint32_t k = 0; k < 4; ++k)
                 for (uint32_t c = 0; c < 4; ++c) {
-                    if (k < ncol) o.col[k].v[c] = m.out[col_vec[k]][c];
-                    if (k < ncol && tcl_strict_outputs && std::isnan(o.col[k].v[c])) return failf("vertex %u: colour %u component %u never written", i, k, c);
+                    if (k < vcol) o.col[k].v[c] = m.out[col_vec[k]][c];
+                    if (k < vcol && tcl_strict_outputs && std::isnan(o.col[k].v[c])) return failf("vertex %u: colour %u component %u never written", i, k, c);
                 }
             for (uint32_t k = 0; k < 8; ++k)
                 for (uint32_t c = 0; c < 4 && tex_comps[k]; ++c) {
@@ -1949,22 +2156,41 @@ struct Card {
                 }
             ++tcl_vertices;
         }
+        // the GA: colours 0 and 1 after two-sided selection, stuffed texture coordinates in the RS input (10.7.5)
+        ga_vcol = vcol, ncol = std::min(vcol, 2u);
+        for (uint32_t k = 0; k < 8; ++k)
+            if (const uint32_t src = R(0x4008) >> (16 + 2 * k) & 3) tex_comps[k] = src == 1 ? 2 : 3, ntex = std::max(ntex, k + 1);
         if (!draw_setup()) return;
         // primitives (VAP_VF_CNTL.PRIM_TYPE): the provoking vertex counts in the order the vertices came, odd strip
         // triangles turn for the winding (UNVERIFIED: the doc has no order; Mesa's choice of FIRST, SECOND and LAST for
-        // GL's provoking vertices, r300_render.c:63-97, fits it)
+        // GL's provoking vertices, r300_render.c:63-97, fits it). Lines: FIRST the first end, the others the second
+        // (UNVERIFIED for THIRD); a loop closes from the last vertex to the first.
         const uint32_t prim = vf & 15, color = R(0x4278), pv = std::min(color >> 16 & 3, 2u);
-        const uint32_t tris = prim == 4 ? n / 3 : n >= 3 ? n - 2 : 0;
-        for (uint32_t t = 0; t < tris; ++t) {
-            const uint32_t s[3] = {prim == 4 ? 3 * t : prim == 6 ? t : 0, prim == 4 ? 3 * t + 1 : t + 1, prim == 4 ? 3 * t + 2 : t + 2};
-            Vtx tri[3] = {cv[s[0]], cv[s[1]], cv[s[2]]};
-            const Vtx& p = cv[s[pv]];
-            for (Vtx& v : tri)
-                for (uint32_t k = 0; k < ncol; ++k)
+        auto flat = [&](Vtx* v, uint32_t nv, const Vtx& p) {
+            for (uint32_t i = 0; i < nv; ++i)
+                for (uint32_t k = 0; k < vcol; ++k)
                     for (uint32_t c = 0; c < 4; ++c)
-                        if ((color >> (4 * k + (c == 3 ? 2 : 0)) & 3) == 1) v.col[k].v[c] = p.col[k].v[c];
-            if (prim == 6 && (t & 1)) std::swap(tri[0], tri[1]);
-            tcl_triangle(tri, cs);
+                        if ((color >> (4 * k + (c == 3 ? 2 : 0)) & 3) == 1) v[i].col[k].v[c] = p.col[k].v[c];
+        };
+        if ((R(0x4238) & 3) == 2) reg[0x4260 / 4] = 0; // stipple reset per packet
+        if (prim == 1) {
+            for (uint32_t i = 0; i < n; ++i) tcl_point(cv[i], cs);
+        } else if (prim == 2 || prim == 3 || prim == 12) {
+            const uint32_t lines = prim == 2 ? n / 2 : prim == 3 ? n - 1 : n >= 2 ? n : 0;
+            for (uint32_t l = 0; l < lines; ++l) {
+                Vtx e[2] = {cv[prim == 2 ? 2 * l : l], cv[prim == 2 ? 2 * l + 1 : (l + 1) % n]};
+                flat(e, 2, e[pv ? 1 : 0]);
+                tcl_line(e[0], e[1], cs);
+            }
+        } else {
+            const uint32_t tris = prim == 4 ? n / 3 : n >= 3 ? n - 2 : 0;
+            for (uint32_t t = 0; t < tris; ++t) {
+                const uint32_t s[3] = {prim == 4 ? 3 * t : prim == 6 ? t : 0, prim == 4 ? 3 * t + 1 : t + 1, prim == 4 ? 3 * t + 2 : t + 2};
+                Vtx tri[3] = {cv[s[0]], cv[s[1]], cv[s[2]]};
+                flat(tri, 3, cv[s[pv]]);
+                if (prim == 6 && (t & 1)) std::swap(tri[0], tri[1]);
+                tcl_triangle(tri, cs);
+            }
         }
         pvs_busy = true;
         pvs_code_used[0] = first, pvs_code_used[1] = last, pvs_const_used[0] = cbase, pvs_const_used[1] = cbase + maxc;

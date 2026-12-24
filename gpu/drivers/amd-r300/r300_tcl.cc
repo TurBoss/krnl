@@ -19,10 +19,17 @@ struct Vs {
     bool ok = false;
 };
 
-Vs* create(const S::Module& vs, bool r500) {
+Vs* create(const S::Module& vs, bool r500, bool wpos) {
     Vs* v = usr::make<Vs>();
-    if (v) v->ok = pvs::compile(vs, r500, v->p, v->why);
+    pvs::Options o;
+    o.want_wpos = wpos;
+    if (v) v->ok = pvs::compile(vs, r500, v->p, v->why, o);
     return v;
+}
+bool wants_wpos(const fs::Program& f) {
+    for (const fs::Input& in : f.inputs)
+        if (in.io == fs::kWpos) return true;
+    return false;
 }
 void destroy(Vs* v) {
     if (v) usr::destroy(v);
@@ -134,33 +141,127 @@ bool elements(R300Dev* d, const pipe::State& st, const Vs& v, Draw& dw, const ch
     return true;
 }
 
-bool prim_of(PipePrim p, uint32_t& vf) {
+// VAP_VF_CNTL PRIM_TYPE, the vertices of the smallest primitive and of the step between packets
+// split: quads, quad strips and polygons as triangle lists of the CPU's indices, the provoking vertex last
+struct Prim {
+    uint32_t vf = 0, min = 0;
+    PipePrim split = PipePrim::kPatches;
+    bool poly = false;
+    bool is_split() const { return split != PipePrim::kPatches; }
+};
+bool prim_of(PipePrim p, Prim& o) {
     switch (p) {
-    case PipePrim::kTriangles: return vf = 4, true;
-    case PipePrim::kTriangleFan: return vf = 5, true;
-    case PipePrim::kTriangleStrip: return vf = 6, true;
+    case PipePrim::kPoints: return o = {1, 1}, true;
+    case PipePrim::kLines: return o = {2, 2}, true;
+    case PipePrim::kLineStrip: return o = {3, 2}, true;
+    case PipePrim::kLineLoop: return o = {12, 2}, true;
+    case PipePrim::kTriangles: return o = {4, 3, PipePrim::kPatches, true}, true;
+    case PipePrim::kTriangleFan: return o = {5, 3, PipePrim::kPatches, true}, true;
+    case PipePrim::kTriangleStrip: return o = {6, 3, PipePrim::kPatches, true}, true;
+    case PipePrim::kQuads: case PipePrim::kQuadStrip: case PipePrim::kPolygon: return o = {4, 3, p, true}, true;
     default: return false;
     }
 }
 
+// Triangles of one quad list, quad strip or polygon with the GL provoking vertex last (GL 4.6 Table 13.2): quad
+// (a, b, c, d) as (a, b, d), (b, c, d); quad strip quad (a, b, d, c) as (a, b, d), (c, a, d); polygon (v0, vi, vi+1)
+// as (vi, vi+1, v0)
+bool split_tris(PipePrim p, const uint32_t* ix, uint32_t n, gpu::Vec<uint32_t>& t) {
+    auto tri = [&](uint32_t a, uint32_t b, uint32_t c) { (void)t.push(a), (void)t.push(b), (void)t.push(c); };
+    if (p == PipePrim::kQuads)
+        for (uint32_t i = 0; i + 3u < n; i += 4) tri(ix[i], ix[i + 1], ix[i + 3]), tri(ix[i + 1], ix[i + 2], ix[i + 3]);
+    else if (p == PipePrim::kQuadStrip)
+        for (uint32_t i = 0; i + 3u < n; i += 2) tri(ix[i], ix[i + 1], ix[i + 3]), tri(ix[i + 2], ix[i], ix[i + 3]);
+    else
+        for (uint32_t i = 1; i + 1u < n; ++i) tri(ix[i], ix[i + 1], ix[0]);
+    return !t.failed();
+}
+
+// SU_POLY_OFFSET_ENABLE FRONT, BACK from the polygon mode of each face (GL 4.6 14.6.5); points and lines have none
+uint32_t offset_enable(const pipe::State& st) {
+    auto on = [&](abi::PipePolyMode m) {
+        const uint32_t f = st.rs.flags;
+        return m == abi::PipePolyMode::kFill ? (f & abi::kPipeRsOffsetFill) != 0 : m == abi::PipePolyMode::kLine ? (f & abi::kPipeRsOffsetLine) != 0
+                                                                                                                 : (f & abi::kPipeRsOffsetPoint) != 0;
+    };
+    return (on(st.rs.poly_front) ? 1u : 0u) | (on(st.rs.poly_back) ? 2u : 0u);
+}
+
+// VAP output format. Without two-sided colours the back colours become texture coordinate sets ahead of the others,
+// since the setup engine takes colours 2 and 3 on back faces whenever they are present (r5xx 7.1)
+struct Out {
+    uint32_t fmt0 = 0, fmt1 = 0, shift = 0; // shift: sets ahead of the program's texture coordinates
+};
+bool out_of(const pvs::Program& p, bool two_side, Out& o, const char*& why) {
+    o = {p.out_fmt0, p.out_fmt1, 0};
+    const uint32_t front = p.out_fmt0 >> 1 & 3u, back = p.out_fmt0 >> 3 & 3u;
+    // the VAP's colours from 0 up (r5xx 7.4.5): two-sided colours need all four
+    if (front == 2u || (two_side && back && (front != 3u || back != 3u))) return why = "tcl: colours not from 0 up", false;
+    if (!back || two_side) return true;
+    uint32_t ntex = 0, nb = static_cast<uint32_t>(__builtin_popcount(back));
+    while (ntex < 8 && (p.out_fmt1 >> 3 * ntex & 7u)) ++ntex;
+    if (ntex + nb > 8) return why = "tcl: back colours", false;
+    o.fmt0 &= ~(3u << 3), o.shift = nb, o.fmt1 = p.out_fmt1 << 3 * nb;
+    for (uint32_t k = 0; k < nb; ++k) o.fmt1 |= 4u << 3 * k;
+    return true;
+}
+
+constexpr float kMaxPointSize = 64.0f; // pipe_caps
+
+// GA_POLY_MODE polygon type: points, lines, triangles
+uint32_t ptype(abi::PipePolyMode m) { return m == abi::PipePolyMode::kPoint ? 0u : m == abi::PipePolyMode::kLine ? 1u : 2u; }
+
 // Rasterizer slot of each fragment program input from the PVS outputs (r5xx RS_IP, RS_INST; r3xx RS_IP)
-bool rs_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, const fs::Program& f, Regs& r, const char*& why) {
-    uint32_t colors = 0, cptr[4] = {}, comps[8], base[8], total = 0;
-    for (uint32_t c = 0; c < 4; ++c)
-        if (p.out_fmt0 >> (1 + c) & 1u) cptr[c] = colors++;
-    for (uint32_t k = 0; k < 8; ++k) comps[k] = p.out_fmt1 >> 3 * k & 7u, base[k] = total, total += comps[k];
+// colours 0 and 1 only: back colours replace them on back faces; flat colours per GA_COLOR_CONTROL
+// colours 0 and 1 only: back colours replace them on back faces; flat colours per GA_COLOR_CONTROL. The point coordinate
+// is the set after the VAP's, stuffed with (S, T) on points (r5xx 10.7.1, 10.7.5)
+bool rs_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, const Out& o, const Prim& pr, const fs::Program& f, Regs& r,
+             const char*& why) {
+    uint32_t colors = 0, cptr[2] = {}, comps[8], base[8], total = 0, shade = kGouraud, sets = 0;
+    const bool flat_colors = st.rs.flags & abi::kPipeRsFlatShade;
+    for (uint32_t c = 0; c < 2; ++c)
+        if (o.fmt0 >> (1 + c) & 1u) cptr[c] = colors++;
+    for (uint32_t k = 0; k < 8; ++k) {
+        comps[k] = o.fmt1 >> 3 * k & 7u, base[k] = total, total += comps[k];
+        if (comps[k]) sets = k + 1u;
+    }
+    int sprite = -1;
+    r[kGbEnable] = 0u;
     const uint32_t n = f.inputs.size();
     if (n > kRsSlots) return why = "tcl: fragment inputs", false;
     for (uint32_t i = 0; i < n; ++i) {
         const fs::Input& in = f.inputs[i];
-        if (in.io == fs::kWpos) return why = "tcl: fragment coordinate", false;
-        const S::Io& io = st.fs_ir->inputs[in.io];
-        if (io.sem == S::Sem::kPointCoord || io.interp != S::Interp::kSmooth || io.sample) return why = "tcl: fragment input", false;
-        int color = -1, tex = -1;
-        if (io.sem == S::Sem::kColor && io.index < 2 && p.color[io.index].mask && (p.out_fmt0 >> (1 + io.index) & 1u)) color = io.index;
-        for (uint32_t k = 0; k < 8 && color < 0 && tex < 0; ++k)
-            if (p.tex[k].mask && comps[k] && p.tex[k].sem == io.sem && p.tex[k].index == io.index) tex = static_cast<int>(k);
         const uint32_t t = in.temp;
+        if (in.io == fs::kWpos) { // the clip position the program turns into window coordinates
+            if (p.wpos_tex == pvs::kNoSlot) return why = "tcl: fragment coordinate", false;
+            // points and lines carry their vertices' values across their width, not the pixel's position
+            if (!pr.poly || st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill)
+                return why = "tcl: fragment coordinate of points and lines", false;
+            const uint32_t k = p.wpos_tex + o.shift, b = base[k];
+            uint32_t ip = 0;
+            for (uint32_t j = 0; j < 4; ++j) ip |= d->is_r500 ? (b + j) << 6 * j : j << (13 + 3 * j);
+            r[kRsIp0 + i] = d->is_r500 ? ip : ip | b, r[kRsInst0 + i] = d->is_r500 ? i | 1u << 4 | t << 5 : i | 1u << 3 | t << 6;
+            continue;
+        }
+        const S::Io& io = st.fs_ir->inputs[in.io];
+        if (io.interp == S::Interp::kNoPerspective || io.sample) return why = "tcl: fragment input", false;
+        int color = -1, tex = -1;
+        if (io.sem == S::Sem::kPointCoord && pr.vf == 1) { // outside points zeros, as GL leaves it undefined
+            if (sprite < 0) {
+                if (sets == 8) return why = "tcl: point coordinate", false;
+                sprite = static_cast<int>(sets), comps[sets] = 2, base[sets] = total, total += 2;
+                r[kGbEnable] = kGbPointStuff | kGbTexSt << (kGbTexSourceShift + 2u * sets);
+            }
+            tex = sprite;
+        }
+        if (io.sem == S::Sem::kColor && io.index < 2 && p.color[io.index].mask && (o.fmt0 >> (1 + io.index) & 1u)) color = io.index;
+        for (uint32_t k = 0; k + o.shift < 8 && color < 0 && tex < 0; ++k)
+            if (p.tex[k].mask && comps[k + o.shift] && p.tex[k].sem == io.sem && p.tex[k].index == io.index) tex = static_cast<int>(k + o.shift);
+        const bool flat = io.interp == S::Interp::kFlat || (flat_colors && io.sem == S::Sem::kColor);
+        if (flat && color < 0) return why = "tcl: flat input outside the colours", false;
+        if (flat) // the field of the rasterized colour, of the VAP's and of its back colour, UNVERIFIED which one counts
+            for (uint32_t c = 0; c < 4; ++c)
+                if (c == cptr[color] || c == static_cast<uint32_t>(color) || c == color + 2u) shade = (shade & ~(15u << 4 * c)) | 5u << 4 * c;
         uint32_t ip = 0, inst = 0;
         if (color >= 0) {
             ip = d->is_r500 ? cptr[color] << 24 : cptr[color] << 6; // COL_FMT 0: R, G, B, A
@@ -176,12 +277,16 @@ bool rs_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, con
         }
         r[kRsIp0 + i] = ip, r[kRsInst0 + i] = inst;
     }
+    r[kGaColorCntl] = shade | (st.rs.flags & abi::kPipeRsFlatFirst ? 0u : 3u) << kGaProvokingShift; // the first or the last vertex
+    // corners: V0 lower left (largest y) S0, T0; V2 upper right S1, T1; the point coordinate's t from the top or bottom
+    const bool lower = st.rs.flags & abi::kPipeRsPointSpriteLowerLeft;
+    r[kGaPointS0] = 0u, r[kGaPointS0 + 1] = fm::bits(lower ? 0.0f : 1.0f), r[kGaPointS0 + 2] = fm::bits(1.0f), r[kGaPointS0 + 3] = fm::bits(lower ? 1.0f : 0.0f);
     r[kRsCount] = rs_count(total, colors);
     r[kRsInstCount] = n ? n - 1u : 0u;
     return true;
 }
 
-void vap_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, const Draw& dw, Regs& r) {
+void vap_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, const Out& o, const Draw& dw, Regs& r) {
     const uint32_t fpus = d->chip->vert_fpus;
     const bool halfz = st.rs.flags & abi::kPipeRsClipHalfZ;
     r[kVapCntl] = vap_cntl(p.vap_cntl_slots, p.vap_cntl_cntlrs, fpus, 12) | (halfz ? kVapDxClipSpace : 0u); // 12: Mesa r300_emit.c:1259, UNVERIFIED
@@ -197,10 +302,25 @@ void vap_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, co
     for (uint32_t i = 0; i < 6; ++i) r[kVport0 + i] = fm::bits(vport[i]);
     r[kVtxSize] = 0u;
     r[kVtxStateCntl] = 0x5555u; // as Mesa r300_state_derived.c:331, UNVERIFIED
-    uint32_t assm = 1u | ((p.out_fmt0 >> 1 & 15u) ? 4u : 0u);
-    for (uint32_t k = 0; k < 8; ++k) assm |= (p.out_fmt1 >> 3 * k & 7u) ? 1u << (10 + k) : 0u;
+    uint32_t assm = 1u | ((o.fmt0 >> 1 & 15u) ? 4u : 0u);
+    for (uint32_t k = 0; k < 8; ++k) assm |= (o.fmt1 >> 3 * k & 7u) ? 1u << (10 + k) : 0u;
     r[kVsmVtxAssm] = assm; // VAP_VSM_VTX_ASSM of the outputs as Mesa r300_state_derived.c:334-397, UNVERIFIED
-    r[kOutVtxFmt0] = p.out_fmt0, r[kOutVtxFmt1] = p.out_fmt1;
+    r[kOutVtxFmt0] = o.fmt0, r[kOutVtxFmt1] = o.fmt1;
+    // points and lines in subpixels (GB_TILE_CONFIG SUBPIXEL): half sizes; aliased widths rounded (GL 2.1 3.4.2)
+    const uint32_t hp = static_cast<uint32_t>(fm::clamp(st.rs.point_size, 1.0f, kMaxPointSize) * (kSubpixels / 2u) + 0.5f);
+    const uint32_t lo = kSubpixels / 2u, hi = static_cast<uint32_t>(kMaxPointSize) * (kSubpixels / 2u);
+    r[kGaPointSize] = hp | hp << 16;
+    r[kGaPointMinmax] = p.psize && (st.rs.flags & abi::kPipeRsProgPointSize) ? lo | hi << 16 : hp | hp << 16;
+    const float lw = fm::clamp(fm::round_even(st.rs.line_width), 1.0f, kMaxPointSize);
+    r[kGaLineCntl] = static_cast<uint32_t>(lw) * (kSubpixels / 2u) | kGaLineEndSquare;
+    const abi::PipePolyMode pf = st.rs.poly_front, pb = st.rs.poly_back;
+    r[kGaPolyMode] = pf != abi::PipePolyMode::kFill || pb != abi::PipePolyMode::kFill ? kGaPolyDual | ptype(pf) << 4 | ptype(pb) << 7 : 0u;
+    // offset in the SU's 0..2^24-1 depth after the slope per subpixel (SU_POLY_OFFSET_*); a unit is two depth steps
+    // (r of GL 4.6 14.6.5, as the software pipe and Mesa r300_state.c:1636-1650)
+    r[kSuOffsetEnable] = st.zs.valid() ? offset_enable(st) : 0u;
+    const float res = 2.0f * 16777215.0f / (st.zs.fmt == PipeFmt::kZ16Unorm ? 65536.0f : 16777216.0f);
+    const uint32_t scale = fm::bits(st.rs.offset_factor * static_cast<float>(kSubpixels)), units = fm::bits(st.rs.offset_units * res);
+    r[kSuOffset0] = r[kSuOffset0 + 2] = scale, r[kSuOffset0 + 1] = r[kSuOffset0 + 3] = units;
     for (uint32_t i = 0; i < 8; ++i) r[kPsc0 + i] = 0u, r[kPscExt0 + i] = 0u;
     const uint32_t n = dw.el.size();
     for (uint32_t i = 0; i < n; ++i) {
@@ -297,10 +417,11 @@ void index_range(R300Dev* d, uint32_t max) {
     r300_emit_reg(d, kRegVapVfMaxVtxIndx, max), r300_emit_reg(d, kRegVapVfMinVtxIndx, 0u);
 }
 
-// Indices of one primitive of a strip, fan or list in packets of at most `per` indices
-void send_indices(R300Dev* d, uint32_t vf, const uint32_t* ix, uint32_t n, bool wide) {
-    const uint32_t prim = vf & 15u, per = wide ? 16380u : 32760u; // multiples of 6: whole triangles, strips in step
-    auto packet = [&](const uint32_t* a, uint32_t na, uint32_t head) { // head: a fan's first index ahead of a
+// Indices of one primitive in packets of at most `per` indices: lists in whole primitives, strips overlapping, fans
+// again from their first index, loops as a strip and the closing line
+void send_indices(R300Dev* d, const Prim& pr, const uint32_t* ix, uint32_t n, bool wide) {
+    const uint32_t per = wide ? 16380u : 32760u; // multiples of 6: whole points, lines and triangles, strips in step
+    auto packet = [&](uint32_t vf, const uint32_t* a, uint32_t na, uint32_t head) { // head: a fan's first index ahead of a
         const uint32_t k = na + (head != ~0u ? 1u : 0u), dws = wide ? k : (k + 1u) / 2u;
         r300_cp_reserve(d, 2u + dws);
         r300_cp_push(d, pm4_type3(kPm4DrawIndx2, 1u + dws));
@@ -315,30 +436,45 @@ void send_indices(R300Dev* d, uint32_t vf, const uint32_t* ix, uint32_t n, bool 
         for (uint32_t i = 0; i < na; ++i) out(a[i]);
         if (have) r300_cp_push(d, half);
     };
-    if (n <= per) return packet(ix, n, ~0u);
-    if (prim == 4) {
-        for (uint32_t at = 0; at + 2u < n; at += per) packet(ix + at, n - at < per ? (n - at) / 3u * 3u : per, ~0u);
-    } else if (prim == 6) { // even steps keep the winding
-        for (uint32_t at = 0; at + 2u < n; at += per - 2u) packet(ix + at, n - at < per ? n - at : per, ~0u);
-    } else {
-        for (uint32_t at = 1; at + 1u < n; at += per - 2u) packet(ix + at, n - at < per - 1u ? n - at : per - 1u, ix[0]);
+    const bool whole = pr.vf == 1 || pr.vf == 2 || pr.vf == 4; // lists: an incomplete last primitive is not drawn
+    if (whole) n = n / pr.min * pr.min;
+    if (n <= per) return packet(pr.vf, ix, n, ~0u);
+    switch (pr.vf) {
+    case 3: case 12: // line strips and loops
+        for (uint32_t at = 0; at + 1u < n; at += per - 1u) packet(3, ix + at, n - at < per ? n - at : per, ~0u);
+        if (pr.vf == 12) {
+            const uint32_t close[2] = {ix[n - 1u], ix[0]};
+            packet(2, close, 2, ~0u);
+        }
+        break;
+    case 6: // even steps keep the winding
+        for (uint32_t at = 0; at + 2u < n; at += per - 2u) packet(6, ix + at, n - at < per ? n - at : per, ~0u);
+        break;
+    case 5:
+        for (uint32_t at = 1; at + 1u < n; at += per - 2u) packet(5, ix + at, n - at < per - 1u ? n - at : per - 1u, ix[0]);
+        break;
+    default:
+        for (uint32_t at = 0; at + pr.min <= n; at += per) packet(pr.vf, ix + at, n - at < per ? (n - at) / pr.min * pr.min : per, ~0u);
     }
 }
 
 } // namespace
 
 bool usable(const R300Dev* d, const pipe::State& st, const pipe::Draw& dr, const Vs* v, const fs::Program& f, const char*& why) {
-    uint32_t vf;
+    Prim pr;
+    Out o;
     if (!d->chip->vert_fpus) return why = "tcl: no vertex engines", false;
     if (!v || !v->ok) return why = tcl::why(v), false;
-    if (!prim_of(dr.prim, vf)) return why = "tcl: primitive", false;
-    const uint32_t off = abi::kPipeRsTwoSide | abi::kPipeRsPolyStipple | abi::kPipeRsFlatShade | abi::kPipeRsDepthClamp | abi::kPipeRsOffsetFill;
-    if (st.rs.flags & off) return why = "tcl: rasterizer state", false;
-    if (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill) return why = "tcl: polygon mode", false;
+    if (!prim_of(dr.prim, pr)) return why = "tcl: primitive", false;
+    const bool fill = st.rs.poly_front == abi::PipePolyMode::kFill && st.rs.poly_back == abi::PipePolyMode::kFill;
+    if (pr.is_split() && !fill) return why = "tcl: unfilled quads and polygons", false;
+    if (st.rs.flags & (abi::kPipeRsPolyStipple | abi::kPipeRsLineStipple | abi::kPipeRsDepthClamp)) return why = "tcl: rasterizer state", false;
+    if (offset_enable(st) && st.rs.offset_clamp != 0.0f) return why = "tcl: offset clamp", false;
     if (st.rs.clip_mask || v->p.clip_tex != pvs::kNoSlot) return why = "tcl: clip distances", false;
     if (dr.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return why = "tcl: indices", false;
+    if (!out_of(v->p, st.rs.flags & abi::kPipeRsTwoSide, o, why)) return false;
     Regs r;
-    if (!rs_regs(d, st, v->p, f, r, why)) return false;
+    if (!rs_regs(d, st, v->p, o, pr, f, r, why)) return false;
     Draw dw;
     return elements(const_cast<R300Dev*>(d), st, *v, dw, why, false);
 }
@@ -348,17 +484,20 @@ bool draw(R300Dev* d, const pipe::State& st, const pipe::Draw& dr, const Vs& v, 
     Regs r = base;
     const char* why = nullptr;
     Draw dw;
-    uint32_t vf = 0;
-    (void)prim_of(dr.prim, vf);
-    if (!elements(d, st, v, dw, why, true) || !rs_regs(d, st, v.p, f, r, why)) return false;
-    vap_regs(d, st, v.p, dw, r);
+    Prim pr;
+    Out o;
+    if (!prim_of(dr.prim, pr) || !out_of(v.p, st.rs.flags & abi::kPipeRsTwoSide, o, why)) return false;
+    if (!elements(d, st, v, dw, why, true) || !rs_regs(d, st, v.p, o, pr, f, r, why)) return false;
+    vap_regs(d, st, v.p, o, dw, r);
     // the indices: of the index buffer with the base vertex, restarts as primitives of their own
     gpu::Vec<uint32_t>& ix = g.indices;
     ix.clear();
     uint32_t max = 0;
-    const bool list = !dr.indexed && dr.count <= kMaxVerts;
+    const bool list = !dr.indexed && dr.count <= kMaxVerts && !pr.is_split();
+    const uint32_t count = pr.vf == 1 || pr.vf == 2 || pr.vf == 4 ? dr.count / pr.min * pr.min : dr.count;
+    if (!dr.indexed && count < pr.min) return true;
     if (list) {
-        max = dr.count ? dr.count - 1u : 0u;
+        max = count - 1u;
     } else {
         const uint8_t* ib = dr.indexed && st.ib.mem.size ? reinterpret_cast<const uint8_t*>(const_cast<const uint32_t*>(d->base.pixels)) + st.ib.mem.vram : nullptr;
         const uint32_t b = st.ib.index_bytes;
@@ -378,6 +517,12 @@ bool draw(R300Dev* d, const pipe::State& st, const pipe::Draw& dr, const Vs& v, 
         }
         if (ix.failed()) return false;
     }
+    g.tris.clear();
+    for (uint32_t at = 0, end; pr.is_split() && at < ix.size(); at = end + 1u) {
+        for (end = at; end < ix.size() && ix[end] != ~0u;) ++end;
+        if (!split_tris(pr.split, ix.data() + at, end - at, g.tris)) return false;
+    }
+    const gpu::Vec<uint32_t>& sent = pr.is_split() ? g.tris : ix;
     // vertices past a buffer's end take the CPU's vertex stage
     const uint32_t first = list ? dr.first : 0u, top = first + max;
     for (const Elem& e : dw.el) {
@@ -395,14 +540,14 @@ bool draw(R300Dev* d, const pipe::State& st, const pipe::Draw& dr, const Vs& v, 
         if (list) {
             r300_cp_reserve(d, 2u);
             r300_cp_push(d, pm4_type3(kPm4DrawVbuf2, 1u));
-            r300_cp_push(d, vf | kVfWalkList | dr.count << 16);
+            r300_cp_push(d, pr.vf | kVfWalkList | count << 16);
             continue;
         }
         uint32_t at = 0;
-        while (at < ix.size()) {
+        while (at < sent.size()) {
             uint32_t end = at;
-            while (end < ix.size() && ix[end] != ~0u) ++end;
-            if (end - at >= 3u) send_indices(d, vf, ix.data() + at, end - at, wide);
+            while (end < sent.size() && sent[end] != ~0u) ++end;
+            if (end - at >= pr.min) send_indices(d, pr, sent.data() + at, end - at, wide);
             at = end + 1u;
         }
     }

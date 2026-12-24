@@ -226,6 +226,8 @@ void bypass_regs(const R300Dev* d, Regs& r) {
     const uint32_t fpus = d->chip->vert_fpus ? d->chip->vert_fpus : 2u;
     r[kVapCntl] = vap_cntl(10, 5, fpus, 5); // UNVERIFIED for TCL bypass: Mesa r300_context.c:334-337
     r[kVapStatus] = kVapPvsBypass, r[kVteCntl] = kVteXyFmt | kVteZFmt, r[kClipCntl] = kVapClipDisable, r[kCullMode] = 0u;
+    for (uint32_t i = kGaPointS0; i < kVtxSize; ++i) r[i] = 0u;
+    r[kGaColorCntl] = kGouraud;
 }
 
 void send_state(R300Dev* d, const Regs& to) {
