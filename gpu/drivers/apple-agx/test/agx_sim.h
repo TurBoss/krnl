@@ -1,0 +1,780 @@
+// Apple AGX (G13) instruction interpreter for host tests, written from the applegpu pseudocode
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+// Decodes the encodings of github.com/dougallj/applegpu (applegpu.py, docs.html "Instructions", "Operands")
+// independently of the driver's encoder. Fixed-function parts are models the test supplies: interpolation
+// (iter / ldcf return the per-lane values in cf), texturing (a callback) and the tile buffer (raw words).
+// Behaviour the documents leave open is chosen here and marked UNVERIFIED.
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace agxsim {
+
+constexpr uint32_t kMaxLanes = 32;
+
+inline float f(uint32_t u) { float x; std::memcpy(&x, &u, 4); return x; }
+inline uint32_t u(float x) { uint32_t v; std::memcpy(&v, &x, 4); return v; }
+
+inline float ftz(float x) { return std::fpclassify(x) == FP_SUBNORMAL ? std::copysign(0.0f, x) : x; }
+
+inline float half_to_float(uint16_t h) {
+    const uint32_t s = h >> 15, e = (h >> 10) & 31u, m = h & 1023u;
+    float v;
+    if (e == 0) v = std::ldexp(static_cast<float>(m), -24);
+    else if (e == 31) v = m ? NAN : INFINITY;
+    else v = std::ldexp(static_cast<float>(m | 1024u), static_cast<int>(e) - 25);
+    return s ? -v : v;
+}
+
+// Round to nearest even
+inline uint16_t float_to_half(float x) {
+    const uint32_t b = u(x), s = (b >> 16) & 0x8000u;
+    if (std::isnan(x)) return static_cast<uint16_t>(s | 0x7e00u);
+    const float a = std::fabs(x);
+    if (a >= 65520.0f) return static_cast<uint16_t>(s | 0x7c00u);
+    if (a < std::ldexp(1.0f, -14)) {
+        const float q = std::nearbyint(a * std::ldexp(1.0f, 24));
+        return static_cast<uint16_t>(s | static_cast<uint32_t>(q));
+    }
+    int e;
+    const float fr = std::frexp(a, &e); // a = fr * 2^e, fr in [0.5, 1)
+    uint32_t m = static_cast<uint32_t>(std::nearbyint(fr * 2048.0f)); // 11 bits
+    if (m == 2048) m = 1024, ++e;
+    const uint32_t he = static_cast<uint32_t>(e + 14);
+    if (he >= 31) return static_cast<uint16_t>(s | 0x7c00u);
+    return static_cast<uint16_t>(s | he << 10 | (m & 1023u));
+}
+
+// docs.html "Helper Pseudocode": decode_float_immediate
+inline float decode_float_imm(uint32_t v) {
+    const uint32_t e = (v >> 4) & 7u, fr = v & 15u;
+    const double r = e == 0 ? fr / 64.0 : (16.0 + fr) * std::ldexp(1.0, static_cast<int>(e) - 7);
+    return static_cast<float>(v & 0x80u ? -r : r);
+}
+
+struct TexCall {
+    bool load = false;
+    uint32_t dim = 0, texture = 0, sampler = 0, lod_mode = 0, mask = 0;
+    uint32_t lane = 0;
+    uint32_t coord[4] = {}; // 32-bit words; arrays: the layer is a 16-bit integer in coord[comps]
+    uint32_t comps = 0;     // coordinate words before the layer
+    bool array = false;
+    float lod = 0;          // 16-bit float register of the register LOD forms
+    uint16_t lod_raw = 0;   // the same register as an integer (texture_load)
+    bool compare = false;
+    uint32_t ref = 0;
+};
+using TexFn = std::function<void(const TexCall&, uint32_t out[4])>;
+
+struct Machine {
+    uint32_t lanes = 4;
+    uint16_t r[256][kMaxLanes] = {};
+    uint16_t ureg[512] = {};
+    uint32_t exec = 0;
+    // Device memory: buffers at their GPU addresses
+    std::map<uint64_t, std::vector<uint8_t>> mem;
+    // Interpolated values of each coefficient register, per lane
+    std::vector<std::vector<uint32_t>> cf;
+    uint32_t sr_pos[2][kMaxLanes] = {}; // thread_position_in_grid x / y
+    uint32_t backfacing[kMaxLanes] = {};
+    TexFn tex;
+    // Results
+    std::map<uint32_t, uint32_t> vary[kMaxLanes];   // st_var index -> value
+    std::map<uint32_t, uint32_t> tile[kMaxLanes];   // tile byte offset -> raw word (i32 stores)
+    uint32_t depth[kMaxLanes] = {};
+    bool depth_written[kMaxLanes] = {};
+    bool killed[kMaxLanes] = {};
+    bool final_seen = false;
+    std::string err;
+    uint64_t steps = 0;
+    std::map<size_t, size_t> insts; // offset and size of each instruction executed
+    // Loads in flight: registers (halves) per wait slot that may not be read before a wait
+    std::vector<uint32_t> pending[2];
+
+    uint32_t g32(uint32_t h, uint32_t l) const { return r[h & 255][l] | static_cast<uint32_t>(r[(h + 1) & 255][l]) << 16; }
+    void s32(uint32_t h, uint32_t l, uint32_t v) { r[h & 255][l] = static_cast<uint16_t>(v), r[(h + 1) & 255][l] = static_cast<uint16_t>(v >> 16); }
+    uint32_t u32(uint32_t h) const { return ureg[h & 511] | static_cast<uint32_t>(ureg[(h + 1) & 511]) << 16; }
+    uint64_t u64(uint32_t h) const { return u32(h) | static_cast<uint64_t>(u32(h + 2)) << 32; }
+
+    void fail(const std::string& s) { if (err.empty()) err = s; }
+
+    // Bits of the instruction word (up to 12 bytes); get() marks the bits as part of a documented field, peek() does not
+    struct Bits {
+        uint8_t b[16] = {};
+        mutable uint8_t used[16] = {};
+        uint64_t peek(uint32_t start, uint32_t size) const {
+            uint64_t v = 0;
+            for (uint32_t i = 0; i < size; ++i) v |= static_cast<uint64_t>(b[(start + i) >> 3] >> ((start + i) & 7) & 1u) << i;
+            return v;
+        }
+        uint64_t get(uint32_t start, uint32_t size) const {
+            for (uint32_t i = 0; i < size; ++i) used[(start + i) >> 3] |= static_cast<uint8_t>(1u << ((start + i) & 7));
+            return peek(start, size);
+        }
+    };
+    // Registers read with the discard hint lose their value after the instruction (docs.html "Register Cache")
+    std::vector<std::pair<uint32_t, uint32_t>> discards, written;
+    void zero(const Bits& w, uint32_t start, uint32_t size) {
+        if (w.get(start, size)) fail("bits of a field documented as 0 set");
+    }
+
+    // Operand as read by one instruction
+    struct Opd {
+        enum K { kImm, kReg, kUreg, kBad } k = kBad;
+        uint32_t half = 0, bits = 16, value = 0;
+        bool sx = false;
+        uint32_t mods = 0; // float: bit 0 abs, bit 1 neg
+    };
+    void check_pending(uint32_t half, uint32_t bits) {
+        for (auto& p : pending)
+            for (uint32_t h : p)
+                if (h >= half && h < half + bits / 16) fail("register read before wait: half " + std::to_string(h));
+    }
+    uint64_t read(const Opd& o, uint32_t l) {
+        if (o.k == Opd::kImm) return o.value;
+        if (o.k == Opd::kUreg) return o.bits == 32 ? u32(o.half) : ureg[o.half & 511];
+        if (o.k == Opd::kReg) {
+            check_pending(o.half, o.bits);
+            if (o.bits == 16) return r[o.half & 255][l];
+            if (o.bits == 32) return g32(o.half, l);
+            return g32(o.half, l) | static_cast<uint64_t>(g32(o.half + 2, l)) << 32;
+        }
+        fail("bad operand");
+        return 0;
+    }
+    static int64_t sext(uint64_t v, uint32_t bits) { return bits >= 64 ? static_cast<int64_t>(v) : static_cast<int64_t>(v << (64 - bits)) >> (64 - bits); }
+
+    // docs.html "ALUSrc"
+    Opd alusrc(const Bits& w, uint32_t off, uint32_t ext, uint32_t max_size = 32) {
+        Opd o;
+        const uint32_t value = static_cast<uint32_t>(w.get(off, 6) | w.get(ext, 2) << 6), t = static_cast<uint32_t>(w.get(off + 6, 4));
+        if (t == 0) { o.k = Opd::kImm, o.value = value, o.bits = 16; return o; }
+        if (t >> 2 == 1) {
+            o.k = Opd::kUreg, o.half = value | (t & 1u) << 8, o.bits = t & 2u ? 32 : 16;
+            if (o.bits == 32 && (o.half & 1)) fail("odd 32-bit uniform");
+            return o;
+        }
+        if ((t & 3u) == 0) { fail("undefined ALUSrc flags"); return o; }
+        o.k = Opd::kReg, o.half = value;
+        if (t >> 2 == 3 && max_size >= 64) o.bits = 64;
+        else if (t >> 2 >= 2 && max_size >= 32) o.bits = 32;
+        else o.bits = 16;
+        if (o.bits > 16 && (value & 1)) fail("odd register pair");
+        if ((t & 3u) == 3) discards.push_back({o.half, o.bits});
+        return o;
+    }
+    // docs.html "CmpselSrc"
+    Opd cmpselsrc(const Bits& w, uint32_t off, uint32_t ext, bool d32) {
+        Opd o;
+        const uint32_t value = static_cast<uint32_t>(w.get(off, 6) | w.get(ext, 2) << 6), t = static_cast<uint32_t>(w.get(off + 6, 3));
+        if (t == 4) { o.k = Opd::kImm, o.value = value; return o; }
+        if (t >> 1 == 3) { o.k = Opd::kUreg, o.half = value | (t & 1u) << 8, o.bits = d32 ? 32 : 16; return o; }
+        if ((t & 3u) == 0 || t >> 2) { fail("undefined CmpselSrc flags"); return o; }
+        o.k = Opd::kReg, o.half = value, o.bits = d32 ? 32 : 16;
+        if (t == 3) discards.push_back({o.half, o.bits});
+        return o;
+    }
+    // docs.html "ALUDst": returns the half and the size
+    struct DstR { uint32_t half = 0, bits = 16; };
+    DstR aludst(const Bits& w, uint32_t ext, uint32_t max_size = 32) {
+        const uint32_t value = static_cast<uint32_t>(w.get(9, 6) | w.get(ext, 2) << 6), t = static_cast<uint32_t>(w.get(7, 2));
+        DstR d;
+        if ((t & 2u) && (value & 1u) && max_size >= 64) d.half = value - 1, d.bits = 64;
+        else if ((t & 2u) && max_size >= 32) d.half = value & ~1u, d.bits = 32;
+        else d.half = value, d.bits = 16;
+        return d;
+    }
+    void write(const DstR& d, uint32_t l, uint64_t v) {
+        written.push_back({d.half, d.bits});
+        for (auto& p : pending)
+            for (size_t i = 0; i < p.size(); ++i)
+                if (p[i] >= d.half && p[i] < d.half + d.bits / 16) fail("register written before wait");
+        if (d.bits == 16) r[d.half & 255][l] = static_cast<uint16_t>(v);
+        else if (d.bits == 32) s32(d.half, l, static_cast<uint32_t>(v));
+        else s32(d.half, l, static_cast<uint32_t>(v)), s32(d.half + 2, l, static_cast<uint32_t>(v >> 32));
+    }
+
+    // docs.html "FloatSrc": real value with modifiers
+    float fread(const Opd& o, uint32_t l) {
+        float x;
+        if (o.k == Opd::kImm) x = decode_float_imm(o.value);
+        else if (o.bits == 16) x = half_to_float(static_cast<uint16_t>(read(o, l)));
+        else x = ftz(f(static_cast<uint32_t>(read(o, l))));
+        if (o.mods & 1) x = std::fabs(x);
+        if (o.mods & 2) x = -x;
+        return x;
+    }
+    Opd floatsrc(const Bits& w, uint32_t off, uint32_t ext, uint32_t m) {
+        Opd o = alusrc(w, off, ext);
+        o.mods = static_cast<uint32_t>(w.get(m, 2));
+        return o;
+    }
+    // docs.html "FloatDst": 32-bit rounds and flushes denormals; saturation is on the real value, NaN gives 0 (UNVERIFIED)
+    void fwrite(const DstR& d, uint32_t l, float x, bool sat) {
+        if (sat) x = std::isnan(x) || x <= 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
+        if (d.bits == 16) write(d, l, float_to_half(x));
+        else write(d, l, u(ftz(x)));
+    }
+
+    bool icompare(uint32_t cc, uint64_t a, uint32_t ab, uint64_t b, uint32_t bb) {
+        bool r;
+        if (cc & 4u) {
+            const int64_t x = sext(a, ab), y = sext(b, bb);
+            r = (cc & 3u) == 0 ? x == y : (cc & 3u) == 1 ? x < y : x > y;
+        } else {
+            r = (cc & 3u) == 0 ? a == b : (cc & 3u) == 1 ? a < b : a > b;
+        }
+        if ((cc & 3u) == 3) fail("undefined icond");
+        return cc & 8u ? !r : r;
+    }
+    bool fcompare(uint32_t cc, float a, float b) {
+        bool r = false;
+        switch (cc & 7u) {
+        case 0: r = a == b; break;
+        case 1: r = a < b; break;
+        case 2: r = a > b; break;
+        default: fail("float condition without a consistent description"); break;
+        }
+        return cc & 8u ? !r : r;
+    }
+
+    std::vector<uint8_t>* buffer_at(uint64_t addr, uint64_t n, uint64_t& off) {
+        auto it = mem.upper_bound(addr);
+        if (it == mem.begin()) return nullptr;
+        --it;
+        if (addr < it->first || addr + n > it->first + it->second.size()) return nullptr;
+        off = addr - it->first;
+        return &it->second;
+    }
+
+    // Executes until stop; returns false with err set on a fault
+    bool run(const std::vector<uint8_t>& code, uint64_t max_steps = 1u << 22) {
+        exec = lanes >= 32 ? 0xffffffffu : (1u << lanes) - 1u;
+        size_t pc = 0;
+        while (err.empty()) {
+            if (pc >= code.size()) { fail("ran off the end"); break; }
+            if (++steps > max_steps) { fail("step limit"); break; }
+            Bits w;
+            for (size_t k = 0; k < 12 && pc + k < code.size(); ++k) w.b[k] = code[pc + k];
+            size_t size = 0, next_pc = 0;
+            bool jumped = false;
+            discards.clear(), written.clear();
+            const uint32_t op7 = static_cast<uint32_t>(w.peek(0, 7)), op6 = static_cast<uint32_t>(w.peek(0, 6)), op8 = static_cast<uint32_t>(w.peek(0, 8));
+            const uint32_t op16 = static_cast<uint32_t>(w.peek(0, 16));
+            auto sized = [&](uint32_t s, uint32_t l, uint32_t lbit = 15) {
+                size = w.get(lbit, 1) ? l : s;
+                for (size_t k = size; k < 16; ++k) w.b[k] = 0;
+            };
+            auto active = [&](uint32_t l) { return exec >> l & 1; };
+            if (op16 == 0x88) {
+                return true; // stop (applegpu.py:3555)
+            } else if (op16 == 0x08) {
+                fail("trap executed");
+            } else if (op16 == 0xc000 || op16 == 0xc020) {
+                size = 6; // jmp_exec_any / jmp_exec_none (applegpu.py:3599)
+                w.get(0, 16);
+                const int32_t off = static_cast<int32_t>(w.get(16, 32));
+                if ((op16 == 0xc000) == (exec != 0)) next_pc = static_cast<size_t>(static_cast<int64_t>(pc) + off), jumped = true;
+            } else if (op8 == 0x38) {
+                size = 2; // wait (applegpu.py:4475)
+                w.get(0, 8);
+                pending[w.get(8, 1)].clear();
+            } else if (op7 == 0x62) {
+                // mov_imm (applegpu.py:2311, 2341)
+                w.get(0, 7);
+                const bool imm32 = w.peek(8, 1);
+                sized(imm32 ? 6 : 4, imm32 ? 8 : 6);
+                const DstR d = aludst(w, imm32 ? 60 : 44);
+                const uint32_t v = static_cast<uint32_t>(w.get(16, imm32 ? 32 : 16));
+                if (imm32) w.get(62, 1);
+                if ((d.bits == 16) == imm32) fail("mov_imm size");
+                for (uint32_t l = 0; l < lanes; ++l) if (active(l)) write(d, l, v);
+            } else if (op7 == 0x72 && !w.peek(15, 1)) {
+                size = 4; // get_sr (applegpu.py:2373)
+                w.get(0, 7), w.get(15, 1);
+                const DstR d = aludst(w, 28);
+                const uint32_t sr = static_cast<uint32_t>(w.get(16, 6) | w.get(26, 2) << 6);
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    if (!active(l)) continue;
+                    uint32_t v = 0;
+                    if (sr == 80) v = sr_pos[0][l];
+                    else if (sr == 81) v = sr_pos[1][l];
+                    else if (sr == 62) v = backfacing[l];
+                    else fail("special register " + std::to_string(sr));
+                    write(d, l, v);
+                }
+            } else if (op6 == 0x2a || op6 == 0x1a || op6 == 0x0a) {
+                sized(4, 6); // fadd32, fmul32, unary (applegpu.py:3297, 3345, 3392)
+                w.get(0, 6);
+                const DstR d = aludst(w, 44);
+                const bool sat = w.get(6, 1);
+                const Opd a = floatsrc(w, 16, 42, 26);
+                Opd b;
+                uint32_t fop = 0;
+                if (op6 == 0x0a) {
+                    fop = static_cast<uint32_t>(w.get(28, 6));
+                    zero(w, 34, 8);
+                    if (fop == 0x04 || fop == 0x06) w.get(46, 1);
+                } else {
+                    b = floatsrc(w, 28, 40, 38);
+                }
+                float av[kMaxLanes] = {}, res[kMaxLanes] = {};
+                for (uint32_t l = 0; l < lanes; ++l) av[l] = fread(a, l);
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    if (!active(l)) continue;
+                    if (op6 == 0x2a) res[l] = std::fma(av[l], 1.0f, fread(b, l));
+                    else if (op6 == 0x1a) res[l] = av[l] * fread(b, l);
+                    else res[l] = funop(fop, av, l);
+                }
+                for (uint32_t l = 0; l < lanes; ++l) if (active(l)) fwrite(d, l, res[l], sat);
+            } else if (op6 == 0x3a) {
+                sized(6, 8); // fmadd32 (applegpu.py:3210)
+                w.get(0, 6);
+                const DstR d = aludst(w, 60);
+                const bool sat = w.get(6, 1);
+                const Opd a = floatsrc(w, 16, 58, 26), b = floatsrc(w, 28, 56, 38), c = floatsrc(w, 40, 54, 50);
+                for (uint32_t l = 0; l < lanes; ++l)
+                    if (active(l)) fwrite(d, l, std::fma(fread(a, l), fread(b, l), fread(c, l)), sat);
+            } else if ((op6 == 0x0e || op6 == 0x1e) && !w.peek(15, 1)) {
+                size = 8; // iadd, imadd (applegpu.py:2496, 2575)
+                w.get(0, 6), w.get(15, 1);
+                const bool mad = op6 == 0x1e;
+                const DstR d = aludst(w, mad ? 60 : 44, 64);
+                Opd a = alusrc(w, 16, mad ? 58 : 42, mad ? 32 : 64), b = alusrc(w, 28, mad ? 56 : 40, mad ? 32 : 64), c;
+                a.sx = w.get(26, 1), b.sx = w.get(38, 1);
+                if (mad) c = alusrc(w, 40, 54, 64), c.sx = w.get(50, 1);
+                const bool sat = w.get(6, 1), neg = w.get(27, 1);
+                const uint32_t shift = static_cast<uint32_t>(w.get(39, 1) | w.get(52, 2) << 1);
+                auto val = [&](const Opd& o, uint32_t l) { return o.sx ? static_cast<__int128>(sext(read(o, l), o.bits)) : static_cast<__int128>(read(o, l)); };
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    if (!active(l)) continue;
+                    __int128 x = val(a, l), y = val(b, l), res;
+                    if (mad) {
+                        __int128 z = val(c, l);
+                        if (neg) z = -z;
+                        z = shift < 5 ? z * (static_cast<__int128>(1) << shift) : 0;
+                        res = x * y + z;
+                        if (sat && shift == 0 && c.bits <= 32 && d.bits <= 32) res = saturate(res, d.bits, a.sx || b.sx || c.sx);
+                    } else {
+                        if (neg) y = -y;
+                        y = shift < 5 ? y * (static_cast<__int128>(1) << shift) : 0;
+                        res = x + y;
+                        if (sat && shift == 0 && a.bits <= 32 && b.bits <= 32 && d.bits <= 32) res = saturate(res, d.bits, a.sx || b.sx);
+                    }
+                    write(d, l, static_cast<uint64_t>(res));
+                }
+            } else if (op7 == 0x7e && !w.peek(15, 1)) {
+                size = 6; // bitop (applegpu.py:2947)
+                w.get(0, 7), w.get(15, 1);
+                const DstR d = aludst(w, 44);
+                const Opd a = alusrc(w, 16, 42), b = alusrc(w, 28, 40);
+                const uint32_t tt[4] = {static_cast<uint32_t>(w.get(26, 1)), static_cast<uint32_t>(w.get(27, 1)),
+                                        static_cast<uint32_t>(w.get(38, 1)), static_cast<uint32_t>(w.get(39, 1))};
+                if (tt[0] == tt[1] && tt[2] == tt[3] && tt[0] != tt[2]) fail("undefined truth table");
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    if (!active(l)) continue;
+                    const uint64_t x = read(a, l), y = read(b, l);
+                    uint64_t res = 0;
+                    if (tt[0]) res |= ~x & ~y;
+                    if (tt[1]) res |= x & ~y;
+                    if (tt[2]) res |= ~x & y;
+                    if (tt[3]) res |= x & y;
+                    write(d, l, res);
+                }
+            } else if (op7 == 0x2e) {
+                size = 8; // shifts and bitfields (applegpu.py:2698-2922)
+                w.get(0, 7);
+                const DstR d = aludst(w, 60);
+                const uint32_t sel = static_cast<uint32_t>(w.get(15, 1) | w.get(26, 2) << 1);
+                const Opd a = alusrc(w, 16, 58), b = alusrc(w, 28, 56);
+                Opd c;
+                uint32_t m = 0;
+                if (sel != 3) {
+                    c = alusrc(w, 40, 54);
+                    m = static_cast<uint32_t>(w.get(38, 2) | w.get(50, 2) << 2 | w.get(63, 1) << 4);
+                }
+                const unsigned __int128 mask = m ? (static_cast<unsigned __int128>(1) << m) - 1 : 0xffffffffu;
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    if (!active(l)) continue;
+                    const unsigned __int128 x = read(a, l), y = read(b, l);
+                    unsigned __int128 res = 0;
+                    if (sel == 0 || sel == 1) { // bfi, bfeil
+                        const uint32_t sh = static_cast<uint32_t>(read(c, l) & 0x7f);
+                        if (sel == 0) res = (x & ~(mask << sh)) | ((y & mask) << sh);
+                        else res = (x & ~mask) | ((y >> sh) & mask);
+                    } else if (sel == 3) { // asr
+                        const uint32_t sh = static_cast<uint32_t>(y & 0x7f);
+                        res = static_cast<unsigned __int128>(static_cast<__int128>(sext(static_cast<uint64_t>(x), a.bits)) >> (sh > 127 ? 127 : sh));
+                    } else {
+                        fail("bitfield op " + std::to_string(sel));
+                    }
+                    write(d, l, static_cast<uint64_t>(res));
+                }
+            } else if (op7 == 0x3e && w.peek(15, 1)) {
+                size = 6; // convert (applegpu.py:2657)
+                w.get(0, 7), w.get(15, 1);
+                const DstR d = aludst(w, 44);
+                const Opd s = alusrc(w, 28, 40);
+                const uint32_t mode = static_cast<uint32_t>(w.get(16, 6)), rnd = static_cast<uint32_t>(w.get(26, 2));
+                zero(w, 22, 4), zero(w, 38, 2), zero(w, 42, 2);
+                for (uint32_t l = 0; l < lanes; ++l) if (active(l)) write(d, l, convert(mode, rnd, static_cast<uint32_t>(read(s, l)), s.bits));
+            } else if (op7 == 0x12 || op7 == 0x02) {
+                sized(8, 10); // icmpsel / fcmpsel (applegpu.py:3885, 3923)
+                w.get(0, 7);
+                const DstR d = aludst(w, 76);
+                const uint32_t cc = static_cast<uint32_t>(w.get(61, 3));
+                const bool fl = op7 == 0x02;
+                const Opd a = fl ? floatsrc(w, 16, 74, 26) : alusrc(w, 16, 74), b = fl ? floatsrc(w, 28, 72, 38) : alusrc(w, 28, 72);
+                const Opd x = cmpselsrc(w, 40, 70, d.bits == 32), y = cmpselsrc(w, 52, 68, d.bits == 32);
+                if (!fl) zero(w, 26, 2), zero(w, 38, 2);
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    if (!active(l)) continue;
+                    const bool t = fl ? fcompare(cc, fread(a, l), fread(b, l)) : icompare(cc, read(a, l), a.bits, read(b, l), b.bits);
+                    write(d, l, read(t ? x : y, l));
+                }
+            } else if (op7 == 0x52 && w.peek(9, 2) == 3) {
+                size = 6; // pop_exec (applegpu.py:3638)
+                w.get(0, 7), w.get(9, 2);
+                zero(w, 13, 35);
+                const uint32_t n = static_cast<uint32_t>(w.get(11, 2));
+                exec = 0;
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    int32_t v = r[0][l] - static_cast<int32_t>(n);
+                    r[0][l] = static_cast<uint16_t>(v < 0 ? 0 : v);
+                    if (!r[0][l]) exec |= 1u << l;
+                }
+            } else if (op7 == 0x52 || op7 == 0x42) {
+                size = 6; // if / else / while (applegpu.py:3670-3884), all threads
+                w.get(0, 7);
+                const uint32_t kind = static_cast<uint32_t>(w.get(9, 2)), n = static_cast<uint32_t>(w.get(11, 2));
+                const uint32_t cc = static_cast<uint32_t>(w.get(13, 3) | w.get(8, 1) << 3);
+                const bool fl = op7 == 0x42;
+                const Opd a = fl ? floatsrc(w, 16, 42, 26) : alusrc(w, 16, 42), b = fl ? floatsrc(w, 28, 40, 38) : alusrc(w, 28, 40);
+                if (!fl) zero(w, 26, 2), zero(w, 38, 2);
+                zero(w, 44, 2);
+                uint32_t ne = 0;
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    auto cmp = [&]() { return fl ? fcompare(cc, fread(a, l), fread(b, l)) : icompare(cc, read(a, l), a.bits, read(b, l), b.bits); };
+                    uint32_t v = r[0][l];
+                    if (kind == 0) {
+                        if (v) v += n;
+                        else if (!cmp()) v = 1;
+                    } else if (kind == 1) {
+                        if (v == 0) v = n;
+                        else if (v == 1) v = cmp() ? 0 : 1;
+                    } else if (kind == 2) {
+                        if (v < n) v = cmp() ? 0 : n;
+                    } else {
+                        fail("mask op 3");
+                    }
+                    r[0][l] = static_cast<uint16_t>(v);
+                    if (!v) ne |= 1u << l;
+                }
+                exec = ne;
+            } else if (op7 == 0x05 || op7 == 0x45) {
+                sized(6, 8, 47); // device_load / device_store (applegpu.py:4896)
+                w.get(0, 7);
+                devmem(w, op7 == 0x45);
+            } else if (op6 == 0x21 && !w.peek(7, 1)) {
+                sized(4, 8); // iter / iterproj (applegpu.py:4686)
+                w.get(0, 6), w.get(7, 1);
+                const bool proj = w.get(6, 1);
+                const uint32_t dv = static_cast<uint32_t>(w.get(9, 6) | w.get(56, 2) << 6), d32 = static_cast<uint32_t>(w.get(8, 1));
+                uint32_t count = static_cast<uint32_t>(w.get(30, 2));
+                if (!count) count = 4;
+                const uint32_t cfi = static_cast<uint32_t>(w.get(16, 6) | w.get(58, 2) << 6);
+                if (proj) w.get(24, 6), w.get(60, 2);
+                if (w.get(23, 1) || w.get(48, 2) || w.get(22, 1) || w.get(32, 8) || w.get(40, 6)) fail("iter mode not modelled");
+                w.get(46, 1), w.get(52, 1);
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    if (!active(l)) continue;
+                    for (uint32_t c = 0; c < count; ++c) {
+                        const uint32_t v = cfi + c < cf.size() ? cf[cfi + c][l] : 0u;
+                        if (d32) write({dv + 2 * c, 32}, l, v);
+                        else write({dv + c, 16}, l, float_to_half(f(v)));
+                    }
+                }
+            } else if (op6 == 0x21 && w.peek(6, 2) == 2) {
+                sized(4, 8); // ldcf (applegpu.py:4748): coefficient triples, flat value third (agx_compile.c:212)
+                w.get(0, 8);
+                const uint32_t dv = static_cast<uint32_t>(w.get(9, 6) | w.get(56, 2) << 6);
+                uint32_t count = static_cast<uint32_t>(w.get(30, 2));
+                if (!count) count = 4;
+                const uint32_t cfi = static_cast<uint32_t>(w.get(16, 6) | w.get(58, 2) << 6);
+                if (!w.get(8, 1) || w.get(23, 1)) fail("ldcf form not modelled");
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    if (!active(l)) continue;
+                    for (uint32_t c = 0; c < count; ++c) {
+                        write({dv + 6 * c, 32}, l, 0);
+                        write({dv + 6 * c + 2, 32}, l, 0);
+                        write({dv + 6 * c + 4, 32}, l, cfi + c < cf.size() ? cf[cfi + c][l] : 0u);
+                    }
+                }
+            } else if ((w.peek(0, 10) & ~0x80u) == 0x11) {
+                size = 4; // st_var (applegpu.py:4863)
+                w.get(0, 10), w.get(31, 1);
+                zero(w, 22, 1);
+                const uint32_t reg = static_cast<uint32_t>(w.get(10, 5) | w.get(24, 2) << 5);
+                const uint32_t idx = static_cast<uint32_t>(w.get(16, 6) | w.get(26, 2) << 6);
+                if (!w.get(23, 1)) fail("st_var index from a register");
+                if (final_seen) fail("st_var after the final one");
+                check_pending(reg * 2, 32);
+                for (uint32_t l = 0; l < lanes; ++l) if (active(l)) vary[l][idx] = g32(reg * 2, l);
+                if (w.peek(7, 1)) final_seen = true;
+            } else if (op8 == 0x31 || op8 == 0x71) {
+                sized(8, 12); // texture_sample / texture_load (applegpu.py:5538)
+                w.get(0, 8);
+                texture(w, op8 == 0x71);
+            } else if (op6 == 0x09) {
+                sized(8, 10); // ld_tile / st_tile (applegpu.py:4517), i32 format modelled
+                w.get(0, 6);
+                const bool load = w.get(6, 1);
+                const uint32_t rv = static_cast<uint32_t>(w.get(9, 6) | w.get(60, 2) << 6);
+                const uint32_t fmt = static_cast<uint32_t>(w.get(24, 4)), mask = static_cast<uint32_t>(w.get(36, 4));
+                const uint32_t off = static_cast<uint32_t>(w.get(28, 7) | w.get(40, 2) << 7);
+                w.get(35, 1), w.get(55, 1);
+                if (fmt != 2 || !w.get(8, 1)) fail("tile format not modelled");
+                if (w.get(42, 6) != 63 || w.get(56, 2) != 3 || w.get(22, 2)) fail("tile sample mask not broadcast");
+                if (w.get(16, 6) || w.get(58, 2)) fail("tile coordinates not modelled");
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    if (!active(l)) continue;
+                    uint32_t k = 0;
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        if (!(mask >> c & 1)) continue;
+                        if (load) write({rv + 2 * k, 32}, l, tile[l][off + 4 * c]);
+                        else check_pending(rv + 2 * k, 32), tile[l][off + 4 * c] = g32(rv + 2 * k, l);
+                        ++k;
+                    }
+                }
+            } else if (op8 == 0xc1 && !w.peek(15, 1)) {
+                size = 4; // sample_mask (applegpu.py:6021): live 0 for all samples discards (UNVERIFIED)
+                w.get(0, 8), w.get(15, 1);
+                if (!w.get(8, 1) || !w.get(23, 1)) fail("sample_mask from registers");
+                const uint32_t targets = static_cast<uint32_t>(w.get(9, 6) | w.get(24, 2) << 6);
+                const uint32_t live = static_cast<uint32_t>(w.get(16, 6) | w.get(26, 2) << 6);
+                for (uint32_t l = 0; l < lanes; ++l) if (active(l) && targets == 0xff && !live) killed[l] = true;
+            } else if (op8 == 0x41 && !w.peek(15, 1)) {
+                size = 4; // zs_emit (applegpu.py:6030)
+                w.get(0, 8), w.get(15, 1), w.get(22, 2);
+                if (!w.get(8, 1) || (w.get(9, 6) | w.get(24, 2) << 6) != 0xff) fail("zs_emit sample mask not all samples");
+                const uint32_t h = static_cast<uint32_t>(w.get(16, 6) | w.get(26, 2) << 6);
+                if (!w.get(29, 1) || w.get(30, 1)) fail("zs_emit without depth or with stencil");
+                check_pending(h, 32);
+                for (uint32_t l = 0; l < lanes; ++l) if (active(l)) depth[l] = g32(h, l), depth_written[l] = true;
+            } else if (op8 == 0x48) {
+                size = 4; // wait_pix (applegpu.py:4461): ordering only
+                w.get(0, 8), w.get(8, 10), w.get(22, 2);
+            } else {
+                char b[64];
+                std::snprintf(b, sizeof(b), "unknown instruction %02x %02x at %zu", w.b[0], w.b[1], pc);
+                fail(b);
+            }
+            for (size_t k = 0; k < size && err.empty(); ++k)
+                if (w.b[k] & ~w.used[k]) {
+                    char b[96];
+                    std::snprintf(b, sizeof(b), "bits outside the documented fields set: byte %zu %02x at %zu", k, w.b[k] & ~w.used[k], pc);
+                    fail(b);
+                }
+            // discarded registers that the instruction did not write hold no defined value afterwards
+            for (auto& [h, bits] : discards) {
+                bool wr = false;
+                for (auto& [wh, wb] : written) wr |= h < wh + wb / 16 && wh < h + bits / 16;
+                if (wr) continue;
+                for (uint32_t l = 0; l < lanes; ++l)
+                    if (active(l))
+                        for (uint32_t k = 0; k < bits / 16; ++k) r[(h + k) & 255][l] = 0xdead;
+            }
+            insts[pc] = size;
+            pc = jumped ? next_pc : pc + size;
+        }
+        return false;
+    }
+
+    static __int128 saturate(__int128 v, uint32_t bits, bool sgn) {
+        const __int128 lo = sgn ? -(static_cast<__int128>(1) << (bits - 1)) : 0;
+        const __int128 hi = sgn ? (static_cast<__int128>(1) << (bits - 1)) - 1 : (static_cast<__int128>(1) << bits) - 1;
+        return v < lo ? lo : v > hi ? hi : v;
+    }
+
+    // Unary float operations. rsqrt_special(0) = 0 and sin_pt_1 / sin_pt_2 are a model of the documented
+    // contract only (docs.html: sqrt = rsqrt_special(x) * x; sin = sin_pt_2(t) * t with t = sin_pt_1(x)): UNVERIFIED.
+    float funop(uint32_t op, const float* av, uint32_t l) {
+        const float x = av[l];
+        switch (op) {
+        case 0x00: return std::floor(x);
+        case 0x10: return std::ceil(x);
+        case 0x20: return std::trunc(x);
+        case 0x30: return std::nearbyint(x);
+        case 0x08: return 1.0f / x;
+        case 0x09: return static_cast<float>(1.0 / std::sqrt(static_cast<double>(x)));
+        case 0x01: return x == 0.0f ? 0.0f : std::isinf(x) && x > 0 ? INFINITY : static_cast<float>(1.0 / std::sqrt(static_cast<double>(x)));
+        case 0x0c: return static_cast<float>(std::log2(static_cast<double>(x)));
+        case 0x0d: return static_cast<float>(std::exp2(static_cast<double>(x)));
+        case 0x0a: return x;
+        case 0x0e: return x == 0.0f ? static_cast<float>(M_PI / 2) : static_cast<float>(std::sin(static_cast<double>(x) * M_PI / 2) / x);
+        case 0x04: case 0x06: { // derivatives within the 2x2 quad, lane = x + 2 y (UNVERIFIED)
+            const uint32_t bit = op == 0x04 ? 1u : 2u;
+            return av[l | bit] - av[l & ~bit];
+        }
+        }
+        fail("unary op " + std::to_string(op));
+        return 0;
+    }
+
+    // Saturation and NaN of float to integer conversions follow the IR (UNVERIFIED)
+    uint32_t convert(uint32_t mode, uint32_t rnd, uint32_t s, uint32_t bits) {
+        auto tofloat = [&](double v) {
+            if (rnd == 1) return static_cast<float>(v);
+            const float n = static_cast<float>(v);
+            return std::fabs(static_cast<double>(n)) > std::fabs(v) ? std::nextafter(n, 0.0f) : n;
+        };
+        const float x = bits == 16 ? half_to_float(static_cast<uint16_t>(s)) : ftz(f(s));
+        switch (mode) {
+        case 0: return u(tofloat(s & 0xffu));
+        case 1: return u(tofloat(static_cast<int8_t>(s)));
+        case 6: return u(tofloat(s & 0xffffu));
+        case 7: return u(tofloat(static_cast<int16_t>(s)));
+        case 10: return u(tofloat(s));
+        case 11: return u(tofloat(static_cast<int32_t>(s)));
+        case 8: {
+            const double t = rnd ? std::nearbyint(x) : std::trunc(x);
+            return std::isnan(x) || t <= 0 ? 0u : t >= 4294967295.0 ? 0xffffffffu : static_cast<uint32_t>(t);
+        }
+        case 9: {
+            const double t = rnd ? std::nearbyint(x) : std::trunc(x);
+            return std::isnan(x) ? 0u : t >= 2147483647.0 ? 0x7fffffffu : t <= -2147483648.0 ? 0x80000000u : static_cast<uint32_t>(static_cast<int32_t>(t));
+        }
+        case 4: {
+            const double t = rnd ? std::nearbyint(x) : std::trunc(x);
+            return std::isnan(x) || t <= 0 ? 0u : t >= 65535.0 ? 0xffffu : static_cast<uint32_t>(t);
+        }
+        case 5: {
+            const double t = rnd ? std::nearbyint(x) : std::trunc(x);
+            return std::isnan(x) ? 0u : t >= 32767.0 ? 0x7fffu : t <= -32768.0 ? 0x8000u : static_cast<uint32_t>(static_cast<int32_t>(t)) & 0xffffu;
+        }
+        }
+        fail("convert mode " + std::to_string(mode));
+        return 0;
+    }
+
+    // applegpu.py:4951-5175
+    void devmem(const Bits& w, bool store) {
+        const uint32_t fmt = static_cast<uint32_t>(w.get(7, 3) | w.get(48, 1) << 3), mask = static_cast<uint32_t>(w.get(52, 4));
+        const uint32_t rv = static_cast<uint32_t>(w.get(10, 6) | w.get(40, 2) << 6), r32 = static_cast<uint32_t>(w.get(49, 1));
+        const uint32_t av = static_cast<uint32_t>(w.get(16, 4) | w.get(36, 4) << 4), at = static_cast<uint32_t>(w.get(27, 1));
+        const uint32_t ov = static_cast<uint32_t>(w.get(20, 4) | w.get(32, 4) << 4 | w.get(56, 8) << 8), ot = static_cast<uint32_t>(w.get(24, 1));
+        const bool ou = w.get(25, 1);
+        uint32_t shift = static_cast<uint32_t>(w.get(42, 2));
+        if (shift == 3) shift = 2;
+        const uint32_t slot = static_cast<uint32_t>(w.get(30, 1));
+        if (av & 1) fail("odd memory base");
+        if (!ot && (ov & 1)) fail("odd memory index register");
+        if (w.get(26, 1) != 1 || w.get(28, 2) != 0 || w.get(50, 2) != 0 || (store ? w.get(45, 2) != 2 || w.get(44, 1) : w.get(44, 3) != 4))
+            fail("memory constants");
+        const uint32_t item = fmt == 1 || fmt == 3 || fmt == 6 || fmt == 7 ? 2 : fmt == 2 ? 4 : 1;
+        if (fmt == 8 || fmt > 10 || fmt == 9) fail("packed memory format not modelled");
+        if (fmt == 2 && !r32) fail("32-bit values into 16-bit registers");
+        uint32_t k = 0;
+        for (uint32_t l = 0; l < lanes; ++l) {
+            if (!(exec >> l & 1)) continue;
+            uint64_t base = at ? u64(av) : (check_pending(av, 64), static_cast<uint64_t>(g32(av, l)) | static_cast<uint64_t>(g32(av + 2, l)) << 32);
+            int64_t off;
+            if (ot) off = sext(ov, 16);
+            else {
+                check_pending(ov, 32);
+                off = ou ? static_cast<int64_t>(g32(ov, l)) : sext(g32(ov, l), 32);
+            }
+            off *= 1ll << shift;
+            base &= ~static_cast<uint64_t>(item - 1);
+            k = 0;
+            for (uint32_t c = 0; c < 4; ++c) {
+                if (!(mask >> c & 1)) continue;
+                const uint64_t addr = base + static_cast<uint64_t>((off + c) * item);
+                uint64_t o = 0;
+                std::vector<uint8_t>* b = buffer_at(addr, item, o);
+                if (!b) { fail("device access outside buffers"); return; }
+                const uint32_t dh = rv + (r32 ? 2 : 1) * k;
+                if (store) {
+                    check_pending(dh, r32 ? 32 : 16);
+                    const uint32_t v = r32 ? g32(dh, l) : r[dh & 255][l];
+                    for (uint32_t i = 0; i < item; ++i) (*b)[o + i] = static_cast<uint8_t>(v >> (8 * i));
+                } else {
+                    uint32_t raw = 0;
+                    for (uint32_t i = 0; i < item; ++i) raw |= static_cast<uint32_t>((*b)[o + i]) << (8 * i);
+                    float fv = 0;
+                    bool isf = true;
+                    switch (fmt) {
+                    case 4: fv = raw / 255.0f; break;
+                    case 5: fv = std::fmax(static_cast<int8_t>(raw) / 127.0f, -1.0f); break;
+                    case 6: fv = raw / 65535.0f; break;
+                    case 7: fv = std::fmax(static_cast<int16_t>(raw) / 32767.0f, -1.0f); break;
+                    case 3: fv = half_to_float(static_cast<uint16_t>(raw)); isf = r32; break;
+                    default: isf = false;
+                    }
+                    const uint32_t v = isf ? (r32 ? u(fv) : float_to_half(fv)) : raw;
+                    if (r32) write({dh, 32}, l, v);
+                    else write({dh, 16}, l, v);
+                }
+                ++k;
+            }
+        }
+        if (!store)
+            for (uint32_t i = 0; i < k * (r32 ? 2 : 1); ++i) pending[slot].push_back(rv + i);
+    }
+
+    // applegpu.py:5322-5620
+    void texture(const Bits& w, bool load) {
+        static const uint32_t kComps[9] = {1, 1, 2, 2, 2, 3, 3, 3, 2}, kArray[9] = {0, 1, 0, 1, 1, 0, 0, 1, 2};
+        const uint32_t dim = static_cast<uint32_t>(w.get(40, 3) | w.get(71, 1) << 3);
+        if (dim > 8) { fail("texture dim"); return; }
+        if (w.get(38, 2) || w.get(62, 1)) fail("indirect texture or sampler state");
+        if (w.get(47, 1) || w.get(22, 1)) fail("16-bit coordinates");
+        if (w.get(91, 1) || w.get(86, 5) || w.get(30, 2)) fail("texture offsets, gather or query not modelled");
+        const uint32_t rv = static_cast<uint32_t>(w.get(9, 6) | w.get(72, 2) << 6), r32 = static_cast<uint32_t>(w.get(8, 1));
+        const uint32_t mask = static_cast<uint32_t>(w.get(48, 4));
+        const uint32_t cv = static_cast<uint32_t>(w.get(16, 6) | w.get(74, 2) << 6);
+        const uint32_t lod = static_cast<uint32_t>(w.get(52, 4));
+        const uint32_t lv = static_cast<uint32_t>(w.get(24, 6) | w.get(76, 2) << 6);
+        const uint32_t ov = static_cast<uint32_t>(w.get(80, 6) | w.get(94, 2) << 6);
+        const uint32_t slot = static_cast<uint32_t>(w.get(63, 1));
+        const uint32_t tex_i = static_cast<uint32_t>(w.get(32, 6) | w.get(78, 2) << 6), smp_i = static_cast<uint32_t>(w.get(56, 6) | w.get(92, 2) << 6);
+        const bool compare = w.get(23, 1);
+        // q3 as the blob sets it (agx_pack.c), U and kill unmodelled
+        if (w.get(43, 4) != 12) fail("texture q3");
+        w.get(64, 5), w.get(69, 2);
+        if (lod != 0 && lod != 5 && lod != 6) fail("lod mode not modelled");
+        if (!r32) fail("16-bit texture results");
+        uint32_t n = 0;
+        for (uint32_t l = 0; l < lanes; ++l) {
+            if (!(exec >> l & 1)) continue;
+            TexCall t;
+            t.load = load, t.dim = dim, t.lane = l, t.mask = mask, t.lod_mode = lod;
+            t.texture = tex_i, t.sampler = smp_i;
+            t.comps = kComps[dim], t.array = kArray[dim] != 0;
+            check_pending(cv, 32 * t.comps + (t.array ? 16 : 0));
+            for (uint32_t c = 0; c < t.comps; ++c) t.coord[c] = g32(cv + 2 * c, l);
+            if (t.array) t.coord[t.comps] = r[(cv + 2 * t.comps) & 255][l];
+            if (lod) check_pending(lv, 16), t.lod = half_to_float(r[lv & 255][l]), t.lod_raw = r[lv & 255][l];
+            t.compare = compare;
+            if (t.compare) check_pending(ov, 32), t.ref = g32(ov, l);
+            uint32_t out[4] = {};
+            if (tex) tex(t, out);
+            n = 0;
+            for (uint32_t c = 0; c < 4; ++c)
+                if (mask >> c & 1) write({rv + 2 * n++, 32}, l, out[c]);
+        }
+        for (uint32_t c = 0, k = 0; c < 4; ++c)
+            if (mask >> c & 1) pending[slot].push_back(rv + 2 * k), pending[slot].push_back(rv + 2 * k + 1), ++k;
+    }
+};
+
+} // namespace agxsim

@@ -1,0 +1,90 @@
+// Apple AGX shader compiler: krnl shader IR to G13 programs
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stdint.h>
+
+#include "core/shader/ir.h"
+#include "core/vec.h"
+#include "drivers/apple-agx/isa.h"
+
+// The shader ABI is the driver's own, built on what applegpu documents and what Mesa's early asahi compiler
+// relies on (agx_compile.c): r0l is the execution mask stack, vertex shaders find the vertex and instance index in
+// r5 and r6 (agx_compile.c:155), outputs go to varying slots with st_var, position first. Fragment shaders read
+// coefficient register 0 as 1/w and 1 as z (agx_compile.c:378, agx_remap_varyings_fs), their inputs from slot 2 on.
+// Vertex attributes are loaded by the shader (agx_compile.c:150 "AGX appears to lack support for vertex attributes").
+namespace fb::agx {
+
+inline constexpr uint32_t kMaxAttribs = 16, kMaxRenderTargets = 8, kMaxTexUnits = 16;
+inline constexpr uint32_t kVsVertexIdReg = 5, kVsInstanceIdReg = 6; // UNVERIFIED beyond Mesa's use
+inline constexpr uint32_t kFsCfW = 0, kFsCfZ = 1, kFsCfFirst = 2;
+
+// One 32-bit uniform register: the driver writes `value` for kConstant and otherwise what the kind names, from a, b.
+// Addresses take two consecutive words, the low one first.
+enum class UniformKind : uint8_t {
+    kConstant,
+    kCbufWord,   // word of constant buffer binding a at byte offset b
+    kCbufAddrLo, // GPU address of constant buffer binding a (dynamically indexed reads)
+    kCbufAddrHi,
+    kAttribAddrLo, // GPU address of the first element of vertex attribute a (buffer start + attribute offset)
+    kAttribAddrHi,
+    kTexSize,      // unit a: b = 0 width, 1 height, 2 depth or layers (cube arrays: layers / 6), 3 levels
+    kBaseInstance, // first instance of the draw
+};
+
+struct Uniform {
+    UniformKind kind = UniformKind::kConstant;
+    uint32_t a = 0, b = 0, value = 0;
+};
+
+// Vertex attribute fetch: elements of fmt (device_load memory format) of comps components at element
+// index * stride bytes from the attribute's address; 8 and 16-bit integer formats are zero-extended unless kSext
+enum class AttribConv : uint8_t { kNone, kSext, kU2F, kI2F }; // kI2F sign-extends 8 and 16-bit formats first
+struct VertexAttrib {
+    bool used = false;
+    isa::MemFmt fmt = isa::MemFmt::kI32;
+    uint8_t comps = 4;
+    AttribConv conv = AttribConv::kNone;
+    bool alpha_int = false; // missing w is 1 (integer) rather than 1.0
+    uint32_t stride = 0, divisor = 0; // divisor 0: per vertex
+};
+
+struct RenderTarget {
+    bool used = false;
+    isa::MemFmt fmt = isa::MemFmt::kI32;
+    uint32_t offset = 0; // byte offset of the target in the tile buffer of a pixel (UNVERIFIED layout)
+};
+
+struct Key {
+    VertexAttrib attribs[kMaxAttribs];
+    RenderTarget rts[kMaxRenderTargets];
+    // Fragment shaders: varyings in the vertex shader's slot order (sem, index); empty: the inputs' order
+    gpu::Vec<gpu::shader::Io> link;
+};
+
+// Vertex shader output or fragment shader input: 4 coefficient slots from slot
+struct Varying {
+    gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
+    uint8_t index = 0;
+    gpu::shader::Interp interp = gpu::shader::Interp::kSmooth;
+    uint32_t slot = 0, comps = 4;
+};
+
+struct Program {
+    gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
+    gpu::Vec<uint8_t> code;
+    gpu::Vec<Uniform> uniforms; // uniform register k holds uniforms[k]
+    gpu::Vec<Varying> varyings; // VS: written slots; FS: read slots (from kFsCfFirst)
+    uint32_t vs_slots = 0;      // VS: slots written, position in 0..3
+    uint32_t gprs = 0;          // 32-bit registers used, r0 included
+    bool kills = false, writes_depth = false, derivs = false;
+    uint32_t tex_units = 0;     // highest texture unit + 1
+    const char* error = nullptr;
+};
+
+// Compiles a validated module; false with Program::error set when the module needs what this backend lacks
+bool compile(const gpu::shader::Module& m, const Key& key, Program& out);
+
+} // namespace fb::agx

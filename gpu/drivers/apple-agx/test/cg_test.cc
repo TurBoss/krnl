@@ -1,0 +1,1348 @@
+// Host test of the AGX shader compiler: compiled programs on the interpreter against the shared IR interpreter
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/apple-agx/compiler.h"
+#include "core/shader/interp.h"
+#include "agx_sim.h"
+
+#include <array>
+#include <cfloat>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace usr {
+void* malloc(size_t n) { return std::malloc(n); }
+void free(void* p) { std::free(p); }
+} // namespace usr
+
+using namespace fb::agx;
+namespace sh = gpu::shader;
+namespace ip = gpu::shader::interp;
+using agxsim::f;
+using agxsim::u;
+using sh::Op;
+
+namespace {
+
+constexpr uint32_t kLanes = 16;
+int failures = 0, checks = 0, test_fails = 0;
+std::string cur_test;
+bool verbose = false;
+
+#define EXPECT(c, ...)                                                                                                 \
+    do {                                                                                                               \
+        ++checks;                                                                                                      \
+        if (!(c)) {                                                                                                    \
+            ++failures;                                                                                                \
+            if (++test_fails <= 3) {                                                                                   \
+                std::printf("FAIL %s:%d [%s]: %s: ", __FILE__, __LINE__, cur_test.c_str(), #c);                       \
+                std::printf(__VA_ARGS__);                                                                              \
+                std::printf("\n");                                                                                     \
+            }                                                                                                          \
+        }                                                                                                              \
+    } while (0)
+
+void dump(const Program& p) {
+    for (size_t i = 0; i < p.code.size(); i += 16) {
+        std::printf("  %04zx:", i);
+        for (size_t k = i; k < i + 16 && k < p.code.size(); ++k) std::printf(" %02x", p.code[k]);
+        std::printf("\n");
+    }
+}
+
+// Resources the uniforms, memory and texture model refer to
+struct TexDims {
+    uint32_t w = 16, h = 8, d = 4, layers = 3, levels = 4;
+};
+struct Env {
+    std::map<uint16_t, std::vector<uint32_t>> cbuf;
+    TexDims tex[16];
+    bool vs = false;
+    uint64_t cbuf_addr(uint32_t b) const { return 0x10000000ull + b * 0x100000ull; }
+    uint64_t attr_addr(uint32_t a) const { return 0x200000000ull + a * 0x1000000ull; }
+};
+
+uint32_t resolve(const Uniform& un, const Env& e) {
+    switch (un.kind) {
+    case UniformKind::kConstant: return un.value;
+    case UniformKind::kCbufWord: {
+        auto it = e.cbuf.find(static_cast<uint16_t>(un.a));
+        return it != e.cbuf.end() && un.b / 4 < it->second.size() ? it->second[un.b / 4] : 0;
+    }
+    case UniformKind::kCbufAddrLo: return static_cast<uint32_t>(e.cbuf_addr(un.a));
+    case UniformKind::kCbufAddrHi: return static_cast<uint32_t>(e.cbuf_addr(un.a) >> 32);
+    case UniformKind::kAttribAddrLo: return static_cast<uint32_t>(e.attr_addr(un.a));
+    case UniformKind::kAttribAddrHi: return static_cast<uint32_t>(e.attr_addr(un.a) >> 32);
+    case UniformKind::kTexSize: {
+        const TexDims& d = e.tex[un.a];
+        return un.b == 0 ? d.w : un.b == 1 ? d.h : un.b == 2 ? d.d : d.levels;
+    }
+    case UniformKind::kBaseInstance: return 0;
+    }
+    return 0xdeadbeef;
+}
+
+// Texture model of both sides: a function of what the lookup carries
+struct TexIn {
+    uint32_t unit = 0;
+    bool txf = false, cube = false, shadow = false;
+    int mode = 0; // 0 implicit, 1 bias, 2 lod
+    float c[3] = {}, lodb = 0, ref = 0;
+    int32_t ic[3] = {};
+    uint32_t layer = 0, ilod = 0;
+};
+void texel(const TexIn& t, uint32_t out[4]) {
+    if (t.txf) {
+        out[0] = static_cast<uint32_t>(t.ic[0] + 16 * t.ic[1] + 256 * t.ic[2] + 4096 * static_cast<int32_t>(t.ilod)) + t.unit * 65536;
+        out[1] = t.layer;
+        out[2] = static_cast<uint32_t>(t.ic[0] - t.ic[1]);
+        out[3] = 7;
+        return;
+    }
+    out[0] = u(t.c[0] + 2.0f * t.c[1] + 4.0f * t.c[2] + 8.0f * static_cast<float>(t.layer) + 100.0f * static_cast<float>(t.unit));
+    out[1] = u(t.c[0] * t.c[1] - t.c[2]);
+    out[2] = u(t.lodb * static_cast<float>(t.mode));
+    out[3] = u(static_cast<float>(t.mode) + (t.cube ? 10.0f : 0.0f) + (t.shadow ? (t.ref <= t.c[0] ? 100.0f : 200.0f) : 0.0f));
+}
+float f16(float x) { return agxsim::half_to_float(agxsim::float_to_half(x)); }
+uint32_t layer_u16(float x) {
+    if (std::isnan(x) || x <= 0.0f) return 0;
+    const float r = std::nearbyint(x);
+    return r >= 65535.0f ? 65535u : static_cast<uint32_t>(r);
+}
+
+struct Layout {
+    int dims, layer, ref; // -1 none, -2 ref in s1.y
+    bool cube;
+};
+Layout layout(sh::TexTarget t) {
+    using T = sh::TexTarget;
+    switch (t) {
+    case T::k1D: return {1, -1, -1, false};
+    case T::k2D: case T::kRect: return {2, -1, -1, false};
+    case T::k3D: return {3, -1, -1, false};
+    case T::kCube: return {3, -1, -1, true};
+    case T::k1DArray: return {1, 1, -1, false};
+    case T::k2DArray: return {2, 2, -1, false};
+    case T::kCubeArray: return {3, 3, -1, true};
+    case T::kShadow1D: return {1, -1, 2, false};
+    case T::kShadow2D: case T::kShadowRect: return {2, -1, 2, false};
+    case T::kShadowCube: return {3, -1, 3, true};
+    case T::kShadow2DArray: return {2, 2, 3, false};
+    case T::kShadow1DArray: return {1, 1, 2, false};
+    case T::kShadowCubeArray: return {3, 3, -2, true};
+    default: return {2, -1, -1, false};
+    }
+}
+
+void ir_tex(void* user, const ip::TexReq& q) {
+    const Env& e = *static_cast<const Env*>(user);
+    const Layout L = layout(q.target);
+    for (uint32_t l = 0; l < ip::kLanes; ++l) {
+        uint32_t o[4] = {};
+        if (q.op == Op::kTxs) {
+            const TexDims& d = e.tex[q.unit];
+            const uint32_t lod = q.src[0]->v[0][l];
+            if (lod < d.levels) {
+                auto mn = [&](uint32_t x) { return (x >> lod) ? x >> lod : 1u; };
+                o[0] = mn(d.w), o[3] = d.levels;
+                if (q.target == sh::TexTarget::k1DArray || q.target == sh::TexTarget::kShadow1DArray) o[1] = d.d;
+                else if (L.dims >= 2 || L.cube) o[1] = mn(d.h);
+                if (q.target == sh::TexTarget::k3D) o[2] = mn(d.d);
+                else if (L.layer >= 0 && L.dims >= 2) o[2] = d.d;
+            }
+        } else {
+            TexIn t;
+            t.unit = q.unit, t.cube = L.cube, t.txf = q.op == Op::kTxf, t.shadow = L.ref != -1;
+            t.mode = q.op == Op::kTxb ? 1 : q.op == Op::kTxl ? 2 : (e.vs && !t.txf) ? 2 : 0;
+            const float qd = q.op == Op::kTxp ? f(q.src[0]->v[3][l]) : 1.0f;
+            for (int k = 0; k < L.dims; ++k) {
+                t.c[k] = f(q.src[0]->v[k][l]) / qd;
+                t.ic[k] = static_cast<int32_t>(q.src[0]->v[k][l]) + (t.txf && q.offset ? q.offset[k] : 0);
+            }
+            if (L.layer >= 0) t.layer = t.txf ? q.src[0]->v[L.layer][l] & 0xffffu : layer_u16(f(q.src[0]->v[L.layer][l]));
+            if (L.ref == -2) t.ref = f(q.src[1]->v[1][l]);
+            else if (L.ref >= 0) t.ref = f(q.src[0]->v[L.ref][l]) / (L.ref == 3 ? 1.0f : qd);
+            if (q.op == Op::kTxb || q.op == Op::kTxl) t.lodb = f16(f(q.src[1]->v[0][l]));
+            if (t.txf) t.ilod = q.src[1]->v[0][l] & 0xffffu;
+            texel(t, o);
+        }
+        for (int c = 0; c < 4; ++c) q.dst->v[c][l] = o[c];
+    }
+}
+
+void sim_tex(const agxsim::TexCall& c, uint32_t out[4]) {
+    TexIn t;
+    t.unit = c.texture, t.txf = c.load;
+    t.cube = c.dim == 6 || c.dim == 7;
+    t.mode = c.lod_mode == 5 ? 1 : c.lod_mode == 6 ? 2 : 0;
+    for (uint32_t k = 0; k < c.comps && k < 3; ++k) t.c[k] = f(c.coord[k]), t.ic[k] = static_cast<int32_t>(c.coord[k]);
+    if (c.array) t.layer = c.coord[c.comps] & 0xffffu;
+    if (t.mode) t.lodb = c.lod;
+    if (t.txf) t.ilod = c.lod_raw, t.mode = 0;
+    t.shadow = c.compare, t.ref = f(c.ref);
+    texel(t, out);
+}
+
+bool denorm(float x) { return x != 0.0f && std::fabs(x) < FLT_MIN; }
+bool close(uint32_t got, uint32_t want, bool is_float, float tol) {
+    if (got == want) return true;
+    if (!is_float) return false;
+    float g = f(got), w = f(want);
+    if (std::isnan(g) && std::isnan(w)) return true;
+    if (denorm(g)) g = 0.0f;
+    if (denorm(w)) w = 0.0f;
+    if (g == w) return true;
+    if (tol == 0.0f) return false;
+    const float d = std::fabs(g - w), m = std::fabs(w) > 1.0f ? std::fabs(w) : 1.0f;
+    return d <= tol * m;
+}
+
+// Lanes: four 2x2 quads side by side, lane x + 2 y within its quad
+uint32_t lane_x(uint32_t l) { return (l >> 2) * 2 + (l & 1); }
+uint32_t lane_y(uint32_t l) { return (l >> 1) & 1; }
+float lane_val(uint32_t l, uint32_t k) {
+    return 0.25f * static_cast<float>(l) - 1.5f + 0.375f * static_cast<float>(k) - 0.0625f * static_cast<float>((l * 7 + k * 3) % 5);
+}
+
+struct Opts {
+    float tol = 2e-5f;
+    bool is_float = true;
+    bool expect_fail = false;
+    uint32_t back = 0; // back facing lanes
+    int mutations = 0; // mutation check: bit flips of executed instructions
+};
+
+struct Outcome {
+    bool ok = true;     // compiled
+    bool ran = true;    // the interpreter ran without fault
+    bool match = true;  // results agree
+};
+
+// One run of a compiled fragment shader on the interpreter against the IR
+struct FsRun {
+    const sh::Module& m;
+    const Key& key;
+    Env& env;
+    const Opts& opt;
+    const Program& p;
+    FsRun(const sh::Module& mod, const Key& k, Env& e, const Opts& o, const Program& pr) : m(mod), key(k), env(e), opt(o), p(pr) {}
+
+    std::vector<std::vector<uint32_t>> cf;
+    uint32_t done = 0;
+    uint32_t want_rt[kMaxRenderTargets][4][kLanes] = {}, want_z[kLanes] = {};
+    bool have_rt[kMaxRenderTargets] = {}, have_z = false;
+
+    void prepare(ip::Machine& mach) {
+        uint32_t slots = kFsCfFirst;
+        for (const Varying& v : p.varyings) slots = std::max(slots, v.slot + 4);
+        cf.assign(slots, std::vector<uint32_t>(kLanes));
+        for (uint32_t s = 0; s < slots; ++s)
+            for (uint32_t l = 0; l < kLanes; ++l) cf[s][l] = u(lane_val(l, s) * 0.5f + 0.125f * static_cast<float>(s));
+        for (uint32_t l = 0; l < kLanes; ++l) {
+            cf[kFsCfW][l] = u(0.75f + 0.03125f * static_cast<float>(l));
+            cf[kFsCfZ][l] = u(0.125f + 0.015625f * static_cast<float>(l));
+        }
+        auto set_in = [&](uint32_t i, uint32_t c, uint32_t l, uint32_t v) { mach.in(i, 0, l / 4)->v[c][l % 4] = v; };
+        for (uint32_t i = 0; i < m.inputs.size(); ++i) {
+            const sh::Io& io = m.inputs[i];
+            for (uint32_t l = 0; l < kLanes; ++l) {
+                if (io.sem == sh::Sem::kFragCoord) {
+                    set_in(i, 0, l, u(static_cast<float>(lane_x(l)) + 0.5f));
+                    set_in(i, 1, l, u(static_cast<float>(lane_y(l)) + 0.5f));
+                    set_in(i, 2, l, cf[kFsCfZ][l]);
+                    set_in(i, 3, l, cf[kFsCfW][l]);
+                } else if (io.sem == sh::Sem::kFrontFace) {
+                    set_in(i, 0, l, opt.back >> l & 1 ? 0u : ~0u);
+                } else {
+                    for (const Varying& v : p.varyings)
+                        if (v.sem == io.sem && v.index == io.index)
+                            for (uint32_t c = 0; c < 4; ++c) set_in(i, c, l, cf[v.slot + c][l]);
+                }
+            }
+        }
+    }
+
+    // The IR side once
+    bool reference() {
+        ip::Program* prog = ip::create(m);
+        if (!prog) return false;
+        ip::Machine mach;
+        mach.bind(prog);
+        for (auto& [b, words] : env.cbuf) mach.set_cbuf(b, reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
+        mach.set_tex(ir_tex, &env);
+        prepare(mach);
+        done = mach.run(0xffff, true);
+        for (uint32_t rt = 0; rt < kMaxRenderTargets; ++rt) {
+            if (!key.rts[rt].used) continue;
+            for (uint32_t o = 0; o < m.outputs.size(); ++o)
+                if (m.outputs[o].sem == sh::Sem::kColor && m.outputs[o].index == (m.color0_all ? 0u : rt)) {
+                    have_rt[rt] = true;
+                    for (uint32_t c = 0; c < 4; ++c)
+                        for (uint32_t l = 0; l < kLanes; ++l) want_rt[rt][c][l] = mach.out(o, l / 4)->v[c][l % 4];
+                }
+        }
+        for (uint32_t o = 0; o < m.outputs.size(); ++o)
+            if (m.outputs[o].sem == sh::Sem::kDepth) {
+                have_z = true;
+                for (uint32_t l = 0; l < kLanes; ++l) want_z[l] = mach.out(o, l / 4)->v[0][l % 4];
+            }
+        ip::destroy(prog);
+        return true;
+    }
+
+    agxsim::Machine sim(const std::vector<uint8_t>& code, Outcome& r, bool report) {
+        agxsim::Machine s;
+        s.lanes = kLanes;
+        for (size_t k = 0; k < p.uniforms.size(); ++k) {
+            const uint32_t v = resolve(p.uniforms[k], env);
+            s.ureg[2 * k] = static_cast<uint16_t>(v), s.ureg[2 * k + 1] = static_cast<uint16_t>(v >> 16);
+        }
+        for (auto& [b, words] : env.cbuf) {
+            std::vector<uint8_t> bytes(words.size() * 4);
+            for (size_t i = 0; i < words.size(); ++i)
+                for (int k = 0; k < 4; ++k) bytes[4 * i + k] = static_cast<uint8_t>(words[i] >> (8 * k));
+            s.mem[env.cbuf_addr(b)] = bytes;
+        }
+        s.cf = cf;
+        for (uint32_t l = 0; l < kLanes; ++l) s.sr_pos[0][l] = lane_x(l), s.sr_pos[1][l] = lane_y(l), s.backfacing[l] = opt.back >> l & 1;
+        s.tex = sim_tex;
+        r.ran = s.run(code, report ? 1u << 22 : 1u << 17);
+        if (report) EXPECT(r.ran, "sim: %s after %llu instructions", s.err.c_str(), static_cast<unsigned long long>(s.steps));
+        if (!r.ran) {
+            r.match = false;
+            return s;
+        }
+        for (uint32_t l = 0; l < kLanes; ++l) {
+            const bool alive = done >> l & 1;
+            if (alive == s.killed[l]) {
+                r.match = false;
+                if (report) EXPECT(false, "lane %u discard: interp %d sim %d", l, alive, !s.killed[l]);
+            }
+            if (!alive) {
+                if (!s.tile[l].empty()) {
+                    r.match = false;
+                    if (report) EXPECT(false, "discarded lane %u written", l);
+                }
+                continue;
+            }
+            for (uint32_t rt = 0; rt < kMaxRenderTargets; ++rt) {
+                if (!have_rt[rt]) continue;
+                for (uint32_t c = 0; c < 4; ++c) {
+                    auto it = s.tile[l].find(key.rts[rt].offset + 4 * c);
+                    const uint32_t got = it != s.tile[l].end() ? it->second : 0xfeedfaceu, want = want_rt[rt][c][l];
+                    if (!close(got, want, opt.is_float, opt.tol)) {
+                        r.match = false;
+                        if (report)
+                            EXPECT(false, "rt %u comp %u lane %u: got %08x (%g) want %08x (%g)", rt, c, l, got, f(got), want, f(want));
+                    }
+                }
+            }
+            if (have_z && !(s.depth_written[l] && close(s.depth[l], want_z[l], true, opt.tol))) {
+                r.match = false;
+                if (report) EXPECT(false, "depth lane %u: got %g want %g", l, f(s.depth[l]), f(want_z[l]));
+            }
+        }
+        return s;
+    }
+};
+
+std::map<std::pair<uint32_t, uint32_t>, int> survivors; // opcode byte, bit: undetected flips
+
+// Mutation check: flipped bits of executed instructions have to change results or fault
+void mutate(const Program& p, const agxsim::Machine& s0, std::mt19937& rng, int n, std::function<Outcome(const std::vector<uint8_t>&)> run,
+            int& tried, int& detected) {
+    std::vector<std::pair<size_t, size_t>> insts;
+    for (auto& [pc, size] : s0.insts) {
+        const uint16_t op16 = static_cast<uint16_t>(p.code[pc] | p.code[pc + 1] << 8);
+        if (op16 == 0x88 || op16 == 0x08) continue;
+        insts.push_back({pc, size});
+    }
+    if (insts.empty()) return;
+    for (int k = 0; k < n; ++k) {
+        const auto& [pc, size] = insts[rng() % insts.size()];
+        std::vector<uint8_t> code(p.code.data(), p.code.data() + p.code.size());
+        const size_t bit = rng() % (size * 8);
+        code[pc + bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+        const Outcome r = run(code);
+        ++tried;
+        if (!r.ran || !r.match) ++detected;
+        else if (verbose) ++survivors[{p.code[pc], static_cast<uint32_t>(bit)}];
+    }
+}
+
+int mut_tried = 0, mut_detected = 0, rmut_tried = 0, rmut_detected = 0; // directed tests, random programs
+
+void run_fs(const char* name, const sh::Module& m, const Key& key, Env& env, const Opts& opt = {}) {
+    cur_test = name, test_fails = 0;
+    env.vs = false;
+    const char* verr = nullptr;
+    EXPECT(sh::validate(m, &verr), "invalid module: %s", verr ? verr : "?");
+    Program p;
+    const bool ok = compile(m, key, p);
+    if (opt.expect_fail) {
+        EXPECT(!ok, "compile was expected to fail");
+        if (verbose && !ok) std::printf("  %s: fails as expected: %s\n", name, p.error);
+        return;
+    }
+    EXPECT(ok, "compile failed: %s", p.error ? p.error : "?");
+    if (!ok) return;
+    FsRun fr(m, key, env, opt, p);
+    EXPECT(fr.reference(), "interp create");
+    Outcome r;
+    std::vector<uint8_t> code(p.code.data(), p.code.data() + p.code.size());
+    const agxsim::Machine s = fr.sim(code, r, true);
+    if (test_fails || verbose) dump(p);
+    if (verbose)
+        std::printf("  %s: %zu bytes, %zu uniforms, %u registers\n", name, p.code.size(), p.uniforms.size(), p.gprs);
+    if (opt.mutations && r.ran && r.match) {
+        std::mt19937 rng(static_cast<uint32_t>(std::hash<std::string>{}(name)));
+        const bool rnd = !std::strncmp(name, "random", 6);
+        const int t0 = mut_tried, d0 = mut_detected;
+        mutate(p, s, rng, opt.mutations, [&](const std::vector<uint8_t>& c) {
+            Outcome o;
+            fr.sim(c, o, false);
+            return o;
+        }, rnd ? rmut_tried : mut_tried, rnd ? rmut_detected : mut_detected);
+        if (verbose && !rnd) std::printf("  %s: %d of %d mutations detected\n", name, mut_detected - d0, mut_tried - t0);
+    }
+}
+
+// Vertex shaders: attributes in memory, varyings stored by st_var
+struct VsAttrData {
+    std::vector<uint8_t> bytes;
+};
+
+uint32_t attr_val(uint32_t loc, uint32_t e, uint32_t c) {
+    return u(lane_val(e % 32, loc * 4 + c) * 2.0f + 0.5f * static_cast<float>(e / 32));
+}
+
+void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, const Opts& opt = {},
+            std::function<uint32_t(uint32_t, uint32_t, uint32_t)> expect_attr = nullptr,
+            std::function<std::vector<uint8_t>(uint32_t, uint32_t)> attr_bytes = nullptr, uint32_t iid_div = 0) {
+    cur_test = name, test_fails = 0;
+    env.vs = true;
+    const char* verr = nullptr;
+    EXPECT(sh::validate(m, &verr), "invalid module: %s", verr ? verr : "?");
+    Program p;
+    const bool ok = compile(m, key, p);
+    if (opt.expect_fail) {
+        EXPECT(!ok, "compile was expected to fail");
+        return;
+    }
+    EXPECT(ok, "compile failed: %s", p.error ? p.error : "?");
+    if (!ok) return;
+    auto vid = [](uint32_t l) { return 3 * l + 1; };
+    auto iid = [&](uint32_t l) { return iid_div ? l / iid_div : 2u; };
+    // IR side
+    ip::Program* prog = ip::create(m);
+    ip::Machine mach;
+    mach.bind(prog);
+    for (auto& [b, words] : env.cbuf) mach.set_cbuf(b, reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
+    mach.set_tex(ir_tex, &env);
+    for (uint32_t i = 0; i < m.inputs.size(); ++i) {
+        const sh::Io& io = m.inputs[i];
+        for (uint32_t l = 0; l < kLanes; ++l)
+            for (uint32_t c = 0; c < 4; ++c) {
+                uint32_t v = 0;
+                if (io.sem == sh::Sem::kVertexId) v = c == 0 ? vid(l) : 0;
+                else if (io.sem == sh::Sem::kInstanceId) v = c == 0 ? iid(l) : 0;
+                else {
+                    const VertexAttrib& a = key.attribs[io.index];
+                    const uint32_t e = a.divisor ? iid(l) / a.divisor : vid(l);
+                    v = expect_attr ? expect_attr(io.index, e, c) : c < a.comps ? attr_val(io.index, e, c) : c == 3 ? u(1.0f) : 0u;
+                }
+                mach.in(i, 0, l / 4)->v[c][l % 4] = v;
+            }
+    }
+    mach.run(0xffff, false);
+    // simulator side
+    agxsim::Machine s;
+    s.lanes = kLanes;
+    for (size_t k = 0; k < p.uniforms.size(); ++k) {
+        const uint32_t v = resolve(p.uniforms[k], env);
+        s.ureg[2 * k] = static_cast<uint16_t>(v), s.ureg[2 * k + 1] = static_cast<uint16_t>(v >> 16);
+    }
+    for (auto& [b, words] : env.cbuf) {
+        std::vector<uint8_t> bytes(words.size() * 4);
+        for (size_t i = 0; i < words.size(); ++i)
+            for (int k = 0; k < 4; ++k) bytes[4 * i + k] = static_cast<uint8_t>(words[i] >> (8 * k));
+        s.mem[env.cbuf_addr(b)] = bytes;
+    }
+    for (uint32_t a = 0; a < kMaxAttribs; ++a) {
+        if (!key.attribs[a].used) continue;
+        if (attr_bytes) {
+            s.mem[env.attr_addr(a)] = attr_bytes(a, key.attribs[a].stride);
+            continue;
+        }
+        const uint32_t stride = key.attribs[a].stride;
+        std::vector<uint8_t> bytes(stride * 64 + 16);
+        for (uint32_t e = 0; e < 64; ++e)
+            for (uint32_t c = 0; c < key.attribs[a].comps; ++c)
+                for (int k = 0; k < 4; ++k) bytes[e * stride + 4 * c + k] = static_cast<uint8_t>(attr_val(a, e, c) >> (8 * k));
+        s.mem[env.attr_addr(a)] = bytes;
+    }
+    for (uint32_t l = 0; l < kLanes; ++l) {
+        s.s32(2 * kVsVertexIdReg, l, vid(l));
+        s.s32(2 * kVsInstanceIdReg, l, iid(l));
+    }
+    s.tex = sim_tex;
+    std::vector<uint8_t> code(p.code.data(), p.code.data() + p.code.size());
+    const bool sim_ok = s.run(code);
+    EXPECT(sim_ok, "sim: %s", s.err.c_str());
+    EXPECT(s.final_seen || !sim_ok, "no final st_var");
+    if (sim_ok) {
+        auto out = [&](uint32_t o, uint32_t c, uint32_t l) { return mach.out(o, l / 4)->v[c][l % 4]; };
+        for (uint32_t l = 0; l < kLanes; ++l) {
+            for (uint32_t o = 0; o < m.outputs.size(); ++o) {
+                const sh::Io& io = m.outputs[o];
+                uint32_t slot = ~0u, n = 4;
+                if (io.sem == sh::Sem::kPosition) slot = 0;
+                for (const Varying& v : p.varyings)
+                    if (v.sem == io.sem && v.index == io.index) slot = v.slot, n = v.comps;
+                if (slot == ~0u) continue;
+                for (uint32_t c = 0; c < n; ++c) {
+                    auto it = s.vary[l].find(slot + c);
+                    const uint32_t got = it != s.vary[l].end() ? it->second : 0xfeedfaceu, want = out(o, c, l);
+                    EXPECT(close(got, want, opt.is_float, opt.tol), "output %u comp %u lane %u: got %08x (%g) want %08x (%g)", o, c, l,
+                           got, f(got), want, f(want));
+                }
+            }
+        }
+    }
+    if (test_fails || verbose) dump(p);
+    ip::destroy(prog);
+}
+
+// IR builder shorthands
+sh::Src R(uint32_t r, uint8_t s = sh::kSwzId) { return sh::rsrc(r, s); }
+sh::Src I(uint32_t i, uint8_t s = sh::kSwzId) { return sh::isrc(i, s); }
+sh::Src X(uint32_t r) { return sh::rsrc(r, sh::swz_rep(0)); }
+sh::Dst D(uint32_t r, uint8_t m = sh::kMaskAll) { return sh::rdst(r, m); }
+sh::Dst O(uint32_t o, uint8_t m = sh::kMaskAll) { return sh::odst(o, m); }
+
+Key key_rts(uint32_t n = 1) {
+    Key k;
+    for (uint32_t i = 0; i < n; ++i) k.rts[i].used = true, k.rts[i].fmt = isa::MemFmt::kI32, k.rts[i].offset = 16 * i;
+    return k;
+}
+
+sh::Module fs_module() {
+    sh::Module m;
+    m.stage = sh::Stage::kFragment;
+    return m;
+}
+
+// ---- fragment shader tests
+
+void t_fs_const() {
+    sh::Module m = fs_module();
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    m.emit(Op::kMov, O(o), sh::msrc(m.imm_f(0.25f, 0.5f, 1.0f, -2.0f)));
+    Env e;
+    run_fs("fs const", m, key_rts(), e);
+}
+
+void t_fs_varyings() {
+    sh::Module m = fs_module();
+    const uint32_t a = m.input(sh::Sem::kGeneric, 0, sh::Interp::kSmooth);
+    const uint32_t b = m.input(sh::Sem::kGeneric, 1, sh::Interp::kFlat, 0x3);
+    const uint32_t c = m.input(sh::Sem::kTexCoord, 0, sh::Interp::kNoPerspective, 0x5);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    const uint32_t t = m.temp();
+    m.emit(Op::kAdd, D(t), I(a), I(b, sh::swz(0, 1, 1, 0)));
+    m.emit(Op::kMad, D(t, 0x3), R(t), I(c, sh::swz(0, 2, 0, 2)), I(a, sh::swz(3, 2, 1, 0)));
+    m.emit(Op::kMov, O(o), R(t));
+    Env e;
+    run_fs("fs varyings", m, key_rts(), e);
+    // link order from the vertex shader
+    Key k = key_rts();
+    sh::Io l0, l1, l2;
+    l0.sem = sh::Sem::kTexCoord, l1.sem = sh::Sem::kGeneric, l1.index = 1, l2.sem = sh::Sem::kGeneric;
+    k.link.push(l0), k.link.push(l1), k.link.push(l2);
+    run_fs("fs varyings linked", m, k, e);
+}
+
+void t_fs_float_ops() {
+    struct Case {
+        const char* name;
+        Op op;
+        int srcs;
+        float tol;
+    };
+    const Case cs[] = {
+        {"mul", Op::kMul, 2, 0}, {"min", Op::kMin, 2, 0}, {"max", Op::kMax, 2, 0}, {"dp3", Op::kDp3, 2, 1e-5f},
+        {"dp4", Op::kDp4, 2, 1e-5f}, {"dp2", Op::kDp2, 2, 1e-5f}, {"rcp", Op::kRcp, 1, 1e-6f}, {"rsq", Op::kRsq, 1, 1e-6f},
+        {"sqrt", Op::kSqrt, 1, 1e-6f}, {"exp2", Op::kExp2, 1, 1e-6f}, {"log2", Op::kLog2, 1, 1e-6f},
+        {"pow", Op::kPow, 2, 1e-5f}, {"sin", Op::kSin, 1, 2e-6f}, {"cos", Op::kCos, 1, 2e-6f},
+        {"floor", Op::kFloor, 1, 0}, {"ceil", Op::kCeil, 1, 0}, {"fract", Op::kFract, 1, 0},
+        {"trunc", Op::kTrunc, 1, 0}, {"round", Op::kRound, 1, 0}, {"sign", Op::kSign, 1, 0},
+        {"div", Op::kDiv, 2, 1e-6f}, {"slt", Op::kSlt, 2, 0}, {"sge", Op::kSge, 2, 0}, {"seq", Op::kSeq, 2, 0},
+        {"sne", Op::kSne, 2, 0}, {"sle", Op::kSle, 2, 0}, {"sgt", Op::kSgt, 2, 0}, {"add", Op::kAdd, 2, 0},
+        {"mad", Op::kMad, 3, 1e-6f},
+    };
+    for (const Case& c : cs) {
+        sh::Module m = fs_module();
+        const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+        const uint32_t b = m.input(sh::Sem::kGeneric, 1, sh::Interp::kFlat);
+        const uint32_t o = m.output(sh::Sem::kColor, 0);
+        const uint32_t t = m.temp(2);
+        const bool pos = c.op == Op::kLog2 || c.op == Op::kRsq || c.op == Op::kSqrt || c.op == Op::kPow;
+        if (pos) m.emit(Op::kMov, D(t), sh::abs(I(a)));
+        else m.emit(Op::kMul, D(t), I(a), sh::msrc(m.imm_f(3.0f, -2.5f, 7.0f, 0.5f)));
+        m.emit(Op::kMov, D(t + 1), I(b));
+        // equal operands in some lanes for the comparisons
+        if (c.srcs > 1 && c.op != Op::kPow) m.emit(Op::kMov, D(t + 1, 0x1), R(t, sh::swz_rep(1)));
+        if (c.op == Op::kPow) m.emit(Op::kMul, D(t + 1), R(t + 1), sh::msrc(m.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
+        m.emit(c.op, O(o), R(t), c.srcs > 1 ? R(t + 1, sh::swz(1, 0, 3, 2)) : sh::Src{}, c.srcs > 2 ? R(t + 1) : sh::Src{});
+        Env e;
+        Opts op;
+        op.tol = c.tol;
+        run_fs((std::string("fs ") + c.name).c_str(), m, key_rts(), e, op);
+    }
+    // source modifiers, saturate, immediates
+    sh::Module m = fs_module();
+    const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    const uint32_t t = m.temp(), q = m.temp();
+    m.emit(Op::kAdd, D(t), sh::neg(I(a)), sh::abs(I(a, sh::swz(1, 2, 3, 0))));
+    m.emit(Op::kMul, D(t, 0x3), sh::neg(R(t)), sh::neg(sh::abs(I(a))));
+    m.emit(Op::kMov, D(q), sh::neg(sh::abs(R(t))));
+    m.emit(Op::kMin, D(q, 0x5), sh::neg(R(q)), sh::abs(R(t)));
+    m.emit(Op::kMax, D(q, 0x2), sh::msrc(m.imm_f(0.1f, -0.75f, 2.0f, 0.0f)), R(t));
+    m.emit(Op::kSel, D(q, 0x8), sh::msrc(m.imm_u(1, 0, 1, 0), sh::swz_rep(1)), R(t), sh::neg(R(q)));
+    sh::Inst& s = m.emit(Op::kAdd, D(t), R(t), sh::neg(I(a, sh::swz(3, 3, 1, 1))));
+    s.dst.sat = true;
+    sh::Inst& s2 = m.emit(Op::kMov, D(q, 0x3), sh::neg(R(q)));
+    s2.dst.sat = true;
+    m.emit(Op::kAdd, O(o), R(t), R(q));
+    Env e;
+    run_fs("fs modifiers sat", m, key_rts(), e);
+}
+
+void t_fs_int_ops() {
+    sh::Module m = fs_module();
+    const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t o0 = m.output(sh::Sem::kColor, 0), o1 = m.output(sh::Sem::kColor, 1), o2 = m.output(sh::Sem::kColor, 2);
+    const uint32_t i = m.temp(), j = m.temp(), r = m.temp(), q = m.temp();
+    const uint32_t k = m.imm_u(3, 0xfffffff0u, 70000, 5);
+    m.emit(Op::kMul, D(i), I(a), sh::msrc(m.imm_f(100.0f, -1000.0f, 33.0f, 70000.0f)));
+    m.emit(Op::kF2I, D(i), R(i));
+    m.emit(Op::kIMul, D(j), R(i), sh::msrc(k));
+    m.emit(Op::kIAdd, D(j, 0x1), R(j), sh::msrc(m.imm_u(0x12345678, 0, 0, 0)));
+    m.emit(Op::kIShr, D(j, 0x2), R(j), sh::msrc(k, sh::swz_rep(0)));
+    m.emit(Op::kUShr, D(j, 0x4), R(j), sh::msrc(k, sh::swz_rep(3)));
+    m.emit(Op::kShl, D(j, 0x8), R(j), R(i, sh::swz_rep(0)));
+    m.emit(Op::kXor, D(r), R(j), R(i, sh::swz(1, 0, 3, 2)));
+    m.emit(Op::kIMin, D(r, 0x1), R(r), R(i));
+    m.emit(Op::kUMax, D(r, 0x2), R(r), R(i));
+    m.emit(Op::kIAbs, D(r, 0x4), R(i));
+    m.emit(Op::kINeg, D(r, 0x8), R(i));
+    m.emit(Op::kILt, D(q, 0x1), R(i), R(i, sh::swz_rep(1)));
+    m.emit(Op::kULt, D(q, 0x2), R(i), R(i, sh::swz_rep(2)));
+    m.emit(Op::kIGe, D(q, 0x4), R(i), sh::msrc(k, sh::swz_rep(2)));
+    m.emit(Op::kINe, D(q, 0x8), R(i), R(i, sh::swz_rep(3)));
+    m.emit(Op::kSel, D(q, 0x3), R(q), R(j), R(r));
+    m.emit(Op::kNot, D(q, 0x4), R(q));
+    m.emit(Op::kOr, O(o0), R(r), R(j));
+    m.emit(Op::kAnd, O(o1), R(q), R(j, sh::swz(3, 2, 1, 0)));
+    m.emit(Op::kI2F, O(o2, 0x3), R(r));
+    m.emit(Op::kU2F, O(o2, 0x4), R(j));
+    m.emit(Op::kF2U, O(o2, 0x8), I(a, sh::swz_rep(2)));
+    Env e;
+    Opts op;
+    op.is_float = false;
+    op.mutations = 60;
+    run_fs("fs int ops", m, key_rts(3), e, op);
+}
+
+// Integer division edges: operand pairs from a constant buffer indexed by the pixel
+void t_fs_idiv() {
+    sh::Module m = fs_module();
+    const uint32_t fc = m.input(sh::Sem::kFragCoord, 0);
+    const uint32_t o0 = m.output(sh::Sem::kColor, 0), o1 = m.output(sh::Sem::kColor, 1);
+    m.cbuf(0, 16);
+    const uint32_t t = m.temp(), idx = m.temp(), v = m.temp();
+    m.emit(Op::kF2I, D(t, 0x3), I(fc));
+    m.emit(Op::kShl, D(idx, 0x1), R(t, sh::swz_rep(1)), sh::msrc(m.imm_u(3, 3, 3, 3)));
+    m.emit(Op::kIAdd, D(idx, 0x1), R(idx), R(t));
+    sh::Src cs = sh::csrc(0, 0);
+    cs.rel = idx, cs.rel_comp = 0;
+    m.emit(Op::kMov, D(v), cs);
+    m.emit(Op::kIDiv, O(o0, 0x1), R(v, sh::swz_rep(0)), R(v, sh::swz_rep(1)));
+    m.emit(Op::kIMod, O(o0, 0x2), R(v, sh::swz_rep(0)), R(v, sh::swz_rep(1)));
+    m.emit(Op::kUDiv, O(o0, 0x4), R(v, sh::swz_rep(0)), R(v, sh::swz_rep(1)));
+    m.emit(Op::kUMod, O(o0, 0x8), R(v, sh::swz_rep(0)), R(v, sh::swz_rep(1)));
+    m.emit(Op::kUDiv, O(o1, 0x1), R(v, sh::swz_rep(2)), R(v, sh::swz_rep(3)));
+    m.emit(Op::kIDiv, O(o1, 0x2), R(v, sh::swz_rep(2)), R(v, sh::swz_rep(3)));
+    m.emit(Op::kUMod, O(o1, 0x4), R(v, sh::swz_rep(2)), R(v, sh::swz_rep(3)));
+    m.emit(Op::kIMod, O(o1, 0x8), R(v, sh::swz_rep(2)), R(v, sh::swz_rep(3)));
+    std::mt19937 rng(7);
+    const uint32_t edge[][2] = {{0x80000000u, 0xffffffffu}, {7, 0}, {0xffffffffu, 1}, {0xffffffffu, 0xffffffffu},
+                                {0x80000000u, 1}, {12345, 7}, {0xfffffff9u, 2}, {100, 0xfffffffdu},
+                                {0xfffffffeu, 0xfffffffdu}, {0, 5}, {0x7fffffffu, 0x80000000u}, {0x80000000u, 0x80000000u},
+                                {1u << 31 | 12345, 3}, {0xfffffffeu, 0x7fffffffu}, {3, 0xfffffffeu}, {999999937u, 65521u}};
+    Env e;
+    auto& cb = e.cbuf[0];
+    cb.resize(64);
+    for (uint32_t l = 0; l < 16; ++l) {
+        cb[4 * l] = edge[l][0], cb[4 * l + 1] = edge[l][1];
+        cb[4 * l + 2] = rng(), cb[4 * l + 3] = rng() >> (rng() % 32);
+    }
+    Opts op;
+    op.is_float = false;
+    op.mutations = 60;
+    run_fs("fs idiv", m, key_rts(2), e, op);
+}
+
+void t_fs_cf() {
+    sh::Module m = fs_module();
+    const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    const uint32_t t = m.temp(), c = m.temp();
+    m.emit(Op::kMov, D(t), sh::msrc(m.imm_f(1, 2, 3, 4)));
+    m.emit(Op::kSlt, D(c), I(a), sh::msrc(m.imm_f(0, 0, 0.5f, 0)));
+    m.emit(Op::kIf, {}, X(c));
+    m.emit(Op::kAdd, D(t, 0x1), R(t), I(a));
+    m.emit(Op::kIf, {}, sh::rsrc(c, sh::swz_rep(2)));
+    m.emit(Op::kMul, D(t, 0x2), R(t), I(a));
+    m.emit(Op::kElse);
+    m.emit(Op::kMov, D(t, 0x4), I(a, sh::swz_rep(3)));
+    m.emit(Op::kEndIf);
+    m.emit(Op::kElse);
+    m.emit(Op::kMov, D(t, 0x8), sh::neg(I(a)));
+    m.emit(Op::kIf, {}, sh::rsrc(c, sh::swz_rep(1)));
+    m.emit(Op::kRet);
+    m.emit(Op::kEndIf);
+    m.emit(Op::kMov, D(t, 0x1), sh::msrc(m.imm_f(9, 9, 9, 9)));
+    m.emit(Op::kEndIf);
+    m.emit(Op::kMov, O(o), R(t));
+    Env e;
+    Opts op;
+    op.mutations = 40;
+    run_fs("fs cf", m, key_rts(), e, op);
+}
+
+void t_fs_loop() {
+    // per-lane trip counts, break and continue in nested ifs, a nested loop
+    sh::Module m = fs_module();
+    const uint32_t fc = m.input(sh::Sem::kFragCoord, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    const uint32_t n = m.temp(), i = m.temp(), acc = m.temp(), c = m.temp(), j = m.temp();
+    const uint32_t one = m.imm_u(1, 1, 1, 1), three = m.imm_u(3, 3, 3, 3);
+    m.emit(Op::kF2I, D(n), I(fc));
+    m.emit(Op::kIAdd, D(n, 0x1), R(n), R(n, sh::swz_rep(1)));
+    m.emit(Op::kMov, D(i), sh::msrc(m.imm_u(0, 0, 0, 0)));
+    m.emit(Op::kMov, D(acc), sh::msrc(m.imm_u(0, 0, 0, 0)));
+    m.emit(Op::kLoop);
+    m.emit(Op::kIAdd, D(i, 0x1), R(i), sh::msrc(one));
+    m.emit(Op::kIGe, D(c, 0x1), R(i), R(n));
+    m.emit(Op::kIf, {}, X(c));
+    m.emit(Op::kBreak);
+    m.emit(Op::kEndIf);
+    m.emit(Op::kAnd, D(c, 0x2), R(i, sh::swz_rep(0)), sh::msrc(one));
+    m.emit(Op::kIf, {}, sh::rsrc(c, sh::swz_rep(1)));
+    m.emit(Op::kIEq, D(c, 0x4), R(i, sh::swz_rep(0)), sh::msrc(three));
+    m.emit(Op::kIf, {}, sh::rsrc(c, sh::swz_rep(2)));
+    m.emit(Op::kCont);
+    m.emit(Op::kEndIf);
+    m.emit(Op::kIAdd, D(acc, 0x1), R(acc), R(i));
+    m.emit(Op::kEndIf);
+    m.emit(Op::kMov, D(j, 0x1), sh::msrc(m.imm_u(0, 0, 0, 0)));
+    m.emit(Op::kLoop);
+    m.emit(Op::kIGe, D(c, 0x8), R(j, sh::swz_rep(0)), R(i));
+    m.emit(Op::kIf, {}, sh::rsrc(c, sh::swz_rep(3)));
+    m.emit(Op::kBreak);
+    m.emit(Op::kEndIf);
+    m.emit(Op::kIAdd, D(acc, 0x2), R(acc), sh::msrc(three));
+    m.emit(Op::kIAdd, D(j, 0x1), R(j), sh::msrc(one));
+    m.emit(Op::kEndLoop);
+    m.emit(Op::kEndLoop);
+    m.emit(Op::kMov, O(o), R(acc));
+    Env e;
+    Opts op;
+    op.is_float = false;
+    op.mutations = 40;
+    run_fs("fs loop", m, key_rts(), e, op);
+}
+
+void t_fs_discard() {
+    sh::Module m = fs_module();
+    const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    const uint32_t c = m.temp();
+    m.emit(Op::kSlt, D(c), I(a), sh::msrc(m.imm_f(0, 0, 0, 0)));
+    m.emit(Op::kKill, {}, X(c));
+    m.emit(Op::kIf, {}, sh::rsrc(c, sh::swz_rep(3)));
+    m.emit(Op::kKill);
+    m.emit(Op::kEndIf);
+    m.emit(Op::kMov, O(o), I(a));
+    Env e;
+    Opts op;
+    op.mutations = 20;
+    run_fs("fs discard", m, key_rts(), e, op);
+}
+
+void t_fs_uniforms() {
+    // direct constant buffer words, many of them: uniform registers, then loads, then constants as moves
+    for (uint32_t n : {8u, 80u, 300u}) {
+        sh::Module m = fs_module();
+        const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+        const uint32_t o = m.output(sh::Sem::kColor, 0);
+        m.cbuf(0, n);
+        m.cbuf(3, 4);
+        const uint32_t t = m.temp();
+        m.emit(Op::kMov, D(t), I(a));
+        for (uint32_t i = 0; i < n; ++i) {
+            m.emit(Op::kMad, D(t), R(t), sh::csrc(0, i, sh::swz(i & 3, (i + 1) & 3, (i + 2) & 3, (i + 3) & 3)), sh::csrc(3, i & 3));
+            if (n == 300) m.emit(Op::kAdd, D(t), R(t), sh::msrc(m.imm_f(0.001f * float(i), 0.0013f * float(i), 0.0017f * float(i), 0.0019f * float(i))));
+        }
+        m.emit(Op::kMov, O(o), R(t));
+        Env e;
+        auto& cb = e.cbuf[0];
+        for (uint32_t i = 0; i < 4 * n; ++i) cb.push_back(u(0.5f + 0.001f * static_cast<float>(i % 97)));
+        for (uint32_t i = 0; i < 16; ++i) e.cbuf[3].push_back(u(0.01f * static_cast<float>(i)));
+        Opts op;
+        op.tol = 1e-5f;
+        run_fs((std::string("fs uniforms ") + std::to_string(n)).c_str(), m, key_rts(), e, op);
+    }
+}
+
+void t_fs_swizzle_alias() {
+    // destination components read by later components of the same instruction
+    sh::Module m = fs_module();
+    const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    const uint32_t t = m.temp();
+    m.emit(Op::kMov, D(t), I(a));
+    m.emit(Op::kMov, D(t, 0xb), R(t, sh::swz(1, 3, 0, 0)));
+    m.emit(Op::kAdd, D(t, 0x7), R(t, sh::swz(2, 0, 1, 3)), R(t, sh::swz(3, 3, 0, 1)));
+    m.emit(Op::kMov, O(o), R(t));
+    Env e;
+    run_fs("fs swizzle alias", m, key_rts(), e);
+}
+
+void t_fs_arrays() {
+    sh::Module m = fs_module();
+    const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t fc = m.input(sh::Sem::kFragCoord, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0), o1 = m.output(sh::Sem::kColor, 1);
+    const uint32_t arr = m.temp(4), idx = m.temp(), t = m.temp();
+    m.array(arr, 4);
+    for (uint32_t i = 0; i < 4; ++i) m.emit(Op::kMul, D(arr + i), I(a), sh::msrc(m.imm_f(float(i), float(i + 1), 2.0f, -1.0f)));
+    m.emit(Op::kF2I, D(idx), I(fc));
+    m.emit(Op::kIAdd, D(idx, 0x2), R(idx, sh::swz_rep(0)), sh::msrc(m.imm_u(0, 0xfffffffeu, 0, 0)));
+    sh::Src s = R(arr);
+    s.rel = idx, s.rel_comp = 0;
+    m.emit(Op::kMov, D(t), s);
+    sh::Dst d = D(arr, 0x5);
+    d.rel = idx, d.rel_comp = 1;
+    m.emit(Op::kMov, d, sh::msrc(m.imm_f(-7, -8, -9, -10)));
+    s.rel_comp = 1;
+    m.emit(Op::kAdd, D(t, 0xc), R(t), s);
+    m.emit(Op::kMov, O(o), R(t));
+    m.emit(Op::kAdd, O(o1), R(arr + 1), R(arr + 2));
+    Env e;
+    Opts op;
+    op.mutations = 40;
+    run_fs("fs arrays", m, key_rts(2), e, op);
+}
+
+void t_fs_tex() {
+    using T = sh::TexTarget;
+    struct Case {
+        const char* name;
+        Op op;
+        T target;
+    };
+    const Case cs[] = {
+        {"tex 2d", Op::kTex, T::k2D}, {"tex 1d", Op::kTex, T::k1D}, {"tex 3d", Op::kTex, T::k3D},
+        {"tex cube", Op::kTex, T::kCube}, {"tex 2d array", Op::kTex, T::k2DArray}, {"tex 1d array", Op::kTex, T::k1DArray},
+        {"tex cube array", Op::kTex, T::kCubeArray}, {"tex shadow 2d", Op::kTex, T::kShadow2D},
+        {"tex shadow cube", Op::kTex, T::kShadowCube}, {"tex shadow 2d array", Op::kTex, T::kShadow2DArray},
+        {"txb 2d", Op::kTxb, T::k2D}, {"txl 2d array", Op::kTxl, T::k2DArray}, {"txp 2d", Op::kTxp, T::k2D},
+        {"txp shadow 2d", Op::kTxp, T::kShadow2D}, {"txl shadow cube array", Op::kTxl, T::kShadowCubeArray},
+        {"txf 2d", Op::kTxf, T::k2D}, {"txf 2d array", Op::kTxf, T::k2DArray}, {"txs 2d", Op::kTxs, T::k2D},
+        {"txs 3d", Op::kTxs, T::k3D}, {"txs 2d array", Op::kTxs, T::k2DArray}, {"txs 1d array", Op::kTxs, T::k1DArray},
+        {"txs cube", Op::kTxs, T::kCube},
+    };
+    for (const Case& c : cs) {
+        sh::Module m = fs_module();
+        const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+        const uint32_t b = m.input(sh::Sem::kGeneric, 1, sh::Interp::kFlat);
+        const uint32_t o = m.output(sh::Sem::kColor, 0);
+        const uint32_t t = m.temp(), q = m.temp();
+        m.sampler(3, c.target, c.op == Op::kTxf || c.op == Op::kTxs ? sh::TexRet::kInt : sh::TexRet::kFloat);
+        m.emit(Op::kMul, D(t), I(a), sh::msrc(m.imm_f(1.0f, 2.0f, 1.5f, 3.0f)));
+        m.emit(Op::kAdd, D(t, 0x8), sh::abs(R(t)), sh::msrc(m.imm_f(0, 0, 0, 1.0f)));
+        if (c.op == Op::kTxf || c.op == Op::kTxs) {
+            m.emit(Op::kMul, D(t), R(t), sh::msrc(m.imm_f(4.0f, 4.0f, 4.0f, 2.0f)));
+            m.emit(Op::kF2I, D(t), sh::abs(R(t)));
+        }
+        if (c.op == Op::kTxs) m.emit(Op::kAnd, D(t, 0x1), R(t), sh::msrc(m.imm_u(7, 7, 7, 7)));
+        m.emit(Op::kMov, D(q), I(b, sh::swz(2, 3, 0, 1)));
+        if (c.op == Op::kTxf) m.emit(Op::kAnd, D(q, 0x1), sh::msrc(m.imm_u(3, 3, 3, 3)), R(t, sh::swz_rep(2)));
+        sh::Inst& in = m.emit(c.op, O(o), R(t), c.op == Op::kTxb || c.op == Op::kTxl || c.op == Op::kTxf ? R(q) : sh::Src{});
+        in.unit = 3, in.target = c.target;
+        if (c.op == Op::kTxf) in.offset[0] = 2, in.offset[1] = -3;
+        Env e;
+        Opts op;
+        op.tol = 1e-5f;
+        op.is_float = c.op != Op::kTxf && c.op != Op::kTxs;
+        run_fs((std::string("fs ") + c.name).c_str(), m, key_rts(), e, op);
+    }
+    // partial write mask, two units
+    sh::Module m = fs_module();
+    const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    const uint32_t t = m.temp();
+    m.sampler(0, T::k2D);
+    m.sampler(5, T::k2D);
+    sh::Inst& i0 = m.emit(Op::kTex, D(t, 0x5), I(a));
+    i0.unit = 0;
+    sh::Inst& i1 = m.emit(Op::kTex, D(t, 0xa), I(a, sh::swz(1, 0, 2, 3)));
+    i1.unit = 5;
+    m.emit(Op::kMov, O(o), R(t));
+    Env e;
+    Opts om;
+    om.mutations = 30;
+    run_fs("fs tex masks", m, key_rts(), e, om);
+    // unsupported lookups are refused
+    for (Op op : {Op::kTxd, Op::kTg4, Op::kLodq}) {
+        sh::Module mf = fs_module();
+        const uint32_t af = mf.input(sh::Sem::kGeneric, 0);
+        const uint32_t of = mf.output(sh::Sem::kColor, 0);
+        mf.sampler(0, T::k2D);
+        sh::Inst& in = mf.emit(op, O(of), I(af), op == Op::kTxd ? I(af) : op == Op::kTg4 ? sh::msrc(mf.imm_u(0, 0, 0, 0)) : sh::Src{},
+                               op == Op::kTxd ? I(af) : sh::Src{});
+        in.unit = 0;
+        Opts ef;
+        ef.expect_fail = true;
+        run_fs("fs tex refused", mf, key_rts(), e, ef);
+    }
+}
+
+void t_fs_builtins() {
+    sh::Module m = fs_module();
+    const uint32_t fc = m.input(sh::Sem::kFragCoord, 0);
+    const uint32_t ff = m.input(sh::Sem::kFrontFace, 0);
+    const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0), o1 = m.output(sh::Sem::kColor, 1), z = m.output(sh::Sem::kDepth, 0, 0x1);
+    const uint32_t t = m.temp();
+    m.emit(Op::kMov, O(o), I(fc));
+    m.emit(Op::kSel, O(o1, 0x3), sh::isrc(ff, sh::swz_rep(0)), I(a), sh::neg(I(a)));
+    m.emit(Op::kMul, D(t), I(a), I(a));
+    m.emit(Op::kDdx, O(o1, 0x4), R(t, sh::swz_rep(0)));
+    m.emit(Op::kDdy, O(o1, 0x8), R(t, sh::swz_rep(1)));
+    m.emit(Op::kMul, O(z, 0x1), I(fc, sh::swz_rep(2)), sh::msrc(m.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
+    Env e;
+    Opts op;
+    op.back = 0x5a5a;
+    op.mutations = 40;
+    run_fs("fs builtins", m, key_rts(2), e, op);
+}
+
+void t_fs_multi_rt() {
+    sh::Module m = fs_module();
+    const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    m.color0_all = true;
+    m.emit(Op::kMul, O(o), I(a), I(a, sh::swz(3, 2, 1, 0)));
+    Env e;
+    run_fs("fs color0 all", m, key_rts(4), e);
+    sh::Module m2 = fs_module();
+    const uint32_t a2 = m2.input(sh::Sem::kGeneric, 0);
+    for (uint32_t i = 0; i < 8; ++i) {
+        const uint32_t oo = m2.output(sh::Sem::kColor, static_cast<uint8_t>(i));
+        m2.emit(Op::kAdd, O(oo), I(a2), sh::msrc(m2.imm_f(float(i), float(i) * 2, 1, 0)));
+    }
+    run_fs("fs 8 rts", m2, key_rts(8), e);
+}
+
+void t_fs_pressure() {
+    // many values live at once: within the register file, and beyond it refused
+    for (uint32_t n : {28u, 40u}) {
+        sh::Module m = fs_module();
+        const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+        const uint32_t o = m.output(sh::Sem::kColor, 0);
+        const uint32_t t = m.temp(n), s = m.temp();
+        for (uint32_t i = 0; i < n; ++i) m.emit(Op::kMul, D(t + i), I(a), sh::msrc(m.imm_f(float(i), float(i) + 0.5f, -float(i), 2.0f)));
+        m.emit(Op::kMov, D(s), R(t));
+        for (uint32_t i = 1; i < n; ++i) m.emit(Op::kAdd, D(s), R(s), R(t + i, sh::swz(1, 2, 3, 0)));
+        m.emit(Op::kMov, O(o), R(s));
+        Env e;
+        Opts op;
+        op.expect_fail = n == 40;
+        op.tol = 1e-6f;
+        run_fs(n == 40 ? "fs pressure refused" : "fs pressure", m, key_rts(), e, op);
+    }
+}
+
+// ---- random programs: typed temps (0-3 float, 4-7 int), control flow, relative access
+
+struct RandGen {
+    std::mt19937 rng;
+    sh::Module& m;
+    uint32_t ft = 0, it = 0, arr = 0, in0 = 0, in1 = 0;
+    int depth = 0, loops = 0;
+    explicit RandGen(uint32_t seed, sh::Module& mod) : rng(seed), m(mod) {}
+    uint32_t r(uint32_t n) { return rng() % n; }
+    uint8_t sw() { return sh::swz(static_cast<uint8_t>(r(4)), static_cast<uint8_t>(r(4)), static_cast<uint8_t>(r(4)), static_cast<uint8_t>(r(4))); }
+    uint8_t mask() { return static_cast<uint8_t>(1 + r(15)); }
+    sh::Src fsrc(bool mods = true) {
+        sh::Src s;
+        switch (r(8)) {
+        case 0: s = I(in0, sw()); break;
+        case 1: s = I(in1, sw()); break;
+        case 2: s = sh::msrc(m.imm_f(float(int(r(17)) - 8) * 0.25f, 1.5f, -3.0f, float(r(100)) * 0.37f), sw()); break;
+        case 3: s = sh::csrc(0, r(4), sw()); break;
+        case 4: {
+            s = R(arr, sw());
+            s.rel = it + r(4), s.rel_comp = static_cast<uint8_t>(r(4));
+            break;
+        }
+        default: s = R(ft + r(4), sw()); break;
+        }
+        if (mods && r(4) == 0) s.neg = true;
+        if (mods && r(6) == 0) s.abs = true;
+        return s;
+    }
+    sh::Src isrc() {
+        switch (r(6)) {
+        case 0: return sh::msrc(m.imm_u(r(300), rng(), 0xffffffffu, r(40)), sw());
+        case 1: return sh::csrc(1, r(4), sw());
+        default: return R(it + r(4), sw());
+        }
+    }
+    sh::Dst fdst() { return D(ft + r(4), mask()); }
+    sh::Dst idst() { return D(it + r(4), mask()); }
+    void op() {
+        static const Op fops[] = {Op::kAdd, Op::kMul, Op::kMin, Op::kMax, Op::kFloor, Op::kCeil, Op::kTrunc, Op::kFract,
+                                  Op::kSign, Op::kMov, Op::kRound};
+        static const Op iops[] = {Op::kIAdd, Op::kISub, Op::kIMul, Op::kINeg, Op::kIAbs, Op::kIMin, Op::kIMax, Op::kUMin,
+                                  Op::kUMax, Op::kShl, Op::kIShr, Op::kUShr, Op::kAnd, Op::kOr, Op::kXor, Op::kNot,
+                                  Op::kIDiv, Op::kUDiv, Op::kIMod, Op::kUMod, Op::kMov};
+        static const Op cmps[] = {Op::kSlt, Op::kSle, Op::kSeq, Op::kSne, Op::kSge, Op::kSgt};
+        static const Op icmps[] = {Op::kILt, Op::kIGe, Op::kIEq, Op::kINe, Op::kULt, Op::kUGe};
+        switch (r(10)) {
+        case 0: case 1: case 2: {
+            const Op o = fops[r(sizeof(fops) / sizeof(fops[0]))];
+            sh::Inst& in = m.emit(o, fdst(), fsrc(), fsrc());
+            if (sh::op_info(o).srcs < 2) in.src[1] = {};
+            if (o != Op::kMov && r(5) == 0) in.dst.sat = true;
+            break;
+        }
+        case 3: case 4: {
+            const Op o = iops[r(sizeof(iops) / sizeof(iops[0]))];
+            sh::Inst& in = m.emit(o, idst(), isrc(), isrc());
+            if (sh::op_info(o).srcs < 2) in.src[1] = {};
+            break;
+        }
+        case 5: m.emit(cmps[r(6)], idst(), fsrc(), fsrc()); break;
+        case 6: m.emit(icmps[r(6)], idst(), isrc(), isrc()); break;
+        case 7: {
+            const uint32_t k = r(4);
+            if (k == 0) m.emit(Op::kI2F, fdst(), isrc());
+            else if (k == 1) m.emit(Op::kU2F, fdst(), isrc());
+            else if (k == 2) m.emit(Op::kF2I, idst(), fsrc(false));
+            else m.emit(Op::kF2U, idst(), fsrc(false));
+            break;
+        }
+        case 8:
+            if (r(2)) m.emit(Op::kSel, fdst(), isrc(), fsrc(false), fsrc(false));
+            else m.emit(Op::kSel, idst(), isrc(), isrc(), isrc());
+            break;
+        default: {
+            // relative write into the array, index from an int temp masked to [0, 7]
+            m.emit(Op::kAnd, D(it + 3, 0x1), isrc(), sh::msrc(m.imm_u(7, 7, 7, 7)));
+            sh::Dst d = D(arr + r(4), mask());
+            d.rel = it + 3, d.rel_comp = 0;
+            m.emit(Op::kMov, d, fsrc());
+            break;
+        }
+        }
+    }
+    void block(int n) {
+        for (int k = 0; k < n; ++k) {
+            const uint32_t c = r(14);
+            if (c == 0 && depth < 3) {
+                ++depth;
+                m.emit(Op::kIf, {}, isrc());
+                block(1 + static_cast<int>(r(4)));
+                if (r(2)) {
+                    m.emit(Op::kElse);
+                    block(1 + static_cast<int>(r(3)));
+                }
+                m.emit(Op::kEndIf);
+                --depth;
+            } else if (c == 1 && depth < 3 && loops < 2) {
+                // counted loop: the counter is not touched by the body
+                ++depth, ++loops;
+                const uint32_t cnt = m.temp(), cond = m.temp();
+                m.emit(Op::kMov, D(cnt, 0x1), sh::msrc(m.imm_u(0, 0, 0, 0)));
+                m.emit(Op::kLoop);
+                m.emit(Op::kIAdd, D(cnt, 0x1), R(cnt), sh::msrc(m.imm_u(1, 1, 1, 1)));
+                m.emit(Op::kULt, D(cond, 0x1), sh::msrc(m.imm_u(1 + r(4), 0, 0, 0), sh::swz_rep(0)), R(cnt, sh::swz_rep(0)));
+                m.emit(Op::kIf, {}, X(cond));
+                m.emit(Op::kBreak);
+                m.emit(Op::kEndIf);
+                block(1 + static_cast<int>(r(4)));
+                if (r(2)) {
+                    m.emit(Op::kIf, {}, isrc());
+                    m.emit(r(2) ? Op::kBreak : Op::kCont);
+                    m.emit(Op::kEndIf);
+                    block(1 + static_cast<int>(r(2)));
+                }
+                m.emit(Op::kEndLoop);
+                --depth, --loops;
+            } else if (c == 2 && depth > 0 && m.stage == sh::Stage::kFragment) {
+                m.emit(r(3) ? Op::kKill : Op::kRet, {}, isrc());
+                if (m.code.back().op == Op::kRet) m.code.back().src[0] = {};
+            } else {
+                op();
+            }
+        }
+    }
+};
+
+void print_module(const sh::Module& m) {
+    static const char* files = "-rioci";
+    auto src = [&](const sh::Src& s) {
+        if (s.file == sh::File::kNone) return std::string("_");
+        std::string r = (s.neg ? "-" : "") + std::string(s.abs ? "|" : "") + files[static_cast<int>(s.file)] + std::to_string(s.index);
+        if (s.file == sh::File::kConst) r += "[" + std::to_string(s.buf) + "]";
+        if (s.rel != sh::kNoRel) r += "[r" + std::to_string(s.rel) + "." + "xyzw"[s.rel_comp] + "]";
+        r += ".";
+        for (int c = 0; c < 4; ++c) r += "xyzw"[sh::swz_comp(s.swizzle, static_cast<uint8_t>(c))];
+        return r;
+    };
+    for (const sh::Inst& in : m.code) {
+        std::string d;
+        if (in.dst.file != sh::File::kNone) {
+            d = files[static_cast<int>(in.dst.file)] + std::to_string(in.dst.index);
+            if (in.dst.rel != sh::kNoRel) d += "[r" + std::to_string(in.dst.rel) + "." + "xyzw"[in.dst.rel_comp] + "]";
+            d += ".";
+            for (int c = 0; c < 4; ++c)
+                if (in.dst.mask >> c & 1) d += "xyzw"[c];
+            if (in.dst.sat) d += "_sat";
+        }
+        std::printf("  %s %s", sh::op_info(in.op).name, d.c_str());
+        for (uint32_t k = 0; k < sh::op_info(in.op).srcs; ++k) std::printf(" %s", src(in.src[k]).c_str());
+        std::printf("\n");
+    }
+}
+
+int only_seed = 0;
+
+void t_random(int count) {
+    int ran = 0;
+    for (int seed = only_seed ? only_seed : 1; seed <= (only_seed ? only_seed : count); ++seed) {
+        const bool vs = seed % 4 == 0;
+        sh::Module m;
+        m.stage = vs ? sh::Stage::kVertex : sh::Stage::kFragment;
+        RandGen g(static_cast<uint32_t>(seed) * 2654435761u, m);
+        if (vs) {
+            g.in0 = m.input(sh::Sem::kGeneric, 0);
+            g.in1 = m.input(sh::Sem::kGeneric, 1);
+        } else {
+            g.in0 = m.input(sh::Sem::kGeneric, 0);
+            g.in1 = m.input(sh::Sem::kGeneric, 1, sh::Interp::kFlat);
+        }
+        m.cbuf(0, 4);
+        m.cbuf(1, 4);
+        g.ft = m.temp(4), g.it = m.temp(4), g.arr = m.temp(4);
+        m.array(g.arr, 4);
+        for (uint32_t i = 0; i < 4; ++i) m.emit(Op::kMul, D(g.ft + i), I(g.in0, g.sw()), sh::msrc(m.imm_f(1.0f + i, -0.5f, 2.0f, 0.25f)));
+        for (uint32_t i = 0; i < 4; ++i) m.emit(Op::kF2I, D(g.it + i), sh::msrc(m.imm_f(float(i), 7.0f, -3.0f, 100.0f)));
+        for (uint32_t i = 0; i < 4; ++i) m.emit(Op::kMov, D(g.arr + i), I(g.in1, g.sw()));
+        g.block(8 + static_cast<int>(g.r(16)));
+        Key k = key_rts(2);
+        Env e;
+        e.cbuf[0] = {u(0.5f), u(-1.25f), u(3.0f), u(0.125f), u(2.0f), u(-0.0f), u(7.5f), u(-2.0f),
+                     u(1.0f), u(10.0f), u(-0.75f), u(4.0f), u(0.0f), u(1.5f), u(-6.0f), u(0.3f)};
+        e.cbuf[1] = {3, 0xffffffffu, 0x80000000u, 17, 255, 256, 0x7fffffffu, 2, 31, 32, 1, 0, 0xfffffff0u, 5, 1000, 65536};
+        std::string name = std::string(vs ? "random vs " : "random fs ") + std::to_string(seed);
+        if (only_seed) print_module(m);
+        if (vs) {
+            // every temp reaches an output, so that the mutation check sees few dead instructions
+            m.emit(Op::kMov, O(m.output(sh::Sem::kPosition, 0)), R(g.ft));
+            for (uint32_t i = 1; i < 4; ++i) m.emit(Op::kMov, O(m.output(sh::Sem::kGeneric, static_cast<uint8_t>(i))), R(g.ft + i));
+            for (uint32_t i = 0; i < 4; ++i) m.emit(Op::kMov, O(m.output(sh::Sem::kGeneric, static_cast<uint8_t>(4 + i))), R(g.it + i));
+            Key kv;
+            for (uint32_t a = 0; a < 2; ++a) kv.attribs[a].used = true, kv.attribs[a].stride = 16 + 4 * a;
+            Opts op;
+            op.tol = 0;
+            run_vs(name.c_str(), m, kv, e, op);
+        } else {
+            for (uint32_t i = 0; i < 8; ++i) m.emit(Op::kMov, O(m.output(sh::Sem::kColor, static_cast<uint8_t>(i))), R(i < 4 ? g.ft + i : g.it + i - 4));
+            k = key_rts(8);
+            Opts op;
+            op.tol = 0;
+            op.mutations = seed % 3 == 0 ? 25 : 0;
+            run_fs(name.c_str(), m, k, e, op);
+        }
+        ++ran;
+    }
+    if (verbose) std::printf("  %d random programs\n", ran);
+}
+
+// ---- vertex shader tests
+
+void t_vs_basic() {
+    sh::Module m;
+    m.stage = sh::Stage::kVertex;
+    const uint32_t a0 = m.input(sh::Sem::kGeneric, 0), a1 = m.input(sh::Sem::kGeneric, 1), a3 = m.input(sh::Sem::kGeneric, 3);
+    const uint32_t vid = m.input(sh::Sem::kVertexId, 0), iid = m.input(sh::Sem::kInstanceId, 0);
+    const uint32_t p = m.output(sh::Sem::kPosition, 0), v0 = m.output(sh::Sem::kGeneric, 0), v1 = m.output(sh::Sem::kTexCoord, 2);
+    const uint32_t ps = m.output(sh::Sem::kPointSize, 0, 0x1);
+    m.cbuf(0, 4);
+    const uint32_t t = m.temp();
+    m.emit(Op::kDp4, D(t, 0x1), I(a0), sh::csrc(0, 0));
+    m.emit(Op::kDp4, D(t, 0x2), I(a0), sh::csrc(0, 1));
+    m.emit(Op::kDp4, D(t, 0x4), I(a0), sh::csrc(0, 2));
+    m.emit(Op::kDp4, D(t, 0x8), I(a0), sh::csrc(0, 3));
+    m.emit(Op::kMov, O(p), R(t));
+    m.emit(Op::kAdd, O(v0), I(a1), I(a3));
+    m.emit(Op::kI2F, O(v1, 0x1), sh::isrc(vid, sh::swz_rep(0)));
+    m.emit(Op::kI2F, O(v1, 0x2), sh::isrc(iid, sh::swz_rep(0)));
+    m.emit(Op::kMov, O(v1, 0xc), I(a3));
+    m.emit(Op::kMov, O(ps), sh::msrc(m.imm_f(4, 4, 4, 4)));
+    Key k;
+    k.attribs[0].used = true, k.attribs[0].stride = 16;
+    k.attribs[1].used = true, k.attribs[1].stride = 12, k.attribs[1].comps = 3;
+    k.attribs[3].used = true, k.attribs[3].stride = 8, k.attribs[3].comps = 2, k.attribs[3].divisor = 2;
+    Env e;
+    for (int i = 0; i < 16; ++i) e.cbuf[0].push_back(u(i % 5 == 0 ? 1.0f : 0.125f * float(i)));
+    Opts op;
+    op.tol = 1e-6f;
+    run_vs("vs basic", m, k, e, op, nullptr, nullptr, 4);
+    // link order given by the fragment shader
+    Key kl;
+    for (uint32_t i = 0; i < kMaxAttribs; ++i) kl.attribs[i] = k.attribs[i];
+    sh::Io l0, l1;
+    l0.sem = sh::Sem::kTexCoord, l0.index = 2, l1.sem = sh::Sem::kGeneric;
+    kl.link.push(l0), kl.link.push(l1);
+    run_vs("vs linked", m, kl, e, op, nullptr, nullptr, 4);
+}
+
+void t_vs_formats() {
+    // unorm8, sign-extended 16-bit integers, half floats
+    sh::Module m;
+    m.stage = sh::Stage::kVertex;
+    const uint32_t a0 = m.input(sh::Sem::kGeneric, 0), a1 = m.input(sh::Sem::kGeneric, 1), a2 = m.input(sh::Sem::kGeneric, 2);
+    const uint32_t a4 = m.input(sh::Sem::kGeneric, 4);
+    const uint32_t p = m.output(sh::Sem::kPosition, 0), v0 = m.output(sh::Sem::kGeneric, 0), v1 = m.output(sh::Sem::kGeneric, 1);
+    const uint32_t v2 = m.output(sh::Sem::kGeneric, 2);
+    m.emit(Op::kMov, O(p), I(a0));
+    m.emit(Op::kMov, O(v0), I(a1));
+    m.emit(Op::kMov, O(v1), I(a2));
+    m.emit(Op::kMov, O(v2), I(a4));
+    Key k;
+    k.attribs[0].used = true, k.attribs[0].fmt = isa::MemFmt::kU8Norm, k.attribs[0].comps = 4, k.attribs[0].stride = 4;
+    k.attribs[1].used = true, k.attribs[1].fmt = isa::MemFmt::kI16, k.attribs[1].comps = 3, k.attribs[1].stride = 8;
+    k.attribs[1].conv = AttribConv::kSext;
+    k.attribs[2].used = true, k.attribs[2].fmt = isa::MemFmt::kF16, k.attribs[2].comps = 2, k.attribs[2].stride = 4;
+    k.attribs[4].used = true, k.attribs[4].fmt = isa::MemFmt::kI8, k.attribs[4].comps = 2, k.attribs[4].stride = 2;
+    k.attribs[4].conv = AttribConv::kI2F;
+    auto byte_at = [](uint32_t a, uint32_t e, uint32_t i) { return static_cast<uint8_t>((a * 37 + e * 11 + i * 101 + 5) & 0xff); };
+    auto bytes = [&](uint32_t a, uint32_t stride) {
+        std::vector<uint8_t> b(stride * 64);
+        for (uint32_t e = 0; e < 64; ++e)
+            for (uint32_t i = 0; i < stride; ++i) b[e * stride + i] = byte_at(a, e, i);
+        if (a == 2)
+            for (uint32_t e = 0; e < 64; ++e)
+                for (uint32_t c = 0; c < 2; ++c) {
+                    const uint16_t h = agxsim::float_to_half(0.375f * float(e) - 2.0f * float(c));
+                    b[e * 4 + 2 * c] = static_cast<uint8_t>(h), b[e * 4 + 2 * c + 1] = static_cast<uint8_t>(h >> 8);
+                }
+        return b;
+    };
+    auto expect = [&](uint32_t a, uint32_t e, uint32_t c) -> uint32_t {
+        if (a == 0) return u(static_cast<float>(byte_at(a, e, c)) / 255.0f);
+        if (a == 1) {
+            if (c == 3) return 1u;
+            return static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(byte_at(a, e, 2 * c) | byte_at(a, e, 2 * c + 1) << 8)));
+        }
+        if (a == 2) return c < 2 ? u(0.375f * float(e) - 2.0f * float(c)) : c == 3 ? u(1.0f) : 0u;
+        if (c >= 2) return c == 3 ? u(1.0f) : 0u;
+        return u(static_cast<float>(static_cast<int8_t>(byte_at(a, e, c))));
+    };
+    Env e;
+    Opts op;
+    op.tol = 1e-6f;
+    run_vs("vs formats", m, k, e, op, expect, bytes);
+}
+
+void t_vs_tex_cf() {
+    sh::Module m;
+    m.stage = sh::Stage::kVertex;
+    const uint32_t a0 = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t p = m.output(sh::Sem::kPosition, 0), v0 = m.output(sh::Sem::kGeneric, 0);
+    const uint32_t t = m.temp(), c = m.temp();
+    m.sampler(1, sh::TexTarget::k2D);
+    sh::Inst& in = m.emit(Op::kTex, D(t), I(a0));
+    in.unit = 1;
+    m.emit(Op::kSlt, D(c), I(a0), sh::msrc(m.imm_f(0, 0, 0, 0)));
+    m.emit(Op::kIf, {}, X(c));
+    m.emit(Op::kMul, D(t, 0x3), R(t), sh::msrc(m.imm_f(-1, -1, -1, -1)));
+    m.emit(Op::kEndIf);
+    m.emit(Op::kFloor, D(t, 0x8), I(a0));
+    m.emit(Op::kMov, O(p), R(t));
+    m.emit(Op::kMov, O(v0), I(a0));
+    Key k;
+    k.attribs[0].used = true, k.attribs[0].stride = 16;
+    Env e;
+    Opts op;
+    op.tol = 1e-5f;
+    run_vs("vs tex cf", m, k, e, op);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    int randoms = 400;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "-v")) verbose = true;
+        else if (!std::strcmp(argv[i], "-s") && i + 1 < argc) only_seed = std::atoi(argv[++i]);
+        else randoms = std::atoi(argv[i]);
+    }
+    if (!only_seed) {
+        t_fs_const();
+        t_fs_varyings();
+        t_fs_float_ops();
+        t_fs_int_ops();
+        t_fs_idiv();
+        t_fs_cf();
+        t_fs_loop();
+        t_fs_discard();
+        t_fs_uniforms();
+        t_fs_swizzle_alias();
+        t_fs_arrays();
+        t_fs_tex();
+        t_fs_builtins();
+        t_fs_multi_rt();
+        t_fs_pressure();
+        t_vs_basic();
+        t_vs_formats();
+        t_vs_tex_cf();
+    }
+    t_random(randoms);
+    // random programs keep dead instructions, so only the directed tests gate the check
+    const double rate = mut_tried ? double(mut_detected) / double(mut_tried) : 0.0;
+    std::printf("mutation check: %d of %d bit flips in directed tests detected (%.0f%%), %d of %d in random programs\n", mut_detected,
+                mut_tried, rate * 100.0, rmut_detected, rmut_tried);
+    if (verbose)
+        for (auto& [k, n] : survivors) std::printf("  survivor opcode byte %02x bit %u: %d\n", k.first, k.second, n);
+    ++checks;
+    if (!only_seed && (mut_tried < 100 || rate < 0.6)) {
+        ++failures;
+        std::printf("FAIL mutation check: detection rate below 60%% or too few mutations\n");
+    }
+    std::printf("cg_test: %d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

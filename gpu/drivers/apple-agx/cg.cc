@@ -1,0 +1,965 @@
+// Apple AGX shader compiler: instruction selection from the krnl shader IR and the compile entry point
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/apple-agx/cg_lir.h"
+
+namespace fb::agx {
+namespace cg {
+namespace {
+
+namespace sh = gpu::shader;
+using gpu::Vec;
+using isa::Conv;
+using isa::FCond;
+using isa::FUnop;
+using isa::ICond;
+using sh::kNoRel;
+
+constexpr uint32_t f2u(float f) { return __builtin_bit_cast(uint32_t, f); }
+constexpr uint32_t kTrue = 0xffffffffu;
+// r0l of discarded lanes: no nesting brings it back to 0
+constexpr uint32_t kKilledMask = 0x4000;
+constexpr uint8_t kTtAnd = 0x8, kTtOr = 0xe, kTtXor = 0x6, kTtNot = 0x5;
+
+// How an operand is used: float source (float immediates), integer or select source (raw 8-bit immediates),
+// no immediate, or a register
+enum class Use : uint8_t { kFloat, kInt, kNoImm, kReg };
+
+constexpr uint8_t kNo = 0xff, kRefS1 = 0xfe;
+struct TexLayout {
+    uint8_t dims, layer, ref;
+    isa::TexDim dim;
+    bool ok;
+};
+
+TexLayout tex_layout(sh::TexTarget t) {
+    using T = sh::TexTarget;
+    using D = isa::TexDim;
+    switch (t) {
+    case T::k1D: return {1, kNo, kNo, D::k1D, true};
+    case T::k2D: case T::kRect: return {2, kNo, kNo, D::k2D, true};
+    case T::k3D: return {3, kNo, kNo, D::k3D, true};
+    case T::kCube: return {3, kNo, kNo, D::kCube, true};
+    case T::k1DArray: return {1, 1, kNo, D::k1DArray, true};
+    case T::k2DArray: return {2, 2, kNo, D::k2DArray, true};
+    case T::kCubeArray: return {3, 3, kNo, D::kCubeArray, true};
+    case T::kShadow1D: return {1, kNo, 2, D::k1D, true};
+    case T::kShadow2D: case T::kShadowRect: return {2, kNo, 2, D::k2D, true};
+    case T::kShadowCube: return {3, kNo, 3, D::kCube, true};
+    case T::kShadow2DArray: return {2, 2, 3, D::k2DArray, true};
+    case T::kShadow1DArray: return {1, 1, 2, D::k1DArray, true};
+    case T::kShadowCubeArray: return {3, 3, kRefS1, D::kCubeArray, true};
+    default: return {0, kNo, kNo, D::k2D, false};
+    }
+}
+
+bool io_varying(sh::Sem s) {
+    switch (s) {
+    case sh::Sem::kGeneric: case sh::Sem::kColor: case sh::Sem::kBackColor: case sh::Sem::kTexCoord: case sh::Sem::kFog:
+    case sh::Sem::kPointCoord: return true;
+    default: return false;
+    }
+}
+
+// Result of one component: the value and the instruction that defined it, when that is a fresh register
+struct Res {
+    Opd o;
+    uint32_t at = kNoV;
+    bool sat_done = false;
+};
+
+struct Isel {
+    const sh::Module& m;
+    const Key& key;
+    Program& out;
+    Lir& L;
+    const bool cbuf_load, const_mov;
+    const char* why = nullptr;
+    bool oom = false, any_cf = false, ret = false;
+    bool fs = false;
+    LInst dummy;
+
+    Vec<uint32_t> temps, outs, ins;
+    Vec<Uniform> unis;
+    Vec<uint8_t> uaddr;
+    Vec<uint8_t> cf; // 1 if, 2 loop: execution mask stack levels
+
+    Isel(const sh::Module& mod, const Key& k, Program& o, Lir& l, bool cl, bool cm)
+        : m(mod), key(k), out(o), L(l), cbuf_load(cl), const_mov(cm) {}
+
+    bool fail(const char* w) {
+        if (!why) why = w;
+        return false;
+    }
+
+    uint32_t nv() { return L.new_vreg(); }
+    LInst& emit(LOp op) {
+        LInst i;
+        i.op = op;
+        if (!L.code.push(i)) {
+            oom = true;
+            return dummy = i;
+        }
+        return L.code.back();
+    }
+    uint32_t last() const { return static_cast<uint32_t>(L.code.size() - 1); }
+
+    uint32_t A(LOp op, Opd a, Opd b = {}, Opd c = {}, Opd e = {}, uint32_t aux = 0, uint32_t aux2 = 0, bool sat = false,
+               uint32_t d = kNoV) {
+        if (d == kNoV) d = nv();
+        LInst& i = emit(op);
+        i.d = d, i.s[0] = a, i.s[1] = b, i.s[2] = c, i.s[3] = e, i.aux = aux, i.aux2 = aux2, i.sat = sat;
+        return d;
+    }
+    uint32_t fadd(Opd a, Opd b, bool sat = false) { return A(LOp::kFAdd, a, b, {}, {}, 0, 0, sat); }
+    uint32_t fmul(Opd a, Opd b, bool sat = false) { return A(LOp::kFMul, a, b, {}, {}, 0, 0, sat); }
+    uint32_t fma(Opd a, Opd b, Opd c, bool sat = false) { return A(LOp::kFMa, a, b, c, {}, 0, 0, sat); }
+    uint32_t fun(FUnop op, Opd a, bool sat = false) { return A(LOp::kFUn, a, {}, {}, {}, static_cast<uint32_t>(op), 0, sat); }
+    uint32_t iadd(Opd a, Opd b, bool sub = false, uint32_t shift = 0, uint32_t d = kNoV) {
+        return A(LOp::kIAdd, a, b, {}, {}, sub, shift, false, d);
+    }
+    uint32_t imad(Opd a, Opd b, Opd c) { return A(LOp::kIMad, a, b, c); }
+    uint32_t bitop(uint8_t tt, Opd a, Opd b, uint32_t d = kNoV) { return A(LOp::kBitop, a, b, {}, {}, tt, 0, false, d); }
+    uint32_t bfi(Opd a, Opd b, Opd c) { return A(LOp::kBfi, a, b, c); }
+    uint32_t bfeil(Opd a, Opd b, Opd c) { return A(LOp::kBfeil, a, b, c); }
+    uint32_t asr(Opd a, Opd b) { return A(LOp::kAsr, a, b); }
+    uint32_t conv(Conv mode, Opd a, isa::Round r, uint32_t d = kNoV) {
+        return A(LOp::kConv, a, {}, {}, {}, static_cast<uint32_t>(mode), static_cast<uint32_t>(r), false, d);
+    }
+    uint32_t icsel(ICond cc, Opd a, Opd b, Opd x, Opd y, uint32_t d = kNoV) {
+        return A(LOp::kICmpSel, a, b, x, y, static_cast<uint32_t>(cc), 0, false, d);
+    }
+    uint32_t fcsel(FCond cc, Opd a, Opd b, Opd x, Opd y) { return A(LOp::kFCmpSel, a, b, x, y, static_cast<uint32_t>(cc)); }
+    uint32_t movi(uint32_t v, uint32_t d = kNoV) {
+        if (d == kNoV) d = nv();
+        LInst& i = emit(LOp::kMovImm);
+        i.d = d, i.aux = v;
+        return d;
+    }
+    uint32_t mov(Opd a, uint32_t d = kNoV) { return A(LOp::kMov, a, {}, {}, {}, 0, 0, false, d); }
+    uint32_t umulhi(Opd a, Opd b) {
+        const uint32_t g = L.new_group(2);
+        LInst& i = emit(LOp::kIMad);
+        i.d = g, i.d64 = true, i.s[0] = a, i.s[1] = b, i.s[2] = oimm(0);
+        return g + 1;
+    }
+
+    // Uniform registers, address pairs flagged so that they go first
+    uint32_t uni(UniformKind k, uint32_t a, uint32_t b, uint32_t value) {
+        for (size_t i = 0; i < unis.size(); ++i)
+            if (!uaddr[i] && unis[i].kind == k && unis[i].a == a && unis[i].b == b && unis[i].value == value)
+                return static_cast<uint32_t>(i);
+        if (!unis.push(Uniform{k, a, b, value}) || !uaddr.push(0)) oom = true;
+        return static_cast<uint32_t>(unis.size() - 1);
+    }
+    uint32_t uni_addr(UniformKind lo, UniformKind hi, uint32_t a) {
+        for (size_t i = 0; i + 1 < unis.size(); ++i)
+            if (uaddr[i] && unis[i].kind == lo && unis[i].a == a) return static_cast<uint32_t>(i);
+        if (!unis.push(Uniform{lo, a, 0, 0}) || !uaddr.push(1) || !unis.push(Uniform{hi, a, 0, 0}) || !uaddr.push(1)) oom = true;
+        return static_cast<uint32_t>(unis.size() - 2);
+    }
+    Opd kconst(uint32_t v) { return const_mov ? ov(movi(v)) : ou(uni(UniformKind::kConstant, 0, 0, v)); }
+    Opd kint(uint32_t v) { return v < 256 ? oimm(v) : kconst(v); }
+    Opd kflt(float f) {
+        uint8_t e = 0;
+        if (isa::float_imm8(f, e)) return oimm(e);
+        return kconst(f2u(f));
+    }
+    Opd imm_opd(uint32_t bits, Use u) {
+        uint8_t e = 0;
+        if (u == Use::kFloat && isa::float_imm8(__builtin_bit_cast(float, bits), e)) return oimm(e);
+        if (u == Use::kInt && bits < 256) return oimm(bits);
+        const Opd o = kconst(bits);
+        return u == Use::kReg && o.k != Opd::K::kV ? ov(mov(o)) : o;
+    }
+    Opd as_use(Opd o, Use u) {
+        if (u == Use::kReg && o.k != Opd::K::kV) return ov(mov(o));
+        return o;
+    }
+
+    // Constant buffers
+    bool cbuf_size(uint16_t binding, uint32_t& vec4s) const {
+        for (const sh::ConstBuf& c : m.cbufs)
+            if (c.binding == binding) {
+                vec4s = c.vec4s;
+                return true;
+            }
+        return false;
+    }
+    uint32_t load_word(uint16_t binding, Opd off, uint32_t imm) {
+        const uint32_t base = uni_addr(UniformKind::kCbufAddrLo, UniformKind::kCbufAddrHi, binding);
+        const uint32_t g = L.new_group(1);
+        LInst& i = emit(LOp::kLoad);
+        i.d = g, i.s[0] = ou(base), i.s[1] = off, i.aux = static_cast<uint32_t>(isa::MemFmt::kI32), i.aux2 = 1, i.aux3 = imm;
+        emit(LOp::kWait).aux = 0;
+        return g;
+    }
+    Opd cbuf(const sh::Src& s, uint32_t sw, Use u) {
+        uint32_t vec4s = 0;
+        if (!cbuf_size(s.buf, vec4s)) return imm_opd(0, u);
+        if (s.rel == kNoRel) {
+            if (s.index >= vec4s) return imm_opd(0, u);
+            const uint32_t word = s.index * 4 + sw;
+            if (!cbuf_load) return as_use(ou(uni(UniformKind::kCbufWord, s.buf, word * 4, 0)), u);
+            if (word < 0x8000) return ov(load_word(s.buf, {}, word));
+            return ov(load_word(s.buf, ov(movi(word)), 0));
+        }
+        const uint32_t i = iadd(kint(s.index), ov(temps[s.rel * 4 + s.rel_comp]));
+        const Opd lim = kint(vec4s);
+        const uint32_t safe = icsel(ICond::kUlt, ov(i), lim, ov(i), oimm(0));
+        const uint32_t off = iadd(kint(sw), ov(safe), false, 2);
+        const uint32_t v = load_word(s.buf, ov(off), 0);
+        return ov(icsel(ICond::kUlt, ov(i), lim, ov(v), oimm(0)));
+    }
+
+    const sh::TempArray* array_of(uint32_t index) const {
+        for (const sh::TempArray& a : m.arrays)
+            if (index >= a.first && index - a.first < a.len) return &a;
+        return nullptr;
+    }
+
+    // Raw 32-bit value of component c of s, without modifiers
+    Opd raw(const sh::Src& s, uint32_t c, Use u) {
+        const uint32_t sw = sh::swz_comp(s.swizzle, static_cast<uint8_t>(c));
+        switch (s.file) {
+        case sh::File::kNone: return imm_opd(0, u);
+        case sh::File::kTemp: {
+            if (s.rel == kNoRel) return ov(temps[s.index * 4 + sw]);
+            const sh::TempArray* a = array_of(s.index);
+            if (!a) return imm_opd(0, u);
+            const uint32_t i = iadd(kint(s.index), ov(temps[s.rel * 4 + s.rel_comp]));
+            Opd acc = oimm(0);
+            for (uint32_t j = a->first; j < a->first + a->len; ++j)
+                acc = ov(icsel(ICond::kUeq, ov(i), kint(j), ov(temps[j * 4 + sw]), acc));
+            return as_use(acc, u);
+        }
+        case sh::File::kInput:
+            if (s.rel != kNoRel || s.buf) {
+                fail("relative or per-vertex inputs");
+                return oimm(0);
+            }
+            if (ins[s.index * 4 + sw] == kNoV) return imm_opd(0, u);
+            return ov(ins[s.index * 4 + sw]);
+        case sh::File::kOutput: return ov(outs[s.index * 4 + sw]);
+        case sh::File::kImm: {
+            const uint32_t idx = s.index * 4 + sw;
+            return imm_opd(idx < m.imm.size() ? m.imm[idx] : 0u, u);
+        }
+        case sh::File::kConst: return cbuf(s, sw, u);
+        }
+        return oimm(0);
+    }
+    Opd fsrc(const sh::Src& s, uint32_t c) {
+        Opd o = raw(s, c, Use::kFloat);
+        if (s.abs) o.abs = true;
+        if (s.neg) o.neg = true;
+        return o;
+    }
+    Opd isrc(const sh::Src& s, uint32_t c, Use u = Use::kInt) { return raw(s, c, u); }
+    // Float modifiers applied to the bits: abs clears, neg flips the sign
+    Res asrc(const sh::Src& s, uint32_t c, Use u) {
+        Res r;
+        r.o = raw(s, c, s.abs || s.neg ? Use::kNoImm : u);
+        if (s.abs) r.o = ov(bitop(kTtAnd, r.o, kconst(0x7fffffffu))), r.at = last();
+        if (s.neg) r.o = ov(bitop(kTtXor, r.o, kconst(0x80000000u))), r.at = last();
+        if (u == Use::kReg && r.o.k != Opd::K::kV) r.o = ov(mov(r.o)), r.at = last();
+        return r;
+    }
+    Opd fsel_src(const sh::Src& s, uint32_t c) { return asrc(s, c, Use::kNoImm).o; }
+
+    Res R(uint32_t v) { return {ov(v), last(), false}; }
+    Res RS(uint32_t v) { return {ov(v), last(), true}; }
+
+    uint32_t ifs_in_loop() const {
+        uint32_t n = 0;
+        for (size_t i = cf.size(); i-- > 0 && cf[i] == 1;) ++n;
+        return n;
+    }
+    uint32_t depth() const {
+        uint32_t n = 0;
+        for (uint8_t c : cf) n += c;
+        return n;
+    }
+    void r0l(uint32_t v) {
+        emit(LOp::kR0l).aux = v;
+        emit(LOp::kPop).aux = 0;
+    }
+
+    // Unsigned division and remainder by the reciprocal and two corrections; by 0 both are 0
+    void udivmod(Opd n, Opd d, uint32_t* q_out, uint32_t* r_out) {
+        const uint32_t fd = conv(Conv::kU32ToF, d, isa::Round::kRte);
+        const uint32_t t = fmul(ov(fun(FUnop::kRcp, ov(fd))), kflt(4294966784.0f));
+        const uint32_t rc = conv(Conv::kFToU32, ov(t), isa::Round::kRtz);
+        const uint32_t e = imad(ov(iadd(oimm(0), d, true)), ov(rc), oimm(0));
+        const uint32_t rc2 = iadd(ov(rc), ov(umulhi(ov(rc), ov(e))));
+        uint32_t q = umulhi(n, ov(rc2));
+        uint32_t r = iadd(n, ov(imad(ov(q), d, oimm(0))), true);
+        for (int k = 0; k < 2; ++k) {
+            const uint32_t q1 = iadd(ov(q), oimm(1)), r1 = iadd(ov(r), d, true);
+            const uint32_t nq = icsel(isa::inv(ICond::kUlt), ov(r), d, ov(q1), ov(q));
+            r = icsel(isa::inv(ICond::kUlt), ov(r), d, ov(r1), ov(r));
+            q = nq;
+        }
+        if (q_out) *q_out = icsel(ICond::kUeq, d, oimm(0), oimm(0), ov(q));
+        if (r_out) *r_out = icsel(ICond::kUeq, d, oimm(0), oimm(0), ov(r));
+    }
+    uint32_t iabs(Opd a) { return icsel(ICond::kSlt, a, oimm(0), ov(iadd(oimm(0), a, true)), a); }
+
+    // Writes the results to the destination
+    bool commit(const sh::Inst& in, Res* res, bool float_result) {
+        const sh::Dst& d = in.dst;
+        if (d.file != sh::File::kTemp && d.file != sh::File::kOutput) return d.file == sh::File::kNone || fail("destination file");
+        if (d.rel != kNoRel && d.file != sh::File::kTemp) return fail("relative output");
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(d.mask >> c & 1) || !d.sat || !float_result || res[c].sat_done) continue;
+            res[c] = RS(fadd(res[c].o, oimm(0), true));
+        }
+        bool alias = d.rel != kNoRel;
+        for (const sh::Src& s : in.src)
+            alias |= s.rel != kNoRel || (s.file == d.file && s.index == d.index);
+        // a source read directly may be a variable that an earlier component overwrites
+        if (alias)
+            for (uint32_t c = 0; c < 4; ++c)
+                if ((d.mask >> c & 1) && res[c].o.k == Opd::K::kV && res[c].at == kNoV) res[c] = R(mov(res[c].o));
+        Vec<uint32_t>& vars = d.file == sh::File::kTemp ? temps : outs;
+        uint32_t renamed_from[4] = {kNoV, kNoV, kNoV, kNoV}, renamed_to[4] = {};
+        uint32_t idx = kNoV;
+        const sh::TempArray* arr = nullptr;
+        if (d.rel != kNoRel) {
+            arr = array_of(d.index);
+            if (!arr) return true;
+            idx = iadd(kint(d.index), ov(temps[d.rel * 4 + d.rel_comp]));
+        }
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(d.mask >> c & 1)) continue;
+            Opd v = res[c].o;
+            if (arr) {
+                for (uint32_t j = arr->first; j < arr->first + arr->len; ++j) {
+                    const uint32_t var = temps[j * 4 + c];
+                    icsel(ICond::kUeq, ov(idx), kint(j), v, ov(var), var);
+                }
+                continue;
+            }
+            const uint32_t var = vars[d.index * 4 + c];
+            if (v.k == Opd::K::kV)
+                for (uint32_t k = 0; k < c; ++k)
+                    if (renamed_from[k] == v.v) v = ov(renamed_to[k]);
+            const uint32_t at = res[c].at;
+            if (!alias && at != kNoV && v.k == Opd::K::kV && v.v == res[c].o.v && L.code[at].d == v.v && !L.code[at].d16 &&
+                !L.code[at].d64 && L.vregs[v.v].group == kNoV) {
+                L.code[at].d = var;
+                renamed_from[c] = v.v, renamed_to[c] = var;
+                continue;
+            }
+            if (v.k == Opd::K::kV && v.v == var) continue;
+            mov(v, var);
+        }
+        return true;
+    }
+
+    bool tex(const sh::Inst& in, Res* res) {
+        using O = sh::Op;
+        const TexLayout tl = tex_layout(in.target);
+        if (in.unit + 1u > out.tex_units) out.tex_units = in.unit + 1u;
+        if (in.op == O::kTxs) {
+            if (!tl.ok) return fail("texture target");
+            const Opd lod = isrc(in.src[0], 0, Use::kNoImm);
+            auto size = [&](uint32_t b) { return ou(uni(UniformKind::kTexSize, in.unit, b, 0)); };
+            auto minified = [&](uint32_t b) {
+                const uint32_t t = bfeil(oimm(0), size(b), lod);
+                return ov(icsel(ICond::kUlt, ov(t), oimm(1), oimm(1), ov(t)));
+            };
+            const bool a1 = in.target == sh::TexTarget::k1DArray || in.target == sh::TexTarget::kShadow1DArray;
+            const Opd levels = size(3);
+            for (uint32_t c = 0; c < 4; ++c) {
+                if (!(in.dst.mask >> c & 1)) continue;
+                Opd v = oimm(0);
+                if (c == 0) v = minified(0);
+                else if (c == 1) v = a1 ? size(2) : tl.dims >= 2 ? minified(1) : oimm(0);
+                else if (c == 2) v = in.target == sh::TexTarget::k3D ? minified(2) : tl.layer != kNo && tl.dims >= 2 ? size(2) : oimm(0);
+                else v = levels;
+                res[c] = R(icsel(ICond::kUlt, lod, levels, v, oimm(0)));
+            }
+            return true;
+        }
+        if (in.op == O::kTxd) return fail("explicit gradients");
+        if (in.op == O::kTg4 || in.op == O::kLodq) return fail("texture gather and LOD query");
+        if (!tl.ok) return fail("texture target");
+        const bool txf = in.op == O::kTxf, txp = in.op == O::kTxp;
+        if (!txf && sh::has_tex_offset(in)) return fail("texel offsets of sampled lookups");
+        if (!in.dst.mask) return true;
+        Opd rq;
+        if (txp) rq = ov(fun(FUnop::kRcp, fsrc(in.src[0], 3)));
+        const uint32_t n = tl.dims + (tl.layer != kNo ? 1u : 0u);
+        const uint32_t g = L.new_group(n);
+        for (uint32_t k = 0; k < tl.dims; ++k) {
+            if (txf) {
+                const Opd c = isrc(in.src[0], k);
+                const int32_t o = in.offset[k];
+                if (o > 0) iadd(c, oimm(static_cast<uint32_t>(o)), false, 0, g + k);
+                else if (o < 0) iadd(c, oimm(static_cast<uint32_t>(-o)), true, 0, g + k);
+                else mov(c, g + k);
+            } else if (txp) {
+                A(LOp::kFMul, fsrc(in.src[0], k), rq, {}, {}, 0, 0, false, g + k);
+            } else {
+                mov(asrc(in.src[0], k, Use::kInt).o, g + k);
+            }
+        }
+        if (tl.layer != kNo) {
+            if (txf) {
+                mov(isrc(in.src[0], tl.layer), g + tl.dims);
+            } else {
+                conv(Conv::kFToU16, fsrc(in.src[0], tl.layer), isa::Round::kRte, g + tl.dims);
+                L.code.back().d16 = true;
+            }
+        }
+        isa::LodMode mode = isa::LodMode::kAuto;
+        Opd lod;
+        auto half_of = [&](Opd f) {
+            const uint32_t h = A(LOp::kFAdd, f, oimm(0));
+            L.code.back().d16 = true;
+            return ov16(h);
+        };
+        if (txf) {
+            mode = isa::LodMode::kLodReg;
+            lod = ov16(isrc(in.src[1], 0, Use::kReg).v);
+        } else if (in.op == O::kTxb) {
+            mode = isa::LodMode::kBiasReg;
+            lod = half_of(fsrc(in.src[1], 0));
+        } else if (in.op == O::kTxl) {
+            mode = isa::LodMode::kLodReg;
+            lod = half_of(fsrc(in.src[1], 0));
+        } else if (!fs) {
+            mode = isa::LodMode::kLodReg;
+            const uint32_t h = movi(0);
+            L.code.back().d16 = true;
+            lod = ov16(h);
+        } else {
+            out.derivs = true;
+        }
+        Opd ref;
+        if (tl.ref == kRefS1) {
+            ref = ov(mov(asrc(in.src[1], 1, Use::kInt).o));
+        } else if (tl.ref != kNo) {
+            if (txp && tl.ref < 3) ref = ov(fmul(fsrc(in.src[0], tl.ref), rq));
+            else ref = ov(mov(asrc(in.src[0], tl.ref, Use::kInt).o));
+        }
+        const uint32_t mask = in.dst.mask & 0xfu;
+        const uint32_t cnt = static_cast<uint32_t>(__builtin_popcount(mask));
+        const uint32_t dg = L.new_group(cnt);
+        LInst& t = emit(LOp::kTex);
+        t.d = dg, t.s[0] = ov(g), t.s[1] = lod, t.s[2] = ref;
+        t.aux = static_cast<uint32_t>(tl.dim) | mask << 4 | (txf ? 1u : 0u) << 8 | static_cast<uint32_t>(mode) << 12;
+        t.aux2 = in.unit, t.aux3 = in.unit;
+        emit(LOp::kWait).aux = 0;
+        for (uint32_t c = 0, k = 0; c < 4; ++c)
+            if (mask >> c & 1) res[c] = {ov(dg + k++), kNoV, false};
+        return true;
+    }
+
+    bool inst(const sh::Inst& in) {
+        using O = sh::Op;
+        Res res[4];
+        const uint8_t mask = in.dst.mask;
+        const sh::Src *s0 = &in.src[0], *s1 = &in.src[1], *s2 = &in.src[2];
+        auto each = [&](auto fn) {
+            for (uint32_t c = 0; c < 4; ++c)
+                if (mask >> c & 1) res[c] = fn(c);
+        };
+        const bool sat = in.dst.sat;
+        bool fl = true;
+        switch (in.op) {
+        case O::kNop: case O::kMemBar: return true;
+        case O::kMov:
+            if (sat) each([&](uint32_t c) { return RS(fadd(fsrc(*s0, c), oimm(0), true)); });
+            else each([&](uint32_t c) { return asrc(*s0, c, Use::kInt); });
+            break;
+        case O::kSel:
+            each([&](uint32_t c) {
+                const Opd cond = isrc(*s0, c);
+                const Opd b = asrc(*s1, c, Use::kInt).o, e = asrc(*s2, c, Use::kInt).o;
+                return R(icsel(ICond::kUeq, cond, oimm(0), e, b));
+            });
+            break;
+        case O::kAdd: each([&](uint32_t c) { return RS(fadd(fsrc(*s0, c), fsrc(*s1, c), sat)); }); break;
+        case O::kMul: each([&](uint32_t c) { return RS(fmul(fsrc(*s0, c), fsrc(*s1, c), sat)); }); break;
+        case O::kMad:
+            each([&](uint32_t c) {
+                if (in.exact) return RS(fadd(ov(fmul(fsrc(*s0, c), fsrc(*s1, c))), fsrc(*s2, c), sat));
+                return RS(fma(fsrc(*s0, c), fsrc(*s1, c), fsrc(*s2, c), sat));
+            });
+            break;
+        case O::kDiv: each([&](uint32_t c) { return RS(fmul(fsrc(*s0, c), ov(fun(FUnop::kRcp, fsrc(*s1, c))), sat)); }); break;
+        case O::kDp2: case O::kDp3: case O::kDp4: {
+            const uint32_t nc = in.op == O::kDp2 ? 2 : in.op == O::kDp3 ? 3 : 4;
+            uint32_t acc = fmul(fsrc(*s0, 0), fsrc(*s1, 0), sat && nc == 1);
+            for (uint32_t k = 1; k < nc; ++k) acc = fma(fsrc(*s0, k), fsrc(*s1, k), ov(acc), sat && k + 1 == nc);
+            const Res r = RS(acc);
+            each([&](uint32_t) { return r; });
+            break;
+        }
+        case O::kMin: case O::kMax:
+            each([&](uint32_t c) {
+                const Opd a = fsel_src(*s0, c), b = fsel_src(*s1, c);
+                const uint32_t t = fcsel(in.op == O::kMin ? FCond::kLt : FCond::kGt, b, a, b, a);
+                return R(fcsel(FCond::kEq, a, a, ov(t), b));
+            });
+            break;
+        case O::kRcp: each([&](uint32_t c) { return RS(fun(FUnop::kRcp, fsrc(*s0, c), sat)); }); break;
+        case O::kRsq: each([&](uint32_t c) { return RS(fun(FUnop::kRsqrt, fsrc(*s0, c), sat)); }); break;
+        case O::kSqrt:
+            each([&](uint32_t c) { return RS(fmul(ov(fun(FUnop::kRsqrtSpecial, fsrc(*s0, c))), fsrc(*s0, c), sat)); });
+            break;
+        case O::kExp2: each([&](uint32_t c) { return RS(fun(FUnop::kExp2, fsrc(*s0, c), sat)); }); break;
+        case O::kLog2: each([&](uint32_t c) { return RS(fun(FUnop::kLog2, fsrc(*s0, c), sat)); }); break;
+        case O::kPow:
+            each([&](uint32_t c) {
+                return RS(fun(FUnop::kExp2, ov(fmul(fsrc(*s1, c), ov(fun(FUnop::kLog2, fsrc(*s0, c))))), sat));
+            });
+            break;
+        case O::kSin: case O::kCos:
+            // applegpu sin_pt_1 / sin_pt_2: angle reduced to [0, 4) as 4 fract(x / tau)
+            each([&](uint32_t c) {
+                const Opd inv_tau = kflt(0.159154943f);
+                const uint32_t t = in.op == O::kSin ? fmul(fsrc(*s0, c), inv_tau) : fma(fsrc(*s0, c), inv_tau, kflt(0.25f));
+                Opd fl_t = ov(fun(FUnop::kFloor, ov(t)));
+                fl_t.neg = true;
+                const uint32_t r4 = fmul(ov(fadd(ov(t), fl_t)), kflt(4.0f));
+                const uint32_t p1 = fun(FUnop::kSinPt1, ov(r4));
+                const uint32_t p2 = fun(FUnop::kSinPt2, ov(p1));
+                return RS(fmul(ov(p1), ov(p2), sat));
+            });
+            break;
+        case O::kFloor: each([&](uint32_t c) { return RS(fun(FUnop::kFloor, fsrc(*s0, c), sat)); }); break;
+        case O::kCeil: each([&](uint32_t c) { return RS(fun(FUnop::kCeil, fsrc(*s0, c), sat)); }); break;
+        case O::kTrunc: each([&](uint32_t c) { return RS(fun(FUnop::kTrunc, fsrc(*s0, c), sat)); }); break;
+        case O::kRound: each([&](uint32_t c) { return RS(fun(FUnop::kRint, fsrc(*s0, c), sat)); }); break;
+        case O::kFract:
+            each([&](uint32_t c) {
+                Opd f = ov(fun(FUnop::kFloor, fsrc(*s0, c)));
+                f.neg = true;
+                return RS(fadd(fsrc(*s0, c), f, sat));
+            });
+            break;
+        case O::kSign:
+            each([&](uint32_t c) {
+                const Opd x = fsrc(*s0, c);
+                const uint32_t t = fcsel(FCond::kLt, x, oimm(0), kconst(f2u(-1.0f)), oimm(0));
+                return R(fcsel(FCond::kGt, x, oimm(0), kconst(f2u(1.0f)), ov(t)));
+            });
+            break;
+        case O::kDdx: case O::kDdy:
+            if (fs) out.derivs = true;
+            each([&](uint32_t c) {
+                if (!fs) return R(movi(0));
+                return RS(fun(in.op == O::kDdx ? FUnop::kDfdx : FUnop::kDfdy, fsrc(*s0, c), sat));
+            });
+            break;
+        case O::kSlt: case O::kSle: case O::kSeq: case O::kSne: case O::kSge: case O::kSgt:
+            fl = false;
+            each([&](uint32_t c) {
+                Opd a = fsrc(*s0, c), b = fsrc(*s1, c);
+                if (in.op == O::kSge || in.op == O::kSgt) {
+                    const Opd t = a;
+                    a = b, b = t;
+                }
+                const Opd t = kconst(kTrue);
+                switch (in.op) {
+                case O::kSlt: case O::kSgt: return R(fcsel(FCond::kLt, a, b, t, oimm(0)));
+                case O::kSeq: return R(fcsel(FCond::kEq, a, b, t, oimm(0)));
+                case O::kSne: return R(fcsel(isa::inv(FCond::kEq), a, b, t, oimm(0)));
+                default: {
+                    const uint32_t lt = fcsel(FCond::kLt, a, b, t, oimm(0));
+                    return R(fcsel(FCond::kEq, a, b, t, ov(lt)));
+                }
+                }
+            });
+            break;
+        case O::kIAdd: fl = false; each([&](uint32_t c) { return R(iadd(isrc(*s0, c), isrc(*s1, c))); }); break;
+        case O::kISub: fl = false; each([&](uint32_t c) { return R(iadd(isrc(*s0, c), isrc(*s1, c), true)); }); break;
+        case O::kIMul: fl = false; each([&](uint32_t c) { return R(imad(isrc(*s0, c), isrc(*s1, c), oimm(0))); }); break;
+        case O::kINeg: fl = false; each([&](uint32_t c) { return R(iadd(oimm(0), isrc(*s0, c), true)); }); break;
+        case O::kIAbs: fl = false; each([&](uint32_t c) { return R(iabs(isrc(*s0, c))); }); break;
+        case O::kIMin: case O::kIMax: case O::kUMin: case O::kUMax:
+            fl = false;
+            each([&](uint32_t c) {
+                const ICond cc = in.op == O::kIMin ? ICond::kSlt : in.op == O::kIMax ? ICond::kSgt : in.op == O::kUMin ? ICond::kUlt : ICond::kUgt;
+                const Opd a = isrc(*s0, c), b = isrc(*s1, c);
+                return R(icsel(cc, a, b, a, b));
+            });
+            break;
+        case O::kUDiv: case O::kUMod:
+            fl = false;
+            each([&](uint32_t c) {
+                uint32_t q = kNoV, r = kNoV;
+                udivmod(isrc(*s0, c, Use::kNoImm), isrc(*s1, c, Use::kNoImm), in.op == O::kUDiv ? &q : nullptr, in.op == O::kUMod ? &r : nullptr);
+                return R(in.op == O::kUDiv ? q : r);
+            });
+            break;
+        case O::kIDiv: case O::kIMod:
+            fl = false;
+            each([&](uint32_t c) {
+                const Opd a = isrc(*s0, c, Use::kNoImm), b = isrc(*s1, c, Use::kNoImm);
+                const Opd aa = ov(iabs(a)), ab = ov(iabs(b));
+                uint32_t q = kNoV, r = kNoV;
+                if (in.op == O::kIDiv) {
+                    udivmod(aa, ab, &q, nullptr);
+                    const uint32_t sg = bitop(kTtXor, a, b);
+                    return R(icsel(ICond::kSlt, ov(sg), oimm(0), ov(iadd(oimm(0), ov(q), true)), ov(q)));
+                }
+                udivmod(aa, ab, nullptr, &r);
+                return R(icsel(ICond::kSlt, a, oimm(0), ov(iadd(oimm(0), ov(r), true)), ov(r)));
+            });
+            break;
+        case O::kShl: case O::kIShr: case O::kUShr:
+            fl = false;
+            each([&](uint32_t c) {
+                Opd n = isrc(*s1, c);
+                n = n.k == Opd::K::kImm ? oimm(n.v & 31u) : ov(bitop(kTtAnd, n, oimm(31)));
+                const Opd a = isrc(*s0, c);
+                if (in.op == O::kShl) return R(bfi(oimm(0), a, n));
+                if (in.op == O::kUShr) return R(bfeil(oimm(0), a, n));
+                return R(asr(a, n));
+            });
+            break;
+        case O::kAnd: fl = false; each([&](uint32_t c) { return R(bitop(kTtAnd, isrc(*s0, c), isrc(*s1, c))); }); break;
+        case O::kOr: fl = false; each([&](uint32_t c) { return R(bitop(kTtOr, isrc(*s0, c), isrc(*s1, c))); }); break;
+        case O::kXor: fl = false; each([&](uint32_t c) { return R(bitop(kTtXor, isrc(*s0, c), isrc(*s1, c))); }); break;
+        case O::kNot: fl = false; each([&](uint32_t c) { return R(bitop(kTtNot, isrc(*s0, c), oimm(0))); }); break;
+        case O::kILt: case O::kIGe: case O::kIEq: case O::kINe: case O::kULt: case O::kUGe:
+            fl = false;
+            each([&](uint32_t c) {
+                const ICond cc = in.op == O::kILt ? ICond::kSlt : in.op == O::kIGe ? isa::inv(ICond::kSlt)
+                               : in.op == O::kIEq ? ICond::kUeq : in.op == O::kINe ? isa::inv(ICond::kUeq)
+                               : in.op == O::kULt ? ICond::kUlt : isa::inv(ICond::kUlt);
+                return R(icsel(cc, isrc(*s0, c), isrc(*s1, c), kconst(kTrue), oimm(0)));
+            });
+            break;
+        case O::kI2F: case O::kU2F:
+            fl = false;
+            each([&](uint32_t c) {
+                return R(conv(in.op == O::kI2F ? Conv::kS32ToF : Conv::kU32ToF, isrc(*s0, c, Use::kNoImm), isa::Round::kRte));
+            });
+            break;
+        case O::kF2I: case O::kF2U:
+            fl = false;
+            each([&](uint32_t c) {
+                return R(conv(in.op == O::kF2I ? Conv::kFToS32 : Conv::kFToU32, isrc(*s0, c, Use::kNoImm), isa::Round::kRtz));
+            });
+            break;
+        case O::kTex: case O::kTxb: case O::kTxl: case O::kTxp: case O::kTxd: case O::kTxf: case O::kTxs: case O::kTg4:
+        case O::kLodq:
+            fl = false;
+            if (!tex(in, res)) return false;
+            break;
+        case O::kIf: {
+            any_cf = true;
+            const Opd c = isrc(*s0, 0);
+            emit(LOp::kIf).s[0] = c;
+            return cf.push(1) || fail("out of memory");
+        }
+        case O::kElse: emit(LOp::kElse); return true;
+        case O::kEndIf:
+            emit(LOp::kEndIf);
+            cf.pop();
+            return true;
+        case O::kLoop:
+            any_cf = true;
+            emit(LOp::kLoop);
+            return cf.push(2) || fail("out of memory");
+        case O::kEndLoop:
+            emit(LOp::kEndLoop);
+            cf.pop();
+            return true;
+        case O::kBreak:
+            r0l(ifs_in_loop() + 2);
+            emit(LOp::kBreak);
+            return true;
+        case O::kCont:
+            r0l(ifs_in_loop() + 1);
+            emit(LOp::kCont);
+            return true;
+        case O::kKill:
+            if (!fs) return fail("kill outside fragment shaders");
+            any_cf = true, out.kills = true;
+            if (s0->file != sh::File::kNone) emit(LOp::kIf).s[0] = isrc(*s0, 0);
+            emit(LOp::kDiscard);
+            r0l(kKilledMask);
+            emit(LOp::kExit);
+            if (s0->file != sh::File::kNone) emit(LOp::kEndIf);
+            return true;
+        case O::kRet:
+            any_cf = true, ret = true;
+            r0l(depth() + 1);
+            emit(LOp::kExit);
+            return true;
+        default: return fail("operation not supported by the AGX backend");
+        }
+        return commit(in, res, fl);
+    }
+
+    // Vertex shader inputs: the shader loads attributes itself from vertex or instance index
+    bool vs_inputs(uint32_t vid, uint32_t iid) {
+        for (uint32_t i = 0; i < m.inputs.size(); ++i) {
+            const sh::Io& io = m.inputs[i];
+            if (io.sem == sh::Sem::kVertexId || io.sem == sh::Sem::kInstanceId) {
+                ins[i * 4] = io.sem == sh::Sem::kVertexId ? vid : iid;
+                for (uint32_t c = 1; c < 4; ++c) ins[i * 4 + c] = movi(0);
+                continue;
+            }
+            if (io.sem != sh::Sem::kGeneric) return fail("vertex shader input");
+            if (io.index >= kMaxAttribs) return fail("attribute location");
+            const VertexAttrib& a = key.attribs[io.index];
+            if (!a.used) {
+                for (uint32_t c = 0; c < 4; ++c) ins[i * 4 + c] = movi(c == 3 ? f2u(1.0f) : 0u);
+                continue;
+            }
+            const uint32_t item = isa::mem_fmt_item(a.fmt);
+            if (a.comps < 1 || a.comps > 4 || a.stride % item) return fail("attribute layout");
+            Opd elem = ov(vid);
+            if (a.divisor) {
+                elem = ov(iid);
+                if (a.divisor > 1) {
+                    uint32_t q = kNoV;
+                    udivmod(ov(iid), kconst(a.divisor), &q, nullptr);
+                    elem = ov(q);
+                }
+            }
+            const uint32_t base = uni_addr(UniformKind::kAttribAddrLo, UniformKind::kAttribAddrHi, io.index);
+            const uint32_t g = L.new_group(a.comps);
+            Opd off;
+            if (a.stride) off = ov(imad(elem, kint(a.stride / item), oimm(0)));
+            LInst& ld = emit(LOp::kLoad);
+            ld.d = g, ld.s[0] = ou(base), ld.s[1] = off, ld.aux = static_cast<uint32_t>(a.fmt), ld.aux2 = (1u << a.comps) - 1u;
+            emit(LOp::kWait).aux = 0;
+            const bool small = a.fmt == isa::MemFmt::kI8 || a.fmt == isa::MemFmt::kI16;
+            const uint32_t sh_bits = a.fmt == isa::MemFmt::kI8 ? 24 : 16;
+            for (uint32_t c = 0; c < 4; ++c) {
+                if (c >= a.comps) {
+                    ins[i * 4 + c] = movi(c < 3 ? 0u : a.alpha_int || a.conv == AttribConv::kSext ? 1u : f2u(1.0f));
+                    continue;
+                }
+                uint32_t v = g + c;
+                if (small && (a.conv == AttribConv::kSext || a.conv == AttribConv::kI2F))
+                    v = asr(ov(bfi(oimm(0), ov(v), oimm(sh_bits))), oimm(sh_bits));
+                if (a.conv == AttribConv::kU2F || a.conv == AttribConv::kI2F)
+                    v = conv(a.conv == AttribConv::kU2F ? Conv::kU32ToF : Conv::kS32ToF, ov(v), isa::Round::kRte);
+                ins[i * 4 + c] = v;
+            }
+        }
+        return true;
+    }
+
+    uint32_t link_slot(const sh::Io& io, uint32_t& extra) {
+        for (uint32_t k = 0; k < key.link.size(); ++k)
+            if (key.link[k].sem == io.sem && key.link[k].index == io.index) return kFsCfFirst + 4 * k;
+        return kFsCfFirst + 4 * (static_cast<uint32_t>(key.link.size()) + extra++);
+    }
+
+    bool fs_inputs() {
+        uint32_t extra = 0;
+        for (uint32_t i = 0; i < m.inputs.size(); ++i) {
+            const sh::Io& io = m.inputs[i];
+            if (io.sem == sh::Sem::kFragCoord) {
+                for (uint32_t c = 0; c < 2; ++c) {
+                    const uint32_t p = A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(c ? isa::Sr::kThreadPosInGridY : isa::Sr::kThreadPosInGridX));
+                    ins[i * 4 + c] = fadd(ov(conv(Conv::kU32ToF, ov(p), isa::Round::kRte)), kflt(0.5f));
+                }
+                for (uint32_t c = 2; c < 4; ++c) {
+                    const uint32_t g = L.new_group(1);
+                    LInst& it = emit(LOp::kIter);
+                    it.d = g, it.aux = c == 2 ? kFsCfZ : kFsCfW, it.aux2 = 1, it.aux3 = 0;
+                    ins[i * 4 + c] = g;
+                }
+                continue;
+            }
+            if (io.sem == sh::Sem::kFrontFace) {
+                const uint32_t bf = A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kBackfacing));
+                ins[i * 4] = icsel(ICond::kUeq, ov(bf), oimm(0), kconst(kTrue), oimm(0));
+                for (uint32_t c = 1; c < 4; ++c) ins[i * 4 + c] = movi(0);
+                continue;
+            }
+            if (!io_varying(io.sem)) return fail("fragment shader input");
+            if (io.sample) return fail("per-sample interpolation");
+            const uint32_t slot = link_slot(io, extra);
+            Varying v;
+            v.sem = io.sem, v.index = io.index, v.interp = io.interp, v.slot = slot, v.comps = 4;
+            if (!out.varyings.push(v)) return fail("out of memory");
+            const bool flat = io.interp == sh::Interp::kFlat;
+            const uint32_t g = L.new_group(flat ? 12 : 4);
+            LInst& it = emit(flat ? LOp::kLdcf : LOp::kIter);
+            it.d = g, it.aux = slot, it.aux2 = 4;
+            it.aux3 = io.interp == sh::Interp::kSmooth && io.sem != sh::Sem::kPointCoord;
+            for (uint32_t c = 0; c < 4; ++c) ins[i * 4 + c] = flat ? g + 3 * c + 2 : g + c;
+        }
+        return true;
+    }
+
+    bool vs_outputs() {
+        uint32_t pos = kNoV, psz = kNoV;
+        for (uint32_t o = 0; o < m.outputs.size(); ++o) {
+            const sh::Sem s = m.outputs[o].sem;
+            if (s == sh::Sem::kPosition) pos = o;
+            else if (s == sh::Sem::kPointSize) psz = o;
+            else if (!io_varying(s) || s == sh::Sem::kPointCoord) return fail("vertex shader output");
+        }
+        struct St { uint32_t v, slot; };
+        Vec<St> st;
+        bool ok = true;
+        for (uint32_t c = 0; c < 4; ++c) ok &= st.push({pos != kNoV ? outs[pos * 4 + c] : movi(c == 3 ? f2u(1.0f) : 0u), c});
+        uint32_t slot = 4;
+        auto add = [&](uint32_t o, const sh::Io& io) {
+            Varying v;
+            v.sem = io.sem, v.index = io.index, v.interp = io.interp, v.slot = slot, v.comps = 4;
+            ok &= out.varyings.push(v);
+            for (uint32_t c = 0; c < 4; ++c) ok &= st.push({o != kNoV ? outs[o * 4 + c] : movi(0), slot + c});
+            slot += 4;
+        };
+        if (key.link.size()) {
+            for (const sh::Io& l : key.link) {
+                uint32_t o = kNoV;
+                for (uint32_t k = 0; k < m.outputs.size(); ++k)
+                    if (m.outputs[k].sem == l.sem && m.outputs[k].index == l.index) o = k;
+                add(o, l);
+            }
+        } else {
+            for (uint32_t o = 0; o < m.outputs.size(); ++o)
+                if (o != pos && o != psz) add(o, m.outputs[o]);
+        }
+        if (psz != kNoV) {
+            Varying v;
+            v.sem = sh::Sem::kPointSize, v.slot = slot, v.comps = 1;
+            ok &= out.varyings.push(v) && st.push({outs[psz * 4], slot});
+            ++slot;
+        }
+        if (!ok) return fail("out of memory");
+        out.vs_slots = slot;
+        for (size_t k = 0; k < st.size(); ++k) {
+            LInst& i = emit(LOp::kStVar);
+            i.s[0] = ov(st[k].v), i.aux = st[k].slot, i.aux2 = k + 1 == st.size();
+        }
+        return true;
+    }
+
+    bool fs_outputs() {
+        for (uint32_t o = 0; o < m.outputs.size(); ++o) {
+            const sh::Sem s = m.outputs[o].sem;
+            if (s == sh::Sem::kDepth) {
+                out.writes_depth = true;
+                emit(LOp::kZs).s[0] = ov(outs[o * 4]);
+            } else if (s != sh::Sem::kColor) {
+                return fail("fragment shader output");
+            }
+        }
+        bool first = true;
+        for (uint32_t rt = 0; rt < kMaxRenderTargets; ++rt) {
+            if (!key.rts[rt].used) continue;
+            uint32_t o = kNoV;
+            for (uint32_t k = 0; k < m.outputs.size(); ++k)
+                if (m.outputs[k].sem == sh::Sem::kColor && m.outputs[k].index == (m.color0_all ? 0u : rt)) o = k;
+            if (o == kNoV) continue;
+            const uint32_t g = L.new_group(4);
+            for (uint32_t c = 0; c < 4; ++c) mov(ov(outs[o * 4 + c]), g + c);
+            // agx_compile.c agx_emit_fragment_out: writeout 0xC200, 0x000C before the first target, 0x0004 later
+            if (first) {
+                LInst& w0 = emit(LOp::kWaitPix);
+                w0.aux = 0x200, w0.aux2 = 3;
+                emit(LOp::kWaitPix).aux = 0xc;
+            } else {
+                emit(LOp::kWaitPix).aux = 0x4;
+            }
+            first = false;
+            LInst& st = emit(LOp::kStTile);
+            st.s[0] = ov(g), st.aux = static_cast<uint32_t>(key.rts[rt].fmt), st.aux2 = 0xf, st.aux3 = key.rts[rt].offset;
+        }
+        return true;
+    }
+
+    bool run() {
+        if (m.stage != sh::Stage::kVertex && m.stage != sh::Stage::kFragment) return fail("only vertex and fragment shaders");
+        fs = m.stage == sh::Stage::kFragment;
+        out.stage = m.stage;
+        if (!temps.resize(m.temps * 4) || !outs.resize(m.outputs.size() * 4) || !ins.resize(m.inputs.size() * 4))
+            return fail("out of memory");
+        for (uint32_t& v : temps) v = nv();
+        for (uint32_t& v : outs) v = nv();
+        for (uint32_t& v : ins) v = kNoV;
+        if (!fs) {
+            const uint32_t vid = mov(ophys(kVsVertexIdReg)), iid = mov(ophys(kVsInstanceIdReg));
+            L.fixed_until = static_cast<uint32_t>(L.code.size());
+            if (!vs_inputs(vid, iid)) return false;
+        } else if (!fs_inputs()) {
+            return false;
+        }
+        for (const sh::Inst& in : m.code)
+            if (!inst(in)) return false;
+        L.end_at = static_cast<uint32_t>(L.code.size());
+        if (ret) emit(LOp::kPop).aux = 1;
+        if (!(fs ? fs_outputs() : vs_outputs())) return false;
+        emit(LOp::kStop);
+        L.any_cf = any_cf;
+        return !oom || fail("out of memory");
+    }
+
+    // Address pairs first: the base of device_load reaches uniform words 0-127 only (applegpu.py:4951)
+    enum class Fin { kOk, kOverflow, kFail };
+    Fin finalize() {
+        Vec<uint32_t> map;
+        if (!map.resize(unis.size())) {
+            fail("out of memory");
+            return Fin::kFail;
+        }
+        uint32_t words = 0;
+        for (size_t i = 0; i < unis.size(); ++i)
+            if (uaddr[i]) map[i] = words++;
+        if (words > 128) {
+            fail("too many buffer addresses");
+            return Fin::kFail;
+        }
+        for (size_t i = 0; i < unis.size(); ++i)
+            if (!uaddr[i]) map[i] = words++;
+        if (words > isa::kUniforms) return Fin::kOverflow;
+        if (!out.uniforms.resize(words)) {
+            fail("out of memory");
+            return Fin::kFail;
+        }
+        for (size_t i = 0; i < unis.size(); ++i) out.uniforms[map[i]] = unis[i];
+        for (LInst& i : L.code)
+            for (Opd& o : i.s)
+                if (o.k == Opd::K::kU) o.v = map[o.v];
+        return Fin::kOk;
+    }
+};
+
+} // namespace
+} // namespace cg
+
+bool compile(const gpu::shader::Module& m, const Key& key, Program& out) {
+    // Uniform space runs out: constant buffer words through loads, then constants as moves
+    for (uint32_t mode = 0; mode < 3; ++mode) {
+        out.code.clear();
+        out.uniforms.clear();
+        out.varyings.clear();
+        out.error = nullptr;
+        out.kills = out.writes_depth = out.derivs = false;
+        out.tex_units = out.vs_slots = out.gprs = 0;
+        cg::Lir L;
+        cg::Isel s(m, key, out, L, mode >= 1, mode >= 2);
+        if (!s.run()) {
+            out.error = s.why;
+            return false;
+        }
+        const auto f = s.finalize();
+        if (f == cg::Isel::Fin::kOverflow) continue;
+        if (f == cg::Isel::Fin::kFail) {
+            out.error = s.why;
+            return false;
+        }
+        return cg::allocate_and_emit(L, out);
+    }
+    out.error = "uniform registers exhausted";
+    return false;
+}
+
+} // namespace fb::agx

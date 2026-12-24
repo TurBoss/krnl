@@ -1,0 +1,178 @@
+// Apple AGX (G13) instruction encoder
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "core/vec.h"
+
+// Field layouts are those of Dougall Johnson's applegpu ISA description (github.com/dougallj/applegpu, applegpu.py,
+// rendered at dougallj.github.io/applegpu/docs.html), cited per instruction as "applegpu.py:<line>" of revision
+// main as of 2026-12-24. Fields no public source explains carry the values Mesa's early asahi compiler emits
+// (src/asahi/compiler/agx_pack.c, agx_compile.c) and are marked UNVERIFIED.
+namespace fb::agx::isa {
+
+// Register file: 128 32-bit GPRs r0..r127 (halves r0l/r0h numbered 0, 1, ...), r0l is the execution mask
+// stack counter; 256 32-bit uniform registers (512 halves). Thread groups are 32 wide.
+inline constexpr uint32_t kGprs = 128, kUniforms = 256, kSimdWidth = 32;
+
+enum class Size : uint8_t { k16, k32, k64 };
+
+// Source operand: GPR, uniform register or 8-bit immediate. n is the register number in its size: a half for
+// 16-bit, a 32-bit register (pair base for 64-bit) otherwise.
+struct Src {
+    enum class K : uint8_t { kNone, kReg, kUreg, kImm } k = K::kNone;
+    Size size = Size::k32;
+    uint16_t n = 0;
+    bool cache = false, discard = false; // register cache hints
+    bool abs = false, neg = false;       // float sources
+    bool sx = false;                     // sign extension of integer multiply and add sources
+    uint16_t half() const { return size == Size::k16 ? n : static_cast<uint16_t>(n * 2); }
+};
+inline Src r32(uint32_t n) { return {Src::K::kReg, Size::k32, static_cast<uint16_t>(n)}; }
+inline Src r64(uint32_t n) { return {Src::K::kReg, Size::k64, static_cast<uint16_t>(n)}; }
+inline Src r16(uint32_t half) { return {Src::K::kReg, Size::k16, static_cast<uint16_t>(half)}; }
+inline Src u32(uint32_t n) { return {Src::K::kUreg, Size::k32, static_cast<uint16_t>(n)}; }
+inline Src u64(uint32_t n) { return {Src::K::kUreg, Size::k64, static_cast<uint16_t>(n)}; }
+inline Src imm8(uint32_t v) { return {Src::K::kImm, Size::k16, static_cast<uint16_t>(v & 0xffu)}; }
+inline Src imm16(int32_t v) { return {Src::K::kImm, Size::k16, static_cast<uint16_t>(v)}; } // memory offsets
+inline Src fneg(Src s) { s.neg = !s.neg; return s; }
+inline Src fabs(Src s) { s.abs = true, s.neg = false; return s; }
+
+struct Dst {
+    Size size = Size::k32;
+    uint16_t n = 0;
+    bool cache = false;
+};
+inline Dst d32(uint32_t n) { return {Size::k32, static_cast<uint16_t>(n)}; }
+inline Dst d64(uint32_t n) { return {Size::k64, static_cast<uint16_t>(n)}; }
+inline Dst d16(uint32_t half) { return {Size::k16, static_cast<uint16_t>(half)}; }
+
+// Float immediate of an 8-bit source: sign, 3-bit exponent, 4-bit fraction (applegpu.py:737). Returns false when
+// f has no exact encoding.
+bool float_imm8(float f, uint8_t& out);
+
+// Unary float operations (applegpu.py:3392-3533, op field at bit 28)
+enum class FUnop : uint8_t {
+    kFloor = 0x00, kRsqrtSpecial = 0x01, kDfdx = 0x04, kDfdy = 0x06, kRcp = 0x08, kRsqrt = 0x09, kSinPt1 = 0x0a,
+    kLog2 = 0x0c, kExp2 = 0x0d, kSinPt2 = 0x0e, kCeil = 0x10, kTrunc = 0x20, kRint = 0x30,
+};
+
+// Integer comparison: bit 2 signed, bits 0-1 eq/lt/gt, bit 3 inverts (applegpu.py:1690)
+enum class ICond : uint8_t { kUeq = 0, kUlt = 1, kUgt = 2, kSeq = 4, kSlt = 5, kSgt = 6, kInv = 8 };
+// Float comparison (applegpu.py:1725); codes 3, 5, 6, 7 have contradictory or no descriptions and are not used
+enum class FCond : uint8_t { kEq = 0, kLt = 1, kGt = 2, kInv = 8 };
+constexpr ICond inv(ICond c) { return static_cast<ICond>(static_cast<uint8_t>(c) ^ 8u); }
+constexpr FCond inv(FCond c) { return static_cast<FCond>(static_cast<uint8_t>(c) ^ 8u); }
+
+// convert mode (applegpu.py:2668); round 0 toward zero, 1 to nearest
+enum class Conv : uint8_t {
+    kU8ToF = 0, kS8ToF = 1, kFToU16 = 4, kFToS16 = 5, kU16ToF = 6, kS16ToF = 7, kFToU32 = 8, kFToS32 = 9, kU32ToF = 10,
+    kS32ToF = 11,
+};
+enum class Round : uint8_t { kRtz = 0, kRte = 1 };
+
+// Memory formats of device and tile loads and stores (applegpu.py:4482)
+enum class MemFmt : uint8_t {
+    kI8 = 0, kI16 = 1, kI32 = 2, kF16 = 3, kU8Norm = 4, kS8Norm = 5, kU16Norm = 6, kS16Norm = 7, kRgb10a2 = 8,
+    kSrgba8 = 10, kRg11b10f = 12, kRgb9e5 = 13,
+};
+// Bytes of one element of a format at the offset unit of device_load (applegpu.py:5040-5052)
+uint32_t mem_fmt_item(MemFmt f);
+
+// Texture dimensions of texture_sample / texture_load (applegpu.py:5430)
+enum class TexDim : uint8_t {
+    k1D = 0, k1DArray = 1, k2D = 2, k2DArray = 3, k2DMs = 4, k3D = 5, kCube = 6, kCubeArray = 7, k2DMsArray = 8,
+};
+// LOD source modes (applegpu.py:5585): register forms
+enum class LodMode : uint8_t { kAuto = 0, kBiasReg = 5, kLodReg = 6 };
+
+// Special registers of get_sr (applegpu.py:24-50, docs.html "Move From Special Register")
+enum class Sr : uint8_t {
+    kThreadPosInGridX = 80, kThreadPosInGridY = 81, kBackfacing = 62, kThreadIndexInThreadgroup = 51,
+};
+
+// Writes instructions as little-endian bytes. Branches are emitted with offset 0 and patched later.
+class Emitter {
+public:
+    explicit Emitter(gpu::Vec<uint8_t>& out) : _out(out) {}
+
+    size_t pos() const { return _out.size(); }
+
+    void mov_imm(Dst d, uint32_t v);
+    void get_sr(Dst d, Sr sr);
+    void fadd(Dst d, Src a, Src b, bool sat = false);
+    void fmul(Dst d, Src a, Src b, bool sat = false);
+    void fmadd(Dst d, Src a, Src b, Src c, bool sat = false);
+    void funop(FUnop op, Dst d, Src a, bool sat = false);
+    // d = a + (b << shift) or a - (b << shift)
+    void iadd(Dst d, Src a, Src b, bool sub = false, uint32_t shift = 0, bool sat = false);
+    void imadd(Dst d, Src a, Src b, Src c, bool sub = false, uint32_t shift = 0, bool sat = false);
+    // Truth table bit k is the result for (a, b) = (k & 1, k >> 1) (applegpu.py:2947)
+    void bitop(uint8_t tt, Dst d, Src a, Src b);
+    void bfi(Dst d, Src a, Src b, Src c, uint32_t m = 0);
+    void bfeil(Dst d, Src a, Src b, Src c, uint32_t m = 0);
+    void asr(Dst d, Src a, Src b);
+    void convert(Conv mode, Dst d, Src s, Round r);
+    void icmpsel(ICond cc, Dst d, Src a, Src b, Src x, Src y);
+    void fcmpsel(FCond cc, Dst d, Src a, Src b, Src x, Src y);
+
+    // Execution mask stack, r0l implicit (applegpu.py:3638-3884)
+    void if_icmp(ICond cc, Src a, Src b, uint32_t n);
+    void else_icmp(ICond cc, Src a, Src b, uint32_t n);
+    void while_icmp(ICond cc, Src a, Src b, uint32_t n);
+    void if_fcmp(FCond cc, Src a, Src b, uint32_t n);
+    void pop_exec(uint32_t n);
+    size_t jmp_exec_any();
+    size_t jmp_exec_none();
+    void patch_branch(size_t at, size_t target);
+    void stop();
+    void trap();
+
+    void wait(uint32_t slot);
+    // Up to four elements at base + ((offset << shift) + i) * mem_fmt_item(fmt) into consecutive registers from r.
+    // offset: 32-bit register or imm16
+    void device_load(MemFmt fmt, uint32_t mask, Src r, Src base, Src offset, bool offset_unsigned, uint32_t shift,
+                     uint32_t slot);
+    void device_store(MemFmt fmt, uint32_t mask, Src r, Src base, Src offset, bool offset_unsigned, uint32_t shift,
+                      uint32_t slot);
+
+    // Coefficient register interpolation into count (1-4) consecutive registers from d; with persp the result is
+    // divided by coefficient register w (applegpu.py:4686)
+    void iter(Dst d, uint32_t count, uint32_t cf, bool persp, uint32_t w_cf);
+    // Three coefficients per component, flat values in the third (applegpu.py:4748, agx_compile.c:212)
+    void ldcf(Dst d, uint32_t count, uint32_t cf);
+    void st_var(uint32_t reg, uint32_t index, bool final);
+
+    struct Tex {
+        bool load = false;  // texture_load (0x71) instead of texture_sample (0x31)
+        Dst d;              // first of mask's registers
+        uint32_t mask = 0xf;
+        Src coords;         // first register; 32-bit, arrays: 16-bit halves with the layer last
+        TexDim dim = TexDim::k2D;
+        LodMode lod = LodMode::kAuto;
+        Src lod_reg;        // 16-bit register for the register forms
+        uint32_t texture = 0, sampler = 0;
+        bool compare = false;
+        Src compare_reg;    // 32-bit reference
+        uint32_t slot = 0;
+    };
+    void texture(const Tex& t);
+
+    // Fragment output: count registers from r (32-bit when r32) to byte offset off of the tile buffer, all samples
+    void st_tile(MemFmt fmt, uint32_t mask, Src r, uint32_t off);
+    void ld_tile(MemFmt fmt, uint32_t mask, Dst d, uint32_t off);
+    // Samples in targets keep coverage live (both 8-bit immediates here) (applegpu.py:6021)
+    void sample_mask(uint32_t targets, uint32_t live);
+    // Depth (32-bit register) of all samples (applegpu.py:6030)
+    void zs_emit_depth(uint32_t reg);
+    void wait_pix(uint32_t i, uint32_t j);
+
+private:
+    gpu::Vec<uint8_t>& _out;
+};
+
+} // namespace fb::agx::isa
