@@ -154,7 +154,7 @@ void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[kCoreSvcs], uint32_t
         uint32_t backoff_ms = 50u << (svcs[i].crash_count - 1u);
         if (backoff_ms > 1000u) backoff_ms = 1000u;
         sleep_ms(ring, backoff_ms);
-        svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer);
+        svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer, svcs[i].args);
         ++restarts;
     }
 }
@@ -900,7 +900,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         svcs[i].exited_clean = false;
                         svcs[i].gave_up = false;
-                        svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer);
+                        svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer, svcs[i].args);
                         ++restarts;
                         break;
                     }

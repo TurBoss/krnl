@@ -407,6 +407,15 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
     }
 }
 
+// In place of the server of init, at the mount point it has beside a root volume.
+int32_t respawn_tmpfs(abi::IoRing& ring) {
+    static constexpr char kName[] = "tmpfs-srv", kMountPoint[] = "/tmp";
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kName), sizeof(kName) - 1, abi::kSpawnServer, 91);
+    sq.aux[0] = reinterpret_cast<uintptr_t>(kMountPoint);
+    sq.aux[1] = sizeof(kMountPoint) - 1;
+    return usr::ring_call(ring, sq);
+}
+
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf, const char* cmd, const char* quoted) {
     const char* raw = quoted ? quoted : cmd;
@@ -1584,10 +1593,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         const int32_t kr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, 4, 0, 0, 0, 89));
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, 4, 0, 0, 0, 90));
         const int32_t dead_fd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
-        static constexpr char kTmpSrv[] = "tmpfs-srv";
-        const int32_t new_pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                                                   reinterpret_cast<uintptr_t>(kTmpSrv),
-                                                                   sizeof(kTmpSrv) - 1, abi::kSpawnServer, 91));
+        const int32_t new_pid = respawn_tmpfs(ring);
         tmpfs_pid = new_pid;
         int32_t rfd = abi::kErrNoEnt;
         uint64_t t0 = 0, tcur = 0;
@@ -1654,10 +1660,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
             }
         }
         const int32_t dead_fd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
-        static constexpr char kTmpSrv[] = "tmpfs-srv";
-        const int32_t new_pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                                                   reinterpret_cast<uintptr_t>(kTmpSrv),
-                                                                   sizeof(kTmpSrv) - 1, abi::kSpawnServer, 100));
+        const int32_t new_pid = respawn_tmpfs(ring);
         tmpfs_pid = new_pid;
         int32_t rfd = abi::kErrNoEnt;
         uint64_t t0 = 0, tcur = 0;
