@@ -200,6 +200,8 @@ struct Vdm {
     uint32_t ib_size = 0, index_size = 0;
     bool terminated = false;
     size_t bytes = 0;
+    bool has_restart = false;
+    uint32_t restart_index = 0;
 };
 size_t decode_draw(const uint8_t* p, Vdm& v) {
     size_t o = 0;
@@ -207,7 +209,7 @@ size_t decode_draw(const uint8_t* p, Vdm& v) {
     check_eq("vdm state type", bits(p, 29, 3), 2);
     v.state = true;
     o = 4;
-    if (h & 1) o += 4; // restart index
+    if (h & 1) v.has_restart = true, v.restart_index = w32(p + o), o += 4;
     if (h & 2) v.vs_w0 = true, v.vs_word0 = w32(p + o), o += 4;
     if (h & 4) v.vs_w1 = true, v.vs_pipeline = bits(p + o, 6, 26) << 6, o += 4;
     if (h & 8) v.outputs = true, v.out1 = uint32_t(bits(p + o, 0, 8)), v.out2 = uint32_t(bits(p + o, 8, 8)), o += 4;
@@ -525,6 +527,27 @@ void t_draw_end_to_end(bool blend) {
 }
 
 // Points with a vertex shader without point size: the rasterizer's size from a uniform (agx_state.c:5075)
+// The restart index is compared in the index size as sw_pipe_geom.cc does
+void t_restart_index() {
+    for (uint32_t ib : {1u, 2u, 4u}) {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        pp::Draw d;
+        d.count = 3, d.indexed = true;
+        st.ib.mem = {0x28000, 64}, st.ib.index_bytes = ib, st.ib.restart = true, st.ib.restart_index = 0x12345678u;
+        enc::Pass pass;
+        enc::PassWords w;
+        const char* why = nullptr;
+        check("restart pass", enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why) && enc::pass_end(fx.g, pass, w, &why));
+        const uint8_t* stream = fx.mock.at(w.vdm, 8);
+        if (!stream) return check("restart stream", false);
+        Vdm v;
+        decode_draw(stream, v);
+        check("restart enabled", v.has_restart && v.indexed);
+        check_eq("restart index in the index size", v.restart_index, ib == 1 ? 0x78u : ib == 2 ? 0x5678u : 0x12345678u);
+    }
+}
+
 void t_points() {
     Fixture fx;
     pp::State& st = *fx.st;
@@ -2769,6 +2792,7 @@ struct SoCase {
     uint32_t done;        // vertices written before
     uint32_t room0;       // buffer 0 capacity in vertices
     uint32_t base_instance = 0;
+    uint64_t restart = 0; // positions after first holding the restart index (primitive restart on)
 };
 
 constexpr uint64_t kSoVb0 = 0x20000, kSoVb1 = 0x24000, kSoIb = 0x28000, kSoBuf0 = 0x30000, kSoBuf1 = 0x40000;
@@ -2796,13 +2820,15 @@ void so_setup(Fixture& fx, pp::State& st, const SoCase& c) {
             if (v < 8) std::memcpy(fx.mock.vram.data() + kSoVb1 + 16 * v + 4 * k, &b, 4);
         }
     for (uint32_t k = 0; k < 64; ++k) {
-        const uint32_t x = so_index(k);
+        const bool r = k >= c.first && k - c.first < 64 && (c.restart >> (k - c.first) & 1);
+        const uint32_t x = r ? 0xffffffffu : so_index(k);
         uint8_t* q = fx.mock.vram.data() + kSoIb + k * (c.index_bytes ? c.index_bytes : 1);
         if (c.index_bytes) std::memcpy(q, &x, c.index_bytes); // little endian
     }
     std::memset(fx.mock.vram.data() + kSoBuf0, 0xee, kSoVerts * kSoStride0);
     std::memset(fx.mock.vram.data() + kSoBuf1, 0xdd, kSoVerts * kSoStride1);
-    st.ib.mem = {kSoIb, 64 * 4}, st.ib.index_bytes = c.index_bytes, st.ib.restart = false;
+    st.ib.mem = {kSoIb, 64 * 4}, st.ib.index_bytes = c.index_bytes, st.ib.restart = c.restart != 0;
+    st.ib.restart_index = 0xffffffffu; // compared in the index size (sw_pipe_geom.cc)
     st.so.nbuf = 2, st.so.ndecl = sizeof(kSoDecls) / sizeof(kSoDecls[0]), st.so.decl = kSoDecls;
     st.so.buf[0].mem = {kSoBuf0, uint64_t{c.room0} * kSoStride0 + kSoStride0 - 4}, st.so.buf[0].stride = kSoStride0;
     st.so.buf[1].mem = {kSoBuf1, kSoVerts * kSoStride1}, st.so.buf[1].stride = kSoStride1;
@@ -2811,10 +2837,17 @@ void so_setup(Fixture& fx, pp::State& st, const SoCase& c) {
 }
 
 // Expected buffer words after the capture; returns the primitives written
-uint32_t so_expect(const SoCase& c, std::vector<uint32_t>& b0, std::vector<uint32_t>& b1) {
+uint32_t so_expect(const SoCase& c, std::vector<uint32_t>& b0, std::vector<uint32_t>& b1, uint64_t* generated = nullptr) {
     b0.assign(kSoVerts * kSoStride0 / 4, 0xeeeeeeeeu), b1.assign(kSoVerts * kSoStride1 / 4, 0xddddddddu);
-    const RefPrims r = ref_prims(c.prim, c.ff, c.count);
+    // each run between restart indices assembles from its start (sw_pipe_geom.cc restart())
+    RefPrims r = ref_prims(c.prim, c.ff, 0);
+    for (uint32_t s = 0, k = 0; k <= c.count; ++k)
+        if (k == c.count || (k < 64 && (c.restart >> k & 1))) {
+            for (auto q : ref_prims(c.prim, c.ff, k - s).p) r.p.push_back({q[0] + s, q[1] + s, q[2] + s});
+            s = k + 1;
+        }
     const uint32_t total = static_cast<uint32_t>(r.p.size()) * c.instances;
+    if (generated) *generated = total;
     const uint32_t fit0 = c.room0 > c.done ? (c.room0 - c.done) / r.vpp : 0;
     const uint32_t fit1 = kSoVerts > c.done ? (kSoVerts - c.done) / r.vpp : 0;
     const uint32_t w = std::min(total, std::min(fit0, fit1));
@@ -2856,6 +2889,16 @@ void t_stream_out() {
     cases.push_back({abi::PipePrim::kQuads, true, 0, 8, 1, 0, 0, 62, kSoVerts});         // no room
     cases.push_back({abi::PipePrim::kTriangles, false, 0, 2, 4, 0, 0, 0, kSoVerts});     // no primitive
     cases.push_back({abi::PipePrim::kPoints, false, 0, 3, 3, 0, 0, 0, kSoVerts, 4});     // instanced attribute from base 4
+    // Primitive restart: runs assemble from their start (strip parity, loop closing, fan pivot, partial primitives
+    // dropped), runs without primitives, restarts at both ends and in a row, more runs than a power of two
+    for (abi::PipePrim prim : kSoPrims)
+        for (int ff = 0; ff < 2; ++ff)
+            cases.push_back({prim, bool(ff), 3, 17, 2, 2, 4, 0, kSoVerts, 0, 0x1u | 1u << 6 | 1u << 7 | 1u << 10 | 1u << 16});
+    cases.push_back({abi::PipePrim::kTriangleStrip, true, 0, 13, 1, 1, 0, 0, kSoVerts, 0, 1u << 5});      // u8
+    cases.push_back({abi::PipePrim::kLineLoop, false, 1, 20, 1, 4, 0, 0, kSoVerts, 0, 0x8421u});          // u32
+    cases.push_back({abi::PipePrim::kPoints, false, 0, 61, 1, 2, 0, 0, kSoVerts, 0, 0x0aaaaaaaaaaaaaaaull}); // 30 runs
+    cases.push_back({abi::PipePrim::kTriangles, false, 0, 9, 1, 2, 0, 0, kSoVerts, 0, 0x1ffu});            // no run
+    cases.push_back({abi::PipePrim::kLineStrip, false, 0, 40, 2, 2, 0, 10, 20, 0, 1u << 9 | 1u << 21});   // room for some
     uint32_t bad_words = 0, bad_counts = 0, bad_launch = 0;
     for (const SoCase& c : cases) {
         so_setup(fx, st, c);
@@ -2872,31 +2915,51 @@ void t_stream_out() {
             continue;
         }
         std::vector<uint32_t> e0, e1;
-        const uint32_t w = so_expect(c, e0, e1);
+        uint64_t gen = 0;
+        const uint32_t w = so_expect(c, e0, e1, &gen);
         const uint32_t vpp = so_vpp(c.prim);
-        bad_counts += r.generated != uint64_t{so_prims(c.prim, c.count)} * c.instances || r.written != w || r.vertices != w * vpp;
+        bad_counts += r.generated != gen || r.written != w || r.vertices != w * vpp;
+        if (r.generated != gen || r.written != w)
+            std::printf("  prim %u restart %llx: generated %llu written %llu, want %llu %u\n", unsigned(c.prim),
+                        static_cast<unsigned long long>(c.restart), static_cast<unsigned long long>(r.generated),
+                        static_cast<unsigned long long>(r.written), static_cast<unsigned long long>(gen), w);
         bad_launch += (cp.dispatches != 0) != (w != 0);
         agxsim::Machine sim;
         map_memory(fx.mock, sim);
-        if (cp.dispatches && !run_cdm(fx.mock, cp.cdm, sim)) continue;
+        if (cp.dispatches && !run_cdm(fx.mock, cp.cdm, sim)) {
+            std::printf("  prim %u ff %d count %u first %u indexed %u restart %llx: launch\n", unsigned(c.prim), c.ff, c.count,
+                        c.first, c.index_bytes, static_cast<unsigned long long>(c.restart));
+            continue;
+        }
         const uint8_t* m = sim.mem[kVramVa].data();
         bad_words += std::memcmp(m + kSoBuf0, e0.data(), e0.size() * 4) != 0;
         bad_words += std::memcmp(m + kSoBuf1, e1.data(), e1.size() * 4) != 0;
         if (std::memcmp(m + kSoBuf0, e0.data(), e0.size() * 4) || std::memcmp(m + kSoBuf1, e1.data(), e1.size() * 4))
-            std::printf("  prim %u ff %d count %u indexed %u: buffers differ\n", unsigned(c.prim), c.ff, c.count, c.index_bytes);
+            std::printf("  prim %u ff %d count %u indexed %u restart %llx: buffers differ\n", unsigned(c.prim), c.ff, c.count,
+                        c.index_bytes, static_cast<unsigned long long>(c.restart));
     }
     check_eq("captured words", bad_words, 0);
     check_eq("primitives generated and written", bad_counts, 0);
     check_eq("a launch when primitives fit", bad_launch, 0);
-    // Declined: restart, vertex streams, topologies without capture
+    // restart variants are cached per search depth
+    for (int k = 0; k < 2; ++k) {
+        const SoCase c{abi::PipePrim::kLineStrip, false, 0, 40, 1, 2, 0, 0, kSoVerts, 0, 1u << 9 | 1u << 21};
+        so_setup(fx, st, c);
+        pp::Draw d;
+        d.prim = c.prim, d.indexed = true, d.count = c.count;
+        const char* why = nullptr;
+        enc::ComputePass cp;
+        enc::SoResult r;
+        const uint32_t before = fx.mock.code_allocs;
+        check("restart capture", enc::stream_out(fx.g, cp, st, d, r, &why));
+        if (k) check_eq("restart variant reused", fx.mock.code_allocs, before);
+    }
+    // Declined: vertex streams, topologies without capture
     pp::Draw d;
     d.prim = abi::PipePrim::kTriangles, d.count = 3, d.indexed = true;
     SoCase c0{abi::PipePrim::kTriangles, false, 0, 3, 1, 2, 0, 0, kSoVerts};
     so_setup(fx, st, c0);
     const char* why = nullptr;
-    st.ib.restart = true;
-    check("restart declined", !enc::stream_out_supported(fx.g, st, d, &why));
-    st.ib.restart = false;
     pp::StreamDecl s1[] = {{sh::Sem::kPosition, 0, 0, 4, 0, 0, 1}};
     st.so.decl = s1, st.so.ndecl = 1;
     check("vertex stream 1 declined", !enc::stream_out_supported(fx.g, st, d, &why));
@@ -2912,11 +2975,12 @@ void t_stream_out() {
 // advanced, primitive queries counted on the CPU across intervals
 std::vector<enc::ComputePass> g_so_subs;
 std::string g_so_order; // r: render pass, c: compute submission
+uint32_t g_so_waits = 0;
 void t_so_hooks() {
     Fixture fx;
     FakeBackend be;
     g_be = &be;
-    g_so_subs.clear(), g_so_order.clear();
+    g_so_subs.clear(), g_so_order.clear(), g_so_waits = 0;
     Backend b;
     b.gpu = fx.g;
     b.submit = [](void*, const enc::Pass&, const enc::PassWords& w, uint64_t& seq) {
@@ -2931,8 +2995,8 @@ void t_so_hooks() {
         seq = g_be->subs.size() + g_so_subs.size();
         return true;
     };
-    b.passed = [](void*, uint64_t) { return true; };
-    b.wait = [](void*, uint64_t) {};
+    b.passed = [](void*, uint64_t seq) { return seq <= g_so_waits; };
+    b.wait = [](void*, uint64_t seq) { g_so_waits = std::max<uint32_t>(g_so_waits, uint32_t(seq)); };
     b.cpu = [](void*, uint64_t vram) { return g_fx_vram + vram; };
     b.mem_take = [](void*, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
         off = g_be->next_off, g_be->next_off += bytes;
@@ -3018,9 +3082,107 @@ void t_so_hooks() {
     check("query ended", dev.pipe_query_end(&dev, gen));
     check("result", dev.pipe_query_result(&dev, gen, true, vg) == fb::QueryState::kReady);
     check_eq("intervals add", vg, 1 + 4 + 24 + 2 + 2);
-    // restart leaves the primitive count unknown
-    d.indexed = true, st.ib.mem = {kSoIb, 64}, st.ib.index_bytes = 2, st.ib.restart = true;
-    check("restart with a primitive query declined", !dev.pipe_draw_supported(&dev, st, d));
+    // restart: primitives counted from the indices in place, one triangle of the strip after the restart
+    // positions past the buffer read 0 (sw_pipe_geom.cc), not the restart indices after it
+    const uint16_t idx[8] = {1, 2, 0xffff, 3, 4, 5, 0xffff, 0xffff};
+    std::memcpy(fx.mock.vram.data() + kSoIb, idx, sizeof(idx));
+    d.indexed = true, d.prim = abi::PipePrim::kTriangleStrip, d.first = 0, d.count = 8;
+    st.ib.mem = {kSoIb, 12}, st.ib.index_bytes = 2, st.ib.restart = true, st.ib.restart_index = 0xffffffffu;
+    check("restart with a primitive query", dev.pipe_draw_supported(&dev, st, d));
+    check("query reopened for restart", dev.pipe_query_begin(&dev, gen));
+    check("restart draw", dev.pipe_draw(&dev, st, d));
+    check("restart query ended", dev.pipe_query_end(&dev, gen));
+    check("restart result", dev.pipe_query_result(&dev, gen, true, vg) == fb::QueryState::kReady);
+    check_eq("restart counted from the indices", vg, 1 + 4 + 24 + 2 + 2 + 3);
+    // indices written by a queued capture are read after it ran; others at once
+    dev.hw_flush(&dev);
+    const size_t subs0 = g_so_subs.size();
+    const uint32_t waits0 = g_so_waits;
+    st.so = so, st.so.vertices[0] = 0;
+    st.vs = reinterpret_cast<pp::Shader*>(vs), st.vs_ir = &vsm;
+    d.indexed = false, d.prim = abi::PipePrim::kPoints, d.count = 3;
+    check("capture before the index read", dev.pipe_draw(&dev, st, d));
+    st.so = pp::StreamOut{};
+    st.vs = reinterpret_cast<pp::Shader*>(fx.vs), st.vs_ir = &fx.vsm;
+    d.indexed = true, d.prim = abi::PipePrim::kTriangleStrip;
+    check("restart draw with other indices", dev.pipe_draw(&dev, st, d));
+    check_eq("the draw submits the capture", g_so_subs.size(), subs0 + 1);
+    check_eq("no wait for indices the GPU does not write", g_so_waits, waits0);
+    st.ib.mem = {kSoBuf1, kSoVerts * kSoStride1};
+    check("restart draw of captured indices", dev.pipe_draw(&dev, st, d));
+    // the capture's submission, not the render pass open since
+    check_eq("waited for the capture", g_so_waits, g_so_order.rfind('c') + 1);
+    // a capture still queued (nothing drawn) is submitted first
+    st.so = so, st.so.vertices[0] = 0;
+    st.rs.flags |= abi::kPipeRsDiscard;
+    st.vs = reinterpret_cast<pp::Shader*>(vs), st.vs_ir = &vsm;
+    d.indexed = false, d.prim = abi::PipePrim::kPoints, d.count = 3;
+    check("queued capture", dev.pipe_draw(&dev, st, d));
+    const size_t subs1 = g_so_subs.size();
+    st.so.vertices[0] = 8;
+    d.indexed = true;
+    check("capture of captured indices", dev.pipe_draw(&dev, st, d));
+    check_eq("the queued capture submitted", g_so_subs.size(), subs1 + 1);
+    size_t seq = 0; // of compute submission subs1: its position among all submissions
+    for (size_t n = 0; seq < g_so_order.size() && n <= subs1; ++seq) n += g_so_order[seq] == 'c';
+    check_eq("and waited for", g_so_waits, seq);
+    st.rs.flags &= ~abi::kPipeRsDiscard;
+    st.so = pp::StreamOut{};
+    st.vs = reinterpret_cast<pp::Shader*>(fx.vs), st.vs_ir = &fx.vsm;
+    // indices that a dispatch writes through a storage buffer: the queued dispatch submitted and waited for
+    sh::Module cm;
+    cm.stage = sh::Stage::kCompute;
+    cm.local_size[0] = cm.local_size[1] = cm.local_size[2] = 1;
+    cm.sbuf(3, true);
+    sh::Dst one;
+    one.mask = 0x1;
+    cm.emit(Op::kStG, one, sh::msrc(cm.imm_u(0, 0, 0, 0)), sh::msrc(cm.imm_u(0, 0, 0, 0))).unit = 3;
+    enc::Shader* cs = enc::shader_create(cm);
+    st.cs = reinterpret_cast<pp::Shader*>(cs), st.cs_ir = &cm;
+    st.sbuf[3] = {kSoIb + 0x100, 64};
+    pp::Dispatch dp;
+    dp.groups[0] = dp.groups[1] = dp.groups[2] = 1;
+    check("dispatch", dev.pipe_dispatch(&dev, st, dp));
+    st.ib.mem = {kSoIb + 0x100, 64};
+    d.indexed = true, d.prim = abi::PipePrim::kTriangleStrip, d.count = 3;
+    const size_t c0 = g_so_subs.size();
+    check("restart draw of dispatched indices", dev.pipe_draw(&dev, st, d));
+    check_eq("the dispatch submitted", g_so_subs.size(), c0 + 1);
+    check_eq("and waited for", g_so_waits, g_so_order.rfind('c') + 1);
+    // storage buffers the dispatch only reads are not waited for
+    cm.sbuf(4, false);
+    enc::Shader* cs_rd = enc::shader_create(cm);
+    st.cs = reinterpret_cast<pp::Shader*>(cs_rd);
+    st.sbuf[4] = {kSoIb + 0x300, 64};
+    check("dispatch with a read-only buffer", dev.pipe_dispatch(&dev, st, dp));
+    st.ib.mem = {kSoIb + 0x300, 64};
+    const uint32_t waits1 = g_so_waits;
+    check("restart draw of indices a dispatch reads", dev.pipe_draw(&dev, st, d));
+    check_eq("not waited for", g_so_waits, waits1);
+    st.sbuf[4] = {};
+    enc::shader_destroy(fx.g, cs_rd);
+    st.cs = reinterpret_cast<pp::Shader*>(cs);
+    // indices that a vertex shader writes through a storage buffer: the render pass waited for, not later work
+    sh::Module wv = vs_module();
+    wv.sbuf(0, true);
+    enc::Shader* wvs = enc::shader_create(wv);
+    st.vs = reinterpret_cast<pp::Shader*>(wvs), st.vs_ir = &wv;
+    st.gfx_sbuf[0][0] = {kSoIb + 0x200, 64};
+    d.indexed = false;
+    check("draw with storage writes", dev.pipe_draw(&dev, st, d));
+    dev.hw_flush(&dev);
+    const size_t render_seq = g_so_order.size();
+    st.vs = reinterpret_cast<pp::Shader*>(fx.vs), st.vs_ir = &fx.vsm;
+    st.gfx_sbuf[0][0] = {};
+    st.sbuf[3] = {kSoBuf0, 64};
+    check("later dispatch", dev.pipe_dispatch(&dev, st, dp));
+    dev.hw_flush(&dev);
+    st.ib.mem = {kSoIb + 0x200, 64};
+    d.indexed = true;
+    check("restart draw of indices the vertex shader wrote", dev.pipe_draw(&dev, st, d));
+    check_eq("waited for the render pass", g_so_waits, render_seq);
+    st.cs = nullptr, st.cs_ir = nullptr, st.sbuf[3] = {};
+    enc::shader_destroy(fx.g, cs), enc::shader_destroy(fx.g, wvs);
     st.count_prims = false;
     dev.pipe_query_destroy(&dev, gen), dev.pipe_query_destroy(&dev, wr);
     dev.hw_flush(&dev);
@@ -3208,6 +3370,7 @@ int main() {
     t_draw_end_to_end(false);
     t_draw_end_to_end(true);
     t_variants_and_errors();
+    t_restart_index();
     t_points();
     t_lod_bias();
     t_border();

@@ -43,6 +43,12 @@ struct PassRec {
     gpu::Vec<Seg> segs;
 };
 
+// GPU writes not known to have passed, for CPU reads of buffers the GPU may write (restart indices); seq 0: in the
+// open render or compute pass (only one is open at a time)
+struct Write {
+    uint64_t lo, hi, seq;
+};
+
 struct PipeState {
     Backend b;
     enc::Pass pass;
@@ -55,6 +61,8 @@ struct PipeState {
     gpu::Vec<PassRec*> recs;
     gpu::Vec<OqChunk*> chunks;
     enc::BlitProgs* blit_progs = nullptr; // programs of the blits drawn (enc::pass_blit_draws), for the backend's life
+    gpu::Vec<Write> writes;
+    bool writes_lost = false; // a write not recorded: CPU reads wait for everything
 };
 PipeState* g_pipe = nullptr; // pointer: no global destructor
 
@@ -64,13 +72,49 @@ uint32_t fbits(float f) {
     return u;
 }
 
+// Records of passed submissions are dropped here and in settle()
+void writes_submitted(uint64_t seq) {
+    PipeState& p = *g_pipe;
+    uint32_t keep = 0;
+    for (Write& w : p.writes) {
+        if (w.seq && p.b.passed(p.b.gpu.ctx, w.seq)) continue;
+        if (!w.seq) w.seq = seq;
+        p.writes[keep++] = w;
+    }
+    p.writes.resize(keep);
+}
+
+void note_write(uint64_t lo, uint64_t bytes) {
+    PipeState& p = *g_pipe;
+    if (!bytes) return;
+    for (const Write& w : p.writes)
+        if (!w.seq && w.lo <= lo && lo + bytes <= w.hi) return;
+    if (!p.writes.push(Write{lo, lo + bytes, 0})) p.writes_lost = true;
+}
+
+// Memory the shaders of a stage write: storage buffers and images declared written
+void note_stage_writes(const pp::State& st, const sh::Module* m, uint32_t stage) {
+    if (!m) return;
+    const bool cs = stage == pp::kStageCs;
+    for (const sh::StorageBuf& b : m->sbufs) {
+        if (!b.writes || b.binding >= (cs ? pp::kMaxStorageBufs : pp::kMaxGfxStorageBufs)) continue;
+        const pp::Mem& mb = cs ? st.sbuf[b.binding] : st.gfx_sbuf[stage][b.binding];
+        note_write(mb.vram, mb.size);
+    }
+    for (const sh::Image& i : m->images) {
+        if (!i.writes || i.unit >= (cs ? pp::kMaxImages : pp::kMaxGfxImages)) continue;
+        const pp::Image& im = cs ? st.img[i.unit] : st.gfx_img[stage][i.unit];
+        if (im.bound()) note_write(im.tex.mem.vram, im.tex.mem.size);
+    }
+}
+
 bool flush_compute() {
     PipeState& p = *g_pipe;
     if (!p.cpass.dispatches) return true;
     uint64_t seq = 0;
     const bool ok = p.b.submit_compute(p.b.gpu.ctx, p.cpass, seq);
     p.cpass = enc::ComputePass{};
-    if (ok) p.seq = seq;
+    if (ok) p.seq = seq, writes_submitted(seq);
     return ok;
 }
 
@@ -155,7 +199,7 @@ bool submit_pass(enc::Pass& pass, bool counted) {
         w.oq_base = r->va;
     }
     const bool ok = p.b.submit(p.b.gpu.ctx, pass, w, seq);
-    if (ok) p.seq = seq;
+    if (ok) p.seq = seq, writes_submitted(seq);
     if (r) {
         r->seq = seq;
         for (const Seg& s : p.open_segs)
@@ -182,6 +226,37 @@ bool flush_render() {
 
 // At most one kind of work is open: draws flush the dispatches before them and dispatches the open render pass
 bool flush() { return flush_render() && flush_compute(); }
+
+// Waits until the GPU no longer writes [lo, hi), flushing the writes still queued
+bool settle(uint64_t lo, uint64_t hi) {
+    PipeState& p = *g_pipe;
+    uint32_t keep = 0;
+    bool queued = p.writes_lost;
+    uint64_t last = 0;
+    for (const Write& w : p.writes) {
+        if (w.seq && p.b.passed(p.b.gpu.ctx, w.seq)) continue;
+        p.writes[keep++] = w;
+        if (w.lo < hi && lo < w.hi) {
+            if (!w.seq) queued = true;
+            else if (w.seq > last) last = w.seq;
+        }
+    }
+    p.writes.resize(keep);
+    if (queued) {
+        if (!flush()) return false;
+        last = p.seq;
+    }
+    if (last) p.b.wait(p.b.gpu.ctx, last);
+    p.writes_lost = false;
+    return true;
+}
+
+// The indices of a draw with primitive restart as the CPU reads them for the primitive counts
+bool settle_indices(const pp::State& st, const pp::Draw& d) {
+    const uint64_t at = uint64_t{d.first} * st.ib.index_bytes, n = uint64_t{d.count} * st.ib.index_bytes;
+    const uint64_t lo = st.ib.mem.vram + (at < st.ib.mem.size ? at : st.ib.mem.size);
+    return settle(lo, lo + n);
+}
 
 bool open_pass(const pp::State& st) {
     PipeState& p = *g_pipe;
@@ -261,25 +336,30 @@ bool so_only(const pp::State& st) { return st.so.nbuf && (st.rs.flags & abi::kPi
 bool draw_supported(FbDev*, const pp::State& st, const pp::Draw& d) {
     const char* why = nullptr;
     const enc::Gpu& g = g_pipe->b.gpu;
-    if ((st.so.nbuf || st.count_prims) && d.indexed && st.ib.restart) return false; // primitive counts need the indices
     if (st.so.nbuf && (!g_pipe->b.submit_compute || !enc::stream_out_supported(g, st, d, &why))) return false;
     return so_only(st) || enc::supported(g, st, d, &why);
 }
 
 // Stream output first as a compute launch after the open pass, which may read the buffers; primitives counted on
-// the CPU, the counts depending on the draw and buffer sizes only
+// the CPU, the counts depending on the draw and buffer sizes, with restart also on the indices
 bool draw(FbDev*, pp::State& st, const pp::Draw& d) {
     PipeState& p = *g_pipe;
     const char* why = nullptr;
-    if ((st.so.nbuf || st.count_prims) && d.indexed && st.ib.restart) return false;
+    const bool counted = st.count_prims || p.prims[0] || p.prims[1];
+    if ((st.so.nbuf || counted) && d.indexed && st.ib.restart && !settle_indices(st, d)) return false;
     enc::SoResult r;
     if (st.so.nbuf) {
         if (!p.b.submit_compute || !flush_render() || !enc::stream_out(p.b.gpu, p.cpass, st, d, r, &why)) return false;
         st.so.vertices[0] += r.vertices;
-    } else {
-        r.generated = enc::draw_prims(d);
+        for (uint32_t b = 0; b < st.so.nbuf; ++b) {
+            const uint64_t s = st.so.buf[b].stride;
+            note_write(st.so.buf[b].mem.vram + (st.so.vertices[0] - r.vertices) * s, uint64_t{r.vertices} * s);
+        }
+    } else if (counted && !enc::draw_prims(p.b.gpu, st, d, r.generated)) {
+        return false;
     }
     if (!so_only(st) && !(open_pass(st) && enc::draw(p.b.gpu, p.pass, st, d, &why))) return false;
+    if (!so_only(st)) note_stage_writes(st, st.vs_ir, 0), note_stage_writes(st, st.fs_ir, pp::kStageFs);
     if (p.prims[0]) p.prims[0]->total += r.generated;
     if (p.prims[1]) p.prims[1]->total += r.written;
     return true;
@@ -312,7 +392,9 @@ bool dispatch_supported(FbDev*, const pp::State& st, const pp::Dispatch& d) {
 
 bool dispatch(FbDev*, pp::State& st, const pp::Dispatch& d) {
     const char* why = nullptr;
-    return flush_render() && enc::dispatch(g_pipe->b.gpu, g_pipe->cpass, st, d, &why);
+    if (!flush_render() || !enc::dispatch(g_pipe->b.gpu, g_pipe->cpass, st, d, &why)) return false;
+    note_stage_writes(st, st.cs_ir, pp::kStageCs);
+    return true;
 }
 
 void wait_idle(FbDev*) {

@@ -183,9 +183,18 @@ struct SoResult {
     uint64_t generated = 0, written = 0;
     uint32_t vertices = 0;
 };
+// Primitive restart: index positions between restart indices assemble on their own (sw_pipe_geom.cc restart()); a
+// run holds those with primitives: its first primitive, first position after Draw::first and positions
+struct SoRun {
+    uint32_t base, start, count, pad;
+};
+// The runs of an indexed draw with restart from the index buffer as the CPU reads it in place (Gpu::cpu), which the
+// caller makes sure the GPU no longer writes; prims: per instance
+bool restart_runs(const Gpu& g, const gpu::pipe::State& st, const gpu::pipe::Draw& d, gpu::Vec<SoRun>& runs, uint32_t& prims);
 bool stream_out_supported(const Gpu& g, const gpu::pipe::State& st, const gpu::pipe::Draw& d, const char** why);
+// With restart it reads the indices as restart_runs
 bool stream_out(const Gpu& g, ComputePass& p, const gpu::pipe::State& st, const gpu::pipe::Draw& d, SoResult& r, const char** why);
-// Primitives a draw without restart generates (GL_PRIMITIVES_GENERATED)
-uint64_t draw_prims(const gpu::pipe::Draw& d);
+// Primitives a draw generates (GL_PRIMITIVES_GENERATED); with restart from the indices as restart_runs
+bool draw_prims(const Gpu& g, const gpu::pipe::State& st, const gpu::pipe::Draw& d, uint64_t& prims);
 
 } // namespace fb::apple_agx::enc

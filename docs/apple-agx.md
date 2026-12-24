@@ -62,7 +62,10 @@ discard and queries in `hooks.cc` 9/9; the survivor forces the store enable of t
 last primitive's stores with the same values for a shader without side effects); buffer textures 12/15 (`cg_test` fs tex
 buffer, `encode_test` t_tex_buffer: the index mapping and outside selects in `cg.cc` 5/6, descriptor, tail and outside
 values in `encode.cc` 7/9; equivalent: the inside select of the coordinate at i = n, whose texel the result select
-drops, a type test of a mutant that does not compile, and the target test of a unit gpu-srv binds as a buffer only).
+drops, a type test of a mutant that does not compile, and the target test of a unit gpu-srv binds as a buffer only); primitive restart with stream output and queries 30/32 (`encode_test` t_stream_out, t_so_hooks,
+t_restart_index: run search and assembly in `cg.cc` 10/10, runs, key and restart index in `encode.cc` 10/11, write
+tracking in `hooks.cc` 10/11; equivalent: runs without primitives left in the table, which the search skips, and
+dropping passed write records, which only bounds the list).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -300,8 +303,16 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   they fit in every buffer after `StreamOut::vertices`, so append and pause/resume need no counter in device
   memory and `PrimsGenerated`/`PrimsWritten` queries are exact at once. The hooks flush the open pass first (it may
   read the buffers), skip the render draw under rasterizer discard, and advance `StreamOut::vertices`. Declined:
-  primitive restart with stream output or a primitive query (the count needs the indices), vertex streams other
-  than 0, patches and adjacency. The vertex shader runs twice for captured draws that are also drawn, which GL
+  vertex streams other than 0, patches and adjacency.
+- Primitive restart with stream output or primitive queries (GL 3.1 2.8): each run between restart indices
+  assembles on its own (`sw_pipe_geom.cc` restart()), so the counts need the indices. `enc::restart_runs` reads
+  the index buffer in place through `Gpu::cpu` (no copy) and builds a table of the runs with primitives (first
+  primitive, first position, positions; 16 bytes each) in pass memory; the compute variant finds its run with a
+  branchless binary search (`SoKey::run_steps`, one load per step, variants per power of two of runs) and assembles
+  within it. The restart index is compared in the index size as `sw_pipe_geom.cc` does, in the VDM state too.
+  Before the CPU reads, the hooks wait for GPU writes overlapping the indices: they record the ranges written by
+  captures, storage buffers and images that the shaders declare written (gfx and compute), flush queued ones and
+  wait for the last overlapping submission; others are pruned once passed. The vertex shader runs twice for captured draws that are also drawn, which GL
   allows (vertex shader invocations are implementation dependent).
 - The pipe hooks are installed by `attach_pipe` once a `Backend` submits render commands; until then gpu-srv keeps
   its software pipeline (`driver.cc` leaves `hw_3d_accel` off).
@@ -360,8 +371,8 @@ textures GL 3.1 with GLSL 1.40.
   documented predication state in the command stream.
 - GL 3.1: reached with buffer textures (Shader ABI); the caps dump also meets the 3.1 limits (uniform blocks of 64
   KiB, 12 per stage and 24 combined, rectangle textures of 16384, 2^28 texel buffer elements, 4087 uniform components,
-  64 varying components, 16 texture units per stage), instancing, copy buffer and snorm formats. Primitive restart
-  with transform feedback or primitive queries is declined (see stream output).
+  64 varying components, 16 texture units per stage), instancing, copy buffer and snorm formats; primitive restart
+  also with transform feedback and primitive queries (Shader ABI).
 - GL 3.2: geometry shaders (design above), layered targets and layer outputs.
 - GL 3.3: GPU timer queries (gpu-srv reports its CPU clock; no timer query in the hooks). The firmware stamps allow
   them: every vertex, fragment and compute command has `timestamp_pointers` (start and end addresses) that
@@ -543,8 +554,12 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 9. Buffer textures against the software path: piglit arb_texture_buffer_object (formats float, formats integer,
    texture-buffer-size-clamp, render-no-bo, max-size with 2^28 elements of 1 byte) and ARB_texture_buffer_range at
    offsets that are not a multiple of 16 bytes; an index past the size must read 0 (1 where the swizzle selects one).
-10. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
-11. Without the options the firmware is not touched and gpu-srv renders in software.
+10. Primitive restart with transform feedback and primitive queries: piglit ext_transform_feedback primgen with
+   restart, arb_transform_feedback2 draw-auto after an indexed restart draw, glsuite restart counts on strips, fans
+   and loops; indices written by a compute shader or a capture just before must be waited for (stale counts show
+   an ordering fault). Check the VDM restart index with an 8- and 16-bit index buffer and index 0xffffffff.
+11. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
+12. Without the options the firmware is not touched and gpu-srv renders in software.
 
 ### Firmware UNVERIFIED (nothing here has run on hardware)
 
@@ -655,5 +670,8 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 - Buffer textures: a linear 2D view wider than any texture Mesa samples linearly (16384 texels, Mesa's own figure),
   `texture_load` of linear rows at a stride of 16384 x the texel size, constant one swizzles reading an integer 1 for
   integer formats (encode_test's texture model assumes it).
+- Primitive restart: the VDM restart index compared with the index masked to its size (GL and sw_pipe semantics; Mesa
+  writes gallium's value, agx_state.c:5210), device loads of the run table from the compute variant; CPU reads of index buffers that
+  the GPU wrote rely on the write-combined view after the wait (as every CPU read of GPU results).
 - Depth/stencil textures: sampling the ZS planes with the colour texture descriptor (Mesa samples them through the
   same ail layouts, but the zs flag of the layout is not checked against the descriptor here).

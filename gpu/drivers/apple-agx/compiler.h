@@ -73,6 +73,10 @@ enum class UniformKind : uint8_t {
     kSoBaseVertex,
     kIndexAddrLo,
     kIndexAddrHi,
+    // Primitive restart: the run table of the draw (enc::SoRun, 16 bytes each) and its runs
+    kSoRunsAddrLo,
+    kSoRunsAddrHi,
+    kSoRuns,
 };
 
 struct Uniform {
@@ -119,6 +123,8 @@ struct SoKey {
     abi::PipePrim prim = abi::PipePrim::kPoints;
     bool flat_first = false; // provoking vertex first: the strip and fan orders of put()
     uint8_t index_bytes = 0; // indexed draws: 1, 2 or 4
+    // Primitive restart: 1 + the binary search steps over the run table (kSoRunsAddr, kSoRuns), 0 without restart
+    uint8_t run_steps = 0;
     uint8_t nbuf = 0;
     gpu::Vec<SoDecl> decls;
 };

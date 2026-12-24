@@ -44,6 +44,7 @@ bool fail(const char** why, const char* msg) {
 }
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 uint32_t rd32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | static_cast<uint32_t>(p[3]) << 24; }
+uint32_t rd16(const uint8_t* p) { return p[0] | p[1] << 8; }
 void wr32(uint8_t* p, uint32_t v) {
     for (int i = 0; i < 4; ++i) p[i] = static_cast<uint8_t>(v >> (8 * i));
 }
@@ -76,7 +77,7 @@ bool same_rt(const RenderTarget& a, const RenderTarget& b) {
 }
 bool same_so(const SoKey& v, const SoKey& k) {
     if (v.vpp != k.vpp || v.prim != k.prim || v.flat_first != k.flat_first || v.index_bytes != k.index_bytes ||
-        v.nbuf != k.nbuf || v.decls.size() != k.decls.size())
+        v.run_steps != k.run_steps || v.nbuf != k.nbuf || v.decls.size() != k.decls.size())
         return false;
     for (size_t i = 0; i < k.decls.size(); ++i) {
         const SoDecl &a = v.decls[i], &b = k.decls[i];
@@ -113,7 +114,7 @@ bool copy_key(Key& d, const Key& k) {
     d.depth_never = k.depth_never, d.two_side = k.two_side, d.clamp_color = k.clamp_color;
     d.poly_stipple = k.poly_stipple, d.point_smooth = k.point_smooth;
     d.so.vpp = k.so.vpp, d.so.prim = k.so.prim, d.so.flat_first = k.so.flat_first, d.so.index_bytes = k.so.index_bytes;
-    d.so.nbuf = k.so.nbuf;
+    d.so.nbuf = k.so.nbuf, d.so.run_steps = k.so.run_steps;
     bool ok = true;
     for (const sh::Io& io : k.link) ok &= d.link.push(io);
     for (const SoDecl& sd : k.so.decls) ok &= d.so.decls.push(sd);
@@ -679,6 +680,8 @@ struct Uniforms {
 struct SoArgs {
     uint64_t addr[abi::kPipeMaxStreamBuffers] = {};
     uint32_t prims = 0, written = 0;
+    uint64_t runs_va = 0; // restart: the run table
+    uint32_t runs = 0;
 };
 // grid: compute, the address of the dispatch's three u32 workgroup counts
 bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp::Draw& d, const Program& p,
@@ -777,6 +780,12 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
             v = u.kind == UniformKind::kSoPrims ? so->prims : so->written;
             break;
         case UniformKind::kSoCount: v = d.count; break;
+        case UniformKind::kSoRunsAddrLo:
+        case UniformKind::kSoRunsAddrHi:
+        case UniformKind::kSoRuns:
+            if (!so || !so->runs_va) return fail(why, "restart runs");
+            v = u.kind == UniformKind::kSoRuns ? so->runs : static_cast<uint32_t>(u.kind == UniformKind::kSoRunsAddrLo ? so->runs_va : so->runs_va >> 32);
+            break;
         case UniformKind::kSoFirst: v = d.first; break;
         case UniformKind::kSoBaseVertex: v = static_cast<uint32_t>(d.base_vertex); break;
         case UniformKind::kIndexAddrLo:
@@ -1868,7 +1877,7 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
     desc::VdmState vs;
     vs.has_vs = vs.has_outputs = vs.has_vertex_unknown = true;
     vs.has_restart = d.indexed && st.ib.restart;
-    vs.restart_index = st.ib.restart_index;
+    vs.restart_index = st.ib.restart_index & (st.ib.index_bytes >= 4 ? ~0u : (1u << (8 * st.ib.index_bytes)) - 1u); // as sw_pipe_geom.cc
     vs.vs_counts = counts(vp, vu, vb, 0);
     vs.vs_pipeline = vs_off;
     vs.outputs1 = vs.outputs2 = vp.vs_slots;
@@ -1990,13 +1999,13 @@ bool cs_usc(const Gpu& g, const Variant& v, const Uniforms& un, const Bindings& 
 }
 
 
-// The vertex shader's stream output variant (SoKey) for this draw: stream 0, whole primitives, no restart
-bool so_variant(const Gpu& g, const pp::State& st, const pp::Draw& d, Variant*& v, const char** why) {
+// The vertex shader's stream output variant (SoKey) for this draw: stream 0, whole primitives; restart searches
+// runs (1 + the steps for that many runs in run_steps)
+bool so_variant(const Gpu& g, const pp::State& st, const pp::Draw& d, Variant*& v, const char** why, uint32_t runs = 1) {
     const pp::StreamOut& so = st.so;
     if (!st.vs || !st.vs_ir) return fail(why, "no vertex shader");
     if (!so.nbuf || so.nbuf > abi::kPipeMaxStreamBuffers || so.ndecl > abi::kPipeMaxStreamDecls || (so.ndecl && !so.decl))
         return fail(why, "stream output state");
-    if (d.indexed && st.ib.restart) return fail(why, "primitive restart with stream output"); // counts need the indices
     if (d.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return fail(why, "index size");
     Key k;
     if (!vs_key(st, *st.vs_ir, k, why)) return false;
@@ -2005,6 +2014,11 @@ bool so_variant(const Gpu& g, const pp::State& st, const pp::Draw& d, Variant*& 
     if (!k.so.vpp) return fail(why, "stream output of this topology");
     k.so.prim = d.prim, k.so.flat_first = st.rs.flags & abi::kPipeRsFlatFirst;
     k.so.index_bytes = static_cast<uint8_t>(d.indexed ? st.ib.index_bytes : 0), k.so.nbuf = static_cast<uint8_t>(so.nbuf);
+    if (d.indexed && st.ib.restart) {
+        uint32_t s = 0;
+        while (s < 32 && (1u << s) < runs) ++s;
+        k.so.run_steps = static_cast<uint8_t>(1 + s);
+    }
     for (uint32_t b = 0; b < so.nbuf; ++b)
         if (so.buf[b].stream || !so.buf[b].stride || so.buf[b].stride % 4 || so.buf[b].mem.vram % 4)
             return fail(why, "stream output buffer");
@@ -2082,7 +2096,45 @@ bool dispatch(const Gpu& g, ComputePass& p, const pp::State& st, const pp::Dispa
     return cdm_append(g, p, l, cp, why);
 }
 
-uint64_t draw_prims(const pp::Draw& d) { return uint64_t{so_prims(d.prim, d.count)} * d.instances; }
+bool restart_runs(const Gpu& g, const pp::State& st, const pp::Draw& d, gpu::Vec<SoRun>& runs, uint32_t& prims) {
+    runs.clear(), prims = 0;
+    const uint32_t ib = st.ib.index_bytes;
+    if (ib != 1 && ib != 2 && ib != 4) return false;
+    const uint8_t* src = g.cpu(g.ctx, st.ib.mem.vram);
+    if (!src) return false;
+    const uint32_t mask = ib == 4 ? ~0u : (1u << (8 * ib)) - 1u, restart = st.ib.restart_index & mask;
+    uint64_t total = 0;
+    uint32_t s = 0;
+    for (uint32_t k = 0; k <= d.count; ++k) {
+        bool end = k == d.count;
+        if (!end) {
+            // positions past the buffer read 0 (sw_pipe_geom.cc)
+            const uint64_t off = (uint64_t{d.first} + k) * ib;
+            uint32_t v = 0;
+            if (off + ib <= st.ib.mem.size) v = ib == 1 ? src[off] : ib == 2 ? rd16(src + off) : rd32(src + off);
+            end = v == restart;
+        }
+        if (!end) continue;
+        if (const uint32_t n = so_prims(d.prim, k - s)) {
+            if (!runs.push(SoRun{static_cast<uint32_t>(total), s, k - s, 0})) return false;
+            total += n;
+        }
+        s = k + 1;
+    }
+    if (total >> 32) return false;
+    prims = static_cast<uint32_t>(total);
+    return true;
+}
+
+bool draw_prims(const Gpu& g, const pp::State& st, const pp::Draw& d, uint64_t& prims) {
+    uint32_t n = so_prims(d.prim, d.count);
+    if (d.indexed && st.ib.restart) {
+        gpu::Vec<SoRun> runs;
+        if (!restart_runs(g, st, d, runs, n)) return false;
+    }
+    prims = uint64_t{n} * d.instances;
+    return true;
+}
 
 bool stream_out_supported(const Gpu& g, const pp::State& st, const pp::Draw& d, const char** why) {
     Variant* v = nullptr;
@@ -2094,9 +2146,13 @@ bool stream_out_supported(const Gpu& g, const pp::State& st, const pp::Draw& d, 
 bool stream_out(const Gpu& g, ComputePass& p, const pp::State& st, const pp::Draw& d, SoResult& r, const char** why) {
     r = SoResult{};
     Variant* v = nullptr;
-    if (!so_variant(g, st, d, v, why)) return false;
+    const bool restart = d.indexed && st.ib.restart;
+    gpu::Vec<SoRun> runs;
+    uint32_t prims = so_prims(d.prim, d.count);
+    if (restart && !restart_runs(g, st, d, runs, prims)) return fail(why, "restart runs");
+    if (!so_variant(g, st, d, v, why, static_cast<uint32_t>(runs.size()))) return false;
     const Program& vp = v->prog;
-    const uint32_t vpp = so_vpp(d.prim), prims = so_prims(d.prim, d.count);
+    const uint32_t vpp = so_vpp(d.prim);
     const uint64_t total = uint64_t{prims} * d.instances;
     const uint64_t done = st.so.vertices[0];
     uint64_t room = total;
@@ -2111,6 +2167,10 @@ bool stream_out(const Gpu& g, ComputePass& p, const pp::State& st, const pp::Dra
     if (threads >> 32 || room * vpp + done > 0xffffffffu) return fail(why, "stream output size");
     SoArgs a;
     a.prims = prims, a.written = static_cast<uint32_t>(room);
+    if (restart) {
+        a.runs = static_cast<uint32_t>(runs.size());
+        if (!upload(g, runs.data(), runs.size() * sizeof(SoRun), 16, false, a.runs_va)) return fail(why, "out of pass memory");
+    }
     for (uint32_t b = 0; b < st.so.nbuf; ++b) a.addr[b] = g.va(g.ctx, st.so.buf[b].mem.vram) + done * st.so.buf[b].stride;
     Uniforms un;
     Bindings bd;

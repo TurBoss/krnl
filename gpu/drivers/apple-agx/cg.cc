@@ -1244,7 +1244,34 @@ struct Isel {
         so_ok = icsel(ICond::kUlt, ov(p), prims, oimm(1), oimm(0));
         so_p = icsel(ICond::kUlt, ov(p), prims, ov(p), ov(iadd(prims, oimm(1), true)));
         so_j = j;
-        const uint32_t par = bitop(kTtAnd, ov(so_p), oimm(1));
+        // Restart: run r with base[r] <= p < base[r + 1] by binary search, p counted from its base and positions
+        // from its start (enc::SoRun: base, start, count)
+        uint32_t lp = so_p;
+        Opd count = ou(uni(UniformKind::kSoCount, 0, 0, 0)), first = ou(uni(UniformKind::kSoFirst, 0, 0, 0));
+        if (key.so.run_steps) {
+            const uint32_t tab = uni_addr(UniformKind::kSoRunsAddrLo, UniformKind::kSoRunsAddrHi, 0);
+            const Opd nr = ou(uni(UniformKind::kSoRuns, 0, 0, 0));
+            uint32_t lo = movi(0);
+            for (int s = key.so.run_steps - 2; s >= 0; --s) {
+                const uint32_t c = iadd(ov(lo), kint(1u << s));
+                const uint32_t ci = icsel(ICond::kUlt, ov(c), nr, ov(c), oimm(0));
+                const uint32_t at = imad(ov(ci), oimm(4), oimm(0)), g = L.new_group(1);
+                const At ld = emit(LOp::kLoad);
+                ld->d = g, ld->s[0] = ou(tab), ld->s[1] = ov(at);
+                ld->aux = static_cast<uint32_t>(isa::MemFmt::kI32), ld->aux2 = 1;
+                emit(LOp::kWait)->aux = 0;
+                const uint32_t t = icsel(ICond::kUgt, ov(g), ov(so_p), ov(lo), ov(c));
+                lo = icsel(ICond::kUlt, ov(c), nr, ov(t), ov(lo));
+            }
+            const uint32_t at = imad(ov(lo), oimm(4), oimm(0)), g = L.new_group(3);
+            const At ld = emit(LOp::kLoad);
+            ld->d = g, ld->s[0] = ou(tab), ld->s[1] = ov(at);
+            ld->aux = static_cast<uint32_t>(isa::MemFmt::kI32), ld->aux2 = 0x7;
+            emit(LOp::kWait)->aux = 0;
+            lp = iadd(ov(so_p), ov(g), true);
+            first = ov(iadd(first, ov(g + 1))), count = ov(g + 2);
+        }
+        const uint32_t par = bitop(kTtAnd, ov(lp), oimm(1));
         bool pivot = false;
         auto entry = [&](uint32_t c) {
             const int a = pat.row[0][c], b = pat.row[1][c];
@@ -1254,13 +1281,13 @@ struct Isel {
         };
         Opd e = entry(pat.vpp - 1);
         for (int c = static_cast<int>(pat.vpp) - 2; c >= 0; --c) e = ov(icsel(ICond::kUeq, ov(j), oimm(static_cast<uint32_t>(c)), entry(c), e));
-        Opd base = ov(so_p);
+        Opd base = ov(lp);
         if (pat.shift) base = ov(asr(base, oimm(pat.shift)));
         if (pat.mul != 1) base = ov(imad(base, oimm(pat.mul), oimm(0)));
         uint32_t k = iadd(base, e);
         if (pivot) k = icsel(ICond::kUeq, e, kint(~0u), oimm(0), ov(k));
-        if (pat.wrap) k = icsel(ICond::kUeq, ov(k), ou(uni(UniformKind::kSoCount, 0, 0, 0)), oimm(0), ov(k));
-        const uint32_t at = iadd(ov(k), ou(uni(UniformKind::kSoFirst, 0, 0, 0)));
+        if (pat.wrap) k = icsel(ICond::kUeq, ov(k), count, oimm(0), ov(k));
+        const uint32_t at = iadd(ov(k), first);
         if (!key.so.index_bytes) {
             vid = at;
         } else {
