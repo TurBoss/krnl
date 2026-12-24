@@ -16,7 +16,7 @@ struct CompositeHidDev {
     HidDev* secondary = nullptr;
 };
 
-CompositeHidDev g_composites[2]{};
+CompositeHidDev g_composites[3]{};
 size_t g_composite_count = 0;
 
 uint32_t composite_arm(HidDev* self) {
@@ -99,9 +99,10 @@ HidDev* probe_hid(abi::IoRing& ring) {
 
     g_composite_count = 0;
 
-    // 3. Also attach HID-over-I2C (Precision Touchpads) and Apple SPI HID (MacBook keyboard/trackpad).
+    // 3. Also attach HID-over-I2C (Precision Touchpads), Apple SPI HID (M1), and Apple DockChannel HID (M2-M5).
     primary = wrap_with_secondary(primary, probe_i2c_hid(ring));
     primary = wrap_with_secondary(primary, probe_apple_spi_hid(ring));
+    primary = wrap_with_secondary(primary, probe_apple_dockchannel_hid(ring));
     return primary;
 }
 

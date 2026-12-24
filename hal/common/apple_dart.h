@@ -1,4 +1,4 @@
-// Apple Silicon DART IOMMU driver: t8020/t8103 (M1), t6000 (M1 Pro/Max/Ultra), t8110 (M2)
+// Apple Silicon DART IOMMU driver: t8020/t8103 (M1), t6000, t8110 (M2), t8122 (M3), t8132/t8142 (M4/M5)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -14,8 +14,79 @@ namespace hal::apple {
 enum class DartType : uint8_t {
     kT8020 = 0, // M1 (t8103/t8020): 16 streams, 4 TTBRs/stream, 36-bit PA
     kT6000 = 1, // M1 Pro/Max/Ultra (t6000): 16 streams, 4 TTBRs/stream, 42-bit PA + subpage prot
-    kT8110 = 2, // M2/M2 Pro/Max/Ultra (t8110): up to 256 streams, 1 TTBR/stream, 42-bit PA + subpage prot
+    kT8110 = 2, // M2/M2 Pro/Max/Ultra (t8110): up to 256 streams, 1 TTBR/stream, 42-bit+ PA + subpage prot
+    kT8122 = 3, // M3/M3 Pro/Max/Ultra (t8122): t8110-family 16K 256-stream single-TTBR 42-bit+ PA
+    kT8132 = 4, // M4/M5 (t8132/t8142): t8110-family 16K 256-stream single-TTBR 42-bit+ PA
 };
+
+namespace detail {
+
+inline bool dart_str_eq(const char* a, const char* b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (*a++ != *b++) return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+inline bool dart_str_contains(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !*needle) return false;
+    for (const char* p = haystack; *p != '\0'; ++p) {
+        const char* h = p;
+        const char* n = needle;
+        while (*h && *n && *h == *n) {
+            ++h;
+            ++n;
+        }
+        if (*n == '\0') return true;
+    }
+    return false;
+}
+
+} // namespace detail
+
+// Classify a DART Devicetree compatible string (or chip tag such as "t8122").
+inline bool dart_type_from_compat(const char* compat, DartType& out_type) {
+    if (!compat || !*compat) return false;
+    const bool has_dart = detail::dart_str_contains(compat, "dart");
+    const bool is_apple_prefixed = detail::dart_str_contains(compat, "apple,");
+    // Reject unrelated Apple compatibles (e.g., "apple,t8122-pmgr") while still accepting bare chip tags ("t8122").
+    if (is_apple_prefixed && !has_dart) return false;
+
+    if (detail::dart_str_contains(compat, "t8142") || detail::dart_str_contains(compat, "t8132") ||
+        detail::dart_str_contains(compat, "t6040") || detail::dart_str_contains(compat, "t6041") ||
+        detail::dart_str_contains(compat, "t6050") || detail::dart_str_contains(compat, "t6051")) {
+        out_type = DartType::kT8132;
+        return true;
+    }
+    if (detail::dart_str_contains(compat, "t8122") || detail::dart_str_contains(compat, "t6030") ||
+        detail::dart_str_contains(compat, "t6031") || detail::dart_str_contains(compat, "t6034")) {
+        out_type = DartType::kT8122;
+        return true;
+    }
+    if (detail::dart_str_contains(compat, "t8110") || detail::dart_str_contains(compat, "t8112") ||
+        detail::dart_str_contains(compat, "t6020") || detail::dart_str_contains(compat, "t6021") ||
+        detail::dart_str_contains(compat, "t6022")) {
+        out_type = DartType::kT8110;
+        return true;
+    }
+    if (detail::dart_str_contains(compat, "t6000") || detail::dart_str_contains(compat, "t6001") ||
+        detail::dart_str_contains(compat, "t6002")) {
+        out_type = DartType::kT6000;
+        return true;
+    }
+    if (detail::dart_str_contains(compat, "t8103") || detail::dart_str_contains(compat, "t8020")) {
+        out_type = DartType::kT8020;
+        return true;
+    }
+    return false;
+}
+
+inline DartType dart_type_from_compat(const char* compat) {
+    DartType type = DartType::kT8020;
+    (void)dart_type_from_compat(compat, type);
+    return type;
+}
 
 // DART PTE mapping flags passed to map_page() / format_pte().
 inline constexpr uint32_t kDartProtRead     = 1u << 0;
@@ -43,22 +114,25 @@ struct AppleDart {
     static constexpr uint32_t kT8020Error        = 0x40u;
     static constexpr uint32_t kT8020ErrorAddrLo  = 0x50u;
     static constexpr uint32_t kT8020ErrorAddrHi  = 0x54u;
+    static constexpr uint32_t kT8020Config       = 0x60u;
     static constexpr uint32_t kT8020TcrBase      = 0x100u; // + 4 * sid
     static constexpr uint32_t kT8020TtbrBase     = 0x200u; // + 16 * sid + 4 * idx
 
     static constexpr uint32_t kT8020CmdInvalidate = 1u << 20;
     static constexpr uint32_t kT8020CmdBusy       = 1u << 2;
+    static constexpr uint32_t kT8020ConfigLock    = 1u << 15;
     static constexpr uint32_t kT8020TcrTranslate  = 1u << 7;
     static constexpr uint32_t kT8020TcrBypassDart = 1u << 8;
     static constexpr uint32_t kT8020TcrBypassDapf = 1u << 12;
     static constexpr uint32_t kT8020TtbrValid     = 1u << 31;
 
-    // t8110 register offsets
+    // t8110 / t8122 / t8132 register offsets
     static constexpr uint32_t kT8110TlbCmd        = 0x80u;
     static constexpr uint32_t kT8110Error         = 0x100u;
     static constexpr uint32_t kT8110ErrorMask     = 0x104u;
     static constexpr uint32_t kT8110ErrorAddrLo   = 0x170u;
     static constexpr uint32_t kT8110ErrorAddrHi   = 0x174u;
+    static constexpr uint32_t kT8110Protect       = 0x200u;
     static constexpr uint32_t kT8110EnableStreams = 0xC00u; // 8 x 32-bit words (256 streams)
     static constexpr uint32_t kT8110TcrBase       = 0x1000u; // + 4 * sid
     static constexpr uint32_t kT8110TtbrBase      = 0x1400u; // + 4 * sid
@@ -66,6 +140,7 @@ struct AppleDart {
     static constexpr uint32_t kT8110TlbCmdBusy     = 1u << 31;
     static constexpr uint32_t kT8110TlbOpFlushAll  = 0u << 20;
     static constexpr uint32_t kT8110TlbOpFlushSid  = 1u << 20;
+    static constexpr uint32_t kT8110ProtectTtbrTcr = 1u << 0;
     static constexpr uint32_t kT8110TcrTranslate   = 1u << 0;
     static constexpr uint32_t kT8110TcrBypassDart  = 1u << 1;
     static constexpr uint32_t kT8110TcrBypassDapf  = 1u << 2;
@@ -78,7 +153,8 @@ struct AppleDart {
     static constexpr uint64_t kPteNoWrite          = 1ULL << 7;    // Write protect
     static constexpr uint64_t kPteNoRead           = 1ULL << 8;    // Read protect
     static constexpr uint64_t kPteT8020PaMask      = 0x0000000FFFFFF000ULL; // Bits [35:12]
-    static constexpr uint64_t kPteT6000PaMask      = 0x0000003FFFFFFF00ULL; // Bits [37:8] (4K/16K PA >> 4)
+    static constexpr uint64_t kPteT6000PaMask      = 0x0000003FFFFFFF00ULL; // Bits [37:8] (42-bit PA >> 4)
+    static constexpr uint64_t kPteDart2PaMask      = 0x000000FFFFFFFF00ULL; // Bits [39:8] (44-bit PA >> 4)
     static constexpr uint64_t kPteSubpageEndFull   = 0xFFFULL << 40;        // SP_END [51:40] = full page
     static constexpr uint32_t kPteT6000PaShift     = 4u;
 
@@ -106,9 +182,45 @@ struct AppleDart {
     }
 
     bool active() const { return base != 0; }
-    bool uses_dart2_pte() const { return type == DartType::kT6000 || type == DartType::kT8110; }
+    bool is_t8110_family() const {
+        return type == DartType::kT8110 || type == DartType::kT8122 || type == DartType::kT8132;
+    }
+    bool uses_dart2_pte() const { return type == DartType::kT6000 || is_t8110_family(); }
     uint32_t level_bits() const { return page_shift - 3u; }
     uint32_t entries_per_table() const { return 1u << level_bits(); }
+
+    bool is_locked() const {
+        if (!active()) return false;
+        if (is_t8110_family()) {
+            return (rd32(base + kT8110Protect) & kT8110ProtectTtbrTcr) != 0u;
+        }
+        return (rd32(base + kT8020Config) & kT8020ConfigLock) != 0u;
+    }
+
+    // Attempt to clear TTBR/TCR write protection on t8110/t8122/t8132 DARTs.
+    bool unlock() const {
+        if (!active()) return false;
+        if (is_t8110_family()) {
+            const uint32_t prot = rd32(base + kT8110Protect);
+            if ((prot & kT8110ProtectTtbrTcr) != 0u) {
+                wr32(base + kT8110Protect, prot & ~kT8110ProtectTtbrTcr);
+            }
+        }
+        return !is_locked();
+    }
+
+    void set_error_mask(uint32_t mask) const {
+        if (!active() || !is_t8110_family()) return;
+        wr32(base + kT8110ErrorMask, mask);
+    }
+
+    uint32_t error_mask() const {
+        if (!active() || !is_t8110_family()) return 0u;
+        return rd32(base + kT8110ErrorMask);
+    }
+
+    void unmask_errors() const { set_error_mask(0u); }
+    void mask_errors() const { set_error_mask(0xFFFFFFFFu); }
 
     void init(uintptr_t reg_base, DartType dart_type, uint32_t pg_size = 16384u) {
         base = reg_base;
@@ -116,11 +228,13 @@ struct AppleDart {
         page_size = (pg_size == 4096u) ? 4096u : 16384u;
         page_shift = (page_size == 4096u) ? 12u : 14u;
 
-        if (type == DartType::kT8110) {
+        if (is_t8110_family()) {
             const uint32_t p4 = rd32(base + kParams4);
             const uint32_t reported = p4 & 0x1FFu;
             max_streams = (reported > 0u && reported <= 256u) ? reported : 256u;
             ttbr_count = 1u;
+            (void)unlock();
+            unmask_errors();
         } else {
             max_streams = 16u;
             ttbr_count = 4u;
@@ -129,16 +243,16 @@ struct AppleDart {
     }
 
     uint32_t tcr_offset(uint32_t sid) const {
-        return (type == DartType::kT8110) ? (kT8110TcrBase + 4u * sid) : (kT8020TcrBase + 4u * sid);
+        return is_t8110_family() ? (kT8110TcrBase + 4u * sid) : (kT8020TcrBase + 4u * sid);
     }
 
     uint32_t ttbr_offset(uint32_t sid, uint32_t idx) const {
-        if (type == DartType::kT8110) return kT8110TtbrBase + 4u * sid;
+        if (is_t8110_family()) return kT8110TtbrBase + 4u * sid;
         return kT8020TtbrBase + 16u * sid + 4u * idx;
     }
 
     uint32_t format_ttbr(uint64_t l1_phys) const {
-        if (type == DartType::kT8110) {
+        if (is_t8110_family()) {
             return static_cast<uint32_t>(((l1_phys >> 14) << kT8110TtbrAddrShift) | kT8110TtbrValid);
         }
         const uint32_t shift = (type == DartType::kT6000) ? 14u : 12u;
@@ -146,7 +260,7 @@ struct AppleDart {
     }
 
     uint64_t ttbr_to_phys(uint32_t ttbr) const {
-        if (type == DartType::kT8110) {
+        if (is_t8110_family()) {
             if ((ttbr & kT8110TtbrValid) == 0u) return 0u;
             return static_cast<uint64_t>(ttbr >> kT8110TtbrAddrShift) << 14;
         }
@@ -158,7 +272,7 @@ struct AppleDart {
     uint64_t format_pte(uint64_t phys, uint32_t flags, bool is_leaf = true) const {
         uint64_t pte = kPteValid;
         if (uses_dart2_pte()) {
-            pte |= (phys >> kPteT6000PaShift) & kPteT6000PaMask;
+            pte |= (phys >> kPteT6000PaShift) & kPteDart2PaMask;
             if (is_leaf) pte |= kPteSubpageEndFull;
         } else {
             pte |= phys & kPteT8020PaMask;
@@ -174,13 +288,13 @@ struct AppleDart {
     uint64_t pte_to_phys(uint64_t pte) const {
         if ((pte & 1ULL) == 0u) return 0u;
         if (uses_dart2_pte()) {
-            return (pte & kPteT6000PaMask) << kPteT6000PaShift;
+            return (pte & kPteDart2PaMask) << kPteT6000PaShift;
         }
         return pte & kPteT8020PaMask;
     }
 
     void enable_stream_bit(uint32_t sid, bool enable) const {
-        if (type != DartType::kT8110 || sid >= max_streams) return;
+        if (!is_t8110_family() || sid >= max_streams) return;
         const uintptr_t reg = base + kT8110EnableStreams + (sid / 32u) * 4u;
         const uint32_t bit = 1u << (sid & 31u);
         const uint32_t cur = rd32(reg);
@@ -190,7 +304,7 @@ struct AppleDart {
     bool enable_bypass(uint32_t sid) const {
         if (!active() || sid >= max_streams) return false;
         for (uint32_t i = 0; i < ttbr_count; ++i) wr32(base + ttbr_offset(sid, i), 0u);
-        if (type == DartType::kT8110) {
+        if (is_t8110_family()) {
             enable_stream_bit(sid, true);
             wr32(base + tcr_offset(sid), kT8110TcrBypassDart | kT8110TcrBypassDapf);
         } else {
@@ -204,7 +318,7 @@ struct AppleDart {
         if (!active()) return;
         for (uint32_t sid = 0; sid < max_streams; ++sid) {
             for (uint32_t i = 0; i < ttbr_count; ++i) wr32(base + ttbr_offset(sid, i), 0u);
-            if (type == DartType::kT8110) {
+            if (is_t8110_family()) {
                 enable_stream_bit(sid, true);
                 wr32(base + tcr_offset(sid), kT8110TcrBypassDart | kT8110TcrBypassDapf);
             } else {
@@ -220,7 +334,7 @@ struct AppleDart {
             const uint32_t val = (i < count && l1_phys[i] != 0u) ? format_ttbr(l1_phys[i]) : 0u;
             wr32(base + ttbr_offset(sid, i), val);
         }
-        if (type == DartType::kT8110) {
+        if (is_t8110_family()) {
             enable_stream_bit(sid, true);
             wr32(base + tcr_offset(sid), kT8110TcrTranslate);
         } else {
@@ -234,7 +348,7 @@ struct AppleDart {
         if (!active() || sid >= max_streams) return;
         wr32(base + tcr_offset(sid), 0u);
         for (uint32_t i = 0; i < ttbr_count; ++i) wr32(base + ttbr_offset(sid, i), 0u);
-        if (type == DartType::kT8110) enable_stream_bit(sid, false);
+        if (is_t8110_family()) enable_stream_bit(sid, false);
         flush_tlb(sid);
     }
 
@@ -257,7 +371,7 @@ struct AppleDart {
             l1_phys = alloc.alloc_page(alloc.ctx, page_size);
             if (l1_phys == 0u) return false;
             wr32(ttbr_reg, format_ttbr(l1_phys));
-            if (type == DartType::kT8110) {
+            if (is_t8110_family()) {
                 enable_stream_bit(sid, true);
                 wr32(base + tcr_offset(sid), kT8110TcrTranslate);
             } else {
@@ -330,7 +444,7 @@ struct AppleDart {
 
     void flush_tlb(uint32_t sid) const {
         if (!active() || sid >= max_streams) return;
-        if (type == DartType::kT8110) {
+        if (is_t8110_family()) {
             wr32(base + kT8110TlbCmd, kT8110TlbOpFlushSid | (sid & 0xFFu));
             for (uint32_t i = 0; i < 100000u; ++i) {
                 if ((rd32(base + kT8110TlbCmd) & kT8110TlbCmdBusy) == 0u) break;
@@ -346,7 +460,7 @@ struct AppleDart {
 
     void flush_tlb_all() const {
         if (!active()) return;
-        if (type == DartType::kT8110) {
+        if (is_t8110_family()) {
             wr32(base + kT8110TlbCmd, kT8110TlbOpFlushAll);
             for (uint32_t i = 0; i < 100000u; ++i) {
                 if ((rd32(base + kT8110TlbCmd) & kT8110TlbCmdBusy) == 0u) break;
@@ -363,7 +477,7 @@ struct AppleDart {
 
     void read_error(uint32_t* out_status, uint64_t* out_addr) const {
         if (!active()) return;
-        if (type == DartType::kT8110) {
+        if (is_t8110_family()) {
             if (out_status) *out_status = rd32(base + kT8110Error);
             if (out_addr) {
                 const uint64_t lo = rd32(base + kT8110ErrorAddrLo);
@@ -382,7 +496,7 @@ struct AppleDart {
 
     void clear_error() const {
         if (!active()) return;
-        if (type == DartType::kT8110) {
+        if (is_t8110_family()) {
             wr32(base + kT8110Error, rd32(base + kT8110Error));
         } else {
             wr32(base + kT8020Error, rd32(base + kT8020Error));

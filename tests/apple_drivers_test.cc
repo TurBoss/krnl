@@ -16,7 +16,11 @@
 #include "user/common/apple_rtkit.h"
 #include "user/common/apple_sart.h"
 #include "user/common/apple_smc.h"
+#include "user/common/apple_cpufreq.h"
+#include "user/common/apple_aop.h"
+#include "user/common/apple_dockchannel.h"
 #include "spi/apple_spi.h"
+#include "usb/hcd/apple_atcphy.h"
 #include "gpu/drivers/apple-dcp/dcp.h"
 #include "gpu/drivers/apple-agx/regs.h"
 #include "gpu/drivers/apple-agx/uat.h"
@@ -269,6 +273,85 @@ void test_dcp_and_agx() {
     check(pt.translate(0x1000000ULL, out_pa) && out_pa == 0xA00040000ULL, "agx uat translate");
     check(pt.unmap_page(0x1000000ULL), "agx uat unmap");
     check(!pt.translate(0x1000000ULL, out_pa), "agx uat unmapped");
+
+    // M3/M4/M5 AGX G15/G16/G17 & DCPext verification
+    const auto* m3max = fb::apple_agx::lookup_chip("apple,agx-t6031");
+    const auto* m4 = fb::apple_agx::lookup_chip("apple,agx-t8132");
+    const auto* m5pro = fb::apple_agx::lookup_chip("apple,agx-t6050");
+    check(m3max && m3max->gen == fb::apple_agx::Gen::kG15 &&
+          fb::apple_agx::has_cap(*m3max, fb::apple_agx::kCapHwRayTracing), "agx lookup t6031 G15 RT");
+    check(m4 && m4->gen == fb::apple_agx::Gen::kG16 && m4->uat_va_bits == 48u, "agx lookup t8132 G16");
+    check(m5pro && m5pro->gen == fb::apple_agx::Gen::kG17, "agx lookup t6050 G17");
+    check(fb::apple_agx::is_supported_fw_abi(fb::apple_agx::kFwAbi15_0) &&
+          fb::apple_agx::is_supported_fw_abi(fb::apple_agx::kFwAbi16_0), "agx fw abi 15/16");
+
+    fb::apple_dcp::DcpSession ext{};
+    ext.reset(true);
+    check(ext.is_external(), "dcpext session external flag");
+    uint8_t edid[128]{};
+    edid[1] = edid[2] = edid[3] = edid[4] = edid[5] = edid[6] = 0xFFu;
+    uint8_t sum = 0;
+    for (int i = 0; i < 127; ++i) sum = static_cast<uint8_t>(sum + edid[i]);
+    edid[127] = static_cast<uint8_t>(0u - sum);
+    check(ext.store_edid_block(0u, edid) && ext.edid_len() == 128u, "dcpext store valid edid");
+}
+
+void test_m3_m4_m5_subsystems() {
+    using Aic = hal::apple::AppleAic;
+    // AIC3 multi-die + Fast IPI
+    alignas(64) uint8_t mmio3[0x10000]{};
+    alignas(64) uint8_t ev3_reg[0x100]{};
+    *reinterpret_cast<uint32_t*>(mmio3 + Aic::kV2Info1) = abi::cpu_to_le32((3u << 24) | 128u); // 4 dies
+    *reinterpret_cast<uint32_t*>(mmio3 + Aic::kV2Info3) = abi::cpu_to_le32((128u << 0) | (4u << 16));
+    Aic aic3{};
+    aic3.init_v3(reinterpret_cast<uintptr_t>(mmio3), reinterpret_cast<uintptr_t>(ev3_reg));
+    check(aic3.active() && aic3.version == 3u && aic3.nr_dies == 4u && aic3.fast_ipi, "aic3 multi-die init");
+
+    // DART M3/M4/M5 compat + unlock
+    check(hal::apple::dart_type_from_compat("apple,t8122-dart") == hal::apple::DartType::kT8122, "dart compat t8122");
+    check(hal::apple::dart_type_from_compat("apple,t8132-dart") == hal::apple::DartType::kT8132, "dart compat t8132");
+    check(hal::apple::dart_type_from_compat("apple,t8142-dart") == hal::apple::DartType::kT8132, "dart compat t8142");
+
+    // PCIe M3/M4/M5 decoupled PHY & REFCLK mode
+    check(apple_silicon::soc_gen_from_compat("apple,t8132-pcie") == apple_silicon::PcieSocGen::kM4, "pcie gen t8132");
+    check(apple_silicon::refclk_mode_from_compat("apple,t8142-pcie") == apple_silicon::PcieRefclkMode::kFirmwareManaged,
+          "pcie refclk m5");
+    check(apple_silicon::classify_soc_gen("apple,t6041") == apple_silicon::SocGen::kM4, "soc gen t6041");
+    check(apple_silicon::classify_soc_gen("apple,t8142") == apple_silicon::SocGen::kM5, "soc gen t8142");
+
+    // SART M3/M4/M5 compat
+    check(apple::sart_version_from_compat("apple,t8132-sart") == apple::SartVersion::kV3, "sart compat t8132");
+    check(apple::sart_version_from_compat("apple,t8142-sart") == apple::SartVersion::kV3, "sart compat t8142");
+
+    // CPUFreq ClusterDvfs (M1 4-bit vs M4 5-bit)
+    alignas(64) uint8_t dvfs_regs[0x100]{};
+    *reinterpret_cast<uint32_t*>(dvfs_regs + 0x50u) = abi::cpu_to_le32((7u << 5) | 7u); // CUR=7, TGT=7
+    *reinterpret_cast<uint32_t*>(dvfs_regs + 0xC8u) = abi::cpu_to_le32((120u << 16) | 1u); // 24MHz * 120 = 2880MHz
+    apple::ClusterDvfs dvfs{};
+    dvfs.init(reinterpret_cast<uintptr_t>(dvfs_regs), apple::dvfs_variant_from_compat("apple,t8132-cluster-cpufreq"));
+    check(dvfs.current_pstate() == 7u && dvfs.read_pll_hz() == 2880000000ULL, "cpufreq m4 read pstate+pll");
+
+    // DockChannel 3-region FIFO
+    alignas(64) uint8_t dc_irq[0x40]{}, dc_cfg[0x40]{}, dc_data[0x40]{};
+    *reinterpret_cast<uint32_t*>(dc_data + 0x14u) = abi::cpu_to_le32(16u); // TX_FREE = 16
+    *reinterpret_cast<uint32_t*>(dc_data + 0x2Cu) = abi::cpu_to_le32(1u);  // RX_COUNT = 1
+    *reinterpret_cast<uint32_t*>(dc_data + 0x1Cu) = abi::cpu_to_le32(0x5A00u); // DATA_RX8 byte in bits [15:8] or [7:0]
+    apple::DockChannel dc{};
+    dc.init(reinterpret_cast<uintptr_t>(dc_irq), reinterpret_cast<uintptr_t>(dc_cfg),
+            reinterpret_cast<uintptr_t>(dc_data));
+    check(dc.ready() && dc.tx_free() == 16u && dc.rx_count() == 1u, "dockchannel 3-region init");
+    const uint8_t tx_b[2] = {0x12u, 0x34u};
+    check(dc.write_bytes(tx_b, 2u) == 2u, "dockchannel write");
+
+    // ATC Type-C PHY generation classification
+    check(usb::atcphy_gen_from_compat("apple,t8122-atcphy") == usb::AtcPhyGen::kM3, "atcphy gen m3");
+    check(usb::atcphy_gen_from_compat("apple,t8132-atcphy") == usb::AtcPhyGen::kM4, "atcphy gen m4");
+    check(usb::atcphy_gen_from_compat("apple,t8142-atcphy") == usb::AtcPhyGen::kM5, "atcphy gen m5");
+
+    // AOP service classification & PMP temp decoding
+    check(apple::classify_aop_service("als") == apple::AopServiceKind::kAls, "aop classify als");
+    check(apple::pmp_decode_temp_mc(45500u, false) == 45500 &&
+          apple::pmp_decode_temp_mc((45u << 8) | 128u, true) == 45500, "pmp decode temp mc");
 }
 
 } // namespace
@@ -281,6 +364,7 @@ int main() {
     test_rtkit_sart_smc();
     test_apple_spi();
     test_dcp_and_agx();
+    test_m3_m4_m5_subsystems();
     std::printf("apple_drivers_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

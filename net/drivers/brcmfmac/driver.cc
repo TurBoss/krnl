@@ -1,4 +1,4 @@
-// Broadcom FullMAC Wi-Fi driver: BCM43455 SDIO (RPi 4B) and BCM4377/4378/4387/4388 PCIe (Apple Silicon)
+// Broadcom FullMAC Wi-Fi driver: BCM43455 SDIO (RPi 4B) and BCM4377/4378/4387/4388/4389 PCIe (Apple Silicon)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -52,6 +52,10 @@ constexpr uint16_t kPciDevBcm4377      = 0x4418u;
 constexpr uint16_t kPciDevBcm4378      = 0x4425u;
 constexpr uint16_t kPciDevBcm4387      = 0x4433u;
 constexpr uint16_t kPciDevBcm4388      = 0x4434u;
+constexpr uint16_t kPciDevBcm4388Alt   = 0x4435u; // M3/M4 BCM4388 rev2/alt Wi-Fi 6E
+constexpr uint16_t kPciDevBcm4389      = 0x4441u; // M4/M5 BCM4389 Wi-Fi 7 (primary)
+constexpr uint16_t kPciDevBcm4389Alt1  = 0x4442u; // M4/M5 BCM4389 Wi-Fi 7 (alt 1)
+constexpr uint16_t kPciDevBcm4389Alt2  = 0x4443u; // M4/M5 BCM4389 Wi-Fi 7 (alt 2)
 
 // PCIe config space backplane/TCM window registers
 constexpr uint16_t kPciBar2Win         = 0x0070u;
@@ -425,23 +429,28 @@ bool brcm_sdio_rx_pop(NicDev* nic, const volatile uint8_t** frame, uint32_t* len
     return true;
 }
 
-// --- PCIe FullMAC MsgBuf Driver (BCM4377 / BCM4378 / BCM4387 / BCM4388) ---
+// --- PCIe FullMAC MsgBuf Driver (BCM4377 / BCM4378 / BCM4387 / BCM4388 / BCM4389) ---
 
 struct PcieChipProfile {
     uint16_t    pci_dev;
     uint16_t    chip_num;
     const char* name;
     const char* fw_base;
+    const char* alt_fw_base;
     uint32_t    default_ram_base;
     uint32_t    default_ram_size;
     bool        is_ca7;
 };
 
 constexpr PcieChipProfile kPcieChips[] = {
-    {kPciDevBcm4377, 0x4377u, "BCM4377", "brcmfmac4377b3-pcie", 0x00170000u, 0x000F0000u, false},
-    {kPciDevBcm4378, 0x4378u, "BCM4378", "brcmfmac4378b1-pcie", 0x00370000u, 0x00240000u, true},
-    {kPciDevBcm4387, 0x4387u, "BCM4387", "brcmfmac4387c2-pcie", 0x00200000u, 0x00300000u, true},
-    {kPciDevBcm4388, 0x4388u, "BCM4388", "brcmfmac4388c2-pcie", 0x00200000u, 0x00380000u, true},
+    {kPciDevBcm4377,     0x4377u, "BCM4377", "brcmfmac4377b3-pcie", nullptr,               0x00170000u, 0x000F0000u, false},
+    {kPciDevBcm4378,     0x4378u, "BCM4378", "brcmfmac4378b1-pcie", nullptr,               0x00370000u, 0x00240000u, true},
+    {kPciDevBcm4387,     0x4387u, "BCM4387", "brcmfmac4387c2-pcie", nullptr,               0x00200000u, 0x00300000u, true},
+    {kPciDevBcm4388,     0x4388u, "BCM4388", "brcmfmac4388c2-pcie", "brcmfmac4388c1-pcie", 0x00200000u, 0x00380000u, true},
+    {kPciDevBcm4388Alt,  0x4388u, "BCM4388", "brcmfmac4388c2-pcie", "brcmfmac4388b0-pcie", 0x00200000u, 0x00380000u, true},
+    {kPciDevBcm4389,     0x4389u, "BCM4389", "brcmfmac4389c1-pcie", "brcmfmac4389b0-pcie", 0x00200000u, 0x00400000u, true},
+    {kPciDevBcm4389Alt1, 0x4389u, "BCM4389", "brcmfmac4389c1-pcie", "brcmfmac4389b0-pcie", 0x00200000u, 0x00400000u, true},
+    {kPciDevBcm4389Alt2, 0x4389u, "BCM4389", "brcmfmac4389c1-pcie", "brcmfmac4389b0-pcie", 0x00200000u, 0x00400000u, true},
 };
 
 const PcieChipProfile* lookup_pcie_chip(uint16_t pci_dev) {
@@ -520,9 +529,12 @@ struct BrcmPcieWifi {
     uint64_t  tx_frames = 0;
     uint64_t  rx_frames = 0;
 
-    // Apple DT firmware naming tokens (e.g. "apple,honshu", "MID").
+    // Apple DT firmware naming tokens (e.g. "apple,honshu", "MID", module/vendor, SoC tag).
     char      board_type[48]{};
     char      antenna_sku[24]{};
+    char      module_name[24]{};
+    char      vendor_name[24]{};
+    char      soc_board[24]{};
 
     // --- BAR0 Backplane Access ---
 
@@ -703,6 +715,36 @@ struct BrcmPcieWifi {
     // --- Apple DT Board-Type / Antenna-SKU Discovery ---
 
     void discover_apple_dt_tokens() {
+        auto copy_str = [](char* dst, size_t cap, const char* src) {
+            size_t i = 0;
+            while (src[i] && i + 1u < cap) { dst[i] = src[i]; ++i; }
+            dst[i] = '\0';
+        };
+        auto has_prefix = [](const char* s, const char* pfx) {
+            while (*pfx) {
+                if (*s++ != *pfx++) return false;
+            }
+            return true;
+        };
+
+        // Detect M3/M4/M5 Apple Silicon SoC family from boot platform devices as a fallback board tag.
+        usr::for_each_platform_dev(*ring, [&](uint32_t, const abi::PlatformDevInfo& dev) {
+            if (!dev.compat[0]) return true;
+            if (has_prefix(dev.compat, "apple,t8142") || has_prefix(dev.compat, "apple,t605")) {
+                copy_str(soc_board, sizeof(soc_board), "apple,t8142");
+                return false;
+            }
+            if (has_prefix(dev.compat, "apple,t8132") || has_prefix(dev.compat, "apple,t604")) {
+                copy_str(soc_board, sizeof(soc_board), "apple,t8132");
+                return false;
+            }
+            if (has_prefix(dev.compat, "apple,t8122") || has_prefix(dev.compat, "apple,t603")) {
+                copy_str(soc_board, sizeof(soc_board), "apple,t8122");
+                return false;
+            }
+            return true;
+        }, 0u, 32u);
+
         const int32_t fd = usr::p9_open(*ring, "/proc/cmdline", abi::kOpenRead);
         if (fd < 0) return;
         char buf[512]{};
@@ -724,13 +766,15 @@ struct BrcmPcieWifi {
                 return;
             }
         };
-        extract("brcm.board=", board_type, sizeof(board_type));
-        extract("brcm.sku=", antenna_sku, sizeof(antenna_sku));
+        extract("brcm.board=",  board_type,  sizeof(board_type));
+        extract("brcm.sku=",    antenna_sku, sizeof(antenna_sku));
+        extract("brcm.module=", module_name, sizeof(module_name));
+        extract("brcm.vendor=", vendor_name, sizeof(vendor_name));
     }
 
     bool load_apple_fw_asset(const char* ext, usr::Vec<char>& out, char* matched_name, size_t name_cap) {
         auto try_name = [&](const char* a, const char* b, const char* c, const char* d, const char* e) {
-            char fn[140]{};
+            char fn[160]{};
             size_t n = 0;
             auto put = [&](const char* s) {
                 while (s && *s && n + 1u < sizeof(fn)) fn[n++] = *s++;
@@ -746,20 +790,48 @@ struct BrcmPcieWifi {
             return true;
         };
 
-        // 1. Apple board-type + antenna-sku specific (e.g. brcmfmac4378b1-pcie.apple,honshu-MID.txt)
-        if (board_type[0] && antenna_sku[0]) {
-            char suffix[80]{};
-            size_t n = 0;
-            auto put = [&](const char* s) { while (*s && n + 1u < sizeof(suffix)) suffix[n++] = *s++; };
-            put("."); put(board_type); put("-"); put(antenna_sku); put(ext);
-            suffix[n] = '\0';
-            if (try_name(profile->fw_base, suffix, nullptr, nullptr, nullptr)) return true;
-        }
-        // 2. Apple board-type specific (e.g. brcmfmac4378b1-pcie.apple,honshu.bin / .txt / .clmb / .txcap_blob)
-        if (board_type[0] && try_name(profile->fw_base, ".", board_type, ext, nullptr)) return true;
-        // 3. Revision-specific generic (e.g. brcmfmac4378b1-pcie.bin)
-        if (try_name(profile->fw_base, ext, nullptr, nullptr, nullptr)) return true;
-        // 4. Generic chip fallback (e.g. brcmfmac4378-pcie.bin)
+        auto try_base = [&](const char* fw_base) {
+            if (!fw_base || !fw_base[0]) return false;
+            // 1. Apple board-type + antenna-sku + module/vendor (e.g. brcmfmac4388c2-pcie.apple,fiji-X3-M-YS.txt)
+            if (board_type[0] && antenna_sku[0] && module_name[0]) {
+                char suffix[112]{};
+                size_t n = 0;
+                auto put = [&](const char* s) { while (s && *s && n + 1u < sizeof(suffix)) suffix[n++] = *s++; };
+                put("."); put(board_type); put("-"); put(antenna_sku); put("-"); put(module_name);
+                if (vendor_name[0]) { put("-"); put(vendor_name); }
+                put(ext);
+                suffix[n] = '\0';
+                if (try_name(fw_base, suffix, nullptr, nullptr, nullptr)) return true;
+            }
+            // 2. Apple board-type + antenna-sku specific (e.g. brcmfmac4389c1-pcie.apple,samoa-X3.txt)
+            if (board_type[0] && antenna_sku[0]) {
+                char suffix[80]{};
+                size_t n = 0;
+                auto put = [&](const char* s) { while (*s && n + 1u < sizeof(suffix)) suffix[n++] = *s++; };
+                put("."); put(board_type); put("-"); put(antenna_sku); put(ext);
+                suffix[n] = '\0';
+                if (try_name(fw_base, suffix, nullptr, nullptr, nullptr)) return true;
+            }
+            // 3. Apple board-type specific (e.g. brcmfmac4388c2-pcie.apple,fiji.bin / .txt / .clmb / .txcap_blob)
+            if (board_type[0] && try_name(fw_base, ".", board_type, ext, nullptr)) return true;
+            // 4. Apple M3/M4/M5 SoC generation fallback (+ optional antenna SKU)
+            if (soc_board[0] && antenna_sku[0]) {
+                char suffix[64]{};
+                size_t n = 0;
+                auto put = [&](const char* s) { while (*s && n + 1u < sizeof(suffix)) suffix[n++] = *s++; };
+                put("."); put(soc_board); put("-"); put(antenna_sku); put(ext);
+                suffix[n] = '\0';
+                if (try_name(fw_base, suffix, nullptr, nullptr, nullptr)) return true;
+            }
+            if (soc_board[0] && try_name(fw_base, ".", soc_board, ext, nullptr)) return true;
+            // 5. Revision-specific generic (e.g. brcmfmac4389c1-pcie.bin)
+            return try_name(fw_base, ext, nullptr, nullptr, nullptr);
+        };
+
+        if (try_base(profile->fw_base)) return true;
+        if (profile->alt_fw_base && try_base(profile->alt_fw_base)) return true;
+
+        // 6. Generic chip fallback (e.g. brcmfmac4388-pcie.bin / brcmfmac4389-pcie.bin)
         char generic[32] = "brcmfmac";
         size_t g = 8u;
         const char* cname = profile->name + 3; // skip "BCM"
@@ -767,7 +839,7 @@ struct BrcmPcieWifi {
         constexpr char kTail[] = "-pcie";
         for (size_t i = 0; i < 5u && g + 1u < sizeof(generic); ++i) generic[g++] = kTail[i];
         generic[g] = '\0';
-        return try_name(generic, ext, nullptr, nullptr, nullptr);
+        return try_base(generic);
     }
 
     // --- MsgBuf Ring Index & Doorbell Helpers ---
@@ -1022,9 +1094,10 @@ struct BrcmPcieWifi {
             return;
         }
 
-        // Optional CLM and Apple txcap blobs downloaded via control channel.
+        // Optional CLM (.clmb or .clm_blob) and Apple txcap blobs downloaded via control channel.
         bool clm_ok = false, txcap_ok = false;
-        if (load_apple_fw_asset(".clmb", clm, nullptr, 0u)) {
+        if (load_apple_fw_asset(".clmb", clm, nullptr, 0u) ||
+            load_apple_fw_asset(".clm_blob", clm, nullptr, 0u)) {
             clm_ok = send_iovar_blob("clmload", reinterpret_cast<const uint8_t*>(clm.data()), clm.size());
         }
         if (load_apple_fw_asset(".txcap_blob", txcap, nullptr, 0u)) {

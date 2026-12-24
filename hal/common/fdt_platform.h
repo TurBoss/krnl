@@ -48,6 +48,7 @@ enum class IntcKind : uint8_t {
     kMpic,
     kAppleAic,
     kAppleAic2,
+    kAppleAic3,
 };
 
 struct DiscoveredIntc {
@@ -192,6 +193,8 @@ inline bool discover_intc(const FdtView& fdt, DiscoveredIntc& out) {
             kind = IntcKind::kPlic;
         } else if (n.has_compatible("fsl,mpic") || n.has_compatible("chrp,open-pic")) {
             kind = IntcKind::kMpic;
+        } else if (n.has_compatible("apple,aic3")) {
+            kind = IntcKind::kAppleAic3;
         } else if (n.has_compatible("apple,aic2")) {
             kind = IntcKind::kAppleAic2;
         } else if (n.has_compatible("apple,aic")) {
@@ -220,7 +223,9 @@ inline bool discover_ecam(const FdtView& fdt, DiscoveredEcam& out) {
     out = DiscoveredEcam{};
     fdt.walk([&](const Node& n) {
         if (out.found || !n.is_okay() ||
-            !(n.has_compatible("pci-host-ecam-generic") || n.has_compatible("apple,pcie"))) {
+            !(n.has_compatible("pci-host-ecam-generic") || n.has_compatible("apple,pcie") ||
+              n.has_compatible("apple,t8122-pcie") || n.has_compatible("apple,t8132-pcie") ||
+              n.has_compatible("apple,t8142-pcie"))) {
             return;
         }
         uint64_t base = 0, size = 0;
@@ -328,24 +333,60 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"SUNW,esp",                      abi::kPlatformEspScsi},
     {"sunw,esp",                      abi::kPlatformEspScsi},
 
-    // Apple Silicon (M1 / M1 Pro/Max/Ultra / M2 / M2 Pro/Max/Ultra)
+    // Apple Silicon (M1 / M2 / M3 / M4 / M5)
+    {"apple,t8142-nvme-ans2",         abi::kPlatformAppleAns},
+    {"apple,t8132-nvme-ans2",         abi::kPlatformAppleAns},
+    {"apple,t8122-nvme-ans2",         abi::kPlatformAppleAns},
     {"apple,nvme-ans2",               abi::kPlatformAppleAns},
+    {"apple,t8142-sart",              abi::kPlatformAppleSart},
+    {"apple,t8132-sart",              abi::kPlatformAppleSart},
+    {"apple,t8122-sart",              abi::kPlatformAppleSart},
     {"apple,t8112-sart",              abi::kPlatformAppleSart},
     {"apple,t6000-sart",              abi::kPlatformAppleSart},
     {"apple,asc-mailbox-v4",          abi::kPlatformAppleMbox},
     {"apple,m3-mailbox-v2",           abi::kPlatformAppleMbox},
+    {"apple,t8142-smc",               abi::kPlatformAppleSmc},
+    {"apple,t8132-smc",               abi::kPlatformAppleSmc},
+    {"apple,t8122-smc",               abi::kPlatformAppleSmc},
     {"apple,smc",                     abi::kPlatformAppleSmc},
+    {"apple,t8142-i2c",               abi::kPlatformAppleI2c},
+    {"apple,t8132-i2c",               abi::kPlatformAppleI2c},
+    {"apple,t8122-i2c",               abi::kPlatformAppleI2c},
     {"apple,t8103-i2c",               abi::kPlatformAppleI2c},
     {"apple,i2c",                     abi::kPlatformAppleI2c},
+    {"apple,t8142-spi",               abi::kPlatformAppleSpi},
+    {"apple,t8132-spi",               abi::kPlatformAppleSpi},
+    {"apple,t8122-spi",               abi::kPlatformAppleSpi},
     {"apple,t8103-spi",               abi::kPlatformAppleSpi},
     {"apple,spi",                     abi::kPlatformAppleSpi},
+    {"apple,t8142-dwc3",              abi::kPlatformAppleDwc3},
+    {"apple,t8132-dwc3",              abi::kPlatformAppleDwc3},
+    {"apple,t8122-dwc3",              abi::kPlatformAppleDwc3},
     {"apple,t8103-dwc3",              abi::kPlatformAppleDwc3},
     {"snps,dwc3",                     abi::kPlatformAppleDwc3},
+    {"apple,t8142-atcphy",            abi::kPlatformAppleAtcPhy},
+    {"apple,t8132-atcphy",            abi::kPlatformAppleAtcPhy},
+    {"apple,t8122-atcphy",            abi::kPlatformAppleAtcPhy},
+    {"apple,t8112-atcphy",            abi::kPlatformAppleAtcPhy},
+    {"apple,t8103-atcphy",            abi::kPlatformAppleAtcPhy},
+    {"apple,t8142-mca",               abi::kPlatformAppleMca},
+    {"apple,t8132-mca",               abi::kPlatformAppleMca},
+    {"apple,t8122-mca",               abi::kPlatformAppleMca},
     {"apple,t8103-mca",               abi::kPlatformAppleMca},
     {"apple,mca",                     abi::kPlatformAppleMca},
+    {"apple,t8142-admac",             abi::kPlatformAppleAdmac},
+    {"apple,t8132-admac",             abi::kPlatformAppleAdmac},
+    {"apple,t8122-admac",             abi::kPlatformAppleAdmac},
     {"apple,t8103-admac",             abi::kPlatformAppleAdmac},
     {"apple,admac",                   abi::kPlatformAppleAdmac},
+    {"apple,t8142-dcp",               abi::kPlatformAppleDcp},
+    {"apple,t8132-dcp",               abi::kPlatformAppleDcp},
+    {"apple,t8122-dcp",               abi::kPlatformAppleDcp},
     {"apple,dcp",                     abi::kPlatformAppleDcp},
+    {"apple,t8142-dcpext",            abi::kPlatformAppleDcpExt},
+    {"apple,t8132-dcpext",            abi::kPlatformAppleDcpExt},
+    {"apple,t8122-dcpext",            abi::kPlatformAppleDcpExt},
+    {"apple,dcpext",                  abi::kPlatformAppleDcpExt},
     {"apple,agx-t8103",               abi::kPlatformAppleAgx},
     {"apple,agx-t6000",               abi::kPlatformAppleAgx},
     {"apple,agx-t6001",               abi::kPlatformAppleAgx},
@@ -354,10 +395,47 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"apple,agx-t6020",               abi::kPlatformAppleAgx},
     {"apple,agx-t6021",               abi::kPlatformAppleAgx},
     {"apple,agx-t6022",               abi::kPlatformAppleAgx},
+    {"apple,agx-t8122",               abi::kPlatformAppleAgx},
+    {"apple,agx-t6030",               abi::kPlatformAppleAgx},
+    {"apple,agx-t6031",               abi::kPlatformAppleAgx},
+    {"apple,agx-t6034",               abi::kPlatformAppleAgx},
+    {"apple,agx-t8132",               abi::kPlatformAppleAgx},
+    {"apple,agx-t6040",               abi::kPlatformAppleAgx},
+    {"apple,agx-t6041",               abi::kPlatformAppleAgx},
+    {"apple,agx-t8142",               abi::kPlatformAppleAgx},
+    {"apple,agx-t6050",               abi::kPlatformAppleAgx},
+    {"apple,agx-t6051",               abi::kPlatformAppleAgx},
+    {"apple,t8142-dart",              abi::kPlatformAppleDart},
+    {"apple,t8132-dart",              abi::kPlatformAppleDart},
+    {"apple,t8122-dart",              abi::kPlatformAppleDart},
     {"apple,t8110-dart",              abi::kPlatformAppleDart},
     {"apple,t6000-dart",              abi::kPlatformAppleDart},
     {"apple,t8103-dart",              abi::kPlatformAppleDart},
+    {"apple,t8142-pmgr",              abi::kPlatformApplePmgr},
+    {"apple,t8132-pmgr",              abi::kPlatformApplePmgr},
+    {"apple,t8122-pmgr",              abi::kPlatformApplePmgr},
     {"apple,pmgr",                    abi::kPlatformApplePmgr},
+    {"apple,t8142-dockchannel",       abi::kPlatformAppleDockChannel},
+    {"apple,t8132-dockchannel",       abi::kPlatformAppleDockChannel},
+    {"apple,t8122-dockchannel",       abi::kPlatformAppleDockChannel},
+    {"apple,t8112-dockchannel",       abi::kPlatformAppleDockChannel},
+    {"apple,dockchannel",             abi::kPlatformAppleDockChannel},
+    {"apple,t8142-cluster-cpufreq",   abi::kPlatformAppleCpufreq},
+    {"apple,t8132-cluster-cpufreq",   abi::kPlatformAppleCpufreq},
+    {"apple,t8122-cluster-cpufreq",   abi::kPlatformAppleCpufreq},
+    {"apple,t8112-cluster-cpufreq",   abi::kPlatformAppleCpufreq},
+    {"apple,t8103-cluster-cpufreq",   abi::kPlatformAppleCpufreq},
+    {"apple,cluster-cpufreq",         abi::kPlatformAppleCpufreq},
+    {"apple,t8142-aop",               abi::kPlatformAppleAop},
+    {"apple,t8132-aop",               abi::kPlatformAppleAop},
+    {"apple,t8122-aop",               abi::kPlatformAppleAop},
+    {"apple,t8112-aop",               abi::kPlatformAppleAop},
+    {"apple,t8103-aop",               abi::kPlatformAppleAop},
+    {"apple,aop",                     abi::kPlatformAppleAop},
+    {"apple,t8142-pmp",               abi::kPlatformApplePmp},
+    {"apple,t8132-pmp",               abi::kPlatformApplePmp},
+    {"apple,t8122-pmp",               abi::kPlatformApplePmp},
+    {"apple,pmp",                     abi::kPlatformApplePmp},
 };
 
 // Match in Devicetree `compatible` list order (most-specific first), optionally returning the matched string.

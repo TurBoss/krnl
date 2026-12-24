@@ -1,4 +1,4 @@
-// Apple Silicon AGX (G13/G14) GPU chip table, MMIO registers, and firmware queue structures
+// Apple Silicon AGX (G13-G17) GPU chip table, MMIO registers, and firmware queue structures
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -15,14 +15,43 @@ enum class Gen : uint8_t {
     kUnknown = 0,
     kG13     = 13, // Apple M1 family
     kG14     = 14, // Apple M2 family
+    kG15     = 15, // Apple M3 family
+    kG16     = 16, // Apple M4 family
+    kG17     = 17, // Apple M5 family
 };
 
+constexpr const char* gen_name(Gen gen) {
+    switch (gen) {
+    case Gen::kG13: return "G13";
+    case Gen::kG14: return "G14";
+    case Gen::kG15: return "G15";
+    case Gen::kG16: return "G16";
+    case Gen::kG17: return "G17";
+    case Gen::kUnknown: break;
+    }
+    return "unknown";
+}
+
 enum class Variant : uint8_t {
-    kG = 0, // Base (t8103 / t8112)
-    kS = 1, // Pro  (t6000 / t6020)
-    kC = 2, // Max  (t6001 / t6021)
+    kG = 0, // Base  (t8103 / t8112 / t8122 / t8132 / t8142)
+    kS = 1, // Pro   (t6000 / t6020 / t6030 / t6040 / t6050)
+    kC = 2, // Max   (t6001 / t6021 / t6031 / t6034 / t6041 / t6051)
     kD = 3, // Ultra (t6002 / t6022)
 };
+
+// Architectural GPU capability flags for Apple AGX generations
+using ChipCaps = uint32_t;
+constexpr ChipCaps kCapNone           = 0u;
+constexpr ChipCaps kCapDynamicCaching = 1u << 0; // Hardware dynamic register/SLC caching (G15+)
+constexpr ChipCaps kCapHwRayTracing   = 1u << 1; // Hardware BVH / ray-intersection acceleration (G15+)
+constexpr ChipCaps kCapMeshShaders    = 1u << 2; // Hardware object / mesh shader pipeline (G15+)
+constexpr ChipCaps kCapUat48Bit       = 1u << 3; // Extended 48-bit UAT GPU virtual addressing (G15+)
+
+constexpr ChipCaps kCapsG13 = kCapNone;
+constexpr ChipCaps kCapsG14 = kCapNone;
+constexpr ChipCaps kCapsG15 = kCapDynamicCaching | kCapHwRayTracing | kCapMeshShaders | kCapUat48Bit;
+constexpr ChipCaps kCapsG16 = kCapsG15;
+constexpr ChipCaps kCapsG17 = kCapsG15;
 
 // Hardware & UAT configuration for each supported Apple AGX SoC
 struct ChipInfo {
@@ -38,19 +67,37 @@ struct ChipInfo {
     uint16_t    ttbat_contexts;
     uint16_t    max_freq_mhz;
     uint32_t    page_bytes;
+    ChipCaps    caps;
 };
+
+constexpr bool has_cap(const ChipInfo& chip, ChipCaps cap) {
+    return (chip.caps & cap) == cap;
+}
 
 inline constexpr ChipInfo kChipTable[] = {
     // G13 (M1 family)
-    {"apple,agx-t8103", "M1",       "G13G", Gen::kG13, Variant::kG,  8u, 1u, 1u, 40u, 64u, 1278u, 16384u},
-    {"apple,agx-t6000", "M1 Pro",   "G13S", Gen::kG13, Variant::kS, 16u, 2u, 1u, 40u, 64u, 1296u, 16384u},
-    {"apple,agx-t6001", "M1 Max",   "G13C", Gen::kG13, Variant::kC, 32u, 4u, 1u, 40u, 64u, 1296u, 16384u},
-    {"apple,agx-t6002", "M1 Ultra", "G13D", Gen::kG13, Variant::kD, 64u, 8u, 2u, 40u, 64u, 1296u, 16384u},
+    {"apple,agx-t8103", "M1",         "G13G", Gen::kG13, Variant::kG,  8u, 1u, 1u, 40u, 64u, 1278u, 16384u, kCapsG13},
+    {"apple,agx-t6000", "M1 Pro",     "G13S", Gen::kG13, Variant::kS, 16u, 2u, 1u, 40u, 64u, 1296u, 16384u, kCapsG13},
+    {"apple,agx-t6001", "M1 Max",     "G13C", Gen::kG13, Variant::kC, 32u, 4u, 1u, 40u, 64u, 1296u, 16384u, kCapsG13},
+    {"apple,agx-t6002", "M1 Ultra",   "G13D", Gen::kG13, Variant::kD, 64u, 8u, 2u, 40u, 64u, 1296u, 16384u, kCapsG13},
     // G14 (M2 family)
-    {"apple,agx-t8112", "M2",       "G14G", Gen::kG14, Variant::kG, 10u, 1u, 1u, 40u, 64u, 1398u, 16384u},
-    {"apple,agx-t6020", "M2 Pro",   "G14S", Gen::kG14, Variant::kS, 19u, 2u, 1u, 40u, 64u, 1398u, 16384u},
-    {"apple,agx-t6021", "M2 Max",   "G14C", Gen::kG14, Variant::kC, 38u, 4u, 1u, 40u, 64u, 1398u, 16384u},
-    {"apple,agx-t6022", "M2 Ultra", "G14D", Gen::kG14, Variant::kD, 76u, 8u, 2u, 40u, 64u, 1398u, 16384u},
+    {"apple,agx-t8112", "M2",         "G14G", Gen::kG14, Variant::kG, 10u, 1u, 1u, 40u, 64u, 1398u, 16384u, kCapsG14},
+    {"apple,agx-t6020", "M2 Pro",     "G14S", Gen::kG14, Variant::kS, 19u, 2u, 1u, 40u, 64u, 1398u, 16384u, kCapsG14},
+    {"apple,agx-t6021", "M2 Max",     "G14C", Gen::kG14, Variant::kC, 38u, 4u, 1u, 40u, 64u, 1398u, 16384u, kCapsG14},
+    {"apple,agx-t6022", "M2 Ultra",   "G14D", Gen::kG14, Variant::kD, 76u, 8u, 2u, 40u, 64u, 1398u, 16384u, kCapsG14},
+    // G15 (M3 family)
+    {"apple,agx-t8122", "M3",         "G15G", Gen::kG15, Variant::kG, 10u, 1u, 1u, 48u, 64u, 1380u, 16384u, kCapsG15},
+    {"apple,agx-t6030", "M3 Pro",     "G15S", Gen::kG15, Variant::kS, 18u, 2u, 1u, 48u, 64u, 1380u, 16384u, kCapsG15},
+    {"apple,agx-t6031", "M3 Max",     "G15C", Gen::kG15, Variant::kC, 40u, 4u, 1u, 48u, 64u, 1380u, 16384u, kCapsG15},
+    {"apple,agx-t6034", "M3 Max 30c", "G15C", Gen::kG15, Variant::kC, 30u, 3u, 1u, 48u, 64u, 1380u, 16384u, kCapsG15},
+    // G16 (M4 family)
+    {"apple,agx-t8132", "M4",         "G16G", Gen::kG16, Variant::kG, 10u, 1u, 1u, 48u, 64u, 1470u, 16384u, kCapsG16},
+    {"apple,agx-t6040", "M4 Pro",     "G16S", Gen::kG16, Variant::kS, 20u, 2u, 1u, 48u, 64u, 1578u, 16384u, kCapsG16},
+    {"apple,agx-t6041", "M4 Max",     "G16C", Gen::kG16, Variant::kC, 40u, 4u, 1u, 48u, 64u, 1578u, 16384u, kCapsG16},
+    // G17 (M5 family)
+    {"apple,agx-t8142", "M5",         "G17G", Gen::kG17, Variant::kG, 10u, 1u, 1u, 48u, 64u, 1600u, 16384u, kCapsG17},
+    {"apple,agx-t6050", "M5 Pro",     "G17S", Gen::kG17, Variant::kS, 20u, 2u, 1u, 48u, 64u, 1650u, 16384u, kCapsG17},
+    {"apple,agx-t6051", "M5 Max",     "G17C", Gen::kG17, Variant::kC, 40u, 4u, 1u, 48u, 64u, 1650u, 16384u, kCapsG17},
 };
 
 inline bool compat_eq(const char* a, const char* b) {
@@ -69,8 +116,8 @@ inline const ChipInfo* lookup_chip(const char* compat) {
     return nullptr;
 }
 
-// --- ASC (Apple Silicon Coprocessor) Mailbox & CPU Control MMIO Registers ---
-// Shared ASC v4 register layout (identical to DCP/ANS2/SMC ASC blocks)
+// --- ASC / M3 (Apple Silicon Coprocessor) Mailbox & CPU Control MMIO Registers ---
+// ASC v4 register layout (M1/M2: apple,asc-mailbox-v4)
 constexpr uint32_t kRegAscCpuControl = 0x0044u; // Coprocessor CPU run control
 constexpr uint32_t kAscCpuCtrlStart  = 1u << 4;
 
@@ -84,6 +131,51 @@ constexpr uint32_t kRegAscA2iSend1   = 0x0808u; // 64-bit endpoint (commits send
 constexpr uint32_t kRegAscI2aRecv0   = 0x0830u; // 64-bit ASC -> AP payload
 constexpr uint32_t kRegAscI2aRecv1   = 0x0838u; // 64-bit endpoint (pops FIFO)
 constexpr uint32_t kAscMinMmioBytes  = 0x0840u;
+
+// M3+ compact mailbox layout (M3/M4/M5: apple,m3-mailbox-v2)
+constexpr uint32_t kRegM3A2iControl  = 0x0050u; // AP -> GPU M3 compact FIFO status
+constexpr uint32_t kRegM3I2aControl  = 0x0054u; // GPU -> AP M3 compact FIFO status
+constexpr uint32_t kRegM3A2iSend0    = 0x0060u; // 64-bit AP -> IOP payload
+constexpr uint32_t kRegM3A2iSend1    = 0x0068u; // 64-bit endpoint (commits send)
+constexpr uint32_t kRegM3I2aRecv0    = 0x0070u; // 64-bit IOP -> AP payload
+constexpr uint32_t kRegM3I2aRecv1    = 0x0078u; // 64-bit endpoint (pops FIFO)
+constexpr uint32_t kM3MinMmioBytes   = 0x0080u;
+
+enum class MboxKind : uint8_t {
+    kAscV4 = 0, // apple,asc-mailbox-v4 (M1/M2)
+    kM3V2  = 1, // apple,m3-mailbox-v2 (M3/M4/M5 compact)
+};
+
+struct MboxRegs {
+    uint32_t a2i_ctrl;
+    uint32_t i2a_ctrl;
+    uint32_t a2i_send0;
+    uint32_t a2i_send1;
+    uint32_t i2a_recv0;
+    uint32_t i2a_recv1;
+    uint32_t min_mmio_bytes;
+};
+
+inline constexpr MboxRegs kAscV4Regs{
+    kRegAscA2iControl, kRegAscI2aControl, kRegAscA2iSend0, kRegAscA2iSend1,
+    kRegAscI2aRecv0, kRegAscI2aRecv1, kAscMinMmioBytes,
+};
+inline constexpr MboxRegs kM3V2Regs{
+    kRegM3A2iControl, kRegM3I2aControl, kRegM3A2iSend0, kRegM3A2iSend1,
+    kRegM3I2aRecv0, kRegM3I2aRecv1, kM3MinMmioBytes,
+};
+
+constexpr MboxRegs mbox_regs(MboxKind kind) {
+    return kind == MboxKind::kM3V2 ? kM3V2Regs : kAscV4Regs;
+}
+
+inline MboxKind mbox_kind_from_compat(const char* compat) {
+    return compat_eq(compat, "apple,m3-mailbox-v2") ? MboxKind::kM3V2 : MboxKind::kAscV4;
+}
+
+constexpr const char* mbox_kind_name(MboxKind kind) {
+    return kind == MboxKind::kM3V2 ? "m3-v2" : "asc-v4";
+}
 
 // --- SGX / AGX UAT & GPU Control MMIO Registers ---
 constexpr uint32_t kRegUatTtbBaseLo  = 0x0000u; // TTBAT physical base address [31:0]
@@ -128,10 +220,13 @@ constexpr uint32_t kFwAbiUnknown = 0x000000u;
 constexpr uint32_t kFwAbi12_3    = 0x0C0300u; // macOS 12.3 (G13 baseline)
 constexpr uint32_t kFwAbi12_4    = 0x0C0400u; // macOS 12.4
 constexpr uint32_t kFwAbi13_5    = 0x0D0500u; // macOS 13.5 (G13 + G14)
-constexpr uint32_t kFwAbi14_0    = 0x0E0000u; // macOS 14.0+
+constexpr uint32_t kFwAbi14_0    = 0x0E0000u; // macOS 14.0 (G13-G15)
+constexpr uint32_t kFwAbi15_0    = 0x0F0000u; // macOS 15.0 (G13-G16)
+constexpr uint32_t kFwAbi16_0    = 0x100000u; // macOS 16.0 (G13-G17)
 
 constexpr bool is_supported_fw_abi(uint32_t ver) {
-    return ver == kFwAbi12_3 || ver == kFwAbi12_4 || ver == kFwAbi13_5 || ver == kFwAbi14_0;
+    return ver == kFwAbi12_3 || ver == kFwAbi12_4 || ver == kFwAbi13_5 ||
+           ver == kFwAbi14_0 || ver == kFwAbi15_0 || ver == kFwAbi16_0;
 }
 
 // RTKit endpoints exposed by AGX ASC firmware

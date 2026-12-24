@@ -19,6 +19,13 @@ KRNL_MATCH_DT("sunxi-de2");
 KRNL_MATCH_DT("rk-vop");
 KRNL_MATCH_DT("bcm-vc4-disp");
 KRNL_MATCH_DT("apple,dcp");
+KRNL_MATCH_DT("apple,t8122-dcp");
+KRNL_MATCH_DT("apple,t8132-dcp");
+KRNL_MATCH_DT("apple,t8142-dcp");
+KRNL_MATCH_DT("apple,dcpext");
+KRNL_MATCH_DT("apple,t8122-dcpext");
+KRNL_MATCH_DT("apple,t8132-dcpext");
+KRNL_MATCH_DT("apple,t8142-dcpext");
 KRNL_MATCH_DT("apple,agx-t8103");
 KRNL_MATCH_DT("apple,agx-t6000");
 KRNL_MATCH_DT("apple,agx-t6001");
@@ -27,6 +34,16 @@ KRNL_MATCH_DT("apple,agx-t8112");
 KRNL_MATCH_DT("apple,agx-t6020");
 KRNL_MATCH_DT("apple,agx-t6021");
 KRNL_MATCH_DT("apple,agx-t6022");
+KRNL_MATCH_DT("apple,agx-t8122");
+KRNL_MATCH_DT("apple,agx-t6030");
+KRNL_MATCH_DT("apple,agx-t6031");
+KRNL_MATCH_DT("apple,agx-t6034");
+KRNL_MATCH_DT("apple,agx-t8132");
+KRNL_MATCH_DT("apple,agx-t6040");
+KRNL_MATCH_DT("apple,agx-t6041");
+KRNL_MATCH_DT("apple,agx-t8142");
+KRNL_MATCH_DT("apple,agx-t6050");
+KRNL_MATCH_DT("apple,agx-t6051");
 namespace fb::i915 {
 bool pineview_options(FbDev*, bool, bool, bool);
 extern bool pnv_upload;
@@ -559,6 +576,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (auto* dcp_probe = &fb::probe_apple_dcp) {
         abi::PlatformDevInfo dcp_dev{};
         if (usr::find_platform_dev(ring, abi::kPlatformAppleDcp, dcp_dev)) {
+            dev = dcp_probe(ring, dcp_dev);
+        }
+        if (!dev && usr::find_platform_dev(ring, abi::kPlatformAppleDcpExt, dcp_dev)) {
             dev = dcp_probe(ring, dcp_dev);
         }
     }

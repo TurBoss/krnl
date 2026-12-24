@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/usb.h"
+#include "hcd/apple_atcphy.h"
+#include "common/fdt_prop.h"
 #include "common/hwio.h"
 #include "common/klog.h"
 
@@ -52,10 +54,84 @@ inline void dwc3_w32(uintptr_t base, uint32_t off, uint32_t v) {
     usb_mb();
 }
 
+void atcphy_delay_us(void* ctx, uint32_t us) {
+    auto* ring = reinterpret_cast<abi::IoRing*>(ctx);
+    if (!ring) return;
+    if (us >= 1000u) usb_sleep_ms(*ring, (us + 999u) / 1000u);
+    else usb_delay(*ring, 1u);
+}
+
+uint64_t addr_dist(uint64_t a, uint64_t b) { return a >= b ? (a - b) : (b - a); }
+
+// Locate and bring up the companion Apple Silicon Type-C / USB4 PHY in host mode.
+void bring_up_companion_atcphy(abi::IoRing& ring, const abi::PlatformDevInfo& dwc3_info) {
+    uint32_t dwc3_idx = abi::kDtNotPlatform;
+    usr::for_each_platform_dev(ring, [&](uint32_t idx, const abi::PlatformDevInfo& dev) {
+        if (dev.mmio_phys == dwc3_info.mmio_phys && dev.mmio_va == dwc3_info.mmio_va) {
+            dwc3_idx = idx;
+            return false;
+        }
+        return true;
+    }, abi::kPlatformAppleDwc3);
+
+    uint32_t target_phy_idx = abi::kDtNotPlatform;
+    if (dwc3_idx != abi::kDtNotPlatform) {
+        abi::DtPhandleTarget target{};
+        usr::Vec<uint32_t> cells;
+        if (usr::dt_phandle(ring, dwc3_idx, "phys", "#phy-cells", 0u, target, cells) >= 0 &&
+            target.kind == abi::kPlatformAppleAtcPhy && target.dev_index != abi::kDtNotPlatform) {
+            target_phy_idx = target.dev_index;
+        }
+    }
+
+    abi::PlatformDevInfo phy_dev{};
+    bool found = false;
+    uint64_t best_dist = ~0ULL;
+
+    usr::for_each_platform_dev(ring, [&](uint32_t idx, const abi::PlatformDevInfo& dev) {
+        if (!dev.mmio_va || dev.mmio_size < kAtcContigMinSize) return true;
+        if (target_phy_idx != abi::kDtNotPlatform) {
+            if (idx == target_phy_idx) {
+                phy_dev = dev;
+                found = true;
+                return false;
+            }
+            return true;
+        }
+        const uint64_t d = addr_dist(dev.mmio_phys, dwc3_info.mmio_phys);
+        if (!found || d < best_dist) {
+            best_dist = d;
+            phy_dev = dev;
+            found = true;
+        }
+        return true;
+    }, abi::kPlatformAppleAtcPhy);
+
+    if (!found) return;
+
+    AtcPhyGen gen = atcphy_gen_from_compat(phy_dev.compat);
+    if (gen == AtcPhyGen::kUnknown) gen = AtcPhyGen::kM1;
+
+    AtcPhyMmioOps delay_ops{};
+    delay_ops.ctx = &ring;
+    delay_ops.delay_us = atcphy_delay_us;
+
+    AtcPhy phy{};
+    if (!phy.init_contiguous(static_cast<uintptr_t>(phy_dev.mmio_va), phy_dev.mmio_size, gen, &delay_ops)) return;
+    if (phy.bring_up_host(AtcLanePolarity::kNormal)) {
+        usr::KlogLine(ring).s("usb dwc3: Apple ATC PHY (").s(atcphy_gen_name(gen))
+                           .s(") USB2+USB3 host mode ready");
+    }
+}
+
 } // namespace
 
 UsbHcd* probe_dwc3_mmio(abi::IoRing& ring, const abi::PlatformDevInfo& info) {
     if (info.kind != abi::kPlatformAppleDwc3 || !info.mmio_va || info.mmio_size < 0xC700u) return nullptr;
+
+    // 0. Bring up any companion Apple Type-C / USB4 PHY in host mode before touching DWC3 registers.
+    bring_up_companion_atcphy(ring, info);
+
     const uintptr_t base = static_cast<uintptr_t>(info.mmio_va);
 
     const uint32_t snpsid = dwc3_r32(base, kRegGsnpsid);

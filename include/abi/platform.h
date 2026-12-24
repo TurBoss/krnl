@@ -92,8 +92,14 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformAppleAdmac = 84,   // Apple Silicon Audio DMA controller (apple,t8103-admac / apple,admac)
     kPlatformAppleDcp = 85,     // Apple Silicon Display Coprocessor (apple,dcp)
     kPlatformAppleAgx = 86,     // Apple Silicon AGX G13/G14 GPU (apple,agx-*)
-    kPlatformAppleDart = 87,    // Apple Silicon DART IOMMU (apple,t8103-dart / t6000-dart / t8110-dart)
+    kPlatformAppleDart = 87,    // Apple Silicon DART IOMMU (apple,t8103-dart .. t8142-dart)
     kPlatformApplePmgr = 88,    // Apple Silicon PMGR power-domain controller (apple,pmgr)
+    kPlatformAppleDockChannel = 89, // Apple Silicon DockChannel byte FIFO (M2/M3/M4/M5 HID/MTP)
+    kPlatformAppleCpufreq = 90, // Apple Silicon cluster CPU DVFS controller (apple,cluster-cpufreq)
+    kPlatformAppleAop = 91,     // Apple Silicon Always-On Processor (apple,aop: ALS/sensors/audio)
+    kPlatformApplePmp = 92,     // Apple Silicon Power Management Processor (apple,pmp: M3/M4/M5 telemetry)
+    kPlatformAppleAtcPhy = 93,  // Apple Silicon Type-C / USB4 PHY (apple,*-atcphy)
+    kPlatformAppleDcpExt = 94,  // Apple Silicon external Display Coprocessor (apple,dcpext)
 };
 
 struct PlatformDevInfo {

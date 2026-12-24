@@ -1,4 +1,4 @@
-// Apple Silicon (M1/M2 family) PMGR, Watchdog Timer, and FDT platform discovery
+// Apple Silicon (M1-M5 family) PMGR, Watchdog Timer, and FDT platform discovery
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -91,6 +91,72 @@ inline void wdt_trigger_reset(uintptr_t wdt_base) {
     }
 }
 
+enum class SocGen : uint8_t {
+    kUnknown = 0,
+    kM1      = 1, // t8103, t6000, t6001, t6002
+    kM2      = 2, // t8112, t6020, t6021, t6022
+    kM3      = 3, // t8122, t6030, t6031, t6034
+    kM4      = 4, // t8132, t6040, t6041
+    kM5      = 5, // t8142, t6050, t6051
+};
+
+inline bool str_contains(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !*needle) return false;
+    for (const char* p = haystack; *p != '\0'; ++p) {
+        const char* h = p;
+        const char* n = needle;
+        while (*h && *n && *h == *n) {
+            ++h;
+            ++n;
+        }
+        if (*n == '\0') return true;
+    }
+    return false;
+}
+
+inline bool str_ends_with(const char* s, const char* suffix) {
+    if (!s || !suffix) return false;
+    size_t slen = 0, suflen = 0;
+    while (s[slen] != '\0') ++slen;
+    while (suffix[suflen] != '\0') ++suflen;
+    if (suflen > slen) return false;
+    for (size_t i = 0; i < suflen; ++i) {
+        if (s[slen - suflen + i] != suffix[i]) return false;
+    }
+    return true;
+}
+
+inline SocGen classify_soc_gen(const char* compat) {
+    if (!compat || !*compat) return SocGen::kUnknown;
+    if (str_contains(compat, "t8103") || str_contains(compat, "t6000") ||
+        str_contains(compat, "t6001") || str_contains(compat, "t6002")) {
+        return SocGen::kM1;
+    }
+    if (str_contains(compat, "t8112") || str_contains(compat, "t6020") ||
+        str_contains(compat, "t6021") || str_contains(compat, "t6022")) {
+        return SocGen::kM2;
+    }
+    if (str_contains(compat, "t8122") || str_contains(compat, "t6030") ||
+        str_contains(compat, "t6031") || str_contains(compat, "t6034")) {
+        return SocGen::kM3;
+    }
+    if (str_contains(compat, "t8132") || str_contains(compat, "t6040") ||
+        str_contains(compat, "t6041")) {
+        return SocGen::kM4;
+    }
+    if (str_contains(compat, "t8142") || str_contains(compat, "t6050") ||
+        str_contains(compat, "t6051")) {
+        return SocGen::kM5;
+    }
+    return SocGen::kUnknown;
+}
+
+inline bool is_apple_aic(hal::fdt::IntcKind kind) {
+    return kind == hal::fdt::IntcKind::kAppleAic ||
+           kind == hal::fdt::IntcKind::kAppleAic2 ||
+           kind == hal::fdt::IntcKind::kAppleAic3;
+}
+
 inline constexpr size_t kMaxDevices   = 64;
 inline constexpr size_t kMaxDarts     = 16;
 inline constexpr size_t kMaxPmgrs     = 8;
@@ -102,19 +168,23 @@ struct MmioRange {
 };
 
 struct DiscoveredDart {
-    uint64_t            phys = 0;
-    uint64_t            size = 0;
+    uint64_t             phys = 0;
+    uint64_t             size = 0;
     hal::apple::DartType type = hal::apple::DartType::kT8020;
 };
 
 struct PlatformInfo {
     char                        soc_name[32]{};
+    SocGen                      soc_gen = SocGen::kUnknown;
     hal::fdt::DiscoveredIntc    intc{};
     hal::fdt::DiscoveredUart    uart{};
     hal::fdt::DiscoveredEcam    pcie{};
+    char                        pcie_compat[32]{};
     MmioRange                   pcie_rc{};
     MmioRange                   pcie_ports[kMaxPciePorts]{};
+    MmioRange                   pcie_phys[kMaxPciePorts]{};
     size_t                      pcie_port_count = 0;
+    size_t                      pcie_phy_count = 0;
     uint64_t                    wdt_phys = 0;
     uint64_t                    wdt_size = 0;
     MmioRange                   pmgrs[kMaxPmgrs]{};
@@ -137,25 +207,59 @@ inline void copy_soc_name(char dst[32], const char* src) {
 }
 
 inline bool is_apple_wdt(const hal::fdt::Node& n) {
-    return n.has_compatible("apple,wdt") || n.has_compatible("apple,t8103-wdt") ||
-           n.has_compatible("apple,t6000-wdt") || n.has_compatible("apple,t8112-wdt") ||
-           n.has_compatible("apple,t6020-wdt");
+    bool matched = false;
+    n.for_each_compatible([&](const char* c) {
+        if (matched) return;
+        if (hal::fdt::detail::str_eq(c, "apple,wdt") ||
+            (hal::fdt::detail::str_starts_with(c, "apple,t") && str_ends_with(c, "-wdt"))) {
+            matched = true;
+        }
+    });
+    return matched;
+}
+
+inline bool is_apple_pmgr(const hal::fdt::Node& n) {
+    bool matched = false;
+    n.for_each_compatible([&](const char* c) {
+        if (matched) return;
+        if (hal::fdt::detail::str_eq(c, "apple,pmgr") ||
+            (hal::fdt::detail::str_starts_with(c, "apple,t") && str_ends_with(c, "-pmgr"))) {
+            matched = true;
+        }
+    });
+    return matched;
+}
+
+inline const char* match_apple_pcie_compat(const hal::fdt::Node& n) {
+    const char* hit = nullptr;
+    n.for_each_compatible([&](const char* c) {
+        if (hit) return;
+        if (hal::fdt::detail::str_eq(c, "apple,pcie") ||
+            (hal::fdt::detail::str_starts_with(c, "apple,t") && str_ends_with(c, "-pcie"))) {
+            hit = c;
+        }
+    });
+    return hit;
+}
+
+inline bool parse_indexed_reg_name(const char* name, const char* prefix, size_t& out_idx) {
+    if (!hal::fdt::detail::str_starts_with(name, prefix)) return false;
+    size_t plen = 0;
+    while (prefix[plen] != '\0') ++plen;
+    const char* num = name + plen;
+    if (num[0] < '0' || num[0] > '9' || num[1] != '\0') return false;
+    out_idx = static_cast<size_t>(num[0] - '0');
+    return true;
 }
 
 inline bool classify_dart(const hal::fdt::Node& n, hal::apple::DartType& out_type) {
-    if (n.has_compatible("apple,t8110-dart")) {
-        out_type = hal::apple::DartType::kT8110;
-        return true;
-    }
-    if (n.has_compatible("apple,t6000-dart")) {
-        out_type = hal::apple::DartType::kT6000;
-        return true;
-    }
-    if (n.has_compatible("apple,t8103-dart") || n.has_compatible("apple,t8020-dart")) {
-        out_type = hal::apple::DartType::kT8020;
-        return true;
-    }
-    return false;
+    bool matched = false;
+    n.for_each_compatible([&](const char* c) {
+        if (!matched && hal::apple::dart_type_from_compat(c, out_type)) {
+            matched = true;
+        }
+    });
+    return matched;
 }
 
 inline void discover_platform(const hal::fdt::FdtView& fdt, PlatformInfo& out) {
@@ -169,17 +273,26 @@ inline void discover_platform(const hal::fdt::FdtView& fdt, PlatformInfo& out) {
     fdt.walk([&](const hal::fdt::Node& n) {
         if (!n.is_okay()) return;
 
-        // Identify SoC from root node compatible list (e.g., "apple,t8103", "apple,t6000", "apple,t8112").
+        // Identify SoC and generation from root node compatible list (e.g., "apple,t8122", "apple,t8132", "apple,t8142").
         if (n.depth == 0u && out.soc_name[0] == '\0') {
             n.for_each_compatible([&](const char* c) {
-                if (out.soc_name[0] != '\0') return;
-                if (hal::fdt::detail::str_starts_with(c, "apple,t")) {
+                if (out.soc_gen == SocGen::kUnknown) {
+                    const SocGen g = classify_soc_gen(c);
+                    if (g != SocGen::kUnknown) {
+                        out.soc_gen = g;
+                        if (out.soc_name[0] == '\0') copy_soc_name(out.soc_name, c);
+                    }
+                }
+                if (out.soc_name[0] == '\0' && hal::fdt::detail::str_starts_with(c, "apple,t")) {
                     copy_soc_name(out.soc_name, c);
                 }
             });
             if (out.soc_name[0] == '\0') {
                 const char* first = n.first_compatible();
                 copy_soc_name(out.soc_name, first ? first : "apple-silicon");
+            }
+            if (out.soc_gen == SocGen::kUnknown) {
+                out.soc_gen = classify_soc_gen(out.soc_name);
             }
         }
 
@@ -193,14 +306,14 @@ inline void discover_platform(const hal::fdt::FdtView& fdt, PlatformInfo& out) {
         }
 
         // Apple PMGR controllers
-        if (n.has_compatible("apple,pmgr") && out.pmgr_count < kMaxPmgrs) {
+        if (is_apple_pmgr(n) && out.pmgr_count < kMaxPmgrs) {
             uint64_t addr = 0, size = 0;
             if (n.get_reg_phys(0, addr, size) && addr != 0u) {
                 out.pmgrs[out.pmgr_count++] = {addr, size ? size : 0x4000u};
             }
         }
 
-        // Apple DART IOMMUs
+        // Apple DART IOMMUs (t8020/t8103, t6000, t8110, t8122, t8132, t8142)
         hal::apple::DartType dtype = hal::apple::DartType::kT8020;
         if (classify_dart(n, dtype) && out.dart_count < kMaxDarts) {
             uint64_t addr = 0, size = 0;
@@ -209,16 +322,53 @@ inline void discover_platform(const hal::fdt::FdtView& fdt, PlatformInfo& out) {
             }
         }
 
-        // Apple PCIe RC global & per-port register windows (reg[0]=ECAM, reg[1]=RC, reg[2..]=ports).
-        if (n.has_compatible("apple,pcie") && out.pcie_rc.phys == 0u) {
-            uint64_t addr = 0, size = 0;
-            if (n.get_reg_phys(1, addr, size) && addr != 0u) {
-                out.pcie_rc = {addr, size ? size : 0x4000u};
+        // Apple PCIe RC global, per-port, and decoupled per-port `phy%d` register windows.
+        const char* pcie_compat = match_apple_pcie_compat(n);
+        if (pcie_compat && out.pcie_rc.phys == 0u) {
+            copy_soc_name(out.pcie_compat, pcie_compat);
+            uint32_t names_len = 0;
+            const uint8_t* names_raw = n.prop("reg-names", &names_len);
+            bool used_reg_names = false;
+            if (names_raw && names_len > 0u) {
+                const char* names = reinterpret_cast<const char*>(names_raw);
+                uint32_t pos = 0;
+                size_t reg_idx = 0;
+                while (pos < names_len) {
+                    const char* s = names + pos;
+                    uint32_t slen = 0;
+                    while (pos + slen < names_len && s[slen] != '\0') ++slen;
+                    if (slen > 0u && pos + slen < names_len) {
+                        uint64_t addr = 0, size = 0;
+                        if (n.get_reg_phys(reg_idx, addr, size) && addr != 0u) {
+                            size_t pidx = 0;
+                            if (hal::fdt::detail::str_eq(s, "rc")) {
+                                out.pcie_rc = {addr, size ? size : 0x4000u};
+                                used_reg_names = true;
+                            } else if (parse_indexed_reg_name(s, "port", pidx) && pidx < kMaxPciePorts) {
+                                out.pcie_ports[pidx] = {addr, size ? size : 0x4000u};
+                                if (pidx + 1u > out.pcie_port_count) out.pcie_port_count = pidx + 1u;
+                                used_reg_names = true;
+                            } else if (parse_indexed_reg_name(s, "phy", pidx) && pidx < kMaxPciePorts) {
+                                out.pcie_phys[pidx] = {addr, size ? size : 0x4000u};
+                                ++out.pcie_phy_count;
+                                used_reg_names = true;
+                            }
+                        }
+                        ++reg_idx;
+                    }
+                    pos += slen + 1u;
+                }
             }
-            const size_t nregs = n.reg_count();
-            for (size_t i = 2; i < nregs && out.pcie_port_count < kMaxPciePorts; ++i) {
-                if (n.get_reg_phys(i, addr, size) && addr != 0u) {
-                    out.pcie_ports[out.pcie_port_count++] = {addr, size ? size : 0x4000u};
+            if (!used_reg_names) {
+                uint64_t addr = 0, size = 0;
+                if (n.get_reg_phys(1, addr, size) && addr != 0u) {
+                    out.pcie_rc = {addr, size ? size : 0x4000u};
+                }
+                const size_t nregs = n.reg_count();
+                for (size_t i = 2; i < nregs && out.pcie_port_count < kMaxPciePorts; ++i) {
+                    if (n.get_reg_phys(i, addr, size) && addr != 0u) {
+                        out.pcie_ports[out.pcie_port_count++] = {addr, size ? size : 0x4000u};
+                    }
                 }
             }
         }

@@ -13,7 +13,7 @@ namespace apple {
 
 enum class SartVersion : uint8_t {
     kV2 = 2, // apple,t6000-sart (36-bit PA, 24-bit page count in CONFIG[23:0])
-    kV3 = 3, // apple,t8112-sart / apple,t6020-sart (42-bit PA, separate SIZE register)
+    kV3 = 3, // apple,t8112/t6020/t8122/t8132/t8142-sart (42-bit PA, separate SIZE register)
 };
 
 inline SartVersion sart_version_from_compat(const char* compat) {
@@ -25,7 +25,11 @@ inline SartVersion sart_version_from_compat(const char* compat) {
         }
         return *a == *b;
     };
-    if (eq(compat, "apple,t8112-sart") || eq(compat, "apple,t6020-sart")) return SartVersion::kV3;
+    if (eq(compat, "apple,t8112-sart") || eq(compat, "apple,t6020-sart") ||
+        eq(compat, "apple,t8122-sart") || eq(compat, "apple,t8132-sart") ||
+        eq(compat, "apple,t8142-sart")) {
+        return SartVersion::kV3;
+    }
     return SartVersion::kV2;
 }
 

@@ -84,18 +84,56 @@ constexpr uint32_t kCstsShutdown     = 3u << 2;
 constexpr uint32_t kCstsShutdownDone = 2u << 2;
 
 // Apple ANS2 hardware register extensions.
-constexpr uintptr_t kRegMaxPendCmdsCtrl  = 0x1210u;
+constexpr uintptr_t kRegT8132IoqCmds     = 0x1200u; // M4/M5 I/O SQ DMA base address (64-bit)
+constexpr uintptr_t kRegT8132IoqCqes     = 0x1208u; // M4/M5 I/O CQ DMA base address (64-bit)
+constexpr uintptr_t kRegT8132IoqSize     = 0x1210u; // M4/M5 I/O queue size (0-based qsize)
+constexpr uintptr_t kRegMaxPendCmdsCtrl  = 0x1210u; // M1-M3 max pending commands control
 constexpr uintptr_t kRegBootStatus       = 0x1300u;
 constexpr uint32_t  kBootStatusOk        = 0xDE71CE55u;
 constexpr uintptr_t kRegLinearSqCtrl     = 0x24908u;
 constexpr uint32_t  kLinearSqEn          = 1u;
 constexpr uintptr_t kRegLinearAsqDb      = 0x2490Cu;
 constexpr uintptr_t kRegLinearIosqDb     = 0x24910u;
-constexpr uintptr_t kRegNvmmuNum         = 0x28100u;
-constexpr uintptr_t kRegNvmmuAsqTcbBase  = 0x28108u;
-constexpr uintptr_t kRegNvmmuIosqTcbBase = 0x28110u;
-constexpr uintptr_t kRegNvmmuTcbInval    = 0x28118u;
-constexpr uintptr_t kRegNvmmuTcbStat     = 0x28120u;
+
+// Apple ANS2 NVMMU register offsets (relative to nvme+0x28100 on M1-M3, or separate DT reg on M4/M5).
+constexpr uintptr_t kNvmmuUnifiedOff     = 0x28100u;
+constexpr uintptr_t kNvmmuNum            = 0x00u;
+constexpr uintptr_t kNvmmuAsqTcbBase     = 0x08u;
+constexpr uintptr_t kNvmmuIosqTcbBase    = 0x10u;
+constexpr uintptr_t kNvmmuTcbInval       = 0x18u;
+constexpr uintptr_t kNvmmuTcbStat        = 0x20u;
+constexpr uintptr_t kNvmmuRegSpan        = 0x28u;
+
+struct AnsHwProfile {
+    const char* compat;
+    bool        separate_nvmmu;
+    bool        needs_ioq_register;
+};
+
+constexpr AnsHwProfile kAnsProfiles[] = {
+    {"apple,t8142-nvme-ans2", true,  true},  // M5
+    {"apple,t8132-nvme-ans2", true,  true},  // M4
+    {"apple,t8122-nvme-ans2", false, false}, // M3
+    {"apple,nvme-ans2",       false, false}, // M1/M2
+};
+
+inline bool ans_str_eq(const char* a, const char* b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (*a != *b) return false;
+        ++a, ++b;
+    }
+    return *a == *b;
+}
+
+inline AnsHwProfile select_ans_profile(const char* compat) {
+    if (compat && compat[0] != '\0') {
+        for (const AnsHwProfile& p : kAnsProfiles) {
+            if (ans_str_eq(compat, p.compat)) return p;
+        }
+    }
+    return kAnsProfiles[sizeof(kAnsProfiles) / sizeof(kAnsProfiles[0]) - 1u];
+}
 
 struct AnsQueue {
     uintptr_t sq_va = 0u, cq_va = 0u, tcb_va = 0u;
@@ -110,6 +148,8 @@ struct AnsQueue {
 struct AnsDev {
     BlkDev        base;
     uintptr_t     mmio = 0u;
+    uintptr_t     nvmmu_mmio = 0u;
+    AnsHwProfile  hw = kAnsProfiles[sizeof(kAnsProfiles) / sizeof(kAnsProfiles[0]) - 1u];
     uint32_t      dstrd_bytes = 4u;
     uint32_t      page_shift = 12u;
     uint32_t      page_size = 4096u;
@@ -167,6 +207,91 @@ bool find_phandle_dev(abi::IoRing& ring, uint32_t dev_idx, const char* prop, con
     if (target.dev_index == abi::kDtNotPlatform) return false;
     if (expected_kind != 0u && target.kind != expected_kind) return false;
     return map_platform_index(ring, target.dev_index, expected_kind, out);
+}
+
+bool find_reg_name_index(const uint8_t* data, size_t len, const char* target, uint32_t& out_idx) {
+    uint32_t idx = 0u;
+    size_t pos = 0u;
+    while (pos < len) {
+        const size_t start = pos;
+        while (pos < len && data[pos] != 0u) ++pos;
+        const size_t slen = pos - start;
+        const size_t tlen = usr::cstr_len(target);
+        if (slen == tlen && __builtin_memcmp(data + start, target, tlen) == 0) {
+            out_idx = idx;
+            return true;
+        }
+        ++pos;
+        ++idx;
+    }
+    return false;
+}
+
+bool read_dt_reg_entry(const uint8_t* data, size_t len, uint32_t idx, uint64_t& out_addr, uint64_t& out_size) {
+    // Apple Silicon DT nodes use 64-bit address/size cells (16 bytes per entry); fall back to 32-bit cells if compact.
+    if (static_cast<size_t>(idx + 1u) * 16u <= len) {
+        const size_t off = static_cast<size_t>(idx) * 16u;
+        out_addr = abi::rd_be64(data + off);
+        out_size = abi::rd_be64(data + off + 8u);
+        return out_addr != 0u;
+    }
+    if (static_cast<size_t>(idx + 1u) * 8u <= len) {
+        const size_t off = static_cast<size_t>(idx) * 8u;
+        out_addr = abi::rd_be32(data + off);
+        out_size = abi::rd_be32(data + off + 4u);
+        return out_addr != 0u;
+    }
+    return false;
+}
+
+uintptr_t resolve_nvmmu_mmio(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t dev_idx,
+                             const AnsHwProfile& hw) {
+    const uintptr_t unified = static_cast<uintptr_t>(info.mmio_va) + kNvmmuUnifiedOff;
+    if (!hw.separate_nvmmu) return unified;
+
+    // 1. Check DT "reg" / "reg-names" for a separate "nvmmu" MMIO region.
+    usr::Vec<uint8_t> reg_prop, names_prop;
+    if (usr::dt_prop(ring, dev_idx, "reg", reg_prop) >= 16) {
+        uint32_t nvmmu_idx = 0u;
+        bool have_idx = false;
+        if (usr::dt_prop(ring, dev_idx, "reg-names", names_prop) > 0) {
+            have_idx = find_reg_name_index(names_prop.data(), names_prop.size(), "nvmmu", nvmmu_idx);
+        }
+        if (!have_idx) {
+            // Standard M4/M5 ANS2 reg ordering: (nvme, ans, nvmmu) or (nvme, nvmmu).
+            nvmmu_idx = (reg_prop.size() >= 48u) ? 2u : 1u;
+            have_idx = (reg_prop.size() >= 32u);
+        }
+        uint64_t nvmmu_phys = 0u, nvmmu_size = 0u;
+        if (have_idx && read_dt_reg_entry(reg_prop.data(), reg_prop.size(), nvmmu_idx, nvmmu_phys, nvmmu_size)) {
+            if (nvmmu_size < kNvmmuRegSpan) nvmmu_size = kNvmmuRegSpan;
+            // Sub-window inside the already-mapped primary MMIO range.
+            if (info.mmio_phys != 0u && nvmmu_phys >= info.mmio_phys &&
+                nvmmu_phys - info.mmio_phys + kNvmmuRegSpan <= info.mmio_size) {
+                return static_cast<uintptr_t>(info.mmio_va) + static_cast<uintptr_t>(nvmmu_phys - info.mmio_phys);
+            }
+            // Separate boot-discovered platform mapping covering nvmmu_phys.
+            uintptr_t found_va = 0u;
+            usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& p) {
+                if (p.mmio_va != 0u && p.mmio_phys != 0u && nvmmu_phys >= p.mmio_phys &&
+                    nvmmu_phys - p.mmio_phys + kNvmmuRegSpan <= p.mmio_size) {
+                    found_va = static_cast<uintptr_t>(p.mmio_va) + static_cast<uintptr_t>(nvmmu_phys - p.mmio_phys);
+                    return false;
+                }
+                return true;
+            });
+            if (found_va != 0u) return found_va;
+        }
+    }
+
+    // 2. Optional phandle reference ("apple,nvmmu").
+    abi::PlatformDevInfo nvmmu_dev{};
+    if (find_phandle_dev(ring, dev_idx, "apple,nvmmu", nullptr, 0u, nvmmu_dev)) {
+        return static_cast<uintptr_t>(nvmmu_dev.mmio_va);
+    }
+
+    usr::KlogLine(ring).s("apple-ans: separate NVMMU region not mapped, falling back to unified +0x28100");
+    return unified;
 }
 
 // RTKit buffer allocation callback backed by kernel DMA pages registered in SART.
@@ -267,9 +392,9 @@ bool ans_reap(AnsDev* d, abi::IoRing& ring, AnsQueue& q) {
             --q.pending;
             if (((st >> 1) & 0x7FFu) != 0u) q.failed = true;
             // Invalidate the NVMMU TCB slot and read TCB status to synchronize.
-            ans_w32(d->mmio, kRegNvmmuTcbInval, cid);
+            ans_w32(d->nvmmu_mmio, kNvmmuTcbInval, cid);
             blk_mb();
-            (void)ans_r32(d->mmio, kRegNvmmuTcbStat);
+            (void)ans_r32(d->nvmmu_mmio, kNvmmuTcbStat);
             clear_tcb(q.tcb_va, cid);
         } else {
             usr::KlogLine(ring).s("apple-ans: unexpected completion cid ").u(cid);
@@ -341,10 +466,18 @@ bool ans_start(AnsDev* d, abi::IoRing& ring) {
     ans_w32(d->mmio, kRegAqa, ((kQDepth - 1u) << 16) | (kQDepth - 1u));
     ans_w64(d->mmio, kRegAsq, d->admin.sq_pa);
     ans_w64(d->mmio, kRegAcq, d->admin.cq_pa);
-    ans_w32(d->mmio, kRegNvmmuNum, kQDepth - 1u);
-    ans_w64(d->mmio, kRegNvmmuAsqTcbBase, d->admin.tcb_pa);
-    ans_w64(d->mmio, kRegNvmmuIosqTcbBase, d->io.tcb_pa);
-    ans_w32(d->mmio, kRegMaxPendCmdsCtrl, (kQDepth << 16) | kQDepth);
+    ans_w32(d->nvmmu_mmio, kNvmmuNum, kQDepth - 1u);
+    ans_w64(d->nvmmu_mmio, kNvmmuAsqTcbBase, d->admin.tcb_pa);
+    ans_w64(d->nvmmu_mmio, kNvmmuIosqTcbBase, d->io.tcb_pa);
+    if (d->hw.needs_ioq_register) {
+        // M4/M5 (t8132/t8142) register I/O queue bases and 0-based depth explicitly via MMIO
+        // instead of the legacy M1-M3 MAX_PEND_CMDS_CTRL register.
+        ans_w64(d->mmio, kRegT8132IoqCmds, d->io.sq_pa);
+        ans_w64(d->mmio, kRegT8132IoqCqes, d->io.cq_pa);
+        ans_w32(d->mmio, kRegT8132IoqSize, kQDepth - 1u);
+    } else {
+        ans_w32(d->mmio, kRegMaxPendCmdsCtrl, (kQDepth << 16) | kQDepth);
+    }
     ans_w32(d->mmio, kRegLinearSqCtrl, kLinearSqEn);
 
     const uint32_t mps = d->page_shift - 12u;
@@ -624,6 +757,8 @@ BlkDev* probe_apple_ans(abi::IoRing& ring, const abi::PlatformDevInfo& info, uin
     if (!dev) return nullptr;
     AnsDev& d = *dev;
     d.mmio = static_cast<uintptr_t>(info.mmio_va);
+    d.hw = select_ans_profile(info.compat);
+    d.nvmmu_mmio = resolve_nvmmu_mmio(ring, info, dev_idx, d.hw);
     d.alloc_ring = &ring;
 
     // 1. Discover and initialize SART (DT phandle "apple,sart", fallback to platform lookup).
@@ -764,7 +899,7 @@ BlkDev* probe_apple_ans(abi::IoRing& ring, const abi::PlatformDevInfo& info, uin
     if (has_dsm) d.base.discard = ans_discard;
     d.base.release = ans_release;
 
-    usr::KlogLine(ring).s("apple-ans: online, sector=").u(d.base.sector_size)
+    usr::KlogLine(ring).s("apple-ans: online (").s(d.hw.compat).s("), sector=").u(d.base.sector_size)
         .s("B, page=").u(d.page_size).s("B");
     return &d.base;
 }

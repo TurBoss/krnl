@@ -1,4 +1,4 @@
-// Apple Silicon Display Coprocessor (DCP) RTKit, AFK/EPIC, and IOMFB protocol definitions
+// Apple Silicon Display Coprocessor (DCP / DCPext) RTKit, AFK/EPIC, DP-AV, and IOMFB definitions
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -18,13 +18,14 @@
 
 namespace fb::apple_dcp {
 
-// Self-contained Apple Silicon Coprocessor (ASC v4) mailbox & RTKit wire helpers.
-// Shares canonical ASC v4 MMIO register offsets so DCP stays independent of external headers.
+// Self-contained Apple Silicon Coprocessor (ASC v4 / M3 v2) mailbox & RTKit wire helpers.
+// Shares canonical ASC v4 & M3 compact mailbox MMIO register offsets so DCP stays self-contained.
 namespace rtkit {
 
 constexpr uint32_t kRegCpuControl = 0x0044u; // ASC CPU control (bit 4: start coprocessor)
 constexpr uint32_t kCpuCtrlStart  = 1u << 4;
 
+// ASC v4 mailbox register offsets (M1/M2: apple,asc-mailbox-v4)
 constexpr uint32_t kRegA2iControl = 0x0110u; // AP -> IOP FIFO control/status
 constexpr uint32_t kRegI2aControl = 0x0114u; // IOP -> AP FIFO control/status
 constexpr uint32_t kCtrlFull      = 1u << 16;
@@ -36,6 +37,40 @@ constexpr uint32_t kRegI2aRecv0   = 0x0830u; // IOP -> AP message word 0 (64-bit
 constexpr uint32_t kRegI2aRecv1   = 0x0838u; // IOP -> AP message word 1 (64-bit, pops FIFO)
 constexpr uint32_t kMinMmioBytes  = 0x0840u;
 
+// M3+ compact mailbox register offsets (M3/M4/M5: apple,m3-mailbox-v2)
+constexpr uint32_t kRegM3A2iControl = 0x0050u; // M3+ compact AP -> IOP FIFO control/status
+constexpr uint32_t kRegM3I2aControl = 0x0054u; // M3+ compact IOP -> AP FIFO control/status
+constexpr uint32_t kRegM3A2iSend0   = 0x0060u; // M3+ compact AP -> IOP message word 0 (64-bit)
+constexpr uint32_t kRegM3A2iSend1   = 0x0068u; // M3+ compact AP -> IOP message word 1 (64-bit, commits send)
+constexpr uint32_t kRegM3I2aRecv0   = 0x0070u; // M3+ compact IOP -> AP message word 0 (64-bit)
+constexpr uint32_t kRegM3I2aRecv1   = 0x0078u; // M3+ compact IOP -> AP message word 1 (64-bit, pops FIFO)
+constexpr uint32_t kM3MinMmioBytes  = 0x0080u;
+
+enum class MboxKind : uint8_t {
+    kAscV4 = 0, // apple,asc-mailbox-v4 (M1/M2)
+    kM3V2  = 1, // apple,m3-mailbox-v2 (M3/M4/M5 compact)
+};
+
+constexpr uint32_t min_mmio_bytes(MboxKind kind) {
+    return kind == MboxKind::kM3V2 ? kM3MinMmioBytes : kMinMmioBytes;
+}
+
+constexpr const char* mbox_kind_name(MboxKind kind) {
+    return kind == MboxKind::kM3V2 ? "m3-v2" : "asc-v4";
+}
+
+inline bool str_eq(const char* a, const char* b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (*a++ != *b++) return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+inline MboxKind mbox_kind_from_compat(const char* compat) {
+    return str_eq(compat, "apple,m3-mailbox-v2") ? MboxKind::kM3V2 : MboxKind::kAscV4;
+}
+
 // Standard RTKit system endpoints
 constexpr uint8_t kEpMgmt      = 0x00u;
 constexpr uint8_t kEpCrashlog  = 0x01u;
@@ -44,11 +79,12 @@ constexpr uint8_t kEpDebug     = 0x03u;
 constexpr uint8_t kEpIoreport  = 0x04u;
 constexpr uint8_t kEpOslog     = 0x08u;
 
-// DCP application endpoints (AFK/EPIC channels)
+// DCP / DCPext application endpoints (AFK/EPIC channels)
 constexpr uint8_t kEpSystem    = 0x20u;
 constexpr uint8_t kEpTest      = 0x21u;
 constexpr uint8_t kEpDcpExpert = 0x22u;
 constexpr uint8_t kEpDisp0     = 0x23u;
+constexpr uint8_t kEpDispExt   = 0x23u; // DCPext primary external display pipe endpoint
 constexpr uint8_t kEpDptxPhy0  = 0x24u;
 constexpr uint8_t kEpDptxPhy1  = 0x25u;
 constexpr uint8_t kEpDptxPhy2  = 0x26u;
@@ -56,6 +92,8 @@ constexpr uint8_t kEpDptxPhy3  = 0x27u;
 constexpr uint8_t kEpDptxPhy4  = 0x28u;
 constexpr uint8_t kEpDptxFirst = kEpDptxPhy0;
 constexpr uint8_t kEpDptxLast  = kEpDptxPhy4;
+constexpr uint8_t kEpDpAv      = 0x29u; // DCPext DP-AV hotplug / EDID / link control endpoint
+constexpr uint8_t kEpDpAvAudio = 0x2Au; // DCPext DP-AV audio stream endpoint
 
 // RTKit management message types (msg0 bits [59:52])
 constexpr uint8_t kMgmtHello          = 0x01u;
@@ -132,31 +170,49 @@ inline void mmio_le_w64(uintptr_t addr, uint64_t val) {
 #endif
 }
 
-// Lightweight ASC v4 MMIO mailbox channel
+// Lightweight ASC v4 / M3 v2 MMIO mailbox channel
 class AscMailbox {
 public:
-    void init(uintptr_t va, uint32_t size) {
-        _va = (size >= kMinMmioBytes) ? va : 0u;
+    void init(uintptr_t va, uint32_t size, MboxKind kind = MboxKind::kAscV4) {
+        _kind = kind;
+        const uint32_t need = min_mmio_bytes(kind);
+        _va = (size >= need) ? va : 0u;
         _size = size;
+        if (kind == MboxKind::kM3V2) {
+            _reg_a2i_ctrl  = kRegM3A2iControl;
+            _reg_i2a_ctrl  = kRegM3I2aControl;
+            _reg_a2i_send0 = kRegM3A2iSend0;
+            _reg_a2i_send1 = kRegM3A2iSend1;
+            _reg_i2a_recv0 = kRegM3I2aRecv0;
+            _reg_i2a_recv1 = kRegM3I2aRecv1;
+        } else {
+            _reg_a2i_ctrl  = kRegA2iControl;
+            _reg_i2a_ctrl  = kRegI2aControl;
+            _reg_a2i_send0 = kRegA2iSend0;
+            _reg_a2i_send1 = kRegA2iSend1;
+            _reg_i2a_recv0 = kRegI2aRecv0;
+            _reg_i2a_recv1 = kRegI2aRecv1;
+        }
     }
 
     bool valid() const { return _va != 0u; }
+    MboxKind kind() const { return _kind; }
 
     bool can_send() const {
         if (!_va) return false;
-        return (usr::mmio_le_r32(_va + kRegA2iControl) & kCtrlFull) == 0u;
+        return (usr::mmio_le_r32(_va + _reg_a2i_ctrl) & kCtrlFull) == 0u;
     }
 
     bool has_msg() const {
         if (!_va) return false;
-        return (usr::mmio_le_r32(_va + kRegI2aControl) & kCtrlEmpty) == 0u;
+        return (usr::mmio_le_r32(_va + _reg_i2a_ctrl) & kCtrlEmpty) == 0u;
     }
 
     bool send(uint8_t ep, uint64_t msg0) const {
         if (!can_send()) return false;
         usr::io_mb();
-        mmio_le_w64(_va + kRegA2iSend0, msg0);
-        mmio_le_w64(_va + kRegA2iSend1, static_cast<uint64_t>(ep));
+        mmio_le_w64(_va + _reg_a2i_send0, msg0);
+        mmio_le_w64(_va + _reg_a2i_send1, static_cast<uint64_t>(ep));
         usr::io_mb();
         return true;
     }
@@ -164,8 +220,8 @@ public:
     bool recv(uint8_t& ep, uint64_t& msg0) const {
         if (!has_msg()) return false;
         usr::io_mb();
-        msg0 = mmio_le_r64(_va + kRegI2aRecv0);
-        const uint64_t msg1 = mmio_le_r64(_va + kRegI2aRecv1);
+        msg0 = mmio_le_r64(_va + _reg_i2a_recv0);
+        const uint64_t msg1 = mmio_le_r64(_va + _reg_i2a_recv1);
         ep = static_cast<uint8_t>(msg1 & 0xFFu);
         usr::io_mb();
         return true;
@@ -188,6 +244,13 @@ public:
 private:
     uintptr_t _va = 0u;
     uint32_t _size = 0u;
+    MboxKind _kind = MboxKind::kAscV4;
+    uint32_t _reg_a2i_ctrl  = kRegA2iControl;
+    uint32_t _reg_i2a_ctrl  = kRegI2aControl;
+    uint32_t _reg_a2i_send0 = kRegA2iSend0;
+    uint32_t _reg_a2i_send1 = kRegA2iSend1;
+    uint32_t _reg_i2a_recv0 = kRegI2aRecv0;
+    uint32_t _reg_i2a_recv1 = kRegI2aRecv1;
 };
 #endif
 
@@ -461,7 +524,7 @@ constexpr PixelFormat format_from_abi(abi::Fmt2d fmt) {
     return PixelFormat::kXrgb8888;
 }
 
-// DCP IOMFB display service RPC opcodes (sent inside EPIC call payload)
+// DCP / DCPext IOMFB & DP-AV display service RPC opcodes (sent inside EPIC call payload)
 enum class RpcOp : uint32_t {
     kServiceOpen     = 0x0001u,
     kPowerSet        = 0x0010u,
@@ -473,6 +536,59 @@ enum class RpcOp : uint32_t {
     kSwapStart       = 0x0030u,
     kSwapSetLayer    = 0x0031u,
     kSwapEnd         = 0x0032u,
+    // DCPext DP-AV external connector / hotplug / EDID negotiation opcodes
+    kDpAvOpen        = 0x0040u,
+    kDpAvHotplugGet  = 0x0041u,
+    kDpAvEdidRead    = 0x0042u,
+    kDpAvLinkStatus  = 0x0043u,
+};
+
+// DCPext asynchronous EPIC notification opcodes (sent inside kEpicTypeNotify payloads)
+constexpr uint32_t kNotifyHotplug   = 0x0100u; // [0..3]=op [4..7]=connected [8..11]=kind [12..15]=lanes [16..19]=rate_khz
+constexpr uint32_t kNotifyEdidBlock = 0x0101u; // [0..3]=op [4..7]=block_idx [8..135]=128-byte EDID block
+constexpr uint32_t kNotifyModeEntry = 0x0102u; // [0..3]=op [4..7]=w [8..11]=h [12..15]=hz [16..19]=clk_khz [20..23]=flags
+
+enum class ConnectorKind : uint8_t {
+    kInternalEdp = 0, // Built-in eDP / MIPI panel (internal DCP)
+    kDisplayPort = 1, // External DisplayPort over USB-C / Type-C (DCPext)
+    kHdmi        = 2, // External HDMI output (DCPext)
+    kUsb4Tunnel  = 3, // External DisplayPort tunneled over USB4 / Thunderbolt (DCPext)
+};
+
+constexpr const char* connector_name(ConnectorKind kind) {
+    switch (kind) {
+    case ConnectorKind::kInternalEdp: return "edp-internal";
+    case ConnectorKind::kDisplayPort: return "dp-ext";
+    case ConnectorKind::kHdmi:        return "hdmi-ext";
+    case ConnectorKind::kUsb4Tunnel:  return "usb4-dp";
+    }
+    return "unknown";
+}
+
+enum class HotplugState : uint8_t {
+    kDisconnected = 0,
+    kConnected    = 1,
+    kUnknown      = 2,
+};
+
+constexpr const char* hotplug_name(HotplugState hpd) {
+    switch (hpd) {
+    case HotplugState::kDisconnected: return "disconnected";
+    case HotplugState::kConnected:    return "connected";
+    case HotplugState::kUnknown:      return "unknown";
+    }
+    return "unknown";
+}
+
+// External DisplayPort / HDMI / USB4 connector & link status (negotiated via dcp-dp-av / dispext)
+struct ExternalConnector {
+    ConnectorKind kind = ConnectorKind::kInternalEdp;
+    HotplugState  hotplug = HotplugState::kUnknown;
+    uint8_t       lane_count = 0u;
+    uint32_t      link_rate_khz = 0u;
+    uint32_t      hotplug_events = 0u;
+    bool          audio_ready = false;
+    bool          edid_valid = false;
 };
 
 struct Rect {
@@ -522,24 +638,33 @@ constexpr const char* state_name(SessionState st) {
     return "unknown";
 }
 
-// DCP AFK/EPIC session state machine (fully host-testable over in-memory TX/RX rings)
+// DCP / DCPext AFK/EPIC session state machine (fully host-testable over in-memory TX/RX rings)
 class DcpSession {
 public:
     static constexpr uint32_t kMaxModes = 16u;
     static constexpr uint32_t kMaxBrightness = 1000u;
+    static constexpr uint32_t kEdidBlockBytes = 128u;
+    static constexpr uint32_t kMaxEdidBlocks = 2u;
+    static constexpr uint32_t kMaxEdidBytes = kEdidBlockBytes * kMaxEdidBlocks;
 
-    void reset() {
+    void reset(bool is_external = false) {
         _state = SessionState::kDisconnected;
         _ep_bitmap = 0u;
         _rtkit_ver = 0u;
         _disp_channel = 1u;
+        _dpav_channel = 0u;
         _seq = 1u;
         _swap_id = 0u;
         _swap_count = 0u;
         _powered = true;
         _blanked = false;
+        _is_external = is_external;
         _brightness = kMaxBrightness;
         _mode_count = 0u;
+        _edid_len = 0u;
+        _connector = ExternalConnector{};
+        _connector.kind = is_external ? ConnectorKind::kDisplayPort : ConnectorKind::kInternalEdp;
+        _connector.hotplug = is_external ? HotplugState::kUnknown : HotplugState::kConnected;
     }
 
     bool bind_rings(uint8_t* tx_buf, uint32_t tx_bytes, uint8_t* rx_buf, uint32_t rx_bytes,
@@ -553,6 +678,15 @@ public:
     SessionState state() const { return _state; }
     void set_state(SessionState st) { _state = st; }
     bool active() const { return _state == SessionState::kActive; }
+    bool is_external() const { return _is_external; }
+    void set_external(bool ext) {
+        _is_external = ext;
+        if (ext && _connector.kind == ConnectorKind::kInternalEdp) {
+            _connector.kind = ConnectorKind::kDisplayPort;
+        } else if (!ext) {
+            _connector.kind = ConnectorKind::kInternalEdp;
+        }
+    }
     uint64_t endpoint_bitmap() const { return _ep_bitmap; }
     void record_epmap(uint32_t base_chunk, uint32_t mask) {
         if (base_chunk < 2u) _ep_bitmap |= (static_cast<uint64_t>(mask) << (base_chunk * 32u));
@@ -561,19 +695,66 @@ public:
     uint16_t rtkit_version() const { return _rtkit_ver; }
     void set_rtkit_version(uint16_t v) { _rtkit_ver = v; }
     uint32_t disp_channel() const { return _disp_channel; }
+    uint32_t dpav_channel() const { return _dpav_channel; }
     uint32_t swap_count() const { return _swap_count; }
     bool powered() const { return _powered; }
     bool blanked() const { return _blanked; }
     uint32_t brightness() const { return _brightness; }
     uint32_t mode_count() const { return _mode_count; }
     const DisplayMode& mode(uint32_t i) const { return _modes[i]; }
+    const ExternalConnector& connector() const { return _connector; }
+    HotplugState hotplug_state() const { return _connector.hotplug; }
+    bool hotplug_connected() const { return _connector.hotplug == HotplugState::kConnected; }
+    const uint8_t* edid_data() const { return _edid_len ? _edid : nullptr; }
+    uint32_t edid_len() const { return _edid_len; }
+    bool has_edid() const { return _connector.edid_valid && _edid_len >= kEdidBlockBytes; }
 
     void add_mode(const DisplayMode& m) {
+        if (!m.width || !m.height) return;
+        for (uint32_t i = 0u; i < _mode_count; ++i) {
+            if (_modes[i].width == m.width && _modes[i].height == m.height &&
+                _modes[i].refresh_hz == m.refresh_hz) {
+                if (m.preferred) _modes[i].preferred = true;
+                if (m.clock_khz && !_modes[i].clock_khz) _modes[i].clock_khz = m.clock_khz;
+                return;
+            }
+        }
         if (_mode_count < kMaxModes) _modes[_mode_count++] = m;
     }
 
-    // Build and enqueue an EPIC RPC command on the TX ring.
-    bool send_epic_rpc(RpcOp op, const uint8_t* body, uint32_t body_len, uint16_t* out_seq = nullptr) {
+    void update_hotplug(bool connected, ConnectorKind kind, uint8_t lanes = 0u, uint32_t link_rate_khz = 0u) {
+        const HotplugState next = connected ? HotplugState::kConnected : HotplugState::kDisconnected;
+        if (_connector.hotplug != next) ++_connector.hotplug_events;
+        _connector.hotplug = next;
+        _connector.kind = kind;
+        _connector.lane_count = connected ? lanes : 0u;
+        _connector.link_rate_khz = connected ? link_rate_khz : 0u;
+        if (!connected) {
+            _connector.edid_valid = false;
+            _connector.audio_ready = false;
+            _edid_len = 0u;
+        }
+    }
+
+    bool store_edid_block(uint32_t block_idx, const uint8_t block[kEdidBlockBytes]) {
+        if (!block || block_idx >= kMaxEdidBlocks) return false;
+        uint8_t sum = 0u;
+        for (uint32_t i = 0u; i < kEdidBlockBytes; ++i) sum = static_cast<uint8_t>(sum + block[i]);
+        if (sum != 0u) return false;
+        if (block_idx == 0u) {
+            static constexpr uint8_t kEdidMagic[8] = {0x00u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u};
+            if (__builtin_memcmp(block, kEdidMagic, sizeof(kEdidMagic)) != 0) return false;
+        }
+        __builtin_memcpy(_edid + block_idx * kEdidBlockBytes, block, kEdidBlockBytes);
+        const uint32_t end_bytes = (block_idx + 1u) * kEdidBlockBytes;
+        if (end_bytes > _edid_len) _edid_len = end_bytes;
+        if (block_idx == 0u) _connector.edid_valid = true;
+        return true;
+    }
+
+    // Build and enqueue an EPIC RPC command on an explicit channel.
+    bool send_epic_rpc_on(uint32_t channel, RpcOp op, const uint8_t* body, uint32_t body_len,
+                          uint16_t* out_seq = nullptr) {
         if (!_tx.valid() || body_len > 256u) return false;
         uint8_t pkt[afk::kEpicHeaderBytes + 4u + 256u]{};
         const uint16_t seq = _seq++;
@@ -589,10 +770,21 @@ public:
         abi::wr_le32(pkt + afk::kEpicHeaderBytes, static_cast<uint32_t>(op));
         if (body_len > 0u && body) __builtin_memcpy(pkt + afk::kEpicHeaderBytes + 4u, body, body_len);
         if (out_seq) *out_seq = seq;
-        return _tx.push(_disp_channel, afk::kQeTypeData, pkt, afk::kEpicHeaderBytes + 4u + body_len);
+        return _tx.push(channel, afk::kQeTypeData, pkt, afk::kEpicHeaderBytes + 4u + body_len);
     }
 
-    // Process one incoming EPIC message from the RX ring (service announce or RPC reply).
+    // Build and enqueue an EPIC RPC command on the display pipe channel (disp0 / dispext).
+    bool send_epic_rpc(RpcOp op, const uint8_t* body, uint32_t body_len, uint16_t* out_seq = nullptr) {
+        return send_epic_rpc_on(_disp_channel, op, body, body_len, out_seq);
+    }
+
+    // Build and enqueue an EPIC RPC command on the DCPext DP-AV channel (dcp-dp-av).
+    bool send_dpav_rpc(RpcOp op, const uint8_t* body, uint32_t body_len, uint16_t* out_seq = nullptr) {
+        const uint32_t ch = _dpav_channel ? _dpav_channel : _disp_channel;
+        return send_epic_rpc_on(ch, op, body, body_len, out_seq);
+    }
+
+    // Process one incoming EPIC message from the RX ring (service announce, DP-AV/mode notify, or RPC reply).
     bool process_rx_packet(uint16_t* out_reply_seq = nullptr, uint32_t* out_status = nullptr) {
         uint8_t buf[320]{};
         afk::QeHeader qh{};
@@ -603,10 +795,27 @@ public:
         afk::EpicHeader eh{};
         if (!afk::decode_epic_header(buf, eh)) return false;
 
+        const uint8_t* pay = buf + afk::kEpicHeaderBytes;
+        const uint32_t pay_len = len - afk::kEpicHeaderBytes;
+
         if (eh.type == afk::kEpicTypeAnnounce) {
-            // Check for disp0-service / IOMFB announcement payload.
-            const uint32_t pay_len = len - afk::kEpicHeaderBytes;
-            const char* name = reinterpret_cast<const char*>(buf + afk::kEpicHeaderBytes);
+            const char* name = reinterpret_cast<const char*>(pay);
+            if (pay_len >= 9u && __builtin_memcmp(name, "dcp-dp-av", 9) == 0) {
+                _dpav_channel = qh.channel ? qh.channel : 2u;
+                _is_external = true;
+                return true;
+            }
+            if (pay_len >= 5u && __builtin_memcmp(name, "dcpav", 5) == 0) {
+                _dpav_channel = qh.channel ? qh.channel : 2u;
+                _is_external = true;
+                return true;
+            }
+            if (pay_len >= 7u && __builtin_memcmp(name, "dispext", 7) == 0) {
+                _disp_channel = qh.channel ? qh.channel : 1u;
+                _is_external = true;
+                _state = SessionState::kServiceOpen;
+                return true;
+            }
             if (pay_len >= 5u &&
                 ((__builtin_memcmp(name, "disp0", 5) == 0) || (__builtin_memcmp(name, "IOMFB", 5) == 0))) {
                 _disp_channel = qh.channel ? qh.channel : 1u;
@@ -615,21 +824,77 @@ public:
             return true;
         }
 
+        if (eh.type == afk::kEpicTypeNotify && pay_len >= 4u) {
+            const uint32_t nop = abi::rd_le32(pay + 0u);
+            if (nop == kNotifyHotplug && pay_len >= 20u) {
+                const bool connected = abi::rd_le32(pay + 4u) != 0u;
+                const uint32_t raw_kind = abi::rd_le32(pay + 8u);
+                const ConnectorKind kind = (raw_kind <= static_cast<uint32_t>(ConnectorKind::kUsb4Tunnel))
+                    ? static_cast<ConnectorKind>(raw_kind)
+                    : (_is_external ? ConnectorKind::kDisplayPort : ConnectorKind::kInternalEdp);
+                const uint8_t lanes = static_cast<uint8_t>(abi::rd_le32(pay + 12u) & 0xFFu);
+                const uint32_t rate_khz = abi::rd_le32(pay + 16u);
+                update_hotplug(connected, kind, lanes, rate_khz);
+                if (pay_len >= 24u) _connector.audio_ready = connected && (abi::rd_le32(pay + 20u) != 0u);
+            } else if (nop == kNotifyEdidBlock && pay_len >= 8u + kEdidBlockBytes) {
+                const uint32_t blk_idx = abi::rd_le32(pay + 4u);
+                (void)store_edid_block(blk_idx, pay + 8u);
+            } else if (nop == kNotifyModeEntry && pay_len >= 24u) {
+                DisplayMode m{};
+                m.width = abi::rd_le32(pay + 4u);
+                m.height = abi::rd_le32(pay + 8u);
+                m.refresh_hz = abi::rd_le32(pay + 12u);
+                m.clock_khz = abi::rd_le32(pay + 16u);
+                const uint32_t flags = abi::rd_le32(pay + 20u);
+                m.preferred = (flags & 1u) != 0u;
+                const uint32_t bits = (flags >> 8) & 0xFFu;
+                m.color_bits = bits ? bits : 8u;
+                add_mode(m);
+            }
+            return true;
+        }
+
         if (eh.type == afk::kEpicTypeReply) {
             if (out_reply_seq) *out_reply_seq = eh.seq;
             if (out_status) {
-                *out_status = (len >= afk::kEpicHeaderBytes + 4u) ? abi::rd_le32(buf + afk::kEpicHeaderBytes) : 0u;
+                *out_status = (pay_len >= 4u) ? abi::rd_le32(pay) : 0u;
             }
             return true;
         }
         return true;
     }
 
-    // Announce/open IOMFB display service over EPIC.
+    // Announce/open IOMFB display service (disp0-service for internal DCP, dispext-service for DCPext).
     bool open_disp_service() {
+        if (_is_external) {
+            static constexpr char kExtSvc[] = "dispext-service";
+            return send_epic_rpc(RpcOp::kServiceOpen, reinterpret_cast<const uint8_t*>(kExtSvc), sizeof(kExtSvc));
+        }
         static constexpr char kSvc[] = "disp0-service";
-        const uint8_t* raw = reinterpret_cast<const uint8_t*>(kSvc);
-        return send_epic_rpc(RpcOp::kServiceOpen, raw, sizeof(kSvc));
+        return send_epic_rpc(RpcOp::kServiceOpen, reinterpret_cast<const uint8_t*>(kSvc), sizeof(kSvc));
+    }
+
+    // Open DCPext DP-AV control channel (dcp-dp-av) for hotplug, link training status, and EDID queries.
+    bool open_dpav_service() {
+        static constexpr char kDpAvSvc[] = "dcp-dp-av";
+        return send_dpav_rpc(RpcOp::kDpAvOpen, reinterpret_cast<const uint8_t*>(kDpAvSvc), sizeof(kDpAvSvc));
+    }
+
+    bool request_hotplug_status() {
+        if (!active()) return false;
+        return send_dpav_rpc(RpcOp::kDpAvHotplugGet, nullptr, 0u);
+    }
+
+    bool request_link_status() {
+        if (!active()) return false;
+        return send_dpav_rpc(RpcOp::kDpAvLinkStatus, nullptr, 0u);
+    }
+
+    bool request_edid_block(uint32_t block_idx) {
+        if (!active() || block_idx >= kMaxEdidBlocks) return false;
+        uint8_t body[4]{};
+        abi::wr_le32(body, block_idx);
+        return send_dpav_rpc(RpcOp::kDpAvEdidRead, body, sizeof(body));
     }
 
     // Begin an atomic frame swap; returns the assigned swap ID.
@@ -711,12 +976,16 @@ private:
     uint64_t _ep_bitmap = 0u;
     uint16_t _rtkit_ver = 0u;
     uint32_t _disp_channel = 1u;
+    uint32_t _dpav_channel = 0u;
     uint16_t _seq = 1u;
     uint32_t _swap_id = 0u, _swap_count = 0u;
-    bool _powered = true, _blanked = false;
+    bool _powered = true, _blanked = false, _is_external = false;
     uint32_t _brightness = kMaxBrightness;
     DisplayMode _modes[kMaxModes]{};
     uint32_t _mode_count = 0u;
+    ExternalConnector _connector{};
+    uint8_t _edid[kMaxEdidBytes]{};
+    uint32_t _edid_len = 0u;
 };
 
 } // namespace fb::apple_dcp

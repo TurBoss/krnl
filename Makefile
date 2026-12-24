@@ -677,10 +677,10 @@ ISA_DRVS := parport-drv
 EXT2_DRV_ELFS += $(ISA_DRVS:%=$(USER_DIR)/%.elf)
 endif
 
-# Apple Silicon MacSMC hwmon and power/battery servers (spawned by devmgr on dt=apple,smc)
+# Apple Silicon platform servers (MacSMC hwmon/power, CPUFreq DVFS, PMP/AOP hwmon)
 APPLE_SMC_DRVS :=
 ifeq ($(ARCH),aarch64)
-APPLE_SMC_DRVS := apple-smc-hwmon-drv apple-smc-power-drv
+APPLE_SMC_DRVS := apple-smc-hwmon-drv apple-smc-power-drv apple-cpufreq-drv apple-pmp-hwmon-drv
 EXT2_DRV_ELFS += $(APPLE_SMC_DRVS:%=$(USER_DIR)/%.elf)
 USER_ELFS += $(APPLE_SMC_DRVS:%=$(USER_DIR)/%.elf)
 endif
@@ -2267,6 +2267,16 @@ $(USER_DIR)/apple-smc-power-drv.elf: power/drivers/apple-smc/main.cc user/common
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/apple-smc-power-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/apple-smc-power-drv.o $(USER_LIB)
 
+$(USER_DIR)/apple-cpufreq-drv.elf: power/drivers/apple-cpufreq/main.cc user/common/apple_cpufreq.h user/common/apple_rtkit.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/apple-cpufreq-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/apple-cpufreq-drv.o $(USER_LIB)
+
+$(USER_DIR)/apple-pmp-hwmon-drv.elf: hwmon/drivers/apple-pmp/main.cc user/common/apple_rtkit.h user/common/apple_aop.h hwmon/core/hwmon.h $(HWMON_OBJS) $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/apple-pmp-hwmon-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/apple-pmp-hwmon-drv.o $(HWMON_OBJS) $(USER_LIB)
+
 # ACPI: interpreter and event core, service, client library and drivers. Objects are named by their directory.
 ACPI_HDRS := $(wildcard acpi/*/*.h power/cpu/*.h) user/common/vec.h user/common/read_all.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 ACPI_CORE_OBJS := $(patsubst acpi/core/%.cc,$(USER_DIR)/acpi_core_%.o,$(wildcard acpi/core/*.cc))
@@ -2486,6 +2496,7 @@ HID_DRV_OBJS := \
 	$(USER_DIR)/hid_i2c.o \
 	$(USER_DIR)/apple_spi.o \
 	$(USER_DIR)/hid_apple_spi.o \
+	$(USER_DIR)/hid_apple_dockchannel.o \
 	$(USER_DIR)/acpi_client_client.o \
 	$(USER_DIR)/hid_ioc3_ps2.o \
 	$(USER_DIR)/hid_rk_gamepad.o \
@@ -2501,7 +2512,7 @@ $(USER_DIR)/usb_hid.o: usb/core/usb_hid.cc usb/core/usb_hid.h $(USB_HDRS) $(HID_
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -Ihid -c $< -o $@
 
-$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o $(USER_DIR)/usb_dwc2.o $(USER_DIR)/usb_dwc3.o: $(USER_DIR)/usb_%.o: usb/hcd/%.cc $(USB_HDRS)
+$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o $(USER_DIR)/usb_dwc2.o $(USER_DIR)/usb_dwc3.o: $(USER_DIR)/usb_%.o: usb/hcd/%.cc $(USB_HDRS) usb/hcd/apple_atcphy.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 
@@ -2541,6 +2552,10 @@ $(USER_DIR)/hid_i2c.o: hid/drivers/i2c-hid/driver.cc $(HID_CORE_HDRS) i2c/client
 	$(CXX) $(USER_CXXFLAGS) -Ihid -I. -c $< -o $@
 
 $(USER_DIR)/hid_apple_spi.o: hid/drivers/apple-spi-hid/driver.cc spi/apple_spi.h $(HID_CORE_HDRS) $(HID_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihid -I. -c $< -o $@
+
+$(USER_DIR)/hid_apple_dockchannel.o: hid/drivers/apple-dockchannel-hid/driver.cc user/common/apple_dockchannel.h $(HID_CORE_HDRS) $(HID_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -I. -c $< -o $@
 

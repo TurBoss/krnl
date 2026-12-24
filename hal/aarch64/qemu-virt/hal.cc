@@ -641,8 +641,13 @@ void map_ram() {
         map_dev_range(g_apple_plat.pcie.base, g_apple_plat.pcie.size);
     }
     map_dev_range(g_apple_plat.pcie_rc.phys, g_apple_plat.pcie_rc.size);
-    for (size_t i = 0; i < g_apple_plat.pcie_port_count; ++i) {
-        map_dev_range(g_apple_plat.pcie_ports[i].phys, g_apple_plat.pcie_ports[i].size);
+    for (size_t i = 0; i < apple_silicon::kMaxPciePorts; ++i) {
+        if (g_apple_plat.pcie_ports[i].phys != 0u) {
+            map_dev_range(g_apple_plat.pcie_ports[i].phys, g_apple_plat.pcie_ports[i].size);
+        }
+        if (g_apple_plat.pcie_phys[i].phys != 0u) {
+            map_dev_range(g_apple_plat.pcie_phys[i].phys, g_apple_plat.pcie_phys[i].size);
+        }
     }
     for (size_t i = 0; i < g_apple_plat.pmgr_count; ++i) {
         map_dev_range(g_apple_plat.pmgrs[i].phys, g_apple_plat.pmgrs[i].size);
@@ -1629,14 +1634,14 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         g_apple_s5l_uart = true;
         if (g_apple_plat.uart.irq != 0u) g_uart_irq = g_apple_plat.uart.irq;
     }
-    if (g_apple_plat.intc.found &&
-        (g_apple_plat.intc.kind == hal::fdt::IntcKind::kAppleAic ||
-         g_apple_plat.intc.kind == hal::fdt::IntcKind::kAppleAic2)) {
+    if (g_apple_plat.intc.found && apple_silicon::is_apple_aic(g_apple_plat.intc.kind)) {
         const uintptr_t aic_base = kDirectBase + static_cast<uintptr_t>(g_apple_plat.intc.base0);
-        if (g_apple_plat.intc.kind == hal::fdt::IntcKind::kAppleAic2) {
-            const uintptr_t ev_base = g_apple_plat.intc.base1
-                ? (kDirectBase + static_cast<uintptr_t>(g_apple_plat.intc.base1))
-                : 0u;
+        const uintptr_t ev_base = g_apple_plat.intc.base1
+            ? (kDirectBase + static_cast<uintptr_t>(g_apple_plat.intc.base1))
+            : 0u;
+        if (g_apple_plat.intc.kind == hal::fdt::IntcKind::kAppleAic3) {
+            g_apple_aic.init_v3(aic_base, ev_base, true);
+        } else if (g_apple_plat.intc.kind == hal::fdt::IntcKind::kAppleAic2) {
             g_apple_aic.init_v2(aic_base, ev_base, true);
         } else {
             g_apple_aic.init_v1(aic_base, true);
@@ -1654,11 +1659,21 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         const uintptr_t rc_va = g_apple_plat.pcie_rc.phys
             ? (kDirectBase + static_cast<uintptr_t>(g_apple_plat.pcie_rc.phys))
             : 0u;
+        const char* pcie_compat = g_apple_plat.pcie_compat[0] ? g_apple_plat.pcie_compat : g_apple_plat.soc_name;
         g_apple_pcie.init(kDirectBase + static_cast<uintptr_t>(g_apple_plat.pcie.base),
-                          g_apple_plat.pcie.buses, rc_va);
-        for (size_t i = 0; i < g_apple_plat.pcie_port_count; ++i) {
-            if (g_apple_pcie.add_port(kDirectBase + static_cast<uintptr_t>(g_apple_plat.pcie_ports[i].phys))) {
-                (void)g_apple_pcie.bring_up_port(i, 10000u);
+                          g_apple_plat.pcie.buses, rc_va, 0u,
+                          apple_silicon::soc_gen_from_compat(pcie_compat),
+                          static_cast<size_t>(g_apple_plat.pcie_rc.size));
+        g_apple_pcie.configure_soc_from_compat(pcie_compat);
+        for (size_t i = 0; i < g_apple_plat.pcie_port_count && i < apple_silicon::kMaxPciePorts; ++i) {
+            if (g_apple_plat.pcie_ports[i].phys == 0u) continue;
+            const uintptr_t port_va = kDirectBase + static_cast<uintptr_t>(g_apple_plat.pcie_ports[i].phys);
+            const uintptr_t phy_va = g_apple_plat.pcie_phys[i].phys
+                ? (kDirectBase + static_cast<uintptr_t>(g_apple_plat.pcie_phys[i].phys))
+                : 0u;
+            const size_t idx = g_apple_pcie.port_count;
+            if (g_apple_pcie.add_port(port_va, 16u, phy_va)) {
+                (void)g_apple_pcie.bring_up_port(idx, 10000u);
             }
         }
     }
