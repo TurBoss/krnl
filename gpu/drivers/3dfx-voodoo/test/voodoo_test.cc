@@ -78,6 +78,7 @@ void open_card(CardKind k) {
     g_rig.classics = d.tmus > 1 ? 1u << kModulateEnv | 1u << kReplaceEnv : 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv | 1u << kAddEnv;
     g_rig.color_fmts = vsa() ? std::vector<PipeFmt>{PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm} : std::vector<PipeFmt>{PipeFmt::kB5G6R5Unorm};
     g_rig.depth_for = [](PipeFmt c) { return c == PipeFmt::kB5G6R5Unorm ? PipeFmt::kZ16Unorm : PipeFmt::kZ24UnormS8Uint; };
+    g_rig.trunc8 = true; // without dither the colour is truncated to 565 (emu.h shade)
     g_rig.scene = scene;
     g_rig.open = [k] { open_card(k); };
     g_rig.finish = [] { V::vd_wait_idle(dev()); };
