@@ -1,4 +1,4 @@
-// Generic AGP GART bridge discovery, capability negotiation, and page-table preparation
+// AGP host bridge discovery and the client of the kernel's GART (kDevMapAgpGart)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -43,12 +43,6 @@ constexpr BridgeEntry kBridges[] = {
     {abi::kPciVendSis,   0x0645u, Chipset::kSis,   "sis-645"},
 };
 
-// Chipset-specific GART PCI config register offsets (for TLB flush & GART enable)
-constexpr uint16_t kAliTlbCtrl   = 0xC0u; // ALi M1541 GART TLB control (bit 0 = flush)
-constexpr uint16_t kIntelAgpCtrl = 0xB0u; // Intel 440BX/i8xx AGPCTRL (bit 7 = GTLB_EN)
-constexpr uint16_t kViaGartCtrl  = 0x80u; // VIA Apollo GARTCTRL (bit 7 = TLB flush)
-constexpr uint16_t kSisTlbFlush  = 0x98u; // SiS GART TLB flush
-
 uint16_t parse_hex_n(const char* s, int digs) {
     uint16_t v = 0;
     for (int i = 0; i < digs; ++i) {
@@ -62,41 +56,10 @@ uint16_t parse_hex_n(const char* s, int digs) {
     return v;
 }
 
-bool pci_cfg_write32(abi::IoRing& ring, uint32_t bdf, uint16_t off, uint32_t val, uint32_t mask) {
-    abi::PciCfgWrite w{val, mask};
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w),
-                                 abi::kDevMapPciCfgWrite, 138);
-    sqe.aux[0] = bdf;
-    sqe.aux[1] = off;
-    return usr::ring_call(ring, sqe) == 0;
-}
-
-uint32_t encode_pte(Chipset cs, uint64_t phys_addr) {
-    const uint32_t pfn = static_cast<uint32_t>(phys_addr & 0xFFFFF000ULL);
-    switch (cs) {
-        case Chipset::kIntel:
-            // Intel 440BX/i8xx: bit 0 = valid
-            return pfn | 0x00000001u;
-        case Chipset::kAli:
-        case Chipset::kVia:
-        case Chipset::kAmd:
-        case Chipset::kSis:
-        default:
-            // ALi M1541, VIA Apollo, AMD-751, SiS: page-aligned 32-bit physical address (bit 0 = valid on AMD/ALi)
-            return pfn | (cs == Chipset::kAmd ? 0x00000001u : 0u);
-    }
-}
-
-bool dma_alloc_32(abi::IoRing& ring, uint32_t bytes, uintptr_t* out_va, uint64_t* out_pa) {
-    uint64_t va64 = 0, pa64 = 0;
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, bytes, 0, 139);
-    q.aux[0] = reinterpret_cast<uintptr_t>(&pa64);
-    q.aux[1] = reinterpret_cast<uintptr_t>(&va64);
-    q.aux[2] = 1ULL << 32; // < 4 GiB for 32-bit GART PTEs
-    if (usr::ring_call(ring, q) != 0 || pa64 == 0 || va64 == 0) return false;
-    *out_va = static_cast<uintptr_t>(va64);
-    *out_pa = pa64;
-    return true;
+int32_t gart_op(abi::IoRing& ring, uint32_t dev_bdf, abi::AgpGart& a) {
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&a), sizeof(a), abi::kDevMapAgpGart, 138);
+    q.aux[0] = dev_bdf;
+    return usr::ring_call(ring, q);
 }
 
 } // namespace
@@ -174,118 +137,36 @@ bool probe(abi::IoRing& ring, AgpBridge* out) {
     return false;
 }
 
-AgpMode negotiate(uint32_t bridge_status, uint32_t dev_status) {
-    AgpMode m{};
-    const uint32_t common = bridge_status & dev_status;
-    m.agp3 = (common & kMode30) != 0u;
-    uint32_t rate_bits = 0u;
-    if (m.agp3) {
-        if (common & kRate2x)      m.rate = 8u, rate_bits = kRate2x;
-        else if (common & kRate1x) m.rate = 4u, rate_bits = kRate1x;
-    } else {
-        if (common & kRate4x)      m.rate = 4u, rate_bits = kRate4x;
-        else if (common & kRate2x) m.rate = 2u, rate_bits = kRate2x;
-        else if (common & kRate1x) m.rate = 1u, rate_bits = kRate1x;
-    }
-    if (m.rate == 0u) return m;
-
-    m.sba = (common & kSba) != 0u;
-    m.fw  = (common & kFastWrite) != 0u;
-    const uint8_t brq = static_cast<uint8_t>((bridge_status >> 24) & 0xFFu);
-    const uint8_t drq = static_cast<uint8_t>((dev_status >> 24) & 0xFFu);
-    m.rq_depth = brq < drq ? brq : drq;
-    m.cmd_word = rate_bits | kEnable | (m.sba ? kSba : 0u) | (m.fw ? kFastWrite : 0u) |
-                 (static_cast<uint32_t>(m.rq_depth) << 24);
-    return m;
-}
-
-bool alloc_gart(abi::IoRing& ring, AgpBridge* b) {
-    if (!b || !b->present || b->aper_size < (4u * 1024u * 1024u) || b->aper_size > (512u * 1024u * 1024u)) {
-        return false;
-    }
-    if (b->gart_ready) return true;
-
-    const uint32_t pages = static_cast<uint32_t>(b->aper_size / 4096u);
-    const uint32_t tbl_bytes = (pages * 4u + 4095u) & ~4095u;
-
-    uintptr_t tbl_va = 0, scr_va = 0;
-    uint64_t tbl_pa = 0, scr_pa = 0;
-    if (!dma_alloc_32(ring, 4096u, &scr_va, &scr_pa)) return false;
-    if (!dma_alloc_32(ring, tbl_bytes, &tbl_va, &tbl_pa)) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, scr_va, 4096u, 0, 140));
-        return false;
-    }
-
-    b->gart_table = reinterpret_cast<uint32_t*>(tbl_va);
-    b->gart_pa    = tbl_pa;
-    b->gart_bytes = tbl_bytes;
-    b->num_pages  = pages;
-    b->scratch_va = scr_va;
-    b->scratch_pa = scr_pa;
-
-    const uint32_t scratch_pte = encode_pte(b->chipset, scr_pa);
-    for (uint32_t i = 0; i < pages; ++i) b->gart_table[i] = scratch_pte;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    b->gart_ready = true;
+bool enable(abi::IoRing& ring, AgpBridge* b, uint32_t dev_bdf, uint32_t mode) {
+    if (!b || !b->present) return false;
+    if (b->on) return b->dev_bdf == dev_bdf;
+    abi::AgpGart a{};
+    a.action = abi::kAgpGartEnable, a.mode = mode;
+    if (gart_op(ring, dev_bdf, a) != 0) return false;
+    b->on = true, b->dev_bdf = dev_bdf, b->command = a.command, b->aper_pa = a.aper_pa, b->aper_size = a.aper_size;
     return true;
 }
 
-void flush_tlb(abi::IoRing& ring, const AgpBridge* b) {
-    if (!b || !b->present) return;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    switch (b->chipset) {
-        case Chipset::kAli:
-            (void)pci_cfg_write32(ring, b->bdf, kAliTlbCtrl, 0x01u, 0x01u);
-            break;
-        case Chipset::kIntel:
-            // Toggle GTLB_EN (bit 7) off then on to invalidate Intel GART TLB
-            (void)pci_cfg_write32(ring, b->bdf, kIntelAgpCtrl, 0x00u, 0x80u);
-            (void)pci_cfg_write32(ring, b->bdf, kIntelAgpCtrl, 0x80u, 0x80u);
-            break;
-        case Chipset::kVia:
-            (void)pci_cfg_write32(ring, b->bdf, kViaGartCtrl, 0x80u, 0x80u);
-            break;
-        case Chipset::kSis:
-            (void)pci_cfg_write32(ring, b->bdf, kSisTlbFlush, 0x01u, 0x01u);
-            break;
-        case Chipset::kAmd:
-        case Chipset::kNone:
-            break;
-    }
+bool bind(abi::IoRing& ring, const AgpBridge* b, uint32_t page, uint32_t shm, uint64_t shm_page, uint32_t count) {
+    if (!b || !b->on) return false;
+    abi::AgpGart a{};
+    a.action = abi::kAgpGartBind, a.page = page, a.count = count, a.shm = shm, a.shm_page = shm_page;
+    return gart_op(ring, b->dev_bdf, a) == 0;
 }
 
-bool bind_pages(abi::IoRing& ring, AgpBridge* b, uint32_t pg_start, const uint64_t* phys_addrs, uint32_t count) {
-    if (!b || !b->gart_ready || !phys_addrs || pg_start > b->num_pages || count > b->num_pages - pg_start) {
-        return false;
-    }
-    for (uint32_t i = 0; i < count; ++i) {
-        if (phys_addrs[i] >= (1ULL << 32)) return false;
-        b->gart_table[pg_start + i] = encode_pte(b->chipset, phys_addrs[i]);
-    }
-    flush_tlb(ring, b);
-    return true;
+bool unbind(abi::IoRing& ring, const AgpBridge* b, uint32_t page, uint32_t count) {
+    if (!b || !b->on) return false;
+    abi::AgpGart a{};
+    a.action = abi::kAgpGartUnbind, a.page = page, a.count = count;
+    return gart_op(ring, b->dev_bdf, a) == 0;
 }
 
-bool unbind_pages(abi::IoRing& ring, AgpBridge* b, uint32_t pg_start, uint32_t count) {
-    if (!b || !b->gart_ready || pg_start > b->num_pages || count > b->num_pages - pg_start) {
-        return false;
-    }
-    const uint32_t scratch_pte = encode_pte(b->chipset, b->scratch_pa);
-    for (uint32_t i = 0; i < count; ++i) b->gart_table[pg_start + i] = scratch_pte;
-    flush_tlb(ring, b);
-    return true;
-}
-
-void release(abi::IoRing& ring, AgpBridge* b) {
-    if (!b) return;
-    if (b->gart_table && b->gart_bytes) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(b->gart_table),
-                                           b->gart_bytes, 0, 141));
-    }
-    if (b->scratch_va) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, b->scratch_va, 4096u, 0, 142));
-    }
-    *b = AgpBridge{};
+void disable(abi::IoRing& ring, AgpBridge* b) {
+    if (!b || !b->on) return;
+    abi::AgpGart a{};
+    a.action = abi::kAgpGartDisable;
+    (void)gart_op(ring, b->dev_bdf, a);
+    b->on = false, b->command = 0;
 }
 
 } // namespace fb::agp
