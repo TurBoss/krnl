@@ -39,13 +39,14 @@ static_assert(sizeof(NvmeCqe) == 16, "NVMe CQE must be 16 bytes");
 
 constexpr uint32_t kQDepth = 16;
 constexpr uint32_t kMaxBatch = kQDepth - 1u;
+static_assert(kMaxBatch < kQDepth, "One batch must cross at most one CQ wrap for phase-based IRQ polling");
 constexpr uint32_t kMaxDmaBytes = 262144u; // 256 KiB per NVMe command
 constexpr uint32_t kPrpEntriesPerSlot = 64u;
 constexpr uint32_t kPrpSlotStride = kPrpEntriesPerSlot * sizeof(uint64_t); // 512 B (never crosses a 4 KiB page)
 constexpr uint32_t kPrpBytes = kQDepth * kPrpSlotStride;
 static_assert(kPrpBytes == 8192u, "Per-slot PRP lists fit cleanly in two 4 KiB pages");
 
-constexpr uintptr_t kRegCap = 0x00, kRegIntmc = 0x10, kRegCc = 0x14, kRegCsts = 0x1C, kRegAqa = 0x24, kRegAsq = 0x28, kRegAcq = 0x30;
+constexpr uintptr_t kRegCap = 0x00, kRegIntms = 0x0C, kRegIntmc = 0x10, kRegCc = 0x14, kRegCsts = 0x1C, kRegAqa = 0x24, kRegAsq = 0x28, kRegAcq = 0x30;
 constexpr uint32_t kCcEnable = 1u, kCstsReady = 1u, kCstsFatal = 2u;
 constexpr uint32_t kCcShutdown = 1u << 14, kCstsShutdown = 3u << 2, kCstsShutdownDone = 2u << 2;
 
@@ -70,6 +71,8 @@ struct NvmeDev {
     uint32_t  lba_shift = 9;  // log2(sector_size): 9 = 512 B, 12 = 4096 B
     uint32_t  io_timeouts = 0;
     bool      running = false;
+    bool      msix = false;
+    bool      poll_only = false;
     NvmeQueue admin, io;
     DmaMem    mem;
     uintptr_t data_va = 0, prp_va = 0;
@@ -156,14 +159,14 @@ bool nvme_execute(NvmeDev* d, abi::IoRing& ring, NvmeQueue& q, uint32_t ms) {
     q.failed = false;
     blk_mb();
     nv_w32(d->mmio, nvme_doorbell(d, q, false), q.tail);
-    return wait_done(ring, &q == &d->io ? &d->base.irq : nullptr, ms, [&] { return nvme_reap(d, ring, q); }) && !q.failed;
+    return wait_done(ring, &q == &d->io && !d->poll_only ? &d->base.irq : nullptr, ms, [&] { return nvme_reap(d, ring, q); }) && !q.failed;
 }
 
 bool nvme_wait_ready(NvmeDev* d, abi::IoRing& ring, bool ready) {
     uint32_t csts = 0;
     wait_done(ring, nullptr, d->ready_ms, [&] {
         csts = nv_r32(d->mmio, kRegCsts);
-        return ((csts & kCstsReady) != 0) == ready || (ready && (csts & kCstsFatal) != 0);
+        return csts == ~0u || ((csts & kCstsReady) != 0) == ready || (ready && (csts & kCstsFatal) != 0);
     });
     return csts != ~0u && ((csts & kCstsReady) != 0) == ready;
 }
@@ -182,6 +185,7 @@ void nvme_clear_queue(NvmeQueue& q) {
 bool nvme_stop(NvmeDev* d, abi::IoRing& ring) {
     d->running = false;
     const uint32_t cc = nv_r32(d->mmio, kRegCc);
+    if (cc == ~0u) return false;
     if ((cc & kCcEnable) != 0) {
         (void)nvme_wait_ready(d, ring, true); // it must not be disabled while it starts
         nv_w32(d->mmio, kRegCc, cc & ~(kCcEnable | kCcShutdown));
@@ -192,8 +196,14 @@ bool nvme_stop(NvmeDev* d, abi::IoRing& ring) {
 void nvme_release(BlkDev* self, abi::IoRing& ring) {
     auto* d = reinterpret_cast<NvmeDev*>(self);
     if (d->running) { // normal shutdown, before the power may go
-        nv_w32(d->mmio, kRegCc, nv_r32(d->mmio, kRegCc) | kCcShutdown);
-        (void)wait_done(ring, nullptr, 5000u, [&] { return (nv_r32(d->mmio, kRegCsts) & kCstsShutdown) == kCstsShutdownDone; });
+        const uint32_t cc = nv_r32(d->mmio, kRegCc);
+        if (cc != ~0u) {
+            nv_w32(d->mmio, kRegCc, cc | kCcShutdown);
+            (void)wait_done(ring, nullptr, 5000u, [&] {
+                const uint32_t csts = nv_r32(d->mmio, kRegCsts);
+                return csts == ~0u || (csts & kCstsShutdown) == kCstsShutdownDone;
+            });
+        }
     }
     if (nvme_stop(d, ring)) d->mem.free(ring);
     usr::destroy(d);
@@ -223,10 +233,10 @@ bool nvme_start(NvmeDev* d, abi::IoRing& ring) {
     (void)nvme_execute(d, ring, d->admin, kIoTimeoutMs);
 
     NvmeSqe cq{};
-    cq.cdw0  = 0x05u; // create completion queue 1, contiguous and with interrupts
+    cq.cdw0  = 0x05u; // create contiguous completion queue 1
     cq.prp1  = d->io.cq_pa;
     cq.cdw10 = ((kQDepth - 1u) << 16) | 1u;
-    cq.cdw11 = 3u;
+    cq.cdw11 = d->poll_only ? 1u : 3u;
     (void)nvme_post(d->admin, cq);
     if (!nvme_execute(d, ring, d->admin, kIoTimeoutMs)) return false;
     NvmeSqe sq{};
@@ -237,18 +247,34 @@ bool nvme_start(NvmeDev* d, abi::IoRing& ring) {
     (void)nvme_post(d->admin, sq);
     if (!nvme_execute(d, ring, d->admin, kIoTimeoutMs)) return false;
 
-    nv_w32(d->mmio, kRegIntmc, 1u);
+    // MSI-X uses its vector table for masking (INTMS/INTMC are undefined in MSI-X mode).
+    // In poll-only mode mask all legacy/MSI vectors so the Admin CQ never asserts unclaimed INTx.
+    if (d->poll_only) nv_w32(d->mmio, kRegIntms, ~0u);
+    else if (!d->msix) nv_w32(d->mmio, kRegIntmc, 1u);
     d->running = true;
     return true;
 }
 
 // Runs the posted reads and writes. After the time limit only a reset makes sure that the device leaves the buffers alone.
 bool nvme_execute_io(NvmeDev* d, abi::IoRing& ring) {
-    if (nvme_execute(d, ring, d->io, kIoTimeoutMs)) {
+    const uint16_t phase = d->io.phase;
+    const bool ok = nvme_execute(d, ring, d->io, kIoTimeoutMs);
+    // Fast completions bypass IrqWait. Because kMaxBatch < kQDepth (2 * kMaxBatch = 30 < kIrqMsiStorm = 32),
+    // a phase flip marks one queue wrap; consume any pending IRQ once the batch has drained.
+    if (!d->io.pending && d->base.irq.id && d->io.phase != phase)
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq.id, 0, 0, 0, 0));
+    if (ok) {
         d->io_timeouts = 0;
         return true;
     }
     if (d->io.pending == 0) return false;
+    // An all-ones status means the registers are inaccessible. Do not
+    // try to reset the controller or reuse its outstanding DMA buffers.
+    if (nv_r32(d->mmio, kRegCsts) == ~0u) {
+        d->running = false;
+        usr::KlogLine(ring).s("nvme: controller ").x(d->bdf).s(" inaccessible after I/O timeout, taking it offline");
+        return false;
+    }
     ++d->io_timeouts;
     if (d->io_timeouts >= 2u) {
         usr::KlogLine(ring).s("nvme: repeated timeouts, taking controller offline");
@@ -461,6 +487,9 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!dev) return nullptr;
     NvmeDev& d = *dev;
     d.mmio = abi::pci_bar_va(pinfo, 0);
+    d.msix = pinfo.msix_enabled;
+    // If MSI-X could not be routed, keep H10 I/O working without completion interrupts.
+    d.poll_only = !d.msix && pinfo.vendor == abi::kPciVendIntel && pinfo.device == abi::kPciDevIntelOptaneH10;
     d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     d.dstrd_bytes = 4u << (static_cast<uint32_t>(cap >> 32) & 0xFu);
     const uint32_t to = static_cast<uint32_t>(cap >> 24) & 0xFFu; // CAP.TO, in units of 500 ms
@@ -513,7 +542,7 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.name = "nvme-pci";
     d.base.max_dma_bytes = kMaxDmaBytes;
     d.base.max_copy_bytes = 4096u;
-    d.base.irq.claim(ring, pinfo.irq);
+    if (!d.poll_only) d.base.irq.claim(ring, pinfo.irq);
     d.base.read_sector = nvme_read_sector;
     d.base.write_sector = nvme_write_sector;
     d.base.io_direct_batch = nvme_io_direct_batch;

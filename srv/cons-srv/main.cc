@@ -543,7 +543,13 @@ struct Terminal {
     bool echoes(const LineQueue& input) const { return echo && (!input.raw() || echo_raw); }
 };
 
-int32_t tty_control(Terminal& tty, LineQueue& input, const abi::IpcMsg& msg, char* page, bool& resized) {
+int32_t tty_control(Terminal& tty, LineQueue& input, const abi::IpcMsg& msg, char* page,
+                    bool& resized, uint32_t& fg_pid) {
+    if (msg.file_offset == static_cast<uint32_t>(abi::TtyControl::kSetForeground)) {
+        if (msg.len != 0) return abi::kErrInval;
+        __builtin_memcpy(&fg_pid, msg.data, sizeof(fg_pid));
+        return abi::kErrOk;
+    }
     if (!page) return abi::kErrInval;
     char* payload = page + msg.shm_offset;
     switch (static_cast<abi::TtyControl>(msg.file_offset)) {
@@ -663,7 +669,7 @@ private:
                 return abi::kErrOk;
             }
             bool resized = false;
-            const int32_t status = tty_control(p.tty, p.m2s, msg, client_page, resized);
+            const int32_t status = tty_control(p.tty, p.m2s, msg, client_page, resized, p.fg_pid);
             if (resized) resize_pid = p.fg_pid;
             return status;
         }
@@ -1223,12 +1229,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (int32_t i = 0; n > 0 && i < n / static_cast<int32_t>(sizeof(*keys)); ++i) {
             const auto& key = keys[i];
             if (key.type != static_cast<uint16_t>(abi::InputEvType::kKey) || key.value != 1) continue;
-            if (!key.ascii) {
-                const char* sequence = usr::terminal_key_sequence(key.code);
-                if (sequence) uarts[0].rx.push_key_sequence(sequence, usr::cstr_len(sequence));
-                continue;
-            }
-            rx_input(uarts[0], usr::terminal_ascii(key));
+            if (const char* sequence = usr::terminal_key_sequence(key))
+                uarts[0].rx.push_key_sequence(sequence, usr::cstr_len(sequence));
+            else if (key.ascii)
+                rx_input(uarts[0], usr::terminal_ascii(key));
         }
     };
 
@@ -1457,7 +1461,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = 1u;
             } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kTtyControl)) {
                 drain_uart_rx(u);
-                reply_status = tty_control(u.tty, u.rx, msg, client_page, resized);
+                reply_status = tty_control(u.tty, u.rx, msg, client_page, resized, u.fg_pid);
                 polled.update(ring, events_of);
             } else if (msg.op != static_cast<uint32_t>(abi::OpCode::kRead) &&
                        msg.op != static_cast<uint32_t>(abi::OpCode::kWrite)) {
