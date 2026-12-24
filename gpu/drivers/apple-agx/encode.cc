@@ -6,6 +6,7 @@
 
 #include "common/mem.h"
 #include "core/shader/fmath.h"
+#include "core/util/prim_aa.h"
 #include "core/util/sw_fmt.h"
 #include "drivers/apple-agx/format.h"
 #include "drivers/apple-agx/isa.h"
@@ -18,16 +19,7 @@ using abi::PipeFmt;
 
 struct Variant {
     Variant* next = nullptr;
-    VertexAttrib attribs[kMaxAttribs];
-    RenderTarget rts[kMaxRenderTargets];
-    bool clip_z = false, flat_colors = false, points = false;
-    uint32_t lod_bias = 0;
-    uint8_t clip_planes = 0, cull_mask = 0;
-    bool alpha_to_coverage = false, alpha_to_one = false;
-    uint8_t samples = 1, sample_mask = 0xff;
-    bool depth_never = false;
-    uint32_t img_slice = 0;
-    gpu::Vec<sh::Io> link;
+    Key key;
     bool compiled = false; // compile() ran; prog.error set when it failed
     Program prog;
     uint64_t code = 0;     // GPU address of the uploaded code
@@ -82,12 +74,13 @@ bool same_rt(const RenderTarget& a, const RenderTarget& b) {
     return a.used == b.used && a.fmt == b.fmt && a.offset == b.offset && a.comps == b.comps && a.kind == b.kind &&
            __builtin_memcmp(a.bits, b.bits, sizeof(a.bits)) == 0 && same_blend(a.blend, b.blend);
 }
-bool matches(const Variant& v, const Key& k) {
-    if (v.clip_z != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.points != k.points ||
+bool same_key(const Key& v, const Key& k) {
+    if (v.clip_z_minus_one != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.points != k.points ||
         v.lod_bias != k.lod_bias || v.clip_planes != k.clip_planes || v.cull_mask != k.cull_mask ||
-        v.alpha_to_coverage != k.alpha_to_coverage ||
-        v.alpha_to_one != k.alpha_to_one || v.samples != k.samples || v.sample_mask != k.sample_mask ||
-        v.depth_never != k.depth_never || v.img_slice != k.img_slice || v.link.size() != k.link.size())
+        v.alpha_to_coverage != k.alpha_to_coverage || v.alpha_to_one != k.alpha_to_one || v.samples != k.samples ||
+        v.sample_mask != k.sample_mask || v.depth_never != k.depth_never || v.img_slice != k.img_slice ||
+        v.two_side != k.two_side || v.clamp_color != k.clamp_color || v.poly_stipple != k.poly_stipple ||
+        v.point_smooth != k.point_smooth || v.link.size() != k.link.size())
         return false;
     for (uint32_t i = 0; i < kMaxAttribs; ++i)
         if (!same_attrib(v.attribs[i], k.attribs[i])) return false;
@@ -98,23 +91,28 @@ bool matches(const Variant& v, const Key& k) {
             return false;
     return true;
 }
+bool copy_key(Key& d, const Key& k) {
+    d = Key{};
+    for (uint32_t i = 0; i < kMaxAttribs; ++i) d.attribs[i] = k.attribs[i];
+    for (uint32_t i = 0; i < kMaxRenderTargets; ++i) d.rts[i] = k.rts[i];
+    d.clip_z_minus_one = k.clip_z_minus_one, d.flat_colors = k.flat_colors, d.points = k.points, d.lod_bias = k.lod_bias;
+    d.clip_planes = k.clip_planes, d.cull_mask = k.cull_mask, d.samples = k.samples, d.sample_mask = k.sample_mask;
+    d.img_slice = k.img_slice, d.alpha_to_coverage = k.alpha_to_coverage, d.alpha_to_one = k.alpha_to_one;
+    d.depth_never = k.depth_never, d.two_side = k.two_side, d.clamp_color = k.clamp_color;
+    d.poly_stipple = k.poly_stipple, d.point_smooth = k.point_smooth;
+    bool ok = true;
+    for (const sh::Io& io : k.link) ok &= d.link.push(io);
+    return ok;
+}
 
 // Compiled once per key; compile errors stay cached so that later draws decline at once
 Variant* variant(const Gpu& g, Shader& s, const sh::Module& m, const Key& k, const char** why) {
     Variant* v = s.variants;
-    while (v && !matches(*v, k)) v = v->next;
+    while (v && !same_key(v->key, k)) v = v->next;
     if (!v) {
         v = usr::make<Variant>();
         if (!v) return fail(why, "out of memory"), nullptr;
-        for (uint32_t i = 0; i < kMaxAttribs; ++i) v->attribs[i] = k.attribs[i];
-        for (uint32_t i = 0; i < kMaxRenderTargets; ++i) v->rts[i] = k.rts[i];
-        v->clip_z = k.clip_z_minus_one, v->flat_colors = k.flat_colors, v->points = k.points, v->lod_bias = k.lod_bias;
-        v->clip_planes = k.clip_planes, v->cull_mask = k.cull_mask;
-        v->alpha_to_coverage = k.alpha_to_coverage, v->alpha_to_one = k.alpha_to_one;
-        v->samples = k.samples, v->sample_mask = k.sample_mask, v->depth_never = k.depth_never, v->img_slice = k.img_slice;
-        bool ok = true;
-        for (const sh::Io& io : k.link) ok &= v->link.push(io);
-        if (!ok) {
+        if (!copy_key(v->key, k)) {
             usr::destroy(v);
             return fail(why, "out of memory"), nullptr;
         }
@@ -122,7 +120,13 @@ Variant* variant(const Gpu& g, Shader& s, const sh::Module& m, const Key& k, con
     }
     if (!v->compiled) {
         v->compiled = true;
-        if (!compile(m, k, v->prog) && !v->prog.error) v->prog.error = "shader compile";
+        sh::Module pm;
+        const sh::Module* src = &m;
+        if (k.point_smooth) {
+            if (!gpu::core::util::point_aa_fs(m, pm)) v->prog.error = "smooth point fragment shader";
+            src = &pm;
+        }
+        if (!v->prog.error && !compile(*src, k, v->prog) && !v->prog.error) v->prog.error = "shader compile";
     }
     if (v->prog.error) return fail(why, v->prog.error), nullptr;
     if (!v->code) {
@@ -197,7 +201,8 @@ bool vs_key(const pp::State& st, const sh::Module& vs, Key& k, const char** why)
 // Varyings in vertex output order: smooth, flat, then linear ones, as the varying counts group them
 // (agx_nir_lower_uvs.c:258-278)
 // cull_mask: the cull flags (Key::cull_mask) follow the linear inputs
-bool fs_link(const sh::Module& fs, bool flat_colors, uint8_t cull_mask, gpu::Vec<sh::Io>& link) {
+// two_side: kBackColor i follows kColor i (bit i)
+bool fs_link(const sh::Module& fs, bool flat_colors, uint8_t cull_mask, uint8_t two_side, gpu::Vec<sh::Io>& link) {
     for (uint32_t cls = 0; cls < 3; ++cls) {
         for (const sh::Io& io : fs.inputs) {
             if (!user_varying(io.sem)) continue;
@@ -206,6 +211,10 @@ bool fs_link(const sh::Module& fs, bool flat_colors, uint8_t cull_mask, gpu::Vec
             sh::Io l;
             l.sem = io.sem, l.index = io.index, l.interp = in;
             if (!link.push(l)) return false;
+            if (io.sem == sh::Sem::kColor && io.index < 8 && (two_side >> io.index & 1)) {
+                l.sem = sh::Sem::kBackColor;
+                if (!link.push(l)) return false;
+            }
         }
         for (uint32_t gi = 0; cls == static_cast<uint32_t>(sh::Interp::kNoPerspective) && gi < 2; ++gi) {
             if (!(cull_mask >> (4 * gi) & 0xfu)) continue;
@@ -261,13 +270,13 @@ uint32_t view_last_level(const pp::Texture& t) {
 bool gpu_layout(const pp::Surface& s) { return s.tiling || (!s.pitch && s.tex_width); }
 
 // Multisampled depth/stencil textures come in the driver layout of pipe_tex_size, not pipe_zs_size
-bool zs_ms_texture(const pp::Texture& t) {
-    return t.driver_layout && t.samples > 1 && (pp::fmt_info(t.fmt).kind == pp::kDepth || t.fmt == PipeFmt::kS8Uint);
-}
-bool zs_target(const pp::Surface& s) { return s.driver_zs || (s.samples > 1 && gpu_layout(s) && s.layers == 1); }
+bool zs_fmt(PipeFmt f) { return pp::fmt_info(f).kind == pp::kDepth || f == PipeFmt::kS8Uint; }
+bool zs_driver_texture(const pp::Texture& t) { return t.driver_layout && zs_fmt(t.fmt); }
+// Depth/stencil BOs, or one layer and level of a depth/stencil texture in the driver layout
+bool zs_target(const pp::Surface& s) { return s.driver_zs || (gpu_layout(s) && zs_fmt(s.fmt) && s.layers == 1); }
 bool zs_surface_layout(const pp::Surface& s, ZsLayout& l) {
     if (s.driver_zs) return zs_layout(s.fmt, s.width, s.height, l);
-    return s.level == 0 && s.layer == 0 && zs_layout(s.fmt, s.tex_width, s.tex_height, l, s.samples);
+    return s.level < s.levels && s.layer < s.depth && zs_layout(s.fmt, s.tex_width, s.tex_height, l, s.samples, s.depth, s.levels);
 }
 
 // Standard sample positions of the PPP multisample control, x | y << 4 per byte in 1/16 pixel (agx_state.c:3258)
@@ -276,33 +285,40 @@ uint32_t sample_positions_word(uint32_t samples) { return samples == 4 ? 0xeaa26
 // Format a view samples: the stencil of a depth/stencil format reads as S8 uint in R
 abi::PipeFmt sampled_fmt(const pp::Texture& t) { return t.stencil ? abi::PipeFmt::kS8Uint : t.fmt; }
 
-// Depth or stencil plane of a single-level BO in the driver layout (zs_layout): R16 unorm, R32 float or R8 uint
-// with the format's R001 swizzle (formats.c ZS rows), GPU tiled as the render target uses it
+// Depth or stencil plane in the driver layout (zs_layout): R16 unorm, R32 float or R8 uint with the format's R001
+// swizzle (formats.c ZS rows), GPU tiled as the render target uses it; BOs of pipe_zs_size hold one 2D level
 bool zs_texture_desc(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kTextureBytes], const char** why) {
     ZsLayout l;
     fmt::Info fi;
     const uint32_t ns = t.samples ? t.samples : 1;
-    if (!(ns > 1 ? zs_ms_layout(t, l) : zs_layout(t.fmt, t.width, t.height, l)) || !fmt::info(sampled_fmt(t), fi))
+    if (!(t.driver_zs ? zs_layout(t.fmt, t.width, t.height, l) : zs_tex_layout(t, l)) || !fmt::info(sampled_fmt(t), fi))
         return fail(why, "depth/stencil texture");
     if (t.stencil ? !l.stencil : !l.depth) return fail(why, "depth/stencil texture plane");
+    const layout::Layout& pl = t.stencil ? l.s : l.z;
     desc::Texture d;
-    const bool ms_ok = ns > 1 && t.target == abi::PipeTexTarget::k2DMS;
-    if (t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect && !ms_ok)
-        return fail(why, "depth/stencil texture target");
-    // zs_layout and zs_ms_layout hold one layer, without a layer stride
-    if (t.first_layer || pp::view_layers(t) != 1) return fail(why, "depth/stencil texture layers");
-    d.dim = ns > 1 ? desc::TexDim::k2DMs : desc::TexDim::k2D, d.layout = desc::Layout::kGpu, d.samples = ns;
+    using T = abi::PipeTexTarget;
+    const bool ms = t.target == T::k2DMS || t.target == T::k2DMSArray;
+    if (ms != (ns > 1) || t.target == T::k3D || !tex_dim(t.target, d.dim)) return fail(why, "depth/stencil texture target");
+    const bool cube = t.target == T::kCube || t.target == T::kCubeArray;
+    const uint32_t layers = pp::view_layers(t);
+    if (uint64_t{t.first_layer} + layers > pl.d.depth || (cube && layers % 6)) return fail(why, "depth/stencil texture layers");
+    if ((t.target == T::k2D || t.target == T::kRect || t.target == T::k2DMS) && layers != 1)
+        return fail(why, "depth/stencil texture layers");
+    d.layout = desc::Layout::kGpu, d.samples = ns;
     d.channels = fi.channels, d.type = fi.type;
     fmt::compose(fi, t.swizzle, d.swz);
     d.width = t.width, d.height = t.height;
-    d.address = g.va(g.ctx, t.mem.vram) + (t.stencil ? l.s_offset : 0);
-    d.page_aligned_layers = (t.stencil ? l.s : l.z).page_aligned_layers;
+    d.first_level = t.driver_zs ? 0 : t.base_level, d.last_level = t.driver_zs ? 0 : view_last_level(t);
+    if (d.first_level > d.last_level) return fail(why, "texture levels");
+    d.mipmapped = pl.levels > 1, d.depth = layers / (cube ? 6u : 1u);
+    d.address = g.va(g.ctx, t.mem.vram) + (t.stencil ? l.s_offset : 0) + zs_plane_offset(pl, t.first_layer, 0);
+    d.page_aligned_layers = pl.page_aligned_layers;
     if (!desc::pack_texture(d, out)) return fail(why, "texture descriptor");
     return true;
 }
 
 bool texture_desc(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kTextureBytes], const char** why) {
-    if (t.driver_zs || zs_ms_texture(t)) return zs_texture_desc(g, t, out, why);
+    if (t.driver_zs || zs_driver_texture(t)) return zs_texture_desc(g, t, out, why);
     fmt::Info fi;
     if (t.stencil || !fmt::info(t.fmt, fi) || fi.depth || fi.stencil) return fail(why, "texture format");
     desc::Texture d;
@@ -608,7 +624,7 @@ struct Uniforms {
 };
 // grid: compute, the address of the dispatch's three u32 workgroup counts
 bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp::Draw& d, const Program& p,
-                     Uniforms& out, const char** why, uint64_t grid = 0) {
+                     Uniforms& out, const char** why, uint64_t grid = 0, uint32_t fb_height = 0) {
     const StageMem sm = stage_mem(st, stage);
     const uint32_t n = static_cast<uint32_t>(p.uniforms.size());
     out.halves = 2 * n;
@@ -618,7 +634,7 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
     if (!g.alloc(g.ctx, uint64_t{n} * 4, kDataAlign, false, out.va, cpu)) return fail(why, "out of pass memory");
     uint64_t cbuf_va[pp::kMaxCbufs] = {};
     uint64_t attr_va[kMaxAttribs] = {};
-    uint64_t null_va = 0;
+    uint64_t null_va = 0, stipple_va = 0;
     auto null_buf = [&]() {
         uint8_t* cpu0 = nullptr;
         return null_va || g.alloc(g.ctx, 16, 16, false, null_va, cpu0);
@@ -724,6 +740,17 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
         case UniformKind::kGridAddrHi:
             if (!grid) return fail(why, "workgroup counts outside compute");
             v = static_cast<uint32_t>(u.kind == UniformKind::kGridAddrLo ? grid : grid >> 32);
+            break;
+        case UniformKind::kStippleAddrLo:
+        case UniformKind::kStippleAddrHi:
+            // Row y of the target: pattern row y, or h - 1 - y counted from the bottom (sw_pipe_rast.cc)
+            if (!stipple_va) {
+                uint32_t rows[32];
+                const bool lower = st.rs.flags & abi::kPipeRsFragCoordLowerLeft;
+                for (uint32_t y = 0; y < 32; ++y) rows[y] = st.rs.poly_stipple[lower ? (fb_height - 1 - y) & 31u : y];
+                if (!upload(g, rows, sizeof(rows), 16, false, stipple_va)) return fail(why, "out of pass memory");
+            }
+            v = static_cast<uint32_t>(u.kind == UniformKind::kStippleAddrLo ? stipple_va : stipple_va >> 32);
             break;
         case UniformKind::kPointSize: {
             // agx_state.c:5075; GL clamps to the supported range (caps: 1 to 511.95)
@@ -945,6 +972,24 @@ bool tib_of(const pp::State& st, layout::Tib& tib, const char** why) {
     return true;
 }
 
+bool ms_raster(const pp::State& st) { return (st.rs.flags & abi::kPipeRsMultisample) && pp::target_samples(st) > 1; }
+// Triangles drawn as lines on a face
+bool poly_lines(const pp::State& st, abi::PipePrim p) {
+    return !is_points(p) && !is_lines(p) &&
+           (st.rs.poly_front == abi::PipePolyMode::kLine || st.rs.poly_back == abi::PipePolyMode::kLine);
+}
+
+// Colour inputs whose back colour the vertex shader writes
+uint8_t two_side_colors(const sh::Module& vs, const sh::Module& fs) {
+    uint8_t m = 0;
+    for (const sh::Io& in : fs.inputs) {
+        if (in.sem != sh::Sem::kColor || in.index >= 8) continue;
+        for (const sh::Io& o : vs.outputs)
+            if (o.sem == sh::Sem::kBackColor && o.index == in.index) m |= static_cast<uint8_t>(1u << in.index);
+    }
+    return m;
+}
+
 bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     desc::Primitive prim;
     if (!primitive(d.prim, prim)) return fail(why, "primitive type");
@@ -954,11 +999,11 @@ bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     if (st.count_prims || st.count_stats) return fail(why, "primitive and statistics queries");
     if (st.rs.clip_mask >> 8) return fail(why, "clip distances past 8");
     if (st.ds.bounds) return fail(why, "depth bounds");
-    if (st.stencil.valid()) return fail(why, "separate stencil target");
     if (st.zs.valid() && !zs_target(st.zs)) return fail(why, "depth/stencil target not in the driver layout");
-    constexpr uint32_t kUnsupportedRs = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsLineStipple |
-                                        abi::kPipeRsPolyStipple | abi::kPipeRsTwoSide | abi::kPipeRsClampFragColor;
-    if (st.rs.flags & kUnsupportedRs) return fail(why, "rasterizer mode");
+    if (is_lines(d.prim) || poly_lines(st, d.prim)) {
+        if (st.rs.flags & abi::kPipeRsLineSmooth) return fail(why, "smooth lines");
+        if (st.rs.flags & abi::kPipeRsLineStipple) return fail(why, "line stipple");
+    }
     const uint32_t ns = pp::target_samples(st);
     if (ns != 1 && ns != 2 && ns != 4) return fail(why, "sample count");
     if (st.ms.per_sample(ns)) return fail(why, "sample shading");
@@ -1005,7 +1050,8 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     if (vs.stage != sh::Stage::kVertex || fs.stage != sh::Stage::kFragment) return fail(why, "shader stages");
     const bool flat_colors = st.rs.flags & abi::kPipeRsFlatShade;
     const uint8_t cm = cull_mask(*st.vs_ir);
-    if (!fs_link(*st.fs_ir, flat_colors, cm, pr.link)) return fail(why, "out of memory");
+    const uint8_t two = st.rs.flags & abi::kPipeRsTwoSide ? two_side_colors(*st.vs_ir, *st.fs_ir) : 0;
+    if (!fs_link(*st.fs_ir, flat_colors, cm, two, pr.link)) return fail(why, "out of memory");
     Key vk;
     if (!vs_key(st, *st.vs_ir, vk, why)) return false;
     // Points, also of polygons in point mode
@@ -1023,6 +1069,16 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     fk.sample_mask = static_cast<uint8_t>(st.ms.mask & ((1u << fk.samples) - 1u));
     fk.img_slice = slice_images(st, pp::kStageFs);
     fk.cull_mask = cm;
+    fk.two_side = two;
+    fk.clamp_color = st.rs.flags & abi::kPipeRsClampFragColor;
+    if ((st.rs.flags & abi::kPipeRsPolyStipple) && !is_points(d.prim) && !is_lines(d.prim))
+        fk.poly_stipple = static_cast<uint8_t>((st.rs.poly_front == abi::PipePolyMode::kFill ? 1 : 0) |
+                                               (st.rs.poly_back == abi::PipePolyMode::kFill ? 2 : 0));
+    // Smooth points (GL 2.1 section 3.3.2) on single-sampled rasterization: the squares weighted by their circle
+    fk.point_smooth = (st.rs.flags & abi::kPipeRsPointSmooth) && vk.points && !ms_raster(st) &&
+                      (is_points(d.prim) || (st.rs.poly_front == abi::PipePolyMode::kPoint && st.rs.poly_back == abi::PipePolyMode::kPoint));
+    if ((st.rs.flags & abi::kPipeRsPointSmooth) && vk.points && !ms_raster(st) && !fk.point_smooth)
+        return fail(why, "smooth points on one polygon face");
     // hk_cmd_draw.c:2684-2686: memory writes run under ALWAYS with a NaN depth instead of the skipping NEVER
     fk.depth_never = st.zs.valid() && st.ds.depth_test && st.ds.depth_func == abi::PipeCompare::kNever && writes_memory(*st.fs_ir);
     vk.lod_bias = lod_bias_units(st, 0, vs.sampled), fk.lod_bias = lod_bias_units(st, pp::kStageFs, fs.sampled);
@@ -1304,10 +1360,20 @@ uint32_t zls_stride(const layout::Layout& l) {
 bool zls(const Gpu& g, const Pass& p, Zls& z, const char** why) {
     z = Zls{};
     z.bg_vals = 0x300; // agx_pipe.c:1256
-    if (!p.zs.valid()) return true;
-    ZsLayout l;
-    if (!zs_target(p.zs) || !zs_surface_layout(p.zs, l)) return fail(why, "depth/stencil layout");
-    const uint64_t base = g.va(g.ctx, p.zs.mem.vram);
+    if (!p.zs.valid() && !p.stencil.valid()) return true;
+    ZsLayout l, sl;
+    if (p.zs.valid() && (!zs_target(p.zs) || !zs_surface_layout(p.zs, l))) return fail(why, "depth/stencil layout");
+    if (p.stencil.valid() && (!zs_target(p.stencil) || !zs_surface_layout(p.stencil, sl) || !sl.stencil))
+        return fail(why, "stencil layout");
+    // A layer and level of textures: the plane address there, the layer stride as for the whole (agx_pipe.c:1270-1330)
+    auto at = [&](const pp::Surface& t, const layout::Layout& pl, uint64_t plane) {
+        return g.va(g.ctx, t.mem.vram) + plane + (t.driver_zs ? 0 : zs_plane_offset(pl, t.layer, t.level));
+    };
+    const uint64_t base = p.zs.valid() && l.depth ? at(p.zs, l.z, 0) : 0;
+    uint64_t s_base = p.zs.valid() && l.stencil ? at(p.zs, l.s, l.s_offset) : 0;
+    if (p.stencil.valid()) {
+        l.stencil = true, l.s = sl.s, s_base = at(p.stencil, sl.s, sl.s_offset);
+    }
     desc::ZlsControl c;
     if (l.depth) {
         c.z_store = true, c.z_load = !(p.clear & abi::kPipeClearDepth);
@@ -1319,7 +1385,7 @@ bool zls(const Gpu& g, const Pass& p, Zls& z, const char** why) {
     }
     if (l.stencil) {
         c.s_store = true, c.s_load = !(p.clear & abi::kPipeClearStencil);
-        z.s_base = base + l.s_offset, z.s_stride = zls_stride(l.s);
+        z.s_base = s_base, z.s_stride = zls_stride(l.s);
         z.bg_vals |= p.clear_stencil;
     }
     z.control = desc::zls_control(c);
@@ -1349,12 +1415,22 @@ bool tex_layout(const pp::Texture& t, layout::Layout& l) {
     return tex_layout(t.fmt, t.target, t.width, t.height, t.depth, t.levels, t.samples, l);
 }
 
-bool zs_ms_layout(const pp::Texture& t, ZsLayout& l) {
-    return t.samples > 1 && t.levels == 1 && t.depth == 1 && t.target == abi::PipeTexTarget::k2DMS &&
-           zs_layout(t.fmt, t.width, t.height, l, t.samples);
+bool zs_tex_layout(const pp::Texture& t, ZsLayout& l) {
+    using T = abi::PipeTexTarget;
+    const uint32_t ns = t.samples ? t.samples : 1;
+    if (t.target == T::k1D || t.target == T::k1DArray || t.target == T::k3D || t.target == T::kBuffer) return false;
+    if (ns > 1 && (t.levels != 1 || t.depth != 1)) return false;
+    return zs_layout(t.fmt, t.width, t.height, l, ns, t.depth, t.levels);
 }
 
-bool zs_layout(PipeFmt f, uint32_t width, uint32_t height, ZsLayout& l, uint32_t samples) {
+uint64_t zs_tex_size(const pp::Texture& t) {
+    ZsLayout l;
+    const bool zs_bo = (t.samples ? t.samples : 1) == 1 && t.levels <= 1 && t.depth <= 1 &&
+                       (t.target == abi::PipeTexTarget::k2D || t.target == abi::PipeTexTarget::kRect);
+    return !zs_bo && zs_tex_layout(t, l) ? l.size : 0;
+}
+
+bool zs_layout(PipeFmt f, uint32_t width, uint32_t height, ZsLayout& l, uint32_t samples, uint32_t layers, uint32_t levels) {
     l = ZsLayout{};
     fmt::Info fi;
     if (!fmt::info(f, fi) || (!fi.depth && !fi.stencil)) return false;
@@ -1362,6 +1438,7 @@ bool zs_layout(PipeFmt f, uint32_t width, uint32_t height, ZsLayout& l, uint32_t
     layout::Desc d;
     d.tiling = layout::Tiling::kGpu;
     d.width = width ? width : 1, d.height = height ? height : 1, d.samples = samples ? samples : 1;
+    d.depth = layers ? layers : 1, d.levels = levels ? levels : 1;
     d.zs = d.renderable = true;
     if (l.depth) {
         d.bytes = l.z16 ? 2 : 4;
@@ -1377,16 +1454,18 @@ bool zs_layout(PipeFmt f, uint32_t width, uint32_t height, ZsLayout& l, uint32_t
     return true;
 }
 
-bool zs_copy(const ZsLayout& l, PipeFmt fmt, uint8_t* image, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-             const uint8_t* src, uint8_t* dst) {
+bool zs_copy(const ZsLayout& l, PipeFmt fmt, uint8_t* image, uint32_t layer, uint32_t level, uint32_t x, uint32_t y,
+             uint32_t w, uint32_t h, const uint8_t* src, uint8_t* dst) {
     const uint32_t bytes = pp::fmt_info(fmt).bytes;
-    const uint32_t zw = l.depth ? layout::el_w(l.z, 0) : layout::el_w(l.s, 0), zh = l.depth ? layout::el_h(l.z, 0) : layout::el_h(l.s, 0);
+    const layout::Layout& pl = l.depth ? l.z : l.s;
+    if (level >= pl.levels || layer >= pl.d.depth) return false;
+    const uint32_t zw = layout::el_w(pl, level), zh = layout::el_h(pl, level);
     if (!bytes || uint64_t{x} + w > zw || uint64_t{y} + h > zh) return false;
     for (uint32_t j = 0; j < h; ++j)
         for (uint32_t i = 0; i < w; ++i) {
             const size_t at = (size_t{j} * w + i) * bytes;
-            uint8_t* z = l.depth ? image + layout::offset(l.z, 0, 0, x + i, y + j) : nullptr;
-            uint8_t* st = l.stencil ? image + l.s_offset + layout::offset(l.s, 0, 0, x + i, y + j) : nullptr;
+            uint8_t* z = l.depth ? image + layout::offset(l.z, layer, level, x + i, y + j) : nullptr;
+            uint8_t* st = l.stencil ? image + l.s_offset + layout::offset(l.s, layer, level, x + i, y + j) : nullptr;
             switch (fmt) {
             case PipeFmt::kZ16Unorm:
             case PipeFmt::kZ32Float:
@@ -1454,14 +1533,20 @@ bool pass_begin(const pp::State& st, Pass& p, const char** why) {
         if (!p.width || st.color[i].width < p.width) p.width = st.color[i].width;
         if (!p.height || st.color[i].height < p.height) p.height = st.color[i].height;
     }
-    p.zs = st.zs;
+    p.zs = st.zs, p.stencil = st.stencil;
     ZsLayout zl;
     if (st.zs.valid() && (!zs_target(st.zs) || !zs_surface_layout(st.zs, zl)))
         return fail(why, "depth/stencil target not in the driver layout");
+    // A stencil target of its own (kPipeFeat2StencilTarget): its S8 plane replaces the depth target's
+    if (st.stencil.valid() && (!zs_target(st.stencil) || !zs_surface_layout(st.stencil, zl) || !zl.stencil ||
+                               (st.stencil.samples ? st.stencil.samples : 1) != p.samples))
+        return fail(why, "stencil target not in the driver layout");
     if (p.samples != 1 && p.samples != 2 && p.samples != 4) return fail(why, "sample count");
-    if (st.zs.valid()) {
-        if (!p.width || st.zs.width < p.width) p.width = st.zs.width;
-        if (!p.height || st.zs.height < p.height) p.height = st.zs.height;
+    const pp::Surface* zs[2] = {&st.zs, &st.stencil};
+    for (const pp::Surface* z : zs) {
+        if (!z->valid()) continue;
+        if (!p.width || z->width < p.width) p.width = z->width;
+        if (!p.height || z->height < p.height) p.height = z->height;
     }
     if (!p.width || !p.height) return fail(why, "no render target");
     p.vdm.clear(), p.scissors.clear(), p.depth_bias.clear(), p.draws = 0, p.scratch_vs = p.scratch_fs = 0;
@@ -1520,7 +1605,7 @@ bool pass_matches(const Pass& p, const pp::State& st) {
                a.width == b.width && a.height == b.height && a.pitch == b.pitch && a.samples == b.samples;
     };
     const uint32_t n = st.ncolor < kMaxRenderTargets ? st.ncolor : kMaxRenderTargets;
-    if (n != p.ncolor || !same(p.zs, st.zs)) return false;
+    if (n != p.ncolor || !same(p.zs, st.zs) || !same(p.stencil, st.stencil)) return false;
     for (uint32_t i = 0; i < n; ++i)
         if (!same(p.color[i], st.color[i])) return false;
     return true;
@@ -1600,7 +1685,7 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
     if (!upload_uniforms(g, st, kStageVs, d, vp, vu, why) || !bind_textures(g, st, kStageVs, vp.tex_units, vp.images, vb, why) ||
         !vs_usc(g, *pr.vs, vu, vb, vs_off, why))
         return false;
-    if (!upload_uniforms(g, st, pp::kStageFs, d, fp, fu, why) ||
+    if (!upload_uniforms(g, st, pp::kStageFs, d, fp, fu, why, 0, p.height) ||
         !bind_textures(g, st, pp::kStageFs, fp.tex_units, fp.images, fb, why) || !fs_usc(g, *pr.fs, fu, fb, p.tib, fs_off, why) ||
         !cf_bindings(g, st, vp, fp, pr.link, cf_off, ncf, why))
         return false;
@@ -1651,7 +1736,7 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
         face.stencil_ref = s.ref, face.line_width = line_width(st.rs.line_width);
         face.polygon = poly_mode(f ? st.rs.poly_back : st.rs.poly_front);
         face.disable_depth_write = !st.ds.depth_test || !st.ds.depth_write;
-        face.depth_func = st.ds.depth_test && !pr.fs->depth_never ? static_cast<desc::ZsFunc>(st.ds.depth_func) : desc::ZsFunc::kAlways;
+        face.depth_func = st.ds.depth_test && !pr.fs->key.depth_never ? static_cast<desc::ZsFunc>(st.ds.depth_func) : desc::ZsFunc::kAlways;
         // agx_helpers.h:175-191: disables ANDed with the face words
         face2.disable_depth_write = true, face2.depth_func = desc::ZsFunc::kAlways;
         face2.conservative = fp.writes_depth ? desc::ConservativeDepth::kAny : desc::ConservativeDepth::kUnchanged;

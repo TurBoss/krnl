@@ -51,6 +51,8 @@ the directed and 80% of the random flips; at 2026-12-24 94% (421/450, with spill
 after multisampling 93% (530/570) and 89% (2578/2912), after texture ops 92% (562/610), after storage buffers
 91% (996/1090; the survivors left are mostly select conditions at bounds no test value hits), after images 90%
 (1250/1390), after compute 88% (1622/1835) and 89% (2578/2912), after cull distances 88% (1703/1925).
+Hand mutations of the encoder (`encode_test`): two-sided colour, clamping, polygon stipple, smooth points,
+separate stencil and layered depth textures 24/24 (one equivalent mutant left out, its line removed).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -204,12 +206,34 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   Z32F, z24 / (2^24 - 1), exact both ways), then a page-aligned S8 plane. `PassWords::zls` carries the ZLS control
   (load unless cleared, store always), plane addresses and strides, ZLS pixels, clear depth (Z16 as unorm with the
   integer flag) and 0x300 | clear stencil. A pass with a clear processes empty tiles. `zs_copy` converts between
-  packed rows and the planes for `pipe_tex_read/write`.
+  packed rows and the planes for `pipe_tex_read/write`, at any layer and level.
+- Depth/stencil textures with layers or levels (`pipe_tex_size` = `zs_tex_size`: mipmapped, array, cube and cube
+  array 2D, multisampled 2D) use `zs_layout` with every layer and level; single-level single-sample 2D stays with
+  `pipe_zs_size`. Targets of one layer and level get the plane address there and the stride of the whole texture
+  (`((layer stride pages - 1) << 14) | 1`, agx_pipe.c:1270-1330); views start at the first layer's planes, cube
+  views take depth = layers / 6.
+- Separate stencil targets (`kPipeFeat2StencilTarget`): the stencil target's S8 plane replaces that of the depth
+  target in the ZLS words; both must be in the driver layout with the same samples, the pass is the smaller extent.
+- Two-sided colour (`Key::two_side`): fragment colour inputs whose `kBackColor` the vertex shader writes get that
+  varying linked after the colour and select it where `get_sr` 62 (backfacing) is set, as st_nir_lower_two_sided
+  (the hardware has no back colour). Fragment colour clamping (`Key::clamp_color`) clamps colour outputs to [0, 1]
+  before targets other than integer ones.
+- Polygon stipple (`Key::poly_stipple`, per face that is filled): the fragment shader loads row y & 31 of a
+  32-word pattern (`UniformKind::kStippleAddr`, rows flipped for a lower-left origin) and drops pixels whose bit
+  31 - (x & 31) is clear, as agx's polygon stipple prolog (agx_nir_lower_poly_stipple.c). Dropped and culled pixels
+  discard before the early test trigger so they are not counted.
+- Smooth points (single-sample, points or both faces as points): the fragment shader is replaced by
+  `core/util/prim_aa.cc` `point_aa_fs` (coverage from the point coordinate and its derivatives, as on GCN).
 - Blits (`pipe_blit_region`): unscaled colour blits as a pass without draws that processes empty tiles. Its
   background program reads the source at sx = a + x (a - x mirrored) inside the clipped rectangle and the previous
   destination outside: the average of the samples when resolving (sample 0 of integers, the sum times 0.5 or 0.25
   as `sw_pipe_blit_region` divides), sample s for copies between equal counts, the one sample to every sample of a
   multisampled destination. Scaled, depth/stencil and overlapping blits are declined.
+- Smooth lines and line stipple (lines, and faces drawn as lines) are declined: they need geometry expansion
+  (quads per line segment with coverage, `line_aa_gs`, or a stipple counter along strips) that AGX only has
+  through the compute geometry path below; Mesa asahi ignores both (no `lower_line_stipple`/smooth flags). Depth
+  bounds is not reachable: libGL has no EXT_depth_bounds_test and Vulkan reports `depthBounds` only with
+  `kPipeFeat2DepthBounds`, which is not offered (no documented ISP depth bounds state; Honeykrisp reports false).
 - Occlusion queries: draws with `count_samples` set visibility mode "counting" and the FRAGMENT_OCCLUSION_QUERY
   index of a 64-bit slot (agx_state.c:3565-3700); consecutive counting draws share a slot, a non-counting draw or
   `pass_query_boundary()` (to be called at query begin and end) starts the next one. `PassWords::oq_slots` sizes
@@ -278,11 +302,9 @@ What libGL and Vulkan need beyond the caps, by the level they would open. GL sta
 - GL 3.3: GPU timer queries (gpu-srv reports its CPU clock; no timer query in the hooks).
 - GL 4.0: sample shading and interpolation ops, tessellation, doubles; `max_gather_comps` (Tg4 is compiled; libGL
   needs the integer claim for gathers, so it is set with that).
-- Declined draws that a 2.1 context can reach: two-sided colour (`kPipeRsTwoSide`), fragment colour clamping,
-  line and polygon stipple, smooth lines and points, depth bounds, separate stencil targets, scaled and
-  depth/stencil blits, depth textures other than single-layer 2D, rectangle and 2D multisample (shadow cube maps
-  and depth arrays: `zs_layout` has no layer stride). gpu-srv takes these to software only where software
-  reaches the driver's layouts.
+- Declined draws that a 2.1 context can reach: line stipple and smooth lines (see Draw encoder), smooth points
+  on one polygon face drawn as points, scaled and depth/stencil blits. gpu-srv takes these to software only where
+  software reaches the driver's layouts.
 
 ## Geometry and tessellation (design, not implemented)
 
@@ -412,8 +434,12 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 5. Occlusion queries (piglit occlusion_query, arb_occlusion_query2) with draws in one pass and across passes, and
    2x/4x multisampled targets with resolves (ext_framebuffer_multisample): counts and resolved pixels against the
    software path.
-6. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
-7. Without the options the firmware is not touched and gpu-srv renders in software.
+6. GL 2.1 conversions against the software path: piglit two-sided colour (vp-two-side, glsl-gl_FrontColor and
+   back colour tests), clamping (arb_color_buffer_float clamp), polygon stipple (gl-1.0-polygon-stipple, with a
+   window y flip), point smooth (point-sprite and smooth point tests), depth cube and array textures
+   (fbo-depth-array, texture shadow cube), separate stencil attachments (fbo-stencil, fbo-depthstencil).
+7. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
+8. Without the options the firmware is not touched and gpu-srv renders in software.
 
 ### Firmware UNVERIFIED (nothing here has run on hardware)
 
@@ -498,6 +524,11 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 - Storage: the `atomic` encoding (applegpu models bits 45-46 as one field that selects 64-bit min/max with
   cmpxchg; Mesa's reading is used), the hardware dropping helper stores, NaN depth under ALWAYS for NEVER, the
   barrier sequence, and that writes of a pass are visible to later passes without more than the pass end.
+- GL 2.1 conversions: `get_sr` 62 as backfacing with the PPP winding (two-sided colour), the polygon stipple
+  `device_load` from the pattern upload with the window y flip, discards ahead of the early test trigger for
+  culled and stippled pixels, smooth point coverage from point coordinate derivatives, ZLS addresses and the layer
+  stride at a texture's layer and level (Mesa's agx_pipe.c), the S8 plane of a separate stencil target in place
+  of the depth target's.
 - Compute: the CDM block layouts and barrier bits, registers unk 4 (0 in gallium's compute path, 1 in the linked
   path), which SIMD group a thread index lands in (x fastest, 32 threads each assumed by the interpreter),
   threadgroup memory starting undefined, `threadgroup_atomic` bit 40 for cmpxchg (applegpu 0x81, Mesa 0x80 is

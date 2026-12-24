@@ -83,6 +83,7 @@ struct Isel {
     bool cs = false;
     bool early = false, stores = false; // FS: depth/stencil tests at the start; memory writes
     uint32_t img_read = 0;              // image units the shader loads from
+    uint32_t backfacing = kNoV;         // FS: get_sr of the facing, once
     uint32_t culled = kNoV;             // FS: 1 where a cull distance drops the primitive
     Opd live_mask; // FS after early tests: samples st_tile may write (16-bit), none: all
     LInst dummy;
@@ -1187,6 +1188,43 @@ struct Isel {
         return kFsCfFirst + 4 * (static_cast<uint32_t>(key.link.size()) + extra++);
     }
 
+    // A varying's four components, flat ones the provoking vertex's value
+    bool varying(const sh::Io& io, uint32_t& extra, uint32_t (&r)[4]) {
+        const uint32_t slot = link_slot(io, extra);
+        const bool flat = io.interp == sh::Interp::kFlat ||
+                          (key.flat_colors && (io.sem == sh::Sem::kColor || io.sem == sh::Sem::kBackColor));
+        Varying v;
+        v.sem = io.sem, v.index = io.index, v.interp = flat ? sh::Interp::kFlat : io.interp, v.slot = slot, v.comps = 4;
+        if (!out.varyings.push(v)) return fail("out of memory");
+        const uint32_t g = L.new_group(flat ? 12 : 4);
+        LInst& it = emit(flat ? LOp::kLdcf : LOp::kIter);
+        it.d = g, it.aux = slot, it.aux2 = 4;
+        it.aux3 = io.interp == sh::Interp::kSmooth && io.sem != sh::Sem::kPointCoord;
+        for (uint32_t c = 0; c < 4; ++c) r[c] = flat ? g + 3 * c + 2 : g + c;
+        return true;
+    }
+
+    // Polygon stipple (GL 2.1 section 3.5.6, agx_nir_lower_poly_stipple): pattern bit 31 - (x & 31) of row y & 31,
+    // killed with the culled pixels before any test
+    bool poly_stipple() {
+        const uint32_t x = A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kThreadPosInGridX));
+        const uint32_t y = A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kThreadPosInGridY));
+        const uint32_t base = uni_addr(UniformKind::kStippleAddrLo, UniformKind::kStippleAddrHi, 0);
+        const uint32_t row = bitop(kTtAnd, ov(y), oimm(31)), g = L.new_group(1);
+        LInst& ld = emit(LOp::kLoad);
+        ld.d = g, ld.s[0] = ou(base), ld.s[1] = ov(row), ld.aux = static_cast<uint32_t>(isa::MemFmt::kI32), ld.aux2 = 1;
+        emit(LOp::kWait).aux = 0;
+        const uint32_t sh = bitop(kTtXor, ov(bitop(kTtAnd, ov(x), oimm(31))), oimm(31));
+        uint32_t off = icsel(ICond::kUeq, ov(bitop(kTtAnd, ov(bfeil(oimm(0), ov(g), ov(sh))), oimm(1))), oimm(0), oimm(1), oimm(0));
+        if (key.poly_stipple != 3) {
+            if (backfacing == kNoV) backfacing = A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kBackfacing));
+            const bool front = key.poly_stipple & 1;
+            off = icsel(ICond::kUeq, ov(backfacing), oimm(0), front ? ov(off) : oimm(0), front ? oimm(0) : ov(off));
+        }
+        culled = culled == kNoV ? off : bitop(kTtOr, ov(culled), ov(off));
+        return true;
+    }
+
     bool fs_inputs() {
         uint32_t extra = 0;
         for (uint32_t i = 0; i < m.inputs.size(); ++i) {
@@ -1212,18 +1250,20 @@ struct Isel {
             }
             if (!io_varying(io.sem) || (io.sem == sh::Sem::kCullDist && io.index >= 2)) return fail("fragment shader input");
             if (io.sample) return fail("per-sample interpolation");
-            const uint32_t slot = link_slot(io, extra);
-            const bool flat = io.interp == sh::Interp::kFlat ||
-                              (key.flat_colors && (io.sem == sh::Sem::kColor || io.sem == sh::Sem::kBackColor));
-            Varying v;
-            v.sem = io.sem, v.index = io.index, v.interp = flat ? sh::Interp::kFlat : io.interp, v.slot = slot, v.comps = 4;
-            if (!out.varyings.push(v)) return fail("out of memory");
-            const uint32_t g = L.new_group(flat ? 12 : 4);
-            LInst& it = emit(flat ? LOp::kLdcf : LOp::kIter);
-            it.d = g, it.aux = slot, it.aux2 = 4;
-            it.aux3 = io.interp == sh::Interp::kSmooth && io.sem != sh::Sem::kPointCoord;
-            for (uint32_t c = 0; c < 4; ++c) ins[i * 4 + c] = flat ? g + 3 * c + 2 : g + c;
+            uint32_t front[4];
+            if (!varying(io, extra, front)) return false;
+            // Two-sided colour (nir_lower_two_sided_color.c): the back colour on back faces
+            if (io.sem == sh::Sem::kColor && io.index < 8 && (key.two_side >> io.index & 1)) {
+                sh::Io b = io;
+                b.sem = sh::Sem::kBackColor;
+                uint32_t back[4];
+                if (!varying(b, extra, back)) return false;
+                if (backfacing == kNoV) backfacing = A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kBackfacing));
+                for (uint32_t c = 0; c < 4; ++c) front[c] = icsel(ICond::kUeq, ov(backfacing), oimm(0), ov(front[c]), ov(back[c]));
+            }
+            for (uint32_t c = 0; c < 4; ++c) ins[i * 4 + c] = front[c];
         }
+        if (key.poly_stipple && !poly_stipple()) return false;
         // Cull distances (agx_nir_lower_cull_distance.c:105-131): culled where a flag's coefficients are all 0
         for (uint32_t gi = 0; gi < 2; ++gi) {
             const uint32_t gm = key.cull_mask >> (4 * gi) & 0xfu;
@@ -1533,6 +1573,18 @@ struct Isel {
         // decides it, NaN none). The others are killed before the depth output and blending (agx_nir_prolog_epilog.c:500-520).
         const uint32_t ns = key.samples > 1 && key.samples <= 4 ? key.samples : 1, all = (1u << ns) - 1u;
         const uint32_t api = key.sample_mask & all;
+        // Fragment colour clamping (ARB_color_buffer_float, nir_lower_clamp_color_outputs): not for integer targets
+        if (key.clamp_color) {
+            uint32_t first = 0;
+            while (first < kMaxRenderTargets && !key.rts[first].used) ++first;
+            for (uint32_t o = 0; o < m.outputs.size(); ++o) {
+                const sh::Io& io = m.outputs[o];
+                if (io.sem != sh::Sem::kColor && io.sem != sh::Sem::kColor1) continue;
+                const uint32_t t = io.sem == sh::Sem::kColor1 ? 0u : m.color0_all ? first : io.index;
+                if (t < kMaxRenderTargets && key.rts[t].used && key.rts[t].kind == RtKind::kInt) continue;
+                for (uint32_t c = 0; c < 4; ++c) outs[o * 4 + c] = clamp_to(RtKind::kUnorm, ov(outs[o * 4 + c])).v;
+            }
+        }
         uint32_t a2c = kNoV;
         for (uint32_t o = 0; key.alpha_to_coverage && o < m.outputs.size(); ++o) {
             if (m.outputs[o].sem != sh::Sem::kColor || m.outputs[o].index != 0) continue;
@@ -1625,6 +1677,15 @@ struct Isel {
             stores |= in.op == sh::Op::kStG || in.op == sh::Op::kAtomG || in.op == sh::Op::kStImg || in.op == sh::Op::kAtomImg;
             if (in.op == sh::Op::kLdImg && in.unit < 32) img_read |= 1u << in.unit;
         }
+        // Culled and stippled pixels are no fragments: dropped before early tests can count them
+        if (culled != kNoV) {
+            any_cf = out.kills = true;
+            emit(LOp::kIf).s[0] = ov(culled);
+            emit(LOp::kDiscard);
+            r0l(kKilledMask);
+            emit(LOp::kExit);
+            emit(LOp::kEndIf);
+        }
         // Early fragment tests that matter run at the start (agx_nir_lower_sample_mask.c:182-206)
         if (fs && m.early_depth) {
             bool kills = stores || key.alpha_to_coverage || (key.sample_mask & ((1u << key.samples) - 1u)) != (1u << key.samples) - 1u;
@@ -1635,14 +1696,6 @@ struct Isel {
                 LInst& sm = emit(LOp::kSampleMask);
                 sm.s[0] = oimm(0xff), sm.s[1] = oimm(0xff);
             }
-        }
-        if (culled != kNoV) {
-            any_cf = out.kills = true;
-            emit(LOp::kIf).s[0] = ov(culled);
-            if (!early) emit(LOp::kDiscard);
-            r0l(kKilledMask);
-            emit(LOp::kExit);
-            emit(LOp::kEndIf);
         }
         for (const sh::Inst& in : m.code)
             if (!inst(in)) return false;

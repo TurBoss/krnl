@@ -11,7 +11,7 @@ export TMPDIR=$PWD/$out/tmp
 . scripts/host-rivr.sh
 export BLEND_FLAGS="-std=c++20 -O1 -g -MD -Wall -Wextra -Werror -Wno-missing-field-initializers -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined -Iinclude -Iuser -Igpu -I. -isystem rivr -isystem rivr/comp"
 drv="$src/isa.cc $src/cg.cc $src/cg_ra.cc $src/desc.cc $src/format.cc $src/layout.cc $src/encode.cc"
-core="gpu/core/pipe.cc gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/util/sw_pipe.cc \
+core="gpu/core/pipe.cc gpu/core/shader/ir.cc gpu/core/util/prim_aa.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/util/sw_pipe.cc \
 $(ls gpu/core/util/sw_pipe_*.cc | tr '\n' ' ') gpu/core/util/sw_tex.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_compute.cc gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc"
 srcs="$drv $core $src/test/blend_test.cc"
 obj() { echo "$out/$(echo "$1" | tr / _).o"; }

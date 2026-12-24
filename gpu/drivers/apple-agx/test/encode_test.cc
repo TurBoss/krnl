@@ -12,6 +12,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <random>
 #include <memory>
 #include <string>
 #include <vector>
@@ -677,6 +678,237 @@ void t_cull() {
     st.vs = reinterpret_cast<pp::Shader*>(fx.vs), st.vs_ir = &fx.vsm;
 }
 
+// A draw through the encoder: its vertex shader on vertices 0-2, its fragment shader on lanes at pixel (x[l], y[l])
+// facing back[l], interpolated bindings of vertex l % 3 and flat ones of the provoking vertex; the point coordinate
+// binding takes pc(lane, comp)
+struct DrawRun {
+    std::vector<uint32_t> x, y, back;
+    std::function<float(uint32_t, uint32_t)> pc;
+    agxsim::Machine vs, fs;
+    std::vector<uint32_t> cf_sources; // per binding: source
+};
+bool run_draw(Fixture& fx, pp::State& st, const pp::Draw& d, DrawRun& r) {
+    enc::Pass pass;
+    const char* why = nullptr;
+    if (!enc::pass_begin(st, pass, &why) || !enc::draw(fx.g, pass, st, d, &why)) {
+        std::printf("  draw: %s\n", why ? why : "?");
+        return false;
+    }
+    enc::PassWords w;
+    const uint8_t* stream = enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+    if (!stream) return false;
+    Vdm v;
+    decode_draw(stream, v);
+    const uint8_t* pw = fx.mock.at(v.ppp, v.ppp_words * 4);
+    if (!pw) return false;
+    const Ppp s = decode_ppp(pw);
+    const Usc vu = decode_usc(fx.mock, kUscBase + v.vs_pipeline);
+    r.vs.lanes = 3;
+    map_memory(fx.mock, r.vs);
+    load_uniforms(fx.mock, vu, r.vs);
+    for (uint32_t l = 0; l < 3; ++l) r.vs.s32(2 * kVsVertexIdReg, l, l), r.vs.s32(2 * kVsInstanceIdReg, l, 0);
+    if (!r.vs.run(code_at(fx.mock, kUscBase + vu.code))) return std::printf("  vs: %s\n", r.vs.err.c_str()), false;
+    const uint32_t ncf = s.fs[0] >> 16 & 0x7f;
+    const uint8_t* cf = fx.mock.at(kUscBase + (uint64_t{s.fs[2]} >> 2 << 2), 4 + 4 * ncf);
+    if (!cf) return false;
+    const uint32_t lanes = static_cast<uint32_t>(r.x.size());
+    r.fs.lanes = lanes;
+    map_memory(fx.mock, r.fs);
+    r.fs.cf.assign(64, std::vector<uint32_t>(agxsim::kMaxLanes, 0));
+    for (uint32_t i = 0; i < ncf; ++i) {
+        const uint8_t* q = cf + 4 + 4 * i;
+        const uint32_t comps = uint32_t(bits(q, 0, 2)) + 1, shade = uint32_t(bits(q, 2, 3)), source = uint32_t(bits(q, 5, 3));
+        const uint32_t slot = uint32_t(bits(q, 8, 8)), reg = uint32_t(bits(q, 16, 8));
+        r.cf_sources.push_back(source);
+        for (uint32_t l = 0; l < lanes; ++l) {
+            const uint32_t vert = shade == 0 ? 0 : shade == 2 ? 2 : shade == 6 ? 1 : l % 3;
+            for (uint32_t c = 0; c < comps; ++c) {
+                uint32_t val = u(1.0f);
+                if (source == 1) val = r.vs.vary[vert][2];
+                else if (source == 2 && r.pc) val = u(r.pc(l, c));
+                else if (source == 0 && slot >= 2) val = r.vs.vary[vert][slot - 2 + 4 + c];
+                r.fs.cf[reg + c][l] = val;
+            }
+        }
+    }
+    const Usc fu = decode_usc(fx.mock, kUscBase + (uint64_t{s.fs[1]} >> 6 << 6));
+    load_uniforms(fx.mock, fu, r.fs);
+    for (uint32_t l = 0; l < lanes; ++l) {
+        r.fs.sr_pos[0][l] = r.x[l], r.fs.sr_pos[1][l] = r.y[l];
+        r.fs.backfacing[l] = l < r.back.size() ? r.back[l] : 0;
+    }
+    if (!r.fs.run(code_at(fx.mock, kUscBase + fu.code))) return std::printf("  fs: %s\n", r.fs.err.c_str()), false;
+    return true;
+}
+
+
+// Two-sided colour: colour 0 takes the back colour on back faces, colour 1 has none and stays; flat shading as well
+void t_two_side() {
+    for (uint32_t mode = 0; mode < 3; ++mode) {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        sh::Module vm;
+        vm.stage = sh::Stage::kVertex;
+        const uint32_t a0 = vm.input(sh::Sem::kGeneric, 0), a1 = vm.input(sh::Sem::kGeneric, 1);
+        const uint32_t p = vm.output(sh::Sem::kPosition, 0), c0 = vm.output(sh::Sem::kColor, 0);
+        const uint32_t b0 = vm.output(sh::Sem::kBackColor, 0), c1 = vm.output(sh::Sem::kColor, 1);
+        vm.emit(Op::kMov, O(p), I(a0));
+        vm.emit(Op::kMov, O(c0), I(a1));
+        vm.emit(Op::kMul, O(b0), I(a1), sh::msrc(vm.imm_f(-2.0f, -2.0f, -2.0f, -2.0f)));
+        vm.emit(Op::kAdd, O(c1), I(a1), sh::msrc(vm.imm_f(8.0f, 8.0f, 8.0f, 8.0f)));
+        sh::Module fm;
+        fm.stage = sh::Stage::kFragment;
+        const uint32_t i0 = fm.input(sh::Sem::kColor, 0), i1 = fm.input(sh::Sem::kColor, 1);
+        const uint32_t o = fm.output(sh::Sem::kColor, 0), t = fm.temp();
+        fm.emit(Op::kMul, D(t), I(i1), sh::msrc(fm.imm_f(16.0f, 16.0f, 16.0f, 16.0f)));
+        fm.emit(Op::kAdd, O(o), R(t), I(i0));
+        enc::Shader* vs = enc::shader_create(vm);
+        enc::Shader* fs = enc::shader_create(fm);
+        st.vs = reinterpret_cast<pp::Shader*>(vs), st.vs_ir = &vm;
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &fm;
+        if (mode) st.rs.flags |= abi::kPipeRsTwoSide;
+        if (mode == 2) st.rs.flags |= abi::kPipeRsFlatShade;
+        pp::Draw d;
+        d.count = 3;
+        DrawRun r;
+        for (uint32_t l = 0; l < 8; ++l) r.x.push_back(l), r.y.push_back(0), r.back.push_back(l & 1);
+        const bool ran = run_draw(fx, st, d, r);
+        check("two-sided colour draw runs", ran);
+        for (uint32_t l = 0; ran && l < 8; ++l)
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint32_t vert = mode == 2 ? 2 : l % 3;
+                const float front = attr(1, vert, c), col1 = 16.0f * (front + 8.0f);
+                const float want = col1 + (mode && (l & 1) ? -2.0f * front : front);
+                check_f("two-sided colour", f(r.fs.tile[l][4 * c]), want);
+            }
+        enc::shader_destroy(fx.g, vs);
+        enc::shader_destroy(fx.g, fs);
+        st.vs = reinterpret_cast<pp::Shader*>(fx.vs), st.vs_ir = &fx.vsm;
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+    }
+}
+
+// Fragment colour clamping: colour outputs to [0, 1] before blending into a float target; off: unclamped
+void t_clamp_color() {
+    for (uint32_t on = 0; on < 2; ++on) {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        if (on) st.rs.flags |= abi::kPipeRsClampFragColor;
+        st.blend[0].enable = true;
+        st.blend[0].src_rgb = st.blend[0].src_a = abi::PipeBlendFactor::kOne;
+        st.blend[0].dst_rgb = st.blend[0].dst_a = abi::PipeBlendFactor::kOne;
+        pp::Draw d;
+        d.count = 3;
+        DrawRun r;
+        for (uint32_t l = 0; l < 4; ++l) r.x.push_back(l), r.y.push_back(0);
+        for (uint32_t l = 0; l < 4; ++l)
+            for (uint32_t c = 0; c < 4; ++c) r.fs.tile[l][4 * c] = u(0.25f * float(c));
+        const bool ran = run_draw(fx, st, d, r);
+        check("clamped colour draw runs", ran);
+        for (uint32_t l = 0; ran && l < 4; ++l)
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint32_t vert = l % 3;
+                float col = 2.0f * attr(1, vert, c) * 3.0f + (attr(0, 2, c) + attr(1, 2, c)) + attr(1, vert, c);
+                if (on) col = col < 0.0f ? 0.0f : col > 1.0f ? 1.0f : col;
+                check_f("clamped colour", f(r.fs.tile[l][4 * c]), col + 0.25f * float(c));
+            }
+    }
+}
+
+// Polygon stipple (GL 2.1 section 3.5.6): pixel (x, y) kept where bit 31 - (x & 31) of row y & 31 is set, rows
+// counted from the bottom for a lower left origin; faces drawn as lines or points and lines are not stippled
+void t_poly_stipple() {
+    std::mt19937 rng(7);
+    for (uint32_t mode = 0; mode < 4; ++mode) {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        st.rs.flags |= abi::kPipeRsPolyStipple;
+        for (uint32_t& row : st.rs.poly_stipple) row = static_cast<uint32_t>(rng());
+        if (mode & 1) st.rs.flags |= abi::kPipeRsFragCoordLowerLeft;
+        if (mode == 2) st.rs.poly_back = abi::PipePolyMode::kLine;
+        pp::Draw d;
+        d.count = 3;
+        DrawRun r;
+        for (uint32_t l = 0; l < 32; ++l) {
+            r.x.push_back(static_cast<uint32_t>(rng() % kW)), r.y.push_back(static_cast<uint32_t>(rng() % kH));
+            r.back.push_back(l & 1);
+        }
+        if (mode == 3) {
+            st.rs.line_width = 1.0f;
+            d.prim = abi::PipePrim::kLines;
+            d.count = 2;
+        }
+        const bool ran = run_draw(fx, st, d, r);
+        check("stippled draw runs", ran);
+        for (uint32_t l = 0; ran && l < 32; ++l) {
+            const uint32_t row = (mode & 1) ? kH - 1 - r.y[l] : r.y[l];
+            bool keep = st.rs.poly_stipple[row & 31] >> (31 - (r.x[l] & 31)) & 1;
+            if ((mode == 2 && (l & 1)) || mode == 3) keep = true;
+            check_eq("stipple kills", r.fs.killed[l], !keep);
+        }
+    }
+}
+
+// Smooth points: alpha times clamp(size / 2 - distance from the centre, 0, 1), the size from the point coordinate's
+// derivative (prim_aa point_aa_fs); off on multisampled rasterization, declined with one face drawn as points
+void t_point_smooth() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    st.rs.flags |= abi::kPipeRsPointSmooth;
+    st.rs.point_size = 6.0f;
+    pp::Draw d;
+    d.prim = abi::PipePrim::kPoints;
+    d.count = 3;
+    DrawRun r;
+    // Quads of lanes x + 2 y over an 8 x 8 square around a point at (4, 4) of size 6
+    for (uint32_t l = 0; l < 32; ++l) {
+        const uint32_t q = l / 4;
+        r.x.push_back(2 * (q % 4) + (l & 1)), r.y.push_back(2 * (q / 4) + (l >> 1 & 1));
+    }
+    const float size = 6.0f, cx = 4.0f, cy = 4.0f;
+    r.pc = [&](uint32_t l, uint32_t c) {
+        const float p = (c ? float(r.y[l]) - cy : float(r.x[l]) - cx) + 0.5f;
+        return p / size + 0.5f;
+    };
+    const bool ran = run_draw(fx, st, d, r);
+    check("smooth point draw runs", ran);
+    for (uint32_t l = 0; ran && l < 32; ++l) {
+        const float dx = float(r.x[l]) + 0.5f - cx, dy = float(r.y[l]) + 0.5f - cy;
+        float cov = size * 0.5f - std::sqrt(dx * dx + dy * dy);
+        cov = cov < 0.0f ? 0.0f : cov > 1.0f ? 1.0f : cov;
+        const uint32_t vert = l % 3;
+        const float a = 2.0f * attr(1, vert, 3) * 3.0f + (attr(0, 2, 3) + attr(1, 2, 3)) + attr(1, vert, 3);
+        const float got = f(r.fs.tile[l][12]), want = a * cov;
+        const bool ok = std::fabs(got - want) <= 1e-4f * std::fabs(want) + 1e-5f;
+        check("smooth point coverage", ok);
+        if (!ok) std::printf("  lane %u (%u, %u): got %g want %g\n", l, r.x[l], r.y[l], got, want);
+    }
+    const char* why = nullptr;
+    st.rs.poly_front = abi::PipePolyMode::kPoint;
+    d.prim = abi::PipePrim::kTriangles;
+    check("smooth points of one face declined", !enc::supported(fx.g, st, d, &why));
+    st.rs.poly_back = abi::PipePolyMode::kPoint;
+    check("smooth points of both faces", enc::supported(fx.g, st, d, &why));
+}
+
+// Line smoothing and stipple stay declined for lines and faces drawn as lines; they have no effect on filled faces
+void t_line_modes() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    const char* why = nullptr;
+    pp::Draw d;
+    d.count = 3;
+    st.rs.flags |= abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple;
+    check("line modes on filled triangles", enc::supported(fx.g, st, d, &why));
+    st.rs.poly_back = abi::PipePolyMode::kLine;
+    check("smooth faces drawn as lines declined", !enc::supported(fx.g, st, d, &why));
+    st.rs.poly_back = abi::PipePolyMode::kFill;
+    d.prim = abi::PipePrim::kLineStrip;
+    check("smooth lines declined", !enc::supported(fx.g, st, d, &why));
+    st.rs.flags &= ~abi::kPipeRsLineSmooth;
+    check("stippled lines declined", !enc::supported(fx.g, st, d, &why));
+}
+
 // Fragment shader: Color = texture unit of TexCoord 0
 sh::Module tex_fs(uint8_t unit);
 
@@ -762,6 +994,155 @@ sh::Module tex_fs(uint8_t unit) {
     tx.unit = unit, tx.target = sh::TexTarget::k2D;
     return m;
 }
+
+// Depth textures with layers, faces and levels (pipe_tex_size): both planes with a layer stride, descriptors of
+// array, cube and mipmapped views at their first layer, a layer and level as depth target, CPU copies there
+void t_zs_layers() {
+    constexpr uint64_t kTex = 0x40000;
+    using T = abi::PipeTexTarget;
+    pp::Texture q;
+    q.fmt = abi::PipeFmt::kZ32Float, q.width = q.height = 32;
+    check_eq("single-level 2D depth: pipe_zs_size", enc::zs_tex_size(q), 0);
+    q.target = T::k3D, q.depth = 4;
+    check_eq("3D depth refused", enc::zs_tex_size(q), 0);
+    q.target = T::k1DArray;
+    check_eq("1D depth array refused", enc::zs_tex_size(q), 0);
+    struct Case {
+        const char* name;
+        abi::PipeFmt fmt;
+        T storage, view;
+        sh::TexTarget st;
+        uint32_t depth, levels, first, layers, dim, field;
+        bool stencil;
+    };
+    const Case cs[] = {
+        {"shadow cube", abi::PipeFmt::kZ32Float, T::kCube, T::kCube, sh::TexTarget::kShadowCube, 6, 3, 0, 6, 6, 1, false},
+        {"depth array view", abi::PipeFmt::kZ24UnormS8Uint, T::k2DArray, T::k2DArray, sh::TexTarget::kShadow2DArray, 5, 1, 2, 3, 3, 3, false},
+        {"stencil array view", abi::PipeFmt::kZ24UnormS8Uint, T::k2DArray, T::k2DArray, sh::TexTarget::k2DArray, 5, 1, 1, 2, 3, 2, true},
+        {"mipmapped z16", abi::PipeFmt::kZ16Unorm, T::k2D, T::k2D, sh::TexTarget::k2D, 1, 4, 0, 1, 2, 1, false},
+        {"cube array layer as 2D", abi::PipeFmt::kZ32Float, T::kCubeArray, T::k2D, sh::TexTarget::k2D, 12, 2, 7, 1, 2, 1, false},
+    };
+    for (const Case& c : cs) {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        sh::Module m;
+        m.stage = sh::Stage::kFragment;
+        const uint32_t t = m.input(sh::Sem::kTexCoord, 0, sh::Interp::kNoPerspective);
+        const uint32_t o = m.output(sh::Sem::kColor, 0);
+        m.sampler(1, c.st, c.stencil ? sh::TexRet::kUint : sh::TexRet::kFloat);
+        sh::Inst& tx = m.emit(Op::kTex, O(o), I(t));
+        tx.unit = 1, tx.target = c.st;
+        enc::Shader* fs = enc::shader_create(m);
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+        pp::TexBinding& tb = st.tex[pp::kStageFs][1];
+        tb.tex.fmt = c.fmt, tb.tex.target = c.storage, tb.tex.width = tb.tex.height = 32;
+        tb.tex.depth = c.depth, tb.tex.levels = c.levels;
+        const uint64_t size = enc::zs_tex_size(tb.tex);
+        enc::ZsLayout zl;
+        check((std::string("zs layout ") + c.name).c_str(),
+              size && enc::zs_layout(c.fmt, 32, 32, zl, 1, c.depth, c.levels) && size == zl.size);
+        const layout::Layout& pl = c.stencil ? zl.s : zl.z;
+        check((std::string("page aligned layers ") + c.name).c_str(), c.depth == 1 || pl.layer_stride % layout::kPage == 0);
+        tb.tex.target = c.view, tb.tex.driver_layout = true, tb.tex.stencil = c.stencil;
+        tb.tex.first_layer = c.first, tb.tex.layers = c.layers, tb.tex.mem = {kTex, size};
+        tb.samp.compare = c.st == sh::TexTarget::kShadowCube || c.st == sh::TexTarget::kShadow2DArray ? 3u : abi::kPipeNone;
+        pp::Draw d;
+        d.count = 3;
+        enc::Pass pass;
+        const char* why = nullptr;
+        const bool drew = enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why);
+        check((std::string(c.name) + " draw").c_str(), drew);
+        if (!drew) std::printf("  why: %s\n", why ? why : "?");
+        enc::PassWords w;
+        const uint8_t* stream = drew && enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+        Vdm v;
+        if (stream) decode_draw(stream, v);
+        const uint8_t* pw = stream ? fx.mock.at(v.ppp, v.ppp_words * 4) : nullptr;
+        const Usc fu = pw ? decode_usc(fx.mock, kUscBase + (uint64_t{decode_ppp(pw).fs[1]} >> 6 << 6)) : Usc{};
+        const uint8_t* td = fu.textures.size() == 1 ? fx.mock.at(fu.textures[0].buffer, 2 * 24) : nullptr;
+        if (!td) {
+            check((std::string(c.name) + " tables").c_str(), false);
+        } else {
+            const std::string n = c.name;
+            check_eq((n + " dimension").c_str(), bits(td + 24, 0, 4), c.dim);
+            check_eq((n + " gpu layout").c_str(), bits(td + 24, 4, 2), 2);
+            check_eq((n + " channels").c_str(), bits(td + 24, 6, 7),
+                     c.stencil ? desc::channels::kR8 : c.fmt == abi::PipeFmt::kZ16Unorm ? desc::channels::kR16 : desc::channels::kR32);
+            check_eq((n + " layers").c_str(), bits(td + 24, 110, 14) + 1, c.field);
+            check_eq((n + " levels").c_str(), bits(td + 24, 60, 4), c.levels - 1);
+            check_eq((n + " address").c_str(), bits(td + 24, 66, 36) << 4,
+                     kVramVa + kTex + (c.stencil ? zl.s_offset : 0) + uint64_t{c.first} * pl.layer_stride);
+        }
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, fs);
+    }
+    // Views past the stored layers and 3D are declined
+    {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        sh::Module m = tex_fs(1);
+        enc::Shader* fs = enc::shader_create(m);
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+        pp::TexBinding& tb = st.tex[pp::kStageFs][1];
+        tb.tex.fmt = abi::PipeFmt::kZ32Float, tb.tex.target = T::k2DArray, tb.tex.width = tb.tex.height = 32, tb.tex.depth = 4;
+        tb.tex.driver_layout = true, tb.tex.mem = {kTex, enc::zs_tex_size(tb.tex)};
+        tb.tex.target = T::k2D, tb.tex.first_layer = 4, tb.tex.layers = 1;
+        pp::Draw d;
+        d.count = 3;
+        const char* why = nullptr;
+        enc::Pass pass;
+        check("depth view past the layers declined", enc::pass_begin(st, pass, &why) && !enc::draw(fx.g, pass, st, d, &why));
+        tb.tex.first_layer = 3;
+        check("last depth layer as 2D", enc::draw(fx.g, pass, st, d, &why));
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, fs);
+    }
+    // Layer 2, level 1 of a Z24S8 array as the depth target: both planes there, strides of the whole layer
+    {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        enc::ZsLayout zl;
+        check("target layout", enc::zs_layout(abi::PipeFmt::kZ24UnormS8Uint, 64, 32, zl, 1, 4, 2));
+        pp::Surface& z = st.zs;
+        z.fmt = abi::PipeFmt::kZ24UnormS8Uint, z.mem = {kTex, zl.size}, z.width = 32, z.height = 16;
+        z.tex_width = 64, z.tex_height = 32, z.depth = 4, z.levels = 2, z.level = 1, z.layer = 2;
+        z.target = T::k2DArray;
+        st.color[0].width = 32, st.color[0].height = 16;
+        enc::Pass pass;
+        const char* why = nullptr;
+        pp::Draw d;
+        d.count = 3;
+        check("depth layer target", enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why));
+        enc::PassWords w;
+        check("depth layer pass end", enc::pass_end(fx.g, pass, w, &why));
+        check_eq("depth layer base", w.zls.z_base, kVramVa + kTex + 2 * zl.z.layer_stride + zl.z.level_offset[1]);
+        check_eq("stencil layer base", w.zls.s_base, kVramVa + kTex + zl.s_offset + 2 * zl.s.layer_stride + zl.s.level_offset[1]);
+        check_eq("depth layer stride", w.zls.z_stride, ((zl.z.layer_stride / layout::kPage - 1) << 14) | 1);
+        check_eq("level pixels", w.zls.pixels, 31 | 15 << 15);
+        z.layer = 4;
+        check("layer past the texture declined", !enc::pass_begin(st, pass, &why));
+        // CPU copies at that layer and level
+        std::vector<uint8_t> image(zl.size);
+        const uint32_t v = 0x5a800000u | 0x123456u, back = 0;
+        check("zs copy in at a layer and level",
+              enc::zs_copy(zl, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 2, 1, 5, 3, 1, 1, reinterpret_cast<const uint8_t*>(&v), nullptr));
+        check_eq("stencil at the layer and level", image[zl.s_offset + layout::offset(zl.s, 2, 1, 5, 3)], 0x5a);
+        float zf = 0.0f;
+        __builtin_memcpy(&zf, image.data() + layout::offset(zl.z, 2, 1, 5, 3), 4);
+        check("depth at the layer and level", zf == static_cast<float>(v & 0xffffffu) / 16777215.0f);
+        uint32_t out = back;
+        check("zs copy out", enc::zs_copy(zl, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 2, 1, 5, 3, 1, 1, nullptr,
+                                          reinterpret_cast<uint8_t*>(&out)));
+        check_eq("zs copy round trip", out, v);
+        check("zs copy past the levels refused",
+              !enc::zs_copy(zl, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 0, zl.z.levels, 0, 0, 1, 1, nullptr, reinterpret_cast<uint8_t*>(&out)));
+        check("zs copy past the layers refused",
+              !enc::zs_copy(zl, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 4, 0, 0, 0, 1, 1, nullptr, reinterpret_cast<uint8_t*>(&out)));
+        check("zs copy outside the level refused",
+              !enc::zs_copy(zl, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 0, 1, 32, 0, 1, 1, nullptr, reinterpret_cast<uint8_t*>(&out)));
+    }
+}
+
 
 // Custom border colours: samplers of 24 bytes with the border in the format's channels and types
 // (agx_state.c:2797-2838, agx_border.c), sampler state count "8 extended"
@@ -1482,7 +1863,7 @@ void t_multisample() {
     zt.fmt = abi::PipeFmt::kZ24UnormS8Uint, zt.target = abi::PipeTexTarget::k2DMS, zt.width = kW, zt.height = kH, zt.samples = kN;
     zt.driver_layout = true;
     enc::ZsLayout z1, zn;
-    check("ms depth layout", enc::zs_ms_layout(zt, zn) && enc::zs_layout(zt.fmt, kW, kH, z1) && zn.z.size == z1.z.size * kN &&
+    check("ms depth layout", enc::zs_tex_layout(zt, zn) && enc::zs_layout(zt.fmt, kW, kH, z1) && zn.z.size == z1.z.size * kN &&
                                  zn.s.d.samples == kN);
 }
 
@@ -1536,6 +1917,36 @@ void t_zls() {
     check_eq("Z16 store, format 16", w3.zls.control, 1u << 19 | 2u << 25);
     check_eq("Z16 clear as unorm", w3.zls.bg_depth, 16384);
     check("Z16 depth is an integer", w3.zls.depth_int && !w3.zls.s_base);
+
+    // A stencil target of its own: the Z16 plane with the S8 plane of another BO, a pass of it alone
+    constexpr uint32_t kSt = 0xc0000;
+    enc::ZsLayout sl;
+    check("S8 layout", enc::zs_layout(abi::PipeFmt::kS8Uint, kW, kH, sl) && sl.stencil && !sl.depth);
+    st.stencil = st.zs;
+    st.stencil.mem = {kSt, sl.size}, st.stencil.fmt = abi::PipeFmt::kS8Uint;
+    enc::Pass p4;
+    check("separate stencil pass", enc::pass_begin(st, p4, &why) && enc::draw(fx.g, p4, st, d, &why));
+    check("separate stencil pass matches", enc::pass_matches(p4, st));
+    enc::PassWords w4;
+    check("separate stencil pass end", enc::pass_end(fx.g, p4, w4, &why));
+    check_eq("Z16 and separate stencil loaded and stored", w4.zls.control, 1u << 14 | 1u << 15 | 1u << 18 | 1u << 19 | 2u << 25);
+    check_eq("depth of the depth target", w4.zls.z_base, kVramVa + kZs);
+    check_eq("stencil of the stencil target", w4.zls.s_base, kVramVa + kSt + sl.s_offset);
+    pp::State other = st;
+    other.stencil.mem.vram = kSt + 0x10000;
+    check("other stencil target: another pass", !enc::pass_matches(p4, other));
+    pp::Surface zs = st.zs;
+    st.zs = pp::Surface{};
+    enc::Pass p5;
+    check("stencil target alone", enc::pass_begin(st, p5, &why) && enc::draw(fx.g, p5, st, d, &why));
+    enc::PassWords w5;
+    check("stencil alone pass end", enc::pass_end(fx.g, p5, w5, &why));
+    check_eq("stencil alone: S load and store", w5.zls.control, 1u << 14 | 1u << 18);
+    check_eq("stencil alone: no depth", w5.zls.z_base, 0);
+    check_eq("stencil alone base", w5.zls.s_base, kVramVa + kSt + sl.s_offset);
+    st.stencil.fmt = abi::PipeFmt::kZ16Unorm;
+    check("stencil target without a stencil plane declined", !enc::pass_begin(st, p5, &why));
+    st.zs = zs, st.stencil = pp::Surface{};
 }
 
 // CPU access to the depth/stencil planes: packed rows in, the same rows out, values in the planes
@@ -1554,24 +1965,24 @@ void t_zs_copy() {
             const uint32_t v = z | (i * 13u & 0xffu) << 24;
             std::memcpy(&rows[4 * i], &v, 4);
         }
-        enc::zs_copy(l, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 0, 0, kZw, kZh, rows.data(), nullptr);
-        enc::zs_copy(l, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 0, 0, kZw, kZh, nullptr, back.data());
+        enc::zs_copy(l, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 0, 0, 0, 0, kZw, kZh, rows.data(), nullptr);
+        enc::zs_copy(l, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 0, 0, 0, 0, kZw, kZh, nullptr, back.data());
         same &= rows == back;
     }
     check("Z24S8 values survive the Z32F plane", same);
     uint32_t v = 0x00abcdefu | 0x5au << 24;
-    enc::zs_copy(l, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 3, 2, 1, 1, reinterpret_cast<const uint8_t*>(&v), nullptr);
+    enc::zs_copy(l, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 0, 0, 3, 2, 1, 1, reinterpret_cast<const uint8_t*>(&v), nullptr);
     float zf;
     std::memcpy(&zf, image.data() + layout::offset(l.z, 0, 0, 3, 2), 4);
     check_f("depth plane float", zf, float(0xabcdef) / 16777215.0f);
     check_eq("stencil plane byte", image[l.s_offset + layout::offset(l.s, 0, 0, 3, 2)], 0x5a);
-    check("outside refused", !enc::zs_copy(l, abi::PipeFmt::kZ24UnormS8Uint, image.data(), kZw - 1, 0, 2, 1, rows.data(), nullptr));
+    check("outside refused", !enc::zs_copy(l, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 0, 0, kZw - 1, 0, 2, 1, rows.data(), nullptr));
     enc::ZsLayout f;
     check("Z32F_S8X24", enc::zs_layout(abi::PipeFmt::kZ32FloatS8X24Uint, 8, 8, f));
     std::vector<uint8_t> im2(f.size), in(8 * 8 * 8), out(in.size());
     for (size_t i = 0; i < in.size(); ++i) in[i] = (i % 8) >= 5 ? 0 : static_cast<uint8_t>(i * 7 + 3);
-    enc::zs_copy(f, abi::PipeFmt::kZ32FloatS8X24Uint, im2.data(), 0, 0, 8, 8, in.data(), nullptr);
-    enc::zs_copy(f, abi::PipeFmt::kZ32FloatS8X24Uint, im2.data(), 0, 0, 8, 8, nullptr, out.data());
+    enc::zs_copy(f, abi::PipeFmt::kZ32FloatS8X24Uint, im2.data(), 0, 0, 0, 0, 8, 8, in.data(), nullptr);
+    enc::zs_copy(f, abi::PipeFmt::kZ32FloatS8X24Uint, im2.data(), 0, 0, 0, 0, 8, 8, nullptr, out.data());
     check("Z32F_S8X24 round trip", in == out);
 }
 
@@ -2002,6 +2413,11 @@ int main() {
     t_border();
     t_clip();
     t_cull();
+    t_two_side();
+    t_clamp_color();
+    t_poly_stipple();
+    t_point_smooth();
+    t_line_modes();
     t_occlusion();
     t_alpha_coverage();
     t_multisample();
@@ -2017,6 +2433,7 @@ int main() {
     t_load_pass();
     t_zls();
     t_zs_copy();
+    t_zs_layers();
     std::printf("encode_test: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

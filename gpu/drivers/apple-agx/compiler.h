@@ -51,6 +51,10 @@ enum class UniformKind : uint8_t {
     kImgAtom,
     kGridAddrLo, // CS: GPU address of the three u32 workgroup counts of the dispatch (kNumGroups)
     kGridAddrHi,
+    // FS: GPU address of the 32 polygon stipple rows of the draw; pixel (x, y) of the target reads bit 31 - (x & 31)
+    // of word y & 31 (rows already counted from the bottom for kPipeRsFragCoordLowerLeft)
+    kStippleAddrLo,
+    kStippleAddrHi,
 };
 
 struct Uniform {
@@ -101,6 +105,12 @@ struct Key {
     // Samples whose coverage value (s + 0.5) / samples colour 0 alpha does not reach are killed; colour alphas 1
     bool alpha_to_coverage = false, alpha_to_one = false;
     bool depth_never = false; // fragment shaders writing memory: the depth function is NEVER (late test of NaN)
+    // Fragment shaders: colour input i (bit i) takes kBackColor i on back faces (GL two-sided colour); the link
+    // carries kBackColor i in the class of kColor i
+    uint8_t two_side = 0;
+    bool clamp_color = false;  // FS: colour outputs clamp to [0, 1] for all but integer targets (kPipeRsClampFragColor)
+    uint8_t poly_stipple = 0;  // FS: faces (bit 0 front, 1 back) whose pixels the stipple (kStippleAddr) kills at 0
+    bool point_smooth = false; // FS: compiled from point_aa_fs() of the module (round antialiased points)
 };
 
 // Vertex shader output or fragment shader input: 4 coefficient slots from slot

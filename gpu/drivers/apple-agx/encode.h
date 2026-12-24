@@ -39,12 +39,20 @@ struct ZsLayout {
     layout::Layout z, s;
     uint64_t s_offset = 0, size = 0;
 };
-bool zs_layout(abi::PipeFmt fmt, uint32_t width, uint32_t height, ZsLayout& l, uint32_t samples = 1);
-// Multisampled depth/stencil textures (pipe_tex_size): single-level k2DMS in that layout
-bool zs_ms_layout(const gpu::pipe::Texture& t, ZsLayout& l);
-// CPU copy between packed rows of fmt (pipe_tex_write data) and the planes of image; src writes, else dst reads
-bool zs_copy(const ZsLayout& l, abi::PipeFmt fmt, uint8_t* image, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-             const uint8_t* src, uint8_t* dst);
+bool zs_layout(abi::PipeFmt fmt, uint32_t width, uint32_t height, ZsLayout& l, uint32_t samples = 1, uint32_t layers = 1,
+               uint32_t levels = 1);
+// Depth/stencil textures of pipe_tex_size in that layout with every layer and level: mipmapped, array and cube 2D,
+// single-level 2D multisample. Single-level single-sample 2D ones come from pipe_zs_size (zs_tex_size 0).
+bool zs_tex_layout(const gpu::pipe::Texture& t, ZsLayout& l);
+uint64_t zs_tex_size(const gpu::pipe::Texture& t);
+// Byte offset of a layer and level of a plane (agx_pipe.c:1270-1281)
+inline uint64_t zs_plane_offset(const layout::Layout& p, uint32_t layer, uint32_t level) {
+    return uint64_t{layer} * p.layer_stride + p.level_offset[level < layout::kMaxLevels ? level : 0];
+}
+// CPU copy between packed rows of fmt (pipe_tex_write data) and the planes of image at a layer and level; src
+// writes, else dst reads
+bool zs_copy(const ZsLayout& l, abi::PipeFmt fmt, uint8_t* image, uint32_t layer, uint32_t level, uint32_t x, uint32_t y,
+             uint32_t w, uint32_t h, const uint8_t* src, uint8_t* dst);
 
 struct Variant;
 // gpu::pipe::Shader of the driver: variants compiled per key at draw time from State::vs_ir / fs_ir
@@ -62,6 +70,7 @@ struct Pass {
     uint32_t ncolor = 0;
     gpu::pipe::Surface color[kMaxRenderTargets];
     gpu::pipe::Surface zs;
+    gpu::pipe::Surface stencil; // a stencil target of its own, else invalid (State::stencil)
     layout::Tib tib;
     // Clear at the start (pass_clear): colour targets through the background program, depth and stencil the
     // firmware's load/store configuration takes from here

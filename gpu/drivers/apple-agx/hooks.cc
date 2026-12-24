@@ -211,7 +211,8 @@ void caps(FbDev*, abi::PipeCaps& c) {
     // Storage buffers and images in both graphics stages through device loads, stores and atomics, texture_load
     // and image_write
     c.features2 = abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores | abi::kPipeFeat2FloatExchange |
-                  abi::kPipeFeat2CullDistance; // cull distances by discard (agx_nir_lower_cull_distance.c)
+                  abi::kPipeFeat2CullDistance | // cull distances by discard (agx_nir_lower_cull_distance.c)
+                  abi::kPipeFeat2StencilTarget; // ZLS loads and stores the S8 plane from its own address
     c.max_gfx_storage_bufs = pp::kMaxGfxStorageBufs, c.max_gfx_images = pp::kMaxGfxImages;
     if (g_pipe->b.submit_compute) {
         c.features |= abi::kPipeFeatCompute;
@@ -285,9 +286,8 @@ bool fence_passed(FbDev*, uint64_t token) { return !token || g_pipe->b.passed(g_
 void hw_flush(FbDev*) { (void)flush(); }
 
 uint64_t tex_size(FbDev*, const pp::Texture& t) {
+    if (const uint64_t z = enc::zs_tex_size(t)) return z;
     layout::Layout l;
-    enc::ZsLayout z;
-    if (enc::zs_ms_layout(t, z)) return z.size;
     return enc::tex_layout(t, l) ? l.size : 0;
 }
 uint64_t tex_align(FbDev*, const pp::Texture&) { return layout::kPage; }
@@ -302,17 +302,18 @@ uint64_t zs_align(FbDev*, abi::PipeFmt, uint32_t, uint32_t, uint32_t) { return l
 bool zs_copy(FbDev* self, const pp::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
              uint32_t h, const uint8_t* src, uint8_t* dst) {
     enc::ZsLayout l;
-    if (level || layer || !enc::zs_layout(t.fmt, t.width, t.height, l)) return false;
+    if (!(t.driver_zs ? enc::zs_layout(t.fmt, t.width, t.height, l) : enc::zs_tex_layout(t, l))) return false;
     uint8_t* image = g_pipe->b.cpu(g_pipe->b.gpu.ctx, t.mem.vram);
     if (!image) return false;
     wait_idle(self);
-    return enc::zs_copy(l, t.fmt, image, x, y, w, h, src, dst);
+    return enc::zs_copy(l, t.fmt, image, layer, level, x, y, w, h, src, dst);
 }
 
 // CPU copies between packed rows and the twiddled layout, after the queued GPU work
 bool tex_copy(FbDev* self, const pp::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
               uint32_t h, const uint8_t* src, uint8_t* dst) {
-    if (t.driver_zs) return zs_copy(self, t, level, layer, x, y, w, h, src, dst);
+    fmt::Info zi;
+    if (t.driver_zs || (fmt::info(t.fmt, zi) && (zi.depth || zi.stencil))) return zs_copy(self, t, level, layer, x, y, w, h, src, dst);
     layout::Layout l;
     fmt::Info fi;
     if (!enc::tex_layout(t, l) || !fmt::info(t.fmt, fi) || level >= l.levels) return false;
