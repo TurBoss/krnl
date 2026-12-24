@@ -632,6 +632,80 @@ void t_clip() {
 }
 
 // Fragment shader: Color = texture unit of TexCoord 0
+sh::Module tex_fs(uint8_t unit);
+
+// Depth and stencil planes of driver-layout BOs as textures: R32 float of the Z32F plane (also Z24), R16 unorm,
+// the S8 plane as R8 uint, GPU tiled at the plane's address
+void t_zs_texture() {
+    struct Case {
+        const char* name;
+        abi::PipeFmt fmt;
+        bool stencil;
+        uint32_t channels, type;
+    };
+    const Case cs[] = {
+        {"z32f", abi::PipeFmt::kZ32Float, false, desc::channels::kR32, 4},
+        {"z24 as z32f", abi::PipeFmt::kZ24UnormS8Uint, false, desc::channels::kR32, 4},
+        {"z16", abi::PipeFmt::kZ16Unorm, false, desc::channels::kR16, 0},
+        {"stencil of z24s8", abi::PipeFmt::kZ24UnormS8Uint, true, desc::channels::kR8, 2},
+    };
+    for (const Case& c : cs) {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        sh::Module m = tex_fs(1);
+        enc::Shader* fs = enc::shader_create(m);
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+        enc::ZsLayout zl;
+        check("zs layout", enc::zs_layout(c.fmt, 40, 24, zl));
+        pp::TexBinding& tb = st.tex[pp::kStageFs][1];
+        tb.tex.fmt = c.fmt, tb.tex.mem = {0x40000, zl.size}, tb.tex.width = 40, tb.tex.height = 24;
+        tb.tex.driver_zs = true, tb.tex.stencil = c.stencil;
+        tb.samp.wrap[0] = abi::PipeWrap::kClampToBorder;
+        tb.samp.border[0] = 2.0f; // Z24 clamps to 1, Z32F keeps it; stencil: the bits of 2
+        if (c.stencil) {
+            const uint32_t two = 2;
+            std::memcpy(&tb.samp.border[0], &two, 4);
+        }
+        tb.samp.compare = c.stencil ? abi::kPipeNone : 3u;
+        pp::Draw d;
+        d.count = 3;
+        enc::Pass pass;
+        const char* why = nullptr;
+        const bool drew = enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why);
+        check((std::string("zs texture draw ") + c.name).c_str(), drew);
+        if (!drew) std::printf("  why: %s\n", why ? why : "?");
+        enc::PassWords w;
+        const uint8_t* stream = drew && enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+        Vdm v;
+        if (stream) decode_draw(stream, v);
+        const uint8_t* pw = stream ? fx.mock.at(v.ppp, v.ppp_words * 4) : nullptr;
+        if (!pw) {
+            check("zs texture pass words", false);
+        } else {
+            const Usc fu = decode_usc(fx.mock, kUscBase + (uint64_t{decode_ppp(pw).fs[1]} >> 6 << 6));
+            const uint8_t* td = fu.textures.size() == 1 ? fx.mock.at(fu.textures[0].buffer, 2 * 24) : nullptr;
+            const uint8_t* sd = fu.samplers.size() == 1 ? fx.mock.at(fu.samplers[0].buffer, 2 * 24) : nullptr;
+            check("zs texture tables", td && sd);
+            if (td && sd) {
+                const uint8_t* t = td + 24;
+                check_eq((std::string("zs texture layout gpu ") + c.name).c_str(), bits(t, 4, 2), 2);
+                check_eq((std::string("zs texture channels ") + c.name).c_str(), bits(t, 6, 7), c.channels);
+                check_eq((std::string("zs texture type ") + c.name).c_str(), bits(t, 13, 3), c.type);
+                check_eq("zs texture size", (bits(t, 28, 14) + 1) | (bits(t, 42, 14) + 1) << 16, 40 | 24 << 16);
+                check_eq((std::string("zs texture plane ") + c.name).c_str(), bits(t, 66, 36) << 4,
+                         kVramVa + 0x40000 + (c.stencil ? zl.s_offset : 0));
+                const uint8_t* s = sd + 24;
+                check_eq("zs sampler compare", bits(s, 42, 1), !c.stencil);
+                const uint32_t want = c.stencil ? 2u : c.fmt == abi::PipeFmt::kZ16Unorm ? 0xffffu
+                                    : c.fmt == abi::PipeFmt::kZ24UnormS8Uint ? 0x3f800000u : 0x40000000u;
+                check_eq((std::string("zs border ") + c.name).c_str(), w32(s + 8), want);
+            }
+        }
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, fs);
+    }
+}
+
 sh::Module tex_fs(uint8_t unit) {
     sh::Module m;
     m.stage = sh::Stage::kFragment;
@@ -1092,6 +1166,7 @@ int main() {
     t_clip();
     t_occlusion();
     t_alpha_coverage();
+    t_zs_texture();
     t_vertex_formats();
     t_tex_layout();
     t_load_pass();

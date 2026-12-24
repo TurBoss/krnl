@@ -235,7 +235,31 @@ uint32_t view_last_level(const pp::Texture& t) {
     return t.max_level < top ? t.max_level : top;
 }
 
+// Format a view samples: the stencil of a depth/stencil format reads as S8 uint in R
+abi::PipeFmt sampled_fmt(const pp::Texture& t) { return t.stencil ? abi::PipeFmt::kS8Uint : t.fmt; }
+
+// Depth or stencil plane of a single-level BO in the driver layout (zs_layout): R16 unorm, R32 float or R8 uint
+// with the format's R001 swizzle (formats.c ZS rows), GPU tiled as the render target uses it
+bool zs_texture_desc(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kTextureBytes], const char** why) {
+    ZsLayout l;
+    fmt::Info fi;
+    if (!zs_layout(t.fmt, t.width, t.height, l) || !fmt::info(sampled_fmt(t), fi)) return fail(why, "depth/stencil texture");
+    if (t.stencil ? !l.stencil : !l.depth) return fail(why, "depth/stencil texture plane");
+    desc::Texture d;
+    if (t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect)
+        return fail(why, "depth/stencil texture target");
+    d.dim = desc::TexDim::k2D, d.layout = desc::Layout::kGpu;
+    d.channels = fi.channels, d.type = fi.type;
+    fmt::compose(fi, t.swizzle, d.swz);
+    d.width = t.width, d.height = t.height;
+    d.address = g.va(g.ctx, t.mem.vram) + (t.stencil ? l.s_offset : 0);
+    d.page_aligned_layers = (t.stencil ? l.s : l.z).page_aligned_layers;
+    if (!desc::pack_texture(d, out)) return fail(why, "texture descriptor");
+    return true;
+}
+
 bool texture_desc(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kTextureBytes], const char** why) {
+    if (t.driver_zs) return zs_texture_desc(g, t, out, why);
     fmt::Info fi;
     if (t.stencil || !fmt::info(t.fmt, fi) || fi.depth || fi.stencil) return fail(why, "texture format");
     desc::Texture d;
@@ -302,7 +326,7 @@ namespace fm = gpu::fmath;
 // Custom border in the memory channels of the texture format, each in its own type (agx_border.c:115-175)
 bool custom_border(const pp::Sampler& s, abi::PipeFmt f, uint32_t out[4]) {
     fmt::Info fi;
-    if (!fmt::info(f, fi) || fi.block_compressed || fi.depth || fi.stencil) return false;
+    if (!fmt::info(f, fi) || fi.block_compressed) return false;
     uint8_t mem[4] = {};
     for (uint32_t c = 0; c < 4; ++c)
         if (static_cast<uint32_t>(fi.swz[c]) < 4) mem[static_cast<uint32_t>(fi.swz[c])] = fi.bits[c];
@@ -315,7 +339,9 @@ bool custom_border(const pp::Sampler& s, abi::PipeFmt f, uint32_t out[4]) {
         if (comp < 0 || !n) continue;
         uint32_t raw;
         __builtin_memcpy(&raw, &s.border[comp], 4);
-        const float v = s.border[comp];
+        // Z24 is kept as Z32F, which is not clamped (agx_state.c:481-494)
+        const float v = fi.z_as_z32f ? fm::clamp(s.border[comp], 0.0f, 1.0f) : s.border[comp];
+        if (fi.z_as_z32f) __builtin_memcpy(&raw, &v, 4);
         const uint32_t max = n >= 32 ? ~0u : (1u << n) - 1u;
         switch (fi.type) {
         case desc::TexType::kUnorm:
@@ -402,7 +428,7 @@ bool bind_textures(const Gpu& g, const pp::State& st, uint32_t stage, uint32_t n
         if (!tb.bound()) continue; // unbound units read zeros
         uint8_t* sd = sc + u * stride;
         if (!texture_desc(g, tb.tex, tc + u * desc::kTextureBytes, why) ||
-            !sampler_desc(tb.samp, tb.tex.fmt, sd, b.extended ? sd + desc::kSamplerBytes : nullptr, why))
+            !sampler_desc(tb.samp, sampled_fmt(tb.tex), sd, b.extended ? sd + desc::kSamplerBytes : nullptr, why))
             return false;
     }
     return true;
@@ -742,7 +768,7 @@ bool borders_ok(const pp::State& st, uint32_t stage, uint32_t n, const char** wh
     uint32_t rgba[4];
     for (uint32_t u = 0; u < n && u < pp::kMaxUnits; ++u) {
         const pp::TexBinding& tb = st.tex[stage][u];
-        if (tb.bound() && needs_custom_border(tb.samp) && !custom_border(tb.samp, tb.tex.fmt, rgba))
+        if (tb.bound() && needs_custom_border(tb.samp) && !custom_border(tb.samp, sampled_fmt(tb.tex), rgba))
             return fail(why, "custom border colour of this format");
     }
     return true;

@@ -104,6 +104,10 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   integers clamped, 16-bit floats as halves; agx_border.c), with the sampler state count "8/16 extended"
   (agx_state.c:2797-2838, agx_helpers.h:20-40). Packed float and compressed formats are declined: Mesa's format
   descriptions have no channel types there and it writes 0.
+- Depth/stencil textures: BOs in the driver layout (`Texture::driver_zs`) sample their depth plane as R16 unorm or
+  R32 float (Z24 kept as Z32F) and the S8 plane of a stencil view as R8 uint, GPU tiled, single level, with the
+  R001 swizzle of the ZS rows (formats.c); custom borders follow Mesa's `fixup_border_zs` (Z24 clamped). Format
+  caps report depth formats as render targets with filtering and kS8Uint as texture.
 - Register counts of the USC and stage words are in 16-bit halves. USC code, pipeline and CF binding addresses
   are 32-bit offsets from the shader heap base of the render command (Mesa `agx_usc_addr`).
 
@@ -143,7 +147,8 @@ All IR ALU ops of vertex and fragment shaders except doubles; If/Else/Loop/Break
 (select chains) and constants (bounded load); Tex/Txb/Txl/Txp/Txf (with offsets)/Txs on 1D, 2D, 3D, cube,
 arrays, shadow and rect targets; FragCoord, FrontFace, Depth output, up to 8 render targets, `color0_all`;
 blending, dual source, logic ops and colour masks per target; sampler LOD bias, custom border colours, points
-without a shader point size, up to 8 clip distances, alpha to coverage and one (single sample).
+without a shader point size, up to 8 clip distances, alpha to coverage and one (single sample), depth and
+stencil textures in the driver layout.
 Integer division by reciprocal with two corrections; min/max with the IR's NaN rule by two `fcmpsel`;
 sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
@@ -201,3 +206,5 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
   the slots (planes up to the highest enabled one are always selected here, as Mesa does).
 - Occlusion: whether the hardware adds to the slot or stores the pass count (the buffer is zeroed first, which is
   right for both), the slot size of 8 bytes, the counting mode values.
+- Depth/stencil textures: sampling the ZS planes with the colour texture descriptor (Mesa samples them through the
+  same ail layouts, but the zs flag of the layout is not checked against the descriptor here).

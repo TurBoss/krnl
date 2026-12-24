@@ -70,7 +70,9 @@ void caps(FbDev*, abi::PipeCaps& c) {
 uint32_t fmt_caps(FbDev*, abi::PipeFmt f) {
     uint32_t caps = enc::vertex_format(f) ? abi::kFmtCapVertex : 0u;
     fmt::Info fi;
-    if (!fmt::info(f, fi) || fi.depth || fi.stencil) return caps;
+    if (f == abi::PipeFmt::kS8Uint) return abi::kFmtCapTexture; // stencil views of driver-layout BOs
+    if (!fmt::info(f, fi)) return caps;
+    if (fi.depth) return caps | abi::kFmtCapRender | abi::kFmtCapFilter; // driver layout (pipe_zs_size)
     if (fi.renderable) caps |= abi::kFmtCapRender;
     if (fi.type != desc::TexType::kUint && fi.type != desc::TexType::kSint) caps |= abi::kFmtCapFilter;
     return caps;
