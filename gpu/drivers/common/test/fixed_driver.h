@@ -39,6 +39,7 @@ struct Rig {
     std::string level_note; // for levels of a texture that the card has no place for
     bool lod_clamps = true;  // base and largest level, smallest and largest level of detail
     bool lod_bias = true;
+    bool dot3_alpha_scale = true; // the card applies ALPHA_SCALE to the dot product of DOT3_RGBA in alpha
     bool stipple4 = true;    // 4x4 patterns without kPipeFixedPolyStipple
     bool mixed_clamps = true; // one axis to the edge, the other to the border
     uint32_t classics = ~0u; // texture environments of glTexEnv the pictures use, one bit per Classic
@@ -118,7 +119,7 @@ double env_gl(const abi::PipeTexEnv& e, int k, const emu::Color* src) { // src: 
     if (op == PipeEnvOp::kDot3Rgb || op == PipeEnvOp::kDot3Rgba) {
         double d = 0;
         for (int i = 0; i < 3; ++i) d += 4 * (arg(0, i) - 0.5) * (arg(1, i) - 0.5);
-        return emu::sat(d * (1 << e.shift_rgb));
+        return emu::sat(d * (1 << (k == 3 ? e.shift_a : e.shift_rgb))); // GL 2.1 3.8.13: ALPHA_SCALE on the alpha of DOT3_RGBA
     }
     const double a = arg(0, k), b = arg(1, k), c = arg(2, k);
     double r = 0;
@@ -231,6 +232,7 @@ void classic_env(abi::PipeTexEnv& e, Classic c, uint32_t units) {
     case kAddEnv: e.op_rgb = static_cast<uint32_t>(PipeEnvOp::kAdd); break;
     case kCombine:
         e.op_rgb = rnd(8), e.op_a = rnd(6), e.shift_rgb = e.op_rgb < 6 && one_in(3), e.shift_a = one_in(3);
+        if (!g_rig.dot3_alpha_scale && e.op_rgb == static_cast<uint32_t>(PipeEnvOp::kDot3Rgba)) e.shift_a = 0;
         for (int i = 0; i < 3; ++i) e.src_rgb[i] = rand_src(units), e.src_a[i] = rand_src(units), e.operand_rgb[i] = rnd(4), e.operand_a[i] = 2 + rnd(2);
         break;
     default: break;
