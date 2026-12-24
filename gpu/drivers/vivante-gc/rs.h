@@ -89,14 +89,19 @@ inline bool rs_emit(Cmds& c, const Ident& id, const RsOp& o) {
     return !c.full();
 }
 
-// Marks every tile of an image cleared: the RS fills its tile status as rows of 16 32-bit pixels
+// Fills the tile status of an image with a status word: the RS writes it as rows of 16 32-bit pixels
 // (Mesa etnaviv_rs.c etna_rs_gen_ts_clear_cmd)
-inline bool rs_ts_clear(Cmds& c, const Ident& id, uint32_t ts_gpu, uint64_t ts_size) {
+inline bool rs_ts_fill(Cmds& c, const Ident& id, uint32_t ts_gpu, uint64_t ts_size, uint32_t status) {
     RsOp o;
     o.dst = {ts_gpu, 0, Tiling::kTiled, 0x40, rs::kFmtA8r8g8b8};
     o.width = 16, o.height = align_up(static_cast<uint32_t>(ts_size / 0x40), 4);
-    o.clear = true, o.fill = id.ts_clear_value() | uint64_t{id.ts_clear_value()} << 32;
+    o.clear = true, o.fill = status | uint64_t{status} << 32;
     return ts_size % 0x100 == 0 && rs_emit(c, id, o);
+}
+
+// Marks every tile of an image cleared
+inline bool rs_ts_clear(Cmds& c, const Ident& id, uint32_t ts_gpu, uint64_t ts_size) {
+    return rs_ts_fill(c, id, ts_gpu, ts_size, id.ts_clear_value());
 }
 
 } // namespace fb::viv

@@ -22,6 +22,7 @@ It links into gpu-srv on arm and aarch64 only (`FB_PLATFORM_arm`, `FB_PLATFORM_a
 | batch.h/.cc | Command chunks reused once their submit has passed |
 | selftest.cc | Start-up check: clear, linear→tiled copy, fast clear resolve |
 | isa.h | 128-bit shader instruction encoding (Mesa etnaviv.xml bit positions) |
+| pipe.h/.cc | Pipe hooks: sys BOs, display mapping, fences, render target layouts with tile status, clears, CPU views, RS copies |
 | cg.h/.cc | Shader compiler: shared IR to GC instructions, per-generation limits (`ShaderLimits`), the clip range and R/B swap of the pipe (`CgOptions`) |
 
 ## Submits and fences
@@ -43,6 +44,34 @@ address stops moving for 5 s while work is queued, the core is reset and restart
   from 0x80000000. The table is limited by kDmaAllocMaxPages to 1 MiB (1 GiB of GPU addresses).
 - MMUv2: the master table is loaded by a command stream at the physical ring address before the MMU is enabled. After
   that the ring and the chunks are MMU-mapped. Secure-mode cores (BIT_SECURITY and SECURITY_AHB) are refused.
+
+## Pipe hooks
+
+GPU addresses: the display memory (FbDev::vram_bytes) is mapped at the lowest free address `va_base` and nothing is
+handed out below its end, so every hw_sys_take BO lies above it and offsets are `GPU address − va_base`. The display
+memory is remapped when vram_bus changes (display_sync). Commands go into the batch of the pipe; BOs the open batch uses
+take its submit number, and CPU access to a BO waits for that submit only. Fences are submit numbers.
+
+Render targets (color_layout for kTexUseTarget BOs, pipe_zs_size for D16 and D24S8) use the native layout:
+supertiled where the core has SUPER_TILED, split between two pixel pipes unless SINGLE_BUFFER. ColorSurf::tiling is
+0x100 plus the `Tiling` value. Behind the pixels, a BO holds:
+
+- the tile status, on cores with FAST_CLEAR that have an RS (not on BLT engine cores);
+- `TsMeta`: whether any tile is in the cleared state, and the clear value.
+
+A new BO is zero and so reads as "no cleared tiles". Everything that reads or writes the pixels outside a draw first
+resolves the cleared tiles in place (an RS copy of the surface onto itself through its tile status) and marks it clean.
+
+- pipe_clear: whole targets with all byte lanes become a tile status clear. Otherwise the RS clears the pixels with
+  byte lanes: component masks of 32-bit colour, depth (0xeeee) and stencil (0x1111) of D24S8. It declines a scissor
+  inside the target, component masks of 16-bit targets, partial stencil write masks, separate stencil targets and
+  layered clears.
+- CPU views (color_cpu_begin/end, color_read, pipe_tex_read/write of depth BOs) wait for the BO, then tile and untile
+  on the CPU. Depth converts between the ABI's kZ24UnormS8Uint (depth in bits 0-23) and the PE's D24S8 (bits 8-31).
+- color_2d: RS copies of a whole tiled BO to linear rows or to the same layout, through its tile status, and RS fills
+  of whole tiled BOs. The window has to be a multiple of 16 × 4. Split sources only at their padded height.
+- Display BOs get the native layout too (FbDev::tile_scanout): the display shows linear rows only, so presenting is
+  a color_2d copy to the screen, or a CPU copy when the RS cannot take the window.
 
 ## Shader compiler
 
@@ -85,6 +114,12 @@ code and expects the comparison or the simulator's strict decoding to notice. It
 instructions and lanes that a probe proves live (NOP-ing the instruction or clearing a mask bit changes a result), so
 equivalent mutants are left out. At least 80% must be caught; about 90% are.
 
+`gpu/drivers/vivante-gc/test/run_pipe.sh` runs the pipe hooks on the core model, with the device functions replaced
+by stubs: a submit runs the batch on the model at once, BOs are host memory at their GPU addresses. It covers
+sys BOs and offsets, fences, CPU views of all colour formats checked against the model's own pixel addresses, fast and
+masked clears, depth and stencil clears with their masks, and RS copies to linear display memory. Cores: GC2000 (two
+pipes, split supertiled), GC880 (tiled), GC3000 (single buffer), GC600 (no fast clear).
+
 `gpu/drivers/vivante-gc/test/run_model3d.sh` runs directed scenes on the 3D pipe model `test/model3d.h`: fill rule
 (meshes, strips with restart, edges through pixel centres), scissor, culling, perspective-correct and flat varyings,
 depth (D16, D24S8), two-sided stencil, all blend equations and factors, tiled and supertiled targets, and a fast-cleared
@@ -122,6 +157,8 @@ vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced 
 - Split layouts: tile rows alternate between the two pipe halves. Also the RS dual-pipe window (pipe 1 at Y = h/2).
 - SUPER_TILED_NEW on CACHE128B256BPERLINE cores (GC7000) is not handled.
 - TS status values: only "cleared" (01 / 0001) is used.
+- The RS resolving a surface onto itself through its tile status (Mesa does this for TS flushes).
+- RS clear byte lanes: bit (address & 15) of RS_CLEAR_CONTROL's mask enables that byte (Mesa clears D24S8 depth with 0xeeee).
 - Shader PMODE (bit 34, set for ALU ops as the blob does) and RMODE outside the rtz transcendental factors: not modeled.
 - MMUv1 accesses beyond a 1 MiB table. Whether the FE in MMUv1 uses only the linear window.
 - 3D pipe model choices (GL's behaviour where nothing documents the hardware):

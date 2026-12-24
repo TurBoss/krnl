@@ -39,6 +39,17 @@ void unmap_pages(Device& d, uint32_t gpu, uint64_t bytes) {
     tlb_dirty(d);
 }
 
+bool map_at(Device& d, uint32_t gpu, const uint64_t* bus, uint32_t count) {
+    const bool ok = d.id.mmu_version() == 1 ? d.v1.map(gpu, bus, count) : d.v2.map(gpu, bus, count, true);
+    if (ok) tlb_dirty(d);
+    return ok;
+}
+
+void unmap_at(Device& d, uint32_t gpu, uint64_t bytes) {
+    d.id.mmu_version() == 1 ? d.v1.unmap(gpu, bytes) : d.v2.unmap(gpu, bytes);
+    tlb_dirty(d);
+}
+
 bool bo_alloc(Device& d, uint32_t bytes, Bo& out, uint32_t align) {
     const uint32_t size = (bytes + kPage - 1) & ~(kPage - 1);
     if (!size || size < bytes) return false;

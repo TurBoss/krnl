@@ -260,7 +260,8 @@ struct Gpu {
         s.cpp = rs_cpp(sfmt), d.cpp = rs_cpp(dfmt);
         if (!clear && s.cpp != d.cpp) error("RS formats of other sizes");
         const bool ts_on = !clear && (st(0x1654) & 2u);
-        if (clear && (st(0x163c) & 0xffffu) != 0xffffu) error("RS clear of some byte lanes is not modelled");
+        // Byte lanes of a clear: bit (address & 15) of the mask (UNVERIFIED; Mesa clears D24S8 depth with 0xeeee)
+        const uint32_t lanes = st(0x163c) & 0xffffu;
         const uint64_t fill = st(0x1640) | uint64_t{st(0x1644)} << 32;
         const uint32_t npipes = pixel_pipes > 1 && !single_buffer ? 2 : 1;
         for (uint32_t p = 0; p < npipes; ++p) {
@@ -277,7 +278,9 @@ struct Gpu {
                         if (ts_on) ts_read(s.addr(px, py), pix, s.cpp);
                         if (cfg & 0x20000000u) error("RS swap is not modelled");
                     }
-                    vwr(d.addr(px, py), pix, d.cpp);
+                    const uint64_t at = d.addr(px, py);
+                    for (uint32_t b = 0; b < d.cpp; ++b)
+                        if (!clear || (lanes >> ((at + b) & 15u) & 1u)) vwr(at + b, pix + b, 1);
                 }
         }
     }
