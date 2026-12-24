@@ -193,6 +193,22 @@ void test_conf_clear_float_depth() {
     CHECK(take_err() == GL_NO_ERROR);
 }
 
+// GL 4.6 section 17.4.3.1: ClearBuffer of a draw buffer that is NONE has no effect, the window's buffers included
+void test_conf_clear_buffer_none() {
+    GLint db = 0;
+    glGetIntegerv(GL_DRAW_BUFFER, &db);
+    glClearColor(0, 0, 0, 0), glClear(GL_COLOR_BUFFER_BIT);
+    const float red[4] = {1, 0, 0, 1};
+    glDrawBuffer(GL_NONE);
+    glClearBufferfv(GL_COLOR, 0, red);
+    glDrawBuffer(static_cast<GLenum>(db));
+    glClearBufferfv(GL_COLOR, 1, red); // DRAW_BUFFER1 is NONE initially
+    uint8_t c[4] = {1, 1, 1, 1};
+    glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c);
+    CONF_CHECK(c[0] == 0, "ClearBuffer of draw buffer NONE wrote red %u", c[0]);
+    CHECK(take_err() == GL_NO_ERROR);
+}
+
 void test_conformance() {
     test_conf_alpha_test_fixed();
     test_conf_intensity_format();
@@ -201,4 +217,5 @@ void test_conformance() {
     test_conf_int_float_type();
     test_conf_copy_pixels_swap();
     test_conf_clear_float_depth();
+    test_conf_clear_buffer_none();
 }

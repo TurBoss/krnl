@@ -2103,6 +2103,7 @@ void glsl_clear_color(uint32_t i, const uint32_t v[4]) {
     const uint32_t n = draw_targets(color);
     emit_fragment_ops();
     if (g.bound_fbo && (i >= n || !color[i].handle)) return;
+    if (!g.bound_fbo && (i >= kMaxDrawBuffers || g.draw_bufs[i] == GL_NONE)) return; // GL 4.6 section 17.4.3.1
     const abi::PipeFmt fmt = g.bound_fbo ? g.dfb.fmts[i] : kColorFmt;
     uint32_t w[10];
     if (g.bound_fbo && n > 1u) {
