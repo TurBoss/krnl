@@ -194,7 +194,8 @@ DOOM (DOS/4GW) runs with SVM, where DOS/4GW switches to protected mode by itself
 
 The files of `DOS/` (`DOS_DIR=`) at the top of the source tree, which git does not have, come into `/dos` of the test image.
 
-There is no access to disks by INT 13h. A function that is missing is reported.
+`--disk FILE[,ro]` gives a DOS program an image or block device as a hard disk of INT 13h (`bios_disk.cc`), by cylinder, head
+and sector and by 64-bit sector numbers. DOS itself has no drive on it, and there are no diskette drives. A function that is missing is reported.
 
 ## Screen of kernels
 

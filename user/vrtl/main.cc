@@ -33,13 +33,13 @@ int usage(FILE* to) {
           "  -m, --memory MIB\n"
           "      --no-jit                    interpret what the CPU cannot run, do not translate it\n"
           "      --sound auto|none           auto has a sound card if the host has one\n"
+          "  -d, --disk FILE[,ro]            an image or block device: a VirtIO disk of a kernel, a hard disk of INT 13h\n"
           "  -h, --help\n"
           "Kernels:\n"
           "  -k, --kernel FILE\n"
           "  -a, --append ARGS               the command line of the kernel\n"
           "  -i, --initrd FILE\n"
           "      --smp CPUS\n"
-          "  -d, --disk FILE[,ro]\n"
           "      --share NAME=DIRECTORY[,ro]    by virtio-fs\n"
           "      --9p NAME=DIRECTORY[,ro]       by 9P\n"
           "      --net none|user|bridge=INTERFACE\n"
@@ -110,6 +110,8 @@ extern "C" int main(int argc, char** argv) {
         if (!vm.create(extended ? static_cast<uint64_t>(mib) << 20 : kRealMemory, true)) return 1;
         PciBus none;
         Dos dos(vm, console);
+        for (const char* spec : disks)
+            if (!dos.add_disk(spec)) return 1;
         VgaScreen graphics(vm.ring(), argv[optind], window_text);
         TermScreen text(console);
         Screens screen(term ? &text : nullptr, &graphics);

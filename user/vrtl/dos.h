@@ -21,6 +21,8 @@ constexpr uint32_t linear(uint16_t seg, uint64_t off) { return (static_cast<uint
 class Bios : public Firmware {
 public:
     Bios(Vm& vm, Console& console) : _vm(vm), _console(console) {}
+    ~Bios();
+    bool add_disk(const char* spec); // FILE or FILE,ro, before install(): the next hard disk of INT 13h; prints why not
 
     // Puts the ROM, the vectors and the data area into the memory.
     void install(Machine& machine);
@@ -93,12 +95,22 @@ private:
     void system();
     void clock();
     void move_block();
+    struct Disk {
+        int fd;
+        uint64_t sectors;
+        uint32_t heads;
+        bool read_only;
+    };
+    void disk();
+    uint8_t disk_transfer(const Disk& d, uint64_t sector, uint32_t count, uint32_t at, int how, uint32_t& done); // how: read, write, verify
 
     Layout _layout = Layout::kText;
     uint32_t _width = 0, _height = 0; // pixels of graphics modes
     uint16_t _vbe_mode = 0;           // or 0
     uint64_t _wait_until = 0;
     std::vector<uint8_t> _escape;
+    std::vector<Disk> _disks;
+    uint8_t _disk_status = 0;
 };
 
 class Dos : public Bios {

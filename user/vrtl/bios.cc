@@ -45,6 +45,7 @@ void Bios::install(Machine& machine) {
     set_bda(kHead, static_cast<uint16_t>(kKeys)), set_bda(kTail, static_cast<uint16_t>(kKeys));
     set_bda(kKeysStart, static_cast<uint16_t>(kKeys)), set_bda(kKeysStop, static_cast<uint16_t>(kKeysEnd));
     set_bda(kTicks, static_cast<uint32_t>(static_cast<uint64_t>(time(nullptr)) % 86400u * kTicksPerDay / 86400u));
+    set_bda(kHardDisks, static_cast<uint8_t>(_disks.size()));
     install_video();
     set_mode(3);
     machine.start_devices();
@@ -73,9 +74,7 @@ void Bios::service(Machine& machine, abi::VmRegs& regs) {
     case 0x10: return video();
     case 0x11: return set16(regs.rax, bda<uint16_t>(kEquipment));
     case 0x12: return set16(regs.rax, bda<uint16_t>(kMemory));
-    case 0x13:
-        set_high(regs.rax, 1); // no such disk
-        return set_flag(kEflagsCf, true);
+    case 0x13: return disk();
     case 0x14: return set_high(regs.rax, 0x80); // timeout
     case 0x15: return system();
     case 0x16: {

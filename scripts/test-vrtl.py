@@ -116,6 +116,9 @@ def test_dos(console, _peer):
         if step := console.status():
             raise RuntimeError(f"Step {step} of {name} failed")
     check_terminal(console)
+    console.run("vrtl --disk DISK.IMG DISKTEST.COM")
+    if step := console.status():
+        raise RuntimeError(f"Step {step} of DISKTEST failed")
     console.run("cd /")
 
 
@@ -406,7 +409,8 @@ def test(options, directory):
     (root / "dos").mkdir()
     for name, define in (("DOSTEST.EXE", []), ("child.com", ["-DCHILD"])):
         subprocess.run(["nasm", "-f", "bin", *define, "-o", root / "dos" / name, "tests/vrtl/dostest.asm"], check=True)
-    for name in ("vidtest", "emstest", "xmstest", "termtest", "nametest"):
+    (root / "dos/DISK.IMG").write_bytes(b"".join(struct.pack("<I", n).ljust(512, b"\0") for n in range(4096)))
+    for name in ("vidtest", "emstest", "xmstest", "termtest", "nametest", "disktest"):
         subprocess.run(["nasm", "-f", "bin", "-o", root / f"dos/{name.upper()}.COM", f"tests/vrtl/{name}.asm"], check=True)
     kernel = build / ("krnl.bzImage" if arch == "x86_64" else "krnl.elf")
     tests = [test_interface, test_dos]
