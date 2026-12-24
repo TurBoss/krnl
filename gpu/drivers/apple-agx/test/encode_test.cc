@@ -631,6 +631,50 @@ void t_clip() {
     check("ninth clip distance declined", !enc::supported(fx.g, st, d, &why));
 }
 
+// Cull distances: flags in linear varyings after the user ones, linked into an extra FS binding
+void t_cull() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    sh::Module vm = vs_module();
+    const uint32_t cd = vm.output(sh::Sem::kCullDist, 0);
+    vm.outputs[cd].mask = 0x5;
+    vm.emit(Op::kAdd, O(cd), I(1), sh::msrc(vm.imm_f(-1.0f, -1.0f, -1.0f, -1.0f)));
+    enc::Shader* vs = enc::shader_create(vm);
+    st.vs = reinterpret_cast<pp::Shader*>(vs), st.vs_ir = &vm;
+    pp::Draw d;
+    d.count = 3;
+    enc::Pass pass;
+    const char* why = nullptr;
+    check("cull distance draw", enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why));
+    enc::PassWords w;
+    const uint8_t* stream = enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+    Vdm v;
+    if (stream) decode_draw(stream, v);
+    const uint8_t* pw = stream ? fx.mock.at(v.ppp, v.ppp_words * 4) : nullptr;
+    check("cull pass words", pw);
+    if (pw) {
+        const Ppp s = decode_ppp(pw);
+        check_eq("cull flags linear", s.counts32, 4 | 4 << 8 | 8 << 16);
+        check_eq("output size with cull flags", s.output_size, 20);
+        check_eq("cf bindings with cull flags", s.fs[0] >> 16 & 0x7f, 6);
+        const Usc vu = decode_usc(fx.mock, kUscBase + v.vs_pipeline);
+        agxsim::Machine vsim;
+        vsim.lanes = 3;
+        map_memory(fx.mock, vsim);
+        load_uniforms(fx.mock, vu, vsim);
+        for (uint32_t l = 0; l < 3; ++l) vsim.s32(2 * kVsVertexIdReg, l, l), vsim.s32(2 * kVsInstanceIdReg, l, 0);
+        check("cull vertex shader runs", vsim.run(code_at(fx.mock, kUscBase + vu.code)));
+        // Generic smooth, Color flat, TexCoord then the flags linear: slots 16-19
+        for (uint32_t l = 0; l < 3; ++l)
+            for (uint32_t c = 0; c < 4; ++c) {
+                const float want = (c == 1 || c == 3 || attr(1, l, c) - 1.0f >= 0.0f) ? 1.0f : 0.0f;
+                check_f("cull flag", f(vsim.vary[l][16 + c]), want);
+            }
+    }
+    enc::shader_destroy(fx.g, vs);
+    st.vs = reinterpret_cast<pp::Shader*>(fx.vs), st.vs_ir = &fx.vsm;
+}
+
 // Fragment shader: Color = texture unit of TexCoord 0
 sh::Module tex_fs(uint8_t unit);
 
@@ -737,6 +781,8 @@ void t_border() {
         {"rgba8 sint", abi::PipeFmt::kR8G8B8A8Sint, {bits_of(200), bits_of(0xffffff00), bits_of(5), bits_of(0)},
          {0x7f, 0x80, 5, 0}},
         {"b5g6r5 unorm", abi::PipeFmt::kB5G6R5Unorm, {1.0f, 0.5f, 0.0f, 1.0f}, {0, 32, 31, 0}},
+        {"r11g11b10 float", abi::PipeFmt::kR11G11B10Float, {0.5f, -2.0f, 65504.0f, 0.25f}, {0x3800, 0xc000, 0x7bff, 0}},
+        {"r9g9b9e5 float", abi::PipeFmt::kR9G9B9E5Float, {1.0f, 0.0f, 3.0f, 0.5f}, {0x3c00, 0, 0x4200, 0}},
     };
     for (const Case& c : cs) {
         Fixture fx;
@@ -778,14 +824,14 @@ void t_border() {
         st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
         enc::shader_destroy(fx.g, fs);
     }
-    // Black and white borders stay compact; packed floats and compressed formats have no known custom form
+    // Black and white borders stay compact; compressed formats have no known custom form
     Fixture fx;
     pp::State& st = *fx.st;
     sh::Module m = tex_fs(0);
     enc::Shader* fs = enc::shader_create(m);
     st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
     pp::TexBinding& tb = st.tex[pp::kStageFs][0];
-    tb.tex.fmt = abi::PipeFmt::kR11G11B10Float, tb.tex.mem = {0x20000, 256}, tb.tex.width = tb.tex.height = 4;
+    tb.tex.fmt = abi::PipeFmt::kBc1Unorm, tb.tex.mem = {0x20000, 256}, tb.tex.width = tb.tex.height = 4;
     tb.samp.wrap[1] = abi::PipeWrap::kClampToBorder;
     tb.samp.border[3] = 1.0f;
     pp::Draw d;
@@ -793,7 +839,7 @@ void t_border() {
     const char* why = nullptr;
     check("opaque black border", enc::supported(fx.g, st, d, &why));
     tb.samp.border[0] = 0.5f;
-    check("custom border of a packed float format declined", !enc::supported(fx.g, st, d, &why));
+    check("custom border of a compressed format declined", !enc::supported(fx.g, st, d, &why));
     st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
     enc::shader_destroy(fx.g, fs);
 }
@@ -1626,6 +1672,7 @@ int main() {
     t_lod_bias();
     t_border();
     t_clip();
+    t_cull();
     t_occlusion();
     t_alpha_coverage();
     t_multisample();

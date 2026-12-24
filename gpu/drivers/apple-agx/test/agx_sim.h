@@ -102,6 +102,8 @@ struct Machine {
     std::map<uint64_t, std::vector<uint8_t>> mem;
     // Interpolated values of each coefficient register, per lane
     std::vector<std::vector<uint32_t>> cf;
+    // Coefficient triples ldcf returns for a coefficient register, per lane; others give (0, 0, value)
+    std::map<uint32_t, std::vector<std::array<uint32_t, 3>>> coef;
     uint32_t sr_pos[2][kMaxLanes] = {}; // thread_position_in_grid x / y
     uint32_t backfacing[kMaxLanes] = {};
     // Fragment helper invocations: device stores of them are dropped (agx_nir_lower_frag_sidefx.c:67-71), atomics run
@@ -738,6 +740,11 @@ struct Machine {
                 for (uint32_t l = 0; l < lanes; ++l) {
                     if (!active(l)) continue;
                     for (uint32_t c = 0; c < count; ++c) {
+                        auto it = coef.find(cfi + c);
+                        if (it != coef.end() && l < it->second.size()) {
+                            for (uint32_t k = 0; k < 3; ++k) write({dv + 6 * c + 2 * k, 32}, l, it->second[l][k]);
+                            continue;
+                        }
                         write({dv + 6 * c, 32}, l, 0);
                         write({dv + 6 * c + 2, 32}, l, 0);
                         write({dv + 6 * c + 4, 32}, l, cfi + c < cf.size() ? cf[cfi + c][l] : 0u);

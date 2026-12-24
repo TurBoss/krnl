@@ -93,6 +93,15 @@ struct Env {
     uint64_t sbuf_addr(uint32_t b) const { return 0x540000000ull + b * 0x100000ull; }
     static constexpr uint64_t kNullAddr = 0x73ff00000ull, kGridAddr = 0x7a0000000ull;
     uint32_t groups[3] = {1, 1, 1}; // compute: workgroup counts of the dispatch
+    // Fragment shaders with Key::cull_mask: coefficients of cull flag c (0-7) at each lane; all 0 culls the lane
+    std::vector<std::array<uint32_t, 3>> cull_coef[8];
+    uint32_t culled(uint8_t mask, uint32_t lanes) const {
+        uint32_t r = 0;
+        for (uint32_t c = 0; c < 8; ++c)
+            for (uint32_t l = 0; (mask >> c & 1) && l < lanes && l < cull_coef[c].size(); ++l)
+                if (!(cull_coef[c][l][0] << 1) && !(cull_coef[c][l][1] << 1) && !(cull_coef[c][l][2] << 1)) r |= 1u << l;
+        return r;
+    }
     uint64_t cbuf_addr(uint32_t b) const { return 0x10000000ull + b * 0x100000ull; }
     uint64_t attr_addr(uint32_t a) const { return 0x200000000ull + a * 0x1000000ull; }
 };
@@ -603,7 +612,7 @@ struct FsRun {
         irm.bufs = env.sbuf, irm.img = env.img, irm.writers = ~opt.helpers, irm.m = &mach;
         mach.set_mem(ir_mem, &irm);
         prepare(mach);
-        done = mach.run(0xffff, true);
+        done = mach.run(0xffff, true) & ~env.culled(key.cull_mask, kLanes);
         for (uint32_t rt = 0; rt < kMaxRenderTargets; ++rt) {
             if (!key.rts[rt].used) continue;
             for (uint32_t o = 0; o < m.outputs.size(); ++o)
@@ -658,6 +667,9 @@ struct FsRun {
         }
         sim_sbufs(s, env);
         s.cf = cf;
+        for (const Varying& v : p.varyings)
+            if (v.sem == sh::Sem::kCullDist && v.index >= 2)
+                for (uint32_t c = 0; c < 4; ++c) s.coef[v.slot + c] = env.cull_coef[4 * (v.index - 2) + c];
         for (uint32_t l = 0; l < kLanes; ++l)
             s.sr_pos[0][l] = lane_x(l), s.sr_pos[1][l] = lane_y(l), s.backfacing[l] = opt.back >> l & 1, s.helper[l] = opt.helpers >> l & 1;
         s.tex = sim_tex;
@@ -1154,6 +1166,21 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
                     if (!ok) r.match = false;
                     if (report)
                         EXPECT(ok, "output %u comp %u lane %u: got %08x (%g) want %08x (%g)", o, c, l, got, f(got), want, f(want));
+                }
+            }
+            // cull flags: d >= 0 of the written distances as 1.0 / 0.0, 1.0 for the others
+            for (const Varying& v : p.varyings) {
+                if (v.sem != sh::Sem::kCullDist || v.index < 2) continue;
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const uint32_t bit = 4 * (v.index - 2u) + c;
+                    uint32_t want = u(1.0f);
+                    for (uint32_t o = 0; o < m.outputs.size(); ++o)
+                        if (m.outputs[o].sem == sh::Sem::kCullDist && m.outputs[o].index == bit / 4 && (key.cull_mask >> bit & 1))
+                            want = f(out(o, c, l)) >= 0.0f ? u(1.0f) : 0u;
+                    auto it = s.vary[l].find(v.slot + c);
+                    const uint32_t got = it != s.vary[l].end() ? it->second : 0xfeedfaceu;
+                    if (got != want) r.match = false;
+                    if (report) EXPECT(got == want, "cull flag %u lane %u: got %08x want %08x", bit, l, got, want);
                 }
             }
             // clip distances: planes up to the highest enabled one, disabled ones 0
@@ -1894,6 +1921,67 @@ void t_clip_distances() {
         Opts op;
         op.mutations = planes == 0x25 ? 30 : 0;
         run_vs(planes == 0x25 ? "vs clip distances" : planes == 1 ? "vs clip distance 0" : "vs clip distance 7", m, k, e, op);
+    }
+}
+
+// Cull distances: the vertex shader's flags (NaN and negative 0.0, -0 and positive 1.0) and the fragment shader's
+// discard where every coefficient of a masked flag is 0
+void t_cull_distances() {
+    {
+        sh::Module m;
+        m.stage = sh::Stage::kVertex;
+        const uint32_t a0 = m.input(sh::Sem::kGeneric, 0);
+        const uint32_t p = m.output(sh::Sem::kPosition, 0), v0 = m.output(sh::Sem::kGeneric, 0);
+        const uint32_t c0 = m.output(sh::Sem::kCullDist, 0), c1 = m.output(sh::Sem::kCullDist, 1);
+        m.outputs[c1].mask = 0x3;
+        m.outputs[c0].interp = m.outputs[c1].interp = sh::Interp::kNoPerspective;
+        const uint32_t t = m.temp();
+        m.emit(Op::kMov, O(p), I(a0));
+        m.emit(Op::kMul, O(c0), I(a0, sh::swz(3, 2, 1, 0)), sh::msrc(m.imm_f(1, -1, 0, -2)));
+        m.emit(Op::kMul, D(t), I(a0), sh::msrc(m.imm_f(-1, -1, -1, -1)));
+        m.emit(Op::kSqrt, O(c1, 0x1), R(t, sh::swz_rep(0)));
+        m.emit(Op::kMul, O(c1, 0x2), I(a0, sh::swz_rep(1)), sh::msrc(m.imm_f(0, -0.0f, 0, 0)));
+        m.emit(Op::kMov, O(v0), I(a0, sh::swz(1, 1, 0, 0)));
+        Key k;
+        k.attribs[0].used = true, k.attribs[0].stride = 16;
+        k.cull_mask = 0x3f;
+        sh::Io g, cd, f2, f3;
+        g.sem = sh::Sem::kGeneric;
+        cd.sem = sh::Sem::kCullDist, cd.interp = sh::Interp::kNoPerspective;
+        f2 = cd, f2.index = 2, f3 = cd, f3.index = 3;
+        (void)k.link.push(g), (void)k.link.push(cd), (void)k.link.push(f2), (void)k.link.push(f3);
+        Env e;
+        Opts op;
+        op.mutations = 40;
+        run_vs("vs cull distances", m, k, e, op);
+    }
+    {
+        sh::Module m;
+        m.stage = sh::Stage::kFragment;
+        const uint32_t g = m.input(sh::Sem::kGeneric, 0), cd = m.input(sh::Sem::kCullDist, 0);
+        m.inputs[cd].interp = sh::Interp::kNoPerspective;
+        const uint32_t o = m.output(sh::Sem::kColor, 0);
+        m.emit(Op::kAdd, O(o), I(g), I(cd));
+        Key k = key_rts();
+        k.cull_mask = 0x31;
+        sh::Io gl, cl, f2, f3;
+        gl.sem = sh::Sem::kGeneric;
+        cl.sem = sh::Sem::kCullDist, cl.interp = sh::Interp::kNoPerspective;
+        f2 = cl, f2.index = 2, f3 = cl, f3.index = 3;
+        (void)k.link.push(gl), (void)k.link.push(cl), (void)k.link.push(f2), (void)k.link.push(f3);
+        Env e;
+        const uint32_t one = u(1.0f);
+        for (auto& c : e.cull_coef) c.assign(kLanes, {0, 0, one});
+        e.cull_coef[0][1] = e.cull_coef[0][5] = {0, 0, 0};     // culled by flag 0
+        e.cull_coef[2][3] = {0, 0, 0};                         // flag 2 is not tested
+        e.cull_coef[4][2] = {0, one, 0};                       // a slope: some vertex has 1
+        e.cull_coef[4][6] = {one, 0, 0};
+        e.cull_coef[4][7] = {0, 0, 0};                         // culled by flag 4
+        e.cull_coef[5][9] = {0x80000000u, 0, 0x80000000u};     // -0 is 0: culled by flag 5
+        e.cull_coef[5][11] = {0, 0, 0x80000000u | one};        // -1 is not
+        Opts op;
+        op.mutations = 50;
+        run_fs("fs cull distances", m, k, e, op);
     }
 }
 
@@ -2688,6 +2776,7 @@ int main(int argc, char** argv) {
         t_fs_atomics();
         t_images_all();
         t_cs_all();
+        t_cull_distances();
         t_clip_distances();
         t_alpha_coverage();
         t_vs_points();

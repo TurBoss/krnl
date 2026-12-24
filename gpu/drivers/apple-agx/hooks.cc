@@ -81,7 +81,8 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.max_aniso = 16;
     // Storage buffers and images in both graphics stages through device loads, stores and atomics, texture_load
     // and image_write
-    c.features2 = abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores | abi::kPipeFeat2FloatExchange;
+    c.features2 = abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores | abi::kPipeFeat2FloatExchange |
+                  abi::kPipeFeat2CullDistance; // cull distances by discard (agx_nir_lower_cull_distance.c)
     c.max_gfx_storage_bufs = pp::kMaxGfxStorageBufs, c.max_gfx_images = pp::kMaxGfxImages;
     if (g_pipe->b.submit_compute) {
         c.features |= abi::kPipeFeatCompute;

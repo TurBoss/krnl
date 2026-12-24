@@ -288,6 +288,9 @@ void run(const Case& k) {
     }
     pp::Draw d;
     d.prim = abi::PipePrim::kTriangles, d.count = 3;
+    // GL 4.6 17.3.9: sRGB targets unchanged by a logic op and unblended, where sw_pipe applies it to the bytes
+    for (uint32_t i = 0; i < k.n; ++i)
+        if (st.blend[i].logic && pp::fmt_info(k.fmt[i]).srgb) st.blend[i].logic = st.blend[i].enable = false;
     const bool drawn = sw::sw_pipe_draw(nullptr, ~uint64_t{0}, st, d);
 
     ++checks;
@@ -344,7 +347,7 @@ pp::Blend random_blend(PipeFmt fmt, bool dual) {
     b.src_a = static_cast<PipeBlendFactor>(rnd(nf)), b.dst_a = static_cast<PipeBlendFactor>(rnd(nf));
     b.eq_rgb = static_cast<PipeBlendEq>(rnd(5)), b.eq_a = static_cast<PipeBlendEq>(rnd(5));
     b.color_mask = static_cast<uint8_t>(rnd(3) ? 0xf : rnd(16));
-    if (is_logic_fmt(fmt) && rnd(5) == 0) b.logic = true, b.enable = false, b.logic_op = static_cast<PipeLogicOp>(rnd(16));
+    if ((is_logic_fmt(fmt) || pp::fmt_info(fmt).srgb) && rnd(5) == 0) b.logic = true, b.enable = false, b.logic_op = static_cast<PipeLogicOp>(rnd(16));
     return b;
 }
 
@@ -372,10 +375,10 @@ void t_factors() {
             }
 }
 
-// All logic ops on normalized and integer formats
+// All logic ops on normalized and integer formats, sRGB ones unaffected
 void t_logic() {
     for (PipeFmt fmt : kBlendFmts) {
-        if (!is_logic_fmt(fmt)) continue;
+        if (!is_logic_fmt(fmt) && !pp::fmt_info(fmt).srgb) continue;
         for (uint32_t op = 0; op < 16; ++op) {
             Case k;
             k.fmt[0] = fmt;

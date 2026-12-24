@@ -22,7 +22,7 @@ struct Variant {
     RenderTarget rts[kMaxRenderTargets];
     bool clip_z = false, flat_colors = false, points = false;
     uint32_t lod_bias = 0;
-    uint8_t clip_planes = 0;
+    uint8_t clip_planes = 0, cull_mask = 0;
     bool alpha_to_coverage = false, alpha_to_one = false;
     uint8_t samples = 1, sample_mask = 0xff;
     bool depth_never = false;
@@ -65,7 +65,7 @@ bool upload(const Gpu& g, const void* data, size_t bytes, uint32_t align, bool u
 
 bool user_varying(sh::Sem s) {
     return s == sh::Sem::kGeneric || s == sh::Sem::kColor || s == sh::Sem::kBackColor || s == sh::Sem::kTexCoord ||
-           s == sh::Sem::kFog;
+           s == sh::Sem::kFog || s == sh::Sem::kCullDist;
 }
 bool colour_sem(sh::Sem s) { return s == sh::Sem::kColor || s == sh::Sem::kBackColor; }
 
@@ -84,7 +84,8 @@ bool same_rt(const RenderTarget& a, const RenderTarget& b) {
 }
 bool matches(const Variant& v, const Key& k) {
     if (v.clip_z != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.points != k.points ||
-        v.lod_bias != k.lod_bias || v.clip_planes != k.clip_planes || v.alpha_to_coverage != k.alpha_to_coverage ||
+        v.lod_bias != k.lod_bias || v.clip_planes != k.clip_planes || v.cull_mask != k.cull_mask ||
+        v.alpha_to_coverage != k.alpha_to_coverage ||
         v.alpha_to_one != k.alpha_to_one || v.samples != k.samples || v.sample_mask != k.sample_mask ||
         v.depth_never != k.depth_never || v.img_slice != k.img_slice || v.link.size() != k.link.size())
         return false;
@@ -108,7 +109,8 @@ Variant* variant(const Gpu& g, Shader& s, const sh::Module& m, const Key& k, con
         for (uint32_t i = 0; i < kMaxAttribs; ++i) v->attribs[i] = k.attribs[i];
         for (uint32_t i = 0; i < kMaxRenderTargets; ++i) v->rts[i] = k.rts[i];
         v->clip_z = k.clip_z_minus_one, v->flat_colors = k.flat_colors, v->points = k.points, v->lod_bias = k.lod_bias;
-        v->clip_planes = k.clip_planes, v->alpha_to_coverage = k.alpha_to_coverage, v->alpha_to_one = k.alpha_to_one;
+        v->clip_planes = k.clip_planes, v->cull_mask = k.cull_mask;
+        v->alpha_to_coverage = k.alpha_to_coverage, v->alpha_to_one = k.alpha_to_one;
         v->samples = k.samples, v->sample_mask = k.sample_mask, v->depth_never = k.depth_never, v->img_slice = k.img_slice;
         bool ok = true;
         for (const sh::Io& io : k.link) ok &= v->link.push(io);
@@ -194,8 +196,9 @@ bool vs_key(const pp::State& st, const sh::Module& vs, Key& k, const char** why)
 
 // Varyings in vertex output order: smooth, flat, then linear ones, as the varying counts group them
 // (agx_nir_lower_uvs.c:258-278)
-bool fs_link(const sh::Module& fs, bool flat_colors, gpu::Vec<sh::Io>& link) {
-    for (uint32_t cls = 0; cls < 3; ++cls)
+// cull_mask: the cull flags (Key::cull_mask) follow the linear inputs
+bool fs_link(const sh::Module& fs, bool flat_colors, uint8_t cull_mask, gpu::Vec<sh::Io>& link) {
+    for (uint32_t cls = 0; cls < 3; ++cls) {
         for (const sh::Io& io : fs.inputs) {
             if (!user_varying(io.sem)) continue;
             const sh::Interp in = flat_colors && colour_sem(io.sem) ? sh::Interp::kFlat : io.interp;
@@ -204,7 +207,21 @@ bool fs_link(const sh::Module& fs, bool flat_colors, gpu::Vec<sh::Io>& link) {
             l.sem = io.sem, l.index = io.index, l.interp = in;
             if (!link.push(l)) return false;
         }
+        for (uint32_t gi = 0; cls == static_cast<uint32_t>(sh::Interp::kNoPerspective) && gi < 2; ++gi) {
+            if (!(cull_mask >> (4 * gi) & 0xfu)) continue;
+            sh::Io l;
+            l.sem = sh::Sem::kCullDist, l.index = static_cast<uint8_t>(2 + gi), l.interp = sh::Interp::kNoPerspective;
+            if (!link.push(l)) return false;
+        }
+    }
     return true;
+}
+
+uint8_t cull_mask(const sh::Module& vs) {
+    uint8_t m = 0;
+    for (const sh::Io& io : vs.outputs)
+        if (io.sem == sh::Sem::kCullDist && io.index < 2) m |= static_cast<uint8_t>((io.mask & 0xfu) << (4 * io.index));
+    return m;
 }
 uint32_t link_count(const gpu::Vec<sh::Io>& link, sh::Interp cls) {
     uint32_t n = 0;
@@ -382,8 +399,7 @@ bool custom_border(const pp::Sampler& s, abi::PipeFmt f, uint32_t out[4]) {
             out[m] = static_cast<uint32_t>(x < lo ? lo : x > hi ? hi : x) & max;
             break;
         }
-        case desc::TexType::kFloat:
-            if (n != 32 && n != 16) return false; // packed floats: Mesa writes 0 there (u_format "other" layouts)
+        case desc::TexType::kFloat: // F11/F10/F9 channels as halves too (u_format.yaml:829-840, agx_border.c:139-141)
             out[m] = n == 32 ? raw : gpu::sw::f2h(v);
             break;
         }
@@ -986,7 +1002,8 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     Shader& fs = *reinterpret_cast<Shader*>(st.fs);
     if (vs.stage != sh::Stage::kVertex || fs.stage != sh::Stage::kFragment) return fail(why, "shader stages");
     const bool flat_colors = st.rs.flags & abi::kPipeRsFlatShade;
-    if (!fs_link(*st.fs_ir, flat_colors, pr.link)) return fail(why, "out of memory");
+    const uint8_t cm = cull_mask(*st.vs_ir);
+    if (!fs_link(*st.fs_ir, flat_colors, cm, pr.link)) return fail(why, "out of memory");
     Key vk;
     if (!vs_key(st, *st.vs_ir, vk, why)) return false;
     // Points, also of polygons in point mode
@@ -994,6 +1011,7 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
                                                             st.rs.poly_back == abi::PipePolyMode::kPoint));
     vk.clip_planes = static_cast<uint8_t>(st.rs.clip_mask);
     vk.img_slice = slice_images(st, 0);
+    vk.cull_mask = cm;
     bool ok = true;
     for (const sh::Io& l : pr.link) ok &= vk.link.push(l);
     Key fk;
@@ -1002,6 +1020,7 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     fk.samples = static_cast<uint8_t>(pp::target_samples(st));
     fk.sample_mask = static_cast<uint8_t>(st.ms.mask & ((1u << fk.samples) - 1u));
     fk.img_slice = slice_images(st, pp::kStageFs);
+    fk.cull_mask = cm;
     // hk_cmd_draw.c:2684-2686: memory writes run under ALWAYS with a NaN depth instead of the skipping NEVER
     fk.depth_never = st.zs.valid() && st.ds.depth_test && st.ds.depth_func == abi::PipeCompare::kNever && writes_memory(*st.fs_ir);
     vk.lod_bias = lod_bias_units(st, 0, vs.sampled), fk.lod_bias = lod_bias_units(st, pp::kStageFs, fs.sampled);

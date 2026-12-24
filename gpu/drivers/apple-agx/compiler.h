@@ -92,6 +92,9 @@ struct Key {
     bool points = false;           // vertex shaders of points: point size written, at least 1 or the fixed size
     uint32_t lod_bias = 0;         // texture units whose sampler adds an LOD bias (kLodBias)
     uint8_t clip_planes = 0;       // vertex shaders: enabled clip distances (Raster::clip_mask)
+    // Cull distances the vertex shader writes (bit 4 index + c): it writes d >= 0 as 1.0 or 0.0 into linear varyings
+    // (kCullDist, index 2 + i); the fragment shader discards where one is 0 at every vertex (all coefficients 0)
+    uint8_t cull_mask = 0;
     // Fragment shaders: samples per pixel (1, 2 or 4) and the API sample mask of them (GL 4.6 14.9.3)
     uint8_t samples = 1, sample_mask = 0xff;
     uint32_t img_slice = 0; // image units bound to one slice of a 3D texture (pipe::Image::slice)

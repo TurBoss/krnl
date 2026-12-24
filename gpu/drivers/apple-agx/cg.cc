@@ -59,7 +59,7 @@ TexLayout tex_layout(sh::TexTarget t) {
 bool io_varying(sh::Sem s) {
     switch (s) {
     case sh::Sem::kGeneric: case sh::Sem::kColor: case sh::Sem::kBackColor: case sh::Sem::kTexCoord: case sh::Sem::kFog:
-    case sh::Sem::kPointCoord: return true;
+    case sh::Sem::kPointCoord: case sh::Sem::kCullDist: return true;
     default: return false;
     }
 }
@@ -83,6 +83,7 @@ struct Isel {
     bool cs = false;
     bool early = false, stores = false; // FS: depth/stencil tests at the start; memory writes
     uint32_t img_read = 0;              // image units the shader loads from
+    uint32_t culled = kNoV;             // FS: 1 where a cull distance drops the primitive
     Opd live_mask; // FS after early tests: samples st_tile may write (16-bit), none: all
     LInst dummy;
 
@@ -1209,7 +1210,7 @@ struct Isel {
                 for (uint32_t c = 1; c < 4; ++c) ins[i * 4 + c] = movi(0);
                 continue;
             }
-            if (!io_varying(io.sem)) return fail("fragment shader input");
+            if (!io_varying(io.sem) || (io.sem == sh::Sem::kCullDist && io.index >= 2)) return fail("fragment shader input");
             if (io.sample) return fail("per-sample interpolation");
             const uint32_t slot = link_slot(io, extra);
             const bool flat = io.interp == sh::Interp::kFlat ||
@@ -1223,16 +1224,39 @@ struct Isel {
             it.aux3 = io.interp == sh::Interp::kSmooth && io.sem != sh::Sem::kPointCoord;
             for (uint32_t c = 0; c < 4; ++c) ins[i * 4 + c] = flat ? g + 3 * c + 2 : g + c;
         }
+        // Cull distances (agx_nir_lower_cull_distance.c:105-131): culled where a flag's coefficients are all 0
+        for (uint32_t gi = 0; gi < 2; ++gi) {
+            const uint32_t gm = key.cull_mask >> (4 * gi) & 0xfu;
+            if (!gm) continue;
+            sh::Io io;
+            io.sem = sh::Sem::kCullDist, io.index = static_cast<uint8_t>(2 + gi), io.interp = sh::Interp::kNoPerspective;
+            const uint32_t slot = link_slot(io, extra);
+            Varying v;
+            v.sem = io.sem, v.index = io.index, v.interp = io.interp, v.slot = slot, v.comps = 4;
+            if (!out.varyings.push(v)) return fail("out of memory");
+            const uint32_t g = L.new_group(12);
+            LInst& ld = emit(LOp::kLdcf);
+            ld.d = g, ld.aux = slot, ld.aux2 = 4;
+            for (uint32_t c = 0; c < 4; ++c) {
+                if (!(gm >> c & 1)) continue;
+                const uint32_t z = fcsel(FCond::kEq, ov(g + 3 * c), oimm(0),
+                                         ov(fcsel(FCond::kEq, ov(g + 3 * c + 1), oimm(0),
+                                                  ov(fcsel(FCond::kEq, ov(g + 3 * c + 2), oimm(0), oimm(1), oimm(0))), oimm(0))),
+                                         oimm(0));
+                culled = culled == kNoV ? z : bitop(kTtOr, ov(culled), ov(z));
+            }
+        }
         return true;
     }
 
     bool vs_outputs() {
-        uint32_t pos = kNoV, psz = kNoV, clip[2] = {kNoV, kNoV};
+        uint32_t pos = kNoV, psz = kNoV, clip[2] = {kNoV, kNoV}, cull[2] = {kNoV, kNoV};
         for (uint32_t o = 0; o < m.outputs.size(); ++o) {
             const sh::Sem s = m.outputs[o].sem;
             if (s == sh::Sem::kPosition) pos = o;
             else if (s == sh::Sem::kPointSize) psz = o;
             else if (s == sh::Sem::kClipDist && m.outputs[o].index < 2) clip[m.outputs[o].index] = o;
+            else if (s == sh::Sem::kCullDist && m.outputs[o].index < 2) cull[m.outputs[o].index] = o;
             else if (!io_varying(s) || s == sh::Sem::kPointCoord) return fail("vertex shader output");
         }
         struct St { uint32_t v, slot; };
@@ -1249,9 +1273,32 @@ struct Isel {
             for (uint32_t c = 0; c < 4; ++c) ok &= st.push({o != kNoV ? outs[o * 4 + c] : movi(0), slot + c});
             slot += 4;
         };
+        // Cull flags d >= 0 (NaN 0) of the written distances, 1.0 for the others (agx_nir_lower_cull_distance.c:39-73)
+        auto add_cull = [&](const sh::Io& io) {
+            const uint32_t gi = io.index - 2u, gm = key.cull_mask >> (4 * gi) & 0xfu;
+            Varying v;
+            v.sem = io.sem, v.index = io.index, v.interp = io.interp, v.slot = slot, v.comps = 4;
+            ok &= out.varyings.push(v);
+            for (uint32_t c = 0; c < 4; ++c) {
+                const Opd one = kint(f2u(1.0f));
+                uint32_t f = kNoV;
+                if ((gm >> c & 1) && cull[gi] != kNoV) {
+                    const Opd d = ov(outs[cull[gi] * 4 + c]);
+                    f = fcsel(FCond::kGt, d, oimm(0), one, ov(fcsel(FCond::kEq, d, oimm(0), one, oimm(0))));
+                } else {
+                    f = mov(one);
+                }
+                ok &= st.push({f, slot + c});
+            }
+            slot += 4;
+        };
         if (key.link.size()) {
             for (const sh::Io& l : key.link) {
                 uint32_t o = kNoV;
+                if (l.sem == sh::Sem::kCullDist && l.index >= 2) {
+                    add_cull(l);
+                    continue;
+                }
                 for (uint32_t k = 0; k < m.outputs.size(); ++k)
                     if (m.outputs[k].sem == l.sem && m.outputs[k].index == l.index) o = k;
                 add(o, l);
@@ -1416,12 +1463,12 @@ struct Isel {
         const uint32_t n = t.comps >= 1 && t.comps <= 4 ? t.comps : 4, all = (1u << n) - 1u;
         const uint32_t mask0 = b.color_mask & all;
         if (!mask0) return true;
-        const bool logic = b.logic && (t.kind == RtKind::kUnorm || t.kind == RtKind::kInt);
+        // GL 4.6 17.3.9, Vulkan 29.2: no logic op on float and sRGB targets, still unblended
+        const bool logic = b.logic && (t.kind == RtKind::kUnorm || t.kind == RtKind::kInt) && t.fmt != isa::MemFmt::kSrgba8;
         const bool blend = b.enable && !b.logic && t.kind != RtKind::kInt;
         const bool packed = t.fmt == isa::MemFmt::kRgb10a2 || t.fmt == isa::MemFmt::kRg11b10f || t.fmt == isa::MemFmt::kRgb9e5;
         // Layout.h ail_isa_format_supports_mask: packed formats are written whole
         const bool rmw = mask0 != all && packed;
-        if (logic && t.fmt == isa::MemFmt::kSrgba8) return fail("logic op on an sRGB target");
         if (logic && t.kind == RtKind::kUnorm)
             for (uint32_t c = 0; c < n; ++c)
                 if (t.bits[c] < 1 || t.bits[c] > 16) return fail("logic op format");
@@ -1588,6 +1635,14 @@ struct Isel {
                 LInst& sm = emit(LOp::kSampleMask);
                 sm.s[0] = oimm(0xff), sm.s[1] = oimm(0xff);
             }
+        }
+        if (culled != kNoV) {
+            any_cf = out.kills = true;
+            emit(LOp::kIf).s[0] = ov(culled);
+            if (!early) emit(LOp::kDiscard);
+            r0l(kKilledMask);
+            emit(LOp::kExit);
+            emit(LOp::kEndIf);
         }
         for (const sh::Inst& in : m.code)
             if (!inst(in)) return false;

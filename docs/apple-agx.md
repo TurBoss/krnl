@@ -48,7 +48,7 @@ equal operands occur, four random). Random programs fold every temp and the arra
 the directed and 80% of the random flips; at 2026-12-24 94% (421/450, with spilled programs) and 88% (2589/2929),
 after multisampling 93% (530/570) and 89% (2578/2912), after texture ops 92% (562/610), after storage buffers
 91% (996/1090; the survivors left are mostly select conditions at bounds no test value hits), after images 90%
-(1250/1390), after compute 88% (1622/1835) and 89% (2578/2912).
+(1250/1390), after compute 88% (1622/1835) and 89% (2578/2912), after cull distances 88% (1703/1925).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -153,8 +153,9 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 - Samplers: black and white borders use the compact form. A custom border makes every sampler of the stage 24
   bytes, followed by the border in the format's memory channels and their types (unorm and snorm rounded to even,
   integers clamped, 16-bit floats as halves; agx_border.c), with the sampler state count "8/16 extended"
-  (agx_state.c:2797-2838, agx_helpers.h:20-40). Packed float and compressed formats are declined: Mesa's format
-  descriptions have no channel types there and it writes 0.
+  (agx_state.c:2797-2838, agx_helpers.h:20-40). The F11/F10/F9 channels of R11G11B10F and RGB9E5 take halves as
+  Mesa's float channels of up to 16 bits (u_format.yaml:829-840, agx_border.c:139-141), the exponent 0. Compressed
+  formats are declined: their descriptions have no channels and Mesa writes 0.
 - Depth/stencil textures: BOs in the driver layout (`Texture::driver_zs`) sample their depth plane as R16 unorm or
   R32 float (Z24 kept as Z32F) and the S8 plane of a stencil view as R8 uint, GPU tiled, single level, with the
   R001 swizzle of the ZS rows (formats.c); custom borders follow Mesa's `fixup_border_zs` (Z24 clamped). Format
@@ -167,6 +168,11 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 - Varyings are linked from the fragment shader's inputs, grouped smooth, flat, linear (the order of the varying
   counts, agx_nir_lower_uvs.c:258), and both stages compile with that link list. CF bindings: W (slot 0) and Z
   (slot 1, frag coord Z source) always, then each input at slot 2 + (vertex slot - 4).
+- Cull distances (agx_nir_lower_cull_distance.c): the vertex shader writes d >= 0 (NaN false) as 1.0 or 0.0 for
+  each written distance into linear varyings (`Key::cull_mask`, kCullDist index 2 and 3, linked after the linear
+  inputs); the fragment shader loads their coefficients with `ldcf` and discards where every coefficient of one flag
+  is 0, i.e. the distance is negative or NaN at all vertices. Fragment shaders read the distances themselves as
+  linear varyings.
 - Clip z is [0, w] on the hardware: GL depth is converted in the vertex shader (`Key::clip_z_minus_one`), the
   viewport is then tz = near, sz = far - near (agx_state.c:1013-1020). GL flat shading makes colour inputs flat
   (`Key::flat_colors`); the provoking vertex goes to the CF shade model, cull word and VDM state.
@@ -210,8 +216,9 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 All IR ALU ops of vertex and fragment shaders except doubles; If/Else/Loop/Break/Cont/Kill/Ret; relative temps
 (select chains) and constants (bounded load); Tex/Txb/Txl/Txp/Txf (with offsets)/Txs on 1D, 2D, 3D, cube,
 arrays, shadow and rect targets; FragCoord, FrontFace, Depth output, up to 8 render targets, `color0_all`;
-blending, dual source, logic ops and colour masks per target; sampler LOD bias, custom border colours, points
-without a shader point size, up to 8 clip distances, 2 and 4 samples with sample mask, alpha to coverage and
+blending, dual source, logic ops and colour masks per target (sRGB and float targets are written unchanged by a
+logic op and unblended, GL 4.6 17.3.9 and Vulkan 29.2, where `sw_pipe` applies it to the sRGB bytes); sampler LOD bias, custom border colours, points
+without a shader point size, up to 8 clip and 8 cull distances, 2 and 4 samples with sample mask, alpha to coverage and
 one, Txf/Txs of multisampled textures, unscaled blits and resolves, depth and stencil textures in the driver layout.
 Txd/Tg4/Lodq and texel offsets of sampled lookups. Storage buffer loads, stores and atomics in both stages
 (16 bindings each), storage images (16 units each), MemBar, early fragment tests. Compute shaders: local, group
@@ -222,9 +229,10 @@ accesses outside the shared bytes go to 16 scratch bytes after them), Barrier as
 Integer division by reciprocal with two corrections; min/max with the IR's NaN rule by two `fcmpsel`;
 sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
-Refused with an error: buffer textures and buffer images, multisampled images, VoteAny, interpolation ops, per-sample inputs and sample shading, cull distances, clip distances as fragment
+Refused with an error: buffer textures and buffer images, multisampled images, VoteAny, interpolation ops, per-sample inputs and sample shading, clip distances as fragment
 inputs, layer and viewport outputs,
-geometry/tessellation stages, compute input sets (`lower_cs_sets`), logic ops on sRGB targets.
+geometry/tessellation stages, compute input sets (`lower_cs_sets`). Primitive and statistics queries are not
+offered (no query hooks yet, see below).
 
 ## Open before attach_pipe
 
@@ -239,6 +247,10 @@ geometry/tessellation stages, compute input sets (`lower_cs_sets`), logic ops on
   recording their slot ranges from `pass_query_boundary()` and summing them after the pass.
 - Multisampling: the render command's samples, sample size and multisample control from `PassWords`; caps keep
   `samples_bits` 0 until occlusion query hooks exist.
+- Primitive and statistics queries, after the occlusion queries and with the geometry stages: Mesa counts them
+  into query memory with shader atomics (fragment invocations in the FS prolog), a compute kernel over the draw
+  parameters for the input assembly and vertex counts and the geometry emulation for clipping primitives
+  (agx_state.c:3835-3870, 4930-4960, agx_query.c:256-330).
 - Compute: the firmware compute command from `ComputePass` (CDM stream base, the helper program and scratch for
   `ComputePass::scratch`), ordered with the render commands.
 
@@ -299,5 +311,7 @@ geometry/tessellation stages, compute input sets (`lower_cs_sets`), logic ops on
   path), which SIMD group a thread index lands in (x fastest, 32 threads each assumed by the interpreter),
   threadgroup memory starting undefined, `threadgroup_atomic` bit 40 for cmpxchg (applegpu 0x81, Mesa 0x80 is
   used), the local memory index register form (Mesa's half index), the SR numbers of the compute positions.
+- Cull distances: that `ldcf` of a linear varying returns three coefficients that are all 0 exactly when the value
+  is 0 at every vertex (Mesa's test); packed float borders as halves on the hardware.
 - Depth/stencil textures: sampling the ZS planes with the colour texture descriptor (Mesa samples them through the
   same ail layouts, but the zs flag of the layout is not checked against the descriptor here).
