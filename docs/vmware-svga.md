@@ -272,9 +272,8 @@ destroyed, no driver shader listed after its destruction), and once on a device 
 multisampling (`dx-msaa`: every scene on 2x or 4x targets, a quarter on a later layer of an array, cleared first, with
 multisample rasterization in three of four draws, random sample masks, alpha to coverage and sample shading (its FS at
 the sample with every interpolated input), each target resolved whole or as a rectangle elsewhere into a texture of
-random content and compared with the software pipe's per-sample planes resolved by it; depth is not compared; no alpha
-to coverage with smooth lines or points, as the software pipe takes it before the smoothing's alpha, which GL applies
-first, in rasterization; UNVERIFIED reading of the compatibility profile's antialiasing application); random blits and
+random content and compared with the software pipe's per-sample planes resolved by it; depth is not compared);
+random blits and
 copies the same way; and random vertex programs through emitter, decoder and interpreter. A draw the driver leaves out
 (no whole primitive) must leave the reference unchanged. Draws with smooth lines write no depth: their lines overlap by
 a pixel's fringe at shared vertices and crossings, at depths that differ in the last bits in either pipeline.
@@ -348,8 +347,7 @@ Next:
    GLSL 1.30. 3.0 waits for `GL_EXT_transform_feedback` (`kPipeFeatStreamOut`: user stream output), `GL_EXT_gpu_shader4`,
    `GL_EXT_texture_integer`, `GL_EXT_packed_float`, `GL_EXT_texture_shared_exponent` and `GL_NV_conditional_render`;
    3.1 for buffer textures and snorm formats; 3.2 for user geometry shaders (`kPipeFeatGeometry`, GLSL 1.50) and
-   seamless cube maps. Multisampled round points and stippled lines (coverage per sample
-   in the FS through `SV_Coverage`), and smooth lines once the software pipe ignores their smoothing there; the
-   software pipe's alpha to coverage before the alpha of smooth lines and points (sw_pipe_rast.cc) wants a look.
+   seamless cube maps. Multisampled round points and stippled lines (coverage per sample in the FS through
+   `SV_Coverage`).
 3. The shared `fixed_driver.h` rig does not apply: the driver has no fixed-function hooks, libGL's generated shaders
    take that path.

@@ -831,6 +831,17 @@ void Ctx::flush_impl(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrag
 void Ctx::output_impl(const Tri& t, uint32_t g, uint32_t mask, ip::Machine& wf, Frags& wfrags, bool is_main) {
     const int32_t qx = wfrags.x[g], qy = wfrags.y[g];
     float* const z = wfrags.z[g];
+    // Antialiased lines and points multiply the fragment alpha by the coverage, once per colour output, before alpha to
+    // coverage reads it (GL 4.6 sections 17.1 and 17.3.1)
+    if (t.aa)
+        for (uint32_t i = 0; i <= nrt; ++i) { // the outputs, then colour 0 when no target takes it
+            const uint32_t o = i < nrt ? rt[i].out : color0;
+            bool seen = o == kNone;
+            for (uint32_t j = 0; j < i && j < nrt; ++j) seen = seen || rt[j].out == o;
+            if (seen) continue;
+            ip::Reg& c = fs_out_w(wf, o, g);
+            for (uint32_t l = 0; l < 4; ++l) c.v[3][l] = u(f(c.v[3][l]) * wfrags.aa[g][l]);
+        }
     if (smask != kNone)
         for (uint32_t l = 0; l < 4; ++l)
             if (!(fs_out_w(wf, smask, g).v[0][l] >> sample & 1)) mask &= ~(1u << l);
@@ -844,15 +855,6 @@ void Ctx::output_impl(const Tri& t, uint32_t g, uint32_t mask, ip::Machine& wf, 
     }
     if (ds_on && !early && !(mask = depth_stencil(z, qx, qy, mask, t.front))) return;
     if (is_main && samples && !count_early) *samples += static_cast<uint32_t>(__builtin_popcount(mask));
-    // Antialiased lines and points multiply the fragment alpha by the coverage, once per colour output
-    if (t.aa)
-        for (uint32_t i = 0; i < nrt; ++i) {
-            bool seen = false;
-            for (uint32_t j = 0; j < i; ++j) seen = seen || rt[j].out == rt[i].out;
-            if (seen) continue;
-            ip::Reg& c = fs_out_w(wf, rt[i].out, g);
-            for (uint32_t l = 0; l < 4; ++l) c.v[3][l] = u(f(c.v[3][l]) * wfrags.aa[g][l]);
-        }
     if (st->ms.alpha_to_one)
         for (uint32_t i = 0; i < nrt; ++i)
             for (uint32_t l = 0; l < 4; ++l) fs_out_w(wf, rt[i].out, g).v[3][l] = u(1.0f);

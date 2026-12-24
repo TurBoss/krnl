@@ -2139,6 +2139,36 @@ static void test_ms_smooth() {
     }
 }
 
+// Alpha to coverage takes the alpha after the antialiasing coverage (GL 4.6 sections 17.1, 17.3.1): sample s of a
+// smooth line's pixel stays only where coverage >= (s + 0.5) / n
+static void test_a2c_after_aa() {
+    auto P = [](float x, float y) { return std::vector<float>{x / 16 - 1, y / 16 - 1, 0, 1}; };
+    for (const uint32_t n : {1u, 4u}) {
+        Scene sc(32, 32);
+        if (n > 1) ms_target(sc, n);
+        sc.shaders(vs_pass(0), fs_const(1, 1, 1, 1));
+        sc.clear(0, 0, 0, 0);
+        sc.st.rs.flags = abi::kPipeRsFrontCcw | abi::kPipeRsLineSmooth;
+        sc.st.rs.line_width = 1.7f;
+        sc.st.ms.alpha_to_coverage = true;
+        std::vector<float> v = P(2.2f, 4.9f), w = P(29.1f, 21.3f);
+        v.insert(v.end(), w.begin(), w.end());
+        sc.verts(v, 1);
+        CHECK(sc.draw(abi::PipePrim::kLines, 2));
+        uint32_t bad = 0, kept = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const std::vector<float> p = n > 1 ? ms_plane(sc, i) : std::vector<float>();
+            for (uint32_t k = 0; k < 32 * 32; ++k) {
+                float o[4];
+                if (n > 1) memcpy(o, &p[k * 4], 16);
+                else sc.c(k % 32, k / 32, o);
+                bad += o[3] > 0 && o[3] < (float(i) + 0.5f) / float(n), kept += o[3] > 0;
+            }
+        }
+        CHECKM(!bad && kept > 20, "%u samples: %u kept below their alpha threshold, %u kept", n, bad, kept);
+    }
+}
+
 // ---- texture sampling through the sampler interface (4 lanes)
 struct TexEnv {
     pipe::TexBinding tb[pipe::kMaxUnits];
@@ -2929,6 +2959,7 @@ int main(int argc, char** argv) {
     test_early_depth();
     test_samples_passed();
     test_ms_smooth();
+    test_a2c_after_aa();
     test_stream_out();
     test_tessellation();
     test_tess_barrier();

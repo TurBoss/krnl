@@ -1136,8 +1136,6 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
             s.ms.mask = mss() % 3 ? ~0u : static_cast<uint32_t>(mss());
             s.ms.alpha_to_coverage = mss() % 4 == 0;
             s.ms.min_shading = mss() % 3 == 0 ? 1.0f : 0.0f;
-            // The software pipe takes alpha to coverage before the alpha of smoothing, which GL applies first: not both
-            if (s.rs.flags & (abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth)) s.ms.alpha_to_coverage = false;
         }
         // Copy to the reference: everything but the surfaces and memory
         rs.ms = s.ms, rs.vp = s.vp, rs.scissor_en = s.scissor_en, rs.scissor = s.scissor, rs.rs = s.rs, rs.ds = s.ds;

@@ -420,7 +420,8 @@ code, and the result does not depend on how many quads run together.
 Multisampled targets are drawn once per sample into its plane. With `kPipeRsMultisample` each pass rasterizes at its
 sample's position; LINE_SMOOTH has no effect there (GL 4.6 section 14.5.4) and round points (`kPipeRsPointSmooth`)
 cover the samples inside their circle without changing alpha (GL 2.1 section 3.3.3). Without it every sample takes the
-pixel centre's coverage and smoothing applies. Deviation: multisampled lines are the parallelograms of aliased lines
+pixel centre's coverage and smoothing applies; alpha to coverage then takes the alpha times that coverage (GL 4.6
+sections 17.1 and 17.3.1). Deviation: multisampled lines are the parallelograms of aliased lines
 with the rounded width, not GL's rectangles of the unrounded one; fixing it changes every driver test with such lines.
 
 ## Shared T&L layer (`gpu/drivers/common/`)
