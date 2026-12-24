@@ -156,12 +156,23 @@ bool color_show_hook(FbDev* self, const ColorSurf& c, bool vsync) {
     return true;
 }
 
+// Rows of 512 bytes in place: within one tile, or down a buffer of one tile column, whose tiles follow each other
+bool in_place(const ColorSurf& c, const gpu::pipe::Rect& r, uint32_t cpp) {
+    const uint32_t x0 = r.x * cpp, x1 = (r.x + r.w) * cpp - 1;
+    return x0 / kTileW == x1 / kTileW && (c.pitch == kTileW || r.y / kTileH == (r.y + r.h - 1) / kTileH);
+}
+
 bool color_cpu_begin_hook(FbDev* self, const ColorSurf& c, const gpu::pipe::Rect& r, bool keep, CpuRows& out) {
     CrimeDev* d = dev_of(self);
     if (!tiled_ok(d, c) || !in(c, r.x, r.y, r.w, r.h)) return false;
     const uint32_t cpp = fmt_bytes(c.fmt), pitch = r.w * cpp;
-    if (!d->stage.resize(size_t{pitch} * r.h)) return false;
     hw_wait_idle_hook(self);
+    d->staged = !in_place(c, r, cpp);
+    if (!d->staged) {
+        out.at = texel(d, c, r.x, r.y, cpp), out.pitch = kTileW;
+        return true;
+    }
+    if (!d->stage.resize(size_t{pitch} * r.h)) return false;
     if (keep) cpu_copy(d, c, r, d->stage.data(), pitch, false);
     out.at = d->stage.data(), out.pitch = pitch;
     return true;
@@ -169,7 +180,7 @@ bool color_cpu_begin_hook(FbDev* self, const ColorSurf& c, const gpu::pipe::Rect
 
 void color_cpu_end_hook(FbDev* self, const ColorSurf& c, const gpu::pipe::Rect& r, bool written) {
     CrimeDev* d = dev_of(self);
-    if (written && tiled_ok(d, c) && in(c, r.x, r.y, r.w, r.h)) cpu_copy(d, c, r, d->stage.data(), r.w * fmt_bytes(c.fmt), true);
+    if (written && d->staged && tiled_ok(d, c) && in(c, r.x, r.y, r.w, r.h)) cpu_copy(d, c, r, d->stage.data(), r.w * fmt_bytes(c.fmt), true);
 }
 
 bool color_read_hook(FbDev* self, const ColorSurf& c, const gpu::pipe::Rect& r, uint8_t* out, uint32_t pitch) {

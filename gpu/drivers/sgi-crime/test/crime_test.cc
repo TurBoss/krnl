@@ -434,6 +434,24 @@ void test_tiled_show() {
     check(!b.color_show(&b, small, true), "a buffer smaller than the screen refused");
 }
 
+// Views within a tile, and down a buffer of one tile column, are the tiles themselves
+void test_views() {
+    g_where = "CPU views";
+    open_card({});
+    fb::FbDev& b = g_crime.base;
+    auto pooled = [](const uint8_t* p) { return p >= g_pool.data() && p < g_pool.data() + g_pool.size(); };
+    const fb::ColorSurf a = surf_at(4ull << 20, 700, 300), narrow = surf_at(8ull << 20, 100, 400);
+    fb::CpuRows v;
+    check(b.color_cpu_begin(&b, a, {130, 130, 120, 120}, true, v) && pooled(v.at) && v.pitch == C::kTileW, "a view within one tile in place");
+    v.at[0] = 0x5a;
+    b.color_cpu_end(&b, a, {130, 130, 120, 120}, true);
+    check(g_pool[(4ull << 20) + ((1 * 6 + 1) << C::kTileShift) + 2 * 512 + 8] == 0x5a, "written in tile 1,1");
+    check(b.color_cpu_begin(&b, narrow, {0, 0, 100, 400}, false, v) && pooled(v.at) && v.pitch == C::kTileW, "a narrow buffer in place");
+    b.color_cpu_end(&b, narrow, {0, 0, 100, 400}, true);
+    check(b.color_cpu_begin(&b, a, {100, 0, 50, 10}, true, v) && !pooled(v.at), "a view across tile columns staged");
+    b.color_cpu_end(&b, a, {100, 0, 50, 10}, false);
+}
+
 void test_lockup() {
     g_where = "lockup";
     open_card({});
@@ -476,6 +494,7 @@ int main() {
     test_fill_copy();
     test_mono();
     test_tiled_show();
+    test_views();
     printf("crime: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

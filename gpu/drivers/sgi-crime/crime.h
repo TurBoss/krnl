@@ -72,7 +72,8 @@ struct CrimeDev {
     uint32_t resets = 0, lockups = 0;
     bool re_ok = false;
     Bound bound[3]; // TLB A (destination), B (source), C (depth and stencil)
-    gpu::Vec<uint8_t> stage; // linear rows of a CPU view of a tiled buffer
+    gpu::Vec<uint8_t> stage; // linear rows of a CPU view across tiles
+    bool staged = false;     // the open view is in stage
 };
 
 constexpr uint32_t kTiling = 1; // ColorSurf::tiling of buffers in CRIME tiles
