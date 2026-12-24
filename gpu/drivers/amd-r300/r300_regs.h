@@ -69,6 +69,7 @@ constexpr uintptr_t kRegGbSelect = 0x401c, kRegGbAaConfig = 0x4020;
 constexpr uintptr_t kRegGaPointSize = 0x421c, kRegGaUsVectorIndex = 0x4250, kRegGaUsVectorData = 0x4254;
 constexpr uintptr_t kRegGaEnhance = 0x4274, kRegGaColorControl = 0x4278, kRegGaPolyMode = 0x4288, kRegGaRoundMode = 0x428c;
 constexpr uintptr_t kRegGaOffset = 0x4290, kRegSuTexWrap = 0x42a0, kRegSuPolyOffsetEnable = 0x42b4, kRegSuCullMode = 0x42b8;
+constexpr uint32_t kCullFace = 1u << 2; // SU_CULL_MODE.FACE
 constexpr uintptr_t kRegSuDepthScale = 0x42c0, kRegSuDepthOffset = 0x42c4;
 constexpr uintptr_t kRegGaPointS0 = 0x4200, kRegGaPointMinmax = 0x4230, kRegGaLineCntl = 0x4234, kRegGaLineStippleConfig = 0x4238;
 constexpr uintptr_t kRegGaLineStippleValue = 0x4260, kRegSuPolyOffsetFrontScale = 0x42a4; // S0, T0, S1, T1; front, back scale and offset
@@ -148,7 +149,7 @@ constexpr uintptr_t kRegZbCntl = 0x4f00, kRegZbZStencilCntl = 0x4f04, kRegZbSten
 constexpr uintptr_t kRegZbFormat = 0x4f10, kRegZbZtop = 0x4f14, kRegZbZcacheCtlstat = 0x4f18, kRegZbBwCntl = 0x4f1c;
 constexpr uintptr_t kRegZbDepthOffset = 0x4f20, kRegZbDepthPitch = 0x4f24, kRegZbDepthClearValue = 0x4f28;
 constexpr uintptr_t kRegZbStencilRefMaskBf = 0x4fd4;
-constexpr uint32_t kZbStencil = 1u << 0, kZbZ = 1u << 1, kZbZWrite = 1u << 2;
+constexpr uint32_t kZbStencil = 1u << 0, kZbZ = 1u << 1, kZbZWrite = 1u << 2, kZbStencilFrontBack = 1u << 4, kZbRefmaskFrontBack = 1u << 6;
 constexpr uint32_t kZbZ16 = 0, kZbZ24S8 = 2;
 constexpr uint32_t kZbMacro = 1u << 16, kZbMicro = 1u << 17;
 constexpr uint32_t kZcFlushFree = 3u; // ZC_FLUSH and ZC_FREE

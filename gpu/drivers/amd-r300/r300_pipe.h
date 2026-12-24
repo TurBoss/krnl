@@ -79,8 +79,30 @@ void scissor_regs(const R300Dev* d, const pipe::Rect& c, Regs& r);
 void bypass_regs(const R300Dev* d, Regs& r);
 // Registers of the program p, its code and constants to R300Pipe::upload
 bool program_regs(R300Dev* d, const us::Program& p, Regs& r);
-// Blending, masks, depth, stencil and with st.ff the alpha test
-void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r);
+// Blending, masks, depth, stencil, the facing and with st.ff the alpha test; faces: the primitives have a facing
+// (polygons), else they take the front's stencil state
+void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r, bool faces = true);
+// Two-sided stencil with a reference or masks of each face on the R300/R400, which have one ZB_STENCILREFMASK: refs of the
+// front and back faces for runs of triangles of one facing in the order of the draw; false: the state of r for all
+bool face_refs(const R300Dev* d, const pipe::State& st, const Regs& r, uint32_t* refs);
+struct Xy {
+    float x, y;
+};
+// The runs of one facing of n triangle vertices, xy(i) their window positions: run(first, count, back); the facing of
+// the SU with FACE from kPipeRsFrontCcw, zero area front (UNVERIFIED: the SU's cross product of snapped positions)
+template <typename Pos, typename Run> void face_runs(const pipe::State& st, uint32_t n, Pos&& xy, Run&& run) {
+    const bool ccw = st.rs.flags & abi::kPipeRsFrontCcw;
+    uint32_t at = 0;
+    bool cur = false;
+    for (uint32_t i = 0; i + 2u < n; i += 3) {
+        const Xy a = xy(i), b = xy(i + 1u), c = xy(i + 2u);
+        const float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        const bool back = area != 0.0f && (area > 0.0f) == ccw;
+        if (i && back != cur) run(at, i - at, cur), at = i;
+        cur = back;
+    }
+    if (n) run(at, n - at, cur);
+}
 // count: the draw adds its samples to the open query (State::count_samples)
 void send_state(R300Dev* d, const Regs& to, bool count = false);
 void hyperz_begin(R300Dev* d, const pipe::Surface& zs);

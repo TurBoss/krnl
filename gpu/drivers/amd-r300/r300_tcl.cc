@@ -622,6 +622,10 @@ bool usable(const R300Dev* d, const pipe::State& st, const pipe::Draw& dr, const
     if ((st.rs.flags & abi::kPipeRsLineStipple) && edges) return why = "tcl: stipple of polygon edges", false;
     if ((st.rs.flags & abi::kPipeRsLineStipple) && !pr.poly && pr.vf != 1 && f.stipple != fs::kStippleLine) return why = "tcl: line stipple", false;
     if (offset_enable(st) && st.rs.offset_clamp != 0.0f && !f.offset) return why = "tcl: offset clamp", false;
+    // the facing of each primitive for the stencil reference (face_refs) only after the vertex stage
+    const pipe::Stencil &sf = st.ds.front, &sb = st.ds.back;
+    if (!d->is_r500 && pr.poly && st.ds.stencil && (sf.ref != sb.ref || sf.mask != sb.mask || sf.writemask != sb.writemask))
+        return why = "tcl: stencil reference per face", false;
     if (st.rs.clip_mask > 0xffu || f.clip != st.rs.clip_mask) return why = "tcl: clip distances", false;
     if (dr.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return why = "tcl: indices", false;
     if (!out_of(v->p, st.rs.flags & abi::kPipeRsTwoSide, o, why)) return false;

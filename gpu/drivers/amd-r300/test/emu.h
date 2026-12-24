@@ -1281,7 +1281,8 @@ struct Card {
         }
         check_state();
         if (!draw_setup()) return;
-        for (uint32_t i = 0; i < n; i += 3) triangle(&v[i]);
+        for (uint32_t i = 0; i < n; i += 3)
+            if (!culled(area(&v[i]))) triangle(&v[i]); // the SU culls in bypass too (UNVERIFIED, Mesa r300_render_stencilref.c)
     }
     // HyperZ state and the texture units of a draw
     bool draw_setup() {
@@ -1305,7 +1306,8 @@ struct Card {
         auto want = [&](uint32_t off, uint32_t v) {
             if (R(off) != v) fail("register %x is %x", off, R(off));
         };
-        if (!tcl) want(0x4288, 0), want(0x42b4, 0), want(0x42b8, 0), want(0x4008, 0);
+        if (!tcl) want(0x4288, 0), want(0x42b4, 0), want(0x4008, 0);
+        if (!tcl && (R(0x42b8) & ~7u)) fail("SU_CULL_MODE %x", R(0x42b8));
         want(0x4290, 0), want(0x43d0, 0xffff), want(0x43e8, 0xffffff), want(0x42c0, 0x4b7fffff), want(0x42c4, 0);
         if (!tcl && (R(0x4278) & 0xffff) != 0xaaaa) fail("GA_COLOR_CONTROL %x", R(0x4278));
         if (tcl) check_tcl_state();
@@ -1324,8 +1326,10 @@ struct Card {
         for (uint32_t n = 0; n < kTargets; ++n) m |= (R(0x46a4 + 4 * n) & 31) != 15 ? 1u << n : 0u;
         return m;
     }
+    bool quad_back = false; // the quads come from a back-facing primitive (SU_CULL_MODE.FACE), for the stencil
     void triangle(const Vtx* v) {
         ++triangles;
+        quad_back = back_facing(area(v));
         raster(v, 3, R(0x43a8) & 31);
     }
     // A convex polygon of n vertices, a triangle or the parallelogram of a point or line, by the rules of the rasterizer;
@@ -2063,6 +2067,7 @@ struct Card {
         const Vtx pt[3] = {poly[0], poly[pi], poly[pi + 1]};
         const double dz = poly_offset(pt, R(0x42b4) & 4 ? 2 : back ? 1 : 0);
         for (Vtx& v : poly) two_sided(v, back);
+        quad_back = back;
         for (size_t i = 0; i < poly.size(); ++i) {
             if (!flag[i]) continue;
             if (type == 1) ga_line(poly[i], poly[(i + 1) % poly.size()], &dz);
@@ -2082,10 +2087,12 @@ struct Card {
                 return;
             }
         }
+        quad_back = false;
         if (vte(v)) ga_point(v, nullptr);
     }
     // A line: discarded with both ends outside a discard plane, else clipped at each clip plane from the inside end
     void tcl_line(Vtx a, Vtx b, const ClipSetup& cs) {
+        quad_back = false;
         if (cs.on) {
             for (const Vec4& p : cs.discard)
                 if (plane(p, a) < 0 && plane(p, b) < 0) {
@@ -2315,18 +2322,23 @@ struct Card {
             const bool z24 = zf == 2, stencil = zc & 1, ztest = zc & 2;
             if (zf != 0 && zf != 2) return fail("depth format %u", zf);
             if (stencil && !z24) return fail("stencil without a stencil buffer");
-            if (zc & ~0x7u) return fail("ZB_CNTL %x", zc);
+            if (zc & ~0x57u) return fail("ZB_CNTL %x", zc);
             const uint32_t zn = z24 ? 4 : 2, max = z24 ? 0xffffff : 0xffff, pitch = (zp & 0x3ffc) * zn;
             if (!pitch || (zp & ~0x7fffcu)) return fail("ZB_DEPTHPITCH %x", zp);
+            if ((zc & 0x40) && !r500()) return fail("STENCIL_REFMASK_FRONT_BACK on the R300/R400");
             const uint64_t at = R(0x4f20) + tile_at(uint64_t(y) * pitch + uint64_t(x) * zn, pitch, zp >> 16 & 1, (zp >> 17 & 3) != 0);
             ztouch(x, y);
-            const uint32_t old = load(at, zn), old_z = old & max, old_s = z24 ? old >> 24 : 0, sr = R(0x4f08);
+            // back-facing quads: STENCILFUNC_BF to STENCILZFAIL_BF at 17:15 to 26:24 (the field table of r3xx/r5xx
+            // ZB_ZSTENCILCNTL lists names and bits apart; Mesa r300_reg.h:2568-2575), ZB_STENCILREFMASK_BF on the R500
+            const bool bf = quad_back && (zc & 0x10);
+            const uint32_t sops = bf ? zs >> 12 : zs;
+            const uint32_t old = load(at, zn), old_z = old & max, old_s = z24 ? old >> 24 : 0, sr = R(quad_back && (zc & 0x40) ? 0x4fd4 : 0x4f08);
             const auto nz = static_cast<uint32_t>(std::floor(sat(z01) * max + 0.5));
             const uint32_t ref = sr & 255, mask = sr >> 8 & 255, wm = sr >> 16 & 255;
-            const bool sp = !stencil || compare_zs(zs >> 3, ref & mask, old_s & mask);
+            const bool sp = !stencil || compare_zs(sops >> 3, ref & mask, old_s & mask);
             const bool zpass = !ztest || compare_zs(zs, nz, old_z);
             uint32_t s = old_s;
-            if (stencil) s = stencil_op(!sp ? zs >> 6 : zpass ? zs >> 9 : zs >> 12, old_s, ref), s = (s & wm) | (old_s & ~wm);
+            if (stencil) s = stencil_op(!sp ? sops >> 6 : zpass ? sops >> 9 : sops >> 12, old_s, ref), s = (s & wm) | (old_s & ~wm);
             const uint32_t nv = sp && zpass && ztest && (zc & 4) ? nz : old_z;
             if (nv != old_z || s != old_s) store(at, z24 ? nv | s << 24 : nv, zn), depth_dirty = true;
             if (nv != old_z && R(0x4f1c) & 1) hiz_update(x, y);

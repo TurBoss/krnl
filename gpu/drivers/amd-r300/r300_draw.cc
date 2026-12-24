@@ -318,7 +318,7 @@ bool plan(R300Dev* d, const pipe::State& st, PipePrim prim, Plan& pl, const char
     if (!p.prog.ok || !program_regs(d, p.prog, r)) return why = "draw: fragment program", false;
     for (uint32_t i = 1; i < st.ncolor; ++i) r[kUsOutFmt0 + i] = us_out_fmt(st.color[i].fmt);
     if (p.depth) r[kUsWFmt] = 1u, r[kFgDepthSrc] = 1u; // W24 from the shader (r3xx US_W_FMT, FG_DEPTH_SRC)
-    fragment_regs(d, st, st.ncolor != 0, r);
+    fragment_regs(d, st, st.ncolor != 0, r, polygons(prim));
     if (zs.valid()) {
         hyperz_regs(d, zs, r);
         // HiZ takes the interpolated depth of every fragment, which a program that kills or writes it changes
@@ -561,11 +561,28 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
     link(st, o, pl);
     vertex_regs(d, pl.v->fs, pl);
     if (!expand(g, st, pl, o)) return pipe_decline(d->base, "draw: out of memory");
-    send_state(d, pl.regs, st.count_samples);
+    // the CPU's outlines of unfilled polygons are lines without the polygon's facing: the front's stencil state
+    if ((pl.regs[kZbCntl] & kZbStencilFrontBack) && !(st.rs.poly_front == abi::PipePolyMode::kFill && st.rs.poly_back == abi::PipePolyMode::kFill)) {
+        note(&d->base, "two-sided stencil of unfilled polygons on the CPU's vertex stage");
+        pl.regs[kZbCntl] &= ~(kZbStencilFrontBack | kZbRefmaskFrontBack), pl.regs[kZsCntl] &= 0x7fffu;
+    }
     const uint32_t* w = g.verts.data();
-    send_tris(d, pl.vsize, g.verts.size() / pl.vsize, [&](uint32_t i, auto& out) {
+    auto vertex = [&](uint32_t i, auto& out) {
         for (uint32_t k = 0; k < pl.vsize; ++k) out(w[i * pl.vsize + k]);
-    });
+    };
+    const uint32_t n = g.verts.size() / pl.vsize;
+    uint32_t refs[2];
+    if (!face_refs(d, st, pl.regs, refs)) {
+        send_state(d, pl.regs, st.count_samples);
+        send_tris(d, pl.vsize, n, vertex);
+        return true;
+    }
+    face_runs(st, n, [&](uint32_t i) { return Xy{fm::from_bits(w[i * pl.vsize]), fm::from_bits(w[i * pl.vsize + 1u])}; },
+              [&](uint32_t first, uint32_t count, bool back) {
+                  pl.regs[kStencilRef] = refs[back];
+                  send_state(d, pl.regs, st.count_samples);
+                  send_tris(d, pl.vsize, count, [&](uint32_t i, auto& out) { vertex(first + i, out); });
+              });
     return true;
 }
 

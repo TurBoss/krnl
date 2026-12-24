@@ -290,7 +290,7 @@ struct ProgCase {
     bool r500 = false;   // R5xx only: the R3xx/R4xx US has no derivatives
     float offset_clamp = 0.0f;
 };
-constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2;
+constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2, kDrawStencil = 4; // kDrawStencil: two-sided, the stencil compared
 const char* const kProgVs =
     "#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1; uniform vec4 vk[2]; varying vec4 v0, v1;\n"
     "void main() { gl_Position = a_pos; gl_FrontColor = a_col; gl_TexCoord[0] = a_tc0; gl_TexCoord[1] = a_tc1;\n"
@@ -338,6 +338,11 @@ const ProgCase kProgCases[] = {
     {"sprites ll", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = vec4(gl_PointCoord, v1.z, 1.0); }", PipePrim::kPoints, 0, false,
      abi::kPipeRsPointSprite | abi::kPipeRsPointSpriteLowerLeft},
     {"strip", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangleStrip, 0},
+    {"two-sided stencil", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangles, 0, false, 0, kDrawStencil},
+    {"two-sided stencil ccw", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangleStrip, 0, false, abi::kPipeRsFrontCcw, kDrawStencil},
+    {"two-sided stencil culled", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangles, 0, false, 0, kDrawStencil,
+     abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kFront},
+    {"two-sided stencil lines", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kLines, 0, false, 0, kDrawStencil},
     {"fan indexed", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangleFan, 0, false, 0, kDrawIndexed},
     {"list indexed", kProgVs, "varying vec4 v0;\nvoid main() { gl_FragColor = clamp(v0 * 0.25 + 0.5, 0.0, 1.0); }", PipePrim::kTriangles, 0, false, 0, kDrawIndexed},
     {"const colour", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangles, 0, false, 0, kDrawConstColor},
@@ -468,7 +473,19 @@ void test_programs(CardKind kind, uint32_t rounds) {
             st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = abi::PipeCompare::kAlways;
         }
         P::Clear c;
-        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = 1.0f;
+        // the stencil too: the moved edges of an earlier case leave stencil values the reference has not
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks, c.depth = 1.0f;
+        if (pc.draw & kDrawStencil) { // states of each face
+            st->ds.stencil = true;
+            for (P::Stencil* s : {&st->ds.front, &st->ds.back}) {
+                s->func = static_cast<PipeCompare>(rnd(8)), s->ref = static_cast<uint8_t>(rnd(256));
+                s->mask = static_cast<uint8_t>(rnd(2) ? 0xff : rnd(256)), s->writemask = static_cast<uint8_t>(rnd(2) ? 0xff : rnd(256));
+                s->fail = static_cast<abi::PipeStencilOp>(rnd(8)), s->zfail = static_cast<abi::PipeStencilOp>(rnd(8));
+                s->zpass = static_cast<abi::PipeStencilOp>(rnd(8));
+            }
+            if (rnd(4) == 0) st->ds.back.ref = st->ds.front.ref, st->ds.back.mask = st->ds.front.mask, st->ds.back.writemask = st->ds.front.writemask;
+            c.stencil = static_cast<uint8_t>(rnd(256));
+        }
         clear_both(*st, c);
         for (uint32_t u = 0; u < 2; ++u)
             if (pc.textures >> u & 1u) {
@@ -572,8 +589,12 @@ void test_programs(CardKind kind, uint32_t rounds) {
         const bool flat_tex = strstr(pc.fs, "flat in") && !r5xx; // R3xx/R4xx shade colours flat only
         // gl_FragCoord.xy of lines: R5xx from the RS's pixel position, else the CPU (points: the stuffed coordinates)
         const bool frag_xy = strstr(pc.fs, "gl_FragCoord") && pc.prim == PipePrim::kLines && (!r5xx || no_fbuf);
+        // the R3xx/R4xx stencil reference of each face, of the facing the CPU's vertex stage gives (face_refs)
+        const P::Stencil &sf = st->ds.front, &sb = st->ds.back;
+        const bool face_refs = (pc.draw & kDrawStencil) && !r5xx && pc.prim != PipePrim::kLines &&
+                               (sf.ref != sb.ref || sf.mask != sb.mask || sf.writemask != sb.writemask);
         const bool tcl = kind != kRs480 && !frag_xy && !edges_stipple && !flat_tex &&
-                         !(fs_offset && !r5xx) && !strip_stipple;
+                         !(fs_offset && !r5xx) && !strip_stipple && !face_refs;
         check((g_emu.tcl_vertices > tcl_before) == tcl, "%s: vertex stage on the %s", g_where.c_str(), tcl ? "PVS" : "CPU");
         const std::vector<uint32_t> got = pixels(st->color[0], true), want = pixels(st->color[0], false);
         // clip distances: the reference interpolates at the clipped vertices, the card the whole primitive (one more step)
@@ -622,6 +643,27 @@ void test_programs(CardKind kind, uint32_t rounds) {
                     ++zbad <= 4 && getenv("R300_DIFF"))
                     printf("  %zu,%zu: depth %08x want %08x\n", i % kW, i / kW, hz[i], sz[i]);
             check(zbad == 0, "%s: depth of %u pixels differs", g_where.c_str(), zbad);
+        }
+        if (pc.draw & kDrawStencil) {
+            const std::vector<uint32_t> hz = pixels(st->zs, true), sz = pixels(st->zs, false);
+            uint32_t sbad = 0;
+            // moved edges, also of fragments that fail the stencil test and leave no colour: the value at a neighbour
+            auto snear = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, size_t i) {
+                const int x = static_cast<int>(i % kW), y = static_cast<int>(i / kW);
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx)
+                        if (at(x + dx, y + dy) && a[i] >> 24 == b[size_t(y + dy) * kW + size_t(x + dx)] >> 24) return true;
+                return false;
+            };
+            uint32_t smoved = 0, touched = 0;
+            for (size_t i = 0; i < hz.size(); ++i) {
+                touched += want[i] != 0u || sz[i] >> 24 != c.stencil;
+                if (got[i] == want[i] && hz[i] >> 24 != sz[i] >> 24 && !(edges && snear(hz, sz, i) && snear(sz, hz, i) && ++smoved) &&
+                    ++sbad <= 4 && getenv("R300_DIFF"))
+                    printf("  %zu,%zu: stencil %02x want %02x\n", i % kW, i / kW, hz[i] >> 24, sz[i] >> 24);
+            }
+            check(sbad == 0, "%s: stencil of %u pixels differs", g_where.c_str(), sbad);
+            check(smoved * 25u <= touched, "%s: stencil of %u of %u pixels on moved edges", g_where.c_str(), smoved, touched);
         }
         printf("%-10s program %-12s %6u pixels, %4u differ (largest %u), %u on moved edges\n", kCard[kind].name, pc.name, drawn, bad, worst, moved);
         check(bad == 0, "%s: %u of %u pixels differ, by up to %u", g_where.c_str(), bad, drawn, worst);
@@ -728,7 +770,6 @@ void test_notes() {
     open_card(kRv350);
     const P::Texture cube = make_texture(PipeTexTarget::kCube, 32, 32, PipeFmt::kB8G8R8A8Unorm, 6, kTexAt);
     auto run = [&](const char* name, bool tex, auto&& set) { expect_note(name, tex ? &cube : nullptr, [] { return g_emu.triangles; }, set); };
-    run("two-sided stencil", false, [](P::State& s, P::Fixed&) { s.ds.stencil = true, s.ds.back.ref = 3; });
     run("filter across cube map edges", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.cube_faces = false, s.tex[1][0].samp.mag = s.tex[1][0].samp.min = abi::PipeFilter::kLinear; });
 }
 

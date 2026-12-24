@@ -183,7 +183,7 @@ bool program_regs(R300Dev* d, const us::Program& p, Regs& r) {
 
 // --- Fragments ---
 
-void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r) {
+void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r, bool faces) {
     const pipe::Blend& b = st.blend[0];
     const PipeFmt cf = color ? st.color[0].fmt : PipeFmt::kNone;
     const bool dst_alpha = cf == PipeFmt::kB8G8R8A8Unorm || cf == PipeFmt::kB5G5R5A1Unorm || cf == PipeFmt::kB4G4R4A4Unorm;
@@ -207,16 +207,33 @@ void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r)
         r[kZbCntl] = kZbZ | (st.ds.depth_write ? kZbZWrite : 0u), r[kZsCntl] = compare_zs(st.ds.depth_func) | 7u << 3;
     if (z24 && st.ds.stencil) {
         const pipe::Stencil &s = st.ds.front, &bk = st.ds.back;
-        if (s.func != bk.func || s.fail != bk.fail || s.zfail != bk.zfail || s.zpass != bk.zpass || s.ref != bk.ref || s.mask != bk.mask ||
-            s.writemask != bk.writemask)
-            note(&d->base, "two-sided stencil");
         auto op = [](abi::PipeStencilOp o) { return static_cast<uint32_t>(o) & 7u; };
+        auto refmask = [](const pipe::Stencil& x) { return x.ref | uint32_t{x.mask} << 8 | uint32_t{x.writemask} << 16; };
         r[kZbCntl] |= kZbStencil;
         r[kZsCntl] = (r[kZsCntl] & 7u) | compare_zs(s.func) << 3 | op(s.fail) << 6 | op(s.zpass) << 9 | op(s.zfail) << 12;
-        r[kStencilRef] = s.ref | uint32_t{s.mask} << 8 | uint32_t{s.writemask} << 16;
+        r[kStencilRef] = refmask(s);
+        // back faces: STENCILFUNC_BF to STENCILZFAIL_BF (r3xx ZB_ZSTENCILCNTL, whose table lists names and bits apart:
+        // 17:15 to 26:24, Mesa r300_reg.h:2568-2575); their own reference and masks on the R500 only
+        const bool differ = s.func != bk.func || s.fail != bk.fail || s.zfail != bk.zfail || s.zpass != bk.zpass || refmask(s) != refmask(bk);
+        // tnl::Batch has no facing for the outlines of unfilled polygons
+        if (differ && !faces && !(st.rs.poly_front == abi::PipePolyMode::kFill && st.rs.poly_back == abi::PipePolyMode::kFill))
+            note(&d->base, "two-sided stencil of unfilled polygons");
+        if (faces && differ) {
+            // FACE: a negative cross product in window space is front with the pipe's counter-clockwise (r5xx SU_CULL_MODE)
+            r[kCullMode] |= st.rs.flags & abi::kPipeRsFrontCcw ? kCullFace : 0u;
+            r[kZbCntl] |= kZbStencilFrontBack;
+            r[kZsCntl] |= compare_zs(bk.func) << 15 | op(bk.fail) << 18 | op(bk.zpass) << 21 | op(bk.zfail) << 24;
+            if (d->is_r500 && refmask(s) != refmask(bk)) r[kZbCntl] |= kZbRefmaskFrontBack, r[kStencilRefBf] = refmask(bk);
+        }
     }
     if (st.ff && st.ff->alpha_func != abi::PipeCompare::kAlways)
         r[kFgAlphaFunc] = unorm8(st.ff->alpha_ref) | static_cast<uint32_t>(st.ff->alpha_func) << 8 | kAlphaTestEn | kAlphaTest8Bit;
+}
+
+bool face_refs(const R300Dev* d, const pipe::State& st, const Regs& r, uint32_t* refs) {
+    if (d->is_r500 || !(r[kZbCntl] & kZbStencilFrontBack)) return false;
+    refs[0] = r[kStencilRef], refs[1] = st.ds.back.ref | uint32_t{st.ds.back.mask} << 8 | uint32_t{st.ds.back.writemask} << 16;
+    return refs[0] != refs[1];
 }
 
 // --- Emission ---
@@ -562,7 +579,7 @@ bool prepare(R300Dev* d, const pipe::State& st, const tnl::Batch& b, Draw& dr, b
     rs_inst(d, dr.ntex, tex_reg, dr.spec, r);
     us::fixed_program({&ff, units, proj, sum, fog, ff.fog_color, d->is_r500}, d->pipe->prog);
     if (!program_regs(d, d->pipe->prog, r)) return failed = true, false;
-    fragment_regs(d, st, color.valid(), r);
+    fragment_regs(d, st, color.valid(), r, b.fill);
     if (zs.valid()) hyperz_regs(d, zs, r), hiz_draw(d, st, r);
     if (b.fill && (st.rs.flags & abi::kPipeRsPolyStipple)) note(&d->base, "polygon stipple");
     return true;
@@ -573,8 +590,7 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     Draw dr;
     bool failed;
     if (!prepare(d, st, b, dr, failed)) return !failed;
-    send_state(d, dr.regs, st.count_samples);
-    send_tris(d, dr.vsize, b.verts, [&](uint32_t i, auto& put) {
+    auto vertex = [&](uint32_t i, auto& put) {
         const tnl::Vertex& v = b.vertex(i);
         put(fm::bits(v.x)), put(fm::bits(v.y)), put(fm::bits(v.z)), put(fm::bits(v.rhw)), put(v.argb);
         if (dr.spec) put(v.spec);
@@ -582,6 +598,17 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
             const float* t = b.tex(i, dr.slot[k]);
             put(fm::bits(t[0] * dr.scale[k][0])), put(fm::bits(t[1] * dr.scale[k][1])), put(fm::bits(t[2])), put(fm::bits(t[3]));
         }
+    };
+    uint32_t refs[2];
+    if (!face_refs(d, st, dr.regs, refs)) {
+        send_state(d, dr.regs, st.count_samples);
+        send_tris(d, dr.vsize, b.verts, vertex);
+        return true;
+    }
+    face_runs(st, b.verts, [&](uint32_t i) { return Xy{b.vertex(i).x, b.vertex(i).y}; }, [&](uint32_t first, uint32_t n, bool back) {
+        dr.regs[kStencilRef] = refs[back];
+        send_state(d, dr.regs, st.count_samples);
+        send_tris(d, dr.vsize, n, [&](uint32_t i, auto& put) { vertex(first + i, put); });
     });
     return true;
 }
@@ -825,7 +852,8 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     c.blend_src = 0x7fff, c.blend_dst = 0x3fff, c.blend_eqs = 0x1f;
     c.stencil_ops = 0xff;
     c.tex_wraps = 0x3f;
-    c.fixed_flags = abi::kPipeFixedCrossbar | abi::kPipeFixedSepAlpha | abi::kPipeFixedLogicOp | abi::kPipeFixedColorMask | abi::kPipeFixedRect;
+    c.fixed_flags = abi::kPipeFixedCrossbar | abi::kPipeFixedSepAlpha | abi::kPipeFixedLogicOp | abi::kPipeFixedColorMask | abi::kPipeFixedRect |
+                    abi::kPipeFixedTwoStencil;
 }
 
 // A freed BO takes the RAMs' description of it along
