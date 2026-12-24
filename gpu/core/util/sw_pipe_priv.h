@@ -108,6 +108,7 @@ struct Tri {
     const Rect32* rect;
     float lx, ly;       // line start (window) and stipple counter there
     uint32_t lcount;
+    int32_t lfirst, lstep; // aliased lines: the major axis pixel of counter lcount, the direction
     bool ymajor;
     bool aa = false;    // antialiased line or point: coverage from the line rectangle or the point circle
     float ux, uy, len, lh, lstip; // unit direction, length, half width, stipple distance at the start

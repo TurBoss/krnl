@@ -1203,6 +1203,101 @@ static void test_clip_paths() {
     CHECKM(bad == 0 && clipped > 100, "%d pixels differ, %d draws clipped", bad, clipped);
 }
 
+// Line stipple in the software pipe against the CPU geometry fallback's dashes re-rasterised without it: strips, loops
+// and polygon outlines with ends anywhere, so that the fragments of a segment are not its rounded length
+static void test_stipple_paths() {
+    constexpr uint32_t kW = 256, kH = 128;
+    Scene sc(kW, kH, PipeFmt::kR32Float);
+    pipe::Shader* vs = vs_pass(0);
+    const Module& vm = *shaders.back()->m;
+    ip::Program* prog = ip::create(vm);
+    CHECK(prog);
+    if (!prog) return;
+    sc.shaders(vs, fs_const(1, 0, 0, 1));
+    sc.st.vs_ir = &vm;
+    sc.st.blend[0].enable = true, sc.st.blend[0].dst_rgb = abi::PipeBlendFactor::kOne; // overlaps count
+    fb::fallback::Params fp;
+    fp.mem = [](const pipe::Mem& m) -> const uint8_t* { return vram.data() + m.vram; };
+    fp.cbuf = [](const pipe::CBuf&, uint32_t& bytes) -> const uint8_t* { return bytes = 0, nullptr; };
+    fb::fallback::Output out;
+    std::mt19937 rng(57);
+    auto uni = [&](float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(rng); };
+    std::vector<float> a(kW * kH), b(kW * kH);
+    auto grab = [&](std::vector<float>& c) {
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x) {
+                float o[4];
+                sc.c(x, y, o);
+                c[y * kW + x] = o[0];
+            }
+    };
+    int bad = 0, lit = 0, ties = 0;
+    for (int t = 0; t < 240; ++t) {
+        const int kind = t % 3;
+        const abi::PipePrim prim = kind == 0 ? abi::PipePrim::kLineStrip : kind == 1 ? abi::PipePrim::kLineLoop : abi::PipePrim::kTriangles;
+        const uint32_t n = kind == 2 ? 6 : 7;
+        std::vector<float> v;
+        for (uint32_t i = 0; i < n; ++i) {
+            // short segments too: ends 0.6 and 2.4 give one fragment, not two
+            const float xw = t % 2 ? uni(4, kW - 4) : std::floor(uni(4, 24)) + uni(0, 1), yw = uni(4, kH - 4);
+            v.insert(v.end(), {xw / (kW / 2) - 1, yw / (kH / 2) - 1, 0, 1});
+        }
+        sc.verts(v, 1);
+        sc.st.rs.flags = abi::kPipeRsFrontCcw | abi::kPipeRsLineStipple;
+        sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kLine;
+        sc.st.rs.line_factor = uint16_t(1 + rng() % 3), sc.st.rs.line_pattern = uint16_t(rng() | 1);
+        sc.clear(0, 0, 0, 0);
+        CHECK(sc.draw(prim, n));
+        grab(a);
+        pipe::Draw d;
+        d.prim = prim, d.count = n;
+        CHECK(fb::fallback::run(sc.st, d, prog, fp, out));
+        const pipe::State keep = sc.st;
+        const uint32_t nv = out.stride ? uint32_t(out.words.size() / out.stride) : 0u;
+        sc.st.vb[0].mem = buf(out.words.data(), out.words.size() * 4), sc.st.vb[0].stride = out.stride * 4;
+        sc.st.rs.flags &= ~abi::kPipeRsLineStipple;
+        sc.clear(0, 0, 0, 0);
+        for (const fb::fallback::Run& r : out.runs) {
+            CHECK(r.kind == fb::fallback::Kind::kLines);
+            CHECK(sc.draw(abi::PipePrim::kLines, r.count, r.first));
+        }
+        grab(b);
+        sc.st = keep;
+        (void)nv;
+        // the dashes' cut points are snapped off the line: a fragment may move to the neighbour across the line
+        auto swapped = [&](size_t i, size_t j) { return a[j] != b[j] && b[j] - a[j] == a[i] - b[i]; };
+        for (size_t i = 0; i < a.size(); ++i) {
+            lit += a[i] != 0.0f;
+            if (a[i] == b[i]) continue;
+            const size_t x = i % kW, y = i / kW;
+            if ((x > 0 && swapped(i, i - 1)) || (x + 1 < kW && swapped(i, i + 1)) || (y > 0 && swapped(i, i - kW)) || (y + 1 < kH && swapped(i, i + kW))) {
+                ++ties;
+                continue;
+            }
+            if (++bad <= 4) printf("  stipple paths: draw %d pixel %zu,%zu: %g fallback %g\n", t, x, y, a[i], b[i]);
+        }
+    }
+    // the span is what the rasteriser lights: single unstippled lines in all directions
+    int miscount = 0;
+    sc.st.rs.flags = abi::kPipeRsFrontCcw, sc.st.blend[0].enable = false;
+    for (int t = 0; t < 400; ++t) {
+        const float x0 = uni(8, kW - 8), y0 = uni(8, kH - 8), len = t % 4 ? uni(0, 4) : uni(0, 60), ang = uni(0, 6.2832f);
+        const float x1 = std::fmin(std::fmax(x0 + len * std::cos(ang), 1.0f), kW - 1.0f), y1 = std::fmin(std::fmax(y0 + len * std::sin(ang), 1.0f), kH - 1.0f);
+        sc.verts({x0 / (kW / 2) - 1, y0 / (kH / 2) - 1, 0, 1, x1 / (kW / 2) - 1, y1 / (kH / 2) - 1, 0, 1}, 1);
+        sc.clear(0, 0, 0, 0);
+        CHECK(sc.draw(abi::PipePrim::kLines, 2));
+        grab(a);
+        uint32_t n = 0;
+        for (float c : a) n += c != 0.0f;
+        const bool ymajor = std::fabs(x1 - x0) < std::fabs(y1 - y0);
+        const geom_rules::LineSpan sp = (x0 == x1 && y0 == y1) ? geom_rules::LineSpan{0, 1, 0} : ymajor ? geom_rules::line_span(y0, y1) : geom_rules::line_span(x0, x1);
+        if (n != sp.count && ++miscount <= 4) printf("  line %.9g,%.9g to %.9g,%.9g: %u pixels, span %u\n", x0, y0, x1, y1, n, sp.count);
+    }
+    ip::destroy(prog);
+    CHECKM(bad == 0 && ties * 200 < lit && lit > 5000 && miscount == 0, "%d pixels differ of %d lit (%d minor axis ties), %d spans miscounted", bad, lit,
+           ties, miscount);
+}
+
 // Quads, quad strips and polygons: outlines without the split diagonals, one point per vertex, in both conventions
 static void test_quad_prims(bool first) {
     Scene sc(64, 64, PipeFmt::kR32Float);
@@ -2481,6 +2576,7 @@ int main(int argc, char** argv) {
     test_poly_mode_offset();
     test_offset_paths();
     test_clip_paths();
+    test_stipple_paths();
     test_quad_prims(false);
     test_quad_prims(true);
     test_quad_provoking();

@@ -651,9 +651,8 @@ uint32_t Ctx::coverage(const Tri& t, int32_t qx, int32_t qy, uint32_t cov, float
                 cov &= ~(1u << l);
     } else if (t.kind == kPrimLine && (rs.flags & abi::kPipeRsLineStipple)) {
         for (uint32_t l = 0; l < 4; ++l) {
-            const float c = t.ymajor ? static_cast<float>(qy + int32_t(l >> 1)) + 0.5f - t.ly
-                                     : static_cast<float>(qx + int32_t(l & 1)) + 0.5f - t.lx;
-            const uint32_t i = t.lcount + static_cast<uint32_t>(fm::floor(fm::fabs(c)));
+            const int32_t k = t.ymajor ? qy + int32_t(l >> 1) : qx + int32_t(l & 1);
+            const uint32_t i = t.lcount + static_cast<uint32_t>((k - t.lfirst) * t.lstep);
             if (!(rs.line_pattern >> ((i / rs.line_factor) & 15) & 1)) cov &= ~(1u << l);
         }
     } else if (t.kind == kPrimTri && (rs.flags & abi::kPipeRsPolyStipple)) {

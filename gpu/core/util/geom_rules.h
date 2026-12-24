@@ -51,6 +51,21 @@ inline float offset(const int32_t* X, const int32_t* Y, const float* z, float r,
     return fmath::isnan(o) ? 0.0f : o;
 }
 
+// Aliased lines (GL 2.1 section 3.4.1): the pixels along the major axis from window coordinate a to b whose centres
+// the software rasteriser lights, the snapped ends a subpixel back (diamond exit, half-open at b); the stipple counter
+// advances once per pixel (GL 2.1 section 3.4.2)
+struct LineSpan {
+    int32_t first, step; // pixel of the first fragment, +1 or -1
+    uint32_t count;
+};
+inline LineSpan line_span(float a, float b) {
+    const int32_t step = b > a ? 1 : -1, A = snap(a) - step, B = snap(b) - step;
+    const int32_t lo = step > 0 ? A : B, hi = step > 0 ? B : A; // centres in [lo, hi)
+    const int32_t k0 = -((kSub / 2 - lo) >> kSubBits), k1 = (hi - 1 - kSub / 2) >> kSubBits;
+    if (k1 < k0) return {k0, step, 0u};
+    return {step > 0 ? k0 : k1, step, static_cast<uint32_t>(k1 - k0 + 1)};
+}
+
 // Clipping (GL 4.6 section 13.7): the parameter where the edge from a (distance da) to b (db) crosses the plane,
 // from the end inside; values there, those without perspective at the window space parameter
 inline float clip_t(float da, float db) { return da / (da - db); }

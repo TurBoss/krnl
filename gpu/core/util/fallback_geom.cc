@@ -414,26 +414,45 @@ void Ctx::emit_line(uint32_t a, uint32_t b) {
     }
 }
 
-// Line stipple as draw's stipple stage does it: one pattern bit per pixel of the major axis (the length for smooth
-// lines), the counter going on across the lines until a reset
+// Line stipple (GL 2.1 section 3.4.2): one pattern bit per fragment, as the software pipe counts them (the length for
+// smooth lines as draw's stipple stage), the counter going on across the lines until a reset
 void Ctx::line_out(uint32_t a, uint32_t b) {
     if (!stipple) return emit_line(a, b);
     const float dx = f(sv(b)[4]) - f(sv(a)[4]), dy = f(sv(b)[5]) - f(sv(a)[5]);
-    const float len = smooth ? fm::sqrt(dx * dx + dy * dy) : fm::max(fm::fabs(dx), fm::fabs(dy));
-    const uint32_t n = fm::isfinite(len) ? static_cast<uint32_t>(fm::ceil(len)) : 0u;
     const uint32_t factor = st.rs.line_factor ? st.rs.line_factor : 1u, pattern = st.rs.line_pattern;
     auto dash = [&](float t0, float t1) {
         const uint32_t s0 = t0 > 0.0f ? screen_lerp(a, b, t0) : a, s1 = t1 < 1.0f ? screen_lerp(a, b, t1) : b;
         if (s0 != kNone && s1 != kNone) emit_line(s0, s1);
     };
+    auto bit = [&](uint32_t i) { return pattern >> ((counter + i) / factor & 15u) & 1u; };
+    if (!smooth) {
+        // one pattern bit per fragment, dashes cut at the pixel borders between fragments
+        const uint32_t c = fm::fabs(dx) < fm::fabs(dy) ? 5u : 4u;
+        const float a0 = f(sv(a)[c]), b0 = f(sv(b)[c]);
+        const gr::LineSpan sp = gr::line_span(a0, b0);
+        auto border = [&](uint32_t i) {
+            const int32_t k = sp.first + static_cast<int32_t>(i) * sp.step;
+            return (static_cast<float>(sp.step > 0 ? k : k + 1) - a0) / (b0 - a0);
+        };
+        for (uint32_t i = 0; i < sp.count; ++i) {
+            if (!bit(i)) continue;
+            uint32_t e = i;
+            while (e + 1u < sp.count && bit(e + 1u)) ++e;
+            dash(i ? border(i) : 0.0f, e + 1u < sp.count ? border(e + 1u) : 1.0f);
+            i = e;
+        }
+        counter += sp.count;
+        return;
+    }
+    const float len = fm::sqrt(dx * dx + dy * dy);
+    const uint32_t n = fm::isfinite(len) ? static_cast<uint32_t>(fm::ceil(len)) : 0u;
     bool on = false;
     uint32_t start = 0;
     for (uint32_t i = 0; i < n; ++i) {
-        const bool bit = pattern >> ((counter + i) / factor & 15u) & 1u;
-        if (bit == on) continue;
+        if (bit(i) == on) continue;
         if (on) dash(static_cast<float>(start) / len, static_cast<float>(i) / len);
         else start = i;
-        on = bit;
+        on = !on;
     }
     if (on && static_cast<float>(start) < len) dash(static_cast<float>(start) / len, 1.0f);
     counter += n;

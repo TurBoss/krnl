@@ -903,7 +903,9 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
             Y[k] = fm::iround(fm::clamp(cys[k], -kCoordClamp, kCoordClamp) * kSub);
         }
     } else {
-        stip += static_cast<float>(fm::iround(fm::fabs(t.ymajor ? dy : dx)));
+        const gr::LineSpan sp = t.ymajor ? gr::line_span(a->win[1], b->win[1]) : gr::line_span(a->win[0], b->win[0]);
+        t.lfirst = sp.first, t.lstep = sp.step;
+        stip += static_cast<float>(sp.count);
     }
     constexpr int kIdx[2][3] = {{0, 1, 2}, {0, 2, 3}};
     for (const auto& tri : kIdx) {
