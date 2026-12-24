@@ -2179,9 +2179,9 @@ struct Compiler {
             fail("blend temp range");
             return false;
         }
+        // the group past every temp in use: freed temps below it must not take its place
         next_temp = base;
-        for (uint32_t i = 0; i < 4u; ++i)
-            if (alloc_temp() == 0xffu) return false;
+        if (alloc_temp_contiguous(4u) == 0xffu) return false;
         {
             uint8_t ins[16];
             const uint32_t n0 = enc_unpck_u8888(ins, temp(static_cast<uint16_t>(base)));
