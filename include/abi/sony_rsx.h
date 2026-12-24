@@ -11,6 +11,7 @@ namespace abi {
 // The HAL owns the LV1 GPU device: local memory, one context (its driver_info, dma_control and reports are the
 // device's regions 1-3), the XDR pool (region 4) mapped into the context's IO space. An op that LV1 refuses
 // returns kErrIo with the LV1 status in ret[3]. No op waits: the driver polls or sleeps itself.
+// Regions 5-7, when LV1 maps them: the GPU register pages PGRAPH, PFIFO and PBUS for error recovery.
 //
 // Region 4 is mapped cached: the pool is iomapped with the coherence bit (CBE_IOPTE_M, as ps3fb and ps3rsx), so
 // RSX reads through the IO space are coherent with the PPE caches (ps3rsx docs/spe-integration.md:26-27). The

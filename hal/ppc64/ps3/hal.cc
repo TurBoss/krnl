@@ -361,7 +361,11 @@ struct Rsx {
 } g_rsx;
 
 hal::FbText g_text;
-hal::PlatformRegion g_rsx_regions[4];
+// GPU register pages for error recovery, the only lv1_gpu_device_map ids the driver gets: PGRAPH (BAR0 0x400000),
+// PFIFO (0x2000), PBUS (0x88000) [ps3rsx_error.c:133-137]
+constexpr uint64_t kRsxRegPages[] = {9, 14, 15};
+constexpr uint32_t kRsxBaseRegions = 4;
+hal::PlatformRegion g_rsx_regions[kRsxBaseRegions + sizeof(kRsxRegPages) / sizeof(kRsxRegPages[0])];
 hal::PlatformDevice g_platform_devices[1];
 uint32_t g_platform_device_count = 0;
 
@@ -486,7 +490,17 @@ void rsx_init(uint64_t rma_top) {
     d.kind = abi::kPlatformSonyRsx;
     d.map_flags = hal::kMapDevice | hal::kMapWriteCombine;
     d.regions = g_rsx_regions;
-    d.region_count = 4;
+    d.region_count = kRsxBaseRegions;
+    // all register pages or none, as ps3rsx_regs_init
+    uint32_t pages = 0;
+    for (const uint64_t dev_id : kRsxRegPages) {
+        const lv1::Result r = call(lv1::kGpuDeviceMap, dev_id);
+        if (r.status || !r.v[1]) break;
+        g_rsx_regions[kRsxBaseRegions + pages++] = {r.v[0], r.v[1], hal::kMapDevice};
+    }
+    if (pages == sizeof(kRsxRegPages) / sizeof(kRsxRegPages[0])) d.region_count += pages;
+    else
+        for (uint32_t i = 0; i < pages; ++i) call(lv1::kGpuDeviceUnmap, kRsxRegPages[i]);
     const char compat[] = "sony,rsx";
     for (size_t i = 0; i < sizeof(compat); ++i) d.compat[i] = compat[i];
 
