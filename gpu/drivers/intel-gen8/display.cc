@@ -127,13 +127,18 @@ bool tile_watermarks(Device& d) {
     const uint32_t start = cfg & 1023, end = (cfg >> 16) & 1023;
     const uint32_t bpl = (d.width * 4 + 511) / 512;
     uint32_t wm[8]{};
+    bool lp_ok = true;
     for (unsigned l = 0; l < 8; ++l) {
         const uint32_t old = d.linear_wm[l] = rd(d, reg::kPlaneWm + l * 4);
-        if (!(old & reg::kSklWmEnable)) continue;
+        if (!lp_ok || !(old & reg::kSklWmEnable)) continue;
         const uint32_t lines = (old >> reg::kSklWmLinesShift) & 31;
         const uint32_t need = (lines < 8 ? 8 : lines) + (l ? 8 : 0);
         const uint32_t blocks = need * bpl + 1;
-        if (need > 31 || start + blocks > end || blocks < (old & 1023)) return false;
+        if (need > 31 || start + blocks > end || blocks < (old & 1023)) {
+            if (!l) return false;
+            lp_ok = false;
+            continue;
+        }
         wm[l] = reg::kSklWmEnable | (need << reg::kSklWmLinesShift) | blocks;
     }
     if (!wm[0]) return false;
@@ -400,6 +405,15 @@ void display_dp(Device& d) {
 
 void display_hooks(Device& d) {
     if (d.chip.platform == Platform::kChv) return chv_display_hooks(d);
+    if (wm::supported(d.chip.device) && !d.disp.pipe) {
+        wm::Plan plan;
+        if (plan.prepare(d)) {
+            const auto result = plan.apply(d);
+            if (result == wm::Plan::Result::Applied) d.log("display: enabled low power watermarks");
+            if (result == wm::Plan::Result::Restored) d.log("display: restored firmware watermarks after failed verification");
+            if (result == wm::Plan::Result::RestoreFailed) d.log("display: watermark restore not verified");
+        }
+    }
     if (d.disp.mode == reg::kDdiModeHdmi || d.disp.mode == reg::kDdiModeDvi) display_edid(d, intel::kGmbusPch, ddc_pin(d, d.disp.port));
     else if (d.disp.mode == reg::kDdiModeDpSst) display_dp(d);
     if (!d.disp.edid.empty() && !modes::edid_parse(d.disp.edid.data(), d.disp.edid.size(), d.disp.info)) d.disp.info.valid = false;
