@@ -37,9 +37,35 @@ struct IdPool {
     void give(uint32_t id);
 };
 
-struct GbSurface {
-    uint32_t sid = kInvalidId, fmt = 0, w = 0, h = 0, cpp = 0; // cpp: bytes per pixel, rows are w * cpp bytes
-    Mob mob;
+struct SysBo;
+
+// What a surface of the device is: SVGA3dSurfaceFormat, the low surface flags, sizes; layers counts cube faces
+struct ResDesc {
+    uint32_t fmt = 0, flags = 0, w = 1, h = 1, depth = 1, levels = 1, layers = 1;
+    bool operator==(const ResDesc&) const = default;
+};
+
+// A surface of the device over the pages of a BO, from their start; the device works on a copy of its own
+struct Res {
+    uint32_t sid = kInvalidId;
+    SysBo* bo = nullptr;
+    ResDesc desc;
+    uint32_t bytes = 0;  // of the pages it covers
+    uint32_t gen = 0;    // contents of the pages its copy holds, 0: none
+    bool dirty = false;  // the device wrote its copy since
+};
+
+// A BO of gpu-srv in system memory (hw_sys_take, or the pages of a shared buffer through hw_sys_map) as a MOB
+struct SysBo {
+    uint64_t off = 0;    // in the offsets of gpu-srv, past the frame buffer
+    uint8_t* cpu = nullptr;
+    uint32_t bytes = 0;
+    bool shared = false; // clients write the pages whenever they like
+    Mob mob;             // owns the pages unless shared
+    uint32_t gen = 1;    // changes whenever the pages do
+    Res* front = nullptr; // the surface whose copy is newer than the pages
+    uint64_t busy = 0;   // fence of the last command that reads or writes the pages
+    gpu::Vec<Res*> res;
 };
 
 // A command buffer: the header, then the commands, in one contiguous range
@@ -70,6 +96,8 @@ struct Gb {
     Mob otable[kOtCount];
     uint32_t ot_entries[kOtCount] = {};
     IdPool mobs, surfaces, dx_contexts, rt_views;
+    gpu::Vec<SysBo*> bos; // by offset
+    uint64_t sys_base = 0, sys_end = 0;
     uint32_t cid = kInvalidId;
     Mob ctx_mob, cotable[kCoCount];
 };
@@ -140,12 +168,30 @@ bool gb_probe(SvgaDev& d);
 bool gb_init(SvgaDev& d);
 void gb_fini(SvgaDev& d);
 bool mob_create(SvgaDev& d, uint32_t bytes, Mob& m);
+bool mob_create_pages(SvgaDev& d, Mob& m);
 void mob_destroy(SvgaDev& d, Mob& m);
-bool surface_create(SvgaDev& d, uint32_t fmt, uint32_t w, uint32_t h, uint32_t flags, GbSurface& s);
-void surface_destroy(SvgaDev& d, GbSurface& s);
-bool surface_update(SvgaDev& d, const GbSurface& s, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-bool surface_readback(SvgaDev& d, const GbSurface& s);
-uint32_t rt_view_create(SvgaDev& d, const GbSurface& s);
+// Memory of gpu-srv (mem.cc)
+void mem_init(SvgaDev& d);
+void mem_hooks(FbDev& b);
+SysBo* bo_take(SvgaDev& d, uint32_t bytes);
+SysBo* bo_map(SvgaDev& d, const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu);
+void bo_give(SvgaDev& d, SysBo* bo);
+SysBo* bo_at(SvgaDev& d, uint64_t off, uint64_t bytes = 1);
+// The surface of that description over bo, defined at first use
+Res* res_get(SvgaDev& d, SysBo& bo, const ResDesc& desc);
+uint32_t res_bytes(const ResDesc& desc);
+uint32_t res_offset(const ResDesc& desc, uint32_t level, uint32_t layer); // of an image in the pages
+uint32_t res_pitch(const ResDesc& desc, uint32_t level);
+// Before the device reads r, after it wrote r; before the CPU reads the pages, before and after it writes them
+bool res_use(SvgaDev& d, Res& r);
+void res_wrote(Res& r);
+bool bo_cpu_read(SvgaDev& d, SysBo& bo);
+bool bo_cpu_write(SvgaDev& d, SysBo& bo, bool partial);
+void bo_cpu_wrote(SysBo& bo);
+bool mem_read_all(SvgaDev& d);  // every copy newer than its pages written back, then idle
+void mem_submit_end(SvgaDev& d); // the end of a submission: shared pages may have changed
+uint32_t fmt_block(uint32_t fmt, uint32_t& bw, uint32_t& bh); // bytes of a block of the SVGA3D format
+uint32_t rt_view_create(SvgaDev& d, const Res& s);
 void rt_view_destroy(SvgaDev& d, uint32_t view);
 bool rt_view_clear(SvgaDev& d, uint32_t view, const float rgba[4]);
 

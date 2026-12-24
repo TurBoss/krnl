@@ -82,7 +82,8 @@ the alpha cursor, and all of SVGA3D. UNVERIFIED in particular, as only the model
 - `QUEUE_FULL` written during the `COMMAND_LOW` write (taken from vmwgfx_cmdbuf.c:317, which only warns about it);
 - that a refused command halts the context until `PREEMPT` and `START_STOP_CONTEXT`, and that `PREEMPTED` buffers can
   be sent again unchanged;
-- FIFO commands (`UPDATE`, cursors) inside command buffers on a host without screen targets.
+- FIFO commands (`UPDATE`, cursors) inside command buffers on a host without screen targets;
+- `UPDATE_GB_SURFACE` / `READBACK_GB_SURFACE` as the only transfers, buffers as `SVGA3D_BUFFER` surfaces of one row.
 
 ## SVGA3D
 
@@ -111,11 +112,25 @@ Done, host-tested, not verified on VMware:
   `MAX_SURFACE_IDS` and `MAX_CONTEXT_IDS` devcaps (one MOB per other object), each in pages anywhere with its page table.
 - **MOBs:** pages anywhere, PT64 tables of 512 page numbers: depth 0 for one page, 1 up to 512 pages, 2 up to 1 GiB.
   The device keeps MOB records in the MOB table.
-- **Surfaces:** `DEFINE_GB_SURFACE_V2` with one level and layer, bound to a MOB with rows of `w * bytes per pixel`;
-  `UPDATE_GB_IMAGE` for a box written by the CPU, `READBACK_GB_IMAGE` before the CPU reads.
+- **Memory of gpu-srv** (`mem.cc`): every BO is a MOB in system memory. `hw_sys_take` allocates pages anywhere,
+  `hw_sys_map` takes the pages of a shared buffer as they are (larger pages split into 4 KiB), no copies either way.
+  Offsets start 64 KiB past the end of BAR 1 and stay below 4 GiB (`sys_reach`), at 64 KiB alignment; `hw_bo_place`
+  refuses every BO, so the VRAM heap of gpu-srv stays empty and only the boot frame buffer lives in BAR 1;
+  `pipe_tex_vram`. `sys_used` counts what `hw_sys_take` holds. These hooks are attached with the pipe hooks.
+- **Surfaces:** `DEFINE_GB_SURFACE_V2` over the pages of a BO from their start, any number of levels, layers (cube
+  faces count) or depth: the layout of vmw_surface_cache.h `vmw_surface_get_image_offset`, per layer every level,
+  rows of whole blocks without padding. One surface per description and BO.
+- **Coherency:** the device works on a copy of each surface. A generation number of the pages changes with every CPU
+  write; a surface whose copy is older gets `UPDATE_GB_SURFACE` before the device uses it. After the device wrote a
+  surface its copy is the newest: another surface over the same pages, or a CPU read, first gets
+  `READBACK_GB_SURFACE`, in order with the commands. Before the CPU writes, the device must have run every command
+  that reads or writes the pages (their fence is kept per BO); a partial write reads the device's copy back first.
+  `mem_read_all` writes every newer copy back and waits (for `hw_wait_idle`); at the end of a submission shared pages
+  are written back if the device changed them and count as changed by their clients (docs/gpu-shared-memory.md).
 - **DX context:** defined, bound to an 8 KiB MOB, a render target view table that grows by doubling (read back,
   copied, set again with its valid size, as vmwgfx_cotable.c:270-300), views of 2D surfaces, `DX_CLEAR_RENDERTARGET_VIEW`.
-- **Teardown:** views, surfaces, the context, its tables, the object tables and queue 0, in that order.
+- **Teardown:** BOs with their surfaces, views, the context, its tables, the object tables; queue 0 when command
+  buffers go.
 
 The host test checks every command against the model, which walks the page tables through separately mapped pages
 (reversed and between inaccessible pages), keeps MOB records and the view table in guest memory, refuses commands in the
@@ -125,12 +140,10 @@ context at a refused command until it is preempted and started again.
 
 Next:
 
-1. gpu-srv buffers as MOBs: `hw_sys_take` / `hw_sys_map` give page addresses for zero-copy MOB page tables; the frame
-   buffer stays in BAR 1.
-2. Screen targets (`DEFINE_GB_SCREENTARGET`, `BIND_GB_SCREENTARGET`, `UPDATE_GB_SCREENTARGET`) for the display. gpu-srv
+1. Screen targets (`DEFINE_GB_SCREENTARGET`, `BIND_GB_SCREENTARGET`, `UPDATE_GB_SCREENTARGET`) for the display. gpu-srv
    hands only VRAM offsets to `hw_set_scanout`; BOs in system memory reach the display through `color_layout` /
    `color_show`.
-3. The remaining view, state object and shader tables; `DX_DEFINE_SHADER` with SM4 tokens (`svga3d_shaderdefs.h`)
+2. The remaining view, state object and shader tables; `DX_DEFINE_SHADER` with SM4 tokens (`svga3d_shaderdefs.h`)
    generated from the shared IR in `gpu/core/shader`; input layouts, vertex and index buffers; `pipe_draw`, then
    `pipe_clear` and `pipe_blit`; fixed function through libGL's generated shaders.
-4. The model grows with each command; then the shared `fixed_driver.h` rig and the programmable pipe tests.
+3. The model grows with each command; then the shared `fixed_driver.h` rig and the programmable pipe tests.

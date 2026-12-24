@@ -44,7 +44,21 @@ struct Gb3d {
 
     struct Table { uint64_t root = 0; uint32_t bytes = 0, depth = kInvalid; };
     Table ot[6];
-    struct Surface { uint32_t fmt = 0, w = 0, h = 0, cpp = 0, mob = kInvalid; std::vector<uint8_t> img; };
+    // The copy of the device, serialized as in a MOB: per layer every level, rows of whole blocks
+    struct Surface {
+        uint32_t fmt = 0, flags = 0, w = 0, h = 0, d = 1, levels = 1, layers = 1, cpp = 0, bw = 1, bh = 1, mob = kInvalid;
+        std::vector<uint8_t> img;
+        uint32_t lw(uint32_t l) const { return std::max(w >> l, 1u); }
+        uint32_t lh(uint32_t l) const { return std::max(h >> l, 1u); }
+        uint32_t ld(uint32_t l) const { return std::max(d >> l, 1u); }
+        uint32_t pitch(uint32_t l) const { return (lw(l) + bw - 1) / bw * cpp; }
+        uint32_t image(uint32_t l) const { return pitch(l) * ((lh(l) + bh - 1) / bh) * ld(l); }
+        size_t offset(uint32_t layer, uint32_t level) const {
+            size_t chain = 0, below = 0;
+            for (uint32_t i = 0; i < levels; ++i) chain += image(i), below += i < level ? image(i) : 0;
+            return chain * layer + below;
+        }
+    };
     std::map<uint32_t, Surface> surfaces;
     struct View { uint32_t sid, fmt; };
     struct Context { uint32_t mob = kInvalid, cot_mob[12], cot_bytes[12] = {}; std::map<uint32_t, View> rt; };
@@ -181,12 +195,22 @@ struct Gb3d {
         return mob(id, depth, bytes, root) ? bytes : 0;
     }
 
-    static uint32_t cpp_of(uint32_t fmt) { // T:146-311
-        switch (fmt) {
-        case 3: return 2;
-        case 1: case 2: case 68: case 80: case 131: case 141: case 142: return 4;
-        default: return 0;
-        }
+    // T:146-311: bytes of a block and its size in texels; 0 for formats the model does not know
+    static uint32_t cpp_of(uint32_t fmt, uint32_t* bw = nullptr, uint32_t* bh = nullptr) {
+        struct F { uint32_t first, last, bytes, block; };
+        static const F t[] = {
+            {1, 2, 4, 1}, {3, 3, 2, 1}, {8, 8, 2, 1}, {37, 37, 1, 1}, {46, 48, 16, 1}, {49, 52, 12, 1}, {53, 63, 8, 1},
+            {64, 82, 4, 1}, {83, 91, 2, 1}, {92, 96, 1, 1}, {98, 98, 4, 1}, {101, 102, 8, 4}, {103, 106, 16, 4},
+            {107, 109, 8, 4}, {110, 112, 16, 4}, {114, 117, 4, 1}, {122, 122, 16, 1}, {123, 125, 8, 1}, {126, 131, 4, 1},
+            {132, 134, 2, 1}, {135, 135, 1, 1}, {136, 136, 8, 4}, {137, 138, 16, 4}, {139, 140, 2, 1}, {141, 142, 4, 1},
+            {143, 143, 8, 4}, {144, 144, 16, 4}, {145, 145, 2, 1}, {146, 151, 16, 4},
+        };
+        for (const F& f : t)
+            if (fmt >= f.first && fmt <= f.last) {
+                if (bw) *bw = f.block, *bh = f.block;
+                return f.bytes;
+            }
+        return 0;
     }
     static uint8_t unorm8(float f) { return static_cast<uint8_t>(std::lround(std::fmin(std::fmax(f, 0.0f), 1.0f) * 255.0f)); }
     static uint32_t unorm(float f, uint32_t bits) {
@@ -316,12 +340,17 @@ struct Gb3d {
             if (!want(n, 11, id)) return false;
             if (ot[1].depth == kInvalid || uint64_t{b[0]} * 64 + 64 > ot[1].bytes) return fail("surface id", b[0]), false;
             if (surfaces.count(b[0])) return fail("surface defined twice", b[0]), false;
-            const uint32_t cpp = cpp_of(b[2]);
-            if (!cpp || b[3] != 1 || b[8] != 1 || b[9] != 1 || !b[6] || !b[7] || b[6] > cfg.max_tex || b[7] > cfg.max_tex)
+            Surface n;
+            n.cpp = cpp_of(b[2], &n.bw, &n.bh);
+            n.flags = b[1], n.fmt = b[2], n.levels = b[3], n.w = b[6], n.h = b[7], n.d = b[8], n.layers = b[9];
+            const uint32_t top = 32 - static_cast<uint32_t>(__builtin_clz(std::max({n.w, n.h, n.d})));
+            const bool buffer = n.fmt == 37; // T:202 SVGA3D_BUFFER: width in bytes, one row
+            if (!n.cpp || !n.levels || n.levels > top || b[4] > 1 || !n.w || !n.h || !n.d || !n.layers ||
+                (!buffer && (n.w > cfg.max_tex || n.h > cfg.max_tex)) || (buffer && (n.h != 1 || n.d != 1 || n.levels != 1)) ||
+                ((b[1] & 1) && n.layers % 6) || (n.d > 1 && n.layers > 1))
                 return fail("surface description", b[2]), false;
-            Surface& s = surfaces[b[0]];
-            s.fmt = b[2], s.w = b[6], s.h = b[7], s.cpp = cpp;
-            s.img.assign(size_t{s.w} * s.h * cpp, 0);
+            n.img.assign(n.offset(n.layers, 0), 0);
+            surfaces[b[0]] = std::move(n);
             return true;
         }
         case 1099: { // BIND_GB_SURFACE {sid, mobid}
@@ -334,25 +363,37 @@ struct Gb3d {
         case 1098: // DESTROY_GB_SURFACE
             if (!want(n, 1, id) || !surfaces.erase(b[0])) return fail("surface to destroy", b[0]), false;
             return true;
-        case 1101: { // UPDATE_GB_IMAGE {sid, face, mip, box x y z w h d} C:1253
+        case 1101: { // UPDATE_GB_IMAGE {sid, face, mip, box x y z w h d} C:1253, in whole blocks
             if (!want(n, 9, id) || !surfaces.count(b[0])) return fail("surface to update", b[0]), false;
             Surface& s = surfaces[b[0]];
-            if (s.mob == kInvalid || b[1] || b[2] || b[5] || b[8] != 1 || b[3] > s.w || b[4] > s.h || b[6] > s.w - b[3] ||
-                b[7] > s.h - b[4])
+            if (s.mob == kInvalid || b[1] >= s.layers || b[2] >= s.levels || b[3] > s.lw(b[2]) || b[4] > s.lh(b[2]) ||
+                b[5] >= s.ld(b[2]) || b[6] > s.lw(b[2]) - b[3] || b[7] > s.lh(b[2]) - b[4] || b[8] > s.ld(b[2]) - b[5] ||
+                b[3] % s.bw || b[4] % s.bh)
                 return fail("update box", b[0]), false;
             ++updates;
-            const uint32_t pitch = s.w * s.cpp;
-            for (uint32_t y = b[4]; y < b[4] + b[7]; ++y)
-                if (!mob_rw(s.mob, y * pitch + b[3] * s.cpp, &s.img[size_t{y} * pitch + b[3] * s.cpp], b[6] * s.cpp, false))
-                    return false;
+            const uint32_t l = b[2], pitch = s.pitch(l), rows = (s.lh(l) + s.bh - 1) / s.bh;
+            const size_t base = s.offset(b[1], l);
+            for (uint32_t z = b[5]; z < b[5] + b[8]; ++z)
+                for (uint32_t y = b[4] / s.bh; y < (b[4] + b[7] + s.bh - 1) / s.bh; ++y) {
+                    const size_t at = base + (size_t{z} * rows + y) * pitch + b[3] / s.bw * s.cpp;
+                    if (!mob_rw(s.mob, static_cast<uint32_t>(at), &s.img[at], (b[6] + s.bw - 1) / s.bw * s.cpp, false)) return false;
+                }
             return true;
+        }
+        case 1102: case 1104: { // UPDATE_GB_SURFACE, READBACK_GB_SURFACE {sid}: every image
+            if (!want(n, 1, id) || !surfaces.count(b[0])) return fail("surface to update or read back", b[0]), false;
+            Surface& s = surfaces[b[0]];
+            if (s.mob == kInvalid) return fail("surface without a MOB", b[0]), false;
+            ++(id == 1102 ? updates : readbacks);
+            return mob_rw(s.mob, 0, s.img.data(), static_cast<uint32_t>(s.img.size()), id == 1104);
         }
         case 1103: { // READBACK_GB_IMAGE {sid, face, mip}
             if (!want(n, 3, id) || !surfaces.count(b[0])) return fail("surface to read back", b[0]), false;
             Surface& s = surfaces[b[0]];
-            if (s.mob == kInvalid || b[1] || b[2]) return fail("readback image", b[0]), false;
+            if (s.mob == kInvalid || b[1] >= s.layers || b[2] >= s.levels) return fail("readback image", b[0]), false;
             ++readbacks;
-            return mob_rw(s.mob, 0, s.img.data(), static_cast<uint32_t>(s.img.size()), true);
+            const size_t at = s.offset(b[1], b[2]);
+            return mob_rw(s.mob, static_cast<uint32_t>(at), &s.img[at], s.image(b[2]), true);
         }
         case 1143: // DX_DEFINE_CONTEXT
             if (!want(n, 1, id) || ot[5].depth == kInvalid || uint64_t{b[0]} * 8 + 8 > ot[5].bytes || contexts.count(b[0]))
@@ -421,7 +462,7 @@ struct Gb3d {
             memcpy(c, b + 1, 16);
             uint8_t px[4];
             encode(v.fmt, c, px);
-            for (size_t i = 0; i < s.img.size(); i += s.cpp) memcpy(&s.img[i], px, s.cpp);
+            for (size_t i = 0; i < s.image(0); i += s.cpp) memcpy(&s.img[i], px, s.cpp);
             ++clears;
             return true;
         }

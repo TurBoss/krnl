@@ -27,15 +27,6 @@ constexpr uint32_t kNumContexts = 256, kNumShaders = 20000, kNumSurfaces = 32768
                    kNumDxContexts = 256;
 constexpr uint32_t kMobFmtInvalid = kInvalidId;
 
-uint32_t fmt_cpp(uint32_t fmt) {
-    switch (fmt) {
-    case kFmtR5G6B5: return 2;
-    case kFmtX8R8G8B8: case kFmtA8R8G8B8: case kFmtR8G8B8A8Unorm: case kFmtD24UnormS8Uint: case kFmtR32Float:
-    case kFmtB8G8R8A8Unorm: case kFmtB8G8R8X8Unorm: return 4;
-    default: return 0;
-    }
-}
-
 uint32_t fbits(float f) { return __builtin_bit_cast(uint32_t, f); }
 
 // vmwgfx_mob.c:600-640: a single page directly, else tables of 512 page numbers, at most two levels
@@ -113,6 +104,7 @@ bool gb_init(SvgaDev& d) {
     g.ot_entries[kOtMob] = g.ot_entries[kOtSurface] + g.ot_entries[kOtContext] + kNumShaders + kNumScreenTargets;
     for (uint32_t t = 0; t < kOtCount; ++t)
         if (!otable_create(d, t)) return gb_fini(d), false;
+    mem_init(d);
     g.mobs.limit = g.ot_entries[kOtMob];
     g.surfaces.limit = g.ot_entries[kOtSurface];
     g.dx_contexts.limit = g.ot_entries[kOtDxContext];
@@ -129,6 +121,7 @@ bool gb_init(SvgaDev& d) {
 // Commands go out even after a failure: what the device has must be torn down before the memory goes
 void gb_fini(SvgaDev& d) {
     Gb& g = d.gb;
+    while (g.bos.size()) bo_give(d, g.bos[g.bos.size() - 1]);
     if (g.cid != kInvalidId) {
         (void)put3d(d, false, kCmdDxBindContext, g.cid, kInvalidId, 0u);
         (void)put3d(d, false, kCmdDxDestroyContext, g.cid);
@@ -147,16 +140,23 @@ void gb_fini(SvgaDev& d) {
 }
 
 bool mob_create(SvgaDev& d, uint32_t bytes, Mob& m) {
+    if (!d.sys.mem_alloc(bytes, false, m.data)) return false;
+    if (mob_create_pages(d, m)) return true;
+    d.sys.mem_free(m.data);
+    return false;
+}
+
+// m.data.bus holds the pages; on failure the pages stay with the caller
+bool mob_create_pages(SvgaDev& d, Mob& m) {
     Gb& g = d.gb;
     m.id = g.mobs.take();
-    if (m.id == kInvalidId) return false;
-    if (!d.sys.mem_alloc(bytes, false, m.data) || !mob_tables(d, m)) {
-        g.mobs.give(m.id);
-        return mob_free(d, m), false;
-    }
-    if (put3d(d, false, kCmdDefineGbMob64, m.id, m.depth, lo(m.root), hi(m.root), m.data.bytes)) return true;
+    if (m.id != kInvalidId && mob_tables(d, m) &&
+        put3d(d, false, kCmdDefineGbMob64, m.id, m.depth, lo(m.root), hi(m.root), m.data.bytes))
+        return true;
     g.mobs.give(m.id);
-    return mob_free(d, m), false;
+    d.sys.mem_free(m.pt);
+    m.id = kInvalidId;
+    return false;
 }
 
 // The pages go once the device has run the destroy
@@ -168,43 +168,7 @@ void mob_destroy(SvgaDev& d, Mob& m) {
     mob_free(d, m);
 }
 
-bool surface_create(SvgaDev& d, uint32_t fmt, uint32_t w, uint32_t h, uint32_t flags, GbSurface& s) {
-    Gb& g = d.gb;
-    s.cpp = fmt_cpp(fmt);
-    if (!g.ready || !s.cpp || !w || !h || w > g.devcaps[kDevCapMaxTextureWidth] ||
-        h > g.devcaps[kDevCapMaxTextureHeight])
-        return false;
-    s.sid = g.surfaces.take();
-    if (s.sid == kInvalidId) return false;
-    if (!mob_create(d, w * h * s.cpp, s.mob)) return g.surfaces.give(s.sid), s.sid = kInvalidId, false;
-    s.fmt = fmt, s.w = w, s.h = h;
-    // C:1175-1185 SVGA3dCmdDefineGBSurface_v2, one mip level and layer
-    if (put3d(d, false, kCmdDefineGbSurfaceV2, s.sid, flags, fmt, 1u, 0u, 0u, w, h, 1u, 1u, 0u) &&
-        put3d(d, false, kCmdBindGbSurface, s.sid, s.mob.id))
-        return true;
-    surface_destroy(d, s);
-    return false;
-}
-
-void surface_destroy(SvgaDev& d, GbSurface& s) {
-    if (s.sid == kInvalidId) return;
-    (void)put3d(d, false, kCmdBindGbSurface, s.sid, kInvalidId);
-    (void)put3d(d, false, kCmdDestroyGbSurface, s.sid);
-    mob_destroy(d, s.mob);
-    d.gb.surfaces.give(s.sid);
-    s.sid = kInvalidId;
-}
-
-bool surface_update(SvgaDev& d, const GbSurface& s, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    if (s.sid == kInvalidId || x > s.w || y > s.h || w > s.w - x || h > s.h - y) return false;
-    return put3d(d, false, kCmdUpdateGbImage, s.sid, 0u, 0u, x, y, 0u, w, h, 1u); // C:1253 image, box
-}
-
-bool surface_readback(SvgaDev& d, const GbSurface& s) {
-    return s.sid != kInvalidId && put3d(d, false, kCmdReadbackGbImage, s.sid, 0u, 0u) && cb_idle(d);
-}
-
-uint32_t rt_view_create(SvgaDev& d, const GbSurface& s) {
+uint32_t rt_view_create(SvgaDev& d, const Res& s) {
     Gb& g = d.gb;
     if (!g.ready || s.sid == kInvalidId) return kInvalidId;
     uint32_t v = g.rt_views.take();
@@ -214,7 +178,7 @@ uint32_t rt_view_create(SvgaDev& d, const GbSurface& s) {
         v = g.rt_views.take();
     }
     // D:939-947 a 2D view of mip 0, layer 0
-    if (put3d(d, true, kCmdDxDefineRenderTargetView, v, s.sid, s.fmt, kResTexture2d, 0u, 0u, 1u)) return v;
+    if (put3d(d, true, kCmdDxDefineRenderTargetView, v, s.sid, s.desc.fmt, kResTexture2d, 0u, 0u, 1u)) return v;
     g.rt_views.give(v);
     return kInvalidId;
 }

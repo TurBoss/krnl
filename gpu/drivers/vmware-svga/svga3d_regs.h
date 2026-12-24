@@ -40,7 +40,7 @@ constexpr uint32_t kCmd3dBase = 1000;
 enum Cmd3d : uint32_t {
     kCmdSetOtableBase64 = 1115, kCmdReadbackOtable = 1092, kCmdDefineGbMob64 = 1135, kCmdDestroyGbMob = 1094,
     kCmdDefineGbSurfaceV2 = 1134, kCmdDestroyGbSurface = 1098, kCmdBindGbSurface = 1099, kCmdUpdateGbImage = 1101,
-    kCmdReadbackGbImage = 1103, kCmdInvalidateGbSurface = 1106, kCmdDxDefineContext = 1143, kCmdDxDestroyContext = 1144,
+    kCmdUpdateGbSurface = 1102, kCmdReadbackGbImage = 1103, kCmdReadbackGbSurface = 1104, kCmdInvalidateGbSurface = 1106, kCmdDxDefineContext = 1143, kCmdDxDestroyContext = 1144,
     kCmdDxBindContext = 1145, kCmdDxReadbackContext = 1146, kCmdDxSetRenderTargets = 1161, kCmdDxSetViewports = 1174,
     kCmdDxClearRenderTargetView = 1176, kCmdDxDefineRenderTargetView = 1187, kCmdDxDestroyRenderTargetView = 1188,
     kCmdDxSetCotable = 1207, kCmdDxReadbackCotable = 1208,

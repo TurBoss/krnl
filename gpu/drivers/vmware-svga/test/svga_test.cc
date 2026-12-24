@@ -14,6 +14,7 @@
 #include "drivers/vmware-svga/driver.cc"
 #include "drivers/vmware-svga/gb.cc"
 #include "drivers/vmware-svga/cmdbuf.cc"
+#include "drivers/vmware-svga/mem.cc"
 #include "drivers/vmware-svga/test/emu.h"
 #include "drivers/vmware-svga/test/emu3d.h"
 
@@ -316,11 +317,6 @@ std::string status_of(fb::FbDev* b) {
     return std::string(out.data(), out.size());
 }
 
-// A surface's image after a readback, row by row as the device wrote it
-bool image_is(const S::GbSurface& s, const std::vector<uint8_t>& want) {
-    return memcmp(s.mob.data.cpu, want.data(), want.size()) == 0;
-}
-
 void test_3d(uint32_t seed) {
     std::mt19937 rng(seed);
     g_where = "dx";
@@ -338,59 +334,157 @@ void test_3d(uint32_t seed) {
               g_gb.contexts.begin()->second.cot_bytes[0] == 4096, "queue, context and view table");
     for (uint32_t t = 0; t < 6; ++t) check(g_gb.ot[t].depth != svgaemu::Gb3d::kInvalid, "object table %u", t);
 
-    // One page, one table page, two levels; 16-bit too
-    struct Shape { uint32_t fmt, w, h; };
-    const Shape shapes[] = {{S::kFmtB8G8R8A8Unorm, 32, 32}, {S::kFmtR8G8B8A8Unorm, 300, 200}, {S::kFmtB8G8R8X8Unorm, 1024, 600},
-                            {S::kFmtR5G6B5, 64, 48}, {S::kFmtR32Float, 17, 9}};
-    std::vector<S::GbSurface> surf(std::size(shapes));
+    // BOs of gpu-srv: offsets past the frame buffer, MOBs of one page, of one table page and of two levels; surfaces of
+    // every shape over them, filled by the CPU and taken by the device
+    S::Gb& g = d.gb;
+    struct Shape { uint32_t fmt, flags, w, h, depth, levels, layers; };
+    constexpr uint32_t kRt = S::kSurfBindRenderTarget | S::kSurfBindShaderResource;
+    const Shape shapes[] = {{S::kFmtB8G8R8A8Unorm, kRt, 32, 32, 1, 1, 1},     {S::kFmtR8G8B8A8Unorm, kRt, 300, 200, 1, 4, 1},
+                            {S::kFmtB8G8R8X8Unorm, kRt, 1024, 600, 1, 1, 1},  {S::kFmtR5G6B5, kRt, 64, 48, 1, 1, 1},
+                            {S::kFmtR32Float, kRt, 17, 9, 1, 1, 1},           {S::kFmtR5G6B5, 1 | kRt, 16, 16, 1, 5, 12},
+                            {S::kFmtR32Float, kRt, 9, 7, 5, 3, 1},            {136, S::kSurfBindShaderResource, 64, 36, 1, 7, 3}};
+    std::vector<S::SysBo*> bo(std::size(shapes));
+    std::vector<S::Res*> surf(std::size(shapes));
+    uint64_t used = 0;
+    auto model_img = [&](const S::Res* r) -> std::vector<uint8_t>& { return g_gb.surfaces[r->sid].img; };
     for (size_t i = 0; i < surf.size(); ++i) {
         const Shape& sh = shapes[i];
-        check(S::surface_create(d, sh.fmt, sh.w, sh.h, S::kSurfBindRenderTarget | S::kSurfBindShaderResource, surf[i]),
-              "surface %ux%u format %u", sh.w, sh.h, sh.fmt);
-        S::GbSurface& s = surf[i];
-        if (s.sid == S::kInvalidId) continue;
-        const size_t bytes = size_t{s.w} * s.h * s.cpp;
+        const S::ResDesc desc{sh.fmt, sh.flags, sh.w, sh.h, sh.depth, sh.levels, sh.layers};
+        const uint32_t bytes = S::res_bytes(desc);
+        bo[i] = S::bo_take(d, bytes + static_cast<uint32_t>(rng() % 5000));
+        check(bo[i] && bo[i]->off >= d.vram_size && (bo[i]->off & 0xffff) == 0 && S::bo_at(d, bo[i]->off + bytes - 1) == bo[i],
+              "BO %zu of %u bytes", i, bytes);
+        if (!bo[i]) continue;
+        used += bo[i]->bytes;
+        surf[i] = S::res_get(d, *bo[i], desc);
+        check(surf[i] && S::res_get(d, *bo[i], desc) == surf[i], "surface %ux%ux%u, %u levels, %u layers of format %u", sh.w,
+              sh.h, sh.depth, sh.levels, sh.layers, sh.fmt);
+        if (!surf[i]) continue;
         std::vector<uint8_t> want(bytes);
         for (uint8_t& v : want) v = static_cast<uint8_t>(rng());
-        memcpy(s.mob.data.cpu, want.data(), bytes);
-        check(S::surface_update(d, s, 0, 0, s.w, s.h) && S::cb_idle(d), "update");
-        memset(s.mob.data.cpu, 0, bytes);
-        check(S::surface_readback(d, s) && image_is(s, want), "round trip of %ux%u", s.w, s.h);
-        const uint32_t bx = rng() % s.w, by = rng() % s.h, bw = 1 + rng() % (s.w - bx), bh = 1 + rng() % (s.h - by);
-        for (uint32_t y = by; y < by + bh; ++y)
-            for (uint32_t x = bx * s.cpp; x < (bx + bw) * s.cpp; ++x)
-                s.mob.data.cpu[size_t{y} * s.w * s.cpp + x] = want[size_t{y} * s.w * s.cpp + x] = static_cast<uint8_t>(rng());
-        check(S::surface_update(d, s, bx, by, bw, bh) && S::cb_idle(d), "update of a box");
-        memset(s.mob.data.cpu, 0, bytes);
-        check(S::surface_readback(d, s) && image_is(s, want), "box %u,%u %ux%u of %ux%u", bx, by, bw, bh, s.w, s.h);
+        check(S::bo_cpu_write(d, *bo[i], false), "CPU write");
+        memcpy(bo[i]->cpu, want.data(), bytes);
+        S::bo_cpu_wrote(*bo[i]);
+        check(S::res_use(d, *surf[i]) && S::cb_idle(d) && model_img(surf[i]) == want, "the device takes the pages of %zu", i);
+        const uint32_t probe_l = sh.levels - 1, probe_layer = sh.layers - 1;
+        const size_t off = S::res_offset(desc, probe_l, probe_layer);
+        check(off == g_gb.surfaces[surf[i]->sid].offset(probe_layer, probe_l) &&
+                  S::res_pitch(desc, probe_l) == g_gb.surfaces[surf[i]->sid].pitch(probe_l), "layout of level %u, layer %u",
+              probe_l, probe_layer);
+        check(S::res_use(d, *surf[i]) && g.seq_last == g.seq_done, "a current copy is taken again");
     }
-    check(!S::surface_update(d, surf[0], 1, 0, surf[0].w, 1), "update past the edge taken");
+    check(d.base.sys_used == used, "sys_used %llu of %llu", static_cast<unsigned long long>(d.base.sys_used),
+          static_cast<unsigned long long>(used));
+    for (size_t i = 1; i < bo.size(); ++i) check(!bo[i] || !bo[i - 1] || bo[i]->off != bo[i - 1]->off, "BOs apart");
     check(g_gb.depth_seen[0] && g_gb.depth_seen[1] && g_gb.depth_seen[2], "page tables of depth 0, 1 and 2 (%u %u %u)",
           g_gb.depth_seen[0], g_gb.depth_seen[1], g_gb.depth_seen[2]);
+    const uint64_t limit = d.base.sys_limit;
+    d.base.sys_limit = d.base.sys_used + 4096;
+    check(!S::bo_take(d, 8192) && S::bo_at(d, 0) == nullptr, "sys_limit kept");
+    d.base.sys_limit = limit;
+
+    // The device writes, the CPU reads it back; a second surface over the same pages takes them through the pages
+    {
+        S::Res& r = *surf[1];
+        const uint32_t v = S::rt_view_create(d, r);
+        const float c[4] = {0.2f, 0.4f, 0.6f, 0.8f};
+        std::vector<uint8_t> want(bo[1]->cpu, bo[1]->cpu + r.bytes);
+        uint8_t px[4];
+        svgaemu::Gb3d::encode(r.desc.fmt, c, px);
+        for (uint32_t p = 0; p < r.desc.w * r.desc.h; ++p) memcpy(&want[p * 4], px, 4);
+        check(S::rt_view_clear(d, v, c), "clear");
+        S::res_wrote(r);
+        check(S::bo_cpu_read(d, *bo[1]) && memcmp(bo[1]->cpu, want.data(), want.size()) == 0, "the CPU reads the clear");
+        S::rt_view_clear(d, v, c);
+        S::res_wrote(r);
+        S::ResDesc other = r.desc;
+        other.fmt = S::kFmtB8G8R8A8Unorm;
+        S::Res* r2 = S::res_get(d, *bo[1], other);
+        const uint32_t rb = g_gb.readbacks;
+        check(r2 && r2 != &r && S::res_use(d, *r2) && S::cb_idle(d) && g_gb.readbacks == rb + 1 && model_img(r2) == want,
+              "a second surface over the pages");
+        // Part of the pages written by the CPU after the device wrote them: the rest keeps what the device wrote
+        S::rt_view_clear(d, v, c);
+        S::res_wrote(r);
+        check(S::bo_cpu_write(d, *bo[1], true), "partial write");
+        memset(bo[1]->cpu + 64, 0x5a, 32), memset(&want[64], 0x5a, 32);
+        S::bo_cpu_wrote(*bo[1]);
+        check(S::res_use(d, r) && S::cb_idle(d) && model_img(&r) == want, "partial CPU write over device contents");
+        // A queued update reads the pages before the CPU changes them again
+        memset(bo[1]->cpu, 0x11, 16);
+        S::bo_cpu_wrote(*bo[1]);
+        check(S::res_use(d, r), "update queued");
+        std::vector<uint8_t> before(bo[1]->cpu, bo[1]->cpu + r.bytes);
+        check(S::bo_cpu_write(d, *bo[1], false), "write after the update");
+        memset(bo[1]->cpu, 0x22, 16);
+        S::bo_cpu_wrote(*bo[1]);
+        check(S::cb_idle(d) && model_img(&r) == before, "the update saw the pages before the second write");
+        S::rt_view_destroy(d, v);
+    }
+
+    // The hooks of gpu-srv over them
+    {
+        S::mem_hooks(*b);
+        uint64_t off = 0, off2 = 0;
+        uint8_t* cpu = nullptr;
+        uint64_t place = 0;
+        check(b->hw_sys_take(b, 3 * 4096 + 5, off, cpu) && cpu && b->hw_sys_cpu(b, off + 100, 8) == cpu + 100 &&
+                  !b->hw_sys_cpu(b, off + 4 * 4096, 1) && !b->hw_bo_place(b, fb::BoPlace{}, place),
+              "hw_sys_take at 0x%llx", static_cast<unsigned long long>(off));
+        bool zero = true;
+        for (uint32_t k = 0; cpu && k < 4 * 4096; ++k) zero &= cpu[k] == 0;
+        check(zero && b->hw_sys_take(b, 1, off2, cpu) && off2 != off, "zeroed, apart");
+        const uint64_t was = d.base.sys_used;
+        b->hw_sys_give(b, off), b->hw_sys_give(b, off2);
+        check(d.base.sys_used == was - 5 * 4096 && !b->hw_sys_cpu(b, off, 1), "hw_sys_give");
+    }
+
+    // Shared pages: mapped as they are, 8 KiB pages split; what clients write reaches the next submission
+    {
+        S::DevMem pages;
+        check(S::host_mem_alloc(4 * 8192, true, pages), "shared pages");
+        const uint64_t bus[4] = {pages.bus[0], pages.bus[2], pages.bus[4], pages.bus[6]};
+        S::SysBo* sh = S::bo_map(d, bus, 4, 8192, pages.cpu);
+        check(sh && sh->shared && sh->cpu == pages.cpu && d.base.sys_used == used, "shared buffer mapped");
+        if (sh) {
+            const S::ResDesc bd{S::kFmtBuffer, 1u << 20, sh->bytes, 1, 1, 1, 1};
+            S::Res* r = S::res_get(d, *sh, bd);
+            for (uint32_t k = 0; k < sh->bytes; ++k) pages.cpu[k] = static_cast<uint8_t>(k * 7);
+            check(r && S::res_use(d, *r) && S::cb_idle(d) && memcmp(model_img(r).data(), pages.cpu, sh->bytes) == 0, "shared contents");
+            pages.cpu[9000] ^= 0xff;
+            S::mem_submit_end(d);
+            check(S::res_use(d, *r) && S::cb_idle(d) && memcmp(model_img(r).data(), pages.cpu, sh->bytes) == 0, "client write seen");
+            S::bo_give(d, sh);
+        }
+        S::host_mem_free(pages);
+    }
 
     // More views than one page of the table holds: it grows twice and keeps the older ones
     std::vector<uint32_t> views, of;
     for (uint32_t i = 0; i < 300; ++i) {
-        const uint32_t k = i % static_cast<uint32_t>(surf.size());
-        const uint32_t v = S::rt_view_create(d, surf[k]);
+        const uint32_t k = i % 5u;
+        const uint32_t v = S::rt_view_create(d, *surf[k]);
         check(v != S::kInvalidId, "view %u", i);
         views.push_back(v), of.push_back(k);
     }
     check(S::cb_idle(d), "views sent");
     auto& rt = g_gb.contexts.begin()->second.rt;
     uint32_t bad = 0;
-    for (size_t i = 0; i < views.size(); ++i) bad += !rt.count(views[i]) || rt[views[i]].sid != surf[of[i]].sid;
+    for (size_t i = 0; i < views.size(); ++i) bad += !rt.count(views[i]) || rt[views[i]].sid != surf[of[i]]->sid;
     check(rt.size() == views.size() && bad == 0 && g_gb.contexts.begin()->second.cot_bytes[0] == 16384,
           "%zu views, %u wrong, table of %u bytes", rt.size(), bad, g_gb.contexts.begin()->second.cot_bytes[0]);
     for (size_t i : {size_t{0}, size_t{3}, size_t{4}, size_t{151}, size_t{297}}) {
-        const S::GbSurface& s = surf[of[i]];
+        S::Res& s = *surf[of[i]];
         float c[4] = {static_cast<float>(rng() % 256) / 255.0f, 0.5f, static_cast<float>(rng() % 1000) / 999.0f, 1.0f};
-        check(S::rt_view_clear(d, views[i], c) && S::surface_readback(d, s), "clear of view %u", views[i]);
+        check(S::res_use(d, s) && S::rt_view_clear(d, views[i], c), "clear of view %u", views[i]);
+        S::res_wrote(s);
+        check(S::bo_cpu_read(d, *s.bo), "read back");
         uint8_t px[4];
-        svgaemu::Gb3d::encode(s.fmt, c, px);
+        svgaemu::Gb3d::encode(s.desc.fmt, c, px);
+        const uint32_t cpp = S::res_pitch(s.desc, 0) / s.desc.w;
         uint32_t wrong = 0;
-        for (size_t p = 0; p < size_t{s.w} * s.h; ++p) wrong += memcmp(s.mob.data.cpu + p * s.cpp, px, s.cpp) != 0;
-        check(wrong == 0, "%u pixels wrong after the clear of format %u", wrong, s.fmt);
+        for (size_t p = 0; p < size_t{s.desc.w} * s.desc.h; ++p) wrong += memcmp(s.bo->cpu + p * cpp, px, cpp) != 0;
+        check(wrong == 0, "%u pixels wrong after the clear of format %u", wrong, s.desc.fmt);
     }
 
     // Fences: a token passes once the device has run its buffer, buffers stay in flight meanwhile
@@ -422,14 +516,16 @@ void test_3d(uint32_t seed) {
           d.gb.error_cmd, g_gb.preempted - pre);
     g_gb.error = [](const std::string& s) { check(false, "%s", s.c_str()); };
     for (uint32_t k = 0; k < 3; ++k) {
-        const S::GbSurface& s = surf[of[k]];
+        S::Res& s = *surf[of[k]];
         uint8_t px[4];
-        svgaemu::Gb3d::encode(s.fmt, cc[k], px);
-        check(S::surface_readback(d, s) && memcmp(s.mob.data.cpu, px, s.cpp) == 0, "clear %u around the refused one", k);
+        svgaemu::Gb3d::encode(s.desc.fmt, cc[k], px);
+        S::res_wrote(s);
+        check(S::bo_cpu_read(d, *s.bo) && memcmp(s.bo->cpu, px, S::res_pitch(s.desc, 0) / s.desc.w) == 0,
+              "clear %u around the refused one", k);
     }
 
     for (uint32_t v : views) S::rt_view_destroy(d, v);
-    for (S::GbSurface& s : surf) S::surface_destroy(d, s);
+    for (S::SysBo* p : bo) S::bo_give(d, p);
     S::cb_idle(d);
     check(rt.empty() && g_gb.surfaces.empty() && g_gb.live_mobs() == 2, "%zu views, %zu surfaces, %zu MOBs left", rt.size(),
           g_gb.surfaces.size(), g_gb.live_mobs());
