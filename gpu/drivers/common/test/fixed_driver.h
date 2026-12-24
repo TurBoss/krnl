@@ -78,6 +78,7 @@ struct Rig {
     bool tiled_color = false; // colour windows in the driver's layout (color_layout), read through color_read or a CPU view
     std::function<void(P::Surface&)> place; // moves a window's buffer where the card draws, as its hw_bo_place does
     uint32_t color_pitch = 0; // bytes from row to row of linear colour windows, for cards with one pitch for all; 0: tight
+    uint64_t heap_at = 0; // memory from here to FbDev::vram_bytes is FbDev::vram_take's, the driver's scratch; 0: none
     bool target_alpha = true; // draws write the alpha of 8888 targets; false: the hardware's is unknown, it is not compared
     bool depth_readable = true; // false: the card keeps no depth buffer in memory, depth is not compared, colour shows its tests
     bool edge_neighbours = false; // a differing pixel passes with the card's colour at one of its 8 neighbours in the reference: rasterizers without exact edges
@@ -603,7 +604,8 @@ void test_upload() {
 }
 
 bool same_memory(const std::vector<uint8_t>& want) { // what follows the memory of the surfaces is of the driver
-    return std::equal(want.begin(), want.begin() + static_cast<ptrdiff_t>(dev()->vram_bytes), vram().begin());
+    const uint64_t end = g_rig.heap_at && g_rig.heap_at < dev()->vram_bytes ? g_rig.heap_at : dev()->vram_bytes;
+    return std::equal(want.begin(), want.begin() + static_cast<ptrdiff_t>(end), vram().begin());
 }
 // A copy in one surface, overlapping or not, or to another one: every byte of the card's memory
 void test_blit(const P::Surface& from) {

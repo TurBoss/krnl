@@ -219,6 +219,50 @@ inline std::unique_ptr<Prog> build(const std::string& vs, const std::string& fs)
     return r;
 }
 
+// The pass-through vertex shader of card_draw: tnl has transformed, lit and clipped the vertices
+inline std::string vertex_glsl() {
+    std::string vs = "#version 120\nattribute vec4 a_pos, a_col";
+    for (uint32_t u = 0; u < kUnits; ++u) vs += ", a_tc" + std::to_string(u);
+    vs += "; attribute vec3 a_sec; attribute float a_fog;\nvoid main() {\n gl_Position = a_pos;\n"
+          " gl_FrontColor = a_col; gl_FrontSecondaryColor = vec4(a_sec, 0.0); gl_FogFragCoord = a_fog;";
+    for (uint32_t u = 0; u < kUnits; ++u) vs += " gl_TexCoord[" + std::to_string(u) + "] = a_tc" + std::to_string(u) + ";";
+    return vs + "\n}\n";
+}
+
+constexpr uint32_t kVertexFloats = 12 + 4 * kUnits; // position, colour, secondary colour, fog, texture coordinates
+constexpr float kView = 4096.0f;                    // viewport of the screen positions
+
+// The vertices of a batch as vertex_glsl() takes them, positions undivided in clip space of a kView viewport
+inline void pack_vertices(const fb::tnl::Batch& b, std::vector<float>& data) {
+    data.assign(size_t{b.verts} * kVertexFloats, 0.0f);
+    for (uint32_t i = 0; i < b.verts; ++i) {
+        const fb::tnl::Vertex& v = b.vertex(i);
+        float* o = &data[size_t{i} * kVertexFloats];
+        const float w = 1.0f / v.rhw;
+        o[0] = v.x / kView * w, o[1] = v.y / kView * w, o[2] = v.z * w, o[3] = w;
+        for (int c = 0; c < 4; ++c) o[4 + c] = static_cast<float>(v.argb >> (c == 3 ? 24 : 16 - 8 * c) & 255) / 255.0f;
+        for (int c = 0; c < 3; ++c) o[8 + c] = static_cast<float>(v.spec >> (16 - 8 * c) & 255) / 255.0f;
+        o[11] = static_cast<float>(v.spec >> 24) / 255.0f;
+        for (uint32_t u = 0; u < b.units && u < kUnits; ++u) memcpy(o + 12 + 4 * u, b.tex(i, u), 16);
+    }
+}
+
+// The state of a draw of pack_vertices() data in vertex buffer 0: no fixed function, the raster work done by tnl
+inline void pass_state(P::State& s, const fb::tnl::Batch& b) {
+    const uint32_t front_ccw = s.rs.flags & abi::kPipeRsFrontCcw;
+    s.ff = nullptr, s.edge = {}, s.ib = {};
+    s.vp = {-kView, -kView, 2 * kView, 2 * kView, 0.0f, 1.0f};
+    s.rs = {}, s.rs.flags = abi::kPipeRsClipHalfZ | front_ccw;
+    if (!b.fill) s.ds.back = s.ds.front; // points and lines have no back
+    s.vb[0] = {{}, kVertexFloats * 4, 0};
+    s.nattrib = 0;
+    s.attrib[s.nattrib++] = {0, 0, PipeFmt::kR32G32B32A32Float, 0};
+    s.attrib[s.nattrib++] = {3, 0, PipeFmt::kR32G32B32A32Float, 4 * 4u};
+    s.attrib[s.nattrib++] = {4, 0, PipeFmt::kR32G32B32Float, 8 * 4u};
+    s.attrib[s.nattrib++] = {5, 0, PipeFmt::kR32Float, 11 * 4u};
+    for (uint32_t u = 0; u < kUnits; ++u) s.attrib[s.nattrib++] = {static_cast<uint8_t>(8 + u), 0, PipeFmt::kR32G32B32A32Float, (12 + 4 * u) * 4u};
+}
+
 // Rasterizes the triangles with perspective-correct colours as the software pipe does, so that only the work of the
 // shared layer can make a difference
 inline bool card_draw(fb::FbDev*, const P::State& st, const fb::tnl::Batch& b) {
@@ -236,43 +280,18 @@ inline bool card_draw(fb::FbDev*, const P::State& st, const fb::tnl::Batch& b) {
             cache.clear();
             return card_draw(nullptr, st, b);
         }
-        std::string vs = "#version 120\nattribute vec4 a_pos, a_col";
-        for (uint32_t u = 0; u < kUnits; ++u) vs += ", a_tc" + std::to_string(u);
-        vs += "; attribute vec3 a_sec; attribute float a_fog;\nvoid main() {\n gl_Position = a_pos;\n"
-              " gl_FrontColor = a_col; gl_FrontSecondaryColor = vec4(a_sec, 0.0); gl_FogFragCoord = a_fog;";
-        for (uint32_t u = 0; u < kUnits; ++u) vs += " gl_TexCoord[" + std::to_string(u) + "] = a_tc" + std::to_string(u) + ";";
-        e.first = build(vs + "\n}\n", fs);
+        e.first = build(vertex_glsl(), fs);
         e.second = {gpusrv::g_sw_backend.shader_create(e.first->p.vs), gpusrv::g_sw_backend.shader_create(e.first->p.fs)};
     }
-    constexpr uint32_t kF = 12 + 4 * kUnits;
-    constexpr float kView = 4096.0f;
-    std::vector<float> data(size_t{b.verts} * kF);
-    for (uint32_t i = 0; i < b.verts; ++i) {
-        const fb::tnl::Vertex& v = b.vertex(i);
-        float* o = &data[size_t{i} * kF];
-        const float w = 1.0f / v.rhw;
-        o[0] = v.x / kView * w, o[1] = v.y / kView * w, o[2] = v.z * w, o[3] = w;
-        for (int c = 0; c < 4; ++c) o[4 + c] = static_cast<float>(v.argb >> (c == 3 ? 24 : 16 - 8 * c) & 255) / 255.0f;
-        for (int c = 0; c < 3; ++c) o[8 + c] = static_cast<float>(v.spec >> (16 - 8 * c) & 255) / 255.0f;
-        o[11] = static_cast<float>(v.spec >> 24) / 255.0f;
-        for (uint32_t u = 0; u < b.units && u < kUnits; ++u) memcpy(o + 12 + 4 * u, b.tex(i, u), 16);
-    }
+    std::vector<float> data;
+    pack_vertices(b, data);
     auto s = std::make_unique<P::State>(st);
     const auto base = reinterpret_cast<uintptr_t>(g_mem);
-    s->ff = nullptr, s->edge = {}, s->ib = {};
+    pass_state(*s, b);
     s->color[0] = tight(st.color[0]), s->zs = tight(st.zs);
     s->color[0].mem.vram += base, s->zs.mem.vram += base;
-    s->vp = {-kView, -kView, 2 * kView, 2 * kView, 0.0f, 1.0f};
-    s->rs = {}, s->rs.flags = abi::kPipeRsClipHalfZ | (st.rs.flags & abi::kPipeRsFrontCcw);
-    if (!b.fill) s->ds.back = s->ds.front; // points and lines have no back
     s->vs = static_cast<P::Shader*>(e.second[0]), s->fs = static_cast<P::Shader*>(e.second[1]), s->vs_ir = &e.first->p.vs, s->fs_ir = &e.first->p.fs;
-    s->vb[0] = {{reinterpret_cast<uintptr_t>(data.data()), data.size() * 4}, kF * 4, 0};
-    s->nattrib = 0;
-    s->attrib[s->nattrib++] = {0, 0, PipeFmt::kR32G32B32A32Float, 0};
-    s->attrib[s->nattrib++] = {3, 0, PipeFmt::kR32G32B32A32Float, 4 * 4u};
-    s->attrib[s->nattrib++] = {4, 0, PipeFmt::kR32G32B32Float, 8 * 4u};
-    s->attrib[s->nattrib++] = {5, 0, PipeFmt::kR32Float, 11 * 4u};
-    for (uint32_t u = 0; u < kUnits; ++u) s->attrib[s->nattrib++] = {static_cast<uint8_t>(8 + u), 0, PipeFmt::kR32G32B32A32Float, (12 + 4 * u) * 4u};
+    s->vb[0].mem = {reinterpret_cast<uintptr_t>(data.data()), data.size() * 4};
     for (uint32_t u = 0; u < kUnits; ++u) {
         if (e.first->unit[u] < 0) continue;
         P::TexBinding& t = s->tex[1][e.first->unit[u]];
