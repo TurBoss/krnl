@@ -7,6 +7,8 @@
 #include "abi/platform.h"
 #include "abi/sony_rsx.h"
 #include "common/pci_client.h"
+#include "core/util/range_heap.h"
+#include "core/vec.h"
 #include "drivers/fb_drv.h"
 
 namespace fb::rsx {
@@ -60,6 +62,15 @@ struct RsxDev {
     uint64_t resets = 0;
     volatile uint8_t* regs[kRegsCount]{};
     uint32_t intr_en[kRegsCount]{};
+
+    // System memory for BOs: the XDR pool after the ring, at offsets from sys_base (the end of local memory) on
+    struct SysBo {
+        uint64_t off, size;
+    };
+    uint8_t* xdr = nullptr;
+    uint64_t xdr_size = 0, sys_base = 0;
+    gpu::RangeHeap sys_heap;
+    gpu::Vec<SysBo> sys_bos;
 };
 
 inline RsxDev* dev_of(FbDev* self) { return reinterpret_cast<RsxDev*>(self); }

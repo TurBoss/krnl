@@ -1,5 +1,5 @@
 // PS3 RSX channel on simulated dma_control, reports and ring memory: push words, the wrap jump to the ring's IO address,
-// fences on the reference and the M2MF notifier, copy limits, the register recovery
+// fences on the reference and the M2MF notifier, copy limits, the register recovery, system memory in the XDR pool
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -30,10 +30,11 @@ void expect(const char* what, uint64_t got, uint64_t want) {
 
 struct Sim {
     std::vector<uint8_t> dma = std::vector<uint8_t>(4096), rep = std::vector<uint8_t>(0x2000);
-    std::vector<uint32_t> ring = std::vector<uint32_t>(kRingBytes / 4);
+    std::vector<uint32_t> ring = std::vector<uint32_t>((1u << 20) / 4); // the XDR pool: ring, then system memory
     RsxDev d;
     Sim() {
         d.dma_control = dma.data(), d.reports = rep.data(), d.ring_cpu = ring.data();
+        d.xdr = reinterpret_cast<uint8_t*>(ring.data()), d.xdr_size = ring.size() * 4, d.vram_size = 64u << 20;
         d.ring_gpu = abi::kRsxIoBase, d.ring_dw = kRingBytes / 4;
         d.base.vram_bytes = 64u << 20;
         d.put = d.cur = nv04::kPushSkips;
@@ -151,6 +152,47 @@ void test_regs() {
     expect("live channel keeps CACHE1", rd_be32(fifo.data(), kPfifoCache1Get), 0x40);
 }
 
+void test_sys() {
+    Sim s;
+    expect("sys init", sys_init(s.d), 1);
+    expect("sys base past local memory", s.d.sys_base, 64u << 20);
+    s.d.base.sys_limit = 1u << 20;
+    uint64_t a = 0, b = 0;
+    uint8_t* ca = nullptr;
+    uint8_t* cb = nullptr;
+    s.d.xdr[kRingBytes] = 0x5a;
+    expect("take", sys_take(s.d, 5000, a, ca), 1);
+    expect("after the ring", a, s.d.sys_base + kRingBytes);
+    expect("cpu mapping", static_cast<uint64_t>(ca - s.d.xdr), kRingBytes);
+    expect("zeroed", ca[0], 0);
+    expect("whole pages counted", s.d.base.sys_used, 8192);
+    expect("second take", sys_take(s.d, 4096, b, cb), 1);
+    expect("adjacent", b, a + 8192);
+    expect("cpu lookup", static_cast<uint64_t>(sys_cpu(s.d, b + 16, 64) - s.d.xdr), kRingBytes + 8192 + 16);
+    expect("no cpu for the ring", sys_cpu(s.d, s.d.sys_base, 64) == nullptr, 1);
+    sys_give(s.d, a);
+    expect("given back", s.d.base.sys_used, 4096);
+    uint64_t c = 0;
+    uint8_t* cc = nullptr;
+    expect("reuse", sys_take(s.d, 8192, c, cc) && c == a, 1);
+    s.d.base.sys_limit = s.d.base.sys_used;
+    expect("limit", sys_take(s.d, 4096, c, cc), 0);
+
+    // local to system memory: the M2MF writes through the XDR DMA object at the IO address
+    s.d.base.sys_limit = 1u << 20;
+    const uint32_t start = s.d.cur;
+    expect("copy to system memory", m2mf_copy(s.d, fb::Area{b, 256, 0, 0}, fb::Area{0, 256, 0, 0}, 64, 16, 4), 1);
+    bool dma_ok = false, off_ok = false;
+    for (uint32_t i = start; i < s.d.cur; ++i) {
+        if (s.word(i) == nv04::push_hdr(kSubcXfer, kM2mfDmaNotify, 3)) dma_ok = s.word(i + 2) == kHandleDmaVram && s.word(i + 3) == kHandleDmaXdr;
+        if (s.word(i) == nv04::push_hdr(kSubcXfer, kM2mfOffsetIn, 8)) off_ok = s.word(i + 1) == 0 && s.word(i + 2) == abi::kRsxIoBase + kRingBytes + 8192;
+    }
+    expect("DMA objects in local, out system", dma_ok, 1);
+    expect("output at the IO address", off_ok, 1);
+    expect("copy into the ring refused", m2mf_copy(s.d, fb::Area{s.d.sys_base, 256, 0, 0}, fb::Area{0, 256, 0, 0}, 64, 1, 4), 0);
+    expect("copy past the pool refused", m2mf_copy(s.d, fb::Area{s.d.sys_base + s.d.xdr_size - 128, 256, 0, 0}, fb::Area{0, 256, 0, 0}, 64, 1, 4), 0);
+}
+
 } // namespace
 
 int main() {
@@ -159,6 +201,7 @@ int main() {
     test_fence();
     test_copy();
     test_regs();
+    test_sys();
     std::printf("%s: %u checks, %u failed\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

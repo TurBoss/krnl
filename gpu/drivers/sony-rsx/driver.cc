@@ -216,7 +216,7 @@ void rsx_status(FbDev* self, gpu::Vec<char>& out) {
     s(" vblanks="), u(d.vblanks), s(" graph_errors="), u(d.graph_errors);
     s(" regs="), s(d.regs[kRegsPgraph] ? "mapped" : "none");
     s(" chan="), s(!d.ring_cpu ? "none" : d.dead ? "dead" : "up"), s(" kicks="), u(d.kicks), s(" words="), u(d.words);
-    s(" copies="), u(d.copies), s(" fence="), u(d.fence_seq), s(" lockups="), u(d.lockups), s(" resets="), u(d.resets);
+    s(" sys_kib="), u(d.base.sys_used >> 10), s(" copies="), u(d.copies), s(" fence="), u(d.fence_seq), s(" lockups="), u(d.lockups), s(" resets="), u(d.resets);
 }
 
 // Broadcast modes are always driven at their native resolution (ps3rsx_kms.c atomic_enable)
@@ -307,13 +307,18 @@ void rsx_wait_idle(FbDev* self) {
 bool rsx_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) {
     return m2mf_copy(*dev_of(self), dst, src, w, h, bytes);
 }
+bool rsx_sys_take(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) { return sys_take(*dev_of(self), bytes, off, cpu); }
+void rsx_sys_give(FbDev* self, uint64_t off) { sys_give(*dev_of(self), off); }
+uint8_t* rsx_sys_cpu(const FbDev* self, uint64_t off, uint64_t bytes) {
+    return sys_cpu(*reinterpret_cast<const RsxDev*>(self), off, bytes);
+}
 
 } // namespace
 
 FbDev* probe(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     if (dev.kind != abi::kPlatformSonyRsx || !dev.mmio_va || dev.mmio_size <= kCursorReserve) return nullptr;
     RsxDev& d = g_rsx;
-    d = RsxDev{};
+    if (d.ring) return nullptr; // one RSX
     d.ring = &ring;
     bool found = false;
     usr::for_each_platform_dev(ring, [&](uint32_t idx, const abi::PlatformDevInfo& o) {
@@ -381,6 +386,7 @@ FbDev* probe(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
         b.hw_fence = rsx_fence, b.hw_fence_passed = rsx_fence_passed;
         b.hw_flush = rsx_flush, b.hw_wait_idle = rsx_wait_idle;
         b.hw_copy_area = rsx_copy_area;
+        if (sys_init(d)) b.hw_sys_take = rsx_sys_take, b.hw_sys_give = rsx_sys_give, b.hw_sys_cpu = rsx_sys_cpu;
     } else {
         usr::KlogLine(ring).s("sony-rsx: no channel, display only");
     }

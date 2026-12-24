@@ -139,7 +139,8 @@ inline bool chan_init(RsxDev& d) {
     d.dma_control = map_region(d, kRegionDmaControl, 4096);
     d.reports = map_region(d, kRegionReports, kNotifyBase + kNotifyCount * kNotifyStride);
     if (!xdr || !d.dma_control || !d.reports || abi::kRsxIoBase + kRingBytes > kFifoAddrLimit) return false;
-    d.ring_cpu = reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(xdr));
+    d.xdr = const_cast<uint8_t*>(xdr), d.xdr_size = xdr_size;
+    d.ring_cpu = reinterpret_cast<uint32_t*>(d.xdr);
     d.ring_gpu = abi::kRsxIoBase;
     d.ring_dw = kRingBytes / 4;
     for (uint32_t i = 0; i < d.ring_dw; ++i) d.ring_cpu[i] = 0;
@@ -209,19 +210,39 @@ inline uint32_t fence_emit(RsxDev& d) {
     return seq;
 }
 
-// Linear copies in local memory; the M2MF order within and between lines is undocumented: no overlap
+// Where a copy side lives for the RSX: its DMA object and the offset in it, and its bounds
+struct XferSide {
+    uint32_t dma;
+    uint64_t start, end; // the side's first byte and end, in card offsets
+    uint32_t base;       // card offset to DMA offset: added
+};
+
+// Local memory below vram_usable, or the system memory range (XDR after the ring) through the IO mapping
+inline bool xfer_side(const RsxDev& d, uint64_t start, uint64_t end, XferSide& out) {
+    if (end <= vram_usable(&d)) return out = {kHandleDmaVram, start, end, 0}, true;
+    const uint64_t sys_lo = d.sys_base + kRingBytes, sys_hi = d.sys_base + d.xdr_size;
+    if (!d.xdr || start < sys_lo || end > sys_hi) return false;
+    out = {kHandleDmaXdr, start, end, static_cast<uint32_t>(d.ring_gpu - d.sys_base)};
+    return true;
+}
+
+// Linear copies in local and system memory; the M2MF order within and between lines is undocumented: no overlap
 inline bool m2mf_copy(RsxDev& d, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) {
     if (d.dead || !w || !h || !d.ring_cpu || dst.pitch > kM2mfMaxPitch || src.pitch > kM2mfMaxPitch) return false;
     const uint64_t line = uint64_t{w} * bytes;
     const uint64_t s0 = src.off + uint64_t{src.y} * src.pitch + uint64_t{src.x} * bytes;
     const uint64_t d0 = dst.off + uint64_t{dst.y} * dst.pitch + uint64_t{dst.x} * bytes;
     const uint64_t s_end = s0 + uint64_t{h - 1} * src.pitch + line, d_end = d0 + uint64_t{h - 1} * dst.pitch + line;
-    if (line > dst.pitch || line > src.pitch || s_end > vram_usable(&d) || d_end > vram_usable(&d)) return false;
+    XferSide in{}, out{};
+    if (line > dst.pitch || line > src.pitch || !xfer_side(d, s0, s_end, in) || !xfer_side(d, d0, d_end, out)) return false;
     if (d0 < s_end && s0 < d_end) return false;
-    m2mf_bind(d, (d.fence_seq + 1) % kNotifyCount);
+    nv04::push1(&d, kSubcXfer, nv04::kMthdObject, kHandleM2mf);
+    const uint32_t dma[3] = {kNotifyHandle + (d.fence_seq + 1) % kNotifyCount, in.dma, out.dma};
+    nv04::push(&d, kSubcXfer, kM2mfDmaNotify, dma, 3);
     for (uint32_t y = 0; y < h;) {
         const uint32_t n = h - y < kM2mfMaxLines ? h - y : kM2mfMaxLines;
-        const uint32_t v[8] = {static_cast<uint32_t>(s0 + uint64_t{y} * src.pitch), static_cast<uint32_t>(d0 + uint64_t{y} * dst.pitch),
+        const uint32_t v[8] = {static_cast<uint32_t>(s0 + uint64_t{y} * src.pitch + in.base),
+                               static_cast<uint32_t>(d0 + uint64_t{y} * dst.pitch + out.base),
                                src.pitch, dst.pitch, static_cast<uint32_t>(line), n, 1u << 8 | 1u, 0};
         nv04::push(&d, kSubcXfer, kM2mfOffsetIn, v, 8);
         y += n;
@@ -229,6 +250,44 @@ inline bool m2mf_copy(RsxDev& d, const Area& dst, const Area& src, uint32_t w, u
     nv04::push_kick(&d);
     ++d.copies;
     return !d.dead;
+}
+
+// System memory for BOs in the XDR pool after the ring: zero copy, the RSX reads it coherently through the IO mapping
+inline bool sys_init(RsxDev& d) {
+    if (!d.xdr || d.xdr_size <= kRingBytes) return false;
+    d.sys_base = (d.vram_size + 0xFFFFF) & ~uint64_t{0xFFFFF};
+    if (!d.sys_heap.init(d.sys_base + kRingBytes, d.xdr_size - kRingBytes)) return false;
+    d.base.sys_reach = d.xdr_size - kRingBytes;
+    return true;
+}
+
+inline bool sys_take(RsxDev& d, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
+    const uint64_t size = (bytes + 4095) & ~uint64_t{4095};
+    if (!size || d.base.sys_used + size > d.base.sys_limit) return false;
+    const uint64_t at = d.sys_heap.alloc(size, 4096);
+    if (!at) return false;
+    if (!d.sys_bos.push({at, size})) return d.sys_heap.release(at, size), false;
+    cpu = d.xdr + (at - d.sys_base);
+    for (uint64_t i = 0; i < size; ++i) cpu[i] = 0;
+    d.base.sys_used += size;
+    off = at;
+    return true;
+}
+
+inline void sys_give(RsxDev& d, uint64_t off) {
+    for (size_t i = 0; i < d.sys_bos.size(); ++i) {
+        if (d.sys_bos[i].off != off) continue;
+        d.sys_heap.release(off, d.sys_bos[i].size);
+        d.base.sys_used -= d.sys_bos[i].size;
+        d.sys_bos[i] = d.sys_bos[d.sys_bos.size() - 1];
+        d.sys_bos.pop();
+        return;
+    }
+}
+
+inline uint8_t* sys_cpu(const RsxDev& d, uint64_t off, uint64_t bytes) {
+    const uint64_t lo = d.sys_base + kRingBytes, hi = d.sys_base + d.xdr_size;
+    return d.xdr && off >= lo && off <= hi && bytes <= hi - off ? d.xdr + (off - d.sys_base) : nullptr;
 }
 
 } // namespace fb::rsx
