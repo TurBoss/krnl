@@ -3124,6 +3124,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_r300_r300_3d.o \
 	$(USER_DIR)/fb_r300_r300_us.o \
 	$(USER_DIR)/fb_r300_r300_pvs.o \
+	$(USER_DIR)/fb_r300_r300_fs.o \
+	$(USER_DIR)/fb_r300_r300_draw.o \
 	$(USER_DIR)/fb_juniper.o \
 	$(USER_DIR)/fb_r600.o \
 	$(USER_DIR)/fb_r600_r600_display.o \

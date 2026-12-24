@@ -20,9 +20,17 @@ enum Part : uint8_t { kRgbPart, kAlphaPart };
 
 int16_t code(const Arg& a) { return static_cast<int16_t>(a.kind == kConst ? 0x100 | a.index : a.index); }
 bool reg(const Arg& a) { return a.kind == kTemp || a.kind == kConst; }
-// The table an input reads: on the R300 alpha components come from ALPHA_ADDR, the others from RGB_ADDR; on the R500
-// each unit reads its own table
-Part part_of(const Arg& a, Part own, bool r500) { return r500 ? own : a.swz == kAaa ? kAlphaPart : kRgbPart; }
+// The tables an input reads, bit 0 RGB_ADDR, bit 1 ALPHA_ADDR: alpha components come from ALPHA_ADDR, red, green and
+// blue from RGB_ADDR, in both units and on both generations (r5xx 8.4.3.1, r3xx US_ALU_RGB_INST, US_ALU_ALPHA_INST)
+uint8_t parts_of(const Arg& a, Part own) {
+    if (a.swz != kSwzAny) return a.swz == kAaa ? 2u : 1u;
+    uint8_t m = 0;
+    for (uint32_t i = 0; i < (own == kRgbPart ? 3u : 1u); ++i) {
+        const uint32_t c = a.sel >> 3 * i & 7u;
+        m |= c < 3 ? 1u : c == 3 ? 2u : 0u;
+    }
+    return m;
+}
 
 bool place(Slots& s, Part p, int16_t c, int fixed, uint8_t& slot) {
     if (fixed >= 0) {
@@ -36,9 +44,18 @@ bool place(Slots& s, Part p, int16_t c, int fixed, uint8_t& slot) {
         if (s.part[p][i] == -1) return s.part[p][i] = c, slot = i, true;
     return false;
 }
+// A register in the tables of parts (bit 0 RGB, bit 1 alpha), in one slot of both if it takes both
+bool place_parts(Slots& s, uint8_t parts, int16_t c, uint8_t& slot) {
+    if (parts != 3u) return place(s, parts == 2u ? kAlphaPart : kRgbPart, c, -1, slot);
+    auto fits = [&](uint8_t i) { return (s.part[0][i] == -1 || s.part[0][i] == c) && (s.part[1][i] == -1 || s.part[1][i] == c); };
+    for (int pass = 0; pass < 2; ++pass) // a slot that has it already first
+        for (uint8_t i = 0; i < 3; ++i)
+            if (fits(i) && (pass || s.part[0][i] == c || s.part[1][i] == c)) return s.part[0][i] = s.part[1][i] = c, slot = i, true;
+    return false;
+}
 
 // Slots of the inputs a, b, c of a half; own: the table of its presubtract
-bool place_half(Slots& s, const Half& h, Part own, bool r500, uint8_t* slot) {
+bool place_half(Slots& s, const Half& h, Part own, uint8_t* slot) {
     if (!h.used()) return true;
     if (h.pre != kNoPre) {
         uint8_t dummy;
@@ -47,13 +64,13 @@ bool place_half(Slots& s, const Half& h, Part own, bool r500, uint8_t* slot) {
     }
     const Arg* in[3] = {&h.a, &h.b, &h.c};
     for (int i = 0; i < 3; ++i)
-        if (reg(*in[i]) && !place(s, part_of(*in[i], own, r500), code(*in[i]), -1, slot[i])) return false;
+        if (reg(*in[i]) && !place_parts(s, parts_of(*in[i], own), code(*in[i]), slot[i])) return false;
     return true;
 }
 
-bool allocate(const Alu& a, bool r500, Slots& s, uint8_t* rgb_slot, uint8_t* alpha_slot) {
+bool allocate(const Alu& a, Slots& s, uint8_t* rgb_slot, uint8_t* alpha_slot) {
     s = Slots{};
-    return place_half(s, a.rgb, kRgbPart, r500, rgb_slot) && place_half(s, a.alpha, kAlphaPart, r500, alpha_slot);
+    return place_half(s, a.rgb, kRgbPart, rgb_slot) && place_half(s, a.alpha, kAlphaPart, alpha_slot);
 }
 
 bool reads(const Half& h, uint8_t t) {
@@ -189,7 +206,7 @@ struct Unit {
 };
 
 // Pairs the halves into instructions; those whose sources do not fit the slots go one after the other
-void pair(Program& p, const HalfList& rgb, const HalfList& alpha, uint32_t alpha_start, bool r500) {
+void pair(Program& p, const HalfList& rgb, const HalfList& alpha, uint32_t alpha_start) {
     const uint32_t n = rgb.n > alpha_start + alpha.n ? rgb.n : alpha_start + alpha.n;
     for (uint32_t i = 0; i < n; ++i) {
         Alu a;
@@ -197,7 +214,7 @@ void pair(Program& p, const HalfList& rgb, const HalfList& alpha, uint32_t alpha
         if (i >= alpha_start && i - alpha_start < alpha.n) a.alpha = alpha.op[i - alpha_start];
         Slots s;
         uint8_t rs[3], as[3];
-        if (allocate(a, r500, s, rs, as) || !a.rgb.used() || !a.alpha.used()) {
+        if (allocate(a, s, rs, as) || !a.rgb.used() || !a.alpha.used()) {
             p.ok &= p.alu.push(a);
             continue;
         }
@@ -234,7 +251,7 @@ void fixed_program(const FixedIn& in, Program& p) {
         } else {
             unit.half(true, result, alpha);
         }
-        pair(p, rgb, alpha, start, in.r500);
+        pair(p, rgb, alpha, start);
         prev = result, result = result == kResult0 ? kResult0 + 1 : kResult0;
     }
     // secondary colour and fog, then the output
@@ -258,7 +275,7 @@ void fixed_program(const FixedIn& in, Program& p) {
     Half a = mad(temp(prev, kAaa), inl(kOne), inl(kZero), 0xff);
     a.out = true, a.clamp = true;
     alpha.add(a);
-    pair(p, rgb, alpha, rgb.n - 1u, in.r500);
+    pair(p, rgb, alpha, rgb.n - 1u);
     p.temps = kScratch0 + kScratches;
 }
 
@@ -273,7 +290,7 @@ uint32_t r300_rgb_sel(const Arg& a, uint8_t slot) {
     case kOne: return 21u;
     case kHalf: return 22u;
     case kNone: return 20u;
-    default: return a.swz == kAaa ? 12u + slot : slot * 4u + a.swz;
+    default: return a.swz == kAaa ? 12u + slot : a.swz == kGbr ? 23u + slot : a.swz == kBrg ? 26u + slot : slot * 4u + a.swz;
     }
 }
 uint32_t r300_alpha_sel(const Arg& a, uint8_t slot) {
@@ -288,8 +305,9 @@ uint32_t r300_alpha_sel(const Arg& a, uint8_t slot) {
     }
 }
 uint32_t addr6(int16_t c) { return c < 0 ? 0u : c & 0x100 ? 32u + (c & 0xff) : static_cast<uint32_t>(c); }
-constexpr uint8_t kR300RgbOp[] = {0, 1, 2, 4, 5, 7, 8, 9, 0, 10, 10, 10, 10};
-constexpr uint8_t kR300AlphaOp[] = {0, 0, 0, 2, 3, 5, 6, 7, 1, 8, 9, 10, 11};
+constexpr uint8_t kR300RgbOp[] = {0, 1, 2, 4, 5, 7, 8, 9, 0, 10, 10, 10, 10, 10, 10, 11, 12};
+constexpr uint8_t kR300AlphaOp[] = {0, 0, 0, 2, 3, 5, 6, 7, 1, 8, 9, 10, 11, 12, 13, 14, 15};
+bool r300_op(const Half& h) { return !h.used() || (h.op <= kRsq && h.a.swz != kSwzAny && h.b.swz != kSwzAny && h.c.swz != kSwzAny); }
 
 uint32_t inst(const Half& h, uint32_t op, uint32_t (*sel)(const Arg&, uint8_t), const uint8_t* slot) {
     return sel(h.a, slot[0]) | uint32_t{h.a.mod} << 5 | sel(h.b, slot[1]) << 7 | uint32_t{h.b.mod} << 12 | sel(h.c, slot[2]) << 14 |
@@ -304,21 +322,44 @@ bool encode_r300(const Program& p, R300Code& o) {
     o.ntex = static_cast<uint32_t>(p.tex.size()), o.nalu = static_cast<uint32_t>(p.alu.size());
     for (uint32_t i = 0; i < o.ntex; ++i) {
         const Tex& t = p.tex[i];
+        if (t.unscaled) return false;
         o.tex[i] = t.src | uint32_t{t.dst} << 6 | uint32_t{t.unit} << 11 | uint32_t{t.op} << 15;
     }
     for (uint32_t i = 0; i < o.nalu; ++i) {
         const Alu& a = p.alu[i];
         Slots s;
         uint8_t rs[3] = {}, as[3] = {};
-        if (!allocate(a, false, s, rs, as)) return false;
+        if (!allocate(a, s, rs, as) || !r300_op(a.rgb) || !r300_op(a.alpha)) return false;
         const uint32_t addr = addr6(s.part[0][0]) | addr6(s.part[0][1]) << 6 | addr6(s.part[0][2]) << 12;
         const uint32_t aaddr = addr6(s.part[1][0]) | addr6(s.part[1][1]) << 6 | addr6(s.part[1][2]) << 12;
         const Half &r = a.rgb, &al = a.alpha;
-        o.rgb_addr[i] = addr | (r.dst != 0xff ? uint32_t{r.dst} << 18 | 7u << 23 : 0u) | (r.out ? 7u << 26 : 0u);
-        o.alpha_addr[i] = aaddr | (al.dst != 0xff ? uint32_t{al.dst} << 18 | 1u << 23 : 0u) | (al.out ? 1u << 24 : 0u);
+        o.rgb_addr[i] = addr | (r.dst != 0xff ? uint32_t{r.dst} << 18 | uint32_t{r.wmask} << 23 : 0u) |
+                        (r.out ? uint32_t{r.omask} << 26 | uint32_t{r.target} << 29 : 0u);
+        o.alpha_addr[i] = aaddr | (al.dst != 0xff ? uint32_t{al.dst} << 18 | 1u << 23 : 0u) |
+                          (al.out ? 1u << 24 | uint32_t{al.target} << 25 : 0u) | (al.wout ? 1u << 27 : 0u);
         o.rgb_inst[i] = inst(r, kR300RgbOp[r.op], r300_rgb_sel, rs) | (needs_nop(a, i + 1u < o.nalu ? &p.alu[i + 1u] : nullptr) ? 1u << 31 : 0u);
         o.alpha_inst[i] = inst(al, kR300AlphaOp[al.op], r300_alpha_sel, as);
     }
+    // indirection levels end at level 3
+    const Node whole{static_cast<uint16_t>(o.ntex), static_cast<uint16_t>(o.nalu)};
+    const uint32_t nodes = p.nodes.size() ? static_cast<uint32_t>(p.nodes.size()) : 1u;
+    if (nodes > 4) return false;
+    o.addr[0] = o.addr[1] = o.addr[2] = o.addr[3] = 0;
+    uint32_t tex = 0, alu = 0;
+    for (uint32_t n = 0; n < nodes; ++n) {
+        const Node& e = p.nodes.size() ? p.nodes[n] : whole;
+        if (e.alu_end <= alu || e.tex_end < tex || e.alu_end > o.nalu || e.tex_end > o.ntex || (n && e.tex_end == tex)) return false;
+        bool rgba = false, w = false;
+        for (uint32_t i = alu; i < e.alu_end; ++i) rgba |= p.alu[i].rgb.out || p.alu[i].alpha.out, w |= p.alu[i].alpha.wout;
+        const uint32_t ntex = e.tex_end - tex;
+        o.addr[4 - nodes + n] = alu | (e.alu_end - alu - 1u) << 6 | (ntex ? tex | (ntex - 1u) << 5 : 0u) << 12 | (rgba ? 1u << 22 : 0u) |
+                                (w ? 1u << 23 : 0u);
+        tex = e.tex_end, alu = e.alu_end;
+    }
+    if (tex != o.ntex || alu != o.nalu) return false;
+    const bool first_tex = (p.nodes.size() ? p.nodes[0].tex_end : o.ntex) != 0;
+    o.config = (nodes - 1u) | (first_tex ? 1u << 3 : 0u);
+    o.offset = (o.nalu - 1u) << 6 | (o.ntex ? o.ntex - 1u : 0u) << 18;
     return true;
 }
 
@@ -329,6 +370,7 @@ namespace {
 // SEL (src0 to 2, 3: srcp) and three swizzles of an RGB input
 uint32_t r500_rgb_in(const Arg& a, uint8_t slot, uint32_t& sel) {
     sel = a.kind == kSrcp ? 3u : reg(a) ? slot : 0u;
+    if (a.swz == kSwzAny) return a.sel & 0x1ffu;
     uint32_t c[3];
     switch (a.kind) {
     case kZero: case kNone: c[0] = c[1] = c[2] = 4; break;
@@ -336,12 +378,15 @@ uint32_t r500_rgb_in(const Arg& a, uint8_t slot, uint32_t& sel) {
     case kOne: c[0] = c[1] = c[2] = 6; break;
     default:
         if (a.swz == kRgb) c[0] = 0, c[1] = 1, c[2] = 2;
+        else if (a.swz == kGbr) c[0] = 1, c[1] = 2, c[2] = 0;
+        else if (a.swz == kBrg) c[0] = 2, c[1] = 0, c[2] = 1;
         else c[0] = c[1] = c[2] = a.swz == kAaa ? 3u : a.swz - 1u;
     }
     return c[0] | c[1] << 3 | c[2] << 6;
 }
 uint32_t r500_alpha_in(const Arg& a, uint8_t slot, uint32_t& sel) {
     sel = a.kind == kSrcp ? 3u : reg(a) ? slot : 0u;
+    if (a.swz == kSwzAny) return a.sel & 7u;
     switch (a.kind) {
     case kZero: case kNone: return 4;
     case kHalf: return 5;
@@ -360,46 +405,79 @@ uint32_t addr8(const Slots& s, int part) {
 
 } // namespace
 
+// R500: the texture then the ALU instructions of each node; reads of texture results wait for the semaphore
 bool encode_r500(const Program& p, gpu::Vec<uint32_t>& out) {
     out.clear();
     if (!fits(p, kR500Limits) || p.alu.size() == 0) return false;
     const uint32_t ntex = static_cast<uint32_t>(p.tex.size()), nalu = static_cast<uint32_t>(p.alu.size());
     bool ok = true;
-    for (uint32_t i = 0; i < ntex; ++i) {
-        const Tex& t = p.tex[i];
-        const bool last = i + 1u == ntex;
-        const uint32_t cmn = 3u | 7u << 11 | 1u << 14; // TEX, all components; the last acquires the semaphore
-        const uint32_t ti = uint32_t{t.unit} << 16 | uint32_t{t.op} << 22 | (last ? 1u << 25 : 0u);
+    gpu::Vec<uint8_t> pending; // temporaries a texture instruction writes before the next wait
+    ok &= pending.resize(128);
+    if (!ok) return false;
+    bool any_pending = false;
+    auto clear = [&]() {
+        for (uint32_t k = 0; k < 128; ++k) pending[k] = 0;
+        any_pending = false;
+    };
+    clear();
+    // The last lookup of a run, or one whose result the next lookup reads, takes the semaphore and so waits for it as
+    // well; a later instruction that reads a result waits for it (r5xx 8.4.5, TEX_SEM_ACQUIRE and TEX_SEM_WAIT)
+    auto tex = [&](const Tex& t, const Tex* next) {
+        bool wait = any_pending && pending[t.src];
+        if (wait) clear();
+        pending[t.dst] = 1, any_pending = true;
+        const bool acquire = !next || pending[next->src];
+        wait |= acquire;
+        const uint32_t cmn = 3u | (wait ? 1u << 2 : 0u) | 7u << 11 | 1u << 14; // TEX, all components
+        const uint32_t ti = uint32_t{t.unit} << 16 | uint32_t{t.op} << 22 | (acquire ? 1u << 25 : 0u) | (t.unscaled ? 1u << 27 : 0u);
         const uint32_t ta = t.src | (0u << 8 | 1u << 10 | 2u << 12 | 3u << 14) | uint32_t{t.dst} << 16 | (0u << 24 | 1u << 26 | 2u << 28 | 3u << 30);
         const uint32_t w[6] = {cmn, ti, ta, 0, 0, 0};
         ok &= out.append(w, 6);
-    }
-    for (uint32_t i = 0; i < nalu; ++i) {
+    };
+    auto alu = [&](uint32_t i) {
         const Alu& a = p.alu[i];
         const bool last = i + 1u == nalu;
         Slots s;
         uint8_t rs[3] = {}, as[3] = {};
-        if (!allocate(a, true, s, rs, as)) return false;
+        if (!allocate(a, s, rs, as)) return false;
         const Half &r = a.rgb, &al = a.alpha;
-        const bool output = r.out || al.out;
-        uint32_t cmn = (output ? 1u : 0u) | ((i == 0 && ntex) || last ? 1u << 2 : 0u) | (last ? 1u << 8 : 0u) |
+        const bool output = r.out || al.out || al.wout;
+        bool wait = last && any_pending;
+        for (int t = 0; t < 2 && any_pending; ++t)
+            for (int n = 0; n < 3; ++n) wait |= s.part[t][n] >= 0 && s.part[t][n] < 0x100 && pending[s.part[t][n]];
+        if (wait) clear();
+        uint32_t cmn = (output ? 1u : 0u) | (wait ? 1u << 2 : 0u) | (last ? 1u << 8 : 0u) |
                        (needs_nop(a, last ? nullptr : &p.alu[i + 1u]) ? 1u << 9 : 0u);
-        cmn |= (r.dst != 0xff ? 7u << 11 : 0u) | (al.dst != 0xff ? 1u << 14 : 0u) | (r.out ? 7u << 15 : 0u) | (al.out ? 1u << 18 : 0u);
+        cmn |= (r.dst != 0xff ? uint32_t{r.wmask} << 11 : 0u) | (al.dst != 0xff ? 1u << 14 : 0u) | (r.out ? uint32_t{r.omask} << 15 : 0u) |
+               (al.out ? 1u << 18 : 0u);
         cmn |= (r.clamp ? 1u << 19 : 0u) | (al.clamp ? 1u << 20 : 0u);
         const uint32_t rgb_addr = addr8(s, 0) | (r.pre != kNoPre ? uint32_t{r.pre} << 30 : 0u);
         const uint32_t alpha_addr = addr8(s, 1) | (al.pre != kNoPre ? uint32_t{al.pre} << 30 : 0u);
         uint32_t sa, sb, sc, asel, bsel, csel;
         const uint32_t swa = r500_rgb_in(r.a, rs[0], sa), swb = r500_rgb_in(r.b, rs[1], sb), swc = r500_rgb_in(r.c, rs[2], sc);
-        const uint32_t rgb_inst = sa | swa << 2 | uint32_t{r.a.mod} << 11 | sb << 13 | swb << 15 | uint32_t{r.b.mod} << 24 | uint32_t{r.omod} << 26;
+        const uint32_t rgb_inst = sa | swa << 2 | uint32_t{r.a.mod} << 11 | sb << 13 | swb << 15 | uint32_t{r.b.mod} << 24 | uint32_t{r.omod} << 26 |
+                                  (r.out ? uint32_t{r.target} << 29 : 0u);
         const uint32_t aa = r500_alpha_in(al.a, as[0], asel), ab = r500_alpha_in(al.b, as[1], bsel), ac = r500_alpha_in(al.c, as[2], csel);
         const uint32_t alpha_inst = kR300AlphaOp[al.op] | (al.dst != 0xff ? uint32_t{al.dst} : 0u) << 4 | asel << 12 | aa << 14 |
-                                    uint32_t{al.a.mod} << 17 | bsel << 19 | ab << 21 | uint32_t{al.b.mod} << 24 | uint32_t{al.omod} << 26;
+                                    uint32_t{al.a.mod} << 17 | bsel << 19 | ab << 21 | uint32_t{al.b.mod} << 24 | uint32_t{al.omod} << 26 |
+                                    (al.out ? uint32_t{al.target} << 29 : 0u) | (al.wout ? 1u << 31 : 0u);
         const uint32_t rgba_inst = kR300RgbOp[r.op] | (r.dst != 0xff ? uint32_t{r.dst} : 0u) << 4 | sc << 12 | swc << 14 |
                                    uint32_t{r.c.mod} << 23 | csel << 25 | ac << 27 | uint32_t{al.c.mod} << 30;
         const uint32_t w[6] = {cmn, rgb_addr, alpha_addr, rgb_inst, alpha_inst, rgba_inst};
         ok &= out.append(w, 6);
+        return true;
+    };
+    const Node whole{static_cast<uint16_t>(ntex), static_cast<uint16_t>(nalu)};
+    const uint32_t nodes = p.nodes.size() ? static_cast<uint32_t>(p.nodes.size()) : 1u;
+    uint32_t t0 = 0, a0 = 0;
+    for (uint32_t n = 0; n < nodes; ++n) {
+        const Node& e = p.nodes.size() ? p.nodes[n] : whole;
+        if (e.tex_end < t0 || e.alu_end < a0 || e.tex_end > ntex || e.alu_end > nalu) return false;
+        for (; t0 < e.tex_end; ++t0) tex(p.tex[t0], t0 + 1u < e.tex_end ? &p.tex[t0 + 1u] : nullptr);
+        for (; a0 < e.alu_end; ++a0)
+            if (!alu(a0)) return false;
     }
-    return ok;
+    return ok && t0 == ntex && a0 == nalu;
 }
 
 uint32_t float24(float f) {

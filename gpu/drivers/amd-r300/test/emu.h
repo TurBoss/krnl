@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <numbers>
 #include <string>
 #include <vector>
 
@@ -45,14 +46,23 @@ inline uint64_t tile_at(uint64_t o, uint32_t pitch, bool macro, bool micro) {
 
 // --- fragment programs (US) on the four pixels of a quad ---
 
-constexpr int kLanes = 4;
+constexpr int kLanes = 4, kTargets = 4; // lane l at x + (l & 1), y + (l >> 1): 0 top left, 1 top right, 2 bottom left
 constexpr double kOmod[8] = {1, 2, 4, 8, 0.5, 0.25, 0.125, 1};
 
 struct UsQuad {
     Vec4 t[kLanes][128] = {};
-    Vec4 out[kLanes] = {};
-    uint32_t written = 0; // output components, bit k
-    // op 1: LD, 3: PROJ
+    Vec4 out[kLanes] = {};               // render target A
+    Vec4 mrt[kTargets - 1][kLanes] = {}; // render targets B to D
+    double depth[kLanes] = {};           // the W output
+    bool killed[kLanes] = {};
+    uint32_t written = 0; // output components, bit 4 * target + k; bit 16 the W output
+    bool round = true;    // results in the precision of the unit: fp24 on the R300/R400, fp32 on the R500
+    bool sem_rule = true; // r5xx 8.5.2: TEX_SEM_ACQUIRE only with TEX_SEM_WAIT
+    // r5xx 8.4.3.1: R500 sources take R, G, B from the RGB and A from the alpha addresses; off (for the self-test), each
+    // unit reads its own table
+    bool mixed_sources = true;
+    // op 1: LD, 3: PROJ, 4: LODBIAS (bias in w), 5: LOD (lod in w), 6: DXDY (coord holds 3 * kLanes vectors: the
+    // coordinates, d/dx, d/dy); bit 3: UNSCALED
     std::function<void(uint32_t unit, uint32_t op, const Vec4* coord, Vec4* out)> sample;
     std::function<void(const std::string&)> fail;
     void error(const char* f, uint32_t a = 0, uint32_t b = 0) {
@@ -60,23 +70,66 @@ struct UsQuad {
         snprintf(s, sizeof(s), f, a, b);
         fail(s);
     }
+    Vec4& target(uint32_t n, int l) { return n ? mrt[n - 1][l] : out[l]; }
+    void begin() { written = 0, std::fill(std::begin(killed), std::end(killed), false); }
 };
 
 inline double us_mod(double v, uint32_t m) { return m == 1 ? -v : m == 2 ? std::fabs(v) : m == 3 ? -std::fabs(v) : v; }
 inline double us_presub(uint32_t op, double s0, double s1) { return op == 0 ? 1 - 2 * s0 : op == 1 ? s1 - s0 : op == 2 ? s1 + s0 : 1 - s0; }
-inline double us_alpha_op(UsQuad& q, uint32_t op, double a, double b, double c, double dot, bool has_dot) {
+// S16E7 of the R300/R400 (r3xx US_ALU_CONST_R): 16 bits of mantissa rounded to nearest, exponent 1 to 127 with bias 63.
+// Beyond the largest value it saturates (UNVERIFIED, the documents give no overflow), below the smallest it is zero.
+inline double fp24(double v) {
+    if (v == 0 || !std::isfinite(v)) return v;
+    int e;
+    const double m = std::frexp(v, &e), r = std::ldexp(std::nearbyint(std::ldexp(m, 17)), e - 17), max = std::ldexp(2 - 0x1p-16, 64);
+    return std::fabs(r) < 0x1p-62 ? 0.0 * v : std::fabs(r) > max ? std::copysign(max, v) : r;
+}
+// Scalar operations of the alpha unit but DP, MDH and MDV (r3xx and r5xx US_ALU_ALPHA_INST)
+inline double us_alpha_op(UsQuad& q, uint32_t op, double a, double b, double c, bool r500) {
     switch (op) {
     case 0: return a * b + c;
-    case 1: return has_dot ? dot : (q.error("alpha DP without a dot product in the RGB unit"), 0.0);
     case 2: return std::min(a, b);
     case 3: return std::max(a, b);
+    case 5: return c > 0.5 ? a : b;
+    case 6: return c >= 0 ? a : b;
     case 7: return a - std::floor(a);
     case 8: return std::exp2(a);
     case 9: return std::log2(a);
     case 10: return 1 / a;
-    case 11: return 1 / std::sqrt(std::fabs(a));
-    default: return q.error("alpha operation %u", op), 0.0;
+    case 11: return 1 / std::sqrt(a); // r5xx 8.4.4: an absolute value is the input modifier's
+    case 12: if (r500) return std::sin(a * 2 * std::numbers::pi); break;
+    case 13: if (r500) return std::cos(a * 2 * std::numbers::pi); break;
+    default: break;
     }
+    return q.error("alpha operation %u", op), 0.0;
+}
+// Vector operations of the RGB unit but MDH and MDV: dot is DP3's, DP4's or D2A's result, sop the alpha unit's
+inline bool us_rgb_op(uint32_t op, const double* A, const double* B, const double* C, double dot, double sop, double* o) {
+    for (int c = 0; c < 3; ++c) {
+        switch (op) {
+        case 0: o[c] = A[c] * B[c] + C[c]; break;
+        case 1: case 2: case 3: o[c] = dot; break;
+        case 4: o[c] = std::min(A[c], B[c]); break;
+        case 5: o[c] = std::max(A[c], B[c]); break;
+        case 7: o[c] = C[c] > 0.5 ? A[c] : B[c]; break;
+        case 8: o[c] = C[c] >= 0 ? A[c] : B[c]; break;
+        case 9: o[c] = A[c] - std::floor(A[c]); break;
+        case 10: o[c] = sop; break;
+        default: return false;
+        }
+    }
+    return true;
+}
+// Inputs A, B, C (bits 0 to 2) each operation reads
+constexpr uint8_t kRgbArgs[16] = {7, 3, 3, 7, 3, 3, 0, 7, 7, 1, 0, 7, 7, 0, 0, 0};
+constexpr uint8_t kAlphaArgs[16] = {7, 0, 3, 3, 0, 7, 7, 1, 1, 1, 1, 1, 1, 1, 7, 7};
+// Render targets the program has to write completely (US_OUT_FMT not UNUSED) and the others not at all; W as US_W_FMT
+inline void us_outputs(UsQuad& q, uint32_t targets, bool w) {
+    for (uint32_t n = 0; n < kTargets; ++n) {
+        const uint32_t m = q.written >> (4 * n) & 15;
+        if (targets >> n & 1 ? m != 15 : m != 0) return q.error("the program writes components %x of render target %u", m, n);
+    }
+    if (w != ((q.written >> 16 & 1) != 0)) q.error(w ? "the program writes no depth, US_W_FMT wants it" : "the program writes depth, US_W_FMT takes none");
 }
 
 // R300 and R400 (r3xx US_TEX_INST, US_ALU_RGB_ADDR, US_ALU_ALPHA_ADDR, US_ALU_RGB_INST, US_ALU_ALPHA_INST)
@@ -85,6 +138,17 @@ struct R300Prog {
     uint32_t ntex = 0, nalu = 0;
     const uint32_t* consts = nullptr; // four S16E7 words each
     uint32_t nconst = 0;
+    // indirection levels in order (US_CONFIG, US_CODE_ADDR_0-3), indices into the arrays; none: all of them in one
+    // level without the check of RGBA_OUT and W_OUT
+    struct Level {
+        uint32_t tex, ntex, alu, nalu;
+        bool rgba_out, w_out;
+    };
+    std::vector<Level> levels = {};
+    uint32_t temps = 32;             // US_PIXSIZE + 1
+    uint32_t targets = 1;            // render targets of US_OUT_FMT, bit n
+    bool w = false;                  // US_W_FMT takes the program's depth
+    const uint8_t* loaded = nullptr; // components written of each constant, bit k; none: all of nconst
 };
 inline double float24(uint32_t w) {
     const uint32_t e = w >> 16 & 127, m = w & 0xffff;
@@ -94,137 +158,219 @@ inline double float24(uint32_t w) {
 }
 
 inline void us_r300(const R300Prog& p, UsQuad& q) {
-    for (uint32_t i = 0; i < p.ntex; ++i) {
-        const uint32_t w = p.tex[i], src = w & 31, dst = w >> 6 & 31, op = w >> 15 & 7;
-        if ((op != 1 && op != 3) || (w & 0xfffc0020u)) return q.error("TEX instruction %x", w);
-        Vec4 c[kLanes], r[kLanes];
-        for (int l = 0; l < kLanes; ++l) c[l] = q.t[l][src];
-        q.sample(w >> 11 & 15, op, c, r);
-        for (int l = 0; l < kLanes; ++l) q.t[l][dst] = r[l];
-    }
+    q.begin();
+    std::vector<R300Prog::Level> levels = p.levels;
+    const bool flags = !levels.empty();
+    if (!flags) levels.push_back({0, p.ntex, 0, p.nalu, false, false});
+    auto rnd = [&q](double v) { return q.round ? fp24(v) : v; };
     uint32_t prev_written[2] = {~0u, ~0u}; // temporaries the previous instruction wrote
     bool prev_nop = true;
-    for (uint32_t i = 0; i < p.nalu; ++i) {
-        const uint32_t ra = p.raddr[i], aa = p.aaddr[i], ri = p.rinst[i], ai = p.ainst[i];
-        for (int n = 0; n < 3; ++n)
-            for (const uint32_t a : {ra >> (6 * n) & 63, aa >> (6 * n) & 63})
-                if ((a & 32) && (a & 31) >= p.nconst) return q.error("constant %u", a & 31);
-        if ((ra >> 29) || (aa >> 25 & 3) || (aa & 1u << 27)) return q.error("output target %x %x", ra, aa);
-        bool srcp[2] = {}; // the presubtract of the RGB and of the alpha sources is read
-        for (int k = 0; k < 3; ++k) {
-            const uint32_t rs = ri >> (7 * k) & 31, as = ai >> (7 * k) & 31;
-            srcp[0] |= (rs >= 15 && rs <= 18) || (as >= 12 && as <= 14), srcp[1] |= rs == 19 || as == 15;
-            if (rs > 22) return q.error("RGB argument %u", rs);
-            if (as > 18) return q.error("alpha argument %u", as);
-        }
-        for (int t = 0; t < 2 && !prev_nop; ++t) {
-            const uint32_t ad = t ? aa : ra, op = (t ? ai : ri) >> 21 & 3;
-            for (int n = 0; srcp[t] && n < (op == 1 || op == 2 ? 2 : 1); ++n) {
-                const uint32_t a = ad >> (6 * n) & 63;
-                if (!(a & 32) && (a == prev_written[0] || a == prev_written[1])) return q.error("presubtract of t%u right after it was written, without NOP", a);
+    for (const R300Prog::Level& lv : levels) {
+        uint32_t fetched = 0; // temporaries the TEX instructions of this level wrote
+        for (uint32_t i = lv.tex; i < lv.tex + lv.ntex; ++i) {
+            const uint32_t w = p.tex[i], src = w & 31, dst = w >> 6 & 31, op = w >> 15 & 7;
+            if (op > 4 || (w & 0xfffc0020u)) return q.error("TEX instruction %x", w);
+            if (!op) continue;
+            if (src >= p.temps) return q.error("TEX reads t%u beyond US_PIXSIZE, %u temporaries", src, p.temps);
+            if (fetched >> src & 1) return q.error("TEX reads t%u, a texture result of its own indirection level", src);
+            Vec4 c[kLanes], r[kLanes];
+            for (int l = 0; l < kLanes; ++l) c[l] = q.t[l][src];
+            if (op == 2) { // TEXKILL: any component below zero
+                for (int l = 0; l < kLanes; ++l)
+                    for (const double v : c[l].v) q.killed[l] |= v < 0;
+                continue;
             }
+            if (dst >= p.temps) return q.error("TEX writes t%u beyond US_PIXSIZE, %u temporaries", dst, p.temps);
+            q.sample(w >> 11 & 15, op, c, r);
+            for (int l = 0; l < kLanes; ++l)
+                for (int k = 0; k < 4; ++k) q.t[l][dst].v[k] = rnd(r[l].v[k]);
+            fetched |= 1u << dst;
         }
-        const uint32_t rop = ri >> 23 & 15, aop = ai >> 23 & 15;
-        Vec4 rgb[kLanes];
-        double alpha[kLanes];
-        for (int l = 0; l < kLanes; ++l) {
-            auto reg = [&](uint32_t a) -> Vec4 {
-                if (!(a & 32)) return q.t[l][a & 31];
-                Vec4 v;
-                for (int k = 0; k < 4; ++k) v.v[k] = float24(p.consts[(a & 31) * 4 + k]);
-                return v;
-            };
-            Vec4 rs[3], as[3];
-            for (int n = 0; n < 3; ++n) rs[n] = reg(ra >> (6 * n) & 63), as[n] = reg(aa >> (6 * n) & 63);
-            double rsp[3];
-            for (int k = 0; k < 3; ++k) rsp[k] = us_presub(ri >> 21 & 3, rs[0].v[k], rs[1].v[k]);
-            const double asp = us_presub(ai >> 21 & 3, as[0].v[3], as[1].v[3]);
-            auto rgb_arg = [&](int k, double* o) {
-                const uint32_t s = ri >> (7 * k) & 31, m = ri >> (7 * k + 5) & 3;
+        bool rgba = false, wout = false;
+        for (uint32_t i = lv.alu; i < lv.alu + lv.nalu; ++i) {
+            const uint32_t ra = p.raddr[i], aa = p.aaddr[i], ri = p.rinst[i], ai = p.ainst[i];
+            const uint32_t rop = ri >> 23 & 15, aop = ai >> 23 & 15, rpre = ri >> 21 & 3, apre = ai >> 21 & 3;
+            if (ra >> 31) return q.error("RGB address %x", ra);
+            for (int n = 0; n < 3; ++n)
+                for (const uint32_t a : {ra >> (6 * n) & 63, aa >> (6 * n) & 63})
+                    if ((a & 32) && (a & 31) >= p.nconst) return q.error("constant %u", a & 31);
+            if (rop == 6 || rop > 10) return q.error("RGB operation %u", rop);
+            if (aop == 4 || aop > 11) return q.error("alpha operation %u", aop);
+            if (aop == 1 && (rop < 1 || rop > 3)) return q.error("alpha DP without a dot product in the RGB unit");
+            if (rop == 10 && aop < 8) return q.error("RGB SOP of alpha operation %u", aop);
+            if ((ri >> 27 & 7) == 7 || (ai >> 27 & 7) == 7) return q.error("output modifier 7, reserved, at %u", i);
+            // the slots of the RGB and of the alpha addresses the inputs read; DP4 reads the alpha unit's A and B too
+            const uint32_t rargs = kRgbArgs[rop], aargs = kAlphaArgs[aop] | (rop == 2 ? 3u : 0u);
+            uint32_t rreads = 0, areads = 0;
+            bool srcp[2] = {}; // the presubtract of the RGB and of the alpha sources is read
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t rs = ri >> (7 * k) & 31, as = ai >> (7 * k) & 31;
+                if (as > 18) return q.error("alpha argument %u", as);
+                if (rargs >> k & 1) {
+                    if (rs < 12) rreads |= 1u << (rs / 4);
+                    else if (rs < 15) areads |= 1u << (rs - 12);
+                    else if (rs < 19) srcp[0] = true;
+                    else if (rs == 19) srcp[1] = true;
+                    else if (rs >= 23) rreads |= 1u << ((rs - 23) % 3), areads |= rs >= 29 ? 1u << ((rs - 23) % 3) : 0u;
+                }
+                if (aargs >> k & 1) {
+                    if (as < 9) rreads |= 1u << (as / 3);
+                    else if (as < 12) areads |= 1u << (as - 9);
+                    else if (as < 15) srcp[0] = true;
+                    else if (as == 15) srcp[1] = true;
+                }
+            }
+            if (srcp[0]) rreads |= rpre == 1 || rpre == 2 ? 3u : 1u;
+            if (srcp[1]) areads |= apre == 1 || apre == 2 ? 3u : 1u;
+            for (int t = 0; t < 2; ++t)
+                for (int n = 0; n < 3; ++n) {
+                    if (!((t ? areads : rreads) >> n & 1)) continue;
+                    const uint32_t a = (t ? aa : ra) >> (6 * n) & 63, need = t ? 8 : 7;
+                    if ((a & 32) && p.loaded && (p.loaded[a & 31] & need) != need) return q.error("constant %u read, it was not loaded", a & 31);
+                    if (!(a & 32) && a >= p.temps) return q.error("t%u read beyond US_PIXSIZE, %u temporaries", a, p.temps);
+                }
+            for (int t = 0; t < 2 && !prev_nop; ++t) {
+                const uint32_t ad = t ? aa : ra, op = t ? apre : rpre;
+                for (int n = 0; srcp[t] && n < (op == 1 || op == 2 ? 2 : 1); ++n) {
+                    const uint32_t a = ad >> (6 * n) & 63;
+                    if (!(a & 32) && (a == prev_written[0] || a == prev_written[1])) return q.error("presubtract of t%u right after it was written, without NOP", a);
+                }
+            }
+            Vec4 rgb[kLanes];
+            double alpha[kLanes];
+            for (int l = 0; l < kLanes; ++l) {
+                auto reg = [&](uint32_t a) -> Vec4 {
+                    if (!(a & 32)) return q.t[l][a & 31];
+                    Vec4 v;
+                    for (int k = 0; k < 4; ++k) v.v[k] = float24(p.consts[(a & 31) * 4 + k]);
+                    return v;
+                };
+                Vec4 rs[3], as[3];
+                for (int n = 0; n < 3; ++n) rs[n] = reg(ra >> (6 * n) & 63), as[n] = reg(aa >> (6 * n) & 63);
+                double rsp[3];
+                for (int k = 0; k < 3; ++k) rsp[k] = us_presub(rpre, rs[0].v[k], rs[1].v[k]);
+                const double asp = us_presub(apre, as[0].v[3], as[1].v[3]);
+                auto rgb_arg = [&](int k, double* o) {
+                    static constexpr int kRot[3][3] = {{1, 2, 0}, {2, 0, 1}, {3, 2, 1}}; // gbr, brg, abg
+                    const uint32_t s = ri >> (7 * k) & 31, m = ri >> (7 * k + 5) & 3;
+                    for (int c = 0; c < 3; ++c) {
+                        double v;
+                        if (s < 12) v = s % 4 ? rs[s / 4].v[s % 4 - 1] : rs[s / 4].v[c];
+                        else if (s < 15) v = as[s - 12].v[3];
+                        else if (s == 15) v = rsp[c];
+                        else if (s < 19) v = rsp[s - 16];
+                        else if (s < 23) v = s == 19 ? asp : s == 20 ? 0 : s == 21 ? 1 : 0.5;
+                        else {
+                            const int n = static_cast<int>(s - 23) % 3, z = kRot[(s - 23) / 3][c];
+                            v = z == 3 ? as[n].v[3] : rs[n].v[z];
+                        }
+                        o[c] = us_mod(v, m);
+                    }
+                };
+                auto alpha_arg = [&](int k) {
+                    const uint32_t s = ai >> (7 * k) & 31, m = ai >> (7 * k + 5) & 3;
+                    const double v = s < 9 ? rs[s / 3].v[s % 3] : s < 12 ? as[s - 9].v[3] : s < 15 ? rsp[s - 12] : s == 15 ? asp : s == 16 ? 0 : s == 17 ? 1 : 0.5;
+                    return us_mod(v, m);
+                };
+                double A[3], B[3], C[3];
+                rgb_arg(0, A), rgb_arg(1, B), rgb_arg(2, C);
+                const double a0 = alpha_arg(0), a1 = alpha_arg(1), a2 = alpha_arg(2);
+                const double dot3 = A[0] * B[0] + A[1] * B[1] + A[2] * B[2];
+                const double dot = rop == 2 ? dot3 + a0 * a1 : rop == 3 ? A[0] * B[0] + A[1] * B[1] + C[2] : dot3;
+                const double sop = aop == 1 ? dot : us_alpha_op(q, aop, a0, a1, a2, false); // SOP takes it before OMOD (UNVERIFIED)
+                double a = sop * kOmod[ai >> 27 & 7];
+                if (ai >> 30 & 1) a = sat(a);
+                alpha[l] = rnd(a);
+                double v[3];
+                us_rgb_op(rop, A, B, C, dot, sop, v);
                 for (int c = 0; c < 3; ++c) {
-                    double v;
-                    if (s < 12) v = s % 4 ? rs[s / 4].v[s % 4 - 1] : rs[s / 4].v[c];
-                    else if (s < 15) v = as[s - 12].v[3];
-                    else if (s == 15) v = rsp[c];
-                    else if (s < 19) v = rsp[s - 16];
-                    else v = s == 19 ? asp : s == 20 ? 0 : s == 21 ? 1 : 0.5;
-                    o[c] = us_mod(v, m);
+                    v[c] *= kOmod[ri >> 27 & 7];
+                    rgb[l].v[c] = rnd(ri >> 30 & 1 ? sat(v[c]) : v[c]);
                 }
-            };
-            auto alpha_arg = [&](int k) {
-                const uint32_t s = ai >> (7 * k) & 31, m = ai >> (7 * k + 5) & 3;
-                const double v = s < 9 ? rs[s / 3].v[s % 3] : s < 12 ? as[s - 9].v[3] : s < 15 ? rsp[s - 12] : s == 15 ? asp : s == 16 ? 0 : s == 17 ? 1 : 0.5;
-                return us_mod(v, m);
-            };
-            double A[3], B[3], C[3];
-            rgb_arg(0, A), rgb_arg(1, B), rgb_arg(2, C);
-            const double a0 = alpha_arg(0), a1 = alpha_arg(1), a2 = alpha_arg(2);
-            const double dot3 = A[0] * B[0] + A[1] * B[1] + A[2] * B[2], dot = rop == 2 ? dot3 + a0 * a1 : dot3;
-            double a = us_alpha_op(q, aop, a0, a1, a2, dot, rop == 1 || rop == 2) * kOmod[ai >> 27 & 7];
-            if (ai >> 30 & 1) a = sat(a);
-            alpha[l] = a;
-            for (int c = 0; c < 3; ++c) {
-                double v;
-                switch (rop) {
-                case 0: v = A[c] * B[c] + C[c]; break;
-                case 1: case 2: v = dot; break;
-                case 4: v = std::min(A[c], B[c]); break;
-                case 5: v = std::max(A[c], B[c]); break;
-                case 9: v = A[c] - std::floor(A[c]); break;
-                case 10: v = a; break;
-                default: return q.error("RGB operation %u", rop);
+            }
+            const uint32_t rd = ra >> 18 & 31, rmask = ra >> 23 & 7, omask = ra >> 26 & 7, rt = ra >> 29 & 3, ad = aa >> 18 & 31, at = aa >> 25 & 3;
+            const bool awrite = aa >> 23 & 1, aout = aa >> 24 & 1, wo = aa >> 27 & 1;
+            if (rmask && rd >= p.temps) return q.error("t%u written beyond US_PIXSIZE, %u temporaries", rd, p.temps);
+            if (awrite && ad >= p.temps) return q.error("t%u written beyond US_PIXSIZE, %u temporaries", ad, p.temps);
+            for (int l = 0; l < kLanes; ++l) {
+                for (int c = 0; c < 3; ++c) {
+                    if (rmask >> c & 1) q.t[l][rd].v[c] = rgb[l].v[c];
+                    if (omask >> c & 1) q.target(rt, l).v[c] = rgb[l].v[c];
                 }
-                v *= kOmod[ri >> 27 & 7];
-                rgb[l].v[c] = ri >> 30 & 1 ? sat(v) : v;
+                if (awrite) q.t[l][ad].v[3] = alpha[l];
+                if (aout) q.target(at, l).v[3] = alpha[l];
+                if (wo) q.depth[l] = alpha[l];
             }
+            q.written |= omask << (4 * rt) | (aout ? 8u << (4 * at) : 0u) | (wo ? 1u << 16 : 0u);
+            rgba |= omask || aout, wout |= wo;
+            prev_written[0] = rmask ? rd : ~0u, prev_written[1] = awrite ? ad : ~0u, prev_nop = ri >> 31;
         }
-        const uint32_t rd = ra >> 18 & 31, rmask = ra >> 23 & 7, omask = ra >> 26 & 7, ad = aa >> 18 & 31;
-        for (int l = 0; l < kLanes; ++l) {
-            for (int c = 0; c < 3; ++c) {
-                if (rmask >> c & 1) q.t[l][rd].v[c] = rgb[l].v[c];
-                if (omask >> c & 1) q.out[l].v[c] = rgb[l].v[c];
-            }
-            if (aa & 1u << 23) q.t[l][ad].v[3] = alpha[l];
-            if (aa & 1u << 24) q.out[l].v[3] = alpha[l];
-        }
-        q.written |= omask | (aa & 1u << 24 ? 8u : 0u);
-        prev_written[0] = rmask ? rd : ~0u, prev_written[1] = aa & 1u << 23 ? ad : ~0u, prev_nop = ri >> 31;
+        if (flags && (lv.rgba_out != rgba || lv.w_out != wout))
+            return q.error("RGBA_OUT %u and W_OUT %u of US_CODE_ADDR are not what the level writes", lv.rgba_out, lv.w_out);
     }
-    if (q.written != 15) q.error("the program writes output components %x", q.written);
+    us_outputs(q, p.targets, p.w);
 }
 
 // R500: six words an instruction (r5xx US_CMN_INST, US_ALU_RGB_ADDR, US_ALU_ALPHA_ADDR, US_ALU_RGB_INST,
-// US_ALU_ALPHA_INST, US_ALU_RGBA_INST; US_TEX_INST, US_TEX_ADDR)
+// US_ALU_ALPHA_INST, US_ALU_RGBA_INST; US_TEX_INST, US_TEX_ADDR, US_TEX_ADDR_DXDY)
 struct R500Prog {
     const uint32_t* inst = nullptr;
     uint32_t start = 0, end = 0;
     const float* consts = nullptr;
     uint32_t nconst = 0;
+    uint32_t temps = 128;            // US_PIXSIZE + 1
+    uint32_t targets = 1;            // render targets of US_OUT_FMT, bit n
+    bool w = false;                  // US_W_FMT takes the program's depth
+    const uint8_t* loaded = nullptr; // components written of each constant, bit k; none: all of nconst
 };
+// An inline constant (r5xx 8.4.1): unsigned, exponent 6:3 with bias 7, mantissa 2:0, denormals, 0 stands for 2^-10.
+// The bit order is Mesa's (radeon_inline_literals.c:29-31, UNVERIFIED); Mesa has no denormals there.
+inline double us_inline(uint32_t v) {
+    const uint32_t e = v >> 3 & 15, m = v & 7;
+    return e ? std::ldexp(1 + m / 8.0, static_cast<int>(e) - 7) : m ? std::ldexp(m / 8.0, -6) : 0x1p-10;
+}
 
 inline void us_r500(const R500Prog& p, UsQuad& q) {
+    q.begin();
     bool pending[128] = {}, acquired = false; // texture results behind the semaphore
     uint32_t prev_written[2] = {~0u, ~0u};
     bool prev_nop = true;
+    auto rnd = [&q](double v) { return q.round ? static_cast<double>(static_cast<float>(v)) : v; };
     for (uint32_t pc = p.start;; ++pc) {
         if (pc > p.end || pc >= 512) return q.error("the program runs past its end %u", p.end);
         const uint32_t* w = &p.inst[size_t{pc} * 6];
         const uint32_t type = w[0] & 3;
         if ((w[0] & 4) && acquired) std::fill(std::begin(pending), std::end(pending), false), acquired = false;
         if (type == 2) return q.error("flow control at %u", pc);
+        if ((w[0] >> 3 & 7) || (w[0] >> 25 & 7)) return q.error("predication at %u", pc);
         if (type == 3) {
             const uint32_t op = w[1] >> 22 & 7, src = w[2] & 127, dst = w[2] >> 16 & 127;
             const uint32_t mask = (w[0] >> 11 & 7) | (w[0] >> 14 & 1) << 3;
-            if ((op != 1 && op != 3) || (w[2] & (1u << 7 | 1u << 23))) return q.error("TEX instruction %x %x", w[1], w[2]);
-            if (pending[src]) return q.error("TEX reads t%u, a texture result, without waiting for it", src);
-            Vec4 c[kLanes], r[kLanes];
-            for (int l = 0; l < kLanes; ++l)
-                for (int k = 0; k < 4; ++k) c[l].v[k] = q.t[l][src].v[w[2] >> (8 + 2 * k) & 3];
-            q.sample(w[1] >> 16 & 15, op, c, r);
-            for (int l = 0; l < kLanes; ++l)
-                for (int k = 0; k < 4; ++k)
-                    if (mask >> k & 1) q.t[l][dst].v[k] = r[l].v[w[2] >> (24 + 2 * k) & 3];
-            pending[dst] = true, acquired |= (w[1] >> 25 & 1) != 0, prev_written[0] = prev_written[1] = ~0u, prev_nop = true;
+            if (op == 7 || (w[2] & (1u << 7 | 1u << 23)) || (op == 6 && (w[3] & (1u << 7 | 1u << 23)))) return q.error("TEX instruction %x %x", w[1], w[2]);
+            if (q.sem_rule && (w[1] >> 25 & 1) && !(w[0] & 4)) return q.error("TEX_SEM_ACQUIRE without TEX_SEM_WAIT at %u", pc);
+            if (op) {
+                const uint32_t from[3] = {src, w[3] & 127, w[3] >> 16 & 127}, swz[3] = {w[2] >> 8, w[3] >> 8, w[3] >> 24};
+                for (uint32_t i = 0; i < (op == 6 ? 3u : 1u); ++i) {
+                    if (from[i] >= p.temps) return q.error("TEX reads t%u beyond US_PIXSIZE, %u temporaries", from[i], p.temps);
+                    if (pending[from[i]]) return q.error("TEX reads t%u, a texture result, without waiting for it", from[i]);
+                }
+                if (op == 2) { // KIL: the write masks select the components, the swizzles are ignored
+                    for (int l = 0; l < kLanes; ++l)
+                        for (int k = 0; k < 4; ++k) q.killed[l] |= (mask >> k & 1) && q.t[l][src].v[k] < 0;
+                } else {
+                    if (mask && dst >= p.temps) return q.error("TEX writes t%u beyond US_PIXSIZE, %u temporaries", dst, p.temps);
+                    std::vector<Vec4> c(size_t{kLanes} * (op == 6 ? 3 : 1));
+                    Vec4 r[kLanes];
+                    for (size_t i = 0; i < c.size(); ++i)
+                        for (int k = 0; k < 4; ++k) c[i].v[k] = q.t[i % kLanes][from[i / kLanes]].v[swz[i / kLanes] >> (2 * k) & 3];
+                    q.sample(w[1] >> 16 & 15, op | (w[1] >> 27 & 1) << 3, c.data(), r);
+                    for (int l = 0; l < kLanes; ++l)
+                        for (int k = 0; k < 4; ++k)
+                            if (mask >> k & 1) q.t[l][dst].v[k] = rnd(r[l].v[w[2] >> (24 + 2 * k) & 3]);
+                    if (mask) pending[dst] = true;
+                }
+            }
+            acquired |= (w[1] >> 25 & 1) != 0, prev_written[0] = prev_written[1] = ~0u, prev_nop = true;
         } else {
             // sources of the two address words: 8 bits, a constant bit, a relative bit
             uint32_t addr[2][3];
@@ -235,94 +381,137 @@ inline void us_r500(const R500Prog& p, UsQuad& q) {
                     addr[t][n] = f & 0xff, cst[t][n] = f >> 8 & 1;
                     if (f >> 9 & 1) return q.error("relative address at %u", pc);
                     if (cst[t][n] && addr[t][n] >= p.nconst) return q.error("constant %u", addr[t][n]);
-                    if (!cst[t][n] && addr[t][n] >= 128) return q.error("temporary %u", addr[t][n]);
                 }
+            const uint32_t rop = w[5] & 15, aop = w[4] & 15, ro = w[3] >> 26 & 7, ao = w[4] >> 26 & 7;
+            const bool rmd = rop == 11 || rop == 12, amd = aop == 14 || aop == 15;
+            if (rop == 6 || rop > 12) return q.error("RGB operation %u", rop);
+            if (aop == 4) return q.error("alpha operation %u", aop);
+            if (aop == 1 && (rop < 1 || rop > 3)) return q.error("alpha DP without a dot product in the RGB unit");
+            if (rop == 10 && (aop < 8 || aop > 13)) return q.error("RGB SOP of alpha operation %u", aop);
+            if (rop == 2 && amd) return q.error("DP4 with an alpha MDH or MDV at %u", pc);
+            if ((ro == 7 && rop != 4 && rop != 5 && rop != 7 && rop != 8) || (ao == 7 && aop != 2 && aop != 3 && aop != 5 && aop != 6))
+                return q.error("output modifier disabled for operations %u, %u", rop, aop);
             const uint32_t sel[2][3] = {{w[3] & 3, w[3] >> 13 & 3, w[5] >> 12 & 3}, {w[4] >> 12 & 3, w[4] >> 19 & 3, w[5] >> 25 & 3}};
-            bool reads[2][3] = {};
-            for (int t = 0; t < 2; ++t)
+            const uint32_t swz[2][3] = {{w[3] >> 2 & 0x1ff, w[3] >> 15 & 0x1ff, w[5] >> 14 & 0x1ff}, {w[4] >> 14 & 7, w[4] >> 21 & 7, w[5] >> 27 & 7}};
+            const uint32_t mod[2][3] = {{w[3] >> 11 & 3, w[3] >> 24 & 3, w[5] >> 23 & 3}, {w[4] >> 17 & 3, w[4] >> 24 & 3, w[5] >> 30 & 3}};
+            // the slots of each address table the inputs read (see mixed_sources); DP4 reads the alpha unit's A and B;
+            // MDH and MDV read src0 for A and C
+            const uint32_t args[2] = {kRgbArgs[rop], kAlphaArgs[aop] | (rop == 2 ? 3u : 0u)};
+            bool reads[2][3] = {}, upre[2] = {};
+            for (int u = 0; u < 2; ++u)
                 for (int k = 0; k < 3; ++k) {
-                    if (sel[t][k] < 3) reads[t][sel[t][k]] = true;
-                    else reads[t][0] = reads[t][1] = true;
+                    if (!(args[u] >> k & 1)) continue;
+                    if ((u ? amd : rmd) && k != 1) {
+                        reads[u][0] = true;
+                        continue;
+                    }
+                    for (int c = 0; c < (u ? 1 : 3); ++c) {
+                        const uint32_t z = swz[u][k] >> (3 * c) & 7, t = q.mixed_sources ? z == 3 : static_cast<uint32_t>(u);
+                        if (z > 3) continue;
+                        if (sel[u][k] < 3) reads[t][sel[u][k]] = true;
+                        else upre[t] = true;
+                    }
                 }
+            for (int t = 0; t < 2; ++t)
+                if (upre[t]) reads[t][0] = true, reads[t][1] |= (w[1 + t] >> 30) == 1 || (w[1 + t] >> 30) == 2;
+            auto temp = [&](int t, int n) { return !cst[t][n] && !(addr[t][n] & 128); };
             for (int t = 0; t < 2; ++t)
                 for (int n = 0; n < 3; ++n) {
-                    if (!reads[t][n] || cst[t][n]) continue;
+                    if (!reads[t][n]) continue;
+                    const uint32_t need = t ? 8 : 7;
+                    if (cst[t][n] && p.loaded && (p.loaded[addr[t][n]] & need) != need) return q.error("constant %u read, it was not loaded", addr[t][n]);
+                    if (!temp(t, n)) continue;
+                    if (addr[t][n] >= p.temps) return q.error("t%u read beyond US_PIXSIZE, %u temporaries", addr[t][n], p.temps);
                     if (pending[addr[t][n]]) return q.error("t%u, a texture result, read without waiting for it", addr[t][n]);
-                    const uint32_t op = w[1 + t] >> 30;
-                    const bool pre = (sel[t][0] == 3 || sel[t][1] == 3 || sel[t][2] == 3) && (n == 0 || (n == 1 && (op == 1 || op == 2)));
+                    const bool pre = upre[t] && (n == 0 || (n == 1 && ((w[1 + t] >> 30) == 1 || (w[1 + t] >> 30) == 2)));
                     if (pre && !prev_nop && (addr[t][n] == prev_written[0] || addr[t][n] == prev_written[1]))
                         return q.error("presubtract of t%u right after it was written, without NOP", addr[t][n]);
                 }
-            const uint32_t rop = w[5] & 15, aop = w[4] & 15;
+            for (int t = 0; t < 2 && !prev_nop; ++t)
+                if ((t ? amd : rmd) && temp(t, 0) && (addr[t][0] == prev_written[0] || addr[t][0] == prev_written[1]))
+                    return q.error("MDH or MDV of t%u right after it was written, without NOP", addr[t][0]);
+            // src0 to src2 and srcp of every pixel as each unit sees them
+            Vec4 src[kLanes][2][4];
+            for (int l = 0; l < kLanes; ++l) {
+                auto val = [&](int t, int n) {
+                    Vec4 v;
+                    if (cst[t][n])
+                        for (int k = 0; k < 4; ++k) v.v[k] = p.consts[addr[t][n] * 4 + k];
+                    else if (addr[t][n] & 128)
+                        for (double& c : v.v) c = us_inline(addr[t][n]);
+                    else
+                        v = q.t[l][addr[t][n]];
+                    return v;
+                };
+                for (int u = 0; u < 2; ++u) {
+                    for (int n = 0; n < 3; ++n) {
+                        const Vec4 c = val(q.mixed_sources ? 0 : u, n), a = val(q.mixed_sources ? 1 : u, n);
+                        src[l][u][n] = {{c.v[0], c.v[1], c.v[2], a.v[3]}};
+                    }
+                    for (int k = 0; k < 4; ++k) src[l][u][3].v[k] = us_presub(w[q.mixed_sources ? (k < 3 ? 1 : 2) : 1 + u] >> 30, src[l][u][0].v[k], src[l][u][1].v[k]);
+                }
+            }
             Vec4 rgb[kLanes];
             double alpha[kLanes];
             for (int l = 0; l < kLanes; ++l) {
-                Vec4 s[2][4]; // sources and the presubtract of each table
-                for (int t = 0; t < 2; ++t) {
-                    for (int n = 0; n < 3; ++n) {
-                        if (cst[t][n])
-                            for (int k = 0; k < 4; ++k) s[t][n].v[k] = p.consts[addr[t][n] * 4 + k];
-                        else
-                            s[t][n] = q.t[l][addr[t][n]];
-                    }
-                    for (int k = 0; k < 4; ++k) s[t][3].v[k] = us_presub(w[1 + t] >> 30, s[t][0].v[k], s[t][1].v[k]);
-                }
                 auto comp = [&](const Vec4& v, uint32_t z) {
                     if (z == 7) q.error("swizzle 7");
                     return z < 4 ? v.v[z] : z == 4 ? 0.0 : z == 5 ? 0.5 : 1.0;
                 };
-                auto rgb_arg = [&](uint32_t sl, uint32_t swz, uint32_t m, double* o) {
-                    for (int c = 0; c < 3; ++c) o[c] = us_mod(comp(s[0][sl], swz >> (3 * c) & 7), m);
+                auto rgb_arg = [&](int k, double* o) {
+                    for (int c = 0; c < 3; ++c) o[c] = us_mod(comp(src[l][0][sel[0][k]], swz[0][k] >> (3 * c) & 7), mod[0][k]);
                 };
+                auto alpha_arg = [&](int k) { return us_mod(comp(src[l][1][sel[1][k]], swz[1][k]), mod[1][k]); };
                 double A[3], B[3], C[3];
-                rgb_arg(sel[0][0], w[3] >> 2 & 0x1ff, w[3] >> 11 & 3, A);
-                rgb_arg(sel[0][1], w[3] >> 15 & 0x1ff, w[3] >> 24 & 3, B);
-                rgb_arg(sel[0][2], w[5] >> 14 & 0x1ff, w[5] >> 23 & 3, C);
-                const double a0 = us_mod(comp(s[1][sel[1][0]], w[4] >> 14 & 7), w[4] >> 17 & 3);
-                const double a1 = us_mod(comp(s[1][sel[1][1]], w[4] >> 21 & 7), w[4] >> 24 & 3);
-                const double a2 = us_mod(comp(s[1][sel[1][2]], w[5] >> 27 & 7), w[5] >> 30 & 3);
-                const double dot3 = A[0] * B[0] + A[1] * B[1] + A[2] * B[2], dot = rop == 2 ? dot3 + a0 * a1 : dot3;
-                double a = us_alpha_op(q, aop, a0, a1, a2, dot, rop == 1 || rop == 2) * kOmod[w[4] >> 26 & 7];
-                if (w[0] >> 20 & 1) a = sat(a);
-                alpha[l] = a;
+                rgb_arg(0, A), rgb_arg(1, B), rgb_arg(2, C);
+                double a0 = alpha_arg(0), a1 = alpha_arg(1), a2 = alpha_arg(2);
+                if (rmd) // A of the top left pixel, C of the top right (MDH) or bottom left (MDV)
+                    for (int c = 0; c < 3; ++c) A[c] = us_mod(src[0][0][0].v[c], mod[0][0]), C[c] = us_mod(src[rop == 11 ? 1 : 2][0][0].v[c], mod[0][2]);
+                if (amd) a0 = us_mod(src[0][1][0].v[3], mod[1][0]), a2 = us_mod(src[aop == 14 ? 1 : 2][1][0].v[3], mod[1][2]);
+                const double dot3 = A[0] * B[0] + A[1] * B[1] + A[2] * B[2];
+                const double dot = rop == 2 ? dot3 + a0 * a1 : rop == 3 ? A[0] * B[0] + A[1] * B[1] + C[2] : dot3;
+                const double sop = aop == 1 ? dot : amd ? a0 * a1 + a2 : us_alpha_op(q, aop, a0, a1, a2, true);
+                double a = ao == 7 ? sop : sop * kOmod[ao];
+                if (ao != 7 && (w[0] >> 20 & 1)) a = sat(a);
+                alpha[l] = rnd(a);
+                double v[3];
+                if (rmd)
+                    for (int c = 0; c < 3; ++c) v[c] = A[c] * B[c] + C[c];
+                else
+                    us_rgb_op(rop, A, B, C, dot, sop, v);
                 for (int c = 0; c < 3; ++c) {
-                    double v;
-                    switch (rop) {
-                    case 0: v = A[c] * B[c] + C[c]; break;
-                    case 1: case 2: v = dot; break;
-                    case 4: v = std::min(A[c], B[c]); break;
-                    case 5: v = std::max(A[c], B[c]); break;
-                    case 9: v = A[c] - std::floor(A[c]); break;
-                    case 10: v = a; break;
-                    default: return q.error("RGB operation %u", rop);
-                    }
-                    v *= kOmod[w[3] >> 26 & 7];
-                    rgb[l].v[c] = w[0] >> 19 & 1 ? sat(v) : v;
+                    if (ro != 7) v[c] *= kOmod[ro];
+                    rgb[l].v[c] = rnd(ro != 7 && (w[0] >> 19 & 1) ? sat(v[c]) : v[c]);
                 }
             }
-            const uint32_t rd = w[5] >> 4 & 127, ad = w[4] >> 4 & 127, rmask = w[0] >> 11 & 7, omask = w[0] >> 15 & 7;
-            const bool awrite = w[0] >> 14 & 1, aout = w[0] >> 18 & 1;
+            const uint32_t rd = w[5] >> 4 & 127, ad = w[4] >> 4 & 127, rmask = w[0] >> 11 & 7, omask = w[0] >> 15 & 7, rt = w[3] >> 29 & 3, at = w[4] >> 29 & 3;
+            const bool awrite = w[0] >> 14 & 1, aout = w[0] >> 18 & 1, wo = w[4] >> 31;
             if ((w[5] | w[4]) & 1u << 11) return q.error("relative destination at %u", pc);
-            if ((omask || aout) && (type != 1 || (w[3] >> 29 & 3) || (w[4] >> 29 & 3))) return q.error("output of instruction %u of type %u", pc, type);
+            if ((omask || aout || wo) && type != 1) return q.error("output of instruction %u of type %u", pc, type);
+            if (rmask && rd >= p.temps) return q.error("t%u written beyond US_PIXSIZE, %u temporaries", rd, p.temps);
+            if (awrite && ad >= p.temps) return q.error("t%u written beyond US_PIXSIZE, %u temporaries", ad, p.temps);
             for (int l = 0; l < kLanes; ++l) {
                 for (int c = 0; c < 3; ++c) {
                     if (rmask >> c & 1) q.t[l][rd].v[c] = rgb[l].v[c];
-                    if (omask >> c & 1) q.out[l].v[c] = rgb[l].v[c];
+                    if (omask >> c & 1) q.target(rt, l).v[c] = rgb[l].v[c];
                 }
                 if (awrite) q.t[l][ad].v[3] = alpha[l];
-                if (aout) q.out[l].v[3] = alpha[l];
+                if (aout) q.target(at, l).v[3] = alpha[l];
+                if (wo) q.depth[l] = alpha[l];
             }
             if (rmask) pending[rd] = false;
             if (awrite) pending[ad] = false;
-            q.written |= omask | (aout ? 8u : 0u);
+            q.written |= omask << (4 * rt) | (aout ? 8u << (4 * at) : 0u) | (wo ? 1u << 16 : 0u);
             prev_written[0] = rmask ? rd : ~0u, prev_written[1] = awrite ? ad : ~0u, prev_nop = w[0] >> 9 & 1;
         }
         if (w[0] & 1u << 8) {
             if (pc != p.end) return q.error("last instruction %u before the end %u", pc, p.end);
+            if (type != 1) return q.error("the last instruction %u is of type %u, not OUTPUT", pc, type);
+            if (acquired) return q.error("the program ends holding the texture semaphore");
             break;
         }
     }
-    if (q.written != 15) q.error("the program writes output components %x", q.written);
+    us_outputs(q, p.targets, p.w);
 }
 
 // --- the card ---
@@ -342,6 +531,7 @@ struct Card {
     bool cp_started = false;
     std::vector<uint32_t> us_inst = std::vector<uint32_t>(512 * 6); // R500 fragment program memory
     std::vector<float> us_const = std::vector<float>(256 * 4);
+    std::vector<uint8_t> const_loaded = std::vector<uint8_t>(256); // components written of each US constant, bit k
     uint32_t us_index = 0, us_word = 0;
     std::vector<uint32_t> host; // HOST_DATA of a blit that waits for it
     size_t host_need = 0;
@@ -426,6 +616,7 @@ struct Card {
         for (const uint16_t a : kAll)
             if (off == a) return true;
         if (in(0x2150, 0x216c) || in(0x21e0, 0x21fc) || in(0x2220, 0x222c) || in(0x4400, 0x45fc) || in(0x46a4, 0x46b0)) return true;
+        if (in(0x4e2c, 0x4e34) || in(0x4e3c, 0x4e44)) return true; // RB3D_COLOROFFSET1-3, COLORPITCH1-3 (r5xx 10.3.2.2)
         if (r400_up() && off == 0x42c8) return true;
         if (r500())
             return off == 0x208c || off == 0x2218 || off == 0x4250 || off == 0x4254 || off == 0x4624 || off == 0x4630 || off == 0x4634 || off == 0x4638 ||
@@ -457,12 +648,13 @@ struct Card {
         case 0x4254: us_data(v); break;
         default: break;
         }
+        if (!r500() && off >= 0x4c00 && off < 0x4e00) const_loaded[(off - 0x4c00) / 16] |= uint8_t(1u << (off / 4 & 3));
         if (!color_dirty && !depth_dirty) drawn_lo = ~uint64_t{0}, drawn_hi = 0;
     }
     void us_data(uint32_t v) {
         const bool cst = R(0x4250) & 1u << 16;
         if (us_index >= (cst ? 256u : 512u)) return fail("GA_US_VECTOR_DATA beyond the memory, index %u", us_index);
-        if (cst) memcpy(&us_const[us_index * 4 + us_word], &v, 4);
+        if (cst) memcpy(&us_const[us_index * 4 + us_word], &v, 4), const_loaded[us_index] |= uint8_t(1u << us_word);
         else us_inst[us_index * 6 + us_word] = v;
         if (++us_word == (cst ? 4u : 6u)) us_word = 0, ++us_index;
     }
@@ -883,9 +1075,16 @@ struct Card {
         s = (sc / ma + 1) / 2, t = (tc / ma + 1) / 2;
         return face;
     }
-    void sample(uint32_t u, uint32_t op, const Vec4* c, Vec4* out) {
+    // A TEX lookup of UsQuad::sample. LD and PROJ take one level of detail for the quad from its first row and column,
+    // a cube map's on the face of the first pixel; LODBIAS adds w of each pixel, LOD takes w, DXDY the slopes given.
+    void sample(uint32_t u, uint32_t opf, const Vec4* c, Vec4* out) {
         if (!(R(0x4104) >> u & 1)) return fail("TEX of disabled unit %u", u);
         const Unit& t = unit[u];
+        const uint32_t op = opf & 7;
+        const bool unscaled = opf & 8;
+        if ((op != 1 && (op < 3 || op > 6)) || (opf & ~15u)) return fail("TEX operation %u", opf);
+        if ((op > 4 || unscaled) && !r500()) return fail("TEX operation %u of the R500", opf);
+        if (t.faces == 6 && (unscaled || op == 6)) return fail("unit %u: cube map with unscaled coordinates or slopes", u);
         double s[kLanes], tt[kLanes];
         int face[kLanes] = {};
         for (int l = 0; l < kLanes; ++l) {
@@ -894,25 +1093,38 @@ struct Card {
             } else {
                 const double q = op == 3 ? c[l].v[3] : 1;
                 s[l] = c[l].v[0] / q, tt[l] = c[l].v[1] / q;
+                if (unscaled) s[l] /= t.w, tt[l] /= t.h; // texels of the first level (UNVERIFIED with levels)
             }
         }
-        // one level of detail for the quad from its first row and column; a cube map's on the face of the first pixel
-        double ds[3], dt[3];
-        for (int l = 0; l < 3; ++l) {
-            if (t.faces == 6) cube_face(c[l].v, ds[l], dt[l], face[0]);
-            else ds[l] = s[l], dt[l] = tt[l];
-        }
-        const double rho = std::max(std::hypot((ds[1] - ds[0]) * t.w, (dt[1] - dt[0]) * t.h), std::hypot((ds[2] - ds[0]) * t.w, (dt[2] - dt[0]) * t.h));
         const int32_t raw = static_cast<int32_t>((t.f1 >> 3 & 0x3ff) << 22) >> 22;
-        const double lod = std::log2(std::max(rho, 1e-12)) + raw / 32.0, last = t.levels - 1;
+        double lod[kLanes];
+        if (op == 6) {
+            const double sw = unscaled ? 1 : t.w, sh = unscaled ? 1 : t.h;
+            for (int l = 0; l < kLanes; ++l) {
+                const Vec4 &dx = c[kLanes + l], &dy = c[2 * kLanes + l];
+                const double rho = std::max(std::hypot(dx.v[0] * sw, dx.v[1] * sh), std::hypot(dy.v[0] * sw, dy.v[1] * sh));
+                lod[l] = std::log2(std::max(rho, 1e-12)) + raw / 32.0;
+            }
+        } else {
+            double ds[3], dt[3];
+            for (int l = 0; l < 3; ++l) {
+                if (t.faces == 6) cube_face(c[l].v, ds[l], dt[l], face[0]);
+                else ds[l] = s[l], dt[l] = tt[l];
+            }
+            const double rho = std::max(std::hypot((ds[1] - ds[0]) * t.w, (dt[1] - dt[0]) * t.h), std::hypot((ds[2] - ds[0]) * t.w, (dt[2] - dt[0]) * t.h));
+            const double quad = std::log2(std::max(rho, 1e-12)) + raw / 32.0;
+            for (int l = 0; l < kLanes; ++l) lod[l] = op == 5 ? c[l].v[3] + raw / 32.0 : op == 4 ? quad + c[l].v[3] : quad; // LOD keeps TX_FILTER1's bias (UNVERIFIED)
+        }
+        const double last = t.levels - 1;
         const uint32_t mag = t.f0 >> 9 & 3, min = t.f0 >> 11 & 3, mip = t.f0 >> 13 & 3;
         if (!mag || mag == 3 || !min || min == 3 || mip == 3) return fail("unit %u: filters of TX_FILTER0 %x", u, t.f0);
         for (int l = 0; l < kLanes; ++l) {
+            const double ld = lod[l];
             Color r;
-            if (lod <= 0 || mip == 0 || t.levels == 1) {
-                r = plane(t, 0, face[l], s[l], tt[l], (lod <= 0 ? mag : min) == 2);
+            if (ld <= 0 || mip == 0 || t.levels == 1) {
+                r = plane(t, 0, face[l], s[l], tt[l], (ld <= 0 ? mag : min) == 2);
             } else {
-                const double lv = std::min(lod, last);
+                const double lv = std::min(ld, last);
                 if (mip == 1) {
                     r = plane(t, static_cast<uint32_t>(std::min(std::ceil(lv + 0.5) - 1, last)), face[l], s[l], tt[l], min == 2);
                 } else {
@@ -1019,8 +1231,19 @@ struct Card {
         want(0x4288, 0), want(0x42b8, 0), want(0x4290, 0), want(0x43d0, 0xffff), want(0x43e8, 0xffffff), want(0x42c0, 0x4b7fffff), want(0x42c4, 0);
         if ((R(0x4278) & 0xffff) != 0xaaaa) fail("GA_COLOR_CONTROL %x", R(0x4278));
         if ((R(0x43a8) & 31) > 15) fail("SC_EDGERULE %x", R(0x43a8));
-        if (R(0x4bd8) || R(0x4bc0)) fail("fog or depth source of the FG");
+        if ((R(0x4bd8) & ~1u) || R(0x4bc0)) fail("fog or depth source of the FG");
         if (R(0x4e00) || R(0x4e88) || R(0x4020)) fail("multiple targets, resolve or AA");
+        // depth from the program: FG_DEPTH_SRC from the shader with US_W_FMT W24 of the US (Mesa r300_fs.c:448-453)
+        const uint32_t wf = R(0x46b4);
+        if (wf & ~1u) fail("US_W_FMT %x: the model has W24 from the program or no W", wf);
+        if ((R(0x4bd8) & 1) != (wf & 1)) fail("FG_DEPTH_SRC %x with US_W_FMT %x", R(0x4bd8), wf);
+        if ((wf & 1) && (R(0x43a4) & 1)) fail("HiZ with the depth of the program");
+        if (us_targets() & ~1u) fail("US_OUT_FMT: render targets %x, the model has one colour buffer", us_targets());
+    }
+    uint32_t us_targets() const { // render targets US_OUT_FMT_0-3 do not mark UNUSED
+        uint32_t m = 0;
+        for (uint32_t n = 0; n < kTargets; ++n) m |= (R(0x46a4 + 4 * n) & 31) != 15 ? 1u << n : 0u;
+        return m;
     }
     void triangle(const Vtx* v) {
         ++triangles;
@@ -1067,13 +1290,42 @@ struct Card {
                 shade_quad(v, w, cover, qx, qy);
             }
     }
-    // The rasterizer's values to the registers of the fragment program, the program, the pixels that are covered
+    // The fragment program of the registers. R300/R400: US_CONFIG.NLEVEL levels in US_CODE_ADDR_(3-NLEVEL) to 3, each its
+    // TEX then its ALU instructions; FIRST_TEX enables the first level's TEX (r3xx US_CONFIG, US_CODE_ADDR_0-3).
+    bool us_prog(R300Prog& p) {
+        const uint32_t cfg = R(0x4600), co = R(0x4608), nlevel = cfg & 7;
+        if ((cfg & ~15u) || nlevel > 3) return fail("US_CONFIG %x", cfg), false;
+        const uint32_t* r = reg.data();
+        p = {r + 0x4620 / 4, r + 0x46c0 / 4, r + 0x47c0 / 4, r + 0x48c0 / 4, r + 0x49c0 / 4, 32, 64, r + 0x4c00 / 4, 32};
+        for (uint32_t i = 3 - nlevel; i < 4; ++i) {
+            const uint32_t a = R(0x4610 + 4 * i);
+            const uint32_t alu = (co & 63) + (a & 63), nalu = (a >> 6 & 63) + 1, tex = (co >> 13 & 31) + (a >> 12 & 31);
+            const uint32_t ntex = i > 3 - nlevel || (cfg & 8) ? (a >> 17 & 31) + 1 : 0; // later levels always have TEX (Mesa r300_fragprog_emit.c:303-313)
+            if ((a >> 24) || alu + nalu > (co & 63) + (co >> 6 & 127) + 1 || alu + nalu > 64 ||
+                (ntex && (tex + ntex > (co >> 13 & 31) + (co >> 18 & 63) + 1 || tex + ntex > 32)))
+                return fail("US code %x, US_CODE_ADDR %x", co, a), false;
+            p.levels.push_back({tex, ntex, alu, nalu, (a >> 22 & 1) != 0, (a >> 23 & 1) != 0});
+        }
+        p.temps = (R(0x4604) & 31) + 1, p.targets = us_targets(), p.w = R(0x46b4) & 1, p.loaded = const_loaded.data();
+        return true;
+    }
+    bool us_prog(R500Prog& p) {
+        const uint32_t a = R(0x4630), range = R(0x4634), offset = R(0x4638) & 0x1ff;
+        const uint32_t start = (a & 0x1ff) + offset, end = (a >> 16 & 0x1ff) + offset;
+        if (start < (range & 0x1ff) || end > (range & 0x1ff) + (range >> 16 & 0x1ff) || R(0x4624)) return fail("US code %x range %x", a, range), false;
+        p = {us_inst.data(), start, end, us_const.data(), 256, (R(0x4604) & 127) + 1, us_targets(), (R(0x46b4) & 1) != 0, const_loaded.data()};
+        return true;
+    }
+    // The rasterizer's values to the registers of the fragment program, the program, the pixels that are covered and not
+    // killed with the colour of target A and the depth of the program or of the rasterizer
     void shade_quad(const Vtx* v, const double (*w)[3], const bool* cover, int qx, int qy) {
         ++quads;
         UsQuad& q = quad;
         for (int l = 0; l < kLanes; ++l) std::fill(std::begin(q.t[l]), std::end(q.t[l]), Vec4{});
-        q.written = 0;
+        q.begin();
         const uint32_t count = R(0x4300), insts = (R(0x4304) & 15) + 1, it = count & 127, ic = count >> 7 & 15;
+        const uint32_t temps = r500() ? (R(0x4604) & 127) + 1 : (R(0x4604) & 31) + 1;
+        auto prec = [&](double x) { return !q.round ? x : r500() ? static_cast<double>(static_cast<float>(x)) : fp24(x); };
         uint32_t comps = 0;
         for (uint32_t k = 0; k < ntex; ++k) comps += tex_comps[k];
         if (it != comps || ic != ncol || !(count & 1u << 18)) return fail("RS_COUNT %x", count);
@@ -1093,6 +1345,7 @@ struct Card {
                 const bool tex_cn = r500() ? in >> 4 & 1 : in >> 3 & 1, col_cn = r500() ? (in >> 16 & 3) == 1 : in >> 14 & 1;
                 const uint32_t tex_addr = r500() ? in >> 5 & 127 : in >> 6 & 31, col_addr = r500() ? in >> 18 & 127 : in >> 17 & 31;
                 const uint32_t col_ptr = r500() ? ip >> 24 & 7 : ip >> 6 & 7, col_fmt = r500() ? ip >> 27 & 15 : ip >> 9 & 15;
+                if ((tex_cn && tex_addr >= temps) || (col_cn && col_addr >= temps)) return fail("RS writes beyond US_PIXSIZE, %u temporaries", temps);
                 if (tex_cn) {
                     for (int k = 0; k < 4; ++k) {
                         uint32_t sel, ptr;
@@ -1104,36 +1357,30 @@ struct Card {
                             if (sel >= 4) { q.t[l][tex_addr].v[k] = sel == 5 ? 1 : 0; continue; }
                         }
                         if (ptr >= comps) return fail("RS reads texture component %u of %u", ptr, comps);
-                        q.t[l][tex_addr].v[k] = tc[ptr];
+                        q.t[l][tex_addr].v[k] = prec(tc[ptr]);
                     }
                 }
                 if (col_cn) {
                     if (col_ptr >= ncol || col_fmt) return fail("RS colour %u format %u", col_ptr, col_fmt);
-                    for (int k = 0; k < 4; ++k) q.t[l][col_addr].v[k] = col[col_ptr][k];
+                    for (int k = 0; k < 4; ++k) q.t[l][col_addr].v[k] = prec(col[col_ptr][k]);
                 }
             }
         }
         q.sample = [this](uint32_t u, uint32_t op, const Vec4* c, Vec4* o) { sample(u, op, c, o); };
         q.fail = [this](const std::string& s) { error("fragment program: " + s); };
+        bool w_out = false;
         if (r500()) {
-            const uint32_t a = R(0x4630), range = R(0x4634), offset = R(0x4638) & 0x1ff;
-            const uint32_t start = (a & 0x1ff) + offset, end = (a >> 16 & 0x1ff) + offset;
-            if (start < (range & 0x1ff) || end > (range & 0x1ff) + (range >> 16 & 0x1ff) || R(0x4624)) return fail("US code %x range %x", a, range);
-            us_r500({us_inst.data(), start, end, us_const.data(), 256}, q);
+            R500Prog p;
+            if (!us_prog(p)) return;
+            us_r500(p, q), w_out = p.w;
         } else {
-            const uint32_t cfg = R(0x4600), co = R(0x4608), a3 = R(0x461c);
-            if (cfg & 7) return fail("US_CONFIG %x: nodes", cfg);
-            if (!(a3 & 1u << 22)) return fail("US_CODE_ADDR_3 %x writes no output", a3);
-            const uint32_t alu = (co & 63) + (a3 & 63), nalu = (a3 >> 6 & 63) + 1, tex = (co >> 13 & 31) + (a3 >> 12 & 31);
-            const uint32_t ntex = cfg & 8 ? (a3 >> 17 & 31) + 1 : 0;
-            if (alu + nalu > (co & 63) + (co >> 6 & 127) + 1 || alu + nalu > 64 || (ntex && (tex + ntex > (co >> 13 & 31) + (co >> 18 & 63) + 1 || tex + ntex > 32)))
-                return fail("US code %x %x", co, a3);
-            const uint32_t* r = reg.data();
-            us_r300({r + 0x4620 / 4 + tex, r + 0x46c0 / 4 + alu, r + 0x47c0 / 4 + alu, r + 0x48c0 / 4 + alu, r + 0x49c0 / 4 + alu, ntex, nalu, r + 0x4c00 / 4, 32}, q);
+            R300Prog p;
+            if (!us_prog(p)) return;
+            us_r300(p, q), w_out = p.w;
         }
         for (int l = 0; l < kLanes; ++l) {
-            if (!cover[l]) continue;
-            const double z = w[l][0] * v[0].z + w[l][1] * v[1].z + w[l][2] * v[2].z;
+            if (!cover[l] || q.killed[l]) continue;
+            const double z = w_out ? q.depth[l] : w[l][0] * v[0].z + w[l][1] * v[1].z + w[l][2] * v[2].z;
             fragment(qx + (l & 1), qy + (l >> 1), z, q.out[l]);
         }
     }
@@ -1201,7 +1448,7 @@ struct Card {
             if (!sp || !zpass) return;
         }
         const uint32_t mask = R(0x4e0c) & 15;
-        if (!mask) return; // the CB discards the quads
+        if (!mask || (R(0x46a4) & 31) == 15) return; // the CB discards the quads; target A unused
         const uint32_t cp = R(0x4e38), cf = cp >> 21 & 15, of = R(0x46a4);
         const uint32_t n = cf == 6 ? 4 : cf == 3 || cf == 4 || cf == 15 ? 2 : 0, pitch = (cp & 0x3ffe) * n;
         if (!n || !pitch || (cp & 0xfe1c0001u)) return fail("RB3D_COLORPITCH0 %x", cp);

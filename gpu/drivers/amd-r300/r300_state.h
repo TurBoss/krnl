@@ -21,6 +21,7 @@ using abi::PipeTexTarget;
 using namespace fb::fixed;
 
 constexpr uint32_t kUnits = 8, kRsSlots = 8;
+constexpr uint32_t kTexUnits = 16, kTargets = 4; // of the programmable draws
 // ColorSurf::tiling and Texture::tiling of buffers in macro tiles of micro tiles
 constexpr uint32_t kTilingMacroMicro = 1;
 
@@ -111,17 +112,17 @@ inline uint64_t zs_bytes(PipeFmt f, uint32_t h, uint32_t pitch) {
 
 enum RegId : uint32_t {
     // targets, unpipelined: they change with idle caches
-    kColorOffset, kColorPitch, kDepthOffset, kDepthPitch, kZbFormat, kZbBwCntl, kZPeqConfig, kZmaskPitch, kHizPitch, kTargetRegs,
+    kColorOffset, kColorPitch = kColorOffset + kTargets, kDepthOffset = kColorPitch + kTargets, kDepthPitch, kZbFormat, kZbBwCntl, kZPeqConfig, kZmaskPitch, kHizPitch, kTargetRegs,
     kScissor0 = kTargetRegs, kScissor1,
     kVtxSize, kVtxStateCntl, kVsmVtxAssm, kOutVtxFmt0, kOutVtxFmt1, kPsc0, kPscExt0 = kPsc0 + 6, kRsCount = kPscExt0 + 6, kRsInstCount,
     kRsIp0, kRsInst0 = kRsIp0 + kRsSlots, kTxEnable = kRsInst0 + kRsSlots,
     kUsConfig, kUsPixsize, kUsCodeOffset, kUsCodeAddr0, kR500CodeAddr = kUsCodeAddr0 + 4, kR500CodeRange, kR500CodeOffset, kR500FcCtrl,
     kUsOutFmt0, kUsWFmt = kUsOutFmt0 + 4,
     kFgAlphaFunc, kBlendCntl, kAblendCntl, kChannelMask, kRopCntl, kConstColor, kConstAr, kConstGb,
-    kZbCntl, kZsCntl, kStencilRef, kStencilRefBf, kScHyperz, kZbClearValue, kUnit0,
+    kZbCntl, kZsCntl, kStencilRef, kStencilRefBf, kScHyperz, kZbClearValue, kFgDepthSrc, kUnit0,
 };
 enum UnitRegId : uint32_t { kTxFilter0, kTxFilter1, kTxFormat0, kTxFormat1, kTxFormat2, kTxOffsetReg, kTxBorder, kUsFormat, kUnitRegs };
-constexpr uint32_t kStateRegs = kUnit0 + kUnits * kUnitRegs;
+constexpr uint32_t kStateRegs = kUnit0 + kTexUnits * kUnitRegs;
 
 // Address of a register, 0: none on this generation
 inline uint32_t reg_addr(uint32_t i, bool r500, bool us_format) {
@@ -136,9 +137,9 @@ inline uint32_t reg_addr(uint32_t i, bool r500, bool us_format) {
     if (i >= kRsInst0 && i < kTxEnable) return (r500 ? kRegR500RsInst0 : kRegR300RsInst0) + (i - kRsInst0) * 4u;
     if (i >= kUsCodeAddr0 && i < kR500CodeAddr) return r500 ? 0u : kRegR300UsCodeAddr0 + (i - kUsCodeAddr0) * 4u;
     if (i >= kUsOutFmt0 && i < kUsWFmt) return kRegUsOutFmt0 + (i - kUsOutFmt0) * 4u;
+    if (i >= kColorOffset && i < kColorPitch) return kRegRb3dColorOffset0 + (i - kColorOffset) * 4u;
+    if (i >= kColorPitch && i < kDepthOffset) return kRegRb3dColorPitch0 + (i - kColorPitch) * 4u;
     switch (i) {
-    case kColorOffset: return kRegRb3dColorOffset0;
-    case kColorPitch: return kRegRb3dColorPitch0;
     case kDepthOffset: return kRegZbDepthOffset;
     case kDepthPitch: return kRegZbDepthPitch;
     case kZbFormat: return kRegZbFormat;
@@ -178,6 +179,7 @@ inline uint32_t reg_addr(uint32_t i, bool r500, bool us_format) {
     case kStencilRefBf: return r500 ? kRegZbStencilRefMaskBf : 0u;
     case kScHyperz: return kRegScHyperzEn;
     case kZbClearValue: return kRegZbDepthClearValue;
+    case kFgDepthSrc: return kRegFgDepthSrc;
     default: return 0u;
     }
 }
@@ -203,6 +205,19 @@ inline uint32_t tx_selects(PipeFmt f, bool dxt_swizzle) {
         return dxt_swizzle ? sel(2, 1, 0, 3) : sel(0, 1, 2, 3); // UNVERIFIED: Mesa r300_texture.c:161-176
     default: return sel(2, 1, 0, 3);
     }
+}
+
+// The selects of a texture view: swizzle (abi::kPipeSwz*) of the format's components; the border colour is a texel
+// of the format, which the selects take as well (UNVERIFIED)
+inline uint32_t tx_swizzle(uint32_t selects, const uint8_t* swizzle) {
+    constexpr uint8_t kShift[4] = {12, 15, 18, 9}; // red, green, blue, alpha
+    uint32_t r = selects & ~(0xfffu << 9);
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint8_t s = swizzle[k];
+        const uint32_t v = s < 4 ? selects >> kShift[s] & 7u : s == abi::kPipeSwz0 ? kTxSelZero : kTxSelOne;
+        r |= v << kShift[k];
+    }
+    return r;
 }
 
 // TX_BORDER_COLOR in the texture's format (r5xx 11.9), as GL 4.6 8.14.2 (GL 2.1 3.8.8) asks: "the values of
@@ -285,7 +300,7 @@ inline TexRegs texture_regs(const pipe::TexBinding& b, uint32_t unit, uint32_t b
     const uint32_t pitch_texels = t.tiling ? t.pitch / layout.cpp : layout.pitch(first) / layout.cpp * layout.block;
     const bool pitched = rect || t.tiling;
     r.format0 = ((w - 1u) & 0x7ffu) | ((h - 1u) & 0x7ffu) << 11 | (last - first) << 26 | (pitched ? kTxPitchEn : 0u);
-    r.format1 = tx_format(t.fmt) | tx_selects(t.fmt, r400_up) | (cube ? kTxCube : 0u);
+    r.format1 = tx_format(t.fmt) | tx_swizzle(tx_selects(t.fmt, r400_up), t.swizzle) | (cube ? kTxCube : 0u);
     r.format2 = (pitched ? (pitch_texels - 1u) & 0x3fffu : 0u) | ((w - 1u) >> 11 & 1u) << 15 | ((h - 1u) >> 11 & 1u) << 16;
     const uint32_t at = base + static_cast<uint32_t>(t.mem.vram) + layout.offset(first);
     r.offset = at | (layout.macro(first) ? kTxOffsetMacro : 0u) | (layout.tiled_micro(first) ? kTxOffsetMicro : 0u);
