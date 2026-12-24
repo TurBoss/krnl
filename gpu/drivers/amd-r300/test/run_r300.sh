@@ -23,7 +23,9 @@ for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc 
     stale "$o" || continue
     extra=""
     case "$f" in *r300_test.cc) extra="-Wno-unused-function" ;; esac
-    nice ${CXX:-g++} $flags $extra -MD -MF "$o.d" -c "$f" -o "$o" &
+    # the object takes the time the compile started: a source edited meanwhile is newer and builds again
+    touch "$o.stamp"
+    (nice ${CXX:-g++} $flags $extra -MD -MF "$o.d" -c "$f" -o "$o" && touch -r "$o.stamp" "$o"; r=$?; rm -f "$o.stamp"; exit $r) &
     pids="$pids $!" n=$((n + 1))
     if [ $n -ge 4 ]; then
         for p in $pids; do wait "$p" || exit 1; done
