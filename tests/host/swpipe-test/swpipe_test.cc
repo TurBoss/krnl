@@ -1035,8 +1035,13 @@ static void test_offset_paths() {
                 z[y * kW + x] = rdz(sc.st.zs, x, y), c[y * kW + x] = o[0];
             }
     };
-    for (int split = 0; split < 2; ++split) {
+    for (int mode = 0; mode < 4; ++mode) {
+        // with depth clamp (GL 4.6 17.3.4) the fragments clamp to the depth range, here [0.25, 0.75]
+        const bool split = mode & 1, dclamp = mode & 2;
+        const float lo = dclamp ? 0.25f : 0.0f, hi = dclamp ? 0.75f : 1.0f;
         fp.clamps_depth = !split;
+        sc.st.vp.znear = lo, sc.st.vp.zfar = hi;
+        sc.st.rs.flags = dclamp ? sc.st.rs.flags | abi::kPipeRsDepthClamp : sc.st.rs.flags & ~abi::kPipeRsDepthClamp;
         std::mt19937 rng(23);
         auto grid = [&](float lo, float hi) { return std::round(std::uniform_real_distribution<float>(lo, hi)(rng) * 16.0f) / 16.0f; };
         int tested = 0, culled = 0, clamped = 0, partial = 0, bad_cov = 0, bad_z = 0, nonfinite = 0;
@@ -1064,6 +1069,8 @@ static void test_offset_paths() {
                 }
             }
             for (int k = 0; k < 3; ++k) z[k] = std::round(std::uniform_real_distribution<float>(0.25f, 0.75f)(rng) * 4096.0f) / 4096.0f;
+            float zw[3];
+            for (int k = 0; k < 3; ++k) zw[k] = lo + (hi - lo) * z[k];
             // the slope and whether the offset moves some vertices out of the depth range
             int32_t X[3], Y[3];
             for (int k = 0; k < 3; ++k) X[k] = geom_rules::snap(x[k]), Y[k] = geom_rules::snap(y[k]);
@@ -1072,12 +1079,12 @@ static void test_offset_paths() {
             int out_of_range = 0;
             double m = 0.0;
             if (area) {
-                const float o = geom_rules::offset(X, Y, z, 0.0f, 0.75f, sc.st.rs);
+                const float o = geom_rules::offset(X, Y, zw, 0.0f, 0.75f, sc.st.rs);
                 nonfinite += !std::isfinite(o);
-                for (int k = 0; k < 3; ++k) out_of_range += z[k] + o > 1.0f || z[k] + o < 0.0f;
+                for (int k = 0; k < 3; ++k) out_of_range += zw[k] + o > hi || zw[k] + o < lo;
                 const double a = (double(x[1]) - x[0]) * (double(y[2]) - y[0]) - (double(x[2]) - x[0]) * (double(y[1]) - y[0]);
-                const double gx = ((double(z[1]) - z[0]) * (double(y[2]) - y[0]) - (double(z[2]) - z[0]) * (double(y[1]) - y[0])) / a;
-                const double gy = ((double(z[2]) - z[0]) * (double(x[1]) - x[0]) - (double(z[1]) - z[0]) * (double(x[2]) - x[0])) / a;
+                const double gx = ((double(zw[1]) - zw[0]) * (double(y[2]) - y[0]) - (double(zw[2]) - zw[0]) * (double(y[1]) - y[0])) / a;
+                const double gy = ((double(zw[2]) - zw[0]) * (double(x[1]) - x[0]) - (double(zw[1]) - zw[0]) * (double(x[2]) - x[0])) / a;
                 m = std::fmax(std::fabs(gx), std::fabs(gy));
             }
             const std::vector<float> v = {x[0] / 256 - 1, y[0] / 128 - 1, 2 * z[0] - 1, 1, x[1] / 256 - 1, y[1] / 128 - 1, 2 * z[1] - 1, 1,
@@ -1123,17 +1130,17 @@ static void test_offset_paths() {
             };
             for (size_t i = 0; i < ca.size(); ++i) {
                 if (ca[i] != cb[i] && !(split && part && at_edge(i)) && ++bad_cov <= 4)
-                    printf("  %s, triangle %d pixel %zu,%zu: covered %g fallback %g\n", split ? "split" : "clamping", t, i % kW, i / kW, ca[i], cb[i]);
+                    printf("  mode %d, triangle %d pixel %zu,%zu: covered %g fallback %g\n", mode, t, i % kW, i / kW, ca[i], cb[i]);
                 if (ca[i] == 0.0f || cb[i] == 0.0f) continue;
                 const double e = std::fabs(double(za[i]) - double(zb[i]));
                 worst = std::fmax(worst, e);
                 if (e > tol && ++bad_z <= 4)
-                    printf("  %s, triangle %d pixel %zu,%zu: depth %.9g fallback %.9g\n", split ? "split" : "clamping", t, i % kW, i / kW, za[i], zb[i]);
+                    printf("  mode %d, triangle %d pixel %zu,%zu: depth %.9g fallback %.9g\n", mode, t, i % kW, i / kW, za[i], zb[i]);
             }
         }
         CHECKM(bad_cov == 0 && bad_z == 0 && nonfinite == 0 && tested > 200 && culled > 50 && clamped > 20 && partial > 5,
-               "%s: %d tested (%d clamped, %d partly), %d culled: %d pixels covered differently, %d depths differ (worst %g), %d non-finite",
-               split ? "split" : "clamping", tested, clamped, partial, culled, bad_cov, bad_z, worst, nonfinite);
+               "%s%s: %d tested (%d clamped, %d partly), %d culled: %d pixels covered differently, %d depths differ (worst %g), %d non-finite",
+               split ? "split" : "clamping", dclamp ? ", depth clamp" : "", tested, clamped, partial, culled, bad_cov, bad_z, worst, nonfinite);
     }
     ip::destroy(prog);
 }

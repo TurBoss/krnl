@@ -555,7 +555,7 @@ void Ctx::polygon(const uint32_t* v, uint32_t n, uint32_t prov) {
         const float o = gr::offset(tx, ty, z, p.zres, zmax, st.rs);
         for (uint32_t s : cur) sv(s)[6] = u(f(sv(s)[6]) + o), to_clip(sv(s), 4);
         zr = gr::depth_range(st.vp.znear, st.vp.zfar, st.rs.flags & abi::kPipeRsDepthClamp);
-        zclamp = !(p.clamps_depth && zr.lo == 0.0f && zr.hi == 1.0f);
+        zclamp = !p.clamps_depth;
     }
     if (mode == abi::PipePolyMode::kFill) {
         fill();

@@ -486,7 +486,7 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
     fallback::Params fp;
     fp.mem = mem_cpu, fp.cbuf = cbuf_cpu;
     fp.zres = (st.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : 2.0f / 16777216.0f); // two steps of the depth buffer, as the sw pipe
-    fp.clamps_depth = true; // as the TCL path's SU offset relies on (UNVERIFIED, the emulator saturates)
+    fp.clamps_depth = true; // the fragment program to the depth range with depth clamp, else [0, 1] (UNVERIFIED, emulator)
     fallback::Output& o = g.fallback;
     if (!fallback::run(st, dr, vs->cpu, fp, o)) return pipe_decline(d->base, "draw: vertices");
     if (o.runs.empty()) return true;
