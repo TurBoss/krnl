@@ -665,7 +665,14 @@ void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
     for (uint32_t u : c->users)
         if (!has_drm_file(u)) release_client_shms(ring, u);
     usr::destroy(c);
-    if (g_drm_clients.size() == 0u && dev && dev->hw_last_client) dev->hw_last_client(dev);
+    if (g_drm_clients.size() == 0u && g_fb_writers.size() == 0u && dev && dev->hw_last_client) dev->hw_last_client(dev);
+}
+
+// The first present of a buffer in system memory by a file: the server's CPU copy reaches the card
+static void note_cpu_client(fb::FbDev* dev, DrmClientCtx& c, const SurfaceView& s) {
+    if (s.is_vram || c.cpu_client) return;
+    c.cpu_client = true;
+    if (dev->hw_cpu_client) dev->hw_cpu_client(dev);
 }
 
 void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const char* buf, size_t len, int32_t pass_fd) {
@@ -795,6 +802,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         bool perm_denied = false;
         if (resolve_surface(dev, req.handle, &s, cctx.file, &perm_denied, true)) {
             resp.status = 0;
+            note_cpu_client(dev, cctx, s);
             if (s.color.tiling || !screen_format(dev, s)) {
                 resp.status = present(dev, cctx, req.handle, s, true, false, 0, 0, 0, 0, s.width, s.height);
             } else {
@@ -812,6 +820,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         bool perm_denied = false;
         if (resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.file, &perm_denied) &&
             resolve_surface(dev, req.handle, &src, cctx.file, &perm_denied, true, true)) {
+            note_cpu_client(dev, cctx, src);
             resp.status = present(dev, cctx, req.handle, src, true, (req.flags & abi::kPageFlipFlagVsync) != 0u, req.x, req.y, 0, 0,
                                   req.width ? req.width : src.width, req.height ? req.height : src.height);
             ++g_drm_fence_seq;

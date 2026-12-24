@@ -211,6 +211,7 @@ void warn_bo_alloc(abi::IoRing& ring, const char* what, uint64_t bytes) {
     cons_log(ring, what, kL, v, 4);
 }
 gpu::Vec<DrmClientCtx*> g_drm_clients; // open files; their addresses stay, the work log holds their losses
+gpu::Vec<uint32_t> g_fb_writers;
 uint32_t g_next_fid = 1u;
 
 bool shm_used_by_gem_bo(uint32_t shm_id) {
@@ -716,6 +717,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen) && ep == ep_drm) {
             reply_code = open_drm_file(msg.client_id, msg.client_uid);
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+            if (ep == ep_data) {
+                for (size_t i = 0; i < g_fb_writers.size(); ++i) {
+                    if (g_fb_writers[i] != msg.client_id) continue;
+                    g_fb_writers[i] = g_fb_writers[g_fb_writers.size() - 1u], (void)g_fb_writers.resize(g_fb_writers.size() - 1u);
+                    if (g_fb_writers.size() == 0u && g_drm_clients.size() == 0u && dev && dev->hw_last_client) dev->hw_last_client(dev);
+                    break;
+                }
+            }
             if (ep == ep_drm) {
                 close_drm_file(ring, dev, {msg.fid}); // also from a process other than the opener
             } else if (!has_drm_file(msg.client_id)) {
@@ -1172,6 +1181,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_code = abi::kErrPerm;
                 } else {
                     const size_t off = static_cast<size_t>(msg.file_offset);
+                    bool known = false;
+                    for (uint32_t w : g_fb_writers) known |= w == msg.client_id;
+                    if (!known && off < dev->fb_bytes && g_fb_writers.push(msg.client_id) && dev->hw_cpu_client) dev->hw_cpu_client(dev);
                     if (off < dev->fb_bytes) {
                         size_t n = msg.len;
                         if (n > dev->fb_bytes - off) n = dev->fb_bytes - off;

@@ -97,6 +97,7 @@ struct DrmClientCtx {
     gpusrv::Pace::Client pace;
     uint32_t     shown = 0u;      // surface it showed last
     uint64_t     shown_turn = 0u; // g_shown_turn then, 0: never
+    bool         cpu_client = false; // hw_cpu_client was called for it
     int32_t      reply_pass_fd = -1; // kernel cap fd to transfer on the next kIpcReply
 };
 
@@ -175,6 +176,7 @@ extern uint32_t g_tex_serial;
 extern constinit gpu::Vec<GemBo> g_gem_bos;
 extern constinit gpusrv::BoIndex g_gem_index;
 extern gpu::Vec<DrmClientCtx*> g_drm_clients;
+extern gpu::Vec<uint32_t> g_fb_writers; // processes that wrote /dev/fbN/data, for hw_cpu_client and hw_last_client
 extern uint32_t g_next_fid;
 extern uint32_t g_next_gem_handle;
 extern uint32_t g_active_crtc_handle;
