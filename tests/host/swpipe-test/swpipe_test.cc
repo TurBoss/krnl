@@ -500,6 +500,15 @@ static void test_depth() {
                 CHECKM((o[3] == 1) == exp[fi][zi], "fmt %u func %d z %d", unsigned(z), fi, zi);
             }
         CHECK(std::fabs(rdz(sc.st.zs, 5, 5) - 0.5f) < 2e-5f); // depth_write false kept the cleared value
+        // Window z 1 and beyond store the largest depth; unorm conversion must not wrap to 0
+        for (const float zz : {1.0f, 1.0f + 1.0f / 1024.0f}) {
+            sc.st.ds.depth_func = abi::PipeCompare::kAlways;
+            sc.clear(0, 0, 0, 0, 0.5f, 0, abi::kPipeClearColor | abi::kPipeClearDepth);
+            sc.st.rs.flags |= abi::kPipeRsDepthClamp * (zz > 1.0f);
+            quad(2.0f * zz - 1.0f, -1, 1, 1, 1, 1);
+            sc.st.rs.flags &= ~abi::kPipeRsDepthClamp;
+            CHECKM(rdz(sc.st.zs, 5, 5) == 1.0f, "fmt %u window z %g stored %g", unsigned(z), double(zz), double(rdz(sc.st.zs, 5, 5)));
+        }
     }
 }
 

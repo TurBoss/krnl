@@ -515,7 +515,9 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
             ::Inst* vfScale = B.op1(::Op::VSplat, IT_VF32, B.cf32(16777215.0f));
             ::Inst* vfHalf = B.op1(::Op::VSplat, IT_VF32, B.cf32(0.5f));
             ::Inst* clamped = B.op2(::Op::FMax, IT_VF32, vf0, B.op2(::Op::FMin, IT_VF32, vf1, zf));
-            ::Inst* scaled = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, clamped, vfScale), vfHalf);
+            // 1.0 * 16777215 + 0.5 rounds up to 2^24 in float: limit it to the largest depth
+            ::Inst* scaled = B.op2(::Op::FMin, IT_VF32, vfScale,
+                                   B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, clamped, vfScale), vfHalf));
             ::Inst* fi = f->newInst(::Op::FToI, IT_V32, bSimd, IRFunc::zeroLoc, scaled);
             fi->sign = true;
             ::Inst* mask24 = B.op1(::Op::VSplat, IT_V32, B.c64(0xffffff));
@@ -599,7 +601,8 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
             default: ok = B.c64(1); break;
             }
         } else if (isZ24) {
-            ::Inst* scaled = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(zf), B.cf32(16777215.0f)), B.cf32(0.5f));
+            ::Inst* scaled = B.op2(::Op::FMin, IT_F32, B.cf32(16777215.0f),
+                                   B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(zf), B.cf32(16777215.0f)), B.cf32(0.5f)));
             ::Inst* zi = B.op2(::Op::And, IT_W, B.f2i(scaled), B.c64(0xffffff));
             ::Inst* oldW = B.loadLE32(addr);
             ::Inst* zs = B.op2(::Op::And, IT_W, oldW, B.c64(0xffffff));
