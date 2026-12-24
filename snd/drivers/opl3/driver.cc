@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/snd_drv.h"
+#include "hw/opl3.h"
 #include "common/klog.h"
 
 namespace snd {
@@ -34,6 +35,8 @@ struct Opl3Port : Opl3Dev {
     }
 };
 
+using namespace hw;
+
 Opl3Port g_opl{};
 
 bool detect_opl_at(uint16_t base, bool& is_opl3) {
@@ -44,20 +47,21 @@ bool detect_opl_at(uint16_t base, bool& is_opl3) {
         io_delay_us(24u);
     };
 
-    wr(0x04u, 0x60u); // Reset both timers
-    wr(0x04u, 0x80u); // Reset IRQ flag
+    wr(kOplTimerControl, kOplTimer1Mask | kOplTimer2Mask); // stops both
+    wr(kOplTimerControl, kOplTimerReset);
     const uint8_t s1 = inb(base);
-    if ((s1 & 0xE0u) != 0x00u) return false;
+    constexpr uint8_t kFlags = kOplStatusIrq | kOplStatusTimer1 | kOplStatusTimer2;
+    if (s1 & kFlags) return false;
 
-    wr(0x02u, 0xFFu); // Timer 1 = 0xFF (overflows in ~80 us)
-    wr(0x04u, 0x21u); // Unmask & start Timer 1
+    wr(kOplTimer1, 0xFFu); // ends after a step
+    wr(kOplTimerControl, kOplTimer1Start | kOplTimer2Mask);
     io_delay_us(120u);
     const uint8_t s2 = inb(base);
 
-    wr(0x04u, 0x60u); // Reset both timers
-    wr(0x04u, 0x80u); // Reset IRQ flag
+    wr(kOplTimerControl, kOplTimer1Mask | kOplTimer2Mask); // stops both
+    wr(kOplTimerControl, kOplTimerReset);
 
-    if ((s2 & 0xE0u) != 0xC0u) return false;
+    if ((s2 & kFlags) != (kOplStatusIrq | kOplStatusTimer1)) return false;
     is_opl3 = ((s1 & 0x06u) == 0x00u);
     return true;
 }
@@ -72,7 +76,7 @@ Opl3Dev* probe_opl3_isa(abi::IoRing& ring) {
         return nullptr;
     }
 
-    constexpr uint16_t kPorts[] = {0x388u, 0x220u, 0x240u};
+    constexpr uint16_t kPorts[] = {hw::kAdLibBase, 0x220u, 0x240u};
     for (uint16_t port : kPorts) {
         bool is_opl3 = false;
         if (detect_opl_at(port, is_opl3)) {

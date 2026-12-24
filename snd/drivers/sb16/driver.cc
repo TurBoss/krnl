@@ -3,11 +3,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/snd_drv.h"
+#include "hw/i8237.h"
+#include "hw/sb16.h"
 
 namespace snd {
 namespace {
 
 #if defined(__i386__) || defined(__x86_64__)
+
+using namespace hw;
 
 constexpr size_t kSbDmaBufBytes = 8192u; // 8 KiB auto-init ISA DMA ring (2 x 4 KiB halves)
 
@@ -33,15 +37,6 @@ inline void io_delay() {
     (void)inb(0x80u);
 }
 
-// Sound Blaster I/O register offsets from base (0x220 / 0x240 / 0x260 / 0x280)
-constexpr uint16_t kSbMixerAddr = 0x04u;
-constexpr uint16_t kSbMixerData = 0x05u;
-constexpr uint16_t kSbDspReset  = 0x06u;
-constexpr uint16_t kSbDspRead   = 0x0Au;
-constexpr uint16_t kSbDspWrite  = 0x0Cu;
-constexpr uint16_t kSbDspStat   = 0x0Eu; // Read buffer status / 8-bit IRQ ACK
-constexpr uint16_t kSbDspAck16  = 0x0Fu; // SB16 16-bit IRQ ACK
-
 struct SbDev {
     SndDev   base;
     uint16_t io_base = 0;
@@ -55,7 +50,7 @@ struct SbDev {
     bool     dma_capture = false;
     uint8_t* dma_buf = nullptr;
     uint32_t dma_pa = 0;
-    size_t   wr_pos = 0;
+    size_t   played = 0, queued = 0; // offset of the DMA, and the bytes that are to play from there
     size_t   rd_pos = 0;
 };
 
@@ -89,7 +84,7 @@ bool dsp_reset(uint16_t base) {
     outb(static_cast<uint16_t>(base + kSbDspReset), 0u);
     uint8_t v = 0;
     for (int tries = 0; tries < 64; ++tries) {
-        if (dsp_read(base, &v) && v == 0xAAu) return true;
+        if (dsp_read(base, &v) && v == kSbDspReady) return true;
     }
     return false;
 }
@@ -114,54 +109,17 @@ void sb_ack_irq(const SbDev* s) {
     }
 }
 
-uint16_t dma8_page_port(uint8_t ch) {
-    if (ch == 0u) return 0x87u;
-    if (ch == 1u) return 0x83u;
-    return 0x82u; // ch 3
-}
-
-uint16_t dma16_page_port(uint8_t ch) {
-    if (ch == 5u) return 0x8Bu;
-    if (ch == 6u) return 0x89u;
-    return 0x8Au; // ch 7
-}
-
 void sb_program_isa_dma(const SbDev* s, bool capture) {
-    // 0x58 = Single | Auto-init | Read-from-RAM (playback); 0x54 = Single | Auto-init | Write-to-RAM (capture)
-    const uint8_t mode = capture ? 0x54u : 0x58u;
-    if (s->is_16bit) {
-        const uint8_t ch = s->dma16;
-        const uint8_t sub = static_cast<uint8_t>(ch - 4u);
-        const uint16_t addr_port  = static_cast<uint16_t>(0xC0u + sub * 4u);
-        const uint16_t count_port = static_cast<uint16_t>(0xC2u + sub * 4u);
-        const uint32_t word_addr  = (s->dma_pa >> 1) & 0xFFFFu;
-        const uint16_t word_cnt   = static_cast<uint16_t>((kSbDmaBufBytes / 2u) - 1u);
-
-        outb(0xD4u, static_cast<uint8_t>(0x04u | sub)); // Mask channel
-        outb(0xD8u, 0u);                                // Clear byte flip-flop
-        outb(0xD6u, static_cast<uint8_t>(mode | sub));
-        outb(dma16_page_port(ch), static_cast<uint8_t>((s->dma_pa >> 16) & 0xFFu));
-        outb(addr_port, static_cast<uint8_t>(word_addr & 0xFFu));
-        outb(addr_port, static_cast<uint8_t>((word_addr >> 8) & 0xFFu));
-        outb(count_port, static_cast<uint8_t>(word_cnt & 0xFFu));
-        outb(count_port, static_cast<uint8_t>((word_cnt >> 8) & 0xFFu));
-        outb(0xD4u, sub);                               // Unmask channel
-    } else {
-        const uint8_t ch = s->dma8;
-        const uint16_t addr_port  = static_cast<uint16_t>(ch * 2u);
-        const uint16_t count_port = static_cast<uint16_t>(ch * 2u + 1u);
-        const uint16_t byte_cnt   = static_cast<uint16_t>(kSbDmaBufBytes - 1u);
-
-        outb(0x0Au, static_cast<uint8_t>(0x04u | ch));  // Mask channel
-        outb(0x0Cu, 0u);                                // Clear byte flip-flop
-        outb(0x0Bu, static_cast<uint8_t>(mode | ch));
-        outb(dma8_page_port(ch), static_cast<uint8_t>((s->dma_pa >> 16) & 0xFFu));
-        outb(addr_port, static_cast<uint8_t>(s->dma_pa & 0xFFu));
-        outb(addr_port, static_cast<uint8_t>((s->dma_pa >> 8) & 0xFFu));
-        outb(count_port, static_cast<uint8_t>(byte_cnt & 0xFFu));
-        outb(count_port, static_cast<uint8_t>((byte_cnt >> 8) & 0xFFu));
-        outb(0x0Au, ch);                                // Unmask channel
-    }
+    const uint8_t ch = s->is_16bit ? s->dma16 : s->dma8, sub = ch % kDmaPerController;
+    const uint32_t address = s->is_16bit ? s->dma_pa >> 1 : s->dma_pa, count = static_cast<uint32_t>(s->is_16bit ? kSbDmaBufBytes / 2u : kSbDmaBufBytes) - 1u;
+    const auto put = [&](uint32_t reg, uint32_t v) { outb(dma_port(ch, reg), static_cast<uint8_t>(v)); };
+    put(kDmaMask, kDmaMaskSet | sub);
+    put(kDmaClearFlipFlop, 0);
+    put(kDmaMode, kDmaModeSingle | kDmaModeAuto | (capture ? kDmaModeWrite : kDmaModeRead) | sub);
+    outb(kDmaPage[ch], static_cast<uint8_t>(s->dma_pa >> 16));
+    put(dma_address_reg(ch), address), put(dma_address_reg(ch), address >> 8);
+    put(dma_count_reg(ch), count), put(dma_count_reg(ch), count >> 8);
+    put(kDmaMask, sub);
 }
 
 void sb_start_dsp_dma(SbDev* s) {
@@ -169,27 +127,27 @@ void sb_start_dsp_dma(SbDev* s) {
     if (s->is_16bit) {
         const uint16_t rate = (s->base.sample_rate <= 44100u && s->base.sample_rate >= 5000u)
             ? static_cast<uint16_t>(s->base.sample_rate) : 44100u;
-        dsp_write(s->io_base, 0x41u); // Set output sample rate
+        dsp_write(s->io_base, kSbPlayRate);
         dsp_write(s->io_base, static_cast<uint8_t>(rate >> 8));
         dsp_write(s->io_base, static_cast<uint8_t>(rate & 0xFFu));
         // 16-bit D/A, auto-init, FIFO enabled, signed stereo; block = half ring in 16-bit samples
         const uint16_t half_samples = static_cast<uint16_t>((kSbDmaBufBytes / 4u) - 1u);
-        dsp_write(s->io_base, 0xB6u);
-        dsp_write(s->io_base, 0x30u); // Signed stereo
+        dsp_write(s->io_base, kSbDma16 | kSbDmaAuto | kSbDmaFifo);
+        dsp_write(s->io_base, kSbFormatSigned | kSbFormatStereo);
         dsp_write(s->io_base, static_cast<uint8_t>(half_samples & 0xFFu));
         dsp_write(s->io_base, static_cast<uint8_t>(half_samples >> 8));
     } else {
-        dsp_write(s->io_base, 0xD1u); // Speaker ON
+        dsp_write(s->io_base, kSbSpeakerOn);
         const uint32_t rate = (s->base.sample_rate <= 22050u && s->base.sample_rate >= 4000u)
             ? s->base.sample_rate : 22050u;
         const uint8_t tc = static_cast<uint8_t>(256u - (1000000u / rate));
-        dsp_write(s->io_base, 0x40u); // Set time constant
+        dsp_write(s->io_base, kSbTimeConstant);
         dsp_write(s->io_base, tc);
         const uint16_t half_bytes = static_cast<uint16_t>((kSbDmaBufBytes / 2u) - 1u);
-        dsp_write(s->io_base, 0x48u); // Set DMA block size
+        dsp_write(s->io_base, kSbBlockSize);
         dsp_write(s->io_base, static_cast<uint8_t>(half_bytes & 0xFFu));
         dsp_write(s->io_base, static_cast<uint8_t>(half_bytes >> 8));
-        dsp_write(s->io_base, 0x1Cu); // 8-bit auto-init DMA playback
+        dsp_write(s->io_base, kSbPlay8Auto);
     }
     s->dma_running = true;
     s->dma_capture = false;
@@ -200,49 +158,38 @@ void sb_start_capture_dma(SbDev* s) {
     if (s->is_16bit) {
         const uint16_t rate = (s->base.sample_rate <= 44100u && s->base.sample_rate >= 5000u)
             ? static_cast<uint16_t>(s->base.sample_rate) : 44100u;
-        dsp_write(s->io_base, 0x42u); // Set input sample rate
+        dsp_write(s->io_base, kSbRecordRate);
         dsp_write(s->io_base, static_cast<uint8_t>(rate >> 8));
         dsp_write(s->io_base, static_cast<uint8_t>(rate & 0xFFu));
         const uint16_t half_samples = static_cast<uint16_t>((kSbDmaBufBytes / 4u) - 1u);
-        dsp_write(s->io_base, 0xBEu); // 16-bit A/D, auto-init, FIFO enabled
-        dsp_write(s->io_base, 0x30u); // Signed stereo
+        dsp_write(s->io_base, kSbDma16 | kSbDmaRecord | kSbDmaAuto | kSbDmaFifo);
+        dsp_write(s->io_base, kSbFormatSigned | kSbFormatStereo);
         dsp_write(s->io_base, static_cast<uint8_t>(half_samples & 0xFFu));
         dsp_write(s->io_base, static_cast<uint8_t>(half_samples >> 8));
     } else {
         const uint32_t rate = (s->base.sample_rate <= 22050u && s->base.sample_rate >= 4000u)
             ? s->base.sample_rate : 22050u;
         const uint8_t tc = static_cast<uint8_t>(256u - (1000000u / rate));
-        dsp_write(s->io_base, 0x40u);
+        dsp_write(s->io_base, kSbTimeConstant);
         dsp_write(s->io_base, tc);
         const uint16_t half_bytes = static_cast<uint16_t>((kSbDmaBufBytes / 2u) - 1u);
-        dsp_write(s->io_base, 0x48u);
+        dsp_write(s->io_base, kSbBlockSize);
         dsp_write(s->io_base, static_cast<uint8_t>(half_bytes & 0xFFu));
         dsp_write(s->io_base, static_cast<uint8_t>(half_bytes >> 8));
-        dsp_write(s->io_base, 0x2Cu); // 8-bit auto-init DMA capture
+        dsp_write(s->io_base, kSbRecord8Auto);
     }
     s->dma_running = true;
     s->dma_capture = true;
 }
 
 size_t sb_dma_hw_pos(const SbDev* s) {
-    if (s->is_16bit) {
-        const uint8_t sub = static_cast<uint8_t>(s->dma16 - 4u);
-        const uint16_t count_port = static_cast<uint16_t>(0xC2u + sub * 4u);
-        outb(0xD8u, 0u);
-        const uint16_t lo = inb(count_port);
-        const uint16_t hi = inb(count_port);
-        const uint32_t rem_words = (static_cast<uint32_t>(hi) << 8) | lo;
-        const uint32_t rem_bytes = (rem_words + 1u) * 2u;
-        if (rem_bytes >= kSbDmaBufBytes) return 0u;
-        return (kSbDmaBufBytes - rem_bytes) & ~size_t(3u);
-    }
-    const uint16_t count_port = static_cast<uint16_t>(s->dma8 * 2u + 1u);
-    outb(0x0Cu, 0u);
-    const uint16_t lo = inb(count_port);
-    const uint16_t hi = inb(count_port);
-    const uint32_t rem_bytes = ((static_cast<uint32_t>(hi) << 8) | lo) + 1u;
-    if (rem_bytes >= kSbDmaBufBytes) return 0u;
-    return kSbDmaBufBytes - rem_bytes;
+    const uint8_t ch = s->is_16bit ? s->dma16 : s->dma8;
+    const uint16_t count_port = dma_port(ch, dma_count_reg(ch));
+    outb(dma_port(ch, kDmaClearFlipFlop), 0u);
+    const uint32_t lo = inb(count_port), units = (static_cast<uint32_t>(inb(count_port)) << 8 | lo) + 1u;
+    const uint32_t left = s->is_16bit ? units * 2u : units;
+    if (left >= kSbDmaBufBytes) return 0u;
+    return (kSbDmaBufBytes - left) & ~size_t(s->is_16bit ? 3u : 0u);
 }
 
 bool sb_set_volume(SndDev* self, uint8_t vol) {
@@ -252,15 +199,15 @@ bool sb_set_volume(SndDev* self, uint8_t vol) {
     if (s->dsp_major >= 3u) {
         const uint8_t v4 = static_cast<uint8_t>((vol * 15u) / 100u);
         const uint8_t pair = static_cast<uint8_t>((v4 << 4) | v4);
-        mixer_write(s->io_base, 0x22u, pair); // Master volume
-        mixer_write(s->io_base, 0x04u, pair); // Voice/DAC volume
+        mixer_write(s->io_base, kSbMixerMaster, pair);
+        mixer_write(s->io_base, kSbMixerVoice, pair);
     }
     if (s->dsp_major >= 4u) {
         const uint8_t v5 = static_cast<uint8_t>(((vol * 31u) / 100u) << 3);
-        mixer_write(s->io_base, 0x30u, v5); // SB16 Master Left
-        mixer_write(s->io_base, 0x31u, v5); // SB16 Master Right
-        mixer_write(s->io_base, 0x32u, v5); // SB16 Voice Left
-        mixer_write(s->io_base, 0x33u, v5); // SB16 Voice Right
+        mixer_write(s->io_base, kSbMixerMasterLeft, v5);
+        mixer_write(s->io_base, kSbMixerMasterLeft + 1, v5);
+        mixer_write(s->io_base, kSbMixerVoiceLeft, v5);
+        mixer_write(s->io_base, kSbMixerVoiceLeft + 1, v5);
     }
     return true;
 }
@@ -271,12 +218,31 @@ uint32_t sb_set_rate(SndDev* self, abi::IoRing& /*ring*/, uint32_t rate) {
     const uint32_t low = s->is_16bit ? 5000u : 4000u, high = s->is_16bit ? 44100u : 22050u;
     rate = rate < low ? low : rate > high ? high : rate;
     if (rate != s->base.sample_rate && s->dma_running) {
-        dsp_write(s->io_base, s->is_16bit ? 0xD9u : 0xDAu); // leave auto-init DMA after this block
+        dsp_write(s->io_base, s->is_16bit ? kSbEndAuto16 : kSbEndAuto8); // leave auto-init DMA after this block
         s->dma_running = false;
     }
     return s->base.sample_rate = rate;
 }
 
+// Silence takes the place of what the DMA has read, so it plays that when no more is written.
+void sb_follow(SbDev* s) {
+    const size_t hw = sb_dma_hw_pos(s);
+    size_t n = (hw + kSbDmaBufBytes - s->played) % kSbDmaBufBytes;
+    s->queued -= n < s->queued ? n : s->queued;
+    for (; n; --n) {
+        s->dma_buf[s->played] = s->is_16bit ? 0u : 0x80u;
+        s->played = (s->played + 1u) % kSbDmaBufBytes;
+    }
+}
+
+uint32_t sb_poll(SndDev* self, abi::IoRing& /*ring*/) {
+    auto* s = reinterpret_cast<SbDev*>(self);
+    if (!s->dma_running || s->dma_capture) return 0;
+    sb_follow(s);
+    return s->queued ? 10u : 0u;
+}
+
+// Takes what the buffer has room for, in the format of the card.
 int32_t sb_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) {
     auto* s = reinterpret_cast<SbDev*>(self);
     if (!pcm || bytes == 0 || !s->dma_buf) return 0;
@@ -285,62 +251,27 @@ int32_t sb_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t by
         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, s->irq, 0, 0, 0, 239));
     }
     sb_ack_irq(s);
-    const uint8_t sil = s->is_16bit ? 0u : 0x80u;
     if (!s->dma_running || s->dma_capture) {
-        if (s->dma_running) dsp_write(s->io_base, s->is_16bit ? 0xD5u : 0xD0u); // halt capture DMA
-        for (size_t i = 0; i < kSbDmaBufBytes; ++i) {
-            s->dma_buf[i] = sil;
-        }
-        s->wr_pos = 0u;
+        if (s->dma_running) dsp_write(s->io_base, s->is_16bit ? kSbPause16 : kSbPause8); // halt capture DMA
+        __builtin_memset(s->dma_buf, s->is_16bit ? 0 : 0x80, kSbDmaBufBytes);
+        s->played = s->queued = 0u;
         sb_start_dsp_dma(s);
     }
+    sb_follow(s);
 
-    const size_t hw = sb_dma_hw_pos(s);
-    // If write cursor fell behind or wrapped past hw, resync 1 KiB ahead of DMA cursor
-    // and silence the gap so stale audio is not played.
-    const size_t lead = (s->wr_pos + kSbDmaBufBytes - hw) % kSbDmaBufBytes;
-    if (lead < 256u || lead > kSbDmaBufBytes - 512u) {
-        for (size_t i = 0; i < 1024u; ++i) {
-            s->dma_buf[(hw + i) % kSbDmaBufBytes] = sil;
-        }
-        s->wr_pos = (hw + 1024u) % kSbDmaBufBytes;
+    constexpr size_t kLead = 256u; // the DMA may get so far until the samples are there
+    if (!s->queued) s->queued = kLead;
+    const size_t frame = s->base.channels * (s->base.bits / 8u), room = kSbDmaBufBytes - kLead - s->queued;
+    size_t n = s->queued < kSbDmaBufBytes - kLead ? room : 0u;
+    if (n > bytes) n = bytes;
+    n -= n % frame;
+    for (size_t done = 0; done < n;) {
+        const size_t at = (s->played + s->queued) % kSbDmaBufBytes, part = n - done < kSbDmaBufBytes - at ? n - done : kSbDmaBufBytes - at;
+        __builtin_memcpy(s->dma_buf + at, static_cast<const uint8_t*>(pcm) + done, part);
+        s->queued += part, done += part;
     }
-
-    const auto* src = static_cast<const uint8_t*>(pcm);
-    int32_t ret = 0;
-    if (s->is_16bit) {
-        const size_t n = bytes & ~size_t(3u);
-        for (size_t i = 0; i < n; ++i) {
-            s->dma_buf[s->wr_pos] = src[i];
-            if (++s->wr_pos == kSbDmaBufBytes) s->wr_pos = 0u;
-        }
-        s->base.frames_played += n / 4u;
-        ret = static_cast<int32_t>(n);
-    } else {
-        // 8-bit unsigned mono conversion from interleaved S16_LE stereo
-        const size_t frames = bytes / 4u;
-        for (size_t f = 0; f < frames; ++f) {
-            const int16_t l = static_cast<int16_t>(static_cast<uint16_t>(src[f * 4u + 0u]) |
-                                                   (static_cast<uint16_t>(src[f * 4u + 1u]) << 8));
-            const int16_t r = static_cast<int16_t>(static_cast<uint16_t>(src[f * 4u + 2u]) |
-                                                   (static_cast<uint16_t>(src[f * 4u + 3u]) << 8));
-            const int32_t mono = ((static_cast<int32_t>(l) + static_cast<int32_t>(r)) >> 9) + 128;
-            const uint8_t u8 = static_cast<uint8_t>(mono < 0 ? 0 : (mono > 255 ? 255 : mono));
-            s->dma_buf[s->wr_pos] = u8;
-            if (++s->wr_pos == kSbDmaBufBytes) s->wr_pos = 0u;
-        }
-        s->base.frames_played += frames;
-        ret = static_cast<int32_t>(frames * 4u);
-    }
-
-    // Clear unread ring region ahead of wr_pos (up to hw) so auto-init DMA plays silence if writes stop.
-    const size_t hw_now = sb_dma_hw_pos(s);
-    const size_t tail = (hw_now + kSbDmaBufBytes - s->wr_pos) % kSbDmaBufBytes;
-    const size_t clear_n = (tail > 2048u) ? 2048u : tail;
-    for (size_t i = 0; i < clear_n; ++i) {
-        s->dma_buf[(s->wr_pos + i) % kSbDmaBufBytes] = sil;
-    }
-    return ret;
+    s->base.frames_played += n / frame;
+    return static_cast<int32_t>(n);
 }
 
 int32_t sb_read_pcm(SndDev* self, abi::IoRing& ring, void* pcm, size_t bytes) {
@@ -352,7 +283,7 @@ int32_t sb_read_pcm(SndDev* self, abi::IoRing& ring, void* pcm, size_t bytes) {
     }
     sb_ack_irq(s);
     if (!s->dma_running || !s->dma_capture) {
-        if (s->dma_running) dsp_write(s->io_base, s->is_16bit ? 0xD5u : 0xD0u); // halt playback DMA
+        if (s->dma_running) dsp_write(s->io_base, s->is_16bit ? kSbPause16 : kSbPause8); // halt playback DMA
         for (size_t i = 0; i < kSbDmaBufBytes; ++i) s->dma_buf[i] = s->is_16bit ? 0u : 0x80u;
         s->rd_pos = 0u;
         sb_start_capture_dma(s);
@@ -396,7 +327,7 @@ SndDev* probe_sb16_isa(abi::IoRing& ring) {
     if (found_base == 0) return nullptr;
 
     uint8_t major = 0, minor = 0;
-    if (!dsp_write(found_base, 0xE1u) || !dsp_read(found_base, &major) || !dsp_read(found_base, &minor)) {
+    if (!dsp_write(found_base, kSbVersion) || !dsp_read(found_base, &major) || !dsp_read(found_base, &minor)) {
         return nullptr;
     }
 
@@ -421,14 +352,14 @@ SndDev* probe_sb16_isa(abi::IoRing& ring) {
 
     // Read configured IRQ / DMA channels from SB16 mixer registers 0x80 / 0x81 if available.
     if (major >= 4u) {
-        const uint8_t irq_reg = mixer_read(found_base, 0x80u);
+        const uint8_t irq_reg = mixer_read(found_base, kSbMixerIrq);
         if (irq_reg != 0u && irq_reg != 0xFFu) {
             if (irq_reg & 0x02u)      g_sb.irq = 5u;
             else if (irq_reg & 0x04u) g_sb.irq = 7u;
             else if (irq_reg & 0x08u) g_sb.irq = 10u;
             else if (irq_reg & 0x01u) g_sb.irq = 2u;
         }
-        const uint8_t dma_reg = mixer_read(found_base, 0x81u);
+        const uint8_t dma_reg = mixer_read(found_base, kSbMixerDma);
         if (dma_reg != 0u && dma_reg != 0xFFu) {
             if (dma_reg & 0x02u)      g_sb.dma8 = 1u;
             else if (dma_reg & 0x08u) g_sb.dma8 = 3u;
@@ -446,6 +377,7 @@ SndDev* probe_sb16_isa(abi::IoRing& ring) {
     g_sb.base.bits        = (major >= 4u) ? 16u : 8u;
     g_sb.base.volume      = 100u;
     g_sb.base.write_pcm   = sb_write_pcm;
+    g_sb.base.poll        = sb_poll;
     g_sb.base.read_pcm    = sb_read_pcm;
     g_sb.base.set_rate    = sb_set_rate;
     g_sb.base.set_volume  = sb_set_volume;
