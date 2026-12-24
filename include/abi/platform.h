@@ -32,6 +32,10 @@ inline constexpr uint32_t kDevMapGpuTlbi = 24;
 // Maps the region of entry Sqe::offset of the "memory-region" list of platform device aux[0], a /reserved-memory node,
 // like kDevMapPlatform: addr/len = PlatformDevInfo (kind 0, the region's base and size).
 inline constexpr uint32_t kDevMapPlatformRegion = 25;
+// HAL service for the driver of platform device aux[0], e.g. the hypervisor calls of a device the hypervisor owns:
+// addr/len = PlatformCall. The HAL decides per device kind which ops exist and checks their arguments.
+inline constexpr uint32_t kDevMapPlatformCall = 27;
+inline constexpr uint32_t kPlatformCallDataMax = 512;
 inline constexpr uint32_t kDtNamesMax = 256;           // aux[2] stays below it
 inline constexpr uint32_t kDtNotPlatform = 0xFFFFFFFFu; // DtPhandleTarget::dev_index of other nodes
 enum PlatformDeviceKind : uint32_t {
@@ -107,6 +111,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformAppleAtcPhy = 93,  // Apple Silicon Type-C / USB4 PHY (apple,*-atcphy)
     kPlatformAppleDcpExt = 94,  // Apple Silicon external Display Coprocessor (apple,dcpext)
     kPlatformSgiCrime = 95,     // SGI O2 CRIME rendering engine and GBE display (sgi,crime), mmio_va: RE, GBE at +16 MiB
+    kPlatformSonyRsx = 96,      // PS3 RSX under LV1: local memory, regions 1-4 driver_info, dma_control, reports, XDR pool
 };
 
 struct PlatformDevInfo {
@@ -121,6 +126,16 @@ struct PlatformDevInfo {
     uint64_t mmio_phys; // Physical address of the first reg entry, which mmio_va maps.
 };
 static_assert(sizeof(PlatformDevInfo) == 72 && offsetof(PlatformDevInfo, mmio_phys) == 64);
+
+// In/out block of kDevMapPlatformCall; data/data_len: a buffer the op reads or fills, at most kPlatformCallDataMax bytes.
+struct PlatformCall {
+    uint32_t op;
+    uint32_t data_len;
+    uint64_t data;
+    uint64_t arg[6];
+    uint64_t ret[4];
+};
+static_assert(sizeof(PlatformCall) == 96);
 
 struct DtPhandleTarget {
     uint64_t mmio_phys;  // First reg entry of the node, 0 without one

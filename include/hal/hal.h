@@ -6,6 +6,7 @@
 
 #include "abi/calendar.h"
 #include "abi/cpuidle.h"
+#include "abi/platform.h"
 #include "abi/vm.h"
 #include "kern/mem.h"
 #include <stddef.h>
@@ -143,6 +144,14 @@ inline bool ctx_set_reg_from_table(const RegDesc* t, size_t n, TaskContext* ctx,
     return true;
 }
 
+// Further range of a device without a devicetree node: kDevMapPlatform aux[2] = 1 + its index.
+// PlatformDevice::regions points to static HAL data that lives as long as the boot information.
+struct PlatformRegion {
+    PhysAddr phys;
+    uint64_t size;
+    uint32_t map_flags; // kMapDevice, kMapWriteCombine; 0 for memory the CPU caches
+};
+
 struct PlatformDevice {
     PhysAddr phys;
     uint32_t size;
@@ -153,6 +162,9 @@ struct PlatformDevice {
     bool (*media_present)() = nullptr;
     char compat[32] = {};
     uint32_t fdt_node = 0; // Devicetree node: structure block offset + 1, 0 without one
+    uint32_t map_flags = kMapDevice; // of phys, as PlatformRegion::map_flags
+    const PlatformRegion* regions = nullptr;
+    uint32_t region_count = 0;
 };
 
 // Platform-normalized boot information passed from the pre-loaded HAL to the microkernel.
@@ -476,6 +488,12 @@ struct HalOps {
     bool (*vcpu_set_regs)(Vcpu& vcpu, const abi::VmRegs& in) = nullptr;
     // Called without the kernel lock and with interrupts off; false for an event the guest cannot take
     bool (*vcpu_run)(Vcpu& vcpu, abi::VmRun* run) = nullptr;
+
+    // kDevMapPlatformCall for the driver of dev; data holds call.data_len bytes, copied back after the call.
+    // Refuses by default: kErrNotImpl for kinds without ops. Each kind's ops are an allowlist that checks its
+    // arguments, numbered and laid out in an include/abi header shared with the driver (abi/sony_rsx.h).
+    // Runs under g_kern_lock: no op may block or wait.
+    int32_t (*platform_call)(const PlatformDevice& dev, abi::PlatformCall& call, void* data) = nullptr;
 
     // 64 bits of the CPU's true random number generator; false when it has none or it fails.
     bool (*random)(uint64_t* out) = nullptr;

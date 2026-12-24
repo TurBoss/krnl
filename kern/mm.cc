@@ -263,12 +263,13 @@ static int32_t gpu_tlbi_op(Task* t, const abi::Sqe& sqe) {
 }
 
 // Maps a platform device's /reserved-memory region, or a further reg entry, like kDevMapPlatform maps the first.
-static int32_t platform_map(Task* t, const hal::PlatformDevice& dev, uint64_t phys, uint64_t size, const abi::Sqe& sqe) {
+static int32_t platform_map(Task* t, const hal::PlatformDevice& dev, uint64_t phys, uint64_t size, const abi::Sqe& sqe,
+                            uint32_t attr = hal::kMapDevice) {
     if (size > 0xFFFFFFFFu) return abi::kErrTooBig;
     const uint64_t page = g_boot->page_size, offset = phys & (page - 1u);
     hal::VirtAddr va = 0;
     const uint64_t bytes = (offset + size + page - 1u) & ~(page - 1u);
-    const int32_t rc = dev_map_alloc(t, phys - offset, bytes, hal::kMapDevice, &va);
+    const int32_t rc = dev_map_alloc(t, phys - offset, bytes, attr, &va);
     if (rc != abi::kErrOk) return rc;
     abi::PlatformDevInfo info{.mmio_va = va + offset, .mmio_size = static_cast<uint32_t>(size), .irq = dev.irq,
                              .kind = dev.kind, .mac = {}, .reserved = {}, .clock_hz = dev.clock_khz * 1000u,
@@ -279,6 +280,30 @@ static int32_t platform_map(Task* t, const hal::PlatformDevice& dev, uint64_t ph
     return copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info)) ? abi::kErrOk : abi::kErrPerm;
 }
 
+// kDevMapPlatformCall: a HAL service for the driver of a device the caller may map.
+static int32_t platform_call_op(Task* t, const abi::Sqe& sqe) {
+    if (sqe.aux[0] >= g_boot->platform_device_count) return abi::kErrNoEnt;
+    const hal::PlatformDevice& dev = g_boot->platform_devices[sqe.aux[0]];
+    if (!(t->caps & platform_cap(dev.kind))) return abi::kErrPerm;
+    if (!g_hal->platform_call) return abi::kErrNotImpl;
+    abi::PlatformCall call{};
+    if (sqe.len != sizeof(call) || !copy_from_user(&call, static_cast<hal::VirtAddr>(sqe.addr), sizeof(call)))
+        return abi::kErrInval;
+    if (call.data_len > abi::kPlatformCallDataMax) return abi::kErrTooBig;
+    kern::ByteBuf bounce{};
+    if (!bounce.reserve(call.data_len)) return abi::kErrNoMem;
+    const uint32_t len = call.data_len;
+    int32_t rc = abi::kErrPerm;
+    if (!len || copy_from_user(bounce.data(), static_cast<hal::VirtAddr>(call.data), len)) {
+        rc = g_hal->platform_call(dev, call, bounce.data());
+        if ((len && !copy_to_user(static_cast<hal::VirtAddr>(call.data), bounce.data(), len)) ||
+            !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &call, sizeof(call)))
+            rc = abi::kErrPerm;
+    }
+    bounce.release();
+    return rc;
+}
+
 static int32_t lookup_rc(hal::fdt::Lookup rc) {
     return rc == hal::fdt::Lookup::kNoNode ? abi::kErrNotImpl
          : rc == hal::fdt::Lookup::kMalformed ? abi::kErrInval : abi::kErrNoEnt;
@@ -287,6 +312,7 @@ static int32_t lookup_rc(hal::fdt::Lookup rc) {
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     if (sqe.op_flags == abi::kDevMapDtProp || sqe.op_flags == abi::kDevMapDtPhandle) return dt_prop_op(t, sqe);
     if (sqe.op_flags == abi::kDevMapGpuTlbi) return gpu_tlbi_op(t, sqe);
+    if (sqe.op_flags == abi::kDevMapPlatformCall) return platform_call_op(t, sqe);
     if (sqe.op_flags == abi::kDevMapPciUsbScan) {
         constexpr uint32_t required = abi::kCapServer | abi::kCapConsole;
         if ((t->caps & required) != required) return abi::kErrPerm;
@@ -303,8 +329,13 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             return dev.media_present ? static_cast<int32_t>(dev.media_present()) : static_cast<int32_t>(abi::kErrNotImpl);
         if (sqe.aux[1] && dev.kind != sqe.aux[1]) return abi::kErrPerm;
         if (sqe.len != sizeof(abi::PlatformDevInfo)) return abi::kErrInval;
-        if (sqe.aux[2] == 0) return platform_map(t, dev, dev.phys, dev.size, sqe);
+        if (sqe.aux[2] == 0) return platform_map(t, dev, dev.phys, dev.size, sqe, dev.map_flags);
         if (sqe.aux[2] > 0xFFFFu) return abi::kErrNoEnt;
+        if (dev.fdt_node == 0 && dev.regions) {
+            if (sqe.aux[2] > dev.region_count) return abi::kErrNoEnt;
+            const hal::PlatformRegion& r = dev.regions[sqe.aux[2] - 1u];
+            return platform_map(t, dev, r.phys, r.size, sqe, r.map_flags);
+        }
         hal::fdt::FdtView fdt;
         if (dev.fdt_node == 0 || !open_boot_fdt(fdt)) return abi::kErrNotImpl;
         uint64_t phys = 0, size = 0;

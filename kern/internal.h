@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/acpi.h"
+#include "abi/devmap.h"
 #include "abi/dyn.h"
 #include "abi/hwreg.h"
 #include "abi/isa.h"
