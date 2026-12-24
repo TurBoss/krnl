@@ -601,9 +601,32 @@ struct PageFmt {
     }
 };
 
+size_t g_early_l1 = 0; // the GiB that map_early() gave a table
+
+// For what is read before map_ram(): the 2 MiB blocks of [from, to) in the first GiB of RAM or in one other.
+void map_early(uint64_t from, uint64_t to) {
+    constexpr uint64_t kGiB = 1ULL << 30;
+    const uint64_t base = from & ~(kGiB - 1u);
+    const bool first = base == kRamBase;
+    if (from < kRamBase || from >= kIdentityMax || (!first && (kRaspi4 || kRk3326))) return;
+    uint64_t* const l2 = first ? g_kern_l2 : g_tail_l2;
+    for (uint64_t pa = from & ~(kBlock2M - 1u); pa < to && pa - base < kGiB; pa += kBlock2M)
+        l2[(pa - base) / kBlock2M] = pa | (first ? ram_attrs(pa) : kRamAttr);
+    if (!first) {
+        g_early_l1 = base >> 30;
+        g_direct_l1[g_early_l1] = ptr_phys(&g_tail_l2[0]) | kDescValid | kDescTable;
+    }
+    asm volatile("dsb ishst; isb" ::: "memory");
+}
+
 // Maps all RAM the device tree describes into TTBR1 (kDirectBase + pa).
 void map_ram() {
     constexpr uint64_t kGiB = 1ULL << 30, kDevice = kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
+    if (g_early_l1) { // a table may become a block: break before make
+        g_direct_l1[g_early_l1] = 0;
+        for (uint64_t& e : g_tail_l2) e = 0;
+        asm volatile("dsb ishst; tlbi vmalle1; dsb ish; isb" ::: "memory");
+    }
     g_mem.clip(kDirectMax);
     uint64_t end = kRamBase;
     for (const hal::MemRegion& r : g_mem)
@@ -1681,6 +1704,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         constexpr char kMissingTree[] = "[hal] PINE A64+ requires a DTB in the first 128 MiB of RAM\n";
         console_write(kMissingTree, sizeof(kMissingTree) - 1);
         halt();
+    }
+    if (dtb_addr) { // its header, then all of it
+        map_early(dtb_addr, dtb_addr + sizeof(hal::fdt::Header));
+        const auto* const raw = reinterpret_cast<const uint8_t*>(phys_ptr(dtb_addr));
+        if (abi::rd_be32(raw) == hal::fdt::kMagic) map_early(dtb_addr, dtb_addr + abi::rd_be32(raw + offsetof(hal::fdt::Header, totalsize)));
     }
     discover_dtb_memory(dtb_addr);
     hal::fdt::FdtView fdt;
