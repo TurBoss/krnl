@@ -936,7 +936,7 @@ void test_pictures(uint32_t rounds) {
         const bool op_note = g_notes.erase("stencil operation");
         if (!gpusrv::g_fixed_exact_sw && dev()->fixed_exact) { // FIXED_CLOSEST: a closest mode is drawn and logged, not compared
             check(!g_notes.empty() || op_note || dev()->fixed_exact(dev(), *st), "%s: closest mode without a note", g_where.c_str());
-            if (!g_notes.empty()) {
+            if (!g_notes.empty() || op_note) { // the closest stencil operation changes later stencil tests and so the colours
                 ++t.closest;
                 continue;
             }
