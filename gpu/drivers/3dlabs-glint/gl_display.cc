@@ -30,18 +30,18 @@ uint32_t stride_code(uint32_t width_bytes, uint32_t& stride) {
 
 // One RAMDAC, behind the first MX: IBM indexed registers
 void rd_index(GlDev* d, uint32_t reg, uint8_t v) {
-    mx_wr(d, 0, kRdIndexHigh, reg >> 8 & 0xff), mx_wr(d, 0, kRdIndexLow, reg & 0xff), mx_wr(d, 0, kRdIndexData, v);
+    mx_wr(d, d->dac_mx, kRdIndexHigh, reg >> 8 & 0xff), mx_wr(d, d->dac_mx, kRdIndexLow, reg & 0xff), mx_wr(d, d->dac_mx, kRdIndexData, v);
 }
 uint8_t rd_index_read(GlDev* d, uint32_t reg) {
-    mx_wr(d, 0, kRdIndexLow, reg & 0xff), mx_wr(d, 0, kRdIndexHigh, reg >> 8 & 0xff);
-    return static_cast<uint8_t>(mx_rd(d, 0, kRdIndexData));
+    mx_wr(d, d->dac_mx, kRdIndexLow, reg & 0xff), mx_wr(d, d->dac_mx, kRdIndexHigh, reg >> 8 & 0xff);
+    return static_cast<uint8_t>(mx_rd(d, d->dac_mx, kRdIndexData));
 }
 
 // TI indexed registers
-void ti_w(GlDev* d, uint8_t reg, uint8_t v) { mx_wr(d, 0, kRdWriteAddr, reg), mx_wr(d, 0, kTiIndexData, v); }
+void ti_w(GlDev* d, uint8_t reg, uint8_t v) { mx_wr(d, d->dac_mx, kRdWriteAddr, reg), mx_wr(d, d->dac_mx, kTiIndexData, v); }
 uint8_t ti_r(GlDev* d, uint8_t reg) {
-    mx_wr(d, 0, kRdWriteAddr, reg);
-    return static_cast<uint8_t>(mx_rd(d, 0, kTiIndexData));
+    mx_wr(d, d->dac_mx, kRdWriteAddr, reg);
+    return static_cast<uint8_t>(mx_rd(d, d->dac_mx, kTiIndexData));
 }
 struct TiCtx {
     GlDev* d;
@@ -119,11 +119,11 @@ bool program_tvp(GlDev* d, const VideoRegs& v) {
 
 // 8 bits: the fixed RGB 3:3:2 palette; deeper pixels: a linear ramp through the palette
 void load_palette(GlDev* d, uint32_t depth) {
-    mx_wr(d, 0, kRdPixelMask, 0xff);
-    mx_wr(d, 0, kRdWriteAddr, 0);
+    mx_wr(d, d->dac_mx, kRdPixelMask, 0xff);
+    mx_wr(d, d->dac_mx, kRdWriteAddr, 0);
     for (uint32_t i = 0; i < 256; ++i) {
         const uint32_t c = depth == 8 ? rgb332_palette(i) : i * 0x010101u;
-        mx_wr(d, 0, kRdData, c >> 16 & 0xff), mx_wr(d, 0, kRdData, c >> 8 & 0xff), mx_wr(d, 0, kRdData, c & 0xff);
+        mx_wr(d, d->dac_mx, kRdData, c >> 16 & 0xff), mx_wr(d, d->dac_mx, kRdData, c >> 8 & 0xff), mx_wr(d, d->dac_mx, kRdData, c & 0xff);
     }
 }
 

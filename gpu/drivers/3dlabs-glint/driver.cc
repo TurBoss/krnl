@@ -361,6 +361,9 @@ FbDev* probe_3dlabs_glint_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
     if (dual(&d)) glint::w32(regs, kGCsrAperture, glint::r32(regs, kGCsrAperture) | kCsrSecondary);
+    // Oxygen GMX 2000: only the second MX reaches its TVP3030 (X glint_driver.c:1727-1736)
+    uint32_t subsys = 0;
+    if (gamma(&d) && dual(&d) && usr::pci_cfg_read32(ring, d.bdf, abi::kPciRegSubsys, &subsys) && subsys == kSubsysGmx2000) d.dac_mx = 1;
 
     // the frame buffer aperture of the Gamma or Delta, else the one of the only rasterizer (Linux glint_probe_memory)
     uintptr_t mem = abi::pci_bar_va(pinfo, 2);

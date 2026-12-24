@@ -62,6 +62,7 @@ constexpr uint32_t kClockMin = 16250, kClockMax = 220000; // MinClock and MaxClo
 // IBM RGB526/526DB at 40 MHz (glint_driver.c:1631-1633), TI TVP3026/3030 at 14.318 MHz with the index in kRdWriteAddr and
 // the data at kTiIndexData (TIramdac.c)
 constexpr uint32_t kRgb526RefKhz = 40000, kTiRefKhz = 14318, kTiIndexData = 0x4050;
+constexpr uint32_t kSubsysGmx2000 = 0x01063d3d; // PCI subsystem device << 16 | vendor of the Oxygen GMX 2000 (glint_regs.h:46)
 
 // MX graphics core tags beyond 3dlabs-common/glint.h (Mesa gamma_client.h)
 enum MxTag : uint32_t {

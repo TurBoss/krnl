@@ -51,6 +51,7 @@ struct Card {
     uint8_t rd[0x400] = {}; // IBM indexed registers
     // TI TVP3026/3030: indexed registers, N, M, P of the pixel, memory and loop PLL and their PLL address
     R::Dac dac = R::Dac::kRgb640;
+    uint32_t dac_mx = 0; // the MX that reaches the RAMDAC (the second on a GMX 2000)
     uint8_t ti[64] = {}, ti_pll[3][3] = {}, ti_pll_addr = 0, ti_index = 0;
     std::function<void(const std::string&)> error;
     std::function<bool(int, int)> dbg;
@@ -125,8 +126,8 @@ struct Card {
             return v;
         }
         if (!n && o == G::kDmaCount) return 0;
-        if (!n && o == R::kRdIndexData) return tvp() ? 0 : rd[(m.ctl[R::kRdIndexHigh / 4] << 8 | m.ctl[R::kRdIndexLow / 4]) & 0x3ff];
-        if (!n && o == R::kTiIndexData) return tvp() ? ti_read(ti_index) : 0;
+        if (n == dac_mx && o == R::kRdIndexData) return tvp() ? 0 : rd[(m.ctl[R::kRdIndexHigh / 4] << 8 | m.ctl[R::kRdIndexLow / 4]) & 0x3ff];
+        if (n == dac_mx && o == R::kTiIndexData) return tvp() ? ti_read(ti_index) : 0;
         if (front != R::Front::kGamma) {
             if (o == G::kInFifoSpace) return 15; // FIFOSize of the X driver (glint_driver.c:1611, 1643)
             if (o >= 0x800 && o < 0x1000 && front == R::Front::kNone && o != R::kDFifoDis) return fail("read of Delta register %x without a Delta", o), 0;
@@ -155,7 +156,7 @@ struct Card {
         }
         if (raster == R::Raster::k300sx && front == R::Front::kNone && o == R::kVtgModeCtl) return fail("VTGModeCtl of a 300SX alone");
         mx[n].ctl[o / 4] = v;
-        if (n && o >= R::kRdWriteAddr && o <= R::kRdIndexData) return fail("RAMDAC access through the second MX at %x", o);
+        if (n != dac_mx && ((o >= R::kRdWriteAddr && o <= R::kRdIndexData) || o == R::kTiIndexData)) return fail("RAMDAC access through MX %u at %x", n, o);
         if (o == R::kRdWriteAddr) pal_index = v & 255, pal_step = 0, pal_rgb = 0, ti_index = static_cast<uint8_t>(v);
         if (o == R::kTiIndexData) {
             if (!tvp()) return fail("TI indexed data written on an IBM RAMDAC");
@@ -166,7 +167,7 @@ struct Card {
             pal_rgb = pal_rgb << 8 | (v & 255);
             if (++pal_step == 3) palette[pal_index] = pal_rgb & 0xffffff, pal_index = (pal_index + 1) & 255, pal_step = 0, pal_rgb = 0;
         }
-        if (o == R::kRdIndexData) rd[(mx[0].ctl[R::kRdIndexHigh / 4] << 8 | mx[0].ctl[R::kRdIndexLow / 4]) & 0x3ff] = static_cast<uint8_t>(v);
+        if (o == R::kRdIndexData) rd[(mx[n].ctl[R::kRdIndexHigh / 4] << 8 | mx[n].ctl[R::kRdIndexLow / 4]) & 0x3ff] = static_cast<uint8_t>(v);
     }
 
     // --- logical command DMA: words through the page table ---

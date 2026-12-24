@@ -70,6 +70,7 @@ struct GlDev {
     Front front = Front::kGamma;
     Raster raster = Raster::kMx;
     Dac dac = Dac::kNone;
+    uint32_t dac_mx = 0; // the MX whose register file reaches the RAMDAC
     uint32_t sx_cpp = 0; // 300SX: bytes of the pixels FBModeSel sets, the only ones it draws (no PixelSize)
     uintptr_t mmio = 0; // Gamma or Delta BAR0 with the rasterizer register files, else the rasterizer's
     volatile uint8_t* vram = nullptr;

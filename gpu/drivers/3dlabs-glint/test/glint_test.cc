@@ -368,6 +368,35 @@ void check_dac(GL::Dac dac, uint32_t depth, const Board& bd) {
     }
 }
 
+// The Oxygen GMX 2000: two MX behind the Gamma, the TVP3030 reached only through the second
+void open_gmx() {
+    open_card(2);
+    g_emu.dac_mx = 1, g_emu.set_dac(GL::Dac::kTvp3030), g_gl.dac_mx = 1;
+    g_gl.dac = GL::dac_probe(&g_gl);
+    check(g_gl.dac == GL::Dac::kTvp3030, "GMX 2000: TVP3030 found as %s", GL::dac_name(g_gl.dac));
+    g_rig.name = "GMX 2000", g_rig.open = open_gmx;
+}
+void test_gmx(uint32_t rounds) {
+    open_gmx();
+    g_where = "GMX 2000, display";
+    fb::FbDev& b = g_gl.base;
+    const Board gmx{GL::Front::kGamma, GL::Raster::kMx, "GMX 2000"};
+    for (const uint32_t depth : {8u, 16u, 32u}) {
+        check(GL::gl_hw_set_mode(&b, 1024, 768, depth), "%s: mode at depth %u", g_where.c_str(), depth);
+        const uint32_t cpp = depth / 8, shift = 4 - (cpp == 1 ? 0 : cpp == 2 ? 1 : 2);
+        for (uint32_t n = 0; n < 2; ++n) {
+            auto C = [n](uint32_t off) { return g_emu.mx[n].ctl[off / 4]; };
+            check(C(GL::kVtgHLimit) == 1344u >> shift && C(GL::kVtgModeCtl) == GL::kGmxModeCtl && C(GL::kFbModeSel) == GL::kGmxFbModeSel,
+                  "%s, depth %u, MX %u: timing %u", g_where.c_str(), depth, n, C(GL::kVtgHLimit));
+        }
+        check_dac(GL::Dac::kTvp3030, depth, gmx);
+        uint32_t pal_bad = 0;
+        for (uint32_t i = 0; i < 256; ++i) pal_bad += g_emu.palette[i] != (cpp == 1 ? fb::rgb332_palette(i) : i * 0x010101u);
+        check(!pal_bad, "%s, depth %u: %u palette entries", g_where.c_str(), depth, pal_bad);
+    }
+    test_pictures(rounds);
+}
+
 // TXInit's timing of the other boards: polarity of the mode, gates two accesses earlier, the 300SX's FBModeSel and
 // its missing FIFODis and VTGModeCtl when alone; horizontal units and VTGModeCtl of the RAMDAC
 void test_board_display(const Board& bd, GL::Dac dac) {
@@ -567,6 +596,8 @@ int main(int argc, char** argv) {
         if (nmx == 1) open_card(1), test_2d(rounds);
     }
     test_screen_2d(rounds, "two MX", [] { open_card(2); }, 800, 600, 2);
+    const uint64_t seed = g_seed; // the rows after it as without the GMX 2000
+    test_gmx(rounds), g_seed = seed;
     for (const Board& bd : kBoards) {
         for (const GL::Dac dac : {GL::Dac::kRgb640, GL::Dac::kRgb526, GL::Dac::kRgb526db, GL::Dac::kTvp3026, GL::Dac::kTvp3030}) test_board_display(bd, dac);
         test_2d(rounds / 2 + 1); // the rig opens the board
