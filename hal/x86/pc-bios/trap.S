@@ -342,6 +342,26 @@ hal_vmx_vmexit_entry:
     mov %edi, 0x28(%ecx)
     mov %ebp, 0x30(%ecx)
     popl 0x10(%ecx)
+    /* 32-entry RSB fill to mitigate Spectre-RSB on VM-exit */
+    mov $16, %eax
+90:
+    call 92f
+91:
+    pause
+    lfence
+    jmp 91b
+92:
+    call 94f
+93:
+    pause
+    lfence
+    jmp 93b
+94:
+    add $8, %esp
+    dec %eax
+    jnz 90b
+    xor %ecx, %ecx
+    xor %edx, %edx
     mov $1, %eax
 .Lvmx_return:
     pop %edi

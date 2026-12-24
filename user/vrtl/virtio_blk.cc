@@ -29,7 +29,7 @@ bool discard(int fd, const abi::BlkDiscardRange& range) {
 } // namespace
 
 VirtioBlk::VirtioBlk(Vm& vm, int fd, uint64_t bytes, bool read_only, bool discards, uint32_t queues)
-    : VirtioWorkers(vm, {kVirtioPciVendor, kVirtioPciBlk, kVirtioIdBlk, 0x01, 0x00}, kVirtioBlkFSegMax | kVirtioBlkFFlush | kVirtioBlkFMultiQueue | (read_only ? kVirtioBlkFReadOnly : kVirtioBlkFWriteZeroes) | (discards ? kVirtioBlkFDiscard : 0u), queues), _fd(fd),
+    : VirtioWorkers(vm, {kVirtioPciVendor, kVirtioPciBlk, kVirtioIdBlk, 0x01, 0x00}, kVirtioBlkFSegMax | kVirtioBlkFFlush | kVirtioBlkFMultiQueue | (read_only ? kVirtioBlkFReadOnly : kVirtioBlkFWriteZeroes) | (discards ? kVirtioBlkFDiscard : 0u), queues, queues < 4u ? 4u : (queues > 8u ? 8u : queues)), _fd(fd),
       _read_only(read_only) {
     _config.capacity = bytes / kVirtioBlkSector;
     _config.seg_max = Virtqueue::kMax - 2u; // header and status

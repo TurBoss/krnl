@@ -407,7 +407,7 @@ struct AmdSvm {
         v.regs.r8  = in.r8;  v.regs.r9  = in.r9;  v.regs.r10 = in.r10; v.regs.r11 = in.r11;
         v.regs.r12 = in.r12; v.regs.r13 = in.r13; v.regs.r14 = in.r14; v.regs.r15 = in.r15;
         vmcb->rip = in.rip; vmcb->rflags = in.rflags | hw::kEflagsFixed;
-        vmcb->cr0 = in.cr0 & ~(kCr0Cd | kCr0Nw); vmcb->cr3 = in.cr3; vmcb->cr4 = in.cr4;
+        vmcb->cr0 = in.cr0 & ~(kCr0Cd | kCr0Nw); vmcb->cr3 = in.cr3; vmcb->cr4 = in.cr4 & ~hw::kCr4Osxsave;
         vmcb->efer = in.efer | hw::kEferSvme;
         auto cp = [](const abi::VmSeg& s) { return SvmSegReg{s.selector, s.attrib, s.limit, s.base}; };
         vmcb->cs = cp(in.cs); vmcb->ds = cp(in.ds); vmcb->es = cp(in.es); vmcb->ss = cp(in.ss);
@@ -490,6 +490,11 @@ struct AmdSvm {
                     v.dirty |= kCleanAsid;
                 }
                 v.map_changes = changes;
+            }
+            if ((vmcb->cr0 & (kCr0Cd | kCr0Nw)) != 0 || (vmcb->cr4 & hw::kCr4Osxsave) != 0) {
+                vmcb->cr0 &= ~(kCr0Cd | kCr0Nw);
+                vmcb->cr4 &= ~hw::kCr4Osxsave;
+                v.dirty |= kCleanCrx;
             }
             vmcb->clean_bits = vmcb_clean ? (~v.dirty & kCleanSupported) : 0u;
             v.dirty = 0;

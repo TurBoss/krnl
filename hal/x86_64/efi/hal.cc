@@ -62,6 +62,7 @@ extern uint8_t hal_reboot_start[];
 extern uint8_t hal_reboot_end[];
 uint32_t g_vm_md_clear = 0;
 uint32_t g_vm_l1d_flush = 0;
+uint32_t g_vm_ibpb = 0;
 uint16_t g_vm_verw_sel = 0x10;
 }
 
@@ -1460,11 +1461,34 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     const uint64_t fs_base = me.ctx ? me.ctx->tls : rdmsr(hw::kMsrFsBase);
     const bool ok = g_amd_svm.available
         ? g_amd_svm.run(svm_vcpu(v), me.id, me.svm_asids, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]), run)
-        : g_intel_vmx.run(vmx_vcpu(v), me.id, me.loaded_vmcs_pa, fs_base, run);
+        : g_intel_vmx.run(vmx_vcpu(v), me.id, me.loaded_vmcs_pa, fs_base, run, me.tss_io_open);
     fpu_save(fpu);
     // Both SVM (VMLOAD host_vmcb) and VT-x (VMCS_HOST_FS_BASE) already restored IA32_FS_BASE.
     ctx_load_fpu(me.ctx);
     return ok;
+}
+
+bool sync_npt_to_iommu(uint64_t table_pa, int level, uint64_t gpa_base, int32_t domain) {
+    const auto* entries = reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(table_pa));
+    const uint64_t step = 4096ULL << (level * 9);
+    for (size_t i = 0; i < 512u; ++i) {
+        const uint64_t e = entries[i];
+        if ((e & 1ULL) == 0) continue;
+        const uint64_t gpa = gpa_base + static_cast<uint64_t>(i) * step;
+        const bool writable = (e & 2ULL) != 0;
+        const uint64_t addr = e & 0x000FFFFFFFFFF000ULL;
+        if (level == 0) {
+            if (!g_amd_iommu.map_page(domain, gpa, addr, true, writable)) return false;
+        } else if (level == 1 && (e & (1ULL << 7)) != 0) {
+            for (size_t p = 0; p < 512u; ++p) {
+                const uint64_t off = static_cast<uint64_t>(p) * 4096u;
+                if (!g_amd_iommu.map_page(domain, gpa + off, addr + off, true, writable)) return false;
+            }
+        } else {
+            if (!sync_npt_to_iommu(addr, level - 1, gpa, domain)) return false;
+        }
+    }
+    return true;
 }
 
 bool vm_attach_pci_op(hal::Vm& vm, uint16_t bdf) {
@@ -1472,12 +1496,46 @@ bool vm_attach_pci_op(hal::Vm& vm, uint16_t bdf) {
     if (bdf >= hal::x86::AmdIommu::kDevTabBdfs || g_amd_iommu.is_device_attached(bdf)) return false;
     if (pci_read32(static_cast<uint8_t>(bdf >> 8), static_cast<uint8_t>((bdf >> 3) & 31u), static_cast<uint8_t>(bdf & 7u), 0) == 0xFFFFFFFFu) return false;
     int32_t& domain = svm_vm(vm).iommu_dom;
-    if (domain < 0) domain = g_amd_iommu.create_domain();
-    return domain >= 0 && g_amd_iommu.attach_device(domain, bdf);
+    bool fresh = false;
+    if (domain < 0) {
+        domain = g_amd_iommu.create_domain();
+        if (domain < 0) return false;
+        fresh = true;
+        if (svm_vm(vm).npt_root_pa != 0 && !sync_npt_to_iommu(svm_vm(vm).npt_root_pa, 3, 0, domain)) {
+            g_amd_iommu.destroy_domain(domain);
+            domain = -1;
+            return false;
+        }
+    }
+    if (!g_amd_iommu.attach_device(domain, bdf)) {
+        if (fresh) {
+            g_amd_iommu.destroy_domain(domain);
+            domain = -1;
+        }
+        return false;
+    }
+    return true;
 }
 
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
+    {
+        uint32_t max_leaf = 0, b = 0, c = 0, d = 0, max_ext = 0x80000000u;
+        asm volatile("cpuid" : "+a"(max_leaf), "=b"(b), "=c"(c), "=d"(d));
+        bool ibpb = false;
+        if (max_leaf >= 7u) {
+            uint32_t a7 = 7u, b7 = 0, c7 = 0, d7 = 0;
+            asm volatile("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "+d"(d7));
+            if (d7 & (1u << 26)) ibpb = true; // Intel IBRS/IBPB
+        }
+        asm volatile("cpuid" : "+a"(max_ext), "=b"(b), "=c"(c), "=d"(d));
+        if (max_ext >= 0x80000008u) {
+            uint32_t a8 = 0x80000008u, b8 = 0, c8 = 0, d8 = 0;
+            asm volatile("cpuid" : "+a"(a8), "=b"(b8), "+c"(c8), "+d"(d8));
+            if (b8 & (1u << 12)) ibpb = true; // AMD IBPB
+        }
+        if (ibpb && hal_wrmsr_safe(hw::kMsrPredCmd, 1ULL) == 0) g_vm_ibpb = 1u;
+    }
     // With PCIDs the ID is the 12-bit PCID (0 is the kernel's); without, IDs are bounded only by memory.
     g_aspaces.init(callbacks, phys_ptr, g_pcid_enabled ? 4095u : 0u);
     if (!hal::cmdline_has(g_cmdline, "iommu=off") && g_acpi.ivrs && g_acpi.ivrs_len >= 48u) {

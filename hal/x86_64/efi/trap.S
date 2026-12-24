@@ -437,6 +437,13 @@ hal_svm_vmenter:
     mov %rcx, 0x10(%rdx)
 
     FILL_RSB
+    cmpl $0, g_vm_ibpb(%rip)
+    jz .Lsvm_no_ibpb
+    mov $0x49, %ecx       /* IA32_PRED_CMD = IBPB */
+    mov $1, %eax
+    xor %edx, %edx
+    wrmsr
+.Lsvm_no_ibpb:
     xor %eax, %eax
     xor %ecx, %ecx
     xor %edx, %edx
@@ -541,6 +548,13 @@ hal_vmx_vmexit_entry:
     mov %rax, 0x10(%rcx)
 
     FILL_RSB
+    cmpl $0, g_vm_ibpb(%rip)
+    jz .Lvmx_no_ibpb
+    mov $0x49, %ecx       /* IA32_PRED_CMD = IBPB */
+    mov $1, %eax
+    xor %edx, %edx
+    wrmsr
+.Lvmx_no_ibpb:
     xor %ecx, %ecx
     xor %edx, %edx
     xor %r8d, %r8d

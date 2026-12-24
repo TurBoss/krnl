@@ -2120,7 +2120,7 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     auto* fpu = g_vmx.at<uint8_t>(vcpu.fpu_pa);
     ctx_store(me.ctx);
     fpu_restore(fpu);
-    const bool ok = g_vmx.run(vcpu, me.id, me.loaded_vmcs_pa, 0, run);
+    const bool ok = g_vmx.run(vcpu, me.id, me.loaded_vmcs_pa, 0, run, me.tss_io_open);
     fpu_save(fpu);
     ctx_load(me.ctx);
     return ok;

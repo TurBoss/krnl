@@ -197,6 +197,7 @@ private:
     std::string _line, _input; // being typed; typed and not yet read
     size_t _input_at = 0;
     uint16_t _psp = 0, _dta[2] = {}, _last_error = 0, _child_code = 0, _strategy = 0;
+    int _root_fd = -1;
     int _exit_code = -1;
 };
 

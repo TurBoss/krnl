@@ -117,12 +117,45 @@ int Share::verify_no_symlinks(const std::string& path, bool check_leaf) const {
     return 0;
 }
 
+int open_parent_nofollow(int root_fd, const char* rel, std::string& leaf) {
+    int dir = root_fd;
+    const char* p = rel;
+    while (*p == '/') ++p;
+    for (;;) {
+        const char* slash = strchr(p, '/');
+        if (!slash) {
+            leaf.assign(p);
+            if (leaf.empty() || leaf == "." || leaf == "..") {
+                if (dir != root_fd) close(dir);
+                return -EINVAL;
+            }
+            return dir;
+        }
+        const std::string comp(p, static_cast<size_t>(slash - p));
+        if (comp.empty() || comp == "." || comp == "..") {
+            if (dir != root_fd) close(dir);
+            return -EINVAL;
+        }
+        const int next = openat(dir, comp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | kNoFollow);
+        if (dir != root_fd) close(dir);
+        if (next < 0) return -errno;
+        dir = next;
+        p = slash + 1;
+        while (*p == '/') ++p;
+    }
+}
+
 int Share::open_regular(const std::string& path, int flags, const struct stat* expected, mode_t create_mode) const {
-    if (path.size() <= _directory.size() + 1u) return EISDIR;
+    if (path.size() <= _directory.size() + 1u) return -EISDIR;
     const char* const rel = path.c_str() + _directory.size() + 1u;
+    std::string leaf;
+    const int parent = open_parent_nofollow(_root_fd, rel, leaf);
+    if (parent < 0) return parent;
     const int oflags = flags | O_CLOEXEC | kNoFollow;
-    const int fd = (oflags & O_CREAT) ? openat(_root_fd, rel, oflags, create_mode) : openat(_root_fd, rel, oflags);
-    if (fd < 0) return -errno;
+    const int fd = (oflags & O_CREAT) ? openat(parent, leaf.c_str(), oflags, create_mode) : openat(parent, leaf.c_str(), oflags);
+    const int open_err = errno;
+    if (parent != _root_fd) close(parent);
+    if (fd < 0) return -open_err;
     struct stat fst{};
     if (fstat(fd, &fst) != 0) {
         const int err = errno;

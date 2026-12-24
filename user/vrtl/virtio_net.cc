@@ -134,11 +134,13 @@ void VirtioNet::accept_connections(const pollfd* fds) {
 }
 
 // Returns whether more frames wait. Releases tx_queue.mutex before delivering frames.
-bool VirtioNet::transmit(Lane& lane, Chain& chain, std::vector<std::vector<uint8_t>>& local_tx) {
+bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& scratch) {
     constexpr size_t kEthBytes = 14, kMaxTxFrame = 65535u + kEthBytes;
     const uint32_t i = lane.index * 2u + 1u;
     const size_t hdr = header();
-    std::vector<std::vector<uint8_t>> batch;
+    const bool single_lane = _lane_count == 1;
+    TxBatch& dst = single_lane ? local_tx : scratch;
+    dst.clear();
     bool more = false;
     {
         Virtqueue& q = queue(i);
@@ -149,9 +151,10 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, std::vector<std::vector<uint8
             if (chain.readable() > hdr) {
                 const size_t bytes = chain.readable() - hdr;
                 if (bytes <= kMaxTxFrame) {
-                    std::vector<uint8_t> frame(bytes);
-                    chain.read(hdr, frame.data(), bytes);
-                    batch.push_back(std::move(frame));
+                    const size_t base = dst.data.size();
+                    dst.data.resize(base + bytes);
+                    chain.read(hdr, dst.data.data() + base, bytes);
+                    dst.ends.push_back(static_cast<uint32_t>(base + bytes));
                 }
             }
             q.put(_vm, chain.head(), 0);
@@ -162,17 +165,24 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, std::vector<std::vector<uint8
         }
         more = running() && q.ask(_vm, true);
     }
+    if (single_lane) return more;
     uint32_t woken = 0;
     static_assert(kMaxLanes <= sizeof(woken) * 8u);
-    for (std::vector<uint8_t>& frame : batch) {
-        const uint32_t target = _lane_count > 1 ? Nat::hash(frame.data(), frame.size()) % _lane_count : 0;
+    uint32_t start = 0;
+    for (const uint32_t end : scratch.ends) {
+        const uint8_t* const ptr = scratch.data.data() + start;
+        const size_t len = end - start;
+        start = end;
+        const uint32_t target = Nat::hash(ptr, len) % _lane_count;
         if (target == lane.index) {
-            local_tx.push_back(std::move(frame));
+            const size_t base = local_tx.data.size();
+            local_tx.data.insert(local_tx.data.end(), ptr, ptr + len);
+            local_tx.ends.push_back(static_cast<uint32_t>(base + len));
         } else {
             Lane& to = _lanes[target];
             Guard guard(to.tx_mutex);
             if (to.pending_tx.size() < Lane::kMaxPendingTx) {
-                to.pending_tx.push_back(std::move(frame));
+                to.pending_tx.emplace_back(ptr, ptr + len);
                 woken |= 1u << target;
             }
         }
@@ -184,7 +194,7 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, std::vector<std::vector<uint8
 
 void VirtioNet::Lane::work() {
     Chain chain;
-    std::vector<std::vector<uint8_t>> local_tx;
+    TxBatch local_tx, scratch;
     std::deque<std::vector<uint8_t>> remote_tx;
     std::vector<PendingAccept> accepts;
     usr::Vec<pollfd> fds;
@@ -196,7 +206,7 @@ void VirtioNet::Lane::work() {
         for (size_t i = 0; i < listeners; ++i) fds.push({card->_ports[i].fd, POLLIN, 0});
         if (index == 0 && card->_lane_count > 1 && card->running()) card->control();
         local_tx.clear();
-        const bool more = card->running() && card->transmit(*this, chain, local_tx);
+        const bool more = card->running() && card->transmit(*this, chain, local_tx, scratch);
         remote_tx.clear();
         accepts.clear();
         {
@@ -213,7 +223,11 @@ void VirtioNet::Lane::work() {
                     if (nat) nat->accept(a.fd, a.guest_port, a.remote, a.remote_port);
                     else close(a.fd);
                 }
-                for (const std::vector<uint8_t>& f : local_tx) net->input(f.data(), f.size());
+                uint32_t pos = 0;
+                for (const uint32_t end : local_tx.ends) {
+                    net->input(local_tx.data.data() + pos, end - pos);
+                    pos = end;
+                }
                 for (const std::vector<uint8_t>& f : remote_tx) net->input(f.data(), f.size());
                 net->flush();
                 const uint32_t i = card->receiving_index(index);

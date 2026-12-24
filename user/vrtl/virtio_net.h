@@ -27,6 +27,11 @@ public:
     ~VirtioNet() override;
 
 private:
+    struct TxBatch {
+        std::vector<uint8_t> data;
+        std::vector<uint32_t> ends;
+        void clear() { data.clear(), ends.clear(); }
+    };
     struct PendingAccept {
         int fd;
         uint16_t guest_port;
@@ -72,7 +77,7 @@ private:
     Virtqueue& receiving(uint32_t lane) { return queue(receiving_index(lane)); }
     uint32_t receiving_index(uint32_t lane) const { return lane % __atomic_load_n(&_pairs, __ATOMIC_SEQ_CST) * 2u; }
     size_t header() const { return sizeof(hw::VirtioNetHdr) + (accepted(hw::kVirtioFVersion1) || accepted(hw::kVirtioNetFMergeable) ? sizeof(uint16_t) : 0u); }
-    bool transmit(Lane& lane, Chain& chain, std::vector<std::vector<uint8_t>>& local_tx);
+    bool transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& scratch);
     void control();
     void accept_connections(const pollfd* fds);
 

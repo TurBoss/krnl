@@ -438,8 +438,9 @@ struct IntelVmx : Vmcs {
         vmwrite(kVmcsCr0Mask, mask);
         vmwrite(kVmcsCr0Shadow, cr0);
         vmwrite(kVmcsGuestCr0, ((cr0 & ~(kCr0Cd | kCr0Nw)) | force1) & rdmsr(kMsrVmxCr0Fixed1));
-        vmwrite(kVmcsCr4Mask, vcpu.unpaged ? ~0ULL : shadowed ? f4 | kPagingCr4 : f4);
-        vmwrite(kVmcsCr4Shadow, cr4);
+        vmwrite(kVmcsCr4Mask, vcpu.unpaged ? ~0ULL : shadowed ? f4 | kPagingCr4 | hw::kCr4Osxsave : f4 | hw::kCr4Osxsave);
+        vmwrite(kVmcsCr4Shadow, cr4 & ~hw::kCr4Osxsave);
+        cr4 &= ~hw::kCr4Osxsave;
         if (shadowed) {
             cr4 &= ~(kPagingCr4 | hw::kCr4Pcide);
         } else if (vcpu.unpaged) {
@@ -739,19 +740,20 @@ struct IntelVmx : Vmcs {
     }
 
     // Runs the guest up to an exit for the caller. Host interrupts stay pending until the host enables them.
-    bool run(Vcpu& vcpu, uint32_t cpu, uint64_t& cpu_loaded_pa, uint64_t host_fs_base, abi::VmRun* io) {
+    bool run(Vcpu& vcpu, uint32_t cpu, uint64_t& cpu_loaded_pa, uint64_t host_fs_base, abi::VmRun* io, bool restore_tr = true) {
         if (!load_vmcs(vcpu, cpu, cpu_loaded_pa)) return false;
         TablePtr gdt, idt;
         asm volatile("sgdt %0; sidt %1" : "=m"(gdt), "=m"(idt));
         const bool ok = run_current(vcpu, cpu, host_fs_base, io);
-        restore_tables(gdt, idt);
+        restore_tables(gdt, idt, restore_tr);
         return ok;
     }
 
 private:
     // A VM exit sets fixed limits; that of TR cuts off the I/O permission bitmap (SDM 3C, 28.5.2).
-    static void restore_tables(const TablePtr& gdt, const TablePtr& idt) {
+    static void restore_tables(const TablePtr& gdt, const TablePtr& idt, bool restore_tr) {
         asm volatile("lgdt %0; lidt %1" : : "m"(gdt), "m"(idt));
+        if (!restore_tr) return;
         uint16_t tr = 0;
         asm volatile("str %0" : "=r"(tr));
         reinterpret_cast<volatile uint8_t*>(gdt.base)[(tr & ~7u) + 5u] &= static_cast<uint8_t>(~2u); // LTR takes no busy TSS
@@ -1112,7 +1114,7 @@ private:
             cr0 = v;
         } else if (cr == 3u) cr3 = v & ~(1ULL << 63);
         else if (cr == 4u) {
-            const uint64_t allowed_cr4 = rdmsr(kMsrVmxCr4Fixed1) & ~hw::kCr4Vmxe;
+            const uint64_t allowed_cr4 = rdmsr(kMsrVmxCr4Fixed1) & ~(hw::kCr4Vmxe | hw::kCr4Osxsave);
             if ((v & ~allowed_cr4) != 0 ||
                 ((v & hw::kCr4Pcide) && !(guest_efer(vcpu) & hw::kEferLma)) ||
                 (!(v & hw::kCr4Pae) && (guest_efer(vcpu) & hw::kEferLma))) {

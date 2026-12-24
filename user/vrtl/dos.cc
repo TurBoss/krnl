@@ -19,6 +19,7 @@ namespace vrtl {
 using namespace hw;
 
 bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
+    if (_root_fd < 0) _root_fd = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     install(machine);
     _ems.install(_ems_mib);
     if (Dpmi::wanted(_vm.caps())) _dpmi.install(machine), _extended = false;

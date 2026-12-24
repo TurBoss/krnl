@@ -45,6 +45,7 @@ void dos_time(time_t when, uint16_t& time, uint16_t& date) {
 Dos::~Dos() {
     for (File& f : _files)
         if (f.kind == File::kHost) close(f.fd);
+    if (_root_fd >= 0) close(_root_fd);
 }
 
 uint16_t Dos::dos_error() {
@@ -192,8 +193,48 @@ uint16_t Dos::open_file(const std::string& name, uint8_t mode, int flags, uint16
         int open_flags = flags | (mode == 0 ? O_RDONLY : mode == 1 ? O_WRONLY : O_RDWR) | O_NONBLOCK | O_CLOEXEC;
 #ifdef O_NOFOLLOW
         open_flags |= O_NOFOLLOW;
+        constexpr int kNoFollow = O_NOFOLLOW;
+#else
+        constexpr int kNoFollow = 0;
 #endif
-        f.fd = open(f.path.c_str(), open_flags, 0666);
+        if (_root_fd >= 0 && f.path.size() > 2 && f.path[0] == '.' && f.path[1] == '/') {
+            int dir = _root_fd;
+            const char* p = f.path.c_str() + 2;
+            bool bad = false;
+            std::string leaf;
+            for (;;) {
+                const char* slash = strchr(p, '/');
+                if (!slash) {
+                    leaf.assign(p);
+                    if (leaf.empty() || leaf == "." || leaf == "..") bad = true;
+                    break;
+                }
+                const std::string comp(p, static_cast<size_t>(slash - p));
+                if (comp.empty() || comp == "." || comp == "..") {
+                    bad = true;
+                    break;
+                }
+                const int next = openat(dir, comp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | kNoFollow);
+                if (dir != _root_fd) close(dir);
+                if (next < 0) {
+                    dir = -1;
+                    break;
+                }
+                dir = next;
+                p = slash + 1;
+            }
+            if (bad) {
+                if (dir >= 0 && dir != _root_fd) close(dir);
+                return kDenied;
+            }
+            if (dir < 0) return dos_error();
+            f.fd = openat(dir, leaf.c_str(), open_flags, 0666);
+            const int saved = errno;
+            if (dir != _root_fd) close(dir);
+            errno = saved;
+        } else {
+            f.fd = open(f.path.c_str(), open_flags, 0666);
+        }
         if (f.fd < 0) return dos_error();
         if (fstat(f.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
             close(f.fd);

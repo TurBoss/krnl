@@ -30,10 +30,10 @@ void VirtioSound::give(uint32_t i, const Chain& chain, size_t written) {
 }
 
 void VirtioSound::work() {
-    constexpr uint64_t kStepNs = 5'000'000;
+    constexpr uint64_t kMinStepNs = 2'000'000, kMaxStepNs = 20'000'000;
     for (;;) {
         const uint32_t seen = _work.count();
-        bool busy = false;
+        uint64_t wait_ns = kNever;
         {
             Guard guard(_mutex);
             for (Chain chain; take(kVirtioSoundControl, chain);) {
@@ -54,14 +54,23 @@ void VirtioSound::work() {
             }
             for (Stream& s : _streams) {
                 if (!running() && s.out) s.out.close(_ring);
-                if (s.started) play(s), busy = true;
+                if (!s.started) continue;
+                play(s);
+                if (!s.buffers.empty()) {
+                    const uint64_t bps = uint64_t{s.params.rate} * s.params.channels * (s.params.bits / 8u);
+                    const uint64_t queued = s.out.queued();
+                    uint64_t step = bps && queued ? (queued * 1'000'000'000ULL) / (bps * 2u) : kMinStepNs;
+                    if (step < kMinStepNs) step = kMinStepNs;
+                    if (step > kMaxStepNs) step = kMaxStepNs;
+                    if (step < wait_ns) wait_ns = step;
+                }
             }
             for (const uint32_t i : {uint32_t{kVirtioSoundControl}, uint32_t{kVirtioSoundTx}}) {
                 Guard queue_guard(queue(i).mutex);
                 if (running() && queue(i).ask(_vm, true)) _work.signal();
             }
         }
-        _work.wait(seen, busy ? kStepNs : kNever);
+        _work.wait(seen, wait_ns);
     }
 }
 
