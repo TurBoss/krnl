@@ -29,7 +29,8 @@ struct BitRows {
 };
 
 bool tuple_def(const LInst& i) {
-    return i.op == LOp::kLoad || i.op == LOp::kTex || i.op == LOp::kIter || i.op == LOp::kLdcf || i.d64;
+    return i.op == LOp::kLoad || i.op == LOp::kTex || i.op == LOp::kLdTile || i.op == LOp::kIter || i.op == LOp::kLdcf ||
+           i.d64;
 }
 
 template <class F> void members(const Lir& L, uint32_t v, F f) {
@@ -324,6 +325,7 @@ struct Ra {
                 break;
             }
             case LOp::kStTile: e.st_tile(static_cast<isa::MemFmt>(i.aux), i.aux2, isa::r32(phys[i.s[0].v]), i.aux3); break;
+            case LOp::kLdTile: e.ld_tile(static_cast<isa::MemFmt>(i.aux), i.aux2, isa::d32(phys[i.d]), i.aux3); break;
             case LOp::kZs: e.zs_emit_depth(phys[i.s[0].v]); break;
             case LOp::kDiscard: e.sample_mask(0xff, 0); break;
             case LOp::kWaitPix: e.wait_pix(i.aux, i.aux2); break;

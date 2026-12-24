@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 
+#include "core/pipe.h"
 #include "core/shader/ir.h"
 #include "core/vec.h"
 #include "drivers/apple-agx/isa.h"
@@ -32,6 +33,7 @@ enum class UniformKind : uint8_t {
     kAttribAddrHi,
     kTexSize,      // unit a: b = 0 width, 1 height, 2 depth or layers (cube arrays: layers / 6), 3 levels
     kBaseInstance, // first instance of the draw
+    kBlendColor,   // component a of the blend constant, clamped as RtKind b
 };
 
 struct Uniform {
@@ -51,10 +53,16 @@ struct VertexAttrib {
     uint32_t stride = 0, divisor = 0; // divisor 0: per vertex
 };
 
+// Colour targets are blended in the fragment shader through ld_tile / st_tile: the hardware has no blender
+enum class RtKind : uint8_t { kFloat, kUnorm, kSnorm, kInt };
 struct RenderTarget {
     bool used = false;
     isa::MemFmt fmt = isa::MemFmt::kI32;
     uint32_t offset = 0; // byte offset of the target in the tile buffer of a pixel (UNVERIFIED layout)
+    uint8_t comps = 4;   // components of the format
+    RtKind kind = RtKind::kFloat;
+    uint8_t bits[4] = {}; // unorm channel bits, for logic ops
+    gpu::pipe::Blend blend;
 };
 
 struct Key {
@@ -82,6 +90,7 @@ struct Program {
     uint32_t vs_slots = 0;      // VS: slots written, position in 0..3
     uint32_t gprs = 0;          // 32-bit registers used, r0 included
     bool kills = false, writes_depth = false, derivs = false;
+    bool reads_tib = false;     // FS: reads or partially writes the tile buffer (translucent pass)
     uint32_t tex_units = 0;     // highest texture unit + 1
     const char* error = nullptr;
 };

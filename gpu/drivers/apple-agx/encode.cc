@@ -65,8 +65,14 @@ bool same_attrib(const VertexAttrib& a, const VertexAttrib& b) {
     return a.used == b.used && a.fmt == b.fmt && a.comps == b.comps && a.conv == b.conv && a.alpha_int == b.alpha_int &&
            a.stride == b.stride && a.divisor == b.divisor;
 }
+bool same_blend(const pp::Blend& a, const pp::Blend& b) {
+    return a.enable == b.enable && a.src_rgb == b.src_rgb && a.dst_rgb == b.dst_rgb && a.eq_rgb == b.eq_rgb &&
+           a.src_a == b.src_a && a.dst_a == b.dst_a && a.eq_a == b.eq_a && a.color_mask == b.color_mask &&
+           a.logic == b.logic && a.logic_op == b.logic_op;
+}
 bool same_rt(const RenderTarget& a, const RenderTarget& b) {
-    return a.used == b.used && a.fmt == b.fmt && a.offset == b.offset;
+    return a.used == b.used && a.fmt == b.fmt && a.offset == b.offset && a.comps == b.comps && a.kind == b.kind &&
+           __builtin_memcmp(a.bits, b.bits, sizeof(a.bits)) == 0 && same_blend(a.blend, b.blend);
 }
 bool matches(const Variant& v, const Key& k) {
     if (v.clip_z != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.link.size() != k.link.size()) return false;
@@ -406,6 +412,10 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
             v = tex_size(st.tex[stage][u.a].tex, u.b);
             break;
         case UniformKind::kBaseInstance: v = d.base_instance; break;
+        case UniformKind::kBlendColor:
+            if (u.a >= 4) return fail(why, "blend constant");
+            v = blend_color_word(st, u);
+            break;
         }
         wr32(cpu + 4 * k, v);
     }
@@ -636,11 +646,6 @@ bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     if (st.ms.alpha_to_coverage || st.ms.alpha_to_one || st.ms.per_sample(pp::target_samples(st)) ||
         (st.ms.mask & ((1u << pp::target_samples(st)) - 1u)) != ((1u << pp::target_samples(st)) - 1u))
         return fail(why, "multisample state");
-    for (uint32_t i = 0; i < st.ncolor && i < kMaxRenderTargets; ++i) {
-        if (!st.color[i].valid()) continue;
-        const pp::Blend& b = st.blend[i];
-        if (b.enable || b.logic || (b.color_mask & 0xfu) != 0xfu) return fail(why, "blending in the shader");
-    }
     for (uint32_t s = 0; s < pp::kGfxStages; ++s)
         for (uint32_t u = 0; u < pp::kMaxUnits; ++u)
             if (st.tex[s][u].bound() && st.tex[s][u].samp.lod_bias != 0.0f) return fail(why, "sampler LOD bias");
@@ -666,9 +671,7 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     if (!ok) return fail(why, "out of memory");
     for (uint32_t i = 0; i < st.ncolor && i < kMaxRenderTargets; ++i) {
         if (!st.color[i].valid()) continue;
-        fmt::Info fi;
-        if (!fmt::info(st.color[i].fmt, fi) || !fi.renderable) return fail(why, "render target format");
-        fk.rts[i].used = true, fk.rts[i].fmt = fi.tib, fk.rts[i].offset = pr.tib.offset[i];
+        if (!target_key(st, i, pr.tib.offset[i], fk.rts[i])) return fail(why, "render target format");
     }
     pr.vs = variant(g, vs, *st.vs_ir, vk, why);
     if (!pr.vs) return false;
@@ -1015,6 +1018,33 @@ bool vertex_format(PipeFmt f) {
     return attrib_fmt(f, a);
 }
 
+bool target_key(const pp::State& st, uint32_t i, uint32_t offset, RenderTarget& rt) {
+    fmt::Info fi;
+    if (i >= kMaxRenderTargets || !fmt::info(st.color[i].fmt, fi) || !fi.renderable) return false;
+    const pp::FmtInfo& pf = pp::fmt_info(st.color[i].fmt);
+    rt = RenderTarget{};
+    rt.used = true, rt.fmt = fi.tib, rt.offset = offset, rt.comps = pf.comps;
+    rt.kind = pf.kind == pp::kUnorm ? RtKind::kUnorm : pf.kind == pp::kSnorm ? RtKind::kSnorm
+            : pp::fmt_is_integer(st.color[i].fmt) ? RtKind::kInt : RtKind::kFloat;
+    for (uint32_t c = 0; c < 4; ++c) rt.bits[c] = fi.bits[c];
+    // Fields without effect stay at their defaults: no extra variants. A logic op disables blending (GL 4.6 17.3.9).
+    const pp::Blend& b = st.blend[i];
+    if (b.logic) rt.blend.logic = true, rt.blend.logic_op = b.logic_op;
+    else if (b.enable) rt.blend = b;
+    rt.blend.color_mask = b.color_mask & 0xf;
+    return true;
+}
+
+uint32_t blend_color_word(const pp::State& st, const Uniform& u) {
+    float c = u.a < 4 ? st.blend_color[u.a] : 0.0f;
+    const RtKind k = static_cast<RtKind>(u.b);
+    if (k == RtKind::kUnorm || k == RtKind::kSnorm) {
+        const float lo = k == RtKind::kSnorm ? -1.0f : 0.0f;
+        c = c < lo ? lo : c > 1.0f ? 1.0f : c;
+    }
+    return __builtin_bit_cast(uint32_t, c);
+}
+
 bool supported(const Gpu& g, const pp::State& st, const pp::Draw& d, const char** why) {
     Prepared pr;
     return prepare(g, st, d, pr, why);
@@ -1063,7 +1093,9 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
     fc.stencil = fc.two_sided_stencil = st.ds.stencil;
     fc.tag_write_disable = st.rs.flags & abi::kPipeRsDiscard;
     fc.disable_tri_merging = points || lines;
-    fc.pass = fp.kills ? desc::PassType::kPunchThrough : desc::PassType::kOpaque;
+    // agx_linker.c:219-226
+    fc.pass = fp.reads_tib ? (fp.kills ? desc::PassType::kTranslucentPunchThrough : desc::PassType::kTranslucent)
+                           : (fp.kills ? desc::PassType::kPunchThrough : desc::PassType::kOpaque);
     ppp.scissor_index = scissor_index, ppp.depth_bias_index = bias_index;
     for (uint32_t f = 0; f < 2; ++f) {
         desc::FragmentFace& face = f ? ppp.back_face : ppp.front_face;

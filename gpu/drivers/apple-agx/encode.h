@@ -107,6 +107,11 @@ bool pass_matches(const Pass& p, const gpu::pipe::State& st);
 bool pass_clear(Pass& p, const gpu::pipe::State& st, const gpu::pipe::Clear& c);
 // Vertex attribute formats the shaders fetch
 bool vertex_format(abi::PipeFmt f);
+
+// Fragment shader key of colour target i at its tile buffer offset: format, blend state, logic op and mask
+bool target_key(const gpu::pipe::State& st, uint32_t i, uint32_t offset, RenderTarget& rt);
+// Uniform word of UniformKind::kBlendColor
+uint32_t blend_color_word(const gpu::pipe::State& st, const Uniform& u);
 // What draw() accepts: compiles the programs (cached), writes no pass memory
 bool supported(const Gpu& g, const gpu::pipe::State& st, const gpu::pipe::Draw& d, const char** why);
 bool draw(const Gpu& g, Pass& p, const gpu::pipe::State& st, const gpu::pipe::Draw& d, const char** why);

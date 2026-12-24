@@ -36,6 +36,7 @@ shader IR (`gpu/core/shader`), encoders of the descriptors and command words, im
 | `test/agx_sim.h` | Interpreter written from the applegpu pseudocode, own field tables; registers past r0 start as a pattern, not zeros; a probe that skips one instruction's effect |
 | `test/isa_test.cc`, `run_isa.sh` | Hand-assembled encodings, encoder runs on the interpreter |
 | `test/cg_test.cc`, `run_cg.sh` | Compiled shaders against `gpu/core/shader/interp`, random IR, mutation check (below) |
+| `test/blend_test.cc`, `run_blend.sh` | Blending, logic ops and colour masks on the interpreter's tile buffer against `gpu::sw::sw_pipe_draw` of the same state: every factor and equation per format, all logic ops, all masks, 400 random one- and two-target states |
 
 ## Mutation check
 
@@ -57,7 +58,16 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   Outputs with `st_var`: position slots 0-3, 4 slots per varying in link order, point size last.
 - Fragment shaders: coefficient register 0 is 1/w, 1 is z, inputs from 2 on, 4 each in link order; smooth inputs
   `iterproj` by cf 0, flat ones `ldcf` (value in the third register). Colour to the tile buffer with `st_tile`
-  after `wait_pix` 0x200/3 and 0xc (agx_compile.c writeout 0xC200, 0x000C; 0x0004 for further targets).
+  after `wait_pix` 0x200/3 and 0xc (agx_compile.c writeout 0xC200, 0x000C; 0x0004 for further targets), one
+  register per enabled component (agx_compile.c:678-693), components of the format only.
+- Blending (the hardware has none, Mesa lowers it in agx_nir_lower_tilebuffer.c): per target `wait_pix` 0x8 and
+  `ld_tile` (agx_compile.c:730), GL factors and equations in float, norm sources and the blend constant clamped as
+  `sw_pipe` does, dual source from `Sem::kColor1`. F16 tile formats are read as 16-bit integers and widened, norm
+  formats among them clamped on load and after blending. Logic ops (unorm and integer targets, GL 4.6 17.3.9: no
+  blending with a logic op) use `bitop` on the channel bits; tables of the destination alone are swapped. Colour
+  masks are the `st_tile` mask; RGB10A2, RG11B10F and RGB9E5 cannot be masked (layout.h) and are written whole
+  from the loaded value. Reading or keeping tile contents makes the pass type translucent (agx_linker.c:219-226).
+  The blend constant is `UniformKind::kBlendColor`, clamped to the target's kind.
 - Uniforms: `Program::uniforms` names each 32-bit word (constant, constant buffer word, buffer address, texture
   size). Past 256 words the compiler loads constant buffer words, then materialises constants with moves.
 
@@ -104,13 +114,15 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
 All IR ALU ops of vertex and fragment shaders except doubles; If/Else/Loop/Break/Cont/Kill/Ret; relative temps
 (select chains) and constants (bounded load); Tex/Txb/Txl/Txp/Txf (with offsets)/Txs on 1D, 2D, 3D, cube,
-arrays, shadow and rect targets; FragCoord, FrontFace, Depth output, up to 8 render targets, `color0_all`.
+arrays, shadow and rect targets; FragCoord, FrontFace, Depth output, up to 8 render targets, `color0_all`;
+blending, dual source, logic ops and colour masks per target.
 Integer division by reciprocal with two corrections; min/max with the IR's NaN rule by two `fcmpsel`;
 sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
 Refused with an error: Txd, Tg4, Lodq, offsets of sampled lookups, multisampled and buffer textures, memory,
 images, atomics, VoteAny, interpolation ops, per-sample inputs, clip/cull distance, layer and viewport outputs,
-geometry/tessellation/compute stages, and register pressure past 127 registers (no spilling yet).
+geometry/tessellation/compute stages, register pressure past 127 registers (no spilling yet), logic ops on sRGB
+targets.
 
 ## Open before attach_pipe
 
@@ -143,3 +155,7 @@ geometry/tessellation/compute stages, and register pressure past 127 registers (
 - `image_write_block` fields Mesa sets without explanation (bit 31, 9 at bit 43, bit 67), the background program's
   `wait_pix` sequence, front face winding with the framebuffer's y down, PPP fragment face 2 as a disable ANDed with
   the face word (agx_helpers.h:180).
+- Blending: `wait_pix` 0x8 before `ld_tile` next to the older store sequence, `ld_tile` into 32-bit registers
+  (16-bit integers zero-extended for F16 targets), `fadd` with a 16-bit source as the f16 to f32 conversion, the
+  translucent pass types, `bitop` truth tables 0x3 and 0xc as undefined; float targets with a logic op stay unblended
+  (GL), where `sw_pipe` blends them.

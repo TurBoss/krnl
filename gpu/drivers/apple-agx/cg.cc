@@ -845,12 +845,178 @@ struct Isel {
         return true;
     }
 
+    // Blending, logic ops and colour masks (GL 4.6 sections 17.3.6-17.3.9) on the tile buffer contents
+    using BF = ::abi::PipeBlendFactor;
+    static bool norm(RtKind k) { return k == RtKind::kUnorm || k == RtKind::kSnorm; }
+    Opd one_minus(Opd x) {
+        x.neg = !x.neg;
+        return ov(fadd(kflt(1.0f), x));
+    }
+    // Select instructions take their sources as raw bits: no float immediates
+    Opd fbits(float x) { return kint(f2u(x)); }
+    Opd clamp_to(RtKind k, Opd x) {
+        if (k == RtKind::kUnorm) return ov(fadd(x, kflt(0.0f), true));
+        if (k != RtKind::kSnorm) return x;
+        const Opd m1 = fbits(-1.0f), p1 = fbits(1.0f);
+        const uint32_t lo = fcsel(FCond::kLt, x, m1, m1, x);
+        const uint32_t hi = fcsel(FCond::kGt, ov(lo), p1, p1, ov(lo));
+        return ov(fcsel(FCond::kEq, x, x, ov(hi), oimm(0))); // NaN to 0
+    }
+    // Agx_nir_lower_tilebuffer.c:104-128: F16 read as 16-bit integers and widened, norm formats clamped
+    void load_tile(const RenderTarget& t, Opd d[4]) {
+        const uint32_t n = t.comps;
+        const bool f16 = t.fmt == isa::MemFmt::kF16;
+        emit(LOp::kWaitPix).aux = 0x8; // agx_compile.c:730
+        const uint32_t g = L.new_group(n);
+        LInst& ld = emit(LOp::kLdTile);
+        ld.d = g, ld.aux = static_cast<uint32_t>(f16 ? isa::MemFmt::kI16 : t.fmt), ld.aux2 = (1u << n) - 1u;
+        ld.aux3 = t.offset;
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (c >= n) {
+                d[c] = fbits(c == 3 ? 1.0f : 0.0f);
+                continue;
+            }
+            d[c] = ov(g + c);
+            if (f16) d[c] = clamp_to(t.kind, ov(fadd(ov16(g + c), kflt(0.0f))));
+        }
+    }
+    Opd factor(BF f, uint32_t c, const Opd* s, const Opd* s1, const Opd* d, const Opd* k) {
+        switch (f) {
+        case BF::kZero: return kflt(0.0f);
+        case BF::kOne: return kflt(1.0f);
+        case BF::kSrcColor: return s[c];
+        case BF::kOneMinusSrcColor: return one_minus(s[c]);
+        case BF::kDstColor: return d[c];
+        case BF::kOneMinusDstColor: return one_minus(d[c]);
+        case BF::kSrcAlpha: return s[3];
+        case BF::kOneMinusSrcAlpha: return one_minus(s[3]);
+        case BF::kDstAlpha: return d[3];
+        case BF::kOneMinusDstAlpha: return one_minus(d[3]);
+        case BF::kConstColor: return k[c];
+        case BF::kOneMinusConstColor: return one_minus(k[c]);
+        case BF::kConstAlpha: return k[3];
+        case BF::kOneMinusConstAlpha: return one_minus(k[3]);
+        case BF::kSrcAlphaSaturate: {
+            if (c == 3) return fbits(1.0f);
+            const Opd m = one_minus(d[3]);
+            return ov(fcsel(FCond::kLt, s[3], m, s[3], m));
+        }
+        case BF::kSrc1Color: return s1[c];
+        case BF::kOneMinusSrc1Color: return one_minus(s1[c]);
+        case BF::kSrc1Alpha: return s1[3];
+        case BF::kOneMinusSrc1Alpha: return one_minus(s1[3]);
+        }
+        return kflt(0.0f);
+    }
+    Opd blend_comp(const RenderTarget& t, uint32_t c, const Opd* s, const Opd* s1, const Opd* d, const Opd* k) {
+        using Eq = ::abi::PipeBlendEq;
+        const gpu::pipe::Blend& b = t.blend;
+        const Eq eq = c == 3 ? b.eq_a : b.eq_rgb;
+        if (eq == Eq::kMin || eq == Eq::kMax) {
+            const FCond cc = eq == Eq::kMin ? FCond::kLt : FCond::kGt;
+            return ov(fcsel(cc, s[c], d[c], s[c], d[c]));
+        }
+        // x * 1 is x and x * 0 drops the term
+        auto term = [&](Opd x, BF f) { return f == BF::kZero ? Opd{} : f == BF::kOne ? x : ov(fmul(x, factor(f, c, s, s1, d, k))); };
+        Opd ts = term(s[c], c == 3 ? b.src_a : b.src_rgb), td = term(d[c], c == 3 ? b.dst_a : b.dst_rgb);
+        if (eq == Eq::kReverseSubtract) {
+            const Opd x = ts;
+            ts = td, td = x;
+        }
+        const bool sub = eq != Eq::kAdd;
+        if (td.k == Opd::K::kNone) return ts.k == Opd::K::kNone ? kflt(0.0f) : ts;
+        if (sub) td.neg = !td.neg;
+        if (ts.k == Opd::K::kNone) return ov(fadd(kflt(0.0f), td));
+        return ov(fadd(ts, td));
+    }
+    // GL logic op on unsigned values: truth table bit (s + 2 d) of the bitop (GL 4.6 table 17.3)
+    Opd logic_comp(const RenderTarget& t, uint32_t c, Opd s, Opd d) {
+        static constexpr uint8_t kTt[16] = {0x0, 0x8, 0x2, 0xa, 0x4, 0xc, 0x6, 0xe, 0x1, 0x9, 0x3, 0xb, 0x5, 0xd, 0x7, 0xf};
+        const uint8_t tt = kTt[static_cast<uint32_t>(t.blend.logic_op) & 15];
+        // Tables of d alone are not defined (applegpu bitop): the transposed one on swapped sources
+        auto op = [&](Opd a, Opd b) {
+            if (tt != 0xc && tt != 0x3) return bitop(tt, a, b);
+            return bitop(static_cast<uint8_t>((tt & 0x9) | (tt & 2) << 1 | (tt & 4) >> 1), b, a);
+        };
+        if (t.kind == RtKind::kInt) return ov(op(s, d));
+        // Unorm: the packed channel bits, rounded to nearest as the conversion to the format
+        const uint32_t max = (1u << t.bits[c]) - 1u;
+        auto bits = [&](Opd x) { return ov(conv(Conv::kFToU32, ov(fma(x, kflt(static_cast<float>(max)), kflt(0.5f))), isa::Round::kRtz)); };
+        const uint32_t r = bitop(kTtAnd, ov(op(bits(clamp_to(RtKind::kUnorm, s)), bits(d))), kint(max));
+        return ov(fmul(ov(conv(Conv::kU32ToF, ov(r), isa::Round::kRte)), kflt(1.0f / static_cast<float>(max))));
+    }
+
+    bool store_target(uint32_t rt, uint32_t o, uint32_t o1, bool& first) {
+        const RenderTarget& t = key.rts[rt];
+        const gpu::pipe::Blend& b = t.blend;
+        const uint32_t n = t.comps >= 1 && t.comps <= 4 ? t.comps : 4, all = (1u << n) - 1u;
+        uint32_t mask = b.color_mask & all;
+        if (!mask) return true;
+        const bool logic = b.logic && (t.kind == RtKind::kUnorm || t.kind == RtKind::kInt);
+        const bool blend = b.enable && !b.logic && t.kind != RtKind::kInt;
+        const bool packed = t.fmt == isa::MemFmt::kRgb10a2 || t.fmt == isa::MemFmt::kRg11b10f || t.fmt == isa::MemFmt::kRgb9e5;
+        // Layout.h ail_isa_format_supports_mask: packed formats are written whole
+        const bool rmw = mask != all && packed;
+        if (logic && t.fmt == isa::MemFmt::kSrgba8) return fail("logic op on an sRGB target");
+        if (logic && t.kind == RtKind::kUnorm)
+            for (uint32_t c = 0; c < n; ++c)
+                if (t.bits[c] < 1 || t.bits[c] > 16) return fail("logic op format");
+        Opd v[4];
+        for (uint32_t c = 0; c < 4; ++c) v[c] = ov(outs[o * 4 + c]);
+        if (blend || logic || rmw) {
+            Opd d[4];
+            load_tile(t, d);
+            if (logic) {
+                for (uint32_t c = 0; c < n; ++c) v[c] = logic_comp(t, c, v[c], d[c]);
+            } else if (blend) {
+                Opd s[4], s1[4], k[4];
+                const bool clamp = norm(t.kind);
+                for (uint32_t c = 0; c < 4; ++c) {
+                    s[c] = clamp ? clamp_to(t.kind, v[c]) : v[c];
+                    s1[c] = o1 == kNoV ? kflt(0.0f) : clamp ? clamp_to(t.kind, ov(outs[o1 * 4 + c])) : ov(outs[o1 * 4 + c]);
+                    k[c] = ou(uni(UniformKind::kBlendColor, c, static_cast<uint32_t>(t.kind), 0));
+                }
+                for (uint32_t c = 0; c < n; ++c) {
+                    v[c] = blend_comp(t, c, s, s1, d, k);
+                    // F16 holds norm formats unclamped otherwise
+                    if (clamp && t.fmt == isa::MemFmt::kF16) v[c] = clamp_to(t.kind, v[c]);
+                }
+            }
+            if (rmw) {
+                for (uint32_t c = 0; c < n; ++c)
+                    if (!(mask >> c & 1)) v[c] = d[c];
+                mask = all;
+            }
+        }
+        if (blend || logic || rmw || mask != all) out.reads_tib = true;
+        // St_tile reads one register per set mask bit (agx_compile.c:678-693)
+        const uint32_t g = L.new_group(static_cast<uint32_t>(__builtin_popcount(mask)));
+        uint32_t k = 0;
+        for (uint32_t c = 0; c < 4; ++c)
+            if (mask >> c & 1) mov(v[c], g + k++);
+        // agx_compile.c agx_emit_fragment_out: writeout 0xC200, 0x000C before the first target, 0x0004 later
+        if (first) {
+            LInst& w0 = emit(LOp::kWaitPix);
+            w0.aux = 0x200, w0.aux2 = 3;
+            emit(LOp::kWaitPix).aux = 0xc;
+        } else {
+            emit(LOp::kWaitPix).aux = 0x4;
+        }
+        first = false;
+        LInst& st = emit(LOp::kStTile);
+        st.s[0] = ov(g), st.aux = static_cast<uint32_t>(t.fmt), st.aux2 = mask, st.aux3 = t.offset;
+        return true;
+    }
+
     bool fs_outputs() {
+        uint32_t o1 = kNoV;
         for (uint32_t o = 0; o < m.outputs.size(); ++o) {
             const sh::Sem s = m.outputs[o].sem;
             if (s == sh::Sem::kDepth) {
                 out.writes_depth = true;
                 emit(LOp::kZs).s[0] = ov(outs[o * 4]);
+            } else if (s == sh::Sem::kColor1 && m.outputs[o].index == 0) {
+                o1 = o;
             } else if (s != sh::Sem::kColor) {
                 return fail("fragment shader output");
             }
@@ -861,20 +1027,7 @@ struct Isel {
             uint32_t o = kNoV;
             for (uint32_t k = 0; k < m.outputs.size(); ++k)
                 if (m.outputs[k].sem == sh::Sem::kColor && m.outputs[k].index == (m.color0_all ? 0u : rt)) o = k;
-            if (o == kNoV) continue;
-            const uint32_t g = L.new_group(4);
-            for (uint32_t c = 0; c < 4; ++c) mov(ov(outs[o * 4 + c]), g + c);
-            // agx_compile.c agx_emit_fragment_out: writeout 0xC200, 0x000C before the first target, 0x0004 later
-            if (first) {
-                LInst& w0 = emit(LOp::kWaitPix);
-                w0.aux = 0x200, w0.aux2 = 3;
-                emit(LOp::kWaitPix).aux = 0xc;
-            } else {
-                emit(LOp::kWaitPix).aux = 0x4;
-            }
-            first = false;
-            LInst& st = emit(LOp::kStTile);
-            st.s[0] = ov(g), st.aux = static_cast<uint32_t>(key.rts[rt].fmt), st.aux2 = 0xf, st.aux3 = key.rts[rt].offset;
+            if (o != kNoV && !store_target(rt, o, o1, first)) return false;
         }
         return true;
     }
@@ -945,7 +1098,7 @@ bool compile(const gpu::shader::Module& m, const Key& key, Program& out) {
         out.uniforms.clear();
         out.varyings.clear();
         out.error = nullptr;
-        out.kills = out.writes_depth = out.derivs = false;
+        out.kills = out.writes_depth = out.derivs = out.reads_tib = false;
         out.tex_units = out.vs_slots = out.gprs = 0;
         cg::Lir L;
         cg::Isel s(m, key, out, L, mode >= 1, mode >= 2);

@@ -338,9 +338,17 @@ struct Fixture {
     }
 };
 
-void t_draw_end_to_end() {
+// blend: colour * constant + destination, through ld_tile in a translucent pass
+void t_draw_end_to_end(bool blend) {
     Fixture fx;
     pp::State& st = *fx.st;
+    static const float kBlendColour[4] = {0.25f, 0.5f, 0.75f, 2.0f};
+    if (blend) {
+        st.blend[0].enable = true;
+        st.blend[0].src_rgb = st.blend[0].src_a = abi::PipeBlendFactor::kConstColor;
+        st.blend[0].dst_rgb = st.blend[0].dst_a = abi::PipeBlendFactor::kOne;
+        std::memcpy(st.blend_color, kBlendColour, sizeof(kBlendColour));
+    }
     pp::Draw d;
     d.count = 3;
     enc::Pass pass;
@@ -380,6 +388,7 @@ void t_draw_end_to_end() {
     if (!pp_words) return;
     const Ppp s = decode_ppp(pp_words);
     check_eq("ppp size matches the blocks", s.bytes, v.ppp_words * 4u);
+    check_eq("pass type opaque, translucent when blending", s.fc >> 29, blend ? 1u : 0u);
     check_f("viewport translate x", s.vp[0], 32.0f);
     check_f("viewport scale x", s.vp[1], 32.0f);
     check_f("viewport translate y", s.vp[2], 16.0f);
@@ -462,13 +471,16 @@ void t_draw_end_to_end() {
     check_eq("tile buffer layout 32x32", fu.shared_layout, 0x2f);
     check_eq("tile buffer sample stride", fu.sample_stride8, 2);
     load_uniforms(fx.mock, fu, fsim);
+    for (uint32_t l = 0; l < 4; ++l)
+        for (uint32_t c = 0; c < 4; ++c) fsim.tile[l][4 * c] = u(0.5f * float(c) - float(l));
     const bool fs_ran = fsim.run(code_at(fx.mock, kUscBase + fu.code));
     check("fragment shader runs", fs_ran);
     if (!fs_ran) std::printf("  sim: %s\n", fsim.err.c_str());
     for (uint32_t l = 0; l < 4; ++l)
         for (uint32_t c = 0; c < 4; ++c) {
             const uint32_t vert = l % 3;
-            const float want = 2.0f * attr(1, vert, c) * 3.0f + (attr(0, 2, c) + attr(1, 2, c)) + attr(1, vert, c);
+            float want = 2.0f * attr(1, vert, c) * 3.0f + (attr(0, 2, c) + attr(1, 2, c)) + attr(1, vert, c);
+            if (blend) want = want * kBlendColour[c] + (0.5f * float(c) - float(l));
             check_f("fragment colour", f(fsim.tile[l][4 * c]), want);
         }
 
@@ -748,8 +760,14 @@ void t_variants_and_errors() {
     check_eq("draws counted", pass.draws, 4);
 
     st.blend[0].enable = true;
-    check("blending declined", !enc::supported(fx.g, st, d, &why));
+    check("blended draw", enc::draw(fx.g, pass, st, d, &why));
+    check_eq("blending fragment variant", fx.mock.code_allocs, 5);
+    st.blend[0].src_rgb = abi::PipeBlendFactor::kSrcAlpha;
+    check("blend function draw", enc::draw(fx.g, pass, st, d, &why));
+    check_eq("blend function variant", fx.mock.code_allocs, 6);
     st.blend[0].enable = false;
+    check("unblended draw", enc::draw(fx.g, pass, st, d, &why));
+    check_eq("unused blend factors: variant reused", fx.mock.code_allocs, 6);
     d.prim = abi::PipePrim::kPatches;
     check("patches declined", !enc::supported(fx.g, st, d, &why));
     d.prim = abi::PipePrim::kPoints;
@@ -813,7 +831,8 @@ void t_tex_layout() {
 } // namespace
 
 int main() {
-    t_draw_end_to_end();
+    t_draw_end_to_end(false);
+    t_draw_end_to_end(true);
     t_variants_and_errors();
     t_vertex_formats();
     t_tex_layout();

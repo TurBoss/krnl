@@ -85,6 +85,7 @@ uint32_t resolve(const Uniform& un, const Env& e) {
         return un.b == 0 ? d.w : un.b == 1 ? d.h : un.b == 2 ? d.d : d.levels;
     }
     case UniformKind::kBaseInstance: return 0;
+    case UniformKind::kBlendColor: return 0;
     }
     return 0xdeadbeef;
 }

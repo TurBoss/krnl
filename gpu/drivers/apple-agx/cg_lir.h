@@ -36,6 +36,7 @@ enum class LOp : uint8_t {
     kStVar,   // s0, aux index
     kTex,     // d group, s0 coords group, s1 lod (kV16), s2 compare ref
     kStTile,  // s0 group, aux fmt, aux2 mask, aux3 offset
+    kLdTile,  // d group, aux fmt, aux2 mask, aux3 offset
     kZs,      // s0
     kDiscard, // sample_mask 0xff, 0
     kWaitPix, // aux i, aux2 j

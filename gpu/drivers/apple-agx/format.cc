@@ -115,6 +115,29 @@ bool row(PipeFmt f, Row& r) {
     }
 }
 
+// Bits of the memory channels R, G, B, A of a layout
+void channel_bits(uint8_t c, uint8_t out[4]) {
+    auto set = [&](uint8_t r, uint8_t g, uint8_t b, uint8_t a) { out[0] = r, out[1] = g, out[2] = b, out[3] = a; };
+    switch (c) {
+    case ch::kR8: set(8, 0, 0, 0); break;
+    case ch::kR8G8: set(8, 8, 0, 0); break;
+    case ch::kR8G8B8A8: set(8, 8, 8, 8); break;
+    case ch::kR16: set(16, 0, 0, 0); break;
+    case ch::kR16G16: set(16, 16, 0, 0); break;
+    case ch::kR16G16B16A16: set(16, 16, 16, 16); break;
+    case ch::kR32: set(32, 0, 0, 0); break;
+    case ch::kR32G32: set(32, 32, 0, 0); break;
+    case ch::kR32G32B32A32: set(32, 32, 32, 32); break;
+    case ch::kR5G6B5: set(5, 6, 5, 0); break;
+    case ch::kR4G4B4A4: set(4, 4, 4, 4); break;
+    case ch::kR5G5B5A1: set(5, 5, 5, 1); break;
+    case ch::kR10G10B10A2: set(10, 10, 10, 2); break;
+    case ch::kR11G11B10: set(11, 11, 10, 0); break;
+    case ch::kR9G9B9E5: set(9, 9, 9, 0); break;
+    default: set(0, 0, 0, 0); break;
+    }
+}
+
 // Tile buffer bytes of a physical format; packed ones hold all components (layout.h:396-420)
 uint32_t tib_unit(MemFmt f, bool& packed) {
     packed = f == MemFmt::kRgb10a2 || f == MemFmt::kSrgba8 || f == MemFmt::kRg11b10f || f == MemFmt::kRgb9e5;
@@ -143,6 +166,9 @@ bool info(abi::PipeFmt f, Info& out) {
     out.stencil = f == PipeFmt::kS8Uint || f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kZ32FloatS8X24Uint;
     out.z_as_z32f = f == PipeFmt::kZ24UnormS8Uint;
     for (uint32_t c = 0; c < 4; ++c) out.swz[c] = kSwz[static_cast<uint32_t>(r.swz)][c];
+    uint8_t mem[4];
+    channel_bits(r.channels, mem);
+    for (uint32_t c = 0; c < 4; ++c) out.bits[c] = static_cast<uint32_t>(out.swz[c]) < 4 ? mem[static_cast<uint32_t>(out.swz[c])] : 0;
     // Memory channel m holds the shader component whose sampling swizzle reads m (hk_image_view.c:403-414)
     for (uint32_t c = 0; c < 4; ++c) out.pbe_swz[c] = static_cast<Channel>(c);
     for (uint32_t comp = 0; comp < 4; ++comp) {
