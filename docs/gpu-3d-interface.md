@@ -529,7 +529,8 @@ cuts the box of a draw, a declined clear or a CPU blit into colour at the tile e
 runs the operation once per piece: the held target opened in place for the piece, its rows as the tile has them
 (`pipe::Surface::tile_view`), the scissor cut to the piece. Targets staged otherwise (depth of `pipe_zs_words`,
 `pipe_tex_read`, further tiled targets) are read once for the whole box before the first piece and written once after
-the last; their rows are decoded and encoded once. A piece refused after the first leaves the pieces before it written,
+the last; their rows are decoded and encoded once. Views of textures and of targets in place (`cpu_tex_view`) are asked
+once for all pieces and ended (`cpu_views_end`) after the last. A piece refused after the first leaves the pieces before it written,
 and the access fails, as a hardware draw lost midway. The edges in pixels must be even in x and y, so the 2x2 quads and the mipmap level stay those of
 the whole target; a format whose tile is not a whole, even number of pixels is not cut. Everything else stays where it is
 for the whole target: coordinates, the line stipple counter (it counts from the primitive's first pixel, not from the
@@ -542,6 +543,9 @@ same pieces (`color_pieces` in color_view.h).
 
 A CPU blit into tiled colour goes through `SwLayouts` also without `view_tile_w`: one view of the box, read and written
 back, instead of a copy read before and written after; the pixels are the same.
+
+Depth and stencil targets in a driver layout are neither read nor written by a draw without depth, stencil or depth
+bounds test (GL 2.1 4.1.6: no depth writes without the test), nor by a clear without depth or stencil.
 
 Copies of the box are temporary, made for one draw and dropped after it; nothing is kept per texture or target.
 `cpu_tex_view` may open apertures for its views (the HDP surfaces of the R300, which show macro tiles as rows);

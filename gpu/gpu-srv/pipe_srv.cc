@@ -1745,6 +1745,8 @@ const char* sw_texture_why(fb::FbDev* dev, const pipe::Texture& t, Vec<pipe::Tex
 }
 
 bool zs_writes(const pipe::State& st) { return st.ds.depth_write || (st.ds.stencil && (st.ds.front.writemask || st.ds.back.writemask)); }
+// A draw reads or writes depth and stencil only with one of their tests (GL 2.1 4.1.6: no depth writes without the test)
+bool zs_used(const pipe::State& st) { return st.ds.depth_test || st.ds.stencil || st.ds.bounds; }
 
 // A CPU address of memory the GPU addresses
 uintptr_t cpu_at(fb::FbDev* dev, const pipe::Mem& m) {
@@ -1776,8 +1778,10 @@ struct SwLayouts {
     const pipe::DepthCodec* zc = nullptr; // of kWords
     pipe::State* keep = nullptr; // run(): the caller's state for the pieces after the first
     const pipe::Rect* whole = nullptr; // run() cutting: staged rows hold all of this box, read once and written once
-    bool staged_once = false;          // they were read by the first piece
+    bool staged_once = false;          // they were read by the first piece, with the views of targets and textures
     Kind once[kTargets] = {};          // the kinds of its targets
+    bool zs_use = true;                // run(): the ops reach depth and stencil, else those not in place are left out
+    uint32_t view_at[pipe::kStages][pipe::kMaxUnits] = {}; // of each unit's levels in views
 
     static const pipe::Surface& target(const pipe::State& st, uint32_t i) {
         static const pipe::Surface none{};
@@ -1813,13 +1817,13 @@ struct SwLayouts {
     const char* open(fb::FbDev* dev, const pipe::State& st, pipe::State& s, const pipe::Rect& box, const fb::ColorSurf* colors,
                      const uint64_t* units, bool targets = true, bool piece = false) {
         const uintptr_t vram = reinterpret_cast<uintptr_t>(dev->pixels);
-        const bool empty = !box.w || !box.h;
+        const bool empty = !box.w || !box.h, again = staged_once; // again: a later piece, the first one's views and rows
         held = -1;
         for (Kind& k : kind) k = kNone;
         // staged first: the driver's single view stays free for the held target
         for (uint32_t i = 0; targets && i < kTargets; ++i) {
             const pipe::Surface& t = target(st, i);
-            if (!t.valid() || (empty && (t.tiling || t.driver_zs || !t.pitch))) continue;
+            if (!t.valid() || ((empty || (i >= pipe::kMaxTargets && !zs_use)) && (t.tiling || t.driver_zs || !t.pitch))) continue;
             if (t.tiling && held < 0) {
                 held = static_cast<int32_t>(i), kind[i] = kHeld;
                 continue;
@@ -1828,13 +1832,13 @@ struct SwLayouts {
                 kind[i] = kLinear;
                 continue;
             }
+            if (again) {
+                kind[i] = once[i];
+                continue;
+            }
             asked |= !t.tiling;
             if (!t.tiling && target_view(dev, t, tv[i])) {
                 kind[i] = kView;
-                continue;
-            }
-            if (staged_once) { // the rows of the first piece's open
-                kind[i] = once[i];
                 continue;
             }
             if (const char* why = stage(dev, t, whole ? *whole : box, colors, i)) return why;
@@ -1882,17 +1886,18 @@ struct SwLayouts {
             to.mem = {at, uint64_t{pitch} * (t.height - 1) + uint64_t{t.width} * (to.codec ? 4u : bpp)};
             to.pitch = pitch, to.tiling = 0, to.driver_zs = false, to.sample_stride = to.mem.size;
         }
-        // views for every level first, then pointers into them
-        views.clear();
-        uint32_t first[pipe::kStages][pipe::kMaxUnits];
+        // views for every level first, then pointers into them; asked once while run() cuts
+        if (!again) views.clear();
         for (uint32_t g = 0; g < pipe::kStages; ++g)
             for (uint64_t left = units[g]; left; left &= left - 1) {
                 const auto u = static_cast<uint32_t>(__builtin_ctzll(left));
                 const pipe::Texture& t = st.tex[g][u].tex;
                 pipe::Texture& to = s.tex[g][u].tex;
-                first[g][u] = static_cast<uint32_t>(views.size());
-                asked |= t.driver_layout;
-                if (const char* why = sw_texture_why(dev, t, &views)) return why;
+                if (!again) {
+                    view_at[g][u] = static_cast<uint32_t>(views.size());
+                    asked |= t.driver_layout;
+                    if (const char* why = sw_texture_why(dev, t, &views)) return why;
+                }
                 to = t;
                 if (t.driver_layout) to.mem = {vram, dev->vram_bytes}, to.driver_layout = false;
                 else if (!(to.mem.vram = cpu_at(dev, t.mem))) return "texture without CPU mapping";
@@ -1900,7 +1905,7 @@ struct SwLayouts {
         for (uint32_t g = 0; g < pipe::kStages; ++g)
             for (uint64_t left = units[g]; left; left &= left - 1) {
                 const auto u = static_cast<uint32_t>(__builtin_ctzll(left));
-                s.tex[g][u].views = st.tex[g][u].tex.driver_layout ? views.data() + first[g][u] : nullptr;
+                s.tex[g][u].views = st.tex[g][u].tex.driver_layout ? views.data() + view_at[g][u] : nullptr;
             }
         return nullptr;
     }
@@ -1939,8 +1944,7 @@ struct SwLayouts {
 
     // What the draw wrote back into the driver's layouts; false: some of it did not get there
     bool close(fb::FbDev* dev, const pipe::State& st, const pipe::Rect& box, const fb::ColorSurf* colors, bool zs) {
-        if (asked) end_views(dev);
-        asked = false;
+        if (asked && !whole) end_views(dev), asked = false; // run() ends the views of all pieces
         bool ok = held < 0 || cv.close(true);
         held = -1;
         return (whole || put(dev, st, box, colors, zs, kind)) && ok; // run() puts all pieces at once
@@ -1997,10 +2001,11 @@ struct SwLayouts {
     // op(s, first) over box, piece by piece inside one tile of the driver's in-place views (FbDev::view_tile_w) when
     // tiled colour is drawn, else at once: s is the caller's state with the targets of the piece and its scissors cut
     // to the piece; op may change s. Returns why the first piece was refused (nothing written), else nullptr; ok: of
-    // the ops, back: what they wrote got into the driver's layouts. zs: the ops write depth or stencil.
+    // the ops, back: what they wrote got into the driver's layouts. use: the ops read or write depth or stencil, else
+    // those in the driver's layouts are neither read nor written; zs: the ops write them.
     template <class Op>
     const char* run(fb::FbDev* dev, const pipe::State& st, pipe::State& s, const pipe::Rect& box, const fb::ColorSurf* colors,
-                    const uint64_t* units, bool zs, Op op, bool& ok, bool& back) {
+                    const uint64_t* units, bool use, bool zs, Op op, bool& ok, bool& back) {
         // effects beyond the pixels would repeat per piece
         if ((st.gfx_stores || st.so.nbuf) && across_tiles(dev, st, box)) return "shader stores or stream output across tiles of the CPU's views";
         uint32_t w[pipe::kMaxTargets], pieces = 0;
@@ -2008,6 +2013,7 @@ struct SwLayouts {
         if (n) view_pieces(dev, box, w, n, [&](const pipe::Rect&) { return ++pieces, true; });
         if (pieces > 1 && !keep && !(keep = make<pipe::State>())) return "out of memory";
         if (pieces > 1) *keep = s, whole = &box, staged_once = false;
+        zs_use = use;
         ok = back = true;
         const char* why = nullptr;
         bool first = true;
@@ -2031,9 +2037,10 @@ struct SwLayouts {
             first = false;
             return true;
         });
-        // staged rows read once, written once: what the pieces drew, also when a later piece was refused
+        // views asked once, staged rows read once and written once: what the pieces drew, also when a later piece was refused
+        if (asked) end_views(dev), asked = false;
         if (whole && !first) back &= put(dev, st, box, colors, zs, once);
-        whole = nullptr, staged_once = false;
+        whole = nullptr, staged_once = false, zs_use = true;
         return why;
     }
 };
@@ -2142,7 +2149,7 @@ bool fixed_sw_tris(fb::FbDev* dev, const pipe::State& st, const fb::tnl::Batch& 
     // the stipple's rows count from the colour target's height
     const gpu::sw::FixedTris tris{b.data, b.stride, b.verts, b.units, b.fill, 0, 0, color.valid() ? color.height : zs.height};
     bool ok, back;
-    if (f.mem.run(dev, st, s, box, &f.color, units, zs_writes(st), [&](pipe::State& p, bool) { return gpu::sw::sw_pipe_fixed_draw(p, f.units, tris); },
+    if (f.mem.run(dev, st, s, box, &f.color, units, zs_used(st), zs_writes(st), [&](pipe::State& p, bool) { return gpu::sw::sw_pipe_fixed_draw(p, f.units, tris); },
                   ok, back))
         return false;
     sw_used(dev, kOpDraw, f.why);
@@ -2200,7 +2207,7 @@ int32_t sw_layout_blit(fb::FbDev* dev, const pipe::Surface& ds, const fb::ColorS
         return g_sw_backend.blit_region(nullptr, ~uint64_t{0}, p.color[0], src, m);
     };
     bool ok, back;
-    if (g.mem.run(dev, g.in, g.st, box, &dc, units, false, op, ok, back)) return abi::kErrIo;
+    if (g.mem.run(dev, g.in, g.st, box, &dc, units, false, false, op, ok, back)) return abi::kErrIo;
     return !ok ? abi::kErrInval : back ? 0 : abi::kErrIo;
 }
 
@@ -2235,7 +2242,8 @@ int32_t sw_layout_clear(fb::FbDev* dev, const pipe::State& st, const pipe::Clear
     g.st.scissor_en = true, g.st.scissor = cut;
     const uint64_t units[pipe::kStages] = {};
     bool ok, back;
-    if ((why = g.mem.run(dev, st, g.st, box, colors, units, c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil),
+    const bool zs = c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil);
+    if ((why = g.mem.run(dev, st, g.st, box, colors, units, zs, zs,
                          [&](pipe::State& p, bool) { return g_sw_backend.clear(nullptr, ~uint64_t{0}, p, c); }, ok, back)))
         return abi::kErrNotImpl;
     why = !ok ? "software clear failed" : "writing back to the driver's layouts";
@@ -2277,7 +2285,7 @@ int32_t sw_layout_draw(fb::FbDev* dev, const pipe::State& st, const pipe::Draw& 
         return r;
     };
     bool ok, back;
-    if ((why = g.mem.run(dev, st, g.st, box, colors, units, zs_writes(st), draw, ok, back))) return abi::kErrNotImpl;
+    if ((why = g.mem.run(dev, st, g.st, box, colors, units, zs_used(st), zs_writes(st), draw, ok, back))) return abi::kErrNotImpl;
     why = !ok ? "software draw failed" : "writing back to the driver's layouts";
     if (!ok || !back) return abi::kErrInval;
     return ++g_pipe_sw_draws, 0;

@@ -45,6 +45,7 @@ uint8_t* vram() { return reinterpret_cast<uint8_t*>(g_vram.data()); }
 fb::FbDev g_card;
 uint32_t g_clears_declined, g_views_open, g_tex_reads; // g_tex_reads: of pipe_tex_read
 uint32_t g_zs_reads, g_zs_writes;                     // calls of pipe_zs_words
+uint32_t g_tex_views, g_views_ends;                   // calls of cpu_tex_view, cpu_views_end
 uint32_t g_tw = 32, g_th = 4; // colour tiles: bytes, rows
 bool g_rev;                   // tiles of a row in reversed order
 uint32_t g_in_place, g_crossing; // views of FbDev::view_tile_w: in place within a tile, refused across tiles
@@ -141,12 +142,14 @@ fb::FbDev* probe() {
         return &kCodec;
     };
     d.cpu_tex_view = [](fb::FbDev*, const P::Texture& t, uint32_t level, P::TexelView& v) {
+        ++g_tex_views;
         if (!t.driver_layout || !laid_out(t) || level >= t.levels) return false;
         v.off = t.mem.vram + level_off(t, level), v.slice = level_bytes(t, level), v.pitch = 0, v.fmt = t.fmt;
         v.width = dim(t.width, level), v.height = dim(t.height, level), v.texel = g_rows ? nullptr : texel;
         if (g_rows) v.pitch = level_pitch(t, level);
         return true;
     };
+    d.cpu_views_end = [](fb::FbDev*) { ++g_views_ends; };
     d.color_layout = [](fb::FbDev*, fb::ColorSurf& s) {
         if (P::fmt_info(s.fmt).bytes != 4) return false;
         s.tiling = 1, s.pitch = tiles(s.width * 4, g_tw) * g_tw, s.align = 4096;
@@ -608,7 +611,10 @@ void test_split(Client& c) {
     constexpr uint32_t kW = 91, kH = 53, kTw = 64, kTh = 16; // 16 x 16 pixels a tile, the last column and row partly
     g_tw = kTw, g_th = kTh, g_rev = true;
     const uint32_t col = c.color(kW, kH), zs = c.texture(PipeFmt::kZ24UnormS8Uint, kW, kH), src = c.color(60, 40), vb = c.buffer(4096);
-    if (!check(col && zs && src && vb && c.view(col).color.tiling && c.view(zs).tex.driver_zs, "targets of the cut accesses")) return;
+    const uint32_t tex = c.texture(PipeFmt::kB8G8R8A8Unorm, 16, 16);
+    if (!check(col && zs && src && vb && tex && c.view(col).color.tiling && c.view(zs).tex.driver_zs, "targets of the cut accesses")) return;
+    const std::vector<uint32_t> texels = random_px(16 * 16);
+    c.tex_write(tex, 0, 16, 16, texels.data());
     const gpusrv::BoView sv = c.view(src);
     for (uint64_t i = 0; i < sv.color.bytes; ++i) vram()[sv.color.vram_off + i] = static_cast<uint8_t>(g_rng());
     Image init = image(c, col, zs);
@@ -622,7 +628,9 @@ void test_split(Client& c) {
                               "#version 330\nin vec4 c; out vec4 o; void main() { o = vec4(c.x, abs(dFdx(c.y)) * 16.0 + c.y * 0.5, c.z, 1.0); }\n");
     const G::Program q = link("#version 330\nlayout(location = 0) in vec4 p; out vec4 c;\nvoid main() { gl_Position = vec4(p.xyz, 1.0); gl_PointSize = p.w; c = vec4(p.x); }\n",
                               "#version 330\nin vec4 c; out vec4 o; void main() { o = vec4(gl_PointCoord, c.x * 0.5 + 0.5, 1.0); }\n");
-    c.shader(31, p.vs), c.shader(32, p.fs), c.shader(33, q.vs), c.shader(34, q.fs);
+    const G::Program tp = link("#version 330\nlayout(location = 0) in vec4 p; out vec4 c;\nvoid main() { gl_Position = vec4(p.xyz, 1.0); c = vec4(p.xy * 1.7, 0.0, 1.0); }\n",
+                               "#version 330\nuniform sampler2D t; in vec4 c; out vec4 o; void main() { o = texture(t, c.xy); }\n");
+    c.shader(31, p.vs), c.shader(32, p.fs), c.shader(33, q.vs), c.shader(34, q.fs), c.shader(37, tp.vs), c.shader(38, tp.fs);
     c.targets(col, zs), c.viewport(kW, kH);
     c.cmd(GpuCmdOp::kPipeSetVertexBuffer).u(0).u(vb).u(0).u(16).u(0);
     c.cmd(GpuCmdOp::kPipeSetVertexAttribs).u(1).u(0).u(0).u(static_cast<uint32_t>(PipeFmt::kR32G32B32A32Float)).u(0);
@@ -668,13 +676,13 @@ void test_split(Client& c) {
     };
     const std::vector<Vert> strip{{2.3f, 3.1f, 0, 1}, {88.7f, 49.2f, 0, 1}, {10.2f, 47.5f, 0, 1}, {60.5f, 1.5f, 0, 1}, {33.0f, 30.0f, 0, 1}};
     const std::vector<Vert> big{{-5.0f, -3.0f, -0.2f, 1}, {97.0f, 8.0f, 0.4f, 1}, {30.0f, 60.0f, 0.1f, 1}, {95.0f, 55.0f, -0.5f, 1}};
-    enum Kind { kStipple, kPoints, kPoly, kScissor, kDepth, kBlit, kClear, kNaiveStipple, kNaiveAnchor, kKinds };
-    const char* const names[] = {"stippled lines", "wide points", "polygon stipple", "scissor", "depth", "blit", "clear", "lines restarted at tile edges",
-                                 "polygon stipple from tile corners"};
+    enum Kind { kStipple, kPoints, kPoly, kScissor, kDepth, kBlit, kClear, kTexture, kNaiveStipple, kNaiveAnchor, kKinds };
+    const char* const names[] = {"stippled lines", "wide points", "polygon stipple", "scissor", "depth", "blit", "clear", "texture",
+                                 "lines restarted at tile edges", "polygon stipple from tile corners"};
     auto scene = [&](Kind k, uint64_t* samples) {
         const uint32_t ds = abi::kPipeDsDepthTest | abi::kPipeDsDepthWrite;
         c.scissor(false), depth(0, abi::PipeCompare::kAlways), raster(0, 1.0f, 1.0f), stipple(1, 0xffff, 0);
-        c.cmd(GpuCmdOp::kPipeBindShaders).u(k == kPoints ? 33 : 31).u(k == kPoints ? 34 : 32).u(0);
+        c.cmd(GpuCmdOp::kPipeBindShaders).u(k == kPoints ? 33 : k == kTexture ? 37 : 31).u(k == kPoints ? 34 : k == kTexture ? 38 : 32).u(0);
         switch (k) {
         case kStipple:
         case kNaiveStipple:
@@ -708,6 +716,9 @@ void test_split(Client& c) {
             c.cmd(GpuCmdOp::kPipeBlit).u(col).u(0).u(0).u(7).u(5).u(70).u(40).u(src).u(0).u(0).u(3).u(2).u(50).u(31).u(static_cast<uint32_t>(abi::PipeFilter::kLinear));
             c.cmd(GpuCmdOp::kPipeBlit).u(col).u(0).u(0).u(60).u(30).u(31).u(23).u(src).u(0).u(0).u(0).u(0).u(60).u(40).u(static_cast<uint32_t>(abi::PipeFilter::kNearest));
             break;
+        case kTexture:
+            c.texture_bind(1, tp.fs.samplers[0].unit, tex), draw(abi::PipePrim::kTriangleStrip, big);
+            break;
         case kClear:
             c.scissor(true, 9, 3, 71, 41);
             c.cmd(GpuCmdOp::kPipeClear).u(abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks).f(0.2f).f(0.4f).f(0.6f).f(1.0f).f(0.375f).u(0x5a);
@@ -724,17 +735,18 @@ void test_split(Client& c) {
         }
         return r;
     };
-    // one scene at once and cut at the tiles, from the same pixels and depth words; zs_io: depth words read and written
-    uint32_t zs_io[2][2] = {};
+    // one scene at once and cut at the tiles, from the same pixels and depth words; zs_io: depth words read and written,
+    // tv: texture views asked and ended
+    uint32_t zs_io[2][2] = {}, tv[2][2] = {};
     auto run = [&](Kind k, bool cut, uint64_t* samples = nullptr) {
         put(c, col, zs, init);
         g_card.view_tile_w = cut ? kTw : 0, g_card.view_tile_h = cut ? kTh : 0;
-        const uint32_t in_place = g_in_place, crossing = g_crossing, zr = g_zs_reads, zw = g_zs_writes;
+        const uint32_t in_place = g_in_place, crossing = g_crossing, zr = g_zs_reads, zw = g_zs_writes, ta = g_tex_views, te = g_views_ends;
         const int32_t r = scene(k, samples);
         g_card.view_tile_w = g_card.view_tile_h = 0;
         check(r == 0, "%s %s: %d %s", names[k], cut ? "cut" : "at once", r, stats().c_str());
         if (cut) check(g_in_place > in_place && g_crossing == crossing, "%s: %u views in place, %u across tiles", names[k], g_in_place - in_place, g_crossing - crossing);
-        zs_io[cut][0] = g_zs_reads - zr, zs_io[cut][1] = g_zs_writes - zw;
+        zs_io[cut][0] = g_zs_reads - zr, zs_io[cut][1] = g_zs_writes - zw, tv[cut][0] = g_tex_views - ta, tv[cut][1] = g_views_ends - te;
         return image(c, col, zs);
     };
     Image want[kKinds];
@@ -752,6 +764,11 @@ void test_split(Client& c) {
         // depth staged once per draw, not per piece
         check(zs_io[1][0] == zs_io[0][0] && zs_io[1][1] == zs_io[0][1] && (k != kDepth || (zs_io[1][0] == 2 && zs_io[1][1] == 2)),
               "%s: depth read %u and written %u times cut, %u and %u at once", names[k], zs_io[1][0], zs_io[1][1], zs_io[0][0], zs_io[0][1]);
+        // without depth and stencil tests their target is not reached
+        if (k != kDepth && k != kClear) check(!zs_io[0][0] && !zs_io[0][1], "%s: depth read %u and written %u times without its tests", names[k], zs_io[0][0], zs_io[0][1]);
+        // texture views asked and ended once per draw, not per piece
+        check(tv[1][0] == tv[0][0] && tv[1][1] == tv[0][1] && (k != kTexture || (tv[0][0] && tv[0][1])), "%s: texture views %u and ends %u cut, %u and %u at once",
+              names[k], tv[1][0], tv[1][1], tv[0][0], tv[0][1]);
     }
     // the guarded rules matter here: a stipple restarted per piece or anchored at its corner draws other pixels
     check(!(want[kNaiveStipple] == want[kStipple]), "a line stipple restarted at the tile edges differs");
@@ -791,10 +808,10 @@ void test_split(Client& c) {
     c.scissor(false), depth(0, abi::PipeCompare::kAlways), raster(0, 1.0f, 1.0f);
     c.cmd(GpuCmdOp::kPipeBindShaders).u(0).u(0).u(0);
     c.cmd(GpuCmdOp::kPipeSetVertexAttribs).u(0), c.cmd(GpuCmdOp::kPipeSetVertexBuffer).u(0).u(0).u(0).u(0).u(0);
-    for (uint32_t id : {31, 32, 33, 34}) c.cmd(GpuCmdOp::kPipeShaderDestroy).u(id);
+    for (uint32_t id : {31, 32, 33, 34, 37, 38}) c.cmd(GpuCmdOp::kPipeShaderDestroy).u(id);
     c.targets(abi::kPipeNone, abi::kPipeNone);
     check(!c.submit() && !g_views_open, "cut accesses done, views closed");
-    c.close(col), c.close(zs), c.close(src), c.close(vb), c.close(sb);
+    c.close(col), c.close(zs), c.close(src), c.close(vb), c.close(sb), c.close(tex);
     g_tw = 32, g_th = 4, g_rev = false;
 }
 
