@@ -1366,6 +1366,10 @@ $(USER_DIR)/libc_stdlib_ext.o: user/libc/stdlib_ext.cc user/libc/fltconv.h user/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
+$(USER_DIR)/libc_wchar.o: user/libc/wchar.cc include/abi/utf8.h include/abi/utf8_width.h include/libc/wchar.h include/libc/stdlib.h include/libc/errno.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
 $(USER_DIR)/libc_math.o: user/libc/math.cc include/libc/math.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
@@ -1410,7 +1414,7 @@ $(USER_DIR)/libc_crt1.o: user/libc/crt1.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(LIBC_LIB): $(USER_DIR)/libc_crt1.o $(USER_DIR)/libc.o $(USER_DIR)/libc_fltconv.o $(USER_DIR)/libc_stdlib_ext.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_math_c99.o $(USER_DIR)/libc_fenv.o $(USER_DIR)/libc_softquad.o $(USER_DIR)/libc_scanf.o $(USER_DIR)/libc_posix.o $(USER_DIR)/libc_calendar.o $(USER_DIR)/libc_socket.o $(USER_DIR)/libc_posix_std.o $(USER_DIR)/libc_pthread.o
+$(LIBC_LIB): $(USER_DIR)/libc_crt1.o $(USER_DIR)/libc.o $(USER_DIR)/libc_fltconv.o $(USER_DIR)/libc_stdlib_ext.o $(USER_DIR)/libc_wchar.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_math_c99.o $(USER_DIR)/libc_fenv.o $(USER_DIR)/libc_softquad.o $(USER_DIR)/libc_scanf.o $(USER_DIR)/libc_posix.o $(USER_DIR)/libc_calendar.o $(USER_DIR)/libc_socket.o $(USER_DIR)/libc_posix_std.o $(USER_DIR)/libc_pthread.o
 	rm -f $@ && $(AR) rcs $@ $^
 
 LIBCXX_HEADERS := $(wildcard include/c++/*)
@@ -2117,12 +2121,13 @@ $(USER_DIR)/dltest.elf: tests/dltest/main.cc $(PIC_DIR)/crt1.o build/$(ARCH)/lib
 	$(CXX) $(USER_PIE_CXXFLAGS) -Iinclude/libc -c tests/dltest/main.cc -o $(PIC_DIR)/dltest.o
 	$(LD) -pie -z now -z max-page-size=4096 --dynamic-linker=/boot/ld.so -nostdlib -o $@ $(PIC_DIR)/crt1.o $(PIC_DIR)/dltest.o $(if $(filter hppa,$(ARCH)),$(USER_DIR)/libusr_milli_hppa.o) build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
 
-$(USER_DIR)/libctest.elf: tests/libctest/main.cc tests/libctest/jump.cc tests/libctest/serve.cc user/common/ring_client.h user/common/shm_map.h include/libc/math.h include/libc/setjmp.h include/libc/time.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/libctest.elf: tests/libctest/main.cc tests/libctest/jump.cc tests/libctest/serve.cc tests/libctest/wide.cc user/common/ring_client.h user/common/shm_map.h include/libc/math.h include/libc/setjmp.h include/libc/time.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c tests/libctest/main.cc -o $(USER_DIR)/libctest.o
 	$(CXX) $(USER_CXXFLAGS) -c tests/libctest/jump.cc -o $(USER_DIR)/libctest_jump.o
 	$(CXX) $(USER_CXXFLAGS) -c tests/libctest/serve.cc -o $(USER_DIR)/libctest_serve.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(USER_DIR)/libctest_jump.o $(USER_DIR)/libctest_serve.o $(LIBC_LIB)
+	$(CXX) $(USER_CXXFLAGS) -c tests/libctest/wide.cc -o $(USER_DIR)/libctest_wide.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(USER_DIR)/libctest_jump.o $(USER_DIR)/libctest_serve.o $(USER_DIR)/libctest_wide.o $(LIBC_LIB)
 
 $(USER_DIR)/cxxtest.elf: tests/cxxtest/main.cc $(LIBCXX_HEADERS) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

@@ -13,7 +13,7 @@ extern "C" {
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
 #define RAND_MAX     0x7fffffff
-#define MB_CUR_MAX   1
+#define MB_CUR_MAX   4 // UTF-8
 #ifndef alloca
 #define alloca(size) __builtin_alloca(size)
 #endif
@@ -65,6 +65,11 @@ void*  bsearch(const void* key, const void* base, size_t nmemb, size_t size,
                int (*compar)(const void*, const void*));
 int    atexit(void (*func)(void));
 int    system(const char* command);
+int    mblen(const char* s, size_t n);
+int    mbtowc(wchar_t* wc, const char* s, size_t n);
+int    wctomb(char* s, wchar_t wc);
+size_t mbstowcs(wchar_t* dst, const char* src, size_t len);
+size_t wcstombs(char* dst, const wchar_t* src, size_t len);
 void   abort(void) __attribute__((noreturn));
 void   exit(int status) __attribute__((noreturn));
 void   _Exit(int status) __attribute__((noreturn));

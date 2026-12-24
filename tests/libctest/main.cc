@@ -22,6 +22,7 @@
 
 bool jump_ok();
 bool serve_ok();
+bool wide_ok();
 
 static bool copy_program(const char* from, const char* to) {
     const int in = open(from, O_RDONLY), out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0666);
@@ -498,7 +499,7 @@ extern "C" int main(int argc, char** argv) {
     const struct {
         const char* name;
         bool ok;
-    } parts[] = {{"fp", fp_ok}, {"mem", mem_ok}, {"rng", rng_ok}, {"fs", fs_ok}, {"sock", sock_ok}, {"stdio", stdio_ok}, {"env", env_ok}, {"srv_sock", srv_sock_ok}, {"exec", exec_ok}, {"rf", rf_ok}, {"path_max", path_max_ok}, {"vdso", vdso_ok}};
+    } parts[] = {{"fp", fp_ok}, {"mem", mem_ok}, {"rng", rng_ok}, {"fs", fs_ok}, {"sock", sock_ok}, {"stdio", stdio_ok}, {"env", env_ok}, {"srv_sock", srv_sock_ok}, {"exec", exec_ok}, {"rf", rf_ok}, {"path_max", path_max_ok}, {"vdso", vdso_ok}, {"wide", wide_ok()}};
     bool all = true;
     for (const auto& p : parts)
         if (!p.ok) printf("[libctest] %s failed\n", p.name), all = false;
