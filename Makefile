@@ -121,6 +121,9 @@ else ifeq ($(ARCH),ppc64)
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
+  else ifeq ($(PLATFORM),ps3)
+    # Cell PPE; clang has no cell CPU, the 970 subset runs on it. No QEMU model: real hardware only
+    PPC64_CPU := 970
   else ifeq ($(PLATFORM),ppce500)
     PPC64_CPU ?= e5500
     QEMUFLAGS := -machine ppce500 -cpu $(PPC64_CPU) -nographic -m 256M \
