@@ -8,7 +8,7 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
-#include "../../common/ofw_fdt.h"
+#include "../../common/ofw_claim.h"
 #include "../../common/rtc.h"
 #include "../../common/soft_page_table.h"
 
@@ -203,13 +203,21 @@ void wait_for_interrupt() {
 } // namespace
 
 extern "C" void hal_ofw_call(uint32_t* args);
-alignas(8) static uint8_t g_ofw_fdt[65536];
+extern char _kernel_start[];
 
 extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
-    // Flatten OpenBIOS's device tree into an FDT before taking over vectors/MMU.
-    const uint32_t fdt_size = of_entry
-        ? hal::ofw::flatten_to_fdt<uint32_t>(g_ofw_fdt, sizeof(g_ofw_fdt), hal_ofw_call)
-        : 0u;
+    // Flatten OpenBIOS's device tree into memory claimed from it before taking over vectors/MMU, and keep it right
+    // after the kernel image, where usable memory then starts behind it.
+    const uint64_t kern_end = (reinterpret_cast<uint64_t>(_kernel_end) + 0xFFFFFu) & ~0xFFFFFULL;
+    hal::ofw::ClaimedTree tree;
+    if (of_entry) {
+        const hal::ofw::ClaimRange range{0x4000u, 0xfffff000u, static_cast<uint32_t>(reinterpret_cast<uint64_t>(_kernel_start)),
+                                         static_cast<uint32_t>(kern_end)};
+        tree = hal::ofw::flatten_claimed<uint32_t>(hal_ofw_call, static_cast<uint32_t>(kern_end), range);
+        if (tree.size && tree.base != kern_end)
+            memmove(reinterpret_cast<void*>(kern_end), reinterpret_cast<const void*>(uintptr_t{tree.base}), tree.size);
+    }
+    uint32_t fdt_size = tree.size;
 
     hal::ppc64::g_state.hooks = {
         .vsid_base_for = vsid_base_for,
@@ -231,15 +239,20 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
 
     init_ppc64_mmu();
 
-    // Usable from the end of the kernel image to the top of RAM: the Open Firmware memory node, else 128 MiB.
-    const uint64_t kern_end = (reinterpret_cast<uint64_t>(_kernel_end) + 0xFFFFFu) & ~0xFFFFFULL;
+    // Usable from behind the device tree to the top of RAM: the Open Firmware memory node, else 128 MiB.
+    uint64_t fdt_bytes = (uint64_t{fdt_size} + 4095u) & ~4095ULL;
     uint64_t ram_end = 128ULL << 20;
     hal::fdt::FdtView fdt;
-    if (fdt_size && hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(g_ofw_fdt), fdt))
-        (void)hal::fdt::find_memory(fdt, 0, kern_end, ram_end);
+    if (fdt_size && hal::fdt::FdtView::parse(static_cast<uintptr_t>(kern_end), fdt))
+        (void)hal::fdt::find_memory(fdt, 0, kern_end + fdt_bytes, ram_end);
+    if (kern_end + fdt_bytes > ram_end) fdt_size = 0, fdt_bytes = 0;
+    if (tree.tried && !fdt_size) {
+        static constexpr char kNone[] = "[hal] Open Firmware device tree: no memory for it or larger than 8 MiB: none\n";
+        console_write(kNone, sizeof(kNone) - 1u);
+    }
     g_mem_regions[0] = hal::MemRegion{
-        .base = kern_end,
-        .size = ram_end - kern_end,
+        .base = kern_end + fdt_bytes,
+        .size = ram_end - kern_end - fdt_bytes,
         .kind = hal::kMemUsable,
         .reserved = 0,
     };
@@ -300,7 +313,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .word_bits = 64,
         .boot_cpu_id = 0,
         .page_size = 4096,
-        .platform_blob = fdt_size ? reinterpret_cast<hal::PhysAddr>(g_ofw_fdt) : 0u,
+        .platform_blob = fdt_size ? static_cast<hal::PhysAddr>(kern_end) : 0u,
         .timer_freq_hz = kPpc64TimebaseHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,

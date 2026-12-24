@@ -215,6 +215,14 @@ inline uint32_t flatten_tree_to_fdt(uint8_t* buf, size_t cap, TreeOps&& ops) {
     return static_cast<uint32_t>(total);
 }
 
+// A pointer as a client interface cell, computed when called: an argument array of constants would otherwise become
+// a table of absolute addresses, which ppc32's position independent prom_init cannot use before relocation
+template <typename Cell>
+inline Cell cell_of(const void* p) {
+    asm("" : "+r"(p));
+    return static_cast<Cell>(reinterpret_cast<uintptr_t>(p));
+}
+
 // Walks an IEEE 1275 Open Firmware device tree using `call(Cell* args)` and
 // writes a self-contained FDT v17 blob into `buf[0..cap)`.
 // `Cell` is uint32_t on PowerPC (32/64-bit OpenBIOS) and uint64_t on SPARC64.
@@ -223,9 +231,7 @@ template <typename Cell, typename CallFn>
 inline uint32_t flatten_to_fdt(uint8_t* buf, size_t cap, CallFn&& call) {
     struct Ieee1275Ops {
         CallFn& call;
-        static Cell to_cell(const void* p) {
-            return static_cast<Cell>(reinterpret_cast<uintptr_t>(p));
-        }
+        static Cell to_cell(const void* p) { return cell_of<Cell>(p); }
         int32_t root() {
             Cell a[5] = { to_cell("finddevice"), 1, 1, to_cell("/"), static_cast<Cell>(-1) };
             call(a);
