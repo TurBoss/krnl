@@ -345,7 +345,7 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     } else if (zs && dst.fmt == PipeFmt::kZ24UnormS8Uint && !zconv) {
         if (!(b.mask & abi::kPipeBlitDepth)) keep |= 0xffffffu;
         if (!(b.mask & abi::kPipeBlitStencil)) keep |= 0xff000000u;
-    } else if (zs && !zconv && !(b.mask & abi::kPipeBlitDepth)) {
+    } else if (zs && !zconv && !(b.mask & abi::kPipeBlitDepth) && !(dst.fmt == PipeFmt::kS8Uint && (b.mask & abi::kPipeBlitStencil))) {
         return true;
     }
     auto texel = [&](int64_t x, int64_t y, float o[4]) {
