@@ -7,6 +7,7 @@
 #include "abi/vm.h"
 #include "hal/hal.h"
 #include "hw/riscv_h.h"
+#include "stage2.h"
 
 extern "C" {
 struct HalGuestFetch {
@@ -27,16 +28,20 @@ extern const char hal_guest_fetch_insn[], hal_guest_fetch_fault[];
 
 namespace hal::riscv {
 
-struct Hyp {
-    static constexpr uint64_t kPage = 4096, kMega = 512 * kPage, kGiga = 512 * kMega;
-    static constexpr size_t kRootPages = 4, kRootEntries = kRootPages * 512;
+// A PTE of Sv39x4, for the second-stage tables
+struct GuestPte {
     static constexpr uint64_t kV = 1, kR = 2, kW = 4, kX = 8, kU = 16, kA = 64, kD = 128;
-    static constexpr uint64_t kMaxGpa = 1ull << hw::riscv::kSv39x4Bits;
+    static bool valid(uint64_t e) { return e & kV; }
+    static bool is_leaf(uint64_t e) { return (e & kV) && (e & (kR | kW | kX)); }
+    static PhysAddr phys(uint64_t e) { return (e >> 10) << 12; }
+    static uint64_t table(PhysAddr pa) { return (pa >> 12 << 10) | kV; }
+    static uint64_t leaf(PhysAddr pa, bool writable, bool) { return table(pa) | kR | kX | kU | kA | (writable ? kW | kD : 0); }
+    static uint64_t part(uint64_t e, size_t n) { return e + (n << 10); }
+};
 
-    struct Vm : hal::Vm {
-        PhysAddr root = 0;
-        uint32_t changes = 0; // of the tables: a vCPU that has seen fewer flushes its TLB
-    };
+struct Hyp : hal::Stage2<GuestPte> {
+    static constexpr size_t kRootPages = 4;
+    static constexpr uint64_t kMaxGpa = 1ull << hw::riscv::kSv39x4Bits;
 
     // The assembly knows x and host by their offsets.
     struct Vcpu : hal::Vcpu {
@@ -44,6 +49,7 @@ struct Hyp {
         uint64_t host[16]{}; // ra, sp, gp, tp, s0 .. s11
         alignas(16) uint8_t fpu[544]{};
         Vm* vm = nullptr;
+        Vcpu* next = nullptr;
         uint64_t pc = 0, sstatus = 0, sie = 0, stvec = 0, sscratch = 0, sepc = 0, scause = 0, stval = 0, satp = 0;
         uint64_t pending = 0, time_delta = 0;
         bool supervisor = true;
@@ -56,106 +62,13 @@ struct Hyp {
     static_assert(__builtin_offsetof(Vcpu, x) == 0 && __builtin_offsetof(Vcpu, host) == 256);
 
     bool available = false;
-    uintptr_t (*phys_ptr)(PhysAddr) = nullptr;
-    PhysAddr (*alloc_pages)(size_t pages) = nullptr; // zeroed, at a multiple of their size
-    void (*free_pages)(PhysAddr pa, size_t pages) = nullptr;
 
-    uint64_t* table(PhysAddr pa) const { return reinterpret_cast<uint64_t*>(phys_ptr(pa)); }
-    static PhysAddr pte_phys(uint64_t e) { return (e >> 10) << 12; }
-    static bool is_leaf(uint64_t e) { return (e & kV) && (e & (kR | kW | kX)); }
-    static uint64_t leaf(PhysAddr pa, bool writable) { return (pa >> 12 << 10) | kV | kR | kX | kU | kA | (writable ? kW | kD : 0); }
+    Vm* create_vm() const { return available ? Stage2::create_vm(kRootPages) : nullptr; }
+    void destroy_vm(Vm& vm) const { Stage2::destroy_vm<Vcpu>(vm, kRootPages); }
+    Vcpu* create_vcpu(Vm& vm) const { return Stage2::create_vcpu<Vcpu>(vm); }
 
-    template <class T> T* create() {
-        static_assert(sizeof(T) <= kPage);
-        const PhysAddr pa = alloc_pages(1);
-        if (!pa) return nullptr;
-        T* const p = reinterpret_cast<T*>(phys_ptr(pa));
-        *p = T{};
-        return p;
-    }
-    template <class T> void destroy(T* p) { free_pages(reinterpret_cast<uintptr_t>(p) - phys_ptr(0), 1); }
-
-    Vm* create_vm() {
-        if (!available) return nullptr;
-        Vm* vm = create<Vm>();
-        if (vm && !(vm->root = alloc_pages(kRootPages))) destroy(vm), vm = nullptr;
-        return vm;
-    }
-
-    void destroy_vm(Vm& vm) {
-        uint64_t* const root = table(vm.root);
-        for (size_t i = 0; i < kRootEntries; ++i) {
-            if (!(root[i] & kV)) continue;
-            uint64_t* const mid = table(pte_phys(root[i]));
-            for (size_t k = 0; k < 512; ++k)
-                if ((mid[k] & kV) && !is_leaf(mid[k])) free_pages(pte_phys(mid[k]), 1);
-            free_pages(pte_phys(root[i]), 1);
-        }
-        free_pages(vm.root, kRootPages);
-        destroy(&vm);
-    }
-
-    Vcpu* create_vcpu(Vm& vm) {
-        Vcpu* v = create<Vcpu>();
-        if (v) v->vm = &vm;
-        return v;
-    }
-
-    // The table an entry points to, made if there is none. Tables stay until the VM goes: other harts may walk them.
-    uint64_t* next(uint64_t& e, bool make) {
-        if (!(e & kV)) {
-            const PhysAddr pa = make ? alloc_pages(1) : 0;
-            if (!pa) return nullptr;
-            __atomic_store_n(&e, (pa >> 12 << 10) | kV, __ATOMIC_RELEASE);
-        }
-        return table(pte_phys(e));
-    }
-
-    // hpa 0 takes the pages away. A page of 2 MiB that loses a part becomes a table, or with zap_on_oom nothing.
-    bool map(Vm& vm, uint64_t gpa, PhysAddr hpa, size_t pages, bool writable, bool zap_on_oom) {
-        if (gpa >= kMaxGpa || pages > (kMaxGpa - gpa) / kPage) return false;
-        __atomic_add_fetch(&vm.changes, 1u, __ATOMIC_SEQ_CST);
-        while (pages) {
-            const size_t in_giga = static_cast<size_t>((kGiga - (gpa & (kGiga - 1))) / kPage);
-            const size_t in_mega = static_cast<size_t>((kMega - (gpa & (kMega - 1))) / kPage);
-            size_t done = 1;
-            uint64_t* const mid = next(table(vm.root)[gpa / kGiga], hpa != 0);
-            if (!mid) {
-                if (hpa) return false;
-                done = in_giga;
-            } else {
-                uint64_t& e = mid[(gpa / kMega) & 511];
-                if (in_mega == 512 && pages >= 512 && !(hpa & (kMega - 1)) && (!(e & kV) || is_leaf(e))) {
-                    __atomic_store_n(&e, hpa ? leaf(hpa, writable) : 0, __ATOMIC_RELEASE);
-                    done = 512;
-                } else if (!(e & kV) && !hpa) {
-                    done = in_mega;
-                } else {
-                    if (is_leaf(e)) {
-                        const PhysAddr pa = alloc_pages(1);
-                        if (!pa && !(zap_on_oom && !hpa)) return false;
-                        if (pa) {
-                            for (size_t i = 0; i < 512; ++i) table(pa)[i] = e + (i << 10);
-                            __atomic_store_n(&e, (pa >> 12 << 10) | kV, __ATOMIC_RELEASE);
-                        } else {
-                            __atomic_store_n(&e, uint64_t{0}, __ATOMIC_RELEASE);
-                            done = in_mega;
-                        }
-                    }
-                    if (done == 1) {
-                        uint64_t* const low = next(e, hpa != 0);
-                        if (!low) return false;
-                        __atomic_store_n(&low[(gpa / kPage) & 511], hpa ? leaf(hpa, writable) : 0, __ATOMIC_RELEASE);
-                    }
-                }
-            }
-            if (done > pages) done = pages;
-            gpa += done * kPage;
-            if (hpa) hpa += done * kPage;
-            pages -= done;
-        }
-        __atomic_add_fetch(&vm.changes, 1u, __ATOMIC_SEQ_CST);
-        return true;
+    bool map(Vm& vm, uint64_t gpa, PhysAddr hpa, size_t pages, bool writable, bool zap_on_oom) const {
+        return Stage2::map(vm, kMaxGpa, gpa, hpa, pages, writable, zap_on_oom);
     }
 
     void get_regs(const Vcpu& v, abi::VmRegs* out) const {
@@ -245,12 +158,8 @@ struct Hyp {
         KRNL_CSR_WRITE(KRNL_CSR_VSTVAL, v.stval);
         KRNL_CSR_WRITE(KRNL_CSR_VSATP, v.satp);
         KRNL_CSR_WRITE(KRNL_CSR_HGATP, kHgatpSv39x4 | (v.vm->root >> 12));
-        // All guests share VMID 0: another one on this hart, this one on another hart or new tables leave old entries.
-        const uint32_t changes = __atomic_load_n(&v.vm->changes, __ATOMIC_SEQ_CST);
-        if (last != &v || v.cpu != cpu || v.seen != changes) {
-            asm volatile(".word %c0\n.word %c1" : : "i"(kInsnHfenceGvma), "i"(kInsnHfenceVvma) : "memory");
-            last = &v, v.cpu = cpu, v.seen = changes;
-        }
+        // fence.i: the vCPU may have written code on another hart, or asks for it by kVmRunFlush
+        if (stale(v, cpu, last)) asm volatile(".word %c0\n.word %c1\nfence.i" : : "i"(kInsnHfenceGvma), "i"(kInsnHfenceVvma) : "memory");
 
         hal_guest_enter(&v);
 

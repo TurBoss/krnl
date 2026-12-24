@@ -60,7 +60,7 @@ echo "kexec from Linux failed"
     return archive
 
 
-def test(build, ovmf, directory, q35, arm, linux):
+def test(build, ovmf, directory, q35, arm, linux, el2=False):
     image = build / ("krnl.bin" if arm else "krnl.bzImage")
     root = directory / "root"
     root.mkdir()
@@ -68,6 +68,8 @@ def test(build, ovmf, directory, q35, arm, linux):
     (root / "bin").mkdir()
     for tool in ("kexec", "cat", "ping"):
         shutil.copy(build.parent / ("aarch64" if arm else "x86_64") / f"user/ext2_{tool}.elf", root / "bin" / tool)
+    if el2:
+        shutil.copy(build.parent / "aarch64/user/vmtest.elf", root / "bin/vmtest")
     (root / "bad").write_bytes(b"truncated image")
     damaged = bytearray(image.read_bytes())
     damaged[-1] ^= 1
@@ -95,7 +97,7 @@ def test(build, ovmf, directory, q35, arm, linux):
     if arm:
         cpus = arm
         image = build / "krnl.elf"
-        args = ["qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a57", "-smp", str(cpus),
+        args = ["qemu-system-aarch64", "-machine", "virt,virtualization=on" if el2 else "virt", "-cpu", "cortex-a57", "-smp", str(cpus),
                 "-m", "256M", "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot",
                 "-global", "virtio-mmio.force-legacy=false",
                 "-drive", f"file={disk},format=raw,if=none,id=hd0",
@@ -139,6 +141,9 @@ def test(build, ovmf, directory, q35, arm, linux):
                     raise RuntimeError("Lost command line")
                 if marker.encode() not in console.run("cat /marker"):
                     raise RuntimeError("Lost write across reboot")
+                # The new kernel was started in EL2 as the first one
+                if el2 and b"arm-el2 PASS" not in console.run("vmtest"):
+                    raise RuntimeError("No guests after kexec")
                 console.run("ping 10.0.2.2")
                 if console.status():
                     raise RuntimeError("Network unavailable after reboot")
@@ -153,11 +158,14 @@ if __name__ == "__main__":
     parser.add_argument("--ovmf", help="start the first kernel through this UEFI firmware")
     parser.add_argument("--linux", help="start this x86_64 Linux kernel first and kexec krnl from it")
     parser.add_argument("--q35", action="store_true", help="use four CPUs, AHCI and xHCI")
+    parser.add_argument("--el2", action="store_true", help="with --arm64: start in EL2 and run a guest after each kexec")
     options = parser.parse_args()
     if options.arm64 and (options.ovmf or options.q35 or options.linux):
         parser.error("--ovmf, --q35 and --linux require x86_64")
+    if options.el2 and not options.arm64:
+        parser.error("--el2 requires --arm64")
     if not options.build:
         options.build = Path("build/aarch64-qemu-virt" if options.arm64 else "build/x86_64-efi")
     with tempfile.TemporaryDirectory() as work:
-        test(options.build, options.ovmf, Path(work), options.q35, options.arm64, options.linux)
+        test(options.build, options.ovmf, Path(work), options.q35, options.arm64, options.linux, options.el2)
     print("PASS kexec")

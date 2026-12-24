@@ -1043,7 +1043,10 @@ $(BUILD_DIR)/next-disk.img: $(BUILD_DIR)/nextboot $(BUILD_DIR)/mkbootdisk
 	$(BUILD_DIR)/mkbootdisk $@ $(BUILD_DIR)/nextboot
 endif
 
-$(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
+# The stub in EL2 and the kernel share the layout of what they switch
+HAL_EL2_DEPS := $(if $(filter aarch64,$(ARCH)),hal/common/arm_el2.h include/hw/arm_el2.h)
+
+$(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S $(HAL_EL2_DEPS)
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
@@ -4147,7 +4150,7 @@ $(BUILD_DIR)/hal/trap.o: hal/m68k/common/trap.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
 else
-$(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
+$(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S $(HAL_EL2_DEPS)
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
 endif

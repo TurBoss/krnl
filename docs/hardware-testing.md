@@ -140,11 +140,13 @@ make ARCH=aarch64 INTERACTIVE=1 build/aarch64-qemu-virt/krnl.bin \
     build/aarch64/user/ext2_{kexec,cat,ping}.elf
 python3 scripts/test-kexec.py --arm64 2
 python3 scripts/test-kexec.py --arm64 4
+python3 scripts/test-kexec.py --arm64 2 --el2
 ```
 
 The test starts the ELF through QEMU and loads the raw Image twice from ext2.
 It checks image rejection, SMP, the command line, persistent writes and networking.
-QEMU exits on a firmware reset.
+QEMU exits on a firmware reset. With `--el2` (and `build/aarch64/user/vmtest.elf`) the machine starts in EL2 and
+a guest runs after each handoff, see [vm.md](vm.md#aarch64).
 
 For a PINE A64+ already running a kexec-capable krnl, build with
 `ARCH=aarch64 PLATFORM=pine-a64-plus INTERACTIVE=1` and target

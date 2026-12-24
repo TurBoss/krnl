@@ -7,7 +7,7 @@
 constexpr uint32_t kGuestCap = abi::kVmCapRealMode;
 constexpr uint64_t kGuestBase = 0;
 
-inline bool run_guest(abi::IoRing& ring, int32_t vm_fd, uint8_t* guest_mem) {
+inline bool run_guest(abi::IoRing& ring, int32_t vm_fd, uint8_t* guest_mem, uint32_t /*shm_id*/) {
     // 16-bit real-mode guest at GPA 0x1000:
     //   Prints "Hi from VM!\n" to COM1 (0x3F8), writes 0xCAFEBABE to [0x2000],
     //   loads AX = 0x1337, and executes HLT.

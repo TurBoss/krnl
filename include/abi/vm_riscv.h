@@ -39,7 +39,7 @@ struct VmExit {
 constexpr uint32_t kVmRunGprs = 1u << 0; // a[] and pc go to the guest
 constexpr uint32_t kVmRunMmio = 1u << 1; // the access that exited with a size is done (a load read `load`): pc goes behind it
 constexpr uint32_t kVmRunIrqs = 1u << 2; // irq_clear, then irq_set change what is pending
-constexpr uint32_t kVmRunFlush = 1u << 3; // the hart forgets its translations, as the guest's SBI call for a fence asks
+constexpr uint32_t kVmRunFlush = 1u << 3; // the hart forgets its translations and instructions, as the guest's SBI calls for fences ask
 
 struct VmRun {
     uint32_t flags;    // kVmRun*

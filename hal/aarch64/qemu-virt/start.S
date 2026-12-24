@@ -2,34 +2,68 @@
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
+#include "../../common/arm_el2.h"
+
 .section .text.boot, "ax"
 .global _start
 
-/* QEMU can enter the boot CPU and PSCI secondaries at EL2. Use no stack
- * until both paths reach EL1h, preserving the caller's argument in x0. */
+/* Firmware can enter the boot CPU and the secondaries at EL2. Use no stack
+ * until both paths reach EL1h, preserving the caller's argument in x0.
+ * x19 = 1 where EL2 keeps the stub that runs guests (trap.S), else 0. */
 .macro enter_el1
     msr daifset, #0xf
+    mov x19, #0
     mrs x1, CurrentEL
     cmp x1, #8
     b.ne .Lel1\@
 
-    mov x1, #(1 << 31)              /* HCR.RW: AArch64 EL1, IRQs to EL1 */
+    mov x1, #KRNL_HCR_RW            /* AArch64 EL1, IRQs to EL1 */
     msr hcr_el2, x1
     isb
-    mov x1, #3                      /* EL1 physical counter and timer */
+    mov x1, #KRNL_CNTHCTL_HOST
     msr cnthctl_el2, x1
     msr cntvoff_el2, xzr
-    mov x1, #0x33ff                 /* CPTR RES1 bits, no FP/SIMD trap */
+    mov x1, #KRNL_CPTR_EL2
     msr cptr_el2, x1
     mrs x1, midr_el1
     msr vpidr_el2, x1
     mrs x1, mpidr_el1
     msr vmpidr_el2, x1
+#ifndef KRNL_APPLE_SILICON
+    msr vttbr_el2, xzr              /* VMID 0 */
+    msr hstr_el2, xzr
+    mrs x1, id_aa64dfr0_el1
+    ubfx x1, x1, #8, #4             /* PMUVer: none, or one that is not PMUv3 */
+    cmp x1, #0xf
+    csel x1, xzr, x1, eq
+    cbz x1, .Lpmu\@
+    mrs x1, pmcr_el0
+    ubfx x1, x1, #11, #5            /* N: EL1 has all event counters */
+.Lpmu\@:
+    msr mdcr_el2, x1
+    mrs x1, id_aa64pfr0_el1
+    ubfx x1, x1, #24, #4            /* GIC: EL1 uses the system registers of a GICv3 */
+    cbz x1, .Lgic\@
+    mrs x1, KRNL_ICC_SRE_EL2
+    orr x1, x1, #1                  /* SRE */
+    orr x1, x1, #8                  /* Enable: EL1 may use ICC_SRE_EL1 */
+    msr KRNL_ICC_SRE_EL2, x1
+    isb
+    msr KRNL_ICH_HCR_EL2, xzr
+.Lgic\@:
+    mov x1, #(KRNL_SCTLR_EL2 & 0xffff)
+    movk x1, #(KRNL_SCTLR_EL2 >> 16), lsl #16
+    msr sctlr_el2, x1
+    adrp x1, hal_el2_vectors
+    add x1, x1, :lo12:hal_el2_vectors
+    msr vbar_el2, x1
+    mov x19, #1
+#endif
 
-    mov  x1, #0x0800                /* SCTLR_EL1 RES1, MMU and caches off */
-    movk x1, #0x30d0, lsl #16
+    mov  x1, #(KRNL_SCTLR_EL1 & 0xffff)
+    movk x1, #(KRNL_SCTLR_EL1 >> 16), lsl #16
     msr sctlr_el1, x1
-    mov x1, #0x3c5                  /* EL1h, DAIF masked */
+    mov x1, #KRNL_SPSR_EL1H
     msr spsr_el2, x1
     adr x1, .Lel1\@
     msr elr_el2, x1
@@ -154,6 +188,7 @@ _start_hi:
     str  xzr, [x1], #8
     b    1b
 2:
+    mov  x1, x19
     bl   hal_main
 
 3:
@@ -210,6 +245,7 @@ _secondary_hi:
     orr  x0, x0, x1                 /* physical Cpu* -> higher-half Cpu* */
     ldr  x1, [x0]
     mov  sp, x1
+    mov  x1, x19
     bl   hal_secondary_main
 4:
     wfe
@@ -302,12 +338,17 @@ hal_cpu_resume:
 /* Copied to an identity-mapped scratch page. No stack or references back
  * into the old image once cache maintenance begins.
  * x0 = DTB, x1 = staged image, x2 = file size, x3 = destination,
- * x4 = end of destination including BSS, x5 = end of DTB. */
+ * x4 = end of destination including BSS, x5 = end of DTB,
+ * x6 = 1: go on in EL2 while its stub is there, so that the new kernel starts there as this one did. */
 .section .text, "ax"
 .balign 16
 .global hal_reboot_start, hal_reboot_end
 hal_reboot_start:
     msr daifset, #0xf
+    cbz x6, 0f
+    mov x16, #KRNL_EL2_STAY
+    hvc #0
+0:
     msr cntp_ctl_el0, xzr
     mrs x6, ctr_el0
     ubfx x6, x6, #16, #4

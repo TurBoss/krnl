@@ -1,5 +1,5 @@
 // Unified hardware virtualization userspace ABI: what all architectures share; the registers, exits and kVmRun block
-// of a guest are those of the host's architecture (vm_x86.h, vm_riscv.h)
+// of a guest are those of the host's architecture (vm_x86.h, vm_riscv.h, vm_arm64.h)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -29,6 +29,7 @@ enum VmBackend : uint32_t {
     kVmBackendAmdSvm   = 2, // x86-64 AMD SVM (AMD-V) + NPT
     kVmBackendIntelVtx = 3, // Intel VT-x (VMX) + EPT, on x86-32 also with shadow page tables
     kVmBackendRiscvH   = 4, // RISC-V hypervisor extension (HS mode), two-stage translation
+    kVmBackendArmEl2   = 5, // AArch64 EL2 (the kernel stays in EL1), two-stage translation
 };
 
 // Capability bitmask in VmCaps::caps
@@ -54,10 +55,10 @@ enum VmExitReason : uint32_t {
     kVmExitHlt      = 3, // Guest executed HLT, or waits for an interrupt (WFI)
     kVmExitInt      = 4, // Software INT n (VM86): mmio_gpa holds vector
     kVmExitCpuid    = 5, // Guest executed CPUID
-    kVmExitMsr      = 6, // Guest executed RDMSR/WRMSR: io_is_in = 1 for RDMSR, mmio_gpa = MSR
+    kVmExitMsr      = 6, // Guest executed RDMSR/WRMSR: io_is_in = 1 for RDMSR, mmio_gpa = MSR; AArch64: a system register that traps
     kVmExitIntr     = 7, // Host interrupt, limit_us over, or the guest can take an interrupt now
     kVmExitShutdown = 8, // Triple fault / shutdown
-    kVmExitVmmcall  = 9, // Hypercall (VMMCALL / VMCALL, an ecall of a RISC-V supervisor)
+    kVmExitVmmcall  = 9, // Hypercall (VMMCALL / VMCALL, an ecall of a RISC-V supervisor, HVC and SMC of AArch64)
     kVmExitVendor   = 10, // Unabstracted backend-specific exit (see vendor_code/vendor_info*)
     kVmExitFpu      = 11, // An x87 instruction waits with an error pending and CR0.NE = 0: a PC raises IRQ 13
     kVmExitFault    = 12, // kVmCapUser32: an exception at rip: mmio_gpa = vector, vendor_info1 = error code
@@ -69,6 +70,7 @@ inline const char* vm_backend_name(uint32_t backend) {
     case kVmBackendAmdSvm:   return "amd-svm";
     case kVmBackendIntelVtx: return "intel-vtx";
     case kVmBackendRiscvH:   return "riscv-h";
+    case kVmBackendArmEl2:   return "arm-el2";
     default:                 return "none";
     }
 }
@@ -107,6 +109,8 @@ constexpr uint32_t kVmMapNone     = 1u << 1; // takes size bytes at gpa away: ac
 #include "abi/vm_x86.h"
 #elif defined(__riscv) && __riscv_xlen == 64
 #include "abi/vm_riscv.h"
+#elif defined(__aarch64__)
+#include "abi/vm_arm64.h"
 #else
 #include "abi/vm_none.h"
 #endif

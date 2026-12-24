@@ -948,17 +948,6 @@ hal::riscv::Hyp g_hyp;
 hal::riscv::Hyp::Vm& hyp_vm(hal::Vm& vm) { return static_cast<hal::riscv::Hyp::Vm&>(vm); }
 hal::riscv::Hyp::Vcpu& hyp_vcpu(hal::Vcpu& v) { return static_cast<hal::riscv::Hyp::Vcpu&>(v); }
 
-hal::PhysAddr hyp_alloc(size_t pages) {
-    const hal::PhysAddr pa = !g_callbacks ? 0 : pages == 1 ? g_callbacks->alloc_pt_page() : g_callbacks->alloc_pt_block(pages);
-    if (pa) __builtin_memset(reinterpret_cast<void*>(phys_ptr(pa)), 0, pages * 4096);
-    return pa;
-}
-
-void hyp_free(hal::PhysAddr pa, size_t pages) {
-    if (pages == 1) g_callbacks->free_pt_page(pa);
-    else g_callbacks->free_pt_block(pa, pages);
-}
-
 bool vm_query_op(abi::VmCaps* out) {
     *out = abi::VmCaps{};
     if (!g_hyp.available) return true;
@@ -1244,8 +1233,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
 
     g_hyp.available = g_hw.hypervisor;
     g_hyp.phys_ptr = phys_ptr;
-    g_hyp.alloc_pages = hyp_alloc;
-    g_hyp.free_pages = hyp_free;
+    g_hyp.callbacks = &g_callbacks;
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 

@@ -7,6 +7,7 @@
 #include "abi/endian.h"
 #include "abi/vdso.h"
 #include "abi/ring.h"
+#include "../../common/arm_el2.h"
 #include "../../common/arm_gic.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
@@ -234,6 +235,8 @@ struct alignas(64) Cpu {
     TrapFrame* task;
     hal::TaskContext* ctx;
     bool stepping; // MDSCR_EL1.SS
+    bool el2;      // started in EL2, which keeps the stub that runs guests
+    void* guest;   // the vCPU whose translations the TLB holds
     hal::arm::GicCpu gic;
     hal::CpuTopology topo;
     alignas(64) uint64_t suspend[24]; // registers over a power-down, see hal_psci_suspend
@@ -1165,6 +1168,61 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     aspace_switch(aspace);
 }
 
+// --- Virtual machines (EL2) ---
+
+hal::arm::Hyp g_hyp;
+
+hal::arm::Hyp::Vm& hyp_vm(hal::Vm& vm) { return static_cast<hal::arm::Hyp::Vm&>(vm); }
+hal::arm::Hyp::Vcpu& hyp_vcpu(hal::Vcpu& v) { return static_cast<hal::arm::Hyp::Vcpu&>(v); }
+
+bool vm_query_op(abi::VmCaps* out) {
+    *out = abi::VmCaps{};
+    if (!g_hyp.available) return true;
+    out->backend = abi::kVmBackendArmEl2;
+    out->caps = abi::kVmCapNative | abi::kVmCapNestedPaging | abi::kVmCapIrqInject;
+    out->max_vcpus = ~0u;
+    out->max_gpa = g_hyp.max_gpa();
+    return true;
+}
+
+hal::Vm* vm_create_op(uint32_t flags) { return flags ? nullptr : g_hyp.create_vm(); }
+
+void vm_destroy_op(hal::Vm& vm) {
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) __atomic_store_n(&g_cpu[c].guest, nullptr, __ATOMIC_RELEASE);
+    g_hyp.destroy_vm(hyp_vm(vm));
+}
+
+bool vm_map_op(hal::Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool writable) {
+    return g_hyp.map(hyp_vm(vm), gpa, hpa, pages, writable, hpa == 0 && writable);
+}
+
+hal::Vcpu* vcpu_create_op(hal::Vm& vm) { return g_hyp.create_vcpu(hyp_vm(vm)); }
+
+bool vcpu_get_regs_op(hal::Vcpu& v, abi::VmRegs* out) {
+    g_hyp.get_regs(hyp_vcpu(v), out);
+    return true;
+}
+
+bool vcpu_set_regs_op(hal::Vcpu& v, const abi::VmRegs& in) { return g_hyp.set_regs(hyp_vcpu(v), in); }
+
+void guest_timer_irq(bool enable) {
+    if (enable) g_gic.enable(hw::arm::kVirtualTimerPpi, this_cpu().gic);
+    else g_gic.mask(hw::arm::kVirtualTimerPpi, this_cpu().gic);
+}
+
+bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
+    Cpu& me = this_cpu();
+    if (!me.el2) return false;
+    ctx_store(me.ctx);
+    fpu_restore(hyp_vcpu(v).fpu);
+    void* last = __atomic_load_n(&me.guest, __ATOMIC_ACQUIRE);
+    g_hyp.run(hyp_vcpu(v), me.id, last, run);
+    __atomic_store_n(&me.guest, last, __ATOMIC_RELEASE);
+    fpu_save(hyp_vcpu(v).fpu);
+    ctx_load(me.ctx);
+    return true;
+}
+
 // Before user mode: the CPU steps only tasks that ask for it.
 void update_step(Cpu& me) {
     const bool step = me.ctx && me.ctx->step;
@@ -1289,6 +1347,7 @@ int64_t suspend_powered_down(uint32_t param) {
     asm volatile("mrs %0, cntp_cval_el0; mrs %1, cntp_ctl_el0" : "=r"(cval), "=r"(ctl));
     ctx_store(me.ctx);
     const int64_t rc = hal_psci_suspend(hal::psci::kCpuSuspend, param, me.suspend, g_psci.smc);
+    if (rc == 0) me.el2 = false; // EL2 lost the stub with its registers
     asm volatile("msr cntp_cval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(cval), "r"(ctl & 1u));
 #ifdef KRNL_APPLE_SILICON
     if (g_use_apple_aic) g_apple_aic.init_cpu();
@@ -1405,8 +1464,8 @@ bool kexec(uint32_t source, hal::PhysAddr scratch, bool execute) {
     // Reuse the direct map at VA 0 so the trampoline can turn off the MMU in place.
     asm volatile("msr daifset, #0xf; dsb ishst; msr ttbr0_el1, %0; isb; tlbi vmalle1; dsb ish; isb"
                  : : "r"(ptr_phys(g_direct_l1)) : "memory");
-    using Jump = void (*)(uintptr_t, uintptr_t, size_t, uintptr_t, uintptr_t, uintptr_t);
-    reinterpret_cast<Jump>(scratch)(g_reboot_dtb, source, bytes, dest, dest + size, dtb_end);
+    using Jump = void (*)(uintptr_t, uintptr_t, size_t, uintptr_t, uintptr_t, uintptr_t, uint64_t);
+    reinterpret_cast<Jump>(scratch)(g_reboot_dtb, source, bytes, dest, dest + size, dtb_end, this_cpu().el2);
     __builtin_unreachable();
 }
 
@@ -1452,13 +1511,14 @@ static void handle_trap(TrapFrame* frame, uint64_t kind) {
         if (irq == kTimerIrq) {
             // Finish the level-triggered IRQ before the scheduler can go idle.
             asm volatile("msr cntp_ctl_el0, xzr; isb" ::: "memory");
-        } else if (irq != kIpiSgi && irq < 1020) {
+        } else if (irq != kIpiSgi && irq != hw::arm::kVirtualTimerPpi && irq < 1020) {
             // Mask level-triggered SPI in GICD until user driver clears device & calls kIrqWait.
             g_gic.mask(irq, me.gic);
         }
         // The callbacks may switch to another task, so the interrupt ends here.
         if (irq < hal::arm::Gic::kSpurious) g_gic.eoi(iar);
-        if (irq != kTimerIrq && irq != kIpiSgi && irq < 1020 && g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
+        // The virtual timer is a guest's: its interrupt ended the guest's run, and the stub turned the timer off.
+        if (irq != kTimerIrq && irq != kIpiSgi && irq != hw::arm::kVirtualTimerPpi && irq < 1020 && g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (irq == kIpiSgi && g_callbacks && g_callbacks->on_ipi) {
             g_callbacks->on_ipi(me.id);
         } else if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
@@ -1507,8 +1567,9 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
     update_step(this_cpu());
 }
 
-extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
+extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu, uint64_t el2) {
     set_this_cpu(*cpu);
+    cpu->el2 = el2 != 0;
     // Enable the same 39-bit EL1 MMU configuration on secondary core.
     const uint64_t mair = kMair;
     const uint64_t tcr = kernel_tcr();
@@ -1542,7 +1603,7 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
     cpu_idle();
 }
 
-extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
+extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
     if (kPine || kRaspi4 || kRk3326) {
         // Match MemMap's reservation of the kernel through the next 2 MiB boundary.
         g_dma_base = (ptr_phys(_kernel_end) + kBlock2M - 1u) & ~(kBlock2M - 1u);
@@ -1556,6 +1617,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
     init_cpu_record(g_cpu[0], 0, mpidr & 0xFF00FFFFFFULL);
     set_this_cpu(g_cpu[0]);
+    g_cpu[0].el2 = el2 != 0;
     g_gic.set_v2(kDirectBase + (kPine ? 0x01c81000 : kRaspi4 ? 0xff841000 : kRk3326 ? 0xff131000 : 0x08000000),
                  kDirectBase + (kPine ? 0x01c82000 : kRaspi4 ? 0xff842000 : kRk3326 ? 0xff132000 : 0x08010000));
     if (!dtb_addr && !kRaspi4 && !kRk3326) dtb_addr = kRamBase;
@@ -1759,6 +1821,19 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
 
     asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
 
+    // The Apple interrupt controller delivers the timers as FIQs of their own: no guests there yet.
+#ifdef KRNL_APPLE_SILICON
+    const bool guests = !g_use_apple_aic;
+#else
+    const bool guests = true;
+#endif
+    g_hyp.phys_ptr = phys_ptr;
+    g_hyp.callbacks = &g_callbacks;
+    g_hyp.now = timer_now;
+    g_hyp.sync_code = icache_sync;
+    g_hyp.timer_irq = guest_timer_irq;
+    g_hyp.init(guests && g_cpu[0].el2);
+
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     const hal::HalOps ops{
@@ -1830,6 +1905,14 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
 #ifdef KRNL_APPLE_SILICON
         .coproc_tlbi = coproc_tlbi,
 #endif
+        .vm_query = vm_query_op,
+        .vm_create = vm_create_op,
+        .vm_destroy = vm_destroy_op,
+        .vm_map = vm_map_op,
+        .vcpu_create = vcpu_create_op,
+        .vcpu_get_regs = vcpu_get_regs_op,
+        .vcpu_set_regs = vcpu_set_regs_op,
+        .vcpu_run = vcpu_run_op,
     };
 
     const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);

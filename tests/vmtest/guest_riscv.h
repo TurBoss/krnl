@@ -60,7 +60,7 @@ vm_guest_end:
 )");
 extern "C" const uint8_t vm_guest_start[], vm_guest_data[], vm_guest_end[];
 
-inline bool run_guest(abi::IoRing& ring, int32_t vm_fd, uint8_t* guest_mem) {
+inline bool run_guest(abi::IoRing& ring, int32_t vm_fd, uint8_t* guest_mem, uint32_t /*shm_id*/) {
     static constexpr char kMsg[] = "Hi from VM!\n";
     memcpy(guest_mem, vm_guest_start, static_cast<size_t>(vm_guest_end - vm_guest_start));
     abi::VmRegs regs{};

@@ -22,10 +22,12 @@ int32_t vm_op(abi::IoRing& ring, int32_t vm_fd, abi::VmOp op, void* ptr = nullpt
 #include "guest_x86.h"
 #elif defined(__riscv) && __riscv_xlen == 64
 #include "guest_riscv.h"
+#elif defined(__aarch64__)
+#include "guest_arm64.h"
 #else
 constexpr uint32_t kGuestCap = 0;
 constexpr uint64_t kGuestBase = 0;
-inline bool run_guest(abi::IoRing&, int32_t, uint8_t*) { return false; }
+inline bool run_guest(abi::IoRing&, int32_t, uint8_t*, uint32_t) { return false; }
 #endif
 
 } // namespace
@@ -77,7 +79,7 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
         return 1;
     }
 
-    const bool ok = run_guest(ring, vm_fd, guest_mem);
+    const bool ok = run_guest(ring, vm_fd, guest_mem, static_cast<uint32_t>(shm_id));
     (void)usr::shm_unmap(ring, static_cast<uint32_t>(shm_id));
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(vm_fd), 0, 0, 0, 302));
     printf("[vmtest] %s %s\n", backend, ok ? "PASS" : "FAIL");
