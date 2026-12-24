@@ -610,7 +610,44 @@ bool fill_device_info(VoodooDev* d) {
     return true;
 }
 
-void fifo_off(VoodooDev* d) {
+} // namespace
+
+// Glide sst1InitCmdFifoDirect: our ring with hole counting from dword start on; the engine is idle
+void sst_fifo_install(VoodooDev* d, uint32_t start) {
+    const uint32_t base = d->ring_off, rdptr = base + start * 4u, end = base + d->ring_dw * 4u - 1u;
+    (void)idle(d, false);
+    clr_bits(d, kSstFbiInit0, kSstI0MemFifo | kSstI0LfbMemFifo | kSstI0TexMemFifo);
+    stall(d, 1);
+    const uint32_t i7 = (R(d, kSstFbiInit7) & ~(kSstI7CmdFifo | kSstI7CmdFifoOffscreen | kSstI7DisableHoles | kSstI7SyncWrites | kSstI7SyncReads |
+                                               kSstI7RdFetch | kSstI7PciTimeout)) |
+                        kSstI7SyncWrites | kSstI7SyncReads | 0x10u << kSstI7RdFetchShift | 127u << kSstI7PciTimeoutShift;
+    W(d, kSstFbiInit7, i7);
+    stall(d, 1);
+    const uint32_t ie = cfg_rd(d, kSstCfgInitEnable);
+    cfg_wr(d, kSstCfgInitEnable, (ie & ~(kSstInitWrEn | kSstInitFifoWrEn)) | kSstInitWrEn);
+    W(d, kSstFifoBaseAddr, (end >> 12) << 16 | base >> 12);
+    stall(d, 1);
+    W(d, kSstFifoRdPtr, rdptr);
+    stall(d, 1);
+    W(d, kSstFifoAMin, rdptr - 4u);
+    stall(d, 1);
+    W(d, kSstFifoAMax, rdptr - 4u);
+    stall(d, 1);
+    W(d, kSstFifoDepth, 0);
+    stall(d, 1);
+    W(d, kSstFifoHoles, 0);
+    stall(d, 1);
+    (void)idle(d, false);
+    W(d, kSstFbiInit7, i7 | kSstI7CmdFifo | kSstI7CmdFifoOffscreen);
+    stall(d, 1);
+    cfg_wr(d, kSstCfgInitEnable, ie | kSstInitWrEn | kSstInitFifoWrEn);
+    d->last_rdptr = rdptr;
+    d->fifo_installed = true;
+    d->sst.lfbmode = ~0u;
+}
+
+// Glide sst1InitCmdFifo(FXFALSE): back to the register address map
+void sst_fifo_off(VoodooDev* d) {
     if (!is_cvg(d) || !(R(d, kSstFbiInit7) & kSstI7CmdFifo)) return;
     (void)idle(d, false);
     clr_bits(d, kSstFbiInit7, kSstI7CmdFifo);
@@ -620,7 +657,16 @@ void fifo_off(VoodooDev* d) {
     d->fifo_installed = false;
 }
 
-} // namespace
+// Lockup recovery: the command FIFO off, the registers and the current mode programmed anew (tdfx_cvg_reset)
+bool sst_reset(VoodooDev* d) {
+    if (is_cvg(d)) {
+        clr_bits(d, kSstFbiInit7, kSstI7CmdFifo);
+        stall(d, 3);
+    }
+    d->fifo_installed = false;
+    const modes::ModeTiming m = d->sst.mode;
+    return sst_apply_mode(d, m.hdisplay ? &m : nullptr);
+}
 
 // sstfb sst_calc_pll: Fout = Fref * (M + 2) / (2^P * (N + 2)); the frequency it gets, or -1
 int32_t sst_calc_pll(uint32_t khz, uint32_t& m_out, uint32_t& n_out, uint32_t& p_out) {
@@ -683,7 +729,14 @@ void sst_relay(VoodooDev* d, bool voodoo) {
 // The lfbMode of CPU access; through the command FIFO when it runs
 void sst_lfb_mode(VoodooDev* d, uint32_t mode) {
     if (d->sst.lfbmode == mode) return;
-    W(d, kSstLfbMode, mode);
+    if (d->fifo_installed) { // direct writes are dropped then (spec 11.2)
+        const uint32_t c[2] = {pkt1(kSstLfbMode / 4u, 1, kChipFbi), mode};
+        if (!ring_begin(d, Engine::k2d, 2)) return;
+        ring_write(d, c, 2);
+        vd_wait_idle(&d->base);
+    } else {
+        W(d, kSstLfbMode, mode);
+    }
     d->sst.lfbmode = mode;
 }
 
@@ -692,7 +745,7 @@ void sst_lfb_mode(VoodooDev* d, uint32_t mode) {
 bool sst_apply_mode(VoodooDev* d, const modes::ModeTiming* mp) {
     SstState& s = d->sst;
     const bool cvg = is_cvg(d);
-    fifo_off(d);
+    sst_fifo_off(d);
     sst_relay(d, false);
     set_bits(d, kSstFbiInit1, kSstI1VideoReset);
     cfg_wr(d, kSstCfgVclkDisable, 0);
@@ -803,6 +856,11 @@ bool sst_apply_mode(VoodooDev* d, const modes::ModeTiming* mp) {
     ok = idle(d, true);
     sst_lfb_mode(d, kSstLfb565);
     s.tiles = tiles, s.mem_offset = mem_offset, s.front = 0, s.mode = m;
+    if (cvg) { // the command FIFO in what the buffers leave at the top, the ring starts anew
+        const uint32_t ring = (s.fb_size - 3u * mem_offset * 4096u) < kCvgFifoMax ? s.fb_size - 3u * mem_offset * 4096u : kCvgFifoMax;
+        d->ring_off = s.fb_size - ring, d->ring_dw = ring / 4u;
+        d->wptr = d->batch_start = d->batch_ndw = 0;
+    }
     if (d->ring)
         usr::KlogLine(*d->ring).s("[3dfx] ").s(d->base.name).s(" mode ").u(m.hdisplay).s("x").u(m.vdisplay).s(", ").u(m.clock).s(" kHz, graphics clock ").u(s.grxclk).s(" MHz");
     return ok;
@@ -828,7 +886,7 @@ bool sst_init(VoodooDev* d) {
 
 // Back to the VGA card, the video unit stopped (tdfx_cvg_fini)
 void sst_shutdown(VoodooDev* d) {
-    fifo_off(d);
+    sst_fifo_off(d);
     sst_relay(d, false);
     set_bits(d, kSstFbiInit1, kSstI1VideoReset);
     cfg_wr(d, kSstCfgVclkDisable, 0);

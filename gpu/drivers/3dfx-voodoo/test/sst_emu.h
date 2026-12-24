@@ -134,14 +134,19 @@ struct SstCard : Card {
         if (!cvg()) return (i1 >> 4 & 15) << 1;
         return (i1 >> 24 & 1) << 5 | (i1 >> 4 & 15) << 1 | (r3d[0][0x248 / 4] >> 30 & 1);
     }
-    uint32_t phys(uint32_t buf, uint32_t x, uint32_t y) {
-        const uint32_t t = tiles_x(), base = reg(0x218) >> 11 & 0x1ff, aux = buf == 2;
-        if (x >= 1024 || y >= 1024) fail("pixel %u,%u outside of the frame buffer", x, y);
+    // Byte address of pixel x, y of tiles starting at page row0, t tiles across; inv inverts ramSelect bit 1 (aux)
+    uint32_t tiled_at(uint32_t row0, uint32_t t, uint32_t x, uint32_t y, bool inv) {
+        if (x >= 2048 || y >= 1024) fail("pixel %u,%u outside of the frame buffer", x, y);
         const uint32_t start = ((y >> 5) * t) >> 1;
         const uint32_t off = (!(y & 0x20) || !(t & 1)) ? x >> 6 : (x > 31 ? ((x - 32) >> 6) + 1 : 0);
-        const uint32_t row = buf * base + start + off, col = (y % 32) << 4 | (x % 32) >> 1;
-        const uint32_t sel1 = (!(t & 1) ? (x & 0x20) != 0 : ((x & 0x20) ^ (y & 0x20)) != 0) ^ aux;
-        return row << 12 | col << 3 | sel1 << 2 | (x & 1) << 1;
+        const uint32_t row = row0 + start + off, col = (y % 32) << 4 | (x % 32) >> 1;
+        const uint32_t sel1 = (!(t & 1) ? (x & 0x20) != 0 : ((x & 0x20) ^ (y & 0x20)) != 0) ^ inv;
+        return (row << 12 | col << 3 | sel1 << 2 | (x & 1) << 1) & ((4u << 20) - 1u);
+    }
+    uint32_t buf_offset() const { return reg(0x218) >> 11 & 0x1ff; }
+    uint32_t phys(uint32_t buf, uint32_t x, uint32_t y) {
+        if (x >= 1024) fail("pixel %u,%u outside of the frame buffer", x, y);
+        return tiled_at(buf * buf_offset(), tiles_x(), x, y, buf == 2);
     }
     uint16_t mem_get(uint32_t a) {
         if (a + 2 > fb_size) return bus;
@@ -307,7 +312,11 @@ struct SstCard : Card {
         if (off >= 0x400000) return lfb_read32(off - 0x400000);
         const uint32_t r = off & 0x3fc;
         if (off & 0x200000) return fail("read of %x in the alternate map", off), 0;
-        if (r == 0) return 0x3fu | 1u << 6 | front << 10 | 0xffffu << 12;
+        if (r == 0) return 0x3fu | 1u << 6 | (hang ? 1u << 7 | 1u << 9 : 0u) | front << 10 | 0xffffu << 12;
+        if (r == 0x1e8 && cvg()) return fifo_rd;
+        if (r == 0x1f4 && cvg()) return (fifo_wr - fifo_rd) / 4u;
+        if ((r == 0x1ec || r == 0x1f0) && cvg()) return fifo_wr - 4u;
+        if (r == 0x1f8 && cvg()) return 0;
         if (r == 0x218 && (init_enable & 4)) return dac_latch;
         if (r == 0x21c && (init_enable & 4)) return fail("videoChecksum read"), 0;
         if (r == 0x248) return 0xdeadbeef; // fbiInit6 is write only
@@ -316,11 +325,29 @@ struct SstCard : Card {
     }
 
     bool init_reg(uint32_t r) const { return (r >= 0x200 && r <= 0x22c && r != 0x204) || (r >= 0x244 && r <= 0x24c); }
+    bool fifo_reg(uint32_t r) const { return r >= 0x1e0 && r <= 0x1f8; }
+    bool cmdfifo() const { return cvg() && (reg(0x24c) & 1u << 8); }
+    // Spec 11.2: with the command FIFO on, the register map takes these alone, other writes are dropped
+    bool direct_ok(uint32_t r) const { return fifo_reg(r) || r == 0x200 || (r >= 0x208 && r <= 0x224) || r == 0x22c || (r >= 0x244 && r <= 0x24c); }
     void write(uint32_t off, uint32_t v) override {
         if (off >= 0x800000) return tex_write(off - 0x800000, v);
         if (off >= 0x400000) return lfb_write32(off - 0x400000, v);
-        if (off & 0x200000) return fail("write to %x in the alternate map", off);
+        if (off & 0x200000) {
+            if (cmdfifo()) return fifo_write(off & 0x1fffff, v);
+            return fail("write to %x in the alternate map", off);
+        }
+        if (cmdfifo() && !direct_ok(off & 0x3fc)) return fail("register %x written directly with the command FIFO on: dropped", off & 0x3fc);
+        write_reg(off, v, false);
+    }
+    void write_reg(uint32_t off, uint32_t v, bool from_fifo) {
         const uint32_t r = off & 0x3fc, chip = off >> 10 & 15;
+        if (from_fifo && (init_reg(r) || fifo_reg(r))) return fail("register %x through the command FIFO", r);
+        if (fifo_reg(r)) { // written at once like the fbiInit registers
+            if (!cvg()) return fail("command FIFO register %x of SST-1", r);
+            if (!(init_enable & 1)) return fail("command FIFO register %x written without initEnable", r);
+            if (r == 0x1e8) fifo_rd = fifo_wr = v;
+            return void(reg(r) = v);
+        }
         if (init_reg(r)) {
             if (chip > 1) return fail("init register %x of chip %u", r, chip);
             if (r == 0x22c) return dac_access(v);
@@ -330,11 +357,11 @@ struct SstCard : Card {
             }
             if (!(init_enable & 1)) return fail("fbiInit register %x written without initEnable", r);
             if (r >= 0x244 && !cvg()) return fail("fbiInit register %x of SST-1", r);
+            if (r == 0x210 && (v & 2) && !hang_forever) hang = false, fifo_rd = fifo_wr; // graphics reset
             reg(r) = v;
             return;
         }
         if (!(init_enable & 2)) return fail("register %x written with the PCI FIFO off", r);
-        if (r >= 0x1e0 && r <= 0x1f8 && !cvg()) return fail("command FIFO register %x of SST-1", r);
         if (r >= 0x2c0 && r < 0x300 && !cvg()) return fail("blitter register %x of SST-1", r);
         const uint32_t chips = chip ? chip : 7;
         if (chips & 8) return fail("register %x of chip %u", r, chip);
@@ -373,15 +400,111 @@ struct SstCard : Card {
             }
     }
 
-    // --- blitter (CVG, spec 5.93 to 5.102): the SGRAM fill of whole pages ---
+    // --- blitter (CVG, spec 5.93 to 5.104) ---
+    // Address of pixel x, y of the source (src) or destination by bltCommand bits 14/15, bltXYStrides and the bases
+    uint32_t blt_at(bool src, uint32_t x, uint32_t y) {
+        const uint32_t cmd = reg(0x2f8), strides = reg(0x2c8) >> (src ? 0 : 16), base = reg(src ? 0x2c0 : 0x2c4);
+        if (cmd & (src ? 1u << 14 : 1u << 15)) return tiled_at(base & 0x3ff, strides & 0x3f, x, y, strides >> 6 & 1);
+        return ((base & 0x3ffff8) + y * (strides & 0xff8) + x * 2) & ((4u << 20) - 1u);
+    }
     void blit(uint32_t cmd) {
         ++blits;
-        if ((cmd & 7) != 3) return fail("blitter command %x", cmd);
-        const uint32_t dst = reg(0x2e4), size = reg(0x2e8), c = reg(0x2f0) & 0xffff;
-        const uint32_t row0 = dst >> 16 & 0x1ff, col0 = dst & 0x1ff, rows = size >> 16 & 0x1ff, cols = size & 0x1ff;
-        for (uint32_t row = row0; row <= row0 + rows; ++row)
-            for (uint32_t col = col0; col <= col0 + cols; ++col)
-                for (uint32_t i = 0; i < 4; ++i) mem_set(row << 12 | col << 3 | i << 1, static_cast<uint16_t>(c));
+        const uint32_t op = cmd & 7, size = reg(0x2e8), c = reg(0x2f0) & 0xffff;
+        if (op == 3) { // SGRAM fill of whole pages: starting row and column, rows and columns, one bank
+            const uint32_t dst = reg(0x2e4), row0 = dst >> 16 & 0x1ff, col0 = dst & 0x1ff, rows = size >> 16 & 0x1ff, cols = size & 0x1ff;
+            for (uint32_t row = row0; row <= row0 + rows; ++row)
+                for (uint32_t col = col0; col <= col0 + cols; ++col)
+                    for (uint32_t i = 0; i < 4; ++i) mem_set(row << 12 | col << 3 | i << 1, static_cast<uint16_t>(c));
+            return;
+        }
+        if ((op != 0 && op != 2) || (cmd & (0x3fu << 3 | 0xfu << 8 | 1u << 12 | 1u << 16 | 1u << 17))) return fail("bltCommand %x", cmd);
+        if (reg(0x2ec) != 0xcccc) return fail("bltRop %x", reg(0x2ec));
+        // sizes of 12 bits with sign: |size| + 1 pixels from the start, negative ones toward the left or the top
+        auto sext = [](uint32_t v) { return static_cast<int32_t>(v << 20) >> 20; };
+        const int32_t sw = sext(size & 0xfff), sh = sext(size >> 16 & 0xfff), w = std::abs(sw) + 1, h = std::abs(sh) + 1;
+        const int32_t stepx = sw < 0 ? -1 : 1, stepy = sh < 0 ? -1 : 1;
+        if (op == 2 && (sw < 0 || sh < 0)) return fail("rectangle fill of negative size");
+        const int32_t dx = reg(0x2e4) & 0x7ff, dy = reg(0x2e4) >> 16 & 0x7ff, sx = reg(0x2e0) & 0x7ff, sy = reg(0x2e0) >> 16 & 0x7ff;
+        if (dx + (w - 1) * stepx < 0 || dy + (h - 1) * stepy < 0 || (op == 0 && (sx + (w - 1) * stepx < 0 || sy + (h - 1) * stepy < 0)))
+            return fail("blit outside of the frame buffer");
+        for (int32_t j = 0; j < h; ++j)
+            for (int32_t i = 0; i < w; ++i) {
+                const uint32_t v = op == 2 ? c : mem_get(blt_at(true, static_cast<uint32_t>(sx + i * stepx), static_cast<uint32_t>(sy + j * stepy)));
+                mem_set(blt_at(false, static_cast<uint32_t>(dx + i * stepx), static_cast<uint32_t>(dy + j * stepy)), static_cast<uint16_t>(v));
+            }
+    }
+
+    // --- command FIFO (CVG, spec 11): hole counting in frame buffer memory, the words run as written ---
+    bool hang = false, hang_forever = false; // the engine stops: busy, the read pointer stands still
+    uint32_t fifo_rd = 0, fifo_wr = 0;
+    uint64_t fifo_words = 0, jumps = 0;
+    uint32_t fifo_base() const { return (reg(0x1e0) & 0x3ff) << 12; }
+    uint32_t fifo_end() const { return (reg(0x1e0) >> 16 & 0x3ff) << 12 | 0xfff; }
+    uint32_t word(uint32_t a) const { return uint32_t{vram[a]} | uint32_t{vram[a + 1]} << 8 | uint32_t{vram[a + 2]} << 16 | uint32_t{vram[a + 3]} << 24; }
+    void fifo_write(uint32_t o, uint32_t v) {
+        if (o & 3 || o >= 0x40000) return fail("command FIFO window write at %x", o);
+        const uint32_t a = fifo_base() + o;
+        if (a > fifo_end() || a + 4 > fb_size) return fail("command FIFO write at %x beyond its end %x", a, fifo_end());
+        if (a < 3u * buf_offset() * 4096u) return fail("command FIFO at %x over the colour and aux buffers", a);
+        if (a != fifo_wr) return fail("command FIFO write at %x, the next word is %x", a, fifo_wr);
+        for (uint32_t i = 0; i < 4; ++i) vram[a + i] = static_cast<uint8_t>(v >> 8 * i);
+        fifo_wr = a + 4, ++fifo_words;
+        if (!hang) run();
+    }
+    // The packets that are complete
+    void run() {
+        while (fifo_rd != fifo_wr) {
+            const uint32_t have = (fifo_wr - fifo_rd) / 4, h = word(fifo_rd);
+            uint32_t n = 0;
+            switch (h & 7) {
+            case 0: n = 1; break;
+            case 1: n = 1 + (h >> 16); break;
+            case 4: n = 1 + static_cast<uint32_t>(__builtin_popcount(h >> 15 & 0x3fff)) + (h >> 29); break;
+            case 5: n = 2 + (h >> 3 & 0x7ffff); break;
+            default: fail("command FIFO packet %x", h); fifo_rd = fifo_wr; return;
+            }
+            if (have < n) return;
+            const uint32_t at = fifo_rd;
+            fifo_rd += n * 4;
+            packet(at, h);
+        }
+    }
+    void packet(uint32_t at, uint32_t h) {
+        auto data = [&](uint32_t i) { return word(at + 4 * (i + 1)); };
+        switch (h & 7) {
+        case 0:
+            if ((h >> 3 & 7) == 3) {
+                const uint32_t to = (h >> 6 & 0x7fffff) << 2;
+                if (to < fifo_base() || to > fifo_end()) return fail("command FIFO jump to %x", to);
+                fifo_rd = fifo_wr = to, ++jumps;
+            } else if (h >> 3 & 7) {
+                fail("command FIFO packet 0 function %u", h >> 3 & 7);
+            }
+            return;
+        case 1: {
+            const uint32_t n = h >> 16, base = (h >> 3 & 0xff) << 2 | (h >> 11 & 15) << 10;
+            if (!n) return fail("packet 1 without words");
+            for (uint32_t i = 0; i < n; ++i) write_reg(base + (h & 1u << 15 ? 4 * i : 0), data(i), true);
+            return;
+        }
+        case 4: {
+            const uint32_t base = (h >> 3 & 0xff) << 2 | (h >> 11 & 15) << 10, mask = h >> 15 & 0x3fff;
+            if (!mask) return fail("packet 4 without registers");
+            for (uint32_t k = 0, i = 0; k < 14; ++k)
+                if (mask >> k & 1) write_reg(base + 4 * k, data(i++), true);
+            return;
+        }
+        case 5: {
+            const uint32_t n = h >> 3 & 0x7ffff, base = data(0) & 0x1ffffff, space = h >> 30;
+            if (h >> 22 & 0xff) return fail("packet 5 byte disables %x", h >> 22 & 0xff);
+            for (uint32_t i = 0; i < n; ++i) {
+                if (space == 2) lfb_write32(base + 4 * i, data(i + 1));
+                else if (space == 3) tex_write(base + 4 * i, data(i + 1));
+                else return fail("packet 5 space %u", space);
+            }
+            return;
+        }
+        }
     }
 
     // --- triangles of the start and gradient registers ---

@@ -14,6 +14,7 @@
 #include "drivers/3dfx-voodoo/voodoo_tiles.cc"
 #include "drivers/3dfx-voodoo/sst_init.cc"
 #include "drivers/3dfx-voodoo/sst_display.cc"
+#include "drivers/3dfx-voodoo/sst_2d.cc"
 namespace fb { using namespace voodoo; }
 #include "drivers/3dfx-voodoo/test/sst_emu.h"
 #include "drivers/common/test/fixed_driver.h"
@@ -538,6 +539,75 @@ void test_sst_pll() {
     printf("Voodoo pixel clocks within %u per mille\n", worst);
 }
 
+// The screen as the front buffer of the mode in the model
+uint32_t sst_screen_diff(const std::vector<uint16_t>& want, uint32_t w, uint32_t h) {
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            const bool b = g_sst.pixel(0, x, y) != want[y * 1024 + x];
+            if (b && bad < 4) printf("  pixel %u,%u: %04x, want %04x\n", x, y, g_sst.pixel(0, x, y), want[y * 1024 + x]);
+            bad += b;
+        }
+    return bad;
+}
+
+// Voodoo2: blitter fills and copies through the command FIFO against a copy of the screen, the ring wrapping, lfbMode
+// through the FIFO, a lockup the reset repairs and one it does not
+void test_sst_2d(const SstBoard& b, V::VoodooDev& d) {
+    fb::FbDev* dv = &d.base;
+    const uint32_t w = d.sst.mode.hdisplay, h = d.sst.mode.vdisplay;
+    std::vector<uint16_t> want(size_t{1024} * h, 0);
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) want[y * 1024 + x] = static_cast<uint16_t>(g_sst.pixel(0, x, y));
+    const uint32_t ring_kb = d.ring_dw / 256u;
+    uint32_t refused = 0;
+    for (uint32_t i = 0; i < 20000; ++i) {
+        const uint32_t rw = 1 + rnd(i % 50 ? 24 : w), rh = 1 + rnd(i % 50 ? 24 : h), x = rnd(w - rw + 1), y = rnd(h - rh + 1);
+        if (rnd(3)) {
+            const auto px = static_cast<uint16_t>(rnd(0x10000));
+            refused += !dv->hw_fill_area(dv, {0, 2048, x, y}, rw, rh, 2, px);
+            for (uint32_t j = 0; j < rh; ++j)
+                for (uint32_t k = 0; k < rw; ++k) want[(y + j) * 1024 + x + k] = px;
+        } else {
+            const uint32_t sx = rnd(w - rw + 1), sy = rnd(h - rh + 1);
+            refused += !dv->hw_copy_area(dv, {0, 2048, x, y}, {0, 2048, sx, sy}, rw, rh, 2);
+            std::vector<uint16_t> t(size_t{rw} * rh);
+            for (uint32_t j = 0; j < rh; ++j)
+                for (uint32_t k = 0; k < rw; ++k) t[j * rw + k] = want[(sy + j) * 1024 + sx + k];
+            for (uint32_t j = 0; j < rh; ++j)
+                for (uint32_t k = 0; k < rw; ++k) want[(y + j) * 1024 + x + k] = t[j * rw + k];
+        }
+    }
+    // the LFB view moved by a row and a column: rows of 2048 bytes
+    refused += !dv->hw_fill_area(dv, {2048 * 3 + 2 * 5, 2048, 1, 2}, 7, 4, 2, 0x1234);
+    for (uint32_t j = 0; j < 4; ++j)
+        for (uint32_t k = 0; k < 7; ++k) want[(5 + j) * 1024 + 6 + k] = 0x1234;
+    dv->hw_wait_idle(dv);
+    const uint32_t bad = sst_screen_diff(want, w, h);
+    check(!refused && !bad && g_sst.jumps >= 2 && d.seq_retired == d.seq_queued, "%s: blits %u refused, %u pixels wrong, %lu ring wraps of %u KiB", b.name, refused, bad,
+          static_cast<unsigned long>(g_sst.jumps), ring_kb);
+    check(!dv->hw_fill_area(dv, {0, 2048, w - 3, 0}, 4, 1, 2, 0) && !dv->hw_fill_area(dv, {0, 4096, 0, 0}, 4, 1, 2, 0) &&
+              !dv->hw_copy_area(dv, {0, 2048, 0, 0}, {0, 2048, 0, h - 1}, 1, 2, 2) && !dv->hw_fill_area(dv, {0, 2048, 0, 0}, 4, 1, 4, 0),
+          "%s: blit outside of the screen taken", b.name);
+
+    // lfbMode while the FIFO runs: direct writes would be dropped
+    V::sst_lfb_mode(&d, fb::kSstLfb565 | fb::kSstBufBack << fb::kSstLfbWrBufShift);
+    V::sst_lfb_mode(&d, fb::kSstLfb565);
+    check((g_sst.reg(0x114) & 0x3f) == 0, "%s: lfbMode %x", b.name, g_sst.reg(0x114));
+
+    // a lockup the graphics reset clears: the mode comes back with cleared buffers
+    g_sst.hang = true;
+    dv->hw_fill_area(dv, {0, 2048, 0, 0}, 8, 8, 2, 0xffff);
+    dv->hw_wait_idle(dv);
+    std::fill(want.begin(), want.end(), 0);
+    refused = !dv->hw_fill_area(dv, {0, 2048, 10, 10}, 30, 20, 2, 0x7e0);
+    for (uint32_t j = 0; j < 20; ++j)
+        for (uint32_t k = 0; k < 30; ++k) want[(10 + j) * 1024 + 10 + k] = 0x7e0;
+    dv->hw_wait_idle(dv);
+    check(!dv->hw_lost && !g_sst.hang && g_sst.shown() && d.sst.mode.hdisplay == w && !refused && !sst_screen_diff(want, w, h), "%s: after a lockup lost %d, shown %d",
+          b.name, dv->hw_lost, g_sst.shown());
+}
+
 // Memory, TMUs and DAC as the driver finds them; the mode it takes, its registers and the buffers it clears
 void test_sst_board(const SstBoard& b) {
     g_where = b.name;
@@ -602,11 +672,30 @@ void test_sst_board(const SstBoard& b) {
     check(fb::modes::mode_dmt(640, 480, 60, false, il) && (il.flags |= fb::modes::kModeInterlace, !V::sst_mode_fits(&d, il)), "%s: interlaced mode taken", b.name);
     if (b.width > 640) check(dv->hw_set_mode(dv, 640, 480, 16) && d.sst.mode.hdisplay == 640 && g_sst.tiles_x() == 20 && g_sst.shown(), "%s: 640x480 after %u", b.name, b.width);
 
+    if (b.chip == emu::Card::kCvg) test_sst_2d(b, d);
+    else check(!dv->hw_fill_area && !dv->hw_copy_area && !dv->hw_2d_accel, "%s: 2D without a blitter", b.name);
+
     // gpu-srv ends: the monitor back to the VGA card
     dv->hw_stop(dv);
     check(!g_sst.shown() && !d.sst.relay, "%s: relay still on the Voodoo", b.name);
     printf("%s: %u KiB, %u TMUs, %ux%u at %u kHz, graphics clock %u MHz, %lu triangles\n", b.name, d.sst.fb_size >> 10, d.tmus, b.width, m.vdisplay, m.clock, d.sst.grxclk,
            static_cast<unsigned long>(g_sst.triangles));
+}
+
+// A lockup the reset does not repair: no more GPU work, the monitor back to the VGA card
+void test_sst_lost() {
+    const SstBoard b{"Voodoo2 locked up", emu::Card::kCvg, emu::SstCard::kIcs, 4, 1, {2, 0}, 800};
+    g_where = b.name;
+    sst_power_on(b);
+    V::VoodooDev& d = sst_dev(b);
+    fb::FbDev* dv = V::sst_open(d);
+    if (!check(dv, "%s: not opened", b.name)) return;
+    g_sst.error = [](const std::string&) {}; // the reset finds the chip busy
+    g_sst.hang = g_sst.hang_forever = true;
+    dv->hw_fill_area(dv, {0, 2048, 0, 0}, 8, 8, 2, 0xffff);
+    dv->hw_wait_idle(dv);
+    check(dv->hw_lost && !g_sst.shown() && !d.sst.relay && !dv->hw_fill_area(dv, {0, 2048, 0, 0}, 8, 8, 2, 0), "%s: lost %d, relay %d", b.name, dv->hw_lost, g_sst.shown());
+    dv->hw_stop(dv);
 }
 
 void test_sst() {
@@ -620,6 +709,7 @@ void test_sst() {
         {"Voodoo2 ICS5342 2 MiB, 1 TMU", emu::Card::kCvg, emu::SstCard::kIcs, 2, 1, {2, 0}, 640},
     };
     for (const SstBoard& b : kBoards) test_sst_board(b);
+    test_sst_lost();
 }
 
 } // namespace
@@ -628,7 +718,6 @@ int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
-    test_sst();
     test_pll(), test_edid(), test_notes();
     for (int i = 0; i < kCards; ++i) {
         const auto k = static_cast<CardKind>(i);
@@ -638,6 +727,7 @@ int main(int argc, char** argv) {
         g_linear = true, test_pictures(rounds / 4 + 1), g_linear = false; // the fallback in linear rows
         if (k == kVsa100) test_upload(), test_levels(), test_render_to_texture(rounds), test_max_lod(); // they draw to ARGB8888
     }
+    test_sst(); // after the others, which keep their random scenes
     printf("VOODOO TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

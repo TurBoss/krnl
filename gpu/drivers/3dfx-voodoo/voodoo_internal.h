@@ -196,6 +196,13 @@ void sst_lfb_mode(VoodooDev* d, uint32_t mode);
 // sst_display.cc
 FbDev* sst_probe(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* sst_open(VoodooDev& d);
+void sst_fifo_install(VoodooDev* d, uint32_t start);
+void sst_fifo_off(VoodooDev* d);
+bool sst_reset(VoodooDev* d);
+bool sst_fill(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t px);
+bool sst_blit(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
+bool sst_fill_area(FbDev* self, const Area& a, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel);
+bool sst_copy_area(FbDev* self, const Area& a, const Area& b, uint32_t w, uint32_t h, uint32_t bytes);
 
 // voodoo_2d.cc
 bool vd_fill_area(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel);

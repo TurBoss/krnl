@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // The FIFO setup, manual bumping, wrap jumps and the engine reset follow the mesa-remeber tdfx kernel driver
-// (tdfx_fifo.c), which took them from Glide 3 and xf86-video-tdfx.
+// (tdfx_fifo.c), which took them from Glide 3 and xf86-video-tdfx. Voodoo2 counts holes instead of bumps: the words
+// run as written, a batch retires once the read pointer passed it.
 
 #include "drivers/3dfx-voodoo/voodoo_internal.h"
 
@@ -14,12 +15,14 @@ VoodooDev g_voodoo;
 namespace {
 
 constexpr uint32_t kRingBytes = 256u << 10;
-constexpr uint32_t kMarkerDw = 4, kJmpDw = 1;
+constexpr uint32_t kMarkerDw = 4;
 constexpr uint32_t kMaxBatchDw = 64u * 1024u / 4u;
 constexpr uint64_t kStallUs = 2000000; // without progress of the read pointer the engine is locked up
 constexpr uint32_t kBlindPolls = 2000000;
 
 uint32_t fifo_reg(uint32_t r) { return kCmdFifo0 + r; }
+// Glide keeps 16 bytes at the end of the Voodoo2 FIFO unused, the jump goes into the first
+uint32_t jmp_dw(const VoodooDev* d) { return is_cvg(d) ? 4u : 1u; }
 uint64_t clock_us(VoodooDev* d) { return d->ring ? usr::clock_us(*d->ring) : 0; }
 
 // First dword a queued, running or open batch still needs; ~0u: none
@@ -40,7 +43,7 @@ void bump(VoodooDev* d, uint32_t ndw) {
 
 void ring_jump(VoodooDev* d) {
     ring_put(d, kPkt0JmpLocal | d->ring_off << 4);
-    d->batch_ndw += kJmpDw;
+    d->batch_ndw += 1;
     vd_mb();
     d->wptr = 0;
 }
@@ -48,6 +51,7 @@ void ring_jump(VoodooDev* d) {
 } // namespace
 
 bool hw_idle(VoodooDev* d) {
+    if (is_sst(d)) return sst_idle(d);
     if (r32(d->mmio, fifo_reg(kFifoDepth))) return false;
     for (int i = 0; i < 3; ++i)
         if (r32(d->mmio, kStatus) & kStatusBusy) return false;
@@ -74,30 +78,45 @@ void fifo_install(VoodooDev* d, uint32_t start) {
 
 // FBI, 2D engine and the command stream as Glide resets them after a timeout
 void engine_reset(VoodooDev* d) {
+    const bool sst = is_sst(d);
     if (d->ring)
         usr::KlogLine(*d->ring).s("[3dfx] engine locked up: status ").x(r32(d->mmio, kStatus)).s(", read pointer ")
-            .x(r32(d->mmio, fifo_reg(kFifoRdPtrL))).s(" of ").x(d->ring_off + d->running.end * 4u).s(", depth ").u(r32(d->mmio, fifo_reg(kFifoDepth)));
+            .x(r32(d->mmio, sst ? kSstFifoRdPtr : fifo_reg(kFifoRdPtrL))).s(" of ").x(d->ring_off + d->running.end * 4u).s(", depth ")
+            .u(r32(d->mmio, sst ? kSstFifoDepth : fifo_reg(kFifoDepth)) & 0xffffu);
     const uint32_t hung = static_cast<uint32_t>(d->seq_retired + 1);
-    w32(d->mmio, fifo_reg(kFifoBaseSize), 0);
-    const uint32_t misc0 = r32(d->mmio, kMiscInit0), misc1 = r32(d->mmio, kMiscInit1);
-    w32(d->mmio, kMiscInit0, misc0 | kMisc0GrxReset | kMisc0FbiFifoReset | kMisc0TwoDReset);
-    w32(d->mmio, kMiscInit1, misc1 | kMisc1CmdStreamReset);
-    for (int i = 0; i < 1000; ++i) (void)r32(d->mmio, kStatus);
-    w32(d->mmio, kMiscInit1, misc1);
-    w32(d->mmio, kMiscInit0, misc0);
-    for (int i = 0; i < 1000; ++i) (void)r32(d->mmio, kStatus);
+    bool ok = true;
+    if (sst) {
+        ok = sst_reset(d);
+    } else {
+        w32(d->mmio, fifo_reg(kFifoBaseSize), 0);
+        const uint32_t misc0 = r32(d->mmio, kMiscInit0), misc1 = r32(d->mmio, kMiscInit1);
+        w32(d->mmio, kMiscInit0, misc0 | kMisc0GrxReset | kMisc0FbiFifoReset | kMisc0TwoDReset);
+        w32(d->mmio, kMiscInit1, misc1 | kMisc1CmdStreamReset);
+        for (int i = 0; i < 1000; ++i) (void)r32(d->mmio, kStatus);
+        w32(d->mmio, kMiscInit1, misc1);
+        w32(d->mmio, kMiscInit0, misc0);
+        for (int i = 0; i < 1000; ++i) (void)r32(d->mmio, kStatus);
+    }
     d->seq_emitted = d->seq_retired = d->seq_queued;
     d->queue.clear(), d->queue_head = 0;
     d->fifo_installed = false, d->wptr = d->batch_start = d->batch_ndw = 0, d->engine = Engine::kNone;
     invalidate_3d(d);
-    bool ok = false;
-    for (uint32_t i = 0; i < 100000 && !ok; ++i) ok = hw_idle(d);
+    bool idle = false;
+    for (uint32_t i = 0; ok && i < 100000 && !idle; ++i) idle = hw_idle(d);
+    ok = ok && idle;
     if (d->ring) usr::KlogLine(*d->ring).s(ok ? "[3dfx] reset, it works again" : "[3dfx] the reset did not help, no more GPU work");
     if (d->base.gpu_reset) d->base.gpu_reset(&d->base, {ok, true, 0u, hung, static_cast<uint32_t>(d->seq_queued)});
-    if (!ok) d->base.hw_lost = true;
+    if (!ok) {
+        d->base.hw_lost = true;
+        if (sst) sst_shutdown(d); // the monitor back to the VGA card
+    }
 }
 
 void ring_put(VoodooDev* d, uint32_t v) {
+    if (is_cvg(d)) { // through the FIFO window, which the chip counts
+        w32(d->mmio, kSstFifoWindow + d->wptr++ * 4u, v);
+        return;
+    }
     auto* p = reinterpret_cast<volatile uint32_t*>(reinterpret_cast<volatile uint8_t*>(d->base.pixels) + d->ring_off) + d->wptr++;
     *p = d->swizzle ? v : abi::cpu_to_le32(v);
 }
@@ -112,13 +131,15 @@ bool ring_begin(VoodooDev* d, Engine e, uint32_t ndw) {
     if (d->base.hw_lost) return false;
     if (d->engine != e && d->batch_ndw && !ring_kick(d)) return false;
     ndw += kMarkerDw; // the end of the batch stays reserved
-    if (ndw + kJmpDw + 1u > d->ring_dw / 2u) return false;
+    const uint32_t jmp = jmp_dw(d);
+    if (ndw + jmp + 1u > d->ring_dw / 2u) return false;
+    if (is_cvg(d) && !d->fifo_installed) sst_fifo_install(d, d->wptr); // only words written with it enabled count
     if (d->batch_ndw + ndw > kMaxBatchDw && !ring_kick(d)) return false;
     d->engine = e;
     for (;;) {
         const uint32_t tail = ring_tail(d);
         if (tail == ~0u || tail <= d->wptr) {
-            if (d->wptr + ndw + kJmpDw <= d->ring_dw) return true;
+            if (d->wptr + ndw + jmp <= d->ring_dw) return true;
             if (ndw < (tail == ~0u ? d->wptr : tail)) { // wrap, the start was read
                 if (!d->batch_ndw) d->batch_start = d->wptr;
                 ring_jump(d);
@@ -127,8 +148,9 @@ bool ring_begin(VoodooDev* d, Engine e, uint32_t ndw) {
         } else if (d->wptr + ndw < tail) {
             return true;
         }
+        // Voodoo2 runs the open batch already and idles only after its nopCMD
         const uint64_t oldest = d->seq_retired + 1;
-        if (oldest > d->seq_queued && !ring_kick(d)) return false;
+        if ((oldest > d->seq_queued || is_cvg(d)) && !ring_kick(d)) return false;
         if (!ring_wait(d, oldest)) return false;
         d->engine = e;
     }
@@ -140,6 +162,8 @@ bool ring_kick(VoodooDev* d) {
     ring_put(d, pkt1(kNopCmd, 1));
     ring_put(d, 0);
     d->batch_ndw += 2;
+    vd_mb();
+    if (is_cvg(d)) (void)r32(d->mmio, kSstStatus); // the FIFO window reads undefined data, a register read posts the writes
     if (!d->queue.push({d->batch_start, d->wptr, d->batch_ndw})) return false;
     ++d->seq_queued;
     d->batch_start = d->wptr, d->batch_ndw = 0, d->engine = Engine::kNone;
@@ -148,7 +172,33 @@ bool ring_kick(VoodooDev* d) {
 }
 
 // Retires the running batch once the FIFO is drained and the engine idle, starts the next; true: all done
+// Voodoo2: the engine runs the batches as written and touches memory only through the FIFO, in order
+bool cvg_poll(VoodooDev* d) {
+    const uint64_t now = clock_us(d);
+    if (d->seq_emitted != d->seq_queued) d->seq_emitted = d->seq_queued, d->progress_us = now;
+    if (d->seq_retired != d->seq_emitted && d->fifo_installed) {
+        const uint32_t rdptr = r32(d->mmio, kSstFifoRdPtr);
+        if (rdptr != d->last_rdptr) d->last_rdptr = rdptr, d->progress_us = now;
+        if (sst_idle(d) && !(r32(d->mmio, kSstFifoHoles) & 0xffffu)) {
+            d->seq_retired = d->seq_emitted, d->queue_head = static_cast<uint32_t>(d->queue.size());
+        } else {
+            // ring distances from the start of the oldest batch
+            const uint32_t start = d->queue[d->queue_head].start, done = ((rdptr - d->ring_off) / 4u + d->ring_dw - start) % d->ring_dw;
+            for (; d->queue_head < d->queue.size(); ++d->queue_head, ++d->seq_retired)
+                if ((d->queue[d->queue_head].end + d->ring_dw - start) % d->ring_dw > done) break;
+            if (d->seq_retired != d->seq_emitted && d->ring && now - d->progress_us > kStallUs) {
+                engine_reset(d);
+                return true;
+            }
+        }
+    }
+    if (d->queue_head < d->queue.size()) d->running = d->queue[d->queue_head];
+    else d->queue.clear(), d->queue_head = 0;
+    return d->seq_retired == d->seq_queued;
+}
+
 bool ring_poll(VoodooDev* d) {
+    if (is_cvg(d)) return cvg_poll(d);
     if (d->seq_retired != d->seq_emitted && d->fifo_installed) {
         const uint32_t rdptr = r32(d->mmio, fifo_reg(kFifoRdPtrL));
         const uint64_t now = clock_us(d);
