@@ -144,6 +144,8 @@ built fch_pm tests/host/fch-pm/build.sh && check fch_pm objs/host/fch-pm/fch_pm_
 built agp_gart tests/host/agp-gart/build.sh && check agp_gart objs/host/agp-gart/agp_gart_test
 # Open Firmware: the device tree flattener against synthetic trees
 built ofw_fdt tests/host/ofw-fdt/build.sh && check ofw_fdt objs/host/ofw-fdt/ofw_fdt_test
+# Boot modules packed in BOOTX64.EFI: aliases unpacked and given back once
+built boot_frames tests/host/boot-frames/build.sh && check boot_frames objs/host/boot-frames/boot_frames_test
 built eu_test tests/host/eu-test/build.sh && check eu_test objs/host/eu-test/eu_test
 if built eu_isa tests/host/eu-isa/build.sh; then
     for t in isa msg elk swsb mtl_cg flow msg_old; do check "eu_isa ${t}_test" objs/host/eu-isa/${t}_test; done

@@ -22,6 +22,7 @@
 #include "../../common/x86_fault.h"
 #include "../../common/x86_llc.h"
 #include "../../common/boot_mods.h"
+#include "../../common/boot_frames.h"
 #include "../../../user/common/decompress.h"
 #include "../../common/cmdline.h"
 #include "../../common/report.h"
@@ -202,6 +203,8 @@ hal::BootModule g_boot_modules[hal::kMaxBootModules];
 // Large boot modules are zstd frames in BOOTX64.EFI, as OVMF holds the file three times while it loads it. They are
 // unpacked into loader memory, which the kernel keeps.
 hal::BootModule g_unpacked[hal::kMaxBootModules];
+// The modules as embedded. After release_packed_modules() their frames are free memory: only the pointers may be used.
+hal::BootModule g_packed[hal::kMaxBootModules];
 
 inline void outb(uint16_t port, uint8_t val) { asm volatile("outb %0, %1" : : "a"(val), "Nd"(port)); }
 inline uint8_t inb(uint16_t port) { uint8_t v; asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
@@ -2311,6 +2314,21 @@ void take_boot_services_memory() {
     });
 }
 
+// The module table points at the unpacked copies, nothing reads the compressed frames again: the whole pages inside
+// each frame go to the kernel, once for aliases. The bytes behind each_boot_module() and g_packed are gone after this.
+void release_packed_modules() {
+    const PageFmt fmt{g_giant_pages};
+    const uint64_t mapped = (g_giant_pages ? kIdentityMax : g_kernel_identity_limit) >> 30;
+    for (uint32_t i = 0; i < hal::kBootModules; ++i) {
+        if (!g_unpacked[i].name || hal::frame_entry(g_packed, i) != i) continue;
+        const auto at = reinterpret_cast<uint64_t>(g_packed[i].data);
+        const hal::PageSpan span = hal::pages_inside(at, at + g_packed[i].size);
+        if (span.end == span.base) continue;
+        const uint64_t to = hal::map_direct_range(g_mem, &g_kern_pml4[256], span.base, span.end, mapped, 1ULL << 32, fmt);
+        if (to > span.base) g_mem.add(span.base, to - span.base);
+    }
+}
+
 // Save usable ranges before HAL and kernel allocations, including the range occupied by
 // a bzImage. Reusing the allocator's remaining ranges would leak RAM on every reboot.
 hw::E820Entry g_boot_ram[hw::kBpE820Max];
@@ -2338,11 +2356,15 @@ void remember_ram(uint64_t base, uint64_t end) {
 void remember_efi_ram() {
     each_efi_ram(false, remember_ram);
     if (g_boot_services_taken) each_efi_ram(true, remember_ram);
-    // Only the running PE image can be reclaimed from EFI loader memory.
+    // Only the running PE image and the unpacked modules can be reclaimed from EFI loader memory.
     const auto image = reinterpret_cast<uintptr_t>(__ImageBase);
     const auto pe = image + *reinterpret_cast<const uint32_t*>(image + 0x3cu);
     const auto size = *reinterpret_cast<const uint32_t*>(pe + 0x50u);
     remember_ram(image, image + size);
+    for (uint32_t i = 0; i < hal::kBootModules; ++i) {
+        const auto at = reinterpret_cast<uintptr_t>(g_unpacked[i].data);
+        if (at && hal::frame_entry(g_unpacked, i) == i) remember_ram(at, at + ((g_unpacked[i].size + 4095u) & ~size_t{4095}));
+    }
 }
 
 // VMX root blocks INIT on the APs and forbids clearing CR0.PG on the boot CPU.
@@ -2913,6 +2935,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
     for (uint32_t i = 0; i < mod_count; ++i)
         if (g_unpacked[i].name) g_boot_modules[i] = g_unpacked[i];
+    if (g_boot_efi) release_packed_modules();
 
     hal::x86::sideband_init(pci_read32, pci_write32);
     g_rdmsr_fixup_ok = hal::x86::rdmsr_fault_selftest();
@@ -3116,12 +3139,18 @@ bool zstd_content_size(const uint8_t* p, size_t len, uint64_t* size) {
 
 // A module that cannot be unpacked is dropped: it is missing, not a broken ELF.
 void unpack_boot_modules(EfiSystemTable* st) {
-    uint32_t at = 0;
-    hal::each_boot_module([&](const char* name, const uint8_t* start, const uint8_t* end) {
-        hal::BootModule& m = g_unpacked[at++];
-        const size_t len = static_cast<size_t>(end - start);
+    const uint32_t n = hal::fill_boot_modules(g_packed);
+    for (uint32_t i = 0; i < n; ++i) {
+        const char* const name = g_packed[i].name;
+        const uint8_t* const start = g_packed[i].data;
+        const size_t len = g_packed[i].size;
+        hal::BootModule& m = g_unpacked[i];
+        if (const uint32_t first = hal::frame_entry(g_packed, i); first != i) { // an alias shares the copy
+            if (g_unpacked[first].name) m = hal::BootModule{name, g_unpacked[first].data, g_unpacked[first].size};
+            continue;
+        }
         uint64_t size = 0;
-        if (!zstd_content_size(start, len, &size)) return;
+        if (!zstd_content_size(start, len, &size)) continue;
         m = hal::BootModule{name, nullptr, 0};
         const char* why = size == 0 ? "no content size" : size > kIdentityMax ? "too large" : "no memory";
         if (size != 0 && size <= kIdentityMax) {
@@ -3131,7 +3160,7 @@ void unpack_boot_modules(EfiSystemTable* st) {
             if (st->boot_services->allocate_pages(1 /* below address */, 2 /* loader data */, pages, &to) == 0) {
                 if (usr::decompress_zstd(start, len, reinterpret_cast<uint8_t*>(to), size, &out, true) && out == size) {
                     m.data = reinterpret_cast<const uint8_t*>(to), m.size = size;
-                    return;
+                    continue;
                 }
                 st->boot_services->free_pages(to, pages);
                 why = "corrupt frame";
@@ -3142,7 +3171,7 @@ void unpack_boot_modules(EfiSystemTable* st) {
         efi_puts(st, " dropped, cannot unpack it: ");
         efi_puts(st, why);
         efi_puts(st, "\n");
-    });
+    }
 }
 
 alignas(16) uint8_t g_boot_stack[65536];

@@ -242,9 +242,17 @@ With 34 MiB of embedded modules the image did not load below 176 MiB of RAM ("Ou
 A frame without a content size, or one that does not unpack, drops its module with a message on the firmware console.
 The unpacked modules stay for the life of the system, like the image: every spawn and every page fault of a program
 started from `/boot` reads them again (init restarts servers, the shell starts tools). Freeing them after the first spawn
-would take a copy of each into the page cache or on disk. What could be freed are the compressed frames inside the image
-once unpacked, about 10 MiB: their page-aligned interiors could go to the page allocator.
-On q35 with 128 MiB, the kernel gets 80 MiB, 19 MiB with `efi=keep` (too few for gpu-srv).
+would take a copy of each into the page cache or on disk. The compressed frames inside the image, about 10 MiB, are
+freed once unpacked: their whole pages go to the page allocator (`release_packed_modules()`), once for modules with
+several names (su and passwd). Nothing may read the frames after that, only their addresses.
+On q35 with 128 MiB the kernel gets 89 MiB, 33 MiB with `efi=keep`.
+
+A kexec passes on the RAM the kernel was started with (`remember_efi_ram()`, `remember_ram()`): free and boot-services
+ranges, the PE image and the unpacked modules. With 256 MiB the usable memory went 220440, 219640, 219216 KiB in two
+cycles (`scripts/test-kexec.py --ovmf`). That is no leak: the first kexec drops the RAM below 1 MiB (476 KiB,
+`remember_ram()` starts at 1 MiB) and 56 KiB of handover data, and the bzImage needs 0.8 MiB more than the EFI image
+and its unpacked modules. Each bzImage boot after that keeps its image up to the next MiB (`kern_end` in
+`bzimage_main()`), so up to 1 MiB depends on where the previous kernel put it: 492 KiB between cycles two and three.
 
 ### Memory of the Open Firmware (sparc64 sun4u)
 
