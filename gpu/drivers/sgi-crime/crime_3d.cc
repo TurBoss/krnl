@@ -347,6 +347,8 @@ bool texture(const CrimeDev* d, const pipe::State& st, Tex& t) {
     if (mip && (tx.max_level < t.layout.p || sm.min_lod > 0.0f || sm.max_lod < static_cast<float>(p))) note(dev, "texture level of detail clamp");
     if (mip && sm.lod_bias != 0.0f) note(dev, "texture level of detail bias");
     if (sm.compare != abi::kPipeNone) note(dev, "shadow texture");
+    // GL magnifies up to a level of detail of 0.5 then (GL 2.1 3.8.9 c), the RE up to 0
+    if (mip && minf == abi::PipeFilter::kNearest && sm.mag == abi::PipeFilter::kLinear) note(dev, "linear magnification with nearest mipmaps");
     uint32_t filt = minf == abi::PipeFilter::kLinear ? 1 : 0;
     if (mip) filt = sm.mip == abi::PipeMipFilter::kNearest ? 2 + filt : 4 + filt;
     const uint32_t u = fixed::log2_floor(fixed::mip_dim(tx.width, base)), v = fixed::log2_floor(fixed::mip_dim(tx.height, base));
