@@ -7,6 +7,7 @@
 #include "common/mem.h"
 #include "core/util/range_heap.h"
 #include "drivers/apple-agx/format.h"
+#include "drivers/apple-agx/gs.h"
 
 namespace fb::apple_agx {
 
@@ -49,6 +50,20 @@ struct Write {
     uint64_t lo, hi, seq;
 };
 
+// Geometry shader: its compute step and the vertex shader of the draw (gs.h), stream output declarations of the
+// vertex step
+struct GsShader {
+    sh::Module cs, vs;
+    gs::Layout l;
+    enc::Shader* ecs = nullptr;
+    enc::Shader* evs = nullptr;
+    gpu::Vec<pp::StreamDecl> decls;
+};
+// Memory of a draw's geometry steps, given back once the submission after the last use passed; seq 0: not submitted
+struct Give {
+    uint64_t off, seq;
+};
+
 struct PipeState {
     Backend b;
     enc::Pass pass;
@@ -63,6 +78,11 @@ struct PipeState {
     enc::BlitProgs* blit_progs = nullptr; // programs of the blits drawn (enc::pass_blit_draws), for the backend's life
     gpu::Vec<Write> writes;
     bool writes_lost = false; // a write not recorded: CPU reads wait for everything
+    gpu::Vec<GsShader*> gss;
+    gpu::Vec<Give> gives;
+    struct GsStates {
+        pp::State v, c;
+    }* gs_st = nullptr; // scratch states of the geometry steps
 };
 PipeState* g_pipe = nullptr; // pointer: no global destructor
 
@@ -70,6 +90,20 @@ uint32_t fbits(float f) {
     uint32_t u;
     __builtin_memcpy(&u, &f, 4);
     return u;
+}
+
+void reclaim(uint64_t seq) {
+    PipeState& p = *g_pipe;
+    uint32_t keep = 0;
+    for (Give& gv : p.gives) {
+        if (gv.seq && p.b.passed(p.b.gpu.ctx, gv.seq)) {
+            p.b.mem_give(p.b.gpu.ctx, gv.off);
+            continue;
+        }
+        if (!gv.seq) gv.seq = seq;
+        p.gives[keep++] = gv;
+    }
+    p.gives.resize(keep);
 }
 
 // Records of passed submissions are dropped here and in settle()
@@ -82,6 +116,7 @@ void writes_submitted(uint64_t seq) {
         p.writes[keep++] = w;
     }
     p.writes.resize(keep);
+    reclaim(seq);
 }
 
 void note_write(uint64_t lo, uint64_t bytes) {
@@ -324,18 +359,164 @@ uint32_t fmt_caps(FbDev*, abi::PipeFmt f) {
     return caps;
 }
 
-pp::Shader* shader_create(FbDev*, const sh::Module& m) {
-    return reinterpret_cast<pp::Shader*>(enc::shader_create(m));
+void gs_destroy(GsShader* gsh) {
+    enc::shader_destroy(g_pipe->b.gpu, gsh->ecs), enc::shader_destroy(g_pipe->b.gpu, gsh->evs);
+    usr::destroy(gsh);
 }
 
-void shader_destroy(FbDev*, pp::Shader* s) { enc::shader_destroy(g_pipe->b.gpu, reinterpret_cast<enc::Shader*>(s)); }
+// Geometry shaders that the lowering declines fail here
+pp::Shader* shader_create(FbDev*, const sh::Module& m) {
+    if (m.stage != sh::Stage::kGeometry) return reinterpret_cast<pp::Shader*>(enc::shader_create(m));
+    GsShader* gsh = usr::make<GsShader>();
+    if (!gsh) return nullptr;
+    bool ok = !gs::lower(m, gsh->cs, gsh->vs, gsh->l) && g_pipe->gss.push(gsh);
+    for (uint32_t k = 0; ok && k < gsh->l.nin; ++k) {
+        const sh::Io& io = gsh->l.in[k];
+        ok = gsh->decls.push(pp::StreamDecl{io.sem, io.index, 0, 4, 0, static_cast<uint16_t>(k * 16)});
+    }
+    gsh->ecs = ok ? enc::shader_create(gsh->cs) : nullptr;
+    gsh->evs = ok ? enc::shader_create(gsh->vs) : nullptr;
+    if (gsh->ecs && gsh->evs) return reinterpret_cast<pp::Shader*>(gsh);
+    for (uint32_t i = 0; i < g_pipe->gss.size(); ++i)
+        if (g_pipe->gss[i] == gsh) g_pipe->gss[i] = g_pipe->gss.back(), g_pipe->gss.pop();
+    gs_destroy(gsh);
+    return nullptr;
+}
+
+void shader_destroy(FbDev*, pp::Shader* s) {
+    PipeState& p = *g_pipe;
+    for (uint32_t i = 0; i < p.gss.size(); ++i)
+        if (reinterpret_cast<pp::Shader*>(p.gss[i]) == s) {
+            gs_destroy(p.gss[i]);
+            p.gss[i] = p.gss.back(), p.gss.pop();
+            return;
+        }
+    enc::shader_destroy(p.b.gpu, reinterpret_cast<enc::Shader*>(s));
+}
 
 // Stream output with rasterizer discard draws nothing after the capture
 bool so_only(const pp::State& st) { return st.so.nbuf && (st.rs.flags & abi::kPipeRsDiscard); }
 
+// The three steps of a draw with a geometry shader (gs.h) on memory at off: the vertex step's stream output, the
+// compute step and the strip draw, in the scratch states
+struct GsDraw {
+    GsShader* gsh = nullptr;
+    pp::State* vst = nullptr; // vertex step; the draw's state is the same with the vertex shader replaced
+    pp::State* cst = nullptr;
+    pp::Draw draw;
+    pp::Dispatch dispatch;
+    uint32_t prims = 0, threads = 0;
+    uint64_t in_off = 0, vtx_off = 0, idx_off = 0, bytes = 0;
+};
+
+GsShader* gs_of(const pp::State& st) {
+    for (GsShader* gsh : g_pipe->gss)
+        if (reinterpret_cast<pp::Shader*>(gsh) == st.gs) return gsh;
+    return nullptr;
+}
+
+// Declined for now: stream output and primitive queries of geometry output, tessellation, adjacency
+bool gs_plan(const pp::State& st, const pp::Draw& d, uint64_t prims_total, uint64_t off, GsDraw& gd) {
+    PipeState& p = *g_pipe;
+    gd.gsh = gs_of(st);
+    if (!gd.gsh || st.so.nbuf || st.count_prims || p.prims[0] || p.prims[1] || st.tcs || d.prim == abi::PipePrim::kPatches)
+        return false;
+    const gs::Layout& l = gd.gsh->l;
+    if (!p.b.submit_compute || !p.b.mem_take || so_vpp(d.prim) != l.vpp || !d.instances) return false;
+    if (!p.gs_st && !(p.gs_st = usr::make<PipeState::GsStates>())) return false;
+    gd.vst = &p.gs_st->v, gd.cst = &p.gs_st->c;
+    gd.prims = static_cast<uint32_t>(prims_total / d.instances);
+    const uint64_t threads = uint64_t{gd.prims} * l.inv, total = threads * d.instances;
+    gd.in_off = gs::kParamWords * 4;
+    gd.vtx_off = gd.in_off + uint64_t{gd.prims} * d.instances * l.vpp * l.nin * 16;
+    gd.idx_off = gd.vtx_off + total * l.maxv * l.nout * 16;
+    gd.bytes = gd.idx_off + total * gs::index_slots(l) * 4;
+    if (gd.bytes >> 32 || threads > 0xffffffffu - gs::kGroup || total * gs::index_slots(l) >> 32) return false;
+    gd.threads = static_cast<uint32_t>(threads);
+    const pp::Mem buf{off, gd.bytes};
+    // vertex step: every varying the geometry shader reads, vertex (i P + p) vpp + j
+    pp::State& vs = *gd.vst;
+    vs = st;
+    vs.gs = nullptr, vs.gs_ir = nullptr;
+    vs.so = pp::StreamOut{};
+    vs.so.nbuf = 1, vs.so.ndecl = l.nin, vs.so.decl = gd.gsh->decls.data();
+    vs.so.buf[0].mem = {off + gd.in_off, gd.vtx_off - gd.in_off}, vs.so.buf[0].stride = l.nin * 16;
+    // compute step: the geometry stage's constants, textures, storage buffers and images
+    pp::State& cs = *gd.cst;
+    cs = pp::State{};
+    cs.cs = reinterpret_cast<pp::Shader*>(gd.gsh->ecs), cs.cs_ir = &gd.gsh->cs;
+    for (uint32_t i = 0; i < pp::kMaxCbufs; ++i) cs.cb[pp::kStageCs][i] = st.cb[pp::kStageGs][i];
+    for (uint32_t i = 0; i < pp::kMaxUnits; ++i) cs.tex[pp::kStageCs][i] = st.tex[pp::kStageGs][i];
+    for (uint32_t i = 0; i < pp::kMaxGfxStorageBufs; ++i) cs.sbuf[i] = st.gfx_sbuf[pp::kStageGs][i];
+    for (uint32_t i = 0; i < pp::kMaxGfxImages; ++i) cs.img[i] = st.gfx_img[pp::kStageGs][i];
+    cs.sbuf[gs::kBinding] = buf;
+    gd.dispatch.groups[0] = (gd.threads + gs::kGroup - 1) / gs::kGroup, gd.dispatch.groups[1] = d.instances;
+    gd.dispatch.groups[2] = 1;
+    // the strip draw of all index regions
+    gd.draw = pp::Draw{};
+    gd.draw.prim = l.out == sh::GsPrim::kPoints  ? abi::PipePrim::kPoints
+                   : l.out == sh::GsPrim::kLines ? abi::PipePrim::kLineStrip
+                                                  : abi::PipePrim::kTriangleStrip;
+    gd.draw.indexed = true, gd.draw.count = static_cast<uint32_t>(total * gs::index_slots(l)), gd.draw.instances = 1;
+    return true;
+}
+
+// The draw's state from the vertex step's: the geometry steps' vertex shader and index regions
+void gs_draw_state(const GsDraw& gd, uint64_t off) {
+    pp::State& ds = *gd.vst;
+    ds.so = pp::StreamOut{};
+    ds.vs = reinterpret_cast<pp::Shader*>(gd.gsh->evs), ds.vs_ir = &gd.gsh->vs;
+    for (uint32_t i = 0; i < pp::kMaxGfxStorageBufs; ++i) ds.gfx_sbuf[0][i] = {};
+    for (uint32_t i = 0; i < pp::kMaxGfxImages; ++i) ds.gfx_img[0][i] = {};
+    ds.gfx_sbuf[0][0] = {off, gd.bytes};
+    ds.ib = pp::IndexBuffer{};
+    ds.ib.mem = {off + gd.idx_off, gd.bytes - gd.idx_off}, ds.ib.index_bytes = 4, ds.ib.restart = true, ds.ib.restart_index = 0;
+}
+
+bool gs_supported(const pp::State& st, const pp::Draw& d) {
+    const enc::Gpu& g = g_pipe->b.gpu;
+    const char* why = nullptr;
+    GsDraw gd;
+    if (!gs_plan(st, d, uint64_t{so_prims(d.prim, d.count)} * d.instances, 0, gd)) return false;
+    if (!enc::stream_out_supported(g, *gd.vst, d, &why) || !enc::dispatch_supported(g, *gd.cst, gd.dispatch, &why)) return false;
+    gs_draw_state(gd, 0);
+    return (gd.vst->rs.flags & abi::kPipeRsDiscard) || enc::supported(g, *gd.vst, gd.draw, &why);
+}
+
+bool gs_draw(pp::State& st, const pp::Draw& d) {
+    PipeState& p = *g_pipe;
+    const char* why = nullptr;
+    if (d.indexed && st.ib.restart && !settle_indices(st, d)) return false;
+    uint64_t prims = 0;
+    GsDraw gd;
+    if (!enc::draw_prims(p.b.gpu, st, d, prims) || !gs_plan(st, d, prims, 0, gd) || !flush_render()) return false;
+    if (!prims) return true;
+    uint64_t off = 0;
+    uint8_t* cpu = nullptr;
+    if (!p.b.mem_take(p.b.gpu.ctx, gd.bytes, off, cpu)) return false;
+    if (!p.gives.push(Give{off, 0})) {
+        p.b.mem_give(p.b.gpu.ctx, off);
+        return false;
+    }
+    if (!gs_plan(st, d, prims, off, gd)) return false;
+    const uint32_t prm[gs::kParamWords] = {gd.prims, gd.threads, static_cast<uint32_t>(gd.in_off), static_cast<uint32_t>(gd.vtx_off),
+                                           static_cast<uint32_t>(gd.idx_off), 0, 0, 0};
+    __builtin_memcpy(cpu, prm, sizeof(prm));
+    enc::SoResult r;
+    if (!enc::stream_out(p.b.gpu, p.cpass, *gd.vst, d, r, &why) || !enc::dispatch(p.b.gpu, p.cpass, *gd.cst, gd.dispatch, &why))
+        return false;
+    note_stage_writes(st, st.gs_ir, pp::kStageGs);
+    if (gd.vst->rs.flags & abi::kPipeRsDiscard) return true;
+    gs_draw_state(gd, off);
+    if (!(open_pass(*gd.vst) && enc::draw(p.b.gpu, p.pass, *gd.vst, gd.draw, &why))) return false;
+    note_stage_writes(st, st.fs_ir, pp::kStageFs);
+    return true;
+}
+
 bool draw_supported(FbDev*, const pp::State& st, const pp::Draw& d) {
     const char* why = nullptr;
     const enc::Gpu& g = g_pipe->b.gpu;
+    if (st.gs) return gs_supported(st, d);
     if (st.so.nbuf && (!g_pipe->b.submit_compute || !enc::stream_out_supported(g, st, d, &why))) return false;
     return so_only(st) || enc::supported(g, st, d, &why);
 }
@@ -345,6 +526,7 @@ bool draw_supported(FbDev*, const pp::State& st, const pp::Draw& d) {
 bool draw(FbDev*, pp::State& st, const pp::Draw& d) {
     PipeState& p = *g_pipe;
     const char* why = nullptr;
+    if (st.gs) return gs_draw(st, d);
     const bool counted = st.count_prims || p.prims[0] || p.prims[1];
     if ((st.so.nbuf || counted) && d.indexed && st.ib.restart && !settle_indices(st, d)) return false;
     enc::SoResult r;
@@ -399,7 +581,7 @@ bool dispatch(FbDev*, pp::State& st, const pp::Dispatch& d) {
 
 void wait_idle(FbDev*) {
     PipeState& p = *g_pipe;
-    if (flush() && p.seq) p.b.wait(p.b.gpu.ctx, p.seq);
+    if (flush() && p.seq) p.b.wait(p.b.gpu.ctx, p.seq), reclaim(p.seq);
 }
 
 uint64_t fence(FbDev*) { return flush() ? g_pipe->seq : 0; }

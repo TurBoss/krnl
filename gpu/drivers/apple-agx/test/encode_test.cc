@@ -3191,6 +3191,155 @@ void t_so_hooks() {
     g_be = nullptr;
 }
 
+// Geometry shader through the hooks: the vertex step and compute step as one compute submission, then the strip draw
+// of the index regions (gs.h); the regions in memory as the steps leave them on the simulated launches
+uint64_t g_gs_next = 0;
+int g_gs_gives = 0;
+sh::Module gs_hooks_module() {
+    sh::Module m;
+    m.stage = sh::Stage::kGeometry;
+    m.gs_in = sh::GsPrim::kTriangles, m.gs_out = sh::GsPrim::kTriangles, m.gs_max_vertices = 4, m.gs_invocations = 2;
+    const uint32_t pos = m.input(sh::Sem::kPosition), g0 = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t pid = m.input(sh::Sem::kPrimitiveId), iid = m.input(sh::Sem::kInvocationId);
+    const uint32_t op = m.output(sh::Sem::kPosition), og = m.output(sh::Sem::kGeneric, 0), oi = m.output(sh::Sem::kGeneric, 1, 0x7);
+    const uint32_t k = m.imm_f(0.5f, 1.0f, 2.0f, 4.0f), word = m.temp();
+    m.sbuf(0, false); // its own storage buffer: a word into Generic 1 .z
+    m.emit(Op::kLdG, sh::rdst(word, 0x1), sh::msrc(m.imm_u(8, 8, 8, 8))).unit = 0;
+    auto vin = [](uint32_t i, uint16_t v, uint8_t sw = sh::kSwzId) {
+        sh::Src r = sh::isrc(i, sw);
+        r.buf = v;
+        return r;
+    };
+    for (uint16_t v = 0; v < 4; ++v) {
+        if (v == 3) m.emit(Op::kEndPrim);
+        m.emit(Op::kAdd, O(op), vin(pos, v % 3), sh::msrc(k));
+        m.emit(Op::kMov, O(og), vin(g0, v % 3));
+        m.emit(Op::kMov, O(oi, 0x1), vin(pid, 0, sh::swz_rep(0)));
+        m.emit(Op::kMov, O(oi, 0x2), vin(iid, 0, sh::swz_rep(0)));
+        m.emit(Op::kMov, O(oi, 0x4), sh::rsrc(word, sh::swz_rep(0)));
+        m.emit(Op::kEmit);
+    }
+    return m;
+}
+
+void t_gs_hooks() {
+    Fixture fx;
+    FakeBackend be;
+    g_be = &be;
+    g_so_subs.clear(), g_so_order.clear(), g_so_waits = 0, g_gs_next = 0x80000, g_gs_gives = 0;
+    Backend b;
+    b.gpu = fx.g;
+    b.submit = [](void*, const enc::Pass&, const enc::PassWords& w, uint64_t& seq) {
+        g_be->subs.push_back({w, false});
+        g_so_order += 'r';
+        seq = g_be->subs.size() + g_so_subs.size();
+        return true;
+    };
+    b.submit_compute = [](void*, const enc::ComputePass& p, uint64_t& seq) {
+        g_so_subs.push_back(p);
+        g_so_order += 'c';
+        seq = g_be->subs.size() + g_so_subs.size();
+        return true;
+    };
+    b.passed = [](void*, uint64_t seq) { return seq <= g_so_waits; };
+    b.wait = [](void*, uint64_t seq) { g_so_waits = std::max<uint32_t>(g_so_waits, uint32_t(seq)); };
+    b.cpu = [](void*, uint64_t vram) { return g_fx_vram + vram; };
+    // in mock VRAM so that the simulated launches see it; stale data: zeroing the index regions is the driver's
+    b.mem_take = [](void*, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
+        off = g_gs_next, g_gs_next += (bytes + 255) & ~uint64_t{255}, cpu = g_fx_vram + off;
+        std::memset(cpu, 0xa5, bytes);
+        return true;
+    };
+    b.mem_give = [](void*, uint64_t) { ++g_gs_gives; };
+    b.losses = [](void*) { return g_be->lost; };
+    b.sample_counts = 1;
+    g_fx_vram = fx.mock.vram.data();
+    fb::FbDev dev{};
+    check("hooks attach", attach_pipe(dev, b));
+    pp::State& st = *fx.st;
+    sh::Module vsm = so_vs();
+    enc::Shader* vs = enc::shader_create(vsm);
+    st.vs = reinterpret_cast<pp::Shader*>(vs), st.vs_ir = &vsm;
+    const SoCase c{abi::PipePrim::kTriangleStrip, false, 0, 6, 2, 2, 0, 0, kSoVerts};
+    so_setup(fx, st, c);
+    st.so = pp::StreamOut{};
+    sh::Module gsm = gs_hooks_module();
+    pp::Shader* gsh = dev.pipe_shader_create(&dev, gsm);
+    check("geometry shader created", gsh);
+    if (!gsh) return;
+    st.gs = gsh, st.gs_ir = &gsm;
+    const uint32_t sword = 0x13572468;
+    std::memcpy(fx.mock.vram.data() + 0x7f000 + 8, &sword, 4);
+    st.gfx_sbuf[pp::kStageGs][0] = {0x7f000, 64};
+    pp::Draw d;
+    d.prim = c.prim, d.indexed = true, d.count = c.count, d.instances = c.instances;
+    check("geometry draw supported", dev.pipe_draw_supported(&dev, st, d));
+    check("geometry draw", dev.pipe_draw(&dev, st, d));
+    dev.hw_flush(&dev);
+    check("steps, then the draw", g_so_order == "cr");
+    uint32_t launches = 0;
+    agxsim::Machine sim;
+    map_memory(fx.mock, sim);
+    if (!g_so_subs.empty()) check("steps run", run_cdm(fx.mock, g_so_subs[0].cdm, sim, &launches));
+    check_eq("vertex and geometry launches", launches, 2);
+    // the strip draw: u32 indices with restart index 0 over all regions
+    const RefPrims rp = ref_prims(c.prim, c.ff, c.count);
+    const uint32_t prims = static_cast<uint32_t>(rp.p.size()), threads = prims * 2 * c.instances, slots = 8;
+    if (!be.subs.empty()) {
+        const uint8_t* stream = fx.mock.at(be.subs[0].w.vdm, 8);
+        Vdm v;
+        if (stream) decode_draw(stream, v);
+        check("draw indexed with restart index 0", stream && v.indexed && v.has_restart && v.restart_index == 0);
+        check_eq("u32 indices", v.index_size, 2);
+        check_eq("triangle strips", v.prim, 9);
+        check_eq("all index regions", v.count, threads * slots);
+        check_eq("one instance", v.instances, 1);
+    }
+    // vertex step at 32, the vertices after it, then the index regions
+    const uint64_t base = 0x80000, in_off = 32, vtx_off = in_off + prims * c.instances * 3 * 2 * 16;
+    const uint64_t idx_off = vtx_off + threads * 4 * 3 * 16;
+    const uint8_t* mem = sim.mem[kVramVa].data() + base;
+    uint32_t bad_v = 0, bad_i = 0;
+    for (uint32_t t = 0; t < threads; ++t) {
+        const uint32_t q = t % 2, p = t / 2 % prims, i = t / 2 / prims;
+        const uint32_t want_idx[8] = {t * 4 + 1, t * 4 + 2, t * 4 + 3, 0, t * 4 + 4, 0, 0, 0};
+        for (uint32_t e = 0; e < slots; ++e) {
+            uint32_t w;
+            std::memcpy(&w, mem + idx_off + (t * slots + e) * 4, 4);
+            bad_i += w != want_idx[e];
+        }
+        for (uint32_t n = 0; n < 4; ++n) {
+            const uint32_t vid = so_index(rp.p[p][n % 3]);
+            uint32_t want[12] = {};
+            static const float kAdd[4] = {0.5f, 1.0f, 2.0f, 4.0f};
+            for (uint32_t e = 0; e < 4; ++e) want[e] = std::bit_cast<uint32_t>(std::bit_cast<float>(so_a0(vid, e)) + kAdd[e]);
+            want[4] = vid, want[5] = i, want[6] = so_a1(i, 0), want[7] = so_a1(i, 1), want[8] = p, want[9] = q;
+            want[10] = sword;
+            for (uint32_t e = 0; e < 11; ++e) {
+                uint32_t w;
+                std::memcpy(&w, mem + vtx_off + ((t * 4 + n) * 3) * 16 + e * 4, 4);
+                bad_v += w != want[e];
+            }
+        }
+    }
+    check_eq("geometry vertices", bad_v, 0);
+    check_eq("index regions", bad_i, 0);
+    // memory back once the draw passed
+    g_so_waits = 100;
+    dev.hw_wait_idle(&dev);
+    check_eq("memory given back", g_gs_gives, 1);
+    // declined: with stream output, with a primitive query, another input topology
+    st.count_prims = true;
+    check("with a primitive query declined", !dev.pipe_draw_supported(&dev, st, d));
+    st.count_prims = false;
+    d.prim = abi::PipePrim::kLines;
+    check("lines into a triangle shader declined", !dev.pipe_draw_supported(&dev, st, d));
+    dev.pipe_shader_destroy(&dev, gsh);
+    st.gs = nullptr, st.gs_ir = nullptr;
+    enc::shader_destroy(fx.g, vs);
+    g_be = nullptr;
+}
+
 void t_queries() {
     Fixture fx;
     FakeBackend be;
@@ -3365,6 +3514,7 @@ int main() {
     t_so_order();
     t_stream_out();
     t_so_hooks();
+    t_gs_hooks();
     t_integer();
     t_gl30_formats();
     t_draw_end_to_end(false);

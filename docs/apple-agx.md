@@ -32,6 +32,8 @@ shader IR (`gpu/core/shader`), encoders of the descriptors and command words, im
 | `encode.h`, `encode.cc` | Draw encoder: program variants per key, uniforms, texture/sampler state, CF bindings, USC words, PPP state, VDM draws; passes with scissor/depth bias arrays, end-of-tile and background (clear, load) programs, ZLS words, depth/stencil layout |
 | `scratch.h`, `scratch.cc` | Spill stacks: per-core scratch buffer layout and block words (agx_scratch.c), the helper program that hands the blocks out (libagx helper.cl) |
 | `hooks.h`, `hooks.cc` | `attach_pipe(FbDev, Backend)`: pipe hooks (caps, formats, shaders, draw, stream output, clear, fences, occlusion, primitive and fence queries, twiddled texture upload/readback) over a render submission backend |
+| `gs.h`, `gs.cc` | Geometry shaders lowered to a compute step and the vertex shader of a strip draw (Geometry shaders below) |
+| `test/gs_test.cc`, `run_gs.sh` | The lowered geometry programs on the IR interpreter against the shader itself and sw_pipe's strip assembly |
 | `test/encode_test.cc`, `run_encode.sh` | Draws encoded into mock GPU memory, decoded by hand from cmdbuf.xml; the referenced vertex, fragment, end-of-tile and background programs run on the interpreter with the inputs the decoded bindings select; queries through the pipe hooks over a fake backend whose "hardware" adds known counts to stale slot memory (two queries in one pass, across passes, fences, losses, destroy while queued, slot reuse); hand mutations of the query code 12/12 |
 | `test/desc_test.cc`, `run_desc.sh` | Encoders against hand-decoded fields and bytes; layouts against Mesa's tables measured on Metal |
 | `test/agx_sim.h` | Interpreter written from the applegpu pseudocode, own field tables; registers past r0 start as a pattern, not zeros; a probe that skips one instruction's effect |
@@ -65,7 +67,8 @@ values in `encode.cc` 7/9; equivalent: the inside select of the coordinate at i 
 drops, a type test of a mutant that does not compile, and the target test of a unit gpu-srv binds as a buffer only); primitive restart with stream output and queries 30/32 (`encode_test` t_stream_out, t_so_hooks,
 t_restart_index: run search and assembly in `cg.cc` 10/10, runs, key and restart index in `encode.cc` 10/11, write
 tracking in `hooks.cc` 10/11; equivalent: runs without primitives left in the table, which the search skips, and
-dropping passed write records, which only bounds the list).
+dropping passed write records, which only bounds the list); geometry shaders 34/34 (`gs_test`: the lowering in `gs.cc` 25/25, `encode_test`
+t_gs_hooks: the steps, draw, bindings and memory in `hooks.cc` 9/9).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -392,7 +395,34 @@ textures GL 3.1 with GLSL 1.40.
   on one polygon face drawn as points, scaled multisampled blits and overlapping blits. gpu-srv takes these to
   software only where software reaches the driver's layouts.
 
-## Geometry and tessellation (design, not implemented)
+## Geometry shaders (on the compute path, not claimed yet)
+
+`gs.h`/`gs.cc` lower a geometry shader to two programs, `hooks.cc` runs them in three steps on one buffer from
+`Backend::mem_take` (given back once the draw's submission passed):
+
+1. The vertex shader as the stream output variant (with its primitive decomposition and restart runs) stores every
+   varying the geometry shader reads: vertex (i P + p) vpp + j. Strip parity and provoking orders are those of
+   `sw_pipe_geom.cc` put(), which also hands its primitives to the geometry shader.
+2. The geometry shader as compute, thread (t, i) for t = p inv + q: inputs become loads (relative vertex indices
+   included), the primitive and invocation ids come from t, outputs become temps. It zeroes its index region of
+   2 maxv entries (rounded to 4) first, so that `return` anywhere is safe; EmitVertex below max_vertices stores the
+   outputs to vertex slot t maxv + n and slot + 1 to the next index entry; EndPrimitive after a vertex skips one
+   entry, which stays 0.
+3. One indexed strip draw (points, line strip, triangle strip) of all regions with u32 indices and restart index 0;
+   its vertex shader loads vertex index - 1 from the buffer. The hardware strips are GL's, so the primitives and
+   their order match `sw_pipe_geom.cc` emit().
+
+No count pass, prefix sum or indirect draw: the regions have a fixed size and restart entries fill the gaps
+(asahi's count and prefix-sum programs, poly_nir_lower_gs.c:488-525, avoid that waste; documentation only).
+Declined for now: stream output and primitive queries together with a geometry shader, vertex streams above 0,
+adjacency, tessellation, layered targets (`kLayer` outputs). `kPipeFeatGeometry` (geometry shaders, adjacency,
+layered targets and geometry primitive queries) is not claimed until those are in. Tests: `gs_test` (the lowered
+programs on `gpu/core/shader/interp` against the shader itself with sw_pipe's strip assembly: triangle strips with
+invocations and both provoking orders, line strips from a loop with relative vertex indices, EndPrimitive inside it
+and twice in a row, early return, points beyond max_vertices) and `encode_test` t_gs_hooks (the steps as one compute
+submission on the simulator, the draw words, the regions in memory, the memory given back).
+
+## Tessellation, and asahi's geometry programs (design, not implemented)
 
 The hardware has vertex, fragment and compute stages only. Mesa emulates the others with compute programs over
 device memory (src/poly, shared with Honeykrisp); the plan follows its structure on the compute path of this driver

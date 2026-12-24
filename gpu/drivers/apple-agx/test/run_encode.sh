@@ -5,7 +5,7 @@
 cd "$(dirname "$0")/../../../.." || exit 1
 out=objs/host/apple-agx-encode
 src=gpu/drivers/apple-agx
-objs="$src/isa.cc $src/cg.cc $src/cg_ra.cc $src/desc.cc $src/format.cc $src/layout.cc $src/encode.cc $src/hooks.cc"
+objs="$src/isa.cc $src/cg.cc $src/cg_ra.cc $src/desc.cc $src/format.cc $src/layout.cc $src/encode.cc $src/hooks.cc $src/gs.cc"
 mkdir -p $out/tmp || exit 1
 export TMPDIR=$PWD/$out/tmp
 freestanding="-std=c++20 -ffreestanding -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Iinclude -Iuser -Igpu"
