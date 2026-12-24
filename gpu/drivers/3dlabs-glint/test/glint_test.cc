@@ -14,6 +14,7 @@
 #include "drivers/3dlabs-glint/gl_2d.cc"
 #include "drivers/3dlabs-glint/gl_3d.cc"
 namespace fb { using namespace gl; }
+#include "drivers/3dlabs-common/setup.h"
 #include "drivers/3dlabs-glint/test/emu.h"
 #include "drivers/common/test/fixed_driver.h"
 
@@ -415,11 +416,81 @@ void test_high(uint32_t nmx) {
 
 } // namespace
 
+// Host setup (setup.h) through the model's trapezoid DDA: every pixel of a fan of triangles around a point drawn once
+// inside the fan, pixel centres well inside or outside an edge on the right side, values on the plane at the centre
+void run_setup(const fb::glint::SetupVtx* v, const std::function<void(int, int, const int64_t*)>& frag) {
+    fb::glint::TriSetup s;
+    if (!fb::glint::setup_triangle(v, 65535, s)) return;
+    std::vector<uint32_t> tag(0x800);
+    emu::glint::TrapDda dda;
+    auto rd = [&tag](uint32_t t) { return tag[t]; };
+    fb::glint::setup_regs(s, fb::glint::kSetupColor | fb::glint::kSetupDepth | fb::glint::kSetupFog, 0, [&](uint32_t t, uint32_t x) {
+        tag[t] = x;
+        if (t == fb::glint::kRender) dda.load(rd, fb::glint::kSetupBias), dda.run(tag[fb::glint::kCount], frag);
+        if (t == fb::glint::kContinueNewSub) dda.new_sub(rd), dda.run(x, frag);
+    });
+}
+void test_setup_dda(uint32_t rounds) {
+    g_where = "host setup";
+    uint32_t cover = 0, outside = 0, value = 0, fans = 0;
+    for (uint32_t r = 0; r < rounds; ++r) {
+        constexpr int kW = 160, kH = 120;
+        std::vector<uint8_t> hits(kW * kH);
+        const float cx = 20 + rnd(120 * 16) / 16.0f, cy = 20 + rnd(80 * 16) / 16.0f;
+        const uint32_t n = 3 + rnd(6);
+        std::vector<float> px(n), py(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const double a = 2 * M_PI * (i + rnd(64) / 128.0) / n, rad = 8 + rnd(12 * 16) / 16.0;
+            px[i] = static_cast<float>(cx + rad * cos(a)), py[i] = static_cast<float>(cy + rad * sin(a));
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            fb::glint::SetupVtx v[3] = {{cx, cy, 0.015f, {1, 0, 0, 1}, 0.5f}, {px[i], py[i], 0.45f, {0, 1, 0, 0.5f}, 0.0f},
+                                        {px[(i + 1) % n], py[(i + 1) % n], 0.9f, {0, 0, 1, 0}, 1.0f}};
+            // the plane of each parameter for the value check
+            const double ax = v[1].x - v[0].x, ay = v[1].y - v[0].y, bx = v[2].x - v[0].x, by = v[2].y - v[0].y, det = ax * by - bx * ay;
+            auto plane = [&](double p0, double p1, double p2, double x, double y) {
+                const double u = ((x - v[0].x) * by - bx * (y - v[0].y)) / det, w = (ax * (y - v[0].y) - (x - v[0].x) * ay) / det;
+                return p0 + u * (p1 - p0) + w * (p2 - p0);
+            };
+            auto edge_dist = [&](double x, double y) { // signed distance into the triangle, the smallest of the three edges
+                double m = 1e9;
+                for (int k = 0; k < 3; ++k) {
+                    const fb::glint::SetupVtx &a = v[k], &b = v[(k + 1) % 3];
+                    const double ex = b.x - a.x, ey = b.y - a.y, d = (ex * (y - a.y) - ey * (x - a.x)) / std::hypot(ex, ey) * (det > 0 ? 1 : -1);
+                    m = std::min(m, d);
+                }
+                return m;
+            };
+            run_setup(v, [&](int x, int y, const int64_t* p) {
+                if (x < 0 || y < 0 || x >= kW || y >= kH) return void(++outside);
+                ++hits[y * kW + x];
+                const double fx = x + 0.5, fy = y + 0.5;
+                if (edge_dist(fx, fy) < -1.0 / 256) ++outside;
+                // colour and depth half a step up, which the integer parts round
+                const double c0 = p[0] / 32768.0 - 0.5, z = p[4] / 65536.0 - 0.5, f = p[5] / 4194304.0;
+                // the 16 fraction bits of the edges: a thousandth of a pixel times the gradient on top
+                auto off = [&](double got, double p0, double p1, double p2, double tol) {
+                    const double want = plane(p0, p1, p2, fx, fy);
+                    const double g = std::fabs(plane(p0, p1, p2, fx + 1, fy) - want) + std::fabs(plane(p0, p1, p2, fx, fy + 1) - want);
+                    return std::fabs(got - want) > tol + g * 1e-3;
+                };
+                value += off(c0, 255, 0, 0, 0.1) || off(z, 0.015 * 65535, 0.45 * 65535, 0.9 * 65535, 0.1) || off(f, 0.5, 0, 1, 1e-3);
+            });
+            // centres well inside each triangle are drawn
+            for (int y = 0; y < kH; ++y)
+                for (int x = 0; x < kW; ++x)
+                    if (edge_dist(x + 0.5, y + 0.5) > 1.0 / 256 && !hits[y * kW + x]) ++cover;
+        }
+        for (const uint8_t h : hits) fans += h > 1;
+    }
+    check(!cover && !outside && !value && !fans, "host setup: %u pixels missing, %u outside, %u values off, %u drawn twice", cover, outside, value, fans);
+}
+
 int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
-    test_pll(), test_lb_size();
+    test_pll(), test_lb_size(), test_setup_dda(rounds);
     for (const uint32_t nmx : {1u, 2u}) {
         test_display(nmx), test_notes(nmx), test_high(nmx);
         open_card(nmx);

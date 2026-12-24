@@ -128,4 +128,42 @@ void rasterize(const Vtx* v, int x0, int y0, int x1, int y1, uint32_t nunits, co
         }
 }
 
+// The trapezoid DDA of the GLINT 300SX / 500TX rasterizer (500TX PRM 5.3, appendix F): scanlines from StartY by dY,
+// fragments from the integer part of the dominant edge to that of the subordinate one without the right one, the edges
+// advanced per scanline; colour (9.15), depth (32.16) and fog (10.22) walk the dominant edge by dPdyDom and are taken
+// at the fragment centre (subpixel correction), the exact rounding of the card is not known
+struct TrapDda {
+    int64_t xdom = 0, dxdom = 0, xsub = 0, dxsub = 0, y = 0, dy = 0, bias = 0;
+    int64_t p[6] = {}, dpdx[6] = {}, dpdy[6] = {}; // R, G, B, A, Z, F
+    static int64_t s32(uint32_t v) { return static_cast<int32_t>(v); }
+    static int64_t s24(uint32_t v) { return static_cast<int32_t>(v << 8) >> 8; }
+    static int64_t z48(uint32_t u, uint32_t l) { return static_cast<int64_t>(static_cast<uint64_t>(u) << 32 | static_cast<uint64_t>(l)) >> 16; }
+    // Render: tag(t) reads the tag file
+    template <class Tags> void load(const Tags& tag, uint32_t bias_add) {
+        bias = bias_add;
+        xdom = s32(tag(G::kStartXDom)) + bias, dxdom = s32(tag(G::kdXDom)), xsub = s32(tag(G::kStartXSub)) + bias;
+        dxsub = s32(tag(G::kdXSub)), y = s32(tag(G::kStartY)) + bias, dy = s32(tag(G::kdY));
+        for (uint32_t i = 0; i < 4; ++i)
+            p[i] = s24(tag(0x0f0 + 3 * i)), dpdx[i] = s24(tag(0x0f1 + 3 * i)), dpdy[i] = s24(tag(0x0f2 + 3 * i));
+        p[4] = z48(tag(0x137), tag(0x136)), dpdx[4] = z48(tag(0x139), tag(0x138)), dpdy[4] = z48(tag(0x13b), tag(0x13a));
+        p[5] = s32(tag(0x0d4)), dpdx[5] = s32(tag(0x0d5)), dpdy[5] = s32(tag(0x0d6));
+    }
+    // ContinueNewSub
+    template <class Tags> void new_sub(const Tags& tag) { xsub = s32(tag(G::kStartXSub)) + bias, dxsub = s32(tag(G::kdXSub)); }
+    // count scanlines; frag(x, y, v) with v[i] in the fixed point format of parameter i
+    template <class Frag> void run(uint32_t count, Frag&& frag) {
+        for (uint32_t n = 0; n < count; ++n) {
+            const int64_t lo = std::min(xdom, xsub) >> 16, hi = std::max(xdom, xsub) >> 16, edge = xdom - bias, row = y >> 16;
+            for (int64_t x = lo; x < hi; ++x) {
+                int64_t v[6];
+                const int64_t dx = x * 65536 + 0x8000 - edge; // 16.16 from the dominant edge to the fragment centre
+                for (int i = 0; i < 6; ++i) v[i] = p[i] + static_cast<int64_t>(static_cast<__int128>(dx) * dpdx[i] >> 16);
+                frag(static_cast<int>(x), static_cast<int>(row), v);
+            }
+            xdom += dxdom, xsub += dxsub, y += dy;
+            for (int i = 0; i < 6; ++i) p[i] += dpdy[i];
+        }
+    }
+};
+
 } // namespace emu::glint
