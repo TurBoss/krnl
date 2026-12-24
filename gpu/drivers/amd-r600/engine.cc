@@ -170,7 +170,9 @@ uint64_t stage_consts(R600Dev* d, const void* v, uint32_t bytes, uint32_t vec4s)
 bool engine_init(R600Dev* d) {
     d->shader_at = 0;
     d->engine_end = 0, d->fixed_vs.clear(), d->fixed_ps.clear();
-    if (!build_vs_rect(d) || !build_vs_clear(d) || !build_ps_fill(d) || !build_ps_copy_int(d) || !build_ps_mono(d)) return false;
+    if (!build_vs_rect(d) || !build_vs_clear(d) || !build_ps_fill(d) || !build_ps_copy_int(d) || !build_ps_mono(d) ||
+        !build_ps_resolve_zs(d))
+        return false;
     d->engine_end = d->shader_at, d->new_code = false;
     hdp_flush(d);
     Commands c(*d);
@@ -373,6 +375,10 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
         c.set(kCbTargetMask, r6 ? 0xffu : 0xfu);
         c.set(kCbShaderMask, r6 ? 0xffu : 0xfu);
         c.set(kCbShaderControl, 1u);
+    } else if (ps.zs_out) {
+        c.set(kCbColor0Info, 0u);
+        c.set(kCbTargetMask, 0u);
+        c.set(kCbShaderMask, 0u);
     } else {
         emit_target(c, dst);
         c.set(kCbColorControl, ps.rop3 << 16);
@@ -388,6 +394,16 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
         c.base_update(1u);
         c.set(kDbRenderControl, kDbDepthCopy | (ps.zs_format == kDepth8_24 || ps.zs_format == kDepthX24_8_32Float ? kDbStencilCopy : 0u) |
                                     kDbCopyCentroid | kDbZpassIncrementDisable);
+    } else if (ps.zs_out) {
+        zs_written(d, dst.off, dst.bytes());
+        c.set(kDbDepthBase, static_cast<uint32_t>(mc(&c.d, dst.off) >> 8));
+        c.set(kDbDepthSize, (dst.pitch / 8 - 1) | (dst.pitch * dst.rows / 64 - 1) << 10);
+        c.set(kDbDepthView, 0u);
+        c.set(kDbDepthInfo, db_format(ps.zs_out_format) | db_array_mode(dst.mode));
+        c.base_update(1u);
+        c.set(kDbRenderControl, kDbZpassIncrementDisable);
+        c.set(kPaScVportZmin0, f2u(0.0f));
+        c.set(kPaScVportZmax0, f2u(1.0f));
     } else {
         c.set(kDbDepthInfo, 0u);
     }
@@ -396,24 +412,39 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
         // Copies with Z LEQUAL at Z 0 and stencil ALWAYS, zfail INCR (UNVERIFIED: Mesa r600_state.c:2836 quirk)
         c.set(kDbDepthControl, 1u | 1u << 1 | 3u << 4 | 7u << 8 | 3u << 17);
         c.set(kDbStencilRefMask, 0xffu << 16);
+    } else if (ps.zs_out) {
+        // Z ALWAYS and written; stencil ALWAYS, REPLACE by the exported reference (R6xx registers DB_SHADER_CONTROL)
+        c.set(kDbDepthControl, (ps.out_depth ? 2u | 4u | 7u << 4 : 0u) | (ps.out_stencil ? 1u | 7u << 8 | 2u << 14 | 2u << 17 : 0u));
+        c.set(kDbStencilRefMask, 0xffu << 8 | 0xffu << 16);
     } else {
         c.set(kDbDepthControl, 0u);
     }
-    c.set(kDbShaderControl, 0u);
+    c.set(kDbShaderControl, ps.zs_out ? 1u | (ps.out_stencil ? 2u : 0u) : 0u); // Z_EXPORT, STENCIL_REF_EXPORT
     c.set(kSxAlphaTestControl, 0u);
     c.set(kPaSuScModeCntl, 0u);
     emit_scissor(c, 0, 0, dst.width, dst.height);
     emit_msaa(c, ps.resolve ? ps.resolve->samples : 1, false, ~0u, false);
     emit_shaders(c, d->vs_rect, d->vs_rect_gprs, ps.off, ps.gprs, 1);
+    if (ps.zs_out) c.set(kSqPgmExportsPs, 1u); // Z alone
     if (cb) c.const_buffer(true, 0, cb, ps.nconst);
     if (ps.tex) {
         emit_texture(c, 0, *ps.tex);
         const uint32_t samp[3] = {2u | 2u << 3 | 2u << 6, 0u, 0u}; // CLAMP_LAST_TEXEL, point
         c.sampler(kSampPs, samp);
     }
+    if (ps.tex2) emit_texture(c, 1, *ps.tex2);
     vertex_buffer(c, vb, bytes, kVertexStride);
     draw_list(c, kPrimTriList, n * 6);
-    c.sync(kCoherCbAction | (kCoherCb0DestBase << (ps.resolve ? 1 : 0)), dst.off, dst.bytes());
+    if (ps.zs_out) {
+        c.sync(kCoherDbAction | kCoherDbDestBase, dst.off, dst.bytes());
+        c.set(kCbTargetMask, 0xfu);
+        c.set(kCbShaderMask, 0xfu);
+        c.set(kDbShaderControl, 0u);
+        c.set(kDbDepthControl, 0u);
+        c.set(kDbDepthInfo, 0u);
+    } else {
+        c.sync(kCoherCbAction | (kCoherCb0DestBase << (ps.resolve ? 1 : 0)), dst.off, dst.bytes());
+    }
     if (ps.zs) c.set(kDbRenderControl, kDbZpassIncrementDisable);
     if (ps.resolve) {
         c.set(kCbTargetMask, 0xfu);

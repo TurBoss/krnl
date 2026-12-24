@@ -109,6 +109,13 @@ constexpr uint32_t kAluConst = 0x30000, kResource = 0x38000, kSampler = 0x3c000,
 
 class Card {
 public:
+    // VRAM of element (x, y) of a 2D tiled surface: tests that read the card's tiles directly
+    const uint8_t* tiled_at(uint64_t base, uint32_t pitch, uint32_t rows, uint32_t bpe, uint32_t tile_type, uint32_t x, uint32_t y) {
+        Surf s;
+        s.base = base, s.array_mode = k2DTiledThin1, s.tile_type = tile_type, s.pitch = pitch, s.height = rows, s.bpe = bpe;
+        s.t = tiling();
+        return vram.data() + surf_offset(s, x, y, 0);
+    }
     std::vector<uint8_t> vram;
     std::function<void(const std::string&)> error;
     struct Counts {
@@ -1027,6 +1034,7 @@ private:
         bool depth = false;
         double zi = 0; // window z interpolated at the pixel centre
         double zs[8] = {}; // at the sample locations
+        uint32_t sref = 0; // green of the Z export
         uint8_t smask = 1;
         bool front = true;
     };
@@ -1149,7 +1157,7 @@ private:
             st.exp = [&](uint32_t type, uint32_t base, uint32_t lane, const uint32_t c[4], uint32_t mask) {
                 Out& o = out[lane];
                 if (type != 0) return fail("PS position or parameter export");
-                // Z export: the DB reads red alone without stencil, coverage and mask exports (DB_SHADER_CONTROL)
+                // Z export: red, green the stencil reference with STENCIL_REF_EXPORT_ENABLE (DB_SHADER_CONTROL)
                 if (base == 61 ? !(mask & 1) : mask != 0xf) fail("PS export with a component mask");
                 if (base < 8) {
                     if (base >= colors) fail("PS exports colour " + std::to_string(base) + " beyond SQ_PGM_EXPORTS_PS");
@@ -1157,7 +1165,8 @@ private:
                     o.colors |= 1u << base;
                 } else if (base == 61) {
                     if (!zexp) fail("PS exports Z without SQ_PGM_EXPORTS_PS Z");
-                    o.z = c[0], o.depth = true;
+                    if (R(kDbShaderControl) >> 1 & 1 && !(mask & 2)) fail("STENCIL_REF_EXPORT_ENABLE without green in the Z export");
+                    o.z = c[0], o.sref = c[1], o.depth = true;
                 } else {
                     fail("PS export ARRAY_BASE " + std::to_string(base) + " is not modelled");
                 }
@@ -1641,6 +1650,7 @@ private:
         uint32_t format = 0, ebpe = 0;
         bool ok = false, stencil = false;
         bool copy = false; // DB_RENDER_CONTROL DEPTH_COPY: the surface's words go to CB_COLOR0
+        bool sref = false; // DB_SHADER_CONTROL STENCIL_REF_EXPORT_ENABLE: the reference from green of the Z export
     } db_;
 
     // DB_DEPTH_* and DB_SHADER_CONTROL of the R6xx registers, checked at each draw
@@ -1651,7 +1661,8 @@ private:
         const uint32_t format = info & 7, mode = info >> 15 & 0xf;
         if ((sc & 1) != (R(kSqPgmExportsPs) & 1))
             fail("DB_SHADER_CONTROL Z_EXPORT_ENABLE does not match the Z export of SQ_PGM_EXPORTS_PS");
-        if (sc & (1u << 1 | 1u << 7 | 1u << 8)) fail("DB_SHADER_CONTROL stencil reference, coverage and mask exports are not modelled");
+        if (sc & (1u << 7 | 1u << 8)) fail("DB_SHADER_CONTROL coverage and mask exports are not modelled");
+        if (sc >> 1 & 1 && !(sc & 1)) fail("DB_SHADER_CONTROL STENCIL_REF_EXPORT_ENABLE without the Z export it rides on");
         if (dc & 4 && !(dc & 2)) fail("DB_DEPTH_CONTROL Z_WRITE_ENABLE without Z_ENABLE: the documents leave open whether Z is written");
         const uint32_t rc = R(kDbRenderControl);
         if (rc & 3) fail("DB_RENDER_CONTROL depth and stencil clears are not modelled");
@@ -1690,6 +1701,7 @@ private:
         std::string why;
         if (!surf_check(s, why)) return fail("DB: " + why);
         db_.format = format, db_.stencil = format == 3 || format == 7, db_.ok = (dc & 3) != 0, db_.copy = copy;
+        db_.sref = sc >> 1 & 1;
     }
 
     // DEPTH_COPY: the DB word of the pixel into CB_COLOR0 of the matching format (COLOR_16, COLOR_8_24, COLOR_32_FLOAT)
@@ -1754,7 +1766,8 @@ private:
         const bool back = !o.front && dc >> 7 & 1; // BACKFACE_ENABLE
         const uint32_t rm = R(back ? kDbStencilRefMaskBf : kDbStencilRefMask);
         if (sen) {
-            const uint32_t ref = rm & 255, mask = rm >> 8 & 255, wm = rm >> 16 & 255, sh = back ? 20 : 8;
+            // UNVERIFIED: the low 8 bits of the exported integer
+            const uint32_t ref = db_.sref ? o.sref & 255 : rm & 255, mask = rm >> 8 & 255, wm = rm >> 16 & 255, sh = back ? 20 : 8;
             spass = compare(dc >> sh, ref & mask, os & mask);
             uint32_t v = os;
             switch (dc >> (sh + (!spass ? 3 : !zpass ? 9 : 6)) & 7) {

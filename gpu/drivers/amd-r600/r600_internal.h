@@ -162,6 +162,8 @@ struct R600Dev {
     gpu::Vec<FixedVs> fixed_vs;
     gpu::Vec<FixedPs> fixed_ps;
     uint32_t vs_rect = 0, vs_clear = 0, ps_fill = 0, ps_copy_int = 0, ps_mono = 0;
+    uint32_t ps_resolve_zs[3] = {}; // sample 0 of multisampled depth: Z16/Z32F, Z24S8, Z32F_S8X24 (msaa.cc)
+    uint8_t ps_resolve_zs_gprs[3] = {};
     uint8_t vs_rect_gprs = 0, vs_clear_gprs = 0, ps_fill_gprs = 0, ps_copy_int_gprs = 0, ps_mono_gprs = 0;
 
     // Cursor
@@ -235,6 +237,10 @@ struct RectShader {
     const Image* zs = nullptr;     // DEPTH_COPY and STENCIL_COPY of this DB surface instead of the PS colour
     uint32_t zs_format = 0;
     const Image* resolve = nullptr; // SPECIAL_RESOLVE_BOX of this multisampled image into dst
+    const Image* tex2 = nullptr;    // resource 1
+    // dst is the DB surface of this format: the PS exports Z (out_depth) and the stencil reference (out_stencil)
+    uint32_t zs_out_format = 0;
+    bool zs_out = false, out_depth = false, out_stencil = false;
 };
 bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32_t* rects, uint32_t n);
 void emit_cb_info(Commands& c, const Image& img, uint32_t slot, uint32_t info);
@@ -296,6 +302,7 @@ void emit_so_flush(Commands& c);
 // msaa.cc: sample locations and counts, CMASK and FMASK of multisampled colour, resolves
 // PA_SC_AA_*: samples of the targets, MSAA_ENABLE, the sample mask, alpha to coverage
 void emit_msaa(Commands& c, uint32_t samples, bool enable, uint32_t mask, bool a2c);
+bool build_ps_resolve_zs(R600Dev* d);
 // The CMASK of a multisampled image in its initial state before the first draw (CPU, before hdp_flush)
 bool ms_prepare(R600Dev* d, const Image& img);
 void ms_forget(R600Dev* d, uint64_t off, uint64_t bytes);

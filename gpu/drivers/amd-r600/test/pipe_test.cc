@@ -1760,8 +1760,9 @@ void case_msaa() {
             sc.st.color[0] = ms.card, sc.ref_color[0] = ms.ref, sc.st.ncolor = 1;
             sc.st.rs.flags |= variant == 5 ? 0u : abi::kPipeRsMultisample; // 5: every sample follows the pixel centre
             Zs z;
+            const PipeFmt zf = variant == 1 ? PipeFmt::kZ24UnormS8Uint : variant == 3 ? PipeFmt::kZ16Unorm : PipeFmt::kZ32FloatS8X24Uint;
             if (variant == 1 || variant == 3 || variant == 5) {
-                const MsSurf d = ms_target(PipeFmt::kZ24UnormS8Uint, sc.w, sc.h, ns);
+                const MsSurf d = ms_target(zf, sc.w, sc.h, ns);
                 z.card = d.card, z.ref = d.ref;
                 sc.zs = &z;
                 sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
@@ -1784,7 +1785,15 @@ void case_msaa() {
             sc.attrib("col", 1, variant == 4 ? PipeFmt::kR32G32B32A32Float : PipeFmt::kR8G8B8A8Unorm);
             sc.clear(abi::kPipeClearColor | (sc.zs ? abi::kPipeClearDepth | abi::kPipeClearStencil : 0u), {0.125f, 0.25f, 0.75f, 1}, 1.0f, 0);
             if (variant == 2) sc.st.ms.alpha_to_coverage = true;
-            if (variant == 3) sc.st.scissor_en = true, sc.st.scissor = {3, 5, 41, 33}, sc.st.ms.mask = 0x5a;
+            if (variant == 3) {
+                sc.st.scissor_en = true, sc.st.scissor = {3, 5, 41, 33}, sc.st.ms.mask = 0x5b; // sample 0 in: the depth resolve reads it
+            }
+            if (variant == 1 || variant == 5) { // layers counted, a constant reference
+                sc.st.ds.stencil = true;
+                sc.st.ds.front = sc.st.ds.back = {abi::PipeCompare::kAlways, abi::PipeStencilOp::kKeep, abi::PipeStencilOp::kKeep,
+                                                  variant == 1 ? abi::PipeStencilOp::kIncrWrap : abi::PipeStencilOp::kReplace,
+                                                  variant == 1 ? uint8_t{0} : uint8_t{0xa5}, 0xff, 0xff};
+            }
             if (variant == 4) {
                 sc.st.blend[0].enable = true;
                 sc.st.blend[0].src_rgb = sc.st.blend[0].dst_rgb = abi::PipeBlendFactor::kOne; // additive; alpha 1 from alpha_to_one
@@ -1808,6 +1817,51 @@ void case_msaa() {
                 check(got == want && want > 0, "samples passed %lu, software %lu", static_cast<unsigned long>(got),
                       static_cast<unsigned long>(want));
                 dev()->pipe_query_destroy(dev(), q);
+            }
+            if (sc.zs) { // sample 0 of depth and stencil into a single-sampled depth buffer
+                const Zs r = depth_target(zf, sc.w, sc.h);
+                const bool st = zf != PipeFmt::kZ16Unorm;
+                P::Blit zb;
+                zb.dst[2] = zb.src[2] = static_cast<int32_t>(sc.w), zb.dst[3] = zb.src[3] = static_cast<int32_t>(sc.h);
+                zb.clip = {2, 1, sc.w - 4, sc.h - 3}, zb.mask = abi::kPipeBlitDepth | (st ? abi::kPipeBlitStencil : 0u);
+                dev()->pipe_reason = nullptr;
+                check(dev()->pipe_blit_region(dev(), r.card, z.card, zb), "depth resolve declined: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+                check(gpu::sw::sw_pipe_blit_region(g_ref.data(), g_ref.size(), r.ref, z.ref, zb), "software depth resolve");
+                finish();
+                P::Texture zt;
+                fb::r600::zs_texture(r.card, zt);
+                const uint32_t zb_bytes = P::fmt_info(zf).bytes;
+                std::vector<uint8_t> rows(size_t{sc.w} * sc.h * zb_bytes);
+                check(dev()->pipe_tex_read(dev(), zt, 0, 0, 0, 0, sc.w, sc.h, rows.data()), "resolved depth readback");
+                uint32_t bad = 0, marked = 0;
+                for (uint32_t i = 0; i < sc.w * sc.h; ++i) {
+                    uint32_t c[2] = {}, f[2] = {};
+                    memcpy(c, &rows[size_t{i} * zb_bytes], zb_bytes), memcpy(f, &g_ref[r.ref.mem.vram + uint64_t{i} * zb_bytes], zb_bytes);
+                    bool same;
+                    if (zf == PipeFmt::kZ32FloatS8X24Uint) {
+                        float a, e;
+                        memcpy(&a, &c[0], 4), memcpy(&e, &f[0], 4);
+                        same = std::fabs(a - e) <= 1.0f / 4096 && (c[1] & 0xff) == (f[1] & 0xff);
+                        marked += (f[1] & 0xff) != 0;
+                    } else {
+                        const uint32_t zmax = zf == PipeFmt::kZ16Unorm ? 0xffffu : 0xffffffu;
+                        const int64_t dz = int64_t(c[0] & zmax) - int64_t(f[0] & zmax);
+                        same = dz <= int64_t(zmax >> 12) && dz >= -int64_t(zmax >> 12) && (!st || c[0] >> 24 == f[0] >> 24);
+                        marked += st && f[0] >> 24;
+                    }
+                    bad += !same;
+                }
+                check(bad <= 12, "resolved depth and stencil: %u words differ", bad);
+                // exact against the card's own sample 0 inside the clip; the drawn depths differ in rounding
+                fb::r600::Depth md;
+                check(fb::r600::depth_image(reinterpret_cast<fb::R600Dev*>(dev()), z.card, md), "multisampled depth layout");
+                uint32_t other = 0;
+                for (uint32_t y = 1; y < sc.h - 2; ++y)
+                    for (uint32_t x = 2; x < sc.w - 2; ++x)
+                        other += memcmp(&rows[(size_t{y} * sc.w + x) * zb_bytes],
+                                        g_emu.tiled_at(md.img.off, md.img.pitch, md.img.rows, zb_bytes * ns, 1, x, y), zb_bytes) != 0;
+                check(!other, "resolved depth and stencil: %u words other than the card's sample 0", other);
+                if (st) check(marked > 0, "resolved stencil: nothing marked");
             }
             // resolves: in place into a linear target, at an offset, into a tiled texture
             const uint32_t bpe = P::fmt_info(fmt).bytes;

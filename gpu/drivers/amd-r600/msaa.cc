@@ -59,7 +59,71 @@ bool blit_area(const P::Blit& b, const P::Surface& ds, const P::Surface& ss, int
     return true;
 }
 
+// Sample 0 of multisampled depth into a single-sampled DB surface: the source read as a DIM 2D_MSAA texture by
+// TEX_INST_LD with the sample in W (R6xx registers SQ_TEX_RESOURCE, R600 ISA; UNVERIFIED LAST_LEVEL = log2 samples:
+// Mesa r600_state.c:803), Z and the stencil reference exported. Without HTILE nothing is compressed, so the DB's
+// depth decompression, which locks up with multisampling on R6xx (Mesa r600_blit.c:129), is not needed
+bool resolve_zs(R600Dev* d, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
+    FbDev* self = &d->base;
+    if (ds.fmt != ss.fmt || ds.layers != 1 || ss.layers != 1) return pipe_decline(*self, "resolve: depth format or layers");
+    int64_t x0, y0, x1, y1, dx, dy;
+    if (!blit_area(b, ds, ss, x0, y0, x1, y1, dx, dy)) return pipe_decline(*self, "resolve: scaled or mirrored");
+    Depth z;
+    P::Texture t;
+    Image src;
+    zs_texture(ss, t);
+    if (!depth_image(d, ds, z) || !tex_image(d, t, 0, 0, true, src)) return pipe_decline(*self, "resolve: depth layout");
+    if (x0 >= x1 || y0 >= y1) return true;
+    const bool want_z = b.mask & abi::kPipeBlitDepth, want_s = z.stencil && (b.mask & abi::kPipeBlitStencil);
+    if (!want_z && !want_s) return true;
+    retire(d);
+    uint32_t log2 = 0;
+    while ((1u << log2) < src.samples) ++log2;
+    Image zv = src;
+    zv.dim = 6, zv.depth = 1, zv.tile_type = 1, zv.base_level = 0, zv.last_level = static_cast<uint8_t>(log2), zv.mip_off = src.off;
+    zv.swap = 0, zv.sel[0] = kSelX, zv.sel[1] = zv.sel[2] = kSel0, zv.sel[3] = kSel1;
+    const uint32_t k = z.format == kDepth8_24 ? 1 : z.format == kDepthX24_8_32Float ? 2 : 0;
+    zv.format = z.format == kDepth16 ? kFmt16 : k == 1 ? kFmt8_24 : k == 2 ? kFmtX24_8_32Float : kFmt32Float;
+    zv.number = z.format == kDepth16 || k == 1 ? kNumUnorm : kNumFloat;
+    Image sv = zv; // the raw words for the stencil
+    sv.format = k == 2 ? kFmt32_32 : kFmt32, sv.number = kNumUint;
+    for (uint32_t c = 0; c < 4; ++c) sv.sel[c] = static_cast<uint8_t>(c < 2 ? kSelX + c : kSel0);
+    RectShader ps;
+    ps.off = d->ps_resolve_zs[k], ps.gprs = d->ps_resolve_zs_gprs[k], ps.tex = &zv, ps.tex2 = k ? &sv : nullptr;
+    ps.zs_out = true, ps.zs_out_format = z.format, ps.out_depth = want_z, ps.out_stencil = want_s;
+    const uint32_t rect[6] = {static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0),
+                              static_cast<uint32_t>(y1 - y0), static_cast<uint32_t>(x0 + dx), static_cast<uint32_t>(y0 + dy)};
+    return draw_rects(d, z.img, ps, rect, 1);
+}
+
 } // namespace
+
+// Sample 0 at the texel of R0.xy as Z, the stencil from the raw words of resource 1 as the reference: k 0 depth
+// alone, 1 Z24S8 (stencil in bits 31:24), 2 Z32F_S8X24 (bits 7:0 of the second word); UNVERIFIED layouts as the DB's
+bool build_ps_resolve_zs(R600Dev* d) {
+    for (uint32_t k = 0; k < 3; ++k) {
+        isa::Program p(chip(d));
+        p.op1(isa::kFltToInt, 1, 0, isa::gpr(0, 0));
+        p.op1(isa::kFltToInt, 1, 1, isa::gpr(0, 1));
+        p.mov(1, 2, isa::zero()), p.mov(1, 3, isa::zero());
+        isa::Fetch f;
+        f.inst = isa::kTexLd, f.src = 1, f.dst = 0;
+        for (bool& n : f.normalized) n = false;
+        f.dst_sel[1] = f.dst_sel[2] = f.dst_sel[3] = 7;
+        p.fetch(f, false);
+        if (k) {
+            isa::Fetch g = f;
+            g.resource = 1, g.dst = 2, g.dst_sel[1] = 1;
+            p.fetch(g, false);
+            if (k == 1) p.op2(isa::kLshrInt, 0, 1, isa::gpr(2, 0), isa::lit(24));
+            else p.op2(isa::kAndInt, 0, 1, isa::gpr(2, 1), isa::lit(0xff));
+        }
+        const uint8_t sel[4] = {0, static_cast<uint8_t>(k ? 1 : 7), 7, 7};
+        p.exp(isa::Export::kPixel, 61, 0, 1, sel);
+        if (!store_program(d, p, d->ps_resolve_zs[k], d->ps_resolve_zs_gprs[k])) return false;
+    }
+    return true;
+}
 
 void emit_msaa(Commands& c, uint32_t samples, bool enable, uint32_t mask, bool a2c) {
     uint32_t locs[2] = {}, dist = 0, log2 = 0;
@@ -110,12 +174,16 @@ void ms_forget(R600Dev* d, uint64_t off, uint64_t bytes) {
 }
 
 // Colour resolves of one format: SPECIAL_RESOLVE_BOX where source and destination pixels coincide on a tiled
-// destination, else into a tiled copy of the source's size first, then copied
+// destination, else into a tiled copy of the source's size first, then copied; depth and stencil by resolve_zs
 bool prog_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
     R600Dev* d = reinterpret_cast<R600Dev*>(self);
     if (!d->ready || ss.samples < 2 || ds.samples != 1) return false;
+    if (b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil)) {
+        if (b.mask & abi::kPipeBlitColor) return pipe_decline(*self, "resolve: colour with depth");
+        return resolve_zs(d, ds, ss, b);
+    }
     if (b.mask != abi::kPipeBlitColor || ds.fmt != ss.fmt || ds.layers != 1 || ss.layers != 1)
-        return pipe_decline(*self, "resolve: depth, stencil, layers or format conversion");
+        return pipe_decline(*self, "resolve: layers or format conversion");
     int64_t x0, y0, x1, y1, dx, dy;
     if (!blit_area(b, ds, ss, x0, y0, x1, y1, dx, dy)) return pipe_decline(*self, "resolve: scaled or mirrored");
     Image src, dst;
