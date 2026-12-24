@@ -1039,6 +1039,19 @@ void test_sw_derivatives(CardKind kind, PipeFmt zf) {
     for (void* p : sw) gpusrv::g_sw_backend.shader_destroy(p);
 }
 
+// The programmable caps: vertex programs on the card's PVS but on the IGP without vertex engines (RS480)
+void test_vertex_caps() {
+    for (int i = 0; i < kCards; ++i) {
+        const auto k = static_cast<CardKind>(i);
+        open_card(k);
+        fb::r300::r300_init_programmable(&g_r300);
+        abi::PipeCaps caps{};
+        dev()->pipe_caps(dev(), caps);
+        const bool hw = caps.features & abi::kPipeFeatVertexHw;
+        check(hw == (k != kRs480), "%s: vertex programs on the %s", kCard[k].name, k != kRs480 ? "GPU" : "CPU");
+    }
+}
+
 // A software draw into level 0 of a macro tiled texture it samples (GL 4.6 9.3.1): from level 1, no feedback loop, and
 // from the texel each fragment writes, defined after a texture barrier; target and texture share the HDP surface
 // A cube viewed as a 2D array (pipe::Texture::storage_target): the CPU view of its levels has every face in the layout
@@ -1247,6 +1260,7 @@ int main(int argc, char** argv) {
         for (const PipeFmt zf : {PipeFmt::kZ24UnormS8Uint, PipeFmt::kZ16Unorm}) test_sw_derivatives(k, zf);
     for (const CardKind k : {kR300, kRv350, kR420}) test_sw_feedback(k, true), test_sw_feedback(k, false);
     for (const CardKind k : {kR300, kR420}) test_view_layout(k);
+    test_vertex_caps();
     const int only = argc > 4 ? atoi(argv[4]) : -1;
     for (int i = 0; i < kCards; ++i) {
         const auto k = static_cast<CardKind>(i);
