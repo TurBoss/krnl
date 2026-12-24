@@ -84,7 +84,7 @@ uint64_t pipe_tex_size(FbDev*, const pipe::Texture& t) {
 uint64_t pipe_tex_align(FbDev*, const pipe::Texture&) { return kTileBytes; }
 
 // --- depth and stencil: words S 31:24, Z 23:0 in the colour tiles, through TLB C; the RE stores them as CPU words ---
-uint32_t z24_enc(float z) { return static_cast<uint32_t>(static_cast<int32_t>(gpu::fmath::clamp(z, 0.0f, 1.0f) * 16777215.0f + 0.5f)); }
+uint32_t z24_enc(float z) { return static_cast<uint32_t>(static_cast<double>(gpu::fmath::clamp(z, 0.0f, 1.0f)) * 16777215.0 + 0.5); }
 float z24_dec(uint32_t b) { return static_cast<float>(b & 0xffffffu) / 16777215.0f; }
 const pipe::DepthCodec kZ24S8{z24_enc, z24_dec, 0xffffffu, 24, 8, true};
 
@@ -450,9 +450,9 @@ void gradient(const Geom& g, const double* a, double& dx, double& dy) {
 struct Plane {
     int64_t s, dx, dy;
 };
-// value(x, y) = s + dx (x - x0) + dy (y - y0), scaled by 4096; the RE drops the 12 fraction bits, round adds half a step
-Plane plane(const Geom& g, const double* a, bool round = false) {
-    const double half = round ? 0.5 : 0.0;
+// value(x, y) = s + dx (x - x0) + dy (y - y0), scaled by 4096; the RE drops the 12 fraction bits, half a step rounds
+Plane plane(const Geom& g, const double* a) {
+    constexpr double half = 0.5;
     if (a[0] == a[1] && a[0] == a[2]) return {static_cast<int64_t>((a[0] + half) * 4096.0), 0, 0};
     double dx, dy;
     gradient(g, a, dx, dy);
@@ -572,7 +572,7 @@ bool triangle(CrimeDev* d, const Hw& h, const Vtx& a, const Vtx& b, const Vtx& c
     }
     if (dm & kDmFog) {
         const double fz[3] = {o[0]->fog, o[1]->fog, o[2]->fog};
-        fp = plane(g, fz, true);
+        fp = plane(g, fz);
     }
     if (dm & kDmTexture) tex_planes(h.tex, g, k, o, tex);
     const uint32_t fg = uint32_t{a.c[0]} << 24 | a.c[1] << 16 | a.c[2] << 8 | a.c[3];
