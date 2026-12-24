@@ -444,10 +444,10 @@ bool target_place(Target& t, uint64_t off, uint64_t size) {
     return true;
 }
 
-// An image of a level of a texture in the driver's layout: tiled or supertiled, no tile status; two pixel pipes
-// without SINGLE_BUFFER need the split layout, which the TE does not read
+// An image of a level of a texture in the driver's layout: tiled or supertiled, no tile status; where the PE writes
+// the split layout, draws go to a split copy (draw.cc)
 bool level_target(const Device& d, const P::Surface& s, bool depth, Target& t) {
-    if (s.samples != 1 || s.layers != 1 || multi(target_tiling(d))) return false;
+    if (s.samples != 1 || s.layers != 1) return false;
     P::Texture tex;
     tex.fmt = s.fmt, tex.target = s.target, tex.width = s.tex_width, tex.height = s.tex_height, tex.depth = s.depth;
     tex.levels = s.levels, tex.use = s.use, tex.driver_layout = true;
@@ -503,6 +503,50 @@ bool ts_flush(const Target& t) {
     o.width = t.s.padded_w, o.height = t.s.padded_h, o.ts = &ts;
     if (!rs_emit(*c, d.id, o)) return false;
     m->dirty = 0;
+    return true;
+}
+
+bool rs_copy(const Target& src, const Target& dst, uint32_t w, uint32_t h) {
+    Device& d = *g_pipe.dev;
+    Cmds* c = cmds(kRsWords);
+    if (!c) return false;
+    batch_uses(src.off, src.bytes), batch_uses(dst.off, dst.bytes);
+    const TsMeta* m = src.ts ? ts_meta(src) : nullptr;
+    if (src.ts && !m) return false;
+    RsTs ts{src.ts, src.gpu, m ? m->clear_lo | uint64_t{m->clear_hi} << 32 : 0};
+    RsOp o;
+    o.src = rs_image(src), o.dst = rs_image(dst), o.width = w, o.height = h;
+    o.ts = m && m->dirty ? &ts : nullptr;
+    return rs_emit(*c, d.id, o);
+}
+
+// The smallest idle scratch BO that holds t; else idle ones go and a new one comes
+bool scratch_place(Target& t) {
+    Device& d = *g_pipe.dev;
+    gpu::Vec<uint32_t>& v = g_pipe.scratch;
+    progress(d);
+    auto idle = [&](uint32_t gpu) {
+        const SysBo* b = sys_find(gpu, 1);
+        return b && !b->in_batch && (!b->seq || passed(d, b->seq)) ? b : nullptr;
+    };
+    uint32_t best = ~0u;
+    uint64_t best_bytes = 0;
+    for (uint32_t i = 0; i < v.size(); ++i)
+        if (const SysBo* b = idle(v[i]); b && b->bo.bytes >= t.bytes && (best == ~0u || b->bo.bytes < best_bytes))
+            best = i, best_bytes = b->bo.bytes;
+    uint64_t off = 0;
+    if (best != ~0u) {
+        off = v[best] - g_pipe.va_base;
+    } else {
+        for (uint32_t i = 0; i < v.size();)
+            if (idle(v[i])) give(g_pipe.fb, v[i] - g_pipe.va_base), v[i] = v[v.size() - 1], v.pop();
+            else ++i;
+        uint8_t* cpu = nullptr;
+        if (!take(g_pipe.fb, align_up64(t.bytes, kPage), off, cpu)) return false;
+        if (!v.push(gpu_addr(off))) return give(g_pipe.fb, off), false;
+    }
+    t.off = off, t.gpu = gpu_addr(off), t.gpu1 = multi(t.s.tiling) ? t.gpu + static_cast<uint32_t>(t.s.pipe_off) : t.gpu;
+    batch_uses(off, t.bytes);
     return true;
 }
 

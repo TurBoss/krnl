@@ -75,7 +75,7 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0,
 struct Stats {
     uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0, zout = 0, zclamp = 0, stipple = 0, instanced = 0, inst_far = 0, vid_far = 0, inst_id = 0, mrt_drawn = 0, mrt_targets = 0;
     uint32_t tex_kinds[8] = {};
-    uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_mirror = 0, level_targets = 0, focused = 0;
+    uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_mirror = 0, level_targets = 0, focused = 0, split_levels = 0, split_sampled = 0;
 };
 
 // Textured scenes: both filter in float, the 8-bit rounding of a result differs by 1 at most. Coordinates are
@@ -160,17 +160,20 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         st.zs.mem = {kDepth, zbytes}, st.zs.fmt = zfmt, st.zs.width = kW, st.zs.height = kH, st.zs.driver_zs = true;
     }
     // Some scenes render into an image of a level of textures in the driver's layout: 2D, an array layer or a 3D
-    // slice; two pixel pipes without SINGLE_BUFFER decline that
+    // slice; two pixel pipes without SINGLE_BUFFER draw in a split copy, declined where the RS cannot copy whole rows
     using T = abi::PipeTexTarget;
     const bool in_tex = rnd(4) == 0;
     const uint32_t lvl = rnd(3);
     P::Texture ctex, ztex;
     uint32_t clayer = 0, zlayer = 0;
+    bool copyable = true;
     auto level_target = [&](P::Texture& t, F fmt, P::Surface& s, uint32_t& layer) {
         constexpr T kKinds[] = {T::k2D, T::k2DArray, T::k3D};
         t.fmt = fmt, t.target = kKinds[rnd(3)], t.driver_layout = true, t.use = abi::kTexUseSampled | abi::kTexUseTarget;
         // some levels wider than the compared kW x kH, with rows the RS cannot fill
         const uint32_t lw = kW + 4 * rnd(3);
+        // rows of supertiles, or of 4x4 tiles: a multiple of 16 pixels for the RS
+        copyable &= (chip.super && chip.super_tex) || lw % 16 == 0;
         t.width = (lw << lvl) + rnd(1u << lvl), t.height = (kH << lvl) + rnd(1u << lvl), t.levels = lvl + 1 + rnd(2);
         t.depth = t.target == T::k2D ? 1 : t.target == T::k3D ? (1 + rnd(3)) << lvl : 1 + rnd(4);
         const uint64_t bytes = r.fb.pipe_tex_size(&r.fb, t);
@@ -187,10 +190,11 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     const bool zin_tex = zfmt != F::kNone && (in_tex ? rnd(2) : rnd(8) == 0);
     if (zin_tex) level_target(ztex, zfmt, st.zs, zlayer);
     const bool split_tex = (in_tex || zin_tex) && chip.pipes > 1 && !chip.single;
-    if (split_tex) {
+    stats.split_levels += split_tex && copyable;
+    if (split_tex && !copyable) {
         P::Clear cl;
         cl.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks;
-        check(!r.fb.pipe_clear(&r.fb, st, cl) && r.fb.pipe_reason, "texture levels as split targets declined");
+        check(!r.fb.pipe_clear(&r.fb, st, cl) && r.fb.pipe_reason, "texture levels the RS cannot copy declined");
         ++stats.scenes, ++stats.declined;
         return;
     }
@@ -935,8 +939,11 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats, const TexFocus
     bool can = true;
     if (target) {
         // depth targets: tiled or supertiled, split over two pixel pipes without SINGLE_BUFFER
+        // split ones through a copy: supertiled where the TE reads that, else tiled
         const uint32_t tl = zs_target ? (chip.pipes > 1 && !chip.single ? 4u : 0u) | (chip.super ? 2u : 0u) : ts.tiling & 0xffu;
-        can = !(tl & 4u) && ((tl & 2u) ? chip.super_tex : (t.width + 15) / 16 * 16 == (t.width + 3) / 4 * 4 || chip.tex_halign);
+        const bool tiled_ok = (t.width + 15) / 16 * 16 == (t.width + 3) / 4 * 4 || chip.tex_halign;
+        can = (tl & 4u) ? ((tl & 2u) && chip.super_tex) || tiled_ok : (tl & 2u) ? chip.super_tex : tiled_ok;
+        stats.split_sampled += can && (tl & 4u);
     }
     if (cube && !sm.cube_faces && (rsm.min == abi::PipeFilter::kLinear || rsm.mag == abi::PipeFilter::kLinear) && !chip.seamless)
         can = false;
@@ -1401,7 +1408,7 @@ int main(int argc, char** argv) {
                     if (c.halti >= 2) tex_scene(c, rng, st, {static_cast<int>(tgt), static_cast<int>(op), true, false});
             tex_scene(c, rng, st, {static_cast<int>(T::kRect), static_cast<int>(S::Op::kTxd), false, true});
         }
-    std::printf("vivante-gc draws: %u scenes (%u textured (%u directed), %u of them drawn, %u without vertex buffers drawn on %u pixels, %u with several render targets drawn (%u targets), %u depth clipped, %u depth clamped, %u writing the depth, %u stippled, %u instanced (%u of strides past 4 KiB, %u by the instance id, %u of them past 4 KiB), %u into texture levels, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
-                st.scenes, st.textured, st.focused, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.mrt_drawn, st.mrt_targets, st.clipped, st.zclamp, st.zout, st.stipple, st.instanced, st.inst_far, st.inst_id, st.vid_far, st.level_targets, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+    std::printf("vivante-gc draws: %u scenes (%u textured (%u directed), %u of them drawn, %u without vertex buffers drawn on %u pixels, %u with several render targets drawn (%u targets), %u depth clipped, %u depth clamped, %u writing the depth, %u stippled, %u instanced (%u of strides past 4 KiB, %u by the instance id, %u of them past 4 KiB), %u into texture levels (%u through split copies), %u split targets sampled through copies, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.focused, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.mrt_drawn, st.mrt_targets, st.clipped, st.zclamp, st.zout, st.stipple, st.instanced, st.inst_far, st.inst_id, st.vid_far, st.level_targets, st.split_levels, st.split_sampled, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

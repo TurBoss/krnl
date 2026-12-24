@@ -82,11 +82,24 @@ resolves the cleared tiles in place (an RS copy of the surface onto itself throu
   etnaviv_resource.c). Uploads and read-backs tile on the CPU after the GPU work on the BO; other textures stay linear
   and are not sampled. Depth textures (Z16 as D16, Z24S8 as D24X8 with the depth moved to bits 8-31 on upload and
   back on read) take the same layout; depth targets (driver_zs) keep the depth layout and sample in place.
+- Sampled split targets: the rnndb has TEXTURE_HALIGN_SPLIT_TILED and SPLIT_SUPER_TILED (common_3d.xml.h:126-127),
+  but no feature bit says which cores sample them, and Mesa copies split resources for the sampler instead
+  (etnaviv_texture.c:271 etna_resource_sampler_compatible). The RS cannot convert a surface in place either: the
+  layouts place rows at other offsets, so it would overwrite rows before reading them. Each draw that samples a split
+  colour or depth target first has the RS copy it, through its tile status, into a scratch BO in one piece:
+  supertiled where the target is and the TE reads supertiles, else tiled with rows of 16 (TEXTURE_HALIGN where the
+  width needs it). The copy covers the target's padded rows, the TE samples its size.
 - Render targets in textures: an image of a level (2D, array layer, cube face, 3D slice) of a texture in the driver's
   layout is a colour or depth target in place where the PE writes its tiled or supertiled layout, without tile status
   (Target::meta false), the image starting 64-byte aligned. Clears of images whose padded size is no multiple of
-  16 × 4 are drawn. Two pixel pipes without SINGLE_BUFFER write the split layout only, which the TE does not read
-  (Mesa renders to a split shadow and copies it with the RS): declined.
+  16 × 4 are drawn. Two pixel pipes without SINGLE_BUFFER write the split layout only: the draw goes to a split copy
+  in a scratch BO (multi-supertiled where the padded height is whole rows of 64 × 2 supertiles, else multi-tiled),
+  which the RS fills from the image before the draw and copies back after it over the image's padded size. Images
+  whose padded width is no multiple of 16 or height no multiple of 8 (tile rows of both pipes) are declined. Clears
+  of the image are RS fills of the image itself.
+- Scratch BOs (Pipe::scratch) hold these copies for the draw only: sys BOs reused once no queued work uses them (the
+  smallest that holds a copy); idle ones too small for a copy are freed for a new one, so the pool follows the largest
+  copies in flight.
 - color_2d: RS copies of a whole tiled BO to linear rows or to the same layout, through its tile status, and RS fills
   of whole tiled BOs. The window has to be a multiple of 16 × 4. Split sources only at their padded height.
 - Display BOs get the native layout too (FbDev::tile_scanout): the display shows linear rows only, so presenting is
@@ -197,7 +210,7 @@ dual source blending, separate stencil targets, FragCoord from the bottom, 32-bi
 restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
 Textures: 3D and array textures before HALTI0 (Mesa etnaviv_screen.c:423-428), cube map arrays, seamless cube map
 filtering without SEAMLESS_CUBE_MAP, views whose layers do not start 64-byte aligned, linear textures, split (two-pipe)
-colour and depth targets, stencil views, comparison without a shadow sampler, the border colour (CLAMP_TO_BORDER,
+colour and depth targets without a copy the TE reads, stencil views, comparison without a shadow sampler, the border colour (CLAMP_TO_BORDER,
 GL_CLAMP with linear filters) with mipmaps, with different (effective) minification and magnification filters or on
 cube map faces filtered separately, mirror-clamp on such faces or with a LOD bias, and without NON_POWER_OF_TWO other wraps than clamp to edge or mipmaps on such textures. The caps report 8 fragment and
 4 vertex units (none on GC400), or 16 and 16 from HALTI1, cube maps, 3D and array textures from HALTI0, shadow
@@ -290,7 +303,7 @@ colour, component masks, logic ops, flat varyings, a uniform factor, the vertex 
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
 depth formats (none, D16, D24S8), the targets target BOs or images of levels of textures in the driver's layout
 (2D, array layers, 3D slices at levels 0 to 2, some wider than compared so that the RS cannot clear them; read back
-with pipe_tex_read; declined on split cores). Scenes without vertex buffers place vertices on a grid by the vertex id
+with pipe_tex_read; on split cores through a split copy, declined where the RS cannot copy whole rows). Scenes without vertex buffers place vertices on a grid by the vertex id
 (indexed with a base vertex, or from a first vertex) or have no input at all, some of them instanced: moved by the instance id, or
 up to 4000 instances in place (more than a command batch holds; one DRAW_INSTANCED on HALTI2, checked); other scenes
 draw instances with a per-instance colour, on HALTI2 some 4 KiB or more apart (an instance per draw, divisors 1 to 3, checked).
@@ -301,7 +314,7 @@ fragment shader or TEX/TXL/TXD in the vertex shader, TXF (texels 2^-k a pixel ap
 before F2I) and TXS from HALTI2, from a texture in the driver's layout (1D, 2D, 3D, cube map, 1D and 2D array,
 rectangle, views of a range of layers or of one layer as a 2D texture; every format the chip samples, depth formats
 included, power-of-two or not, partial mip chains, base and max level, swizzles) or from a colour or depth target
-BO. Depth textures sample plain or compare with every function against a reference from -¼ to 1¼ over the quad, the
+BO (on split cores from its copy). Depth textures sample plain or compare with every function against a reference from -¼ to 1¼ over the quad, the
 texels often 0 or 1; before HALTI2 the reference sampler has the nearest filters the driver uses. Some 1D and 2D
 samplers take unnormalized coordinates (clamped, one filter, no mipmaps, as Vulkan has them). 3D textures change r along the minor axis below the LOD, cube maps map
 the face coordinates of a random face to directions that may reach the neighbouring faces, array layers change by
@@ -380,7 +393,9 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
 
 ## Unverified on hardware
 
-- Split layouts: tile rows alternate between the two pipe halves. Also the RS dual-pipe window (pipe 1 at Y = h/2).
+- Split layouts: tile rows alternate between the two pipe halves. Also the RS dual-pipe window (pipe 1 at Y = h/2),
+  and RS copies between split and one-piece layouts in both directions (sampled targets, levels drawn in a split copy),
+  between tiled and supertiled layouts too.
 - SUPER_TILED_NEW on CACHE128B256BPERLINE cores (GC7000) is not handled.
 - TS status values: only "cleared" (01 / 0001) is used.
 - The RS resolving a surface onto itself through its tile status (Mesa does this for TS flushes).

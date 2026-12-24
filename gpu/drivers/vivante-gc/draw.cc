@@ -148,6 +148,8 @@ struct TexUse {
     uint64_t off = 0, bytes = 0;
     bool target = false;
     Target tgt;
+    bool copy = false; // tgt: a copy of the split target src in one piece, for this draw
+    Target src;
 };
 
 // Everything a draw needs, worked out without emitting anything
@@ -177,6 +179,10 @@ struct Plan {
     bool nothing = false;   // culled or scissored away
     uint32_t ntex = 0;
     TexUse tex[te::kNUnits];
+    // Images the PE does not write (levels of textures where it writes the split layout): color[k] or zs is a
+    // split copy for this draw of img[k] or img[kMaxTargets], bit k or kMaxTargets of detours
+    Target img[P::kMaxTargets + 1];
+    uint32_t detours = 0;
     uint32_t ident = 0; // floats the id buffer has to hold, 0: none
     bool instanced_cmd = false, native = false; // DRAW_INSTANCED (HALTI2); with all instances in one
 };
@@ -431,8 +437,35 @@ void tex_fixes(const Device& d, const P::State& st, const S::Module& m, uint32_t
         if (smp.unit < P::kMaxUnits && st.tex[stage][smp.unit].bound()) o.tex[smp.unit] = tex_fix(d.id, st.tex[stage][smp.unit]);
 }
 
-// Samplers of both stages: textures in the driver's layout, or colour targets and depth targets in a layout the TE reads;
-// the spare units of TXF with the texture of their sampler unit
+// A copy in one piece of split target t that the TE reads: the RS fills its padded rows, the TE samples
+// the target's size; supertiled where t and the TE are, else tiled
+bool sample_copy(const Device& d, abi::PipeFmt fmt, const Target& t, Target& c, TexLayout& l) {
+    for (uint32_t i = super(t.s.tiling) ? 0 : 1; i < 2; ++i) {
+        const Tiling k = i ? Tiling::kTiled : Tiling::kSuperTiled;
+        c = Target{};
+        if (!surf_init(c.s, k, t.s.cpp, t.s.width, t.s.padded_h, 1, true) || c.s.padded_w > t.s.padded_w) continue;
+        c.fmt = t.fmt, c.depth = t.depth, c.d24 = t.d24, c.meta = false, c.bytes = c.s.size;
+        if (target_tex_layout(d.id, fmt, c.s, l)) return true;
+    }
+    return false;
+}
+
+// The split copy of image img the PE writes in its place; the RS copies both ways over the image's padded size,
+// whole rows of the split layout's tiles
+bool detour(const Device& d, const Target& img, Target& t) {
+    const uint32_t pipes = d.id.pixel_pipes;
+    if (img.s.padded_w % rs::kWidthAlign || img.s.padded_h % (4 * pipes)) return false;
+    const Tiling k = super(img.s.tiling) && img.s.padded_h % (64 * pipes) == 0 ? Tiling::kMultiSuperTiled : Tiling::kMultiTiled;
+    t = Target{};
+    if (!surf_init(t.s, k, img.s.cpp, img.s.padded_w, img.s.padded_h, pipes, true) || t.s.padded_h != img.s.padded_h) return false;
+    t.s.width = img.s.width, t.s.height = img.s.height;
+    t.fmt = img.fmt, t.pe_fmt = img.pe_fmt, t.swap_rb = img.swap_rb, t.depth = img.depth, t.d24 = img.d24;
+    t.meta = false, t.bytes = t.s.size;
+    return true;
+}
+
+// Samplers of both stages: textures in the driver's layout, or colour targets and depth targets in a layout the TE reads
+// (split targets through a copy); the spare units of TXF with the texture of their sampler unit
 bool plan_textures(FbDev* self, const Device& d, const P::State& st, Plan& p) {
     p.ntex = 0;
     auto add = [&](uint32_t hw, const P::TexBinding& b, uint32_t fix) {
@@ -449,8 +482,14 @@ bool plan_textures(FbDev* self, const Device& d, const P::State& st, Plan& p) {
             P::Surface s;
             s.mem = b.tex.mem, s.fmt = b.tex.fmt, s.width = b.tex.width, s.height = b.tex.height, s.tiling = b.tex.tiling;
             s.driver_zs = b.tex.driver_zs;
-            if (!target_of(s, b.tex.driver_zs, u.tgt) || !target_tex_layout(d.id, b.tex.fmt, u.tgt.s, l))
+            if (!target_of(s, b.tex.driver_zs, u.tgt)) return decline(self, "render target in a layout the TE cannot read");
+            if (multi(u.tgt.s.tiling)) {
+                u.src = u.tgt, u.copy = true;
+                if (!reachable(u.src.off, u.src.bytes)) return decline(self, "display memory not mapped");
+                if (!sample_copy(d, b.tex.fmt, u.src, u.tgt, l)) return decline(self, "split render target without a copy the TE reads");
+            } else if (!target_tex_layout(d.id, b.tex.fmt, u.tgt.s, l)) {
                 return decline(self, "render target in a layout the TE cannot read");
+            }
             u.target = true, u.bytes = u.tgt.bytes;
         } else {
             return decline(self, "linear texture");
@@ -458,7 +497,7 @@ bool plan_textures(FbDev* self, const Device& d, const P::State& st, Plan& p) {
         const uint32_t gpu = u.target ? u.tgt.gpu : gpu_addr(b.tex.mem.vram);
         if (const char* why = tex_state(d.id, b, l, gpu, fix, u.s)) return decline(self, why);
         u.hw = hw, u.off = u.target ? u.tgt.off : b.tex.mem.vram;
-        if (!reachable(u.off, u.bytes)) return decline(self, "display memory not mapped");
+        if (!u.copy && !reachable(u.off, u.bytes)) return decline(self, "display memory not mapped");
         ++p.ntex;
         return true;
     };
@@ -592,14 +631,16 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
         if (st.ib.restart && !d.id.has(Feat::kHalti0)) return decline(self, "primitive restart");
     }
     p.width = p.height = ~0u;
-    bool levels = st.zs.tex_width;
-    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) levels |= st.color[i].tex_width;
-    if (levels && multi(target_tiling(d))) return decline(self, "texture levels as targets of two pixel pipes (the split layout)");
+    const bool split = multi(target_tiling(d));
     p.ncolor = 0;
     for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
         if (!st.color[i].valid()) continue;
         Target& t = p.color[p.ncolor];
         if (!target_of(st.color[i], false, t)) return decline(self, "colour target not in the driver's layout");
+        if (split && !multi(t.s.tiling)) {
+            p.img[p.ncolor] = t, p.detours |= 1u << p.ncolor;
+            if (!detour(d, p.img[p.ncolor], t)) return decline(self, "texture level the RS cannot copy to the split layout");
+        }
         if (p.ncolor && t.s.stride > 0xffffu) return decline(self, "render target stride", t.s.stride);
         p.color_idx[p.ncolor++] = static_cast<uint8_t>(i);
         p.width = t.s.width < p.width ? t.s.width : p.width, p.height = t.s.height < p.height ? t.s.height : p.height;
@@ -608,6 +649,10 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     if (!shared_blend(self, st, p)) return false;
     if (st.zs.valid()) {
         if (!target_of(st.zs, true, p.zs)) return decline(self, "depth target not in the driver's layout");
+        if (split && !multi(p.zs.s.tiling)) {
+            p.img[P::kMaxTargets] = p.zs, p.detours |= 1u << P::kMaxTargets;
+            if (!detour(d, p.img[P::kMaxTargets], p.zs)) return decline(self, "texture level the RS cannot copy to the split layout");
+        }
         p.has_zs = true;
         p.width = p.zs.s.width < p.width ? p.zs.s.width : p.width, p.height = p.zs.s.height < p.height ? p.zs.s.height : p.height;
     }
@@ -641,9 +686,12 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
         if (!p.streams[i].gpu && !p.streams[i].ident && !reachable(p.streams[i].off, p.streams[i].bytes))
             return decline(self, "display memory not mapped");
     if (dr.indexed && !reachable(st.ib.mem.vram, st.ib.mem.size)) return decline(self, "display memory not mapped");
-    for (uint32_t k = 0; k < p.ncolor; ++k)
-        if (!reachable(p.color[k].off, p.color[k].bytes)) return decline(self, "display memory not mapped");
-    if (p.has_zs && !reachable(p.zs.off, p.zs.bytes)) return decline(self, "display memory not mapped");
+    for (uint32_t k = 0; k < p.ncolor; ++k) {
+        const Target& x = (p.detours >> k & 1) ? p.img[k] : p.color[k];
+        if (!reachable(x.off, x.bytes)) return decline(self, "display memory not mapped");
+    }
+    const Target& zimg = (p.detours >> P::kMaxTargets & 1) ? p.img[P::kMaxTargets] : p.zs;
+    if (p.has_zs && !reachable(zimg.off, zimg.bytes)) return decline(self, "display memory not mapped");
     const abi::PipeCull cull = st.rs.cull;
     p.nothing = !r3::prims_of(p.prim, dr.count) || (tris && cull == abi::PipeCull::kFrontAndBack) ||
                 (st.scissor_en && (!st.scissor.w || !st.scissor.h || st.scissor.x >= p.width || st.scissor.y >= p.height));
@@ -996,9 +1044,24 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     gpu::Vec<uint32_t> vu, pu;
     if (!uniforms(st, *st.vs_ir, p.vs->sh, 0, vu) || !uniforms(st, *st.fs_ir, p.fs->sh, P::kStageFs, pu))
         return decline(self, "constant buffer out of reach");
-    // Colour targets sampled hold every pixel first, as do the targets past the first, which the PE writes without tile status
-    for (uint32_t i = 0; i < p.ntex; ++i)
-        if (p.tex[i].target && !ts_flush(p.tex[i].tgt)) return decline(self, "texture resolve does not fit a command batch");
+    // Colour targets sampled hold every pixel first, as do the targets past the first, which the PE writes without tile status;
+    // split ones are sampled from a copy, levels of textures drawn in a split copy
+    for (uint32_t i = 0; i < p.ntex; ++i) {
+        TexUse& u = p.tex[i];
+        if (u.copy) {
+            if (!scratch_place(u.tgt)) return decline(self, "out of memory for a copy of a render target", u.tgt.bytes);
+            if (!rs_copy(u.src, u.tgt, u.tgt.s.padded_w, u.src.s.padded_h)) return decline(self, "copy does not fit a command batch");
+            u.s.addr[0] += u.tgt.gpu, u.off = u.tgt.off;
+        } else if (u.target && !ts_flush(u.tgt)) {
+            return decline(self, "texture resolve does not fit a command batch");
+        }
+    }
+    for (uint32_t k = 0; k <= P::kMaxTargets; ++k) {
+        if (!(p.detours >> k & 1)) continue;
+        Target& t = k < P::kMaxTargets ? p.color[k] : p.zs;
+        if (!scratch_place(t)) return decline(self, "out of memory for a copy of a texture level", t.bytes);
+        if (!rs_copy(p.img[k], t, p.img[k].s.padded_w, p.img[k].s.padded_h)) return decline(self, "copy does not fit a command batch");
+    }
     for (uint32_t k = 1; k < p.ncolor; ++k)
         if (!ts_flush(p.color[k])) return decline(self, "target resolve does not fit a command batch");
     const uint32_t vn = p.vs->sh.instructions(), pn = p.fs->sh.instructions();
@@ -1062,6 +1125,9 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
         }
         if (c->full()) return false;
     }
+    for (uint32_t k = 0; k <= P::kMaxTargets; ++k)
+        if ((p.detours >> k & 1) && !rs_copy(k < P::kMaxTargets ? p.color[k] : p.zs, p.img[k], p.img[k].s.padded_w, p.img[k].s.padded_h))
+            return false;
     return true;
 }
 

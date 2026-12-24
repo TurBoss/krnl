@@ -47,6 +47,36 @@ void test_memory(const Chip& c) {
     r.errors(c.name);
 }
 
+// Scratch BOs of copies: none twice in the open batch, the smallest idle one that holds the copy, else a new one
+// after the idle ones are freed
+void test_scratch(const Chip& c) {
+    Rig r(c);
+    auto place = [&](uint64_t bytes) {
+        Target t;
+        t.bytes = bytes;
+        check(cmds(kRsWords) && scratch_place(t), "scratch placed", bytes);
+        const SysBo* b = sys_find(t.gpu, t.bytes);
+        check(b && b->in_batch, "the scratch BO holds the copy, the open batch uses it", bytes);
+        return t.off;
+    };
+    const uint64_t a = place(8192), b = place(8192);
+    check(a != b, "no scratch BO twice in one batch");
+    r.fb.hw_wait_idle(&r.fb);
+    const uint64_t big = place(20000);
+    check(g_pipe.scratch.size() == 1, "idle BOs too small freed for a larger copy", g_pipe.scratch.size());
+    r.fb.hw_wait_idle(&r.fb);
+    const uint64_t c1 = place(4096), c2 = place(4096);
+    check(c1 == big && c2 != big, "an idle BO reused, a busy one not");
+    r.fb.hw_wait_idle(&r.fb);
+    check(place(4096) == c2, "the smallest idle BO");
+    // the GPU behind the submit that used it
+    r.fb.hw_flush(&r.fb);
+    r.d.done_seq = r.d.next_seq - 2;
+    check(place(4096) == big, "no BO of a submit the GPU has not passed");
+    r.d.done_seq = r.d.next_seq - 1;
+    r.errors(c.name);
+}
+
 uint32_t px_read(const uint8_t* p, uint32_t cpp) { return cpp == 2 ? uint32_t{p[0]} | p[1] << 8 : p[0] | p[1] << 8 | p[2] << 16 | uint32_t{p[3]} << 24; }
 
 // The clear colour in the format's memory bits
@@ -329,6 +359,7 @@ int main() {
     std::mt19937 rng(7);
     for (const Chip& c : chips) {
         test_memory(c);
+        test_scratch(c);
         for (F f : {F::kB8G8R8A8Unorm, F::kR8G8B8A8Unorm, F::kB5G6R5Unorm, F::kB4G4R4A4Unorm, F::kB5G5R5A1Unorm})
             test_color(c, f, rng);
         test_depth(c, F::kZ24UnormS8Uint);

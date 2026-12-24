@@ -276,6 +276,7 @@ struct Gpu {
         Layout d = rs_layout(false, pipes ? st(0x16e0) : st(0x1610), st(0x16e4));
         s.cpp = rs_cpp(sfmt), d.cpp = rs_cpp(dfmt);
         if (!clear && s.cpp != d.cpp) error("RS formats of other sizes");
+        if (w > d.stride / d.cpp || (!clear && w > s.stride / s.cpp)) error("RS window wider than a row");
         const bool ts_on = !clear && (st(0x1654) & 2u);
         // Byte lanes of a clear: bit (address & 15) of the mask (UNVERIFIED; Mesa clears D24S8 depth with 0xeeee)
         const uint32_t lanes = st(0x163c) & 0xffffu;

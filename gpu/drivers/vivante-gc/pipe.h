@@ -53,6 +53,7 @@ struct Pipe {
     uint64_t display_bytes = 0;   // VA kept for FbDev::vram_bytes
     uint64_t display_bus = 0;     // mapped there, 0: unmapped
     gpu::Vec<uint8_t> view;       // linear rows of a tiled BO for the CPU (color_cpu_begin)
+    gpu::Vec<uint32_t> scratch;   // GPU addresses of the sys BOs that hold copies for single draws
     // Clears the RS cannot do (scissored, masked 16-bit, partial stencil masks) as a draw (draw.cc), nullptr: none
     bool (*clear_quad)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& c) = nullptr;
 };
@@ -76,6 +77,10 @@ TsMeta* ts_meta(const Target& t);
 RsImage rs_image(const Target& t);
 // The memory holds every pixel again: a resolve through the tile status in place, queued
 bool ts_flush(const Target& t);
+// Places t in a scratch BO that no queued work uses; the open batch uses it from then on
+bool scratch_place(Target& t);
+// RS copy of the w x h window from src to dst, src read through its tile status; queued
+bool rs_copy(const Target& src, const Target& dst, uint32_t w, uint32_t h);
 
 // The sys BO with [gpu, gpu + bytes), nullptr if none
 SysBo* sys_find(uint32_t gpu, uint64_t bytes);
