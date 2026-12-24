@@ -1743,6 +1743,81 @@ void t_layer_views() {
     }
 }
 
+// GPU-tiled 3D, cube and array textures: descriptor dimension, depth or layer count (cubes in sets of 6), the view's
+// first layer at its layer stride; cube_faces as seamful cube maps; depth clamp in the cull word
+void t_targets() {
+    constexpr uint64_t kTex = 0x40000;
+    using T = abi::PipeTexTarget;
+    struct Case {
+        const char* name;
+        T target;
+        sh::TexTarget st;
+        uint32_t depth, first, layers, dim, field;
+        bool faces;
+    };
+    const Case cs[] = {
+        {"3D", T::k3D, sh::TexTarget::k3D, 5, 0, 0, 5, 5, false},
+        {"cube", T::kCube, sh::TexTarget::kCube, 6, 0, 6, 6, 1, true},
+        {"cube array view", T::kCubeArray, sh::TexTarget::kCubeArray, 18, 6, 12, 7, 2, false},
+        {"2D array view", T::k2DArray, sh::TexTarget::k2DArray, 7, 3, 4, 3, 4, false},
+        {"1D array", T::k1DArray, sh::TexTarget::k1DArray, 3, 0, 3, 1, 3, false},
+    };
+    for (const Case& c : cs) {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        sh::Module m;
+        m.stage = sh::Stage::kFragment;
+        const uint32_t t = m.input(sh::Sem::kTexCoord, 0, sh::Interp::kNoPerspective);
+        const uint32_t o = m.output(sh::Sem::kColor, 0);
+        m.sampler(1, c.st);
+        sh::Inst& tx = m.emit(Op::kTex, O(o), I(t));
+        tx.unit = 1, tx.target = c.st;
+        enc::Shader* fs = enc::shader_create(m);
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+        pp::TexBinding& tb = st.tex[pp::kStageFs][1];
+        const uint32_t h = c.target == T::k1DArray ? 1 : 16;
+        tb.tex.fmt = abi::PipeFmt::kR8G8B8A8Unorm, tb.tex.target = c.target, tb.tex.width = 16, tb.tex.height = h;
+        tb.tex.depth = c.depth, tb.tex.levels = 3, tb.tex.driver_layout = true;
+        tb.tex.first_layer = c.first, tb.tex.layers = c.layers;
+        layout::Layout l;
+        check((std::string("layout ") + c.name).c_str(), enc::tex_layout(tb.tex, l));
+        tb.tex.mem = {kTex, l.size};
+        tb.samp.cube_faces = c.faces;
+        st.rs.flags |= c.faces ? abi::kPipeRsDepthClamp : 0u;
+        pp::Draw d;
+        d.count = 3;
+        enc::Pass pass;
+        const char* why = nullptr;
+        const bool drew = enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why);
+        check((std::string(c.name) + " draw").c_str(), drew);
+        if (!drew) std::printf("  why: %s\n", why ? why : "?");
+        enc::PassWords w;
+        const uint8_t* stream = drew && enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+        Vdm v;
+        if (stream) decode_draw(stream, v);
+        const uint8_t* pw = stream ? fx.mock.at(v.ppp, v.ppp_words * 4) : nullptr;
+        const Usc fu = pw ? decode_usc(fx.mock, kUscBase + (uint64_t{decode_ppp(pw).fs[1]} >> 6 << 6)) : Usc{};
+        const uint8_t* td = fu.textures.size() == 1 ? fx.mock.at(fu.textures[0].buffer, 2 * 24) : nullptr;
+        const uint8_t* sd = fu.samplers.size() == 1 ? fx.mock.at(fu.samplers[0].buffer, 2 * 8) : nullptr; // compact
+        if (!td || !sd) {
+            check((std::string(c.name) + " tables").c_str(), false);
+        } else {
+            const std::string n = c.name;
+            check_eq((n + " dimension").c_str(), bits(td + 24, 0, 4), c.dim);
+            check_eq((n + " gpu layout").c_str(), bits(td + 24, 4, 2), 2);
+            check_eq((n + " depth or layers").c_str(), bits(td + 24, 110, 14) + 1, c.field);
+            check_eq((n + " levels").c_str(), bits(td + 24, 60, 4), 2);
+            check_eq((n + " address").c_str(), bits(td + 24, 66, 36) << 4,
+                     kVramVa + kTex + uint64_t{c.first} * l.layer_stride);
+            check_eq((n + " seamful cube").c_str(), bits(sd + 8, 57, 1), c.faces);
+            check_eq((n + " depth clamp").c_str(), decode_ppp(pw).cull >> 11 & 1, c.faces);
+            check_eq((n + " depth clip").c_str(), decode_ppp(pw).cull >> 10 & 1, !c.faces);
+        }
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, fs);
+    }
+}
+
 void t_tex_layout() {
     layout::Layout l;
     check("2D mipmapped layout", enc::tex_layout(abi::PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k2D, 256, 256, 1, 9, 1, l));
@@ -1820,6 +1895,10 @@ void t_queries() {
     dev.pipe_caps(&dev, caps);
     check_eq("samples bits", caps.samples_bits, 64);
     check_eq("sample counts of the GPU the encoder supports", caps.sample_counts, 1 | 2 | 4);
+    constexpr uint32_t kTargets = abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
+                                  abi::kPipeFeatTexCubeArray | abi::kPipeFeatCubeFaces | abi::kPipeFeatShadow |
+                                  abi::kPipeFeatDepthClamp;
+    check_eq("texture targets, shadow, seamful cubes, depth clamp", caps.features & kTargets, kTargets);
     pp::State& st = *fx.st;
     pp::Draw d;
     d.count = 3;
@@ -1933,6 +2012,7 @@ int main() {
     t_zs_texture();
     t_vertex_formats();
     t_tex_layout();
+    t_targets();
     t_layer_views();
     t_load_pass();
     t_zls();

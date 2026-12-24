@@ -258,8 +258,31 @@ sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
 Refused with an error: buffer textures and buffer images, multisampled images, VoteAny, interpolation ops, per-sample inputs and sample shading, clip distances as fragment
 inputs, layer and viewport outputs,
-geometry/tessellation stages, compute input sets (`lower_cs_sets`). Primitive and statistics queries are not
-offered (no query hooks yet, see below).
+geometry/tessellation stages, compute input sets (`lower_cs_sets`). Primitive, statistics and timer queries are
+not offered (the hooks count samples and fences only).
+
+Caps: 3D, cube, array and cube array textures (GPU tiled, views at their first layer), seamful cube maps
+(`kPipeSamplerCubeFaces`), shadow samplers and depth clamp are offered; encode_test checks their descriptors, the
+sampler bit and the cull word (hand mutations 6/6).
+
+## Conformance gaps (2026-12-24)
+
+What libGL and Vulkan need beyond the caps, by the level they would open. GL stays 2.1 until the first group:
+
+- GL 3.0: `kPipeFeatInteger`, `kPipeFeatFmtWide` and `kPipeFeatTexFloat` (GLSL 1.30, integer and wide formats,
+  float filtering). The compiler, integer targets, formats and borders exist; what is missing is a test of
+  integer textures and targets through the encoder before the claim. Transform feedback (`kPipeFeatStreamOut`)
+  is declined.
+- GL 3.1: buffer textures (refused; `max_texel_buffer` 0).
+- GL 3.2: geometry shaders (design above), layered targets and layer outputs.
+- GL 3.3: GPU timer queries (gpu-srv reports its CPU clock; no timer query in the hooks).
+- GL 4.0: sample shading and interpolation ops, tessellation, doubles; `max_gather_comps` (Tg4 is compiled; libGL
+  needs the integer claim for gathers, so it is set with that).
+- Declined draws that a 2.1 context can reach: two-sided colour (`kPipeRsTwoSide`), fragment colour clamping,
+  line and polygon stipple, smooth lines and points, depth bounds, separate stencil targets, scaled and
+  depth/stencil blits, depth textures other than single-layer 2D, rectangle and 2D multisample (shadow cube maps
+  and depth arrays: `zs_layout` has no layer stride). gpu-srv takes these to software only where software
+  reaches the driver's layouts.
 
 ## Geometry and tessellation (design, not implemented)
 
@@ -293,7 +316,7 @@ device memory (src/poly, shared with Honeykrisp); the plan follows its structure
 ## Open before attach_pipe
 
 - Lossless compression of targets and depth (kept off while the CPU copies tile and detile).
-- Primitive and statistics queries, after the occlusion queries and with the geometry stages: Mesa counts them
+- Primitive and statistics queries, with the geometry stages: Mesa counts them
   into query memory with shader atomics (fragment invocations in the FS prolog), a compute kernel over the draw
   parameters for the input assembly and vertex counts and the geometry emulation for clipping primitives
   (agx_state.c:3835-3870, 4930-4960, agx_query.c:256-330).
