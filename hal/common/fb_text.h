@@ -21,6 +21,19 @@ struct FbText {
     utf8::Decoder text;
     uint32_t parameter = 0;
     bool has_parameter = false;
+    uint32_t dirty_top = ~0u, dirty_bottom = 0; // rows changed since take_dirty(), for consoles that copy the frame
+
+    void mark(uint32_t top, uint32_t bottom) {
+        if (top < dirty_top) dirty_top = top;
+        if (bottom > dirty_bottom) dirty_bottom = bottom > height ? height : bottom;
+    }
+
+    bool take_dirty(uint32_t& top, uint32_t& bottom) {
+        if (dirty_top >= dirty_bottom) return false;
+        top = dirty_top, bottom = dirty_bottom;
+        dirty_top = ~0u, dirty_bottom = 0;
+        return true;
+    }
 
     void attach(uintptr_t address) {
         pixels = reinterpret_cast<volatile uint32_t*>(address);
@@ -28,6 +41,7 @@ struct FbText {
     }
 
     void clear(uint32_t top, uint32_t bottom, uint32_t left, uint32_t right) {
+        mark(top, bottom);
         for (uint32_t row = top; row < bottom; ++row)
             for (uint32_t col = left; col < right; ++col)
                 pixels[row * stride + col] = 0;
@@ -98,6 +112,7 @@ struct FbText {
 
         // The embedded 8x8 font is PSF1. Double its height for HDMI text.
         const uint8_t* glyph = g_mod_font8x8_start + 4 + code * 8;
+        mark(y, y + 16);
         for (uint32_t row = 0; row < 16; ++row)
             for (uint32_t col = 0; col < 8; ++col)
                 pixels[(y + row) * stride + x + col] = glyph[row / 2] & (0x80u >> col) ? fg : 0;
