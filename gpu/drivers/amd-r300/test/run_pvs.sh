@@ -33,7 +33,6 @@ for k in 0 1 2 3 4; do
     ${CXX:-g++} -fsanitize=address,undefined $objs $o rivr/build/librivr.a -lpthread -o $out/pvs_test_m$k || exit 1
 done
 # rivr targets and the glsl prelude cache live as long as the process
-export ASAN_OPTIONS="detect_leaks=0 ${ASAN_OPTIONS}"
 $out/pvs_test_m0 "$@" || exit 1
 for k in 1 2 3 4; do
     if $out/pvs_test_m$k -n 20 >$out/mutation_$k.log 2>&1; then
