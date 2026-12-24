@@ -320,6 +320,7 @@ constexpr uint16_t kPciDevSurecomNe34      = 0x0E34u; // SureCom NE34 NE2000-PCI
 constexpr uint16_t kPciDevHoltek80232      = 0x0058u; // Holtek HT80232 NE2000-PCI
 constexpr uint16_t kPciDevHoltek80229      = 0x5598u; // Holtek HT80229 NE2000-PCI
 constexpr uint16_t kPciDevProlanNe2k       = 0x1980u; // ProLAN NE2000-PCI
+constexpr uint16_t kPciDevMatrox2064W      = 0x0519u; // Matrox Millennium (MGA-2064W)
 constexpr uint16_t kPciDevMatrox1064SG     = 0x051Au; // Matrox Mystique (MGA-1064SG)
 constexpr uint16_t kPciDevMatrox1064SG_2   = 0x051Eu; // Matrox Mystique 220 (MGA-1064SG)
 constexpr uint16_t kPciDevMatrox2164W      = 0x051Bu; // Matrox Millennium II PCI (MGA-2164W)
@@ -665,6 +666,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
     if (vendor == kPciVendDec && (device == kPciDevDecTga || device == kPciDevDecTga2)) return "dec-tga";
     if (vendor == kPciVendMatrox) {
         switch (device) {
+            case kPciDevMatrox2064W: return "matrox-2064w";
             case kPciDevMatrox1064SG:
             case kPciDevMatrox1064SG_2: return "matrox-1064sg";
             case kPciDevMatrox2164W:

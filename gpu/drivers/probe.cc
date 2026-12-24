@@ -74,6 +74,7 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatroxG200EW3,      probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG200EH3,      probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG200EH5,      probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatrox2064W,     probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox2164W,     probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox2164W_AGP, probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG,    probe_matrox_mga_pci},
