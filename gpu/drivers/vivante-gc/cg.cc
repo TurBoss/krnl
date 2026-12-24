@@ -806,11 +806,12 @@ bool Cg::tex(const sh::Inst& in) {
             emit(alu(Opc::kSet, Type::kF32, isa::temp_dst(q, borderm), coord, konst(kOne), {}, Cond::kLt));
             emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(wt, borderm), isa::temp(wt), isa::temp(q), {}));
         }
-        for (uint32_t k = 1; k < 3; ++k)
+        const uint32_t lo = static_cast<uint32_t>(__builtin_ctz(borderm));
+        if (lo) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(wt, 0x1), {}, {}, isa::temp(wt, isa::swiz_rep(lo))));
+        for (uint32_t k = lo + 1; k < 3; ++k)
             if (borderm >> k & 1)
                 emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(wt, 0x1), isa::temp(wt, isa::swiz_rep(0)),
                          isa::temp(wt, isa::swiz_rep(k)), {}));
-        if (!(borderm & 1)) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(wt, 0x1), {}, {}, isa::temp(wt, isa::swiz_rep(__builtin_ctz(borderm)))));
     }
     const bool fixup = fix & kTexSwizzle;
     const uint32_t s = fixup ? scratch() : 0;
