@@ -344,11 +344,13 @@ distribution may lack VT-x (T2's does): the kernel then reports only VM86.
 
 ```
 make ARCH=riscv64 INTERACTIVE=1
-scripts/test-vrtl.py --arch riscv64                      # the H extension emulated by QEMU: krnl in krnl, 2 harts
+tests/vrtl/mk_linux.sh LINUX-SOURCE OBJECT-DIR riscv64   # by clang, LLVM=1
+scripts/test-vrtl.py --arch riscv64 --linux64 OBJECT-DIR/arch/riscv/boot/Image   # the H extension emulated by QEMU
 ```
 
-The RISC-V test runs the interface test, a krnl guest with two harts (disk, 9P, network behind the NAT) and one on a
-bridge. Linux has not run as a RISC-V guest yet.
+The RISC-V test runs the interface test, Linux with four harts (console, timer, disk, the NAT in both directions), a
+krnl guest with two harts (disk, 9P, network behind the NAT) and one on a bridge. QEMU's `virt` gives krnl one disk
+there, so the test of discards on a second one is left out.
 
 `tests/vrtl/mk_linux.sh LINUX-SOURCE OBJECT-DIR` builds the Linux guest: a small i386 kernel with
 `tests/vrtl/init.c` as its only program. With `x86_64` as a third argument it builds an SMP kernel with what containers

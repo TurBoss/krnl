@@ -45,7 +45,10 @@ void Hart::fence(Hart& caller) {
     signal();
     constexpr uint64_t kPollNs = 100'000;
     while (static_cast<int32_t>(__atomic_load_n(&_fenced, __ATOMIC_SEQ_CST) - want) < 0 && !_machine.stopped()) {
-        __atomic_store_n(&caller._fenced, __atomic_load_n(&caller._fences, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+        // Two harts may wait for each other: the caller acknowledges here, and flushes when it runs again
+        const uint32_t own = __atomic_load_n(&caller._fences, __ATOMIC_SEQ_CST);
+        if (own != caller._fenced) caller._flush = true;
+        __atomic_store_n(&caller._fenced, own, __ATOMIC_SEQ_CST);
         futex_wait(_fenced, want - 1u, kPollNs);
     }
 }
@@ -69,8 +72,9 @@ void Hart::take_signals(abi::VmRun& r) {
         _timer = kNever, _waits = false;
     }
     const uint32_t fences = __atomic_load_n(&_fences, __ATOMIC_SEQ_CST);
-    if (fences != _fenced) {
+    if (fences != _fenced || _flush) {
         r.flags |= abi::kVmRunFlush;
+        _flush = false;
         __atomic_store_n(&_fenced, fences, __ATOMIC_SEQ_CST);
         futex_wake(_fenced);
     }

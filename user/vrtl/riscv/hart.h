@@ -54,6 +54,7 @@ private:
     bool _running = false, _waits = false; // _waits: in WFI
     bool _external = false, _soft = false, _start = false;
     uint32_t _fences = 0, _fenced = 0; // asked for, and answered
+    bool _flush = false;               // answered while it waited for another hart
     Mutex _start_mutex;
     uint64_t _start_pc = 0, _start_a1 = 0;
     uint64_t _timer = kNever; // of time(): its interrupt is pending from then on

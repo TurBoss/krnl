@@ -30,6 +30,7 @@ ECHO_COM = b"\xb4\x3f\x31\xdb\xb9\x50\x00\xba\x00\x02\xcd\x21\x09\xc0\x74\x0a\x9
 CMDLINE = "root=/dev/blk0 tsc"
 DISK_TEXT = b"hello from the guest's disk"
 PUBLISHED = 8080  # port of krnl that leads to the guest
+PC = True  # the host is one: with a second disk
 CYLINDER = 16 * 63 * 512  # Bochs wants whole ones
 
 
@@ -184,8 +185,8 @@ def check_inbound(peer):
             raise RuntimeError("wrong datagram")
 
 
-def test_linux(console, peer, start=b"vrtl -m 64 --kernel /linux", net=b"--net bridge=eth0", cpus=0):
-    console.send(start + b" --disk /guest.img " + (net if peer else b"") + b" --append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k" + (b" ip=dhcp" if peer else b"") + b"'\r")
+def test_linux(console, peer, start=b"vrtl -m 64 --kernel /linux", net=b"--net bridge=eth0", cpus=0, spare=True):
+    console.send(start + b" --disk /guest.img " + (net if peer else b"") + b" --append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k" + (b"" if PC else b" quiet") + (b" ip=dhcp" if peer else b"") + b"'\r")
     boot = console.expect(b"init: ready", 90)
     if b"init: slept 200 ms" not in boot:
         raise RuntimeError("The timer of the Linux guest is wrong: " + boot[-200:].decode(errors="replace"))
@@ -208,6 +209,7 @@ def test_linux(console, peer, start=b"vrtl -m 64 --kernel /linux", net=b"--net b
         console.expect(b"init: serving")
         check_inbound(peer)
         console.expect(b"init: serve OK")
+    if peer and cpus and spare:
         console.send(b"clear\r")
         console.expect(b"init: clear OK")
     console.send(b"reset\r")
@@ -293,7 +295,7 @@ def test_container(console, peer):
 def test_smp(console, peer):
     ports = b"%d:80" % PUBLISHED
     test_linux(console, peer, b"vrtl --smp 4 -m 256 --kernel /linux64 --initrd /initrd",
-               b"--disk /dev/blk1 --net user --publish " + ports + b" --publish " + ports + b"/udp", 4)
+               (b"--disk /dev/blk1 " if PC else b"") + b"--net user --publish " + ports + b" --publish " + ports + b"/udp", 4, PC)
 
 
 def test_krnl(console, peer):
@@ -438,7 +440,8 @@ def make_disk(path, contents, size):
 
 def test(options, directory):
     arch = options.arch
-    pc = arch != "riscv64"
+    global PC
+    pc = PC = arch != "riscv64"
     protected = arch != "x86" or options.bochs
     build = Path("build") / {"x86_64": "x86_64-efi", "x86": "x86-pc-bios", "riscv64": "riscv64-qemu-virt"}[arch]
     root = directory / "root"
@@ -466,7 +469,7 @@ def test(options, directory):
         if options.linux64:
             shutil.copyfile(options.linux64, root / "linux64")
             shutil.copyfile(Path(options.linux64).parents[3] / "guest-initrd", root / "initrd")
-            tests += [test_smp, test_share]
+            tests += [test_smp, test_share] if pc else [test_smp]
             if options.image:
                 (root / "lib/vrtl").mkdir(parents=True)
                 (root / "lib/vrtl/linux").hardlink_to(root / "linux64")

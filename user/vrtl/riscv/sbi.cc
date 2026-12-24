@@ -58,9 +58,9 @@ void Hart::sbi(abi::VmRun& r) {
         if (function == 0) each_hart(r.a[0], r.a[1], [](Hart& h) { h.send_soft(); });
         else error = kErrNotSupported;
         break;
-    case kExtRfence: // each of them is all of it: the hart forgets every translation
+    case kExtRfence: // each of them is all of it: the hart forgets every translation and instruction
         if (function > kRfenceLast) error = kErrNotSupported;
-        else if (function != kRfenceFenceI) each_hart(r.a[0], r.a[1], [this](Hart& h) { h.fence(*this); });
+        else each_hart(r.a[0], r.a[1], [this](Hart& h) { h.fence(*this); });
         break;
     case kExtHsm:
         if (function == kHsmStart) {
