@@ -95,21 +95,25 @@ int32_t fixp55(float v) { return static_cast<int32_t>(v * 32.0f); }
 
 bool tex_layout(const Ident& id, const P::Texture& t, TexLayout& l) {
     l = TexLayout{};
+    using T = abi::PipeTexTarget;
     const uint32_t max = id.has(Feat::kTexture8k) ? 8192 : 2048;
-    if (t.samples != 1 || t.driver_zs || t.stencil || t.depth != 1 || !t.levels || t.levels > te::kLevels) return false;
-    if (t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::k1D) return false;
-    if (!t.width || !t.height || t.width > max || t.height > max || !tex_format(id, t.fmt, l.fmt)) return false;
+    if (t.samples != 1 || t.driver_zs || t.stencil || !t.levels || t.levels > te::kLevels) return false;
+    if (t.target != T::k1D && t.target != T::k2D && t.target != T::k3D && t.target != T::kCube && t.target != T::k1DArray &&
+        t.target != T::k2DArray)
+        return false;
+    if (!t.width || !t.height || !t.depth || t.width > max || t.height > max || t.depth > max || !tex_format(id, t.fmt, l.fmt))
+        return false;
     // Supertiles where the TE reads them, for textures that fill one (Mesa etnaviv_resource.c:735-741)
     const bool super = !l.fmt.block && id.has(Feat::kSuperTiled) && id.has(Feat::kSupertiledTexture) && t.width >= 64 &&
                        t.height >= 64;
     l.halign = super ? te::kHalignSuper : te::kHalignFour;
-    l.levels = t.levels;
+    l.levels = t.levels, l.layers = t.depth, l.is3d = t.target == T::k3D;
     uint64_t at = 0;
     for (uint32_t i = 0; i < t.levels; ++i) {
         const uint32_t w = minify(t.width, i), h = minify(t.height, i);
         if (l.fmt.block) l.lv[i] = block_surf(w, h, l.fmt.bytes);
         else if (!surf_init(l.lv[i], super ? Tiling::kSuperTiled : Tiling::kTiled, l.fmt.bytes, w, h, 1, false)) return false;
-        l.off[i] = at, at += align64(l.lv[i].size);
+        l.off[i] = at, at += align64(l.lv[i].size * l.images(i));
     }
     l.size = at;
     return true;
@@ -133,25 +137,34 @@ bool target_tex_layout(const Ident& id, abi::PipeFmt fmt, const Surf& s, TexLayo
     return true;
 }
 
-void tex_rows(const TexLayout& l, uint8_t* img, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-              uint8_t* rows, bool to_img) {
+void tex_rows(const TexLayout& l, uint8_t* img, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+              uint32_t h, uint8_t* rows, bool to_img) {
     const Surf& s = l.lv[level];
-    if (!l.fmt.block) return surf_copy(s, img + l.off[level], x, y, w, h, rows, w * s.cpp, to_img);
+    uint8_t* at = img + l.off[level] + s.size * layer;
+    if (!l.fmt.block) return surf_copy(s, at, x, y, w, h, rows, w * s.cpp, to_img);
     const uint32_t bx = x / 4, by = y / 4, bw = (x + w + 3) / 4 - bx, bh = (y + h + 3) / 4 - by;
-    surf_copy(s, img + l.off[level], bx, by, bw, bh, rows, bw * s.cpp, to_img);
+    surf_copy(s, at, bx, by, bw, bh, rows, bw * s.cpp, to_img);
 }
 
 const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& l, uint32_t gpu, TexState& s) {
+    using T = abi::PipeTexTarget;
     const P::Texture& t = b.tex;
     const P::Sampler& sm = b.samp;
     s = TexState{};
     if (t.base_level >= l.levels) return "texture base level";
     uint32_t last = t.max_level < l.levels - 1 ? t.max_level : l.levels - 1;
     last = last < t.base_level ? t.base_level : last;
-    if (t.first_layer || (t.layers && t.layers != 1)) return "texture views";
+    const bool cube = t.target == T::kCube, arr = t.target == T::k1DArray || t.target == T::k2DArray, vol = t.target == T::k3D;
+    const bool one = t.target == T::k1D || t.target == T::k1DArray;
+    // Views pick their layers of layered storage by the address
+    const uint32_t first = vol ? 0 : t.first_layer, count = vol ? l.layers : P::view_layers(t);
+    if (vol != l.is3d || !count || first > l.layers || count > l.layers - first || count != (cube ? 6 : arr || vol ? count : 1))
+        return "texture view";
+    if ((vol || arr) && id.halti() < 0) return "3D and array textures before HALTI0";
     if (sm.unnormalized) return "unnormalized texture coordinates";
     if (sm.compare != abi::kPipeNone) return "shadow comparison";
-    const uint32_t w = minify(t.width, t.base_level), h = minify(t.height, t.base_level);
+    const uint32_t w = minify(t.width, t.base_level), h = one ? 1 : minify(t.height, t.base_level);
+    const uint32_t d = vol ? minify(t.depth, t.base_level) : arr ? count : 1;
     // Composed swizzle: the format's own, then the texture's; cores before HALTI0 have none (Mesa: R8 needs HALTI0)
     uint32_t swz[4];
     bool identity = true;
@@ -161,16 +174,19 @@ const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& 
         identity &= swz[k] == k;
     }
     if (!identity && id.halti() < 0) return "texture swizzle";
-    uint32_t wu = 0, wv = 0, wr = 0;
-    // The state TE has no border colour (that comes with the texture descriptors of HALTI5)
-    if (!wrap_mode(sm.wrap[0], wu) || (t.target != abi::PipeTexTarget::k1D && !wrap_mode(sm.wrap[1], wv)))
+    // Seamless cube maps clamp on each face; the state TE has no border colour (that comes with the texture
+    // descriptors of HALTI5)
+    const bool seamless = cube && !sm.cube_faces;
+    uint32_t wu = te::kWrapClamp, wv = te::kWrapClamp, wr = te::kWrapClamp;
+    if (!seamless && (!wrap_mode(sm.wrap[0], wu) || (!one && !wrap_mode(sm.wrap[1], wv)) || (vol && !wrap_mode(sm.wrap[2], wr))))
         return "texture wrap mode";
-    wrap_mode(sm.wrap[2], wr);
+    const bool lin = sm.min == abi::PipeFilter::kLinear || sm.mag == abi::PipeFilter::kLinear;
+    if (seamless && lin && !id.has(Feat::kSeamlessCubeMap)) return "seamless cube filtering without SEAMLESS_CUBE_MAP";
     const uint32_t nlod = last - t.base_level + 1;
     const bool mip = sm.mip != abi::PipeMipFilter::kNone && nlod > 1;
     // Without NON_POWER_OF_TWO only clamped, unmipmapped such textures work (Mesa etnaviv_texture_state.c:323-334)
-    if (!id.has(Feat::kNonPowerOfTwo) && (!pot(t.width) || !pot(t.height)) &&
-        (wu != te::kWrapClamp || (t.target != abi::PipeTexTarget::k1D && wv != te::kWrapClamp) || mip))
+    if (!id.has(Feat::kNonPowerOfTwo) && (!pot(t.width) || !pot(t.height) || (vol && !pot(t.depth))) &&
+        (wu != te::kWrapClamp || wv != te::kWrapClamp || wr != te::kWrapClamp || mip))
         return "non-power-of-two texture with repeat or mipmaps";
     const uint32_t min = sm.min == abi::PipeFilter::kLinear ? te::kFilterLinear : te::kFilterNearest;
     const uint32_t mag = sm.mag == abi::PipeFilter::kLinear ? te::kFilterLinear : te::kFilterNearest;
@@ -188,16 +204,23 @@ const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& 
     hi = hi < lo ? lo : hi;
     const float bias = sm.lod_bias < -16.0f ? -16.0f : sm.lod_bias > 15.96875f ? 15.96875f : sm.lod_bias;
     const uint32_t fbias = static_cast<uint32_t>(fixp55(bias)) & 0x3ffu;
-    s.config0 = te::kType2d | wu << 3 | wv << 5 | min << 7 | mipf << 9 | mag << 11 | (l.fmt.ext ? 0u : l.fmt.fmt << 13);
+    const uint32_t type = cube ? te::kTypeCube : vol || arr ? te::kType3d : te::kType2d;
+    s.config0 = type | wu << 3 | wv << 5 | min << 7 | mipf << 9 | mag << 11 | (l.fmt.ext ? 0u : l.fmt.fmt << 13);
     s.size = w | h << 16;
     namespace fm = gpu::fmath;
-    s.log_size = static_cast<uint32_t>(fixp55(fm::log2(static_cast<float>(w)))) |
-                 static_cast<uint32_t>(fixp55(fm::log2(static_cast<float>(h)))) << 10 | (l.fmt.srgb ? 0x80000000u : 0u);
+    auto log55 = [](uint32_t v) { return static_cast<uint32_t>(fixp55(fm::log2(static_cast<float>(v)))); };
+    s.log_size = log55(w) | log55(h) << 10 | (l.fmt.srgb ? 0x80000000u : 0u);
     s.lod = (fbias ? 1u : 0u) | static_cast<uint32_t>(hi) << 1 | static_cast<uint32_t>(lo) << 11 | fbias << 21;
-    s.config3d = 1u | wr << 28;
-    s.config1 = (l.fmt.ext ? l.fmt.fmt : 0u) | swz[0] << 8 | swz[1] << 12 | swz[2] << 16 | swz[3] << 20 | l.halign << 26;
+    s.config3d = d | log55(d) << 16 | wr << 28;
+    s.config1 = (l.fmt.ext ? l.fmt.fmt : 0u) | swz[0] << 8 | swz[1] << 12 | swz[2] << 16 | swz[3] << 20 | l.halign << 26 |
+                (arr ? te::kArray : 0u) | (seamless && id.has(Feat::kSeamlessCubeMap) ? te::kSeamless : 0u);
     s.nlod = nlod;
-    for (uint32_t i = 0; i < nlod; ++i) s.addr[i] = gpu + static_cast<uint32_t>(l.off[t.base_level + i]);
+    for (uint32_t i = 0; i < nlod; ++i) {
+        // LOD addresses 64-byte aligned, as Mesa places its levels (etnaviv_resource.c setup_miptree)
+        const uint64_t at = l.off[t.base_level + i] + l.lv[t.base_level + i].size * first;
+        if (at & 63u) return "texture view of layers that do not start 64-byte aligned";
+        s.addr[i] = gpu + static_cast<uint32_t>(at);
+    }
     return nullptr;
 }
 

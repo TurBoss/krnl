@@ -29,6 +29,7 @@ struct Core3d {
     uint32_t ps_units = 8, vs_units = 4, vs_unit_base = 8; // TE units of the stages
     bool npot = true, dxt = false, tex_halign = false, super_tex = false; // NON_POWER_OF_TWO, DXT, TEXTURE_HALIGN, SUPERTILED_TEXTURE
     bool wide_line = false, line_loop = false; // WIDE_LINE without WIDELINE_TRIANGLE_EMU, LINE_LOOP
+    bool seamless = false;         // SEAMLESS_CUBE_MAP
 };
 namespace m3 {
 // Registers of a TE unit (M state_3d.xml TE_SAMPLER / NTE_SAMPLER)

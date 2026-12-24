@@ -71,6 +71,7 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0,
 
 struct Stats {
     uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0;
+    uint32_t tex_kinds[8] = {};
 };
 
 // Textured scenes: both filter in float, the 8-bit rounding of a result differs by 1 at most. Coordinates are
@@ -474,9 +475,28 @@ bool samples(const Chip& c, F f) {
 
 constexpr uint64_t kTexTarget = 0x60000, kRefTex = 0x80000;
 
+struct TexVtx {
+    float pos[4], coord[4], lod[4];
+};
+
+// IR target of a texture target
+S::TexTarget ir_target(abi::PipeTexTarget t) {
+    using T = abi::PipeTexTarget;
+    switch (t) {
+    case T::k1D: return S::TexTarget::k1D;
+    case T::k3D: return S::TexTarget::k3D;
+    case T::kCube: return S::TexTarget::kCube;
+    case T::k1DArray: return S::TexTarget::k1DArray;
+    case T::k2DArray: return S::TexTarget::k2DArray;
+    default: return S::TexTarget::k2D;
+    }
+}
+
 // One textured scene: a quad whose texture coordinates give a chosen LOD, sampled in the fragment shader (TEX, TXB,
-// TXL, TXP) or the vertex shader, from a texture in the driver's layout or a colour target
+// TXL, TXP) or the vertex shader, from a texture in the driver's layout (1D, 2D, 3D, cube map, 1D or 2D array) or a
+// colour target
 void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
+    using T = abi::PipeTexTarget;
     Rig r(chip);
     check(attach_draw(r.fb, r.d), "attach draw");
     auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
@@ -498,16 +518,26 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
 
     // The texture: a colour target (single level, the target's tiling) or one in the driver's layout
     const bool target = rnd(4) == 0;
+    T tgt = T::k2D;
+    if (!target) {
+        constexpr T kTargets[] = {T::k2D, T::k2D, T::k2D, T::k1D, T::k3D, T::kCube, T::k2DArray, T::k1DArray};
+        tgt = kTargets[rnd(8)];
+    }
+    const bool cube = tgt == T::kCube, vol = tgt == T::k3D, arr = tgt == T::k1DArray || tgt == T::k2DArray;
+    const bool one_d = tgt == T::k1D || tgt == T::k1DArray;
     F tf = kTexFmts[rnd(sizeof(kTexFmts) / sizeof(kTexFmts[0]))];
     if (target) tf = rnd(2) ? F::kB8G8R8A8Unorm : rnd(2) ? F::kR8G8B8A8Unorm : F::kB5G6R5Unorm;
     while (!samples(chip, tf)) tf = kTexFmts[rnd(5)];
     const bool npot = chip.npot && rnd(3) == 0;
     auto dim = [&](uint32_t max_log) { return npot ? 1 + rnd(1u << max_log) : 1u << rnd(max_log + 1); };
     P::Texture t;
-    t.fmt = tf, t.width = dim(target ? 7 : 7), t.height = dim(6);
+    t.fmt = tf, t.target = tgt;
+    const bool small = vol || tgt == T::k2DArray;
+    t.width = dim(small ? 5 : cube ? 6 : 7), t.height = one_d ? 1 : cube ? t.width : dim(small ? 5 : 6);
+    t.depth = vol ? dim(4) : cube ? 6 : arr ? 1 + rnd(tgt == T::k1DArray ? 8 : 6) : 1;
     if (target) t.width = std::max(t.width, 8u), t.height = std::max(t.height, 8u);
     uint32_t full = 1;
-    while ((std::max(t.width, t.height) >> full) != 0) ++full;
+    while ((std::max({t.width, t.height, vol ? t.depth : 1u}) >> full) != 0) ++full;
     t.levels = target ? 1 : rnd(3) == 0 ? 1 : rnd(2) ? full : 1 + rnd(full);
     if (!target && t.levels > 1 && rnd(4) == 0) t.base_level = rnd(t.levels), t.max_level = t.base_level + rnd(t.levels);
     if (chip.halti >= 0 && rnd(3) == 0)
@@ -515,7 +545,7 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     const P::FmtInfo& fi = P::fmt_info(tf);
     const uint32_t bw = fi.compressed ? 4 : 1;
     P::Texture rt = t;
-    rt.mem = {kRefTex, P::linear_size(tf, t.target, t.width, t.height, 1, t.levels)};
+    rt.mem = {kRefTex, P::linear_size(tf, t.target, t.width, t.height, t.depth, t.levels)};
     check(kRefTex + rt.mem.size <= kDisplayBytes, "reference texture fits", static_cast<uint32_t>(rt.mem.size));
     fb::ColorSurf ts;
     if (target) {
@@ -529,26 +559,29 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         uint8_t* cpu = nullptr;
         t.mem = {r.take(bytes, cpu), bytes};
     }
-    // Every level in up to four rectangles split on whole blocks, read back whole; some colour targets are
-    // fast-cleared instead, so that the draw has to resolve their tile status
+    // Every image of every level in up to four rectangles split on whole blocks, read back whole; some colour targets
+    // are fast-cleared instead, so that the draw has to resolve their tile status
     const bool cleared = target && rnd(3) == 0;
     for (uint32_t l = 0; l < t.levels && !cleared; ++l) {
         const uint32_t lw = std::max(t.width >> l, 1u), lh = std::max(t.height >> l, 1u);
+        const uint32_t images = vol ? std::max(t.depth >> l, 1u) : t.depth;
         const uint32_t row = (lw + bw - 1) / bw * fi.bytes, rows = (lh + bw - 1) / bw, cols = (lw + bw - 1) / bw;
-        std::vector<uint8_t> data(size_t{row} * rows), back(data.size());
-        for (uint8_t& x : data) x = static_cast<uint8_t>(rng());
-        std::memcpy(ref.data() + kRefTex + P::linear_offset(rt, l, 0), data.data(), data.size());
-        const uint32_t sx = cols > 1 ? (1 + rnd(cols - 1)) * bw : lw, sy = rows > 1 ? (1 + rnd(rows - 1)) * bw : lh;
-        for (uint32_t part = 0; part < 4; ++part) {
-            const uint32_t x = part & 1 ? sx : 0, y = part & 2 ? sy : 0;
-            const uint32_t w = part & 1 ? lw - std::min(sx, lw) : std::min(sx, lw), h = part & 2 ? lh - std::min(sy, lh) : std::min(sy, lh);
-            if (!w || !h) continue;
-            const uint32_t rw = (w + bw - 1) / bw * fi.bytes, rh = (h + bw - 1) / bw;
-            std::vector<uint8_t> rect(size_t{rw} * rh);
-            for (uint32_t j = 0; j < rh; ++j) std::memcpy(&rect[size_t{j} * rw], &data[size_t{y / bw + j} * row + x / bw * fi.bytes], rw);
-            check(r.fb.pipe_tex_write(&r.fb, t, l, 0, x, y, w, h, rect.data()), "texture write", l);
+        for (uint32_t layer = 0; layer < images; ++layer) {
+            std::vector<uint8_t> data(size_t{row} * rows), back(data.size());
+            for (uint8_t& x : data) x = static_cast<uint8_t>(rng());
+            std::memcpy(ref.data() + kRefTex + P::linear_offset(rt, l, layer), data.data(), data.size());
+            const uint32_t sx = cols > 1 ? (1 + rnd(cols - 1)) * bw : lw, sy = rows > 1 ? (1 + rnd(rows - 1)) * bw : lh;
+            for (uint32_t part = 0; part < 4; ++part) {
+                const uint32_t x = part & 1 ? sx : 0, y = part & 2 ? sy : 0;
+                const uint32_t w = part & 1 ? lw - std::min(sx, lw) : std::min(sx, lw), h = part & 2 ? lh - std::min(sy, lh) : std::min(sy, lh);
+                if (!w || !h) continue;
+                const uint32_t rw = (w + bw - 1) / bw * fi.bytes, rh = (h + bw - 1) / bw;
+                std::vector<uint8_t> rect(size_t{rw} * rh);
+                for (uint32_t j = 0; j < rh; ++j) std::memcpy(&rect[size_t{j} * rw], &data[size_t{y / bw + j} * row + x / bw * fi.bytes], rw);
+                check(r.fb.pipe_tex_write(&r.fb, t, l, layer, x, y, w, h, rect.data()), "texture write", l, layer);
+            }
+            check(r.fb.pipe_tex_read(&r.fb, t, l, layer, 0, 0, lw, lh, back.data()) && back == data, "texture read back", l, layer);
         }
-        check(r.fb.pipe_tex_read(&r.fb, t, l, 0, 0, 0, lw, lh, back.data()) && back == data, "texture read back", l);
     }
     if (cleared) {
         P::State ts_st;
@@ -565,12 +598,22 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), rts, tcl), "reference texture clear");
     }
 
-    // Sampler: wraps the state TE has, filters, LOD range and bias on the 1/32 grid away from the level switches
+    // Views: a range of the layers of an array, or one layer of a 2D array as a 2D texture
+    T vtgt = tgt;
+    if (arr && t.depth > 1 && rnd(3) == 0) {
+        t.first_layer = rnd(t.depth), t.layers = 1 + rnd(t.depth - t.first_layer);
+        if (tgt == T::k2DArray && rnd(2)) vtgt = T::k2D, t.layers = 1;
+        t.target = vtgt, rt.first_layer = t.first_layer, rt.layers = t.layers, rt.target = vtgt;
+    }
+
+    // Sampler: wraps the state TE has, filters, LOD range and bias on the 1/32 grid away from the level switches;
+    // cube maps seamless or face by face
     P::Sampler sm;
-    const bool pot = !(t.width & (t.width - 1)) && !(t.height & (t.height - 1));
+    const bool pot = !(t.width & (t.width - 1)) && !(t.height & (t.height - 1)) && (!vol || !(t.depth & (t.depth - 1)));
     for (abi::PipeWrap& w : sm.wrap) w = static_cast<abi::PipeWrap>(chip.npot || pot ? rnd(3) : 2);
     sm.min = static_cast<abi::PipeFilter>(rnd(2)), sm.mag = static_cast<abi::PipeFilter>(rnd(2));
     sm.mip = chip.npot || pot ? static_cast<abi::PipeMipFilter>(rnd(3)) : abi::PipeMipFilter::kNone;
+    sm.cube_faces = cube && rnd(2);
     auto grid = [&](int lo, int hi) {
         int v;
         do v = lo + static_cast<int>(rnd(static_cast<uint32_t>(hi - lo + 1))); while (v % 16 == 0 && v != 0);
@@ -580,66 +623,98 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     if (rnd(3) == 0) sm.min_lod = grid(-32, 96);
     if (rnd(3) == 0) sm.max_lod = std::max(sm.min_lod, grid(-16, 160));
 
-    // Shaders: VS position and texture coordinate; the FS samples (or outputs what the VS sampled)
+    // Shaders: VS position, texture coordinate and LOD; the FS samples (or outputs what the VS sampled)
     const uint32_t vs_units = chip.halti >= 1 ? 16 : chip.model == 0x400 ? 0 : 4;
     const bool vs_tex = vs_units && rnd(5) == 0;
-    const S::Op op = vs_tex ? (rnd(2) ? S::Op::kTex : S::Op::kTxl) : static_cast<S::Op>(static_cast<uint32_t>(S::Op::kTex) + rnd(4));
+    const uint32_t fs_ops = vtgt == T::k1DArray || vtgt == T::k2DArray ? 3 : 4; // no TXP on arrays
+    S::Op op = vs_tex ? (rnd(2) ? S::Op::kTex : S::Op::kTxl) : static_cast<S::Op>(static_cast<uint32_t>(S::Op::kTex) + rnd(fs_ops));
     const uint8_t unit = static_cast<uint8_t>(rnd(vs_tex ? vs_units : chip.halti >= 1 ? 16 : 8));
-    const bool one_d = !target && t.height == 1 && rnd(2);
     S::Module vs, fs;
     vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment;
-    const S::TexTarget tt = one_d ? S::TexTarget::k1D : S::TexTarget::k2D;
-    if (one_d) t.target = rt.target = abi::PipeTexTarget::k1D;
-    const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1);
+    const S::TexTarget tt = ir_target(vtgt);
+    const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1), a2 = vs.input(S::Sem::kGeneric, 2);
     vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kPosition)), S::isrc(a0));
-    const uint32_t o0 = vs.output(S::Sem::kGeneric, 0);
+    const uint32_t o0 = vs.output(S::Sem::kGeneric, 0), o1 = vs.output(S::Sem::kGeneric, 1);
     const uint32_t c = fs.input(S::Sem::kGeneric, 0), o = fs.output(S::Sem::kColor, 0);
-    auto sample = [&](S::Module& m, uint32_t dst, uint32_t in) {
+    auto sample = [&](S::Module& m, uint32_t dst, uint32_t in, uint32_t lod) {
         m.sampler(unit, tt);
-        S::Inst& i = m.emit(op, S::odst(dst), S::isrc(in), S::isrc(in, S::swz(2, 2, 2, 2)));
+        S::Inst& i = m.emit(op, S::odst(dst), S::isrc(in), S::isrc(lod, S::swz(0, 0, 0, 0)));
         i.unit = unit, i.target = tt;
     };
     if (vs_tex) {
-        sample(vs, o0, a1);
+        sample(vs, o0, a1, a2);
         fs.emit(S::Op::kMov, S::odst(o), S::isrc(c));
     } else {
         vs.emit(S::Op::kMov, S::odst(o0), S::isrc(a1));
-        sample(fs, o, c);
+        vs.emit(S::Op::kMov, S::odst(o1), S::isrc(a2));
+        sample(fs, o, c, fs.input(S::Sem::kGeneric, 1));
     }
     P::Shader* dvs = r.fb.pipe_shader_create(&r.fb, vs);
     P::Shader* dfs = r.fb.pipe_shader_create(&r.fb, fs);
+    ++stats.scenes, ++stats.textured;
+    // 3D and array textures need HALTI0: the compiler declines them before
+    const bool varr = vtgt == T::k1DArray || vtgt == T::k2DArray;
+    if ((vol || varr) && chip.halti < 0) {
+        check(!(vs_tex ? dvs : dfs), "3D and array textures declined before HALTI0");
+        ++stats.declined;
+        if (dvs) r.fb.pipe_shader_destroy(&r.fb, dvs);
+        if (dfs) r.fb.pipe_shader_destroy(&r.fb, dfs);
+        r.errors(chip.name);
+        return;
+    }
     check(dvs && dfs, "textured shaders compile", static_cast<uint32_t>(op));
     st.vs = dvs, st.fs = dfs, st.vs_ir = &vs, st.fs_ir = &fs;
     const uint32_t stage = vs_tex ? 0 : P::kStageFs;
     st.tex[stage][unit] = {t, sm};
 
     // A quad over a random rectangle: texels per pixel 2^lx and 2^ly, the LOD (fractions away from the level
-    // switches at 0 and .5) minus the bias; TXB / TXL add or set the LOD from .z, TXP divides by .w
+    // switches at 0 and .5) minus the bias; TXB / TXL add or set the LOD, TXP divides by .w. 3D textures change r
+    // along the minor axis, below the LOD; cube maps map face coordinates of a face to directions (they may reach
+    // the neighbours); array layers change by 1/8 a pixel, centres 3/32 off the rounding points
     const float lod = static_cast<float>(static_cast<int>(rnd(8)) - 3) + (rnd(2) ? 0.15f : 0.65f) + 0.2f * frand();
     const float extra = op == S::Op::kTxb || op == S::Op::kTxl ? grid(-48, 48) : 0.0f;
     const float base = op == S::Op::kTxl ? 0.0f : lod - sm.lod_bias - extra;
     const uint32_t bl = std::min(t.base_level, t.levels - 1);
     const float bw0 = static_cast<float>(std::max(t.width >> bl, 1u)), bh0 = static_cast<float>(std::max(t.height >> bl, 1u));
+    const float bd0 = static_cast<float>(std::max(t.depth >> bl, 1u));
     const bool xmajor = one_d || rnd(2);
     const float ds = std::exp2(xmajor ? base : base - 1.0f - frand()) / bw0, dt = std::exp2(xmajor ? base - 1.0f - frand() : base) / bh0;
+    const float drr = vol ? std::exp2(base - 1.0f - frand()) / bd0 : 0.0f;
     const float x0 = static_cast<float>(rnd(kW / 2)), y0 = static_cast<float>(rnd(kH / 2));
     // Inside the viewport: vertices the PA makes by clipping leave the 1/16 grid and tilt the coordinate planes
     const float x1 = std::min(x0 + 16 + static_cast<float>(rnd(kW / 2)), static_cast<float>(kW));
     const float y1 = std::min(y0 + 16 + static_cast<float>(rnd(kH / 2)), static_cast<float>(kH));
-    const float s0 = frand() * 4.0f - 2.0f, t0 = frand() * 4.0f - 2.0f, q = op == S::Op::kTxp ? 0.5f + 2.0f * frand() : 1.0f;
+    const float s0 = cube ? frand() * 1.6f - 0.3f : frand() * 4.0f - 2.0f, t0 = cube ? frand() * 1.6f - 0.3f : frand() * 4.0f - 2.0f;
+    const float r0 = frand() * 4.0f - 2.0f, q = op == S::Op::kTxp ? 0.5f + 2.0f * frand() : 1.0f;
+    const uint32_t face = rnd(6);
+    const float ma = 0.5f + 1.5f * frand();
+    const float l0 = static_cast<float>(static_cast<int>(rnd(P::view_layers(t) + 2)) - 1) + 1.0f / 32.0f;
+    const float dl = arr ? static_cast<float>(static_cast<int>(rnd(3)) - 1) / 8.0f : 0.0f;
     const float zl = op == S::Op::kTxl ? lod - sm.lod_bias : extra;
-    Vtx quad[4];
+    TexVtx quad[4];
     const float px[4] = {x0, x1, x0, x1}, py[4] = {y0, y0, y1, y1};
     for (uint32_t i = 0; i < 4; ++i) {
         quad[i].pos[0] = px[i] / kW * 2.0f - 1.0f, quad[i].pos[1] = py[i] / kH * 2.0f - 1.0f;
         quad[i].pos[2] = 0.0f, quad[i].pos[3] = 1.0f;
         const float ss = s0 + ds * (px[i] - x0), tc = one_d ? 0.0f : t0 + dt * (py[i] - y0);
-        quad[i].col[0] = ss * q, quad[i].col[1] = tc * q, quad[i].col[2] = zl, quad[i].col[3] = q;
+        const float rr = r0 + drr * (xmajor ? py[i] - y0 : px[i] - x0);
+        float cc[3] = {ss, tc, rr};
+        if (cube) {
+            const float a = (2.0f * ss - 1.0f) * ma, b = (2.0f * tc - 1.0f) * ma;
+            const float dirs[6][3] = {{ma, -b, -a}, {-ma, -b, a}, {a, ma, b}, {a, -ma, -b}, {a, -b, ma}, {-a, -b, -ma}};
+            for (uint32_t k = 0; k < 3; ++k) cc[k] = dirs[face][k];
+        }
+        if (tgt == T::k1DArray) cc[1] = l0 + dl * (py[i] - y0);
+        if (vtgt == T::k2DArray) cc[2] = l0 + dl * (px[i] - x0);
+        for (uint32_t k = 0; k < 3; ++k) quad[i].coord[k] = cc[k] * q;
+        quad[i].coord[3] = q;
+        quad[i].lod[0] = zl, quad[i].lod[1] = quad[i].lod[2] = 0.0f, quad[i].lod[3] = 1.0f;
     }
     std::memcpy(r.display.data() + kVb, quad, sizeof(quad));
     std::memcpy(ref.data() + kVb, quad, sizeof(quad));
-    st.vb[0].mem = {kVb, sizeof(quad)}, st.vb[0].stride = sizeof(Vtx);
-    st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.attrib[1] = {1, 0, F::kR32G32B32A32Float, 16}, st.nattrib = 2;
+    st.vb[0].mem = {kVb, sizeof(quad)}, st.vb[0].stride = sizeof(TexVtx);
+    st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.attrib[1] = {1, 0, F::kR32G32B32A32Float, 16};
+    st.attrib[2] = {2, 0, F::kR32G32B32A32Float, 32}, st.nattrib = 3;
     P::Draw dr;
     dr.prim = abi::PipePrim::kTriangleStrip, dr.count = 4;
 
@@ -654,24 +729,37 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     for (float& x : cl.color) x = static_cast<float>(rnd(256)) / 255.0f;
     check(r.fb.pipe_clear(&r.fb, st, cl), "driver clear");
     check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), rs, cl), "reference clear");
-    ++stats.scenes, ++stats.textured;
 
     // What the TE cannot read is declined: split colour targets, rows of 16 without TEXTURE_HALIGN, supertiles
-    // without SUPERTILED_TEXTURE; and the border colour it does not have
+    // without SUPERTILED_TEXTURE, seamless cube filtering without SEAMLESS_CUBE_MAP; and the border colour it does not have
     bool can = true;
     if (target) {
         const uint32_t tl = ts.tiling & 0xffu;
         can = !(tl & 4u) && ((tl & 2u) ? chip.super_tex : (t.width + 15) / 16 * 16 == (t.width + 3) / 4 * 4 || chip.tex_halign);
     }
+    if (cube && !sm.cube_faces && (sm.min == abi::PipeFilter::kLinear || sm.mag == abi::PipeFilter::kLinear) && !chip.seamless)
+        can = false;
+    // Views of layers whose images do not start 64-byte aligned in some level
+    const bool sup = chip.super && chip.super_tex && !fi.compressed && t.width >= 64 && t.height >= 64;
+    for (uint32_t l = t.base_level; t.first_layer && l < t.levels && l <= std::max(t.max_level, t.base_level); ++l) {
+        const uint32_t lw = std::max(t.width >> l, 1u), lh = std::max(t.height >> l, 1u), a = sup ? 64 : 4;
+        const uint64_t image = fi.compressed ? uint64_t{(lw + 3) / 4} * ((lh + 3) / 4) * fi.bytes
+                                             : uint64_t{(lw + a - 1) / a * a} * ((lh + a - 1) / a * a) * fi.bytes;
+        can &= image * t.first_layer % 64 == 0;
+    }
     P::State bst = st;
-    const bool border = rnd(12) == 0;
-    if (border) bst.tex[stage][unit].samp.wrap[one_d ? 0 : rnd(2)] = rnd(2) ? abi::PipeWrap::kClampToBorder : abi::PipeWrap::kMirrorClampToEdge;
+    const bool border = rnd(12) == 0 && !(cube && !sm.cube_faces);
+    if (border) {
+        const uint32_t axes = one_d ? 1 : vol ? 3 : 2;
+        bst.tex[stage][unit].samp.wrap[rnd(axes)] = rnd(2) ? abi::PipeWrap::kClampToBorder : abi::PipeWrap::kMirrorClampToEdge;
+    }
     r.fb.pipe_reason = nullptr;
     if (!can || border) {
-        const bool declined = !r.fb.pipe_draw_supported(&r.fb, bst, dr) && r.fb.pipe_reason;
+        const bool declined = !r.fb.pipe_draw_supported(&r.fb, can ? bst : st, dr) && r.fb.pipe_reason;
         check(declined, "texture the TE cannot sample declined");
         if (!declined)
-            std::printf("  %s: target %u tiling 0x%x width %u border %u 1d %u\n", chip.name, target, ts.tiling, t.width, border, one_d);
+            std::printf("  %s: target %u tiling 0x%x width %u border %u target %u\n", chip.name, target, ts.tiling, t.width, border,
+                        static_cast<uint32_t>(tgt));
         ++stats.declined;
     } else if (!r.fb.pipe_draw_supported(&r.fb, st, dr)) {
         check(false, "textured draw declined");
@@ -682,6 +770,7 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         r.fb.hw_wait_idle(&r.fb);
         check(r.g.texels != 0, "the model sampled the texture");
         ++stats.tex_drawn;
+        stats.tex_kinds[static_cast<uint32_t>(tgt)]++;
     }
 
     std::vector<uint8_t> got(size_t{kW} * kH * 4);
@@ -702,13 +791,14 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         uint32_t a = 0, e = 0;
         std::memcpy(&a, &got[first * 4], 4), std::memcpy(&e, &ref[kRefColor + first * 4], 4);
         std::printf("  %s textured scene %u: %u pixels differ, first (%u, %u) 0x%08x want 0x%08x\n"
-                    "    fmt %u %ux%u levels %u base %u max %u swz %u%u%u%u target %u op %u vs %u unit %u 1d %u\n"
-                    "    wrap %u/%u min %u mag %u mip %u bias %g lod [%g, %g] lod %g extra %g q %g ds %g dt %g\n",
+                    "    fmt %u %ux%ux%u target %u levels %u base %u max %u swz %u%u%u%u colour target %u op %u vs %u unit %u\n"
+                    "    wrap %u/%u/%u min %u mag %u mip %u faces %u bias %g lod [%g, %g] lod %g extra %g q %g ds %g dt %g\n",
                     chip.name, stats.scenes, bad, first % kW, first / kW, a, e, static_cast<uint32_t>(tf), t.width, t.height,
-                    t.levels, t.base_level, t.max_level, t.swizzle[0], t.swizzle[1], t.swizzle[2], t.swizzle[3], target,
-                    static_cast<uint32_t>(op), vs_tex, unit, one_d, static_cast<uint32_t>(sm.wrap[0]),
-                    static_cast<uint32_t>(sm.wrap[1]), static_cast<uint32_t>(sm.min), static_cast<uint32_t>(sm.mag),
-                    static_cast<uint32_t>(sm.mip), sm.lod_bias, sm.min_lod, sm.max_lod, lod, extra, q, ds, dt);
+                    t.depth, static_cast<uint32_t>(tgt), t.levels, t.base_level, t.max_level, t.swizzle[0], t.swizzle[1],
+                    t.swizzle[2], t.swizzle[3], target, static_cast<uint32_t>(op), vs_tex, unit,
+                    static_cast<uint32_t>(sm.wrap[0]), static_cast<uint32_t>(sm.wrap[1]), static_cast<uint32_t>(sm.wrap[2]),
+                    static_cast<uint32_t>(sm.min), static_cast<uint32_t>(sm.mag), static_cast<uint32_t>(sm.mip), sm.cube_faces,
+                    sm.lod_bias, sm.min_lod, sm.max_lod, lod, extra, q, ds, dt);
     }
     r.fb.pipe_shader_destroy(&r.fb, dvs), r.fb.pipe_shader_destroy(&r.fb, dfs);
     r.errors(chip.name);
@@ -820,17 +910,17 @@ int main(int argc, char** argv) {
     const Chip chips[] = {
         {"GC2000", 0x2000, 0x5108, 2, true, true, false, 0, 512, 8, true, true, true, false},
         {"GC880", 0x880, 0x5106, 1, false, true, false, -1, 256, 1, true, false, false, false},
-        // Wide lines and line loops: model configurations of GC3000 and HALTI2, not features known of the parts
-        {"GC3000", 0x3000, 0x5450, 2, true, true, true, 1, 512, 16, true, true, true, true, true, true},
+        // Wide lines, line loops and seamless cube maps: model configurations of GC3000 and HALTI2, not features known of the parts
+        {"GC3000", 0x3000, 0x5450, 2, true, true, true, 1, 512, 16, true, true, true, true, true, true, false, true},
         {"GC600", 0x600, 0x4653, 1, false, false, false, -1, 256, 1, false, false, false, false},
         // A HALTI2 configuration of the model (integers, the 0x14600 streams), not a part of known features
-        {"HALTI2", 0x3000, 0x5450, 2, true, true, true, 2, 512, 16, true, true, true, true, true, false, true},
+        {"HALTI2", 0x3000, 0x5450, 2, true, true, true, 2, 512, 16, true, true, true, true, true, false, true, true},
     };
     std::mt19937 rng(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 11);
     Stats st;
     for (uint32_t i = 0; i < n; ++i)
         for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st);
-    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points, %u of lines), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
-                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.lines, st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points, %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

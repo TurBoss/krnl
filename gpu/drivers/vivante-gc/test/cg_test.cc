@@ -746,15 +746,19 @@ void texture_cases() {
             }
         }
     }
-    // What the state TE cannot do is declined: cube maps, integer textures, texel offsets
-    sh::Module m;
-    m.stage = sh::Stage::kFragment;
-    const uint32_t in = m.input(sh::Sem::kTexCoord, 0), out = m.output(sh::Sem::kColor, 0);
-    m.sampler(0, sh::TexTarget::kCube);
-    sh::Inst& t = m.emit(sh::Op::kTex, sh::odst(out), sh::isrc(in));
-    t.unit = 0, t.target = sh::TexTarget::kCube;
-    Shader s;
-    check(fb::viv::cg_compile(cores()[1].lim, m, s) != nullptr, "cube maps declined");
+    // What the state TE cannot do is declined: cube map arrays, 3D and array textures before HALTI0
+    for (const sh::TexTarget tt : {sh::TexTarget::kCubeArray, sh::TexTarget::k2DArray, sh::TexTarget::k3D}) {
+        sh::Module a;
+        a.stage = sh::Stage::kFragment;
+        const uint32_t ai = a.input(sh::Sem::kTexCoord, 0), ao = a.output(sh::Sem::kColor, 0);
+        a.sampler(0, tt);
+        sh::Inst& at = a.emit(sh::Op::kTex, sh::odst(ao), sh::isrc(ai));
+        at.unit = 0, at.target = tt;
+        Shader as;
+        const bool arr = tt == sh::TexTarget::kCubeArray;
+        check(fb::viv::cg_compile(cores()[0].lim, a, as) != nullptr, "cube map arrays, 3D and arrays declined before HALTI0");
+        check((fb::viv::cg_compile(cores()[1].lim, a, as) != nullptr) == arr, "3D and arrays from HALTI0, no cube map arrays");
+    }
     // The vertex id: an F2I of the float the FE fetched, from HALTI2 where the cores have integers
     for (const Core& core : cores()) {
         sh::Module v;

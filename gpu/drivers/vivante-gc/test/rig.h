@@ -110,6 +110,7 @@ struct Chip {
     uint32_t instructions = 256, streams = 1;
     bool npot = true, dxt = false, tex_halign = false, super_tex = false;
     bool wide_line = false, line_loop = false, wideline_emu = false;
+    bool seamless = false;
 };
 
 constexpr uint64_t kDisplayBytes = 1u << 20;
@@ -139,6 +140,7 @@ struct Rig {
         if (c.wide_line) d.id.feat[2] |= 1u << 29;
         if (c.line_loop) d.id.feat[3] |= 1u << 0;
         if (c.wideline_emu) d.id.feat[11] |= 1u << 31;
+        if (c.seamless) d.id.feat[3] |= 1u << 2;
         if (c.halti >= 0) d.id.feat[2] |= 1u << 23;
         if (c.halti >= 1) d.id.feat[3] |= 1u << 11;
         if (c.halti >= 2) d.id.feat[5] |= 1u << 16;
@@ -149,6 +151,7 @@ struct Rig {
         g.core.pipe_addr = c.pipes > 1;
         g.core.npot = c.npot, g.core.dxt = c.dxt, g.core.tex_halign = c.tex_halign, g.core.super_tex = c.super_tex;
         g.core.wide_line = c.wide_line && !c.wideline_emu, g.core.line_loop = c.line_loop;
+        g.core.seamless = c.seamless;
         g.core.ps_units = c.halti >= 1 ? 16 : 8, g.core.vs_units = c.halti >= 1 ? 16 : 4;
         g.core.vs_unit_base = c.halti >= 1 ? 16 : 8;
         g.core.sh.halti = c.halti, g.core.sh.sign_floor_ceil = g.core.sh.sqrt_trig = true;

@@ -17,7 +17,7 @@ enum class Feat : uint16_t {
     kSignFloorCeil = 1 << 5 | 16, kSqrtTrig = 1 << 5 | 20, kMoreMinorFeatures = 1 << 5 | 21, kMc20 = 1 << 5 | 22,
     kHz = 1 << 5 | 27,
     kAutoDisable = 2 << 5 | 7, kDisablePeGating = 2 << 5 | 9, kHalfFloat = 2 << 5 | 11, kTextureHalign = 2 << 5 | 20, kWideLine = 2 << 5 | 29,
-    kNonPowerOfTwo = 2 << 5 | 21,
+    kNonPowerOfTwo = 2 << 5 | 21, kSeamlessCubeMap = 3 << 5 | 2,
     kLinearTexture = 2 << 5 | 22, kHalti0 = 2 << 5 | 23, kMmuVersion = 2 << 5 | 28,
     kLineLoop = 3 << 5 | 0, kSupertiledTexture = 3 << 5 | 3, kLinearPe = 3 << 5 | 4, kHalti1 = 3 << 5 | 11, kDynamicFrequencyScaling = 3 << 5 | 14,
     kInstructionCache = 4 << 5 | 3, kUnifiedSamplers = 4 << 5 | 11, kFastTranscendentals = 4 << 5 | 14,

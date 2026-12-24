@@ -74,8 +74,10 @@ resolves the cleared tiles in place (an RS copy of the surface onto itself throu
   declined.
 - CPU views (color_cpu_begin/end, color_read, pipe_tex_read/write of depth BOs) wait for the BO, then tile and untile
   on the CPU. Depth converts between the ABI's kZ24UnormS8Uint (depth in bits 0-23) and the PE's D24S8 (bits 8-31).
-- Textures (pipe_tex_size, pipe_tex_write/read): 1D and 2D textures of the formats the TE samples are placed by the
-  driver. Levels are 4×4 tiles, or 64×64 supertiles where the core has SUPER_TILED and SUPERTILED_TEXTURE and the
+- Textures (pipe_tex_size, pipe_tex_write/read): 1D, 2D, 3D, cube map and array textures of the formats the TE samples
+  are placed by the driver. The images of a level (cube faces in GL order, array layers, 3D slices, which minify) follow
+  each other, each padded like the level; the layout depends on the storage only, so views of other targets find the
+  same images. Levels are 4×4 tiles, or 64×64 supertiles where the core has SUPER_TILED and SUPERTILED_TEXTURE and the
   texture fills one; compressed formats are rows of 4×4 blocks. Each level starts 64-byte aligned (Mesa
   etnaviv_resource.c). Uploads and read-backs tile on the CPU after the GPU work on the BO; other textures stay linear
   and are not sampled. Depth textures keep the depth layout (driver_zs).
@@ -99,7 +101,10 @@ same plan. A draw:
   the draw (at most 2^24); the shader converts it with F2I. A shader without fetched inputs gets a dummy element;
 - flushes colour and depth caches and stalls RA→PE ahead of each draw, as resolves of the same batch may precede it;
   draws that sample also flush both texture caches, after an FE→PE stall (Mesa etnaviv_emit.c does so before HALTI5);
-- samplers: the state TE (12 units before HALTI1 at 0x2000, 32 from HALTI1 at 0x10000; fragment units from 0, vertex
+- samplers: TE type 2D (1D textures are 2D ones of one row), 3D, or cube map (5) with SEAMLESS_CUBE_MAP where the
+  core has it and the sampler does not keep faces apart (then the wraps are clamp to edge); arrays are the 3D type with
+  CONFIG1 TEXTURE_ARRAY, the layer in r and the layer count as the depth (1D arrays: 2D arrays of one row). Views add
+  the offset of their first layer to the LOD addresses; they have to stay 64-byte aligned. The state TE (12 units before HALTI1 at 0x2000, 32 from HALTI1 at 0x10000; fragment units from 0, vertex
   units from 8, or 16 from HALTI1). SIZE and LOG_SIZE are those of the base level, the LOD addresses start there, and
   the LOD range is clamped to the levels in 5.5 fixed point. Without mipmaps the range is 0 or 1/32, so that the sign
   of the LOD still picks the minification or magnification filter. The texture swizzle (HALTI0) is composed with the
@@ -130,11 +135,12 @@ polygons, polygon modes, instancing, queries, stream output and stores, multisam
 depth clamp, polygon stipple, rasterizer discard, polygon offset clamp, clip distances, depth bounds,
 dual source blending, separate stencil targets, FragCoord from the bottom, 32-bit indices without the feature, primitive
 restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
-Textures: cube maps, 3D and array textures, views, linear textures, split (two-pipe) colour targets, shadow
+Textures: 3D and array textures before HALTI0 (Mesa etnaviv_screen.c:423-428), cube map arrays, seamless cube map
+filtering without SEAMLESS_CUBE_MAP, views whose layers do not start 64-byte aligned, linear textures, split (two-pipe) colour targets, shadow
 comparison, unnormalized coordinates, CLAMP_TO_BORDER, GL_CLAMP and mirror-clamp (the state TE has no border colour),
 and without NON_POWER_OF_TWO other wraps than clamp to edge or mipmaps on such textures. The caps report 8 fragment and
-4 vertex units (none on GC400), or 16 and 16 from HALTI1, no cube or 3D textures, and the TE formats as texture and
-filter formats.
+4 vertex units (none on GC400), or 16 and 16 from HALTI1, cube maps, 3D and array textures from HALTI0, and the TE
+formats as texture and filter formats.
 
 ## Shader compiler
 
@@ -158,9 +164,10 @@ Per generation (`shader_limits()` from the feature bits):
 - Division is rcp·mul, pow is exp2(b·log2 a), round half to even from floor and frc.
 
 Textures: TEX becomes TEXLD; TXB and TXL become TEXLDB and TEXLDL with the bias or LOD in .w of the coordinate
-(Mesa etnaviv_nir_lower_texture.c); TXP divides by an RCP and MUL first; 1D textures sample row 0.5 of a 2D one.
+(Mesa etnaviv_nir_lower_texture.c); TXP divides by an RCP and MUL first; 1D textures sample row 0.5 of a 2D one;
+3D textures and cube maps take (s, t, r), array layers go to .z (3D and array targets need HALTI0).
 Vertex shaders have no derivatives: TEX becomes TEXLDL with LOD 0, TEX_ID is the unit plus the vertex base.
-Declined: TXD, TXF, TXS, gather, LOD queries, texel offsets, integer, shadow, cube, 3D and array targets.
+Declined: TXD, TXF, TXS, gather, LOD queries, texel offsets, integer, shadow and cube map array targets.
 
 The vertex id input (HALTI2 and later) holds the float the FE fetched; the prologue converts it with F2I.
 The front face comes from internal register 0, 1.0 on the PA's CW faces (Mesa etnaviv_compiler_nir.c,
@@ -206,8 +213,12 @@ depth formats (none, D16, D24S8). Scenes without vertex buffers place vertices o
 (indexed with a base vertex, or from a first vertex) or have no input at all. Some scenes clear a second time
 inside a scissor with the write masks, which the driver draws as a quad where the RS cannot. Textured scenes draw a quad whose texture coordinates give a chosen LOD (away from
 the level switches at 0 and ½), sampled with TEX, TXB, TXL or TXP in the fragment shader or TEX/TXL in the vertex
-shader, from a texture in the driver's layout (every format the chip samples, power-of-two or not, partial mip chains,
-base and max level, swizzles) or from a colour target BO. Samplers vary wraps, filters, mip filters, bias and LOD range.
+shader, from a texture in the driver's layout (1D, 2D, 3D, cube map, 1D and 2D array, views of a range of layers or
+of one layer as a 2D texture; every format the chip samples, power-of-two or not, partial mip chains, base and max
+level, swizzles) or from a colour target BO. 3D textures change r along the minor axis below the LOD, cube maps map
+the face coordinates of a random face to directions that may reach the neighbouring faces, array layers change by
+1/8 a pixel with centres 3/32 off the rounding points. Samplers vary wraps, filters, mip filters, bias, LOD range and
+seamless or separate cube faces.
 They check the format caps, the uploads read back and the declines of what the TE cannot sample; their colour matches
 within 1 everywhere (both filter in float), so no pixel may differ. Some get a second pass of the same vertices that meets the first in depth ties, and
 some ask for something the driver has to decline. Vertices lie on the 1/16 pixel grid and w is a power of two, so
@@ -251,13 +262,15 @@ PA and PE states) keep their old value. A draw goes through:
   Formats of TEXTURE_FORMAT and TEXTURE_FORMAT_EXT (8888, 565, 4444, 1555, L8, A8, I8, A8L8, G8R8, A2B10G10R10,
   the snorm formats, DXT1/3/5, ETC2 and EAC), sRGB, CONFIG1 swizzles, HALIGN four, sixteen and supertiled, wrap
   repeat, mirror and clamp to edge, nearest and linear filters, mipmaps none, nearest and linear, LOD from the coarse
-  derivatives of the quad, bias and range of LOD_CONFIG, TEXLDB and TEXLDL. Errors: TEXLD in a vertex shader, sampling a
+  derivatives of the quad, bias and range of LOD_CONFIG, TEXLDB and TEXLDL. Types 2D, 3D (3D_CONFIG depth and r wrap,
+  trilinear filtering) and cube map (face by the major axis, GL 4.6 table 8.19; SEAMLESS_CUBE_MAP), arrays as the 3D
+  type with TEXTURE_ARRAY (r rounded to a layer). Errors: TEXLD in a vertex shader, sampling a
   unit that is off or without a texture cache flush since the last draw, LOG_SIZE that does not match SIZE, features
   the core lacks.
 
 Not modelled (the model reports an error): fill modes other than solid, W depth, dithering,
-vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced draws; texture types other than
-2D, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer filtering, ASTC, texture arrays and TS.
+vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced draws; the 1D texture type, arrays of
+the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer filtering, ASTC and TS.
 
 ## Unverified on hardware
 
@@ -299,7 +312,14 @@ vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced 
   - the vertex id comes from a stream of the vertex indices as floats, which the FE fetches at index + base vertex
     like an attribute (the FE_HALTI5_ID_CONFIG vertex id needs HALTI5);
   - textures: the per-level layout (each level padded to its own HALIGN), the 64-byte level alignment, the meaning of
-    HALIGN sixteen and of LOG_SIZE, sampling colour targets in place, enabling the LOD bias without mipmaps.
+    HALIGN sixteen and of LOG_SIZE, sampling colour targets in place, enabling the LOD bias without mipmaps;
+  - layered textures: the images of a level one image size (padded width × height padded to 4 or 64 × bytes) apart,
+    which the TE has to work out by itself; LOD addresses needing 64-byte alignment (views); cube faces in GL order
+    and selected by GL's major axis table; the 3D depth minified per level; 2D arrays as the 3D type with
+    TEXTURE_ARRAY and r a layer index rounded as GL does (Mesa etnaviv_texture_state.c); 1D arrays as 2D arrays of one
+    row (Mesa uses the 2D type with the layers as the height instead); the LOD of cube maps from the face
+    coordinates' derivatives (quotient rule) on each lane's face; seamless filtering takes a texel beyond the face from
+    the face the direction through its centre selects, corners too (Vulkan's rule; GL leaves corners open).
 - Not implemented:
   - the BLT engine (GC7000 copies and clears; these cores have no RS and are not attached yet);
   - the PPU flop reset of some cores;

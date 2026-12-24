@@ -316,6 +316,18 @@ bool plan_varyings(FbDev* self, const P::State& st, const S::Module& vs_ir, cons
     return true;
 }
 
+abi::PipeTexTarget tex_target(S::TexTarget t) {
+    using T = abi::PipeTexTarget;
+    switch (t) {
+    case S::TexTarget::k1D: return T::k1D;
+    case S::TexTarget::k3D: return T::k3D;
+    case S::TexTarget::kCube: return T::kCube;
+    case S::TexTarget::k1DArray: return T::k1DArray;
+    case S::TexTarget::k2DArray: return T::k2DArray;
+    default: return T::k2D;
+    }
+}
+
 // Samplers of both stages: textures in the driver's layout, or colour targets in a layout the TE reads
 bool plan_textures(FbDev* self, const Device& d, const P::State& st, Plan& p) {
     p.ntex = 0;
@@ -330,15 +342,14 @@ bool plan_textures(FbDev* self, const Device& d, const P::State& st, Plan& p) {
             if (smp.unit >= P::kMaxUnits || p.ntex >= te::kNUnits) return decline(self, "texture unit", smp.unit);
             const P::TexBinding& b = st.tex[stage][smp.unit];
             if (!b.bound()) return decline(self, "texture unit without a texture", smp.unit);
-            const abi::PipeTexTarget want = smp.target == S::TexTarget::k1D ? abi::PipeTexTarget::k1D : abi::PipeTexTarget::k2D;
-            if (b.tex.target != want) return decline(self, "texture target", static_cast<uint32_t>(b.tex.target));
+            if (b.tex.target != tex_target(smp.target)) return decline(self, "texture target", static_cast<uint32_t>(b.tex.target));
             TexUse& u = p.tex[p.ntex];
             u = TexUse{};
             TexLayout l;
             if (b.tex.driver_layout) {
                 if (!tex_layout(d.id, b.tex, l) || b.tex.mem.size < l.size) return decline(self, "texture layout");
                 u.bytes = l.size;
-            } else if ((b.tex.tiling & ~0xffu) == kTilingTag && b.tex.levels == 1) {
+            } else if ((b.tex.tiling & ~0xffu) == kTilingTag && b.tex.levels == 1 && b.tex.target == abi::PipeTexTarget::k2D) {
                 P::Surface s;
                 s.mem = b.tex.mem, s.fmt = b.tex.fmt, s.width = b.tex.width, s.height = b.tex.height, s.tiling = b.tex.tiling;
                 if (!target_of(s, false, u.tgt) || !target_tex_layout(d.id, b.tex.fmt, u.tgt.s, l))
@@ -812,10 +823,12 @@ void caps(FbDev*, abi::PipeCaps& c) {
     const Device& d = *g_pipe.dev;
     c.level = c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kSm3);
     c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl |
-                 (g_lim.ints() ? abi::kPipeFeatInteger : 0u) | (d.id.has(Feat::kNonPowerOfTwo) ? abi::kPipeFeatNpot : 0u);
-    // 1D and 2D textures so far: the draws decline cube maps, 3D textures and arrays
-    c.max_tex_size = d.id.has(Feat::kTexture8k) ? 8192 : 2048;
-    c.max_cube_size = c.max_tex3d_size = 0, c.max_layers = 1;
+                 (g_lim.ints() ? abi::kPipeFeatInteger : 0u) | (d.id.has(Feat::kNonPowerOfTwo) ? abi::kPipeFeatNpot : 0u) |
+                 abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces |
+                 (d.id.halti() >= 0 ? abi::kPipeFeatTex3d | abi::kPipeFeatTexArray : 0u);
+    // 3D and array textures from HALTI0 (Mesa etnaviv_screen.c:319-324, 423-428), no cube map arrays
+    c.max_tex_size = c.max_cube_size = d.id.has(Feat::kTexture8k) ? 8192 : 2048;
+    c.max_tex3d_size = d.id.halti() >= 0 ? c.max_tex_size : 0, c.max_layers = d.id.halti() >= 0 ? c.max_tex_size : 1;
     c.max_fs_units = g_lim.fs_units < P::kMaxUnits ? g_lim.fs_units : P::kMaxUnits;
     c.max_vs_units = g_lim.vs_units < P::kMaxUnits ? g_lim.vs_units : P::kMaxUnits;
     c.max_targets = 1;

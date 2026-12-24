@@ -20,8 +20,9 @@ constexpr uint32_t kNLinearStride = 0x10280, kNConfig3d = 0x10300, kNConfig1 = 0
 constexpr uint32_t kNAddr = 0x10800; // + 0x40 * unit + 4 * level
 constexpr uint32_t kNUnits = 32;
 constexpr uint32_t kLevels = 14; // LOD addresses per unit
-// M common_3d.xml
-constexpr uint32_t kType2d = 2;
+// M common_3d.xml; CONFIG1 TEXTURE_ARRAY and SEAMLESS_CUBE_MAP (M state_3d.xml)
+constexpr uint32_t kType2d = 2, kType3d = 3, kTypeCube = 5;
+constexpr uint32_t kArray = 0x01000000, kSeamless = 0x02000000;
 constexpr uint32_t kWrapRepeat = 0, kWrapMirror = 1, kWrapClamp = 2;
 constexpr uint32_t kFilterNone = 0, kFilterNearest = 1, kFilterLinear = 2;
 constexpr uint32_t kHalignFour = 0, kHalignSixteen = 1, kHalignSuper = 2;
@@ -42,22 +43,27 @@ struct TexFmt {
 };
 bool tex_format(const Ident& id, abi::PipeFmt f, TexFmt& out);
 
-// Levels of a texture: each a Surf of texels, or of 4x4 blocks in rows (compressed formats), 64-byte aligned
+// Levels of a texture, 64-byte aligned: the images of a level (cube faces, array layers, 3D slices) one after the
+// other, each a Surf of texels or of 4x4 blocks in rows (compressed formats)
 struct TexLayout {
     TexFmt fmt;
     uint32_t halign = te::kHalignFour;
     uint32_t levels = 0;
-    Surf lv[te::kLevels];
+    uint32_t layers = 1; // images of each level; 3D: slices of level 0, which minify
+    bool is3d = false;
+    Surf lv[te::kLevels]; // lv[i].size is the step from one image to the next
     uint64_t off[te::kLevels] = {};
     uint64_t size = 0;
+    uint32_t images(uint32_t level) const { return is3d ? (layers >> level ? layers >> level : 1) : layers; }
 };
-// The driver's layout of textures it can sample; false for those it keeps linear
+// The driver's layout of textures it can sample; false for those it keeps linear. The layout depends on the storage
+// only, so that views of other targets find the same images.
 bool tex_layout(const Ident& id, const gpu::pipe::Texture& t, TexLayout& l);
 // The layout of a single-level colour target BO bound as a texture; false where the TE cannot read it
 bool target_tex_layout(const Ident& id, abi::PipeFmt fmt, const Surf& s, TexLayout& l);
-// Copies rectangle (x, y, w, h) in texels of a level between the texture at img and packed rows (block rows)
-void tex_rows(const TexLayout& l, uint8_t* img, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-              uint8_t* rows, bool to_img);
+// Copies rectangle (x, y, w, h) in texels of an image of a level between the texture at img and packed rows (block rows)
+void tex_rows(const TexLayout& l, uint8_t* img, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+              uint32_t h, uint8_t* rows, bool to_img);
 
 // The states of one unit
 struct TexState {

@@ -262,13 +262,13 @@ uint64_t tex_align(FbDev*, const P::Texture&) { return kPage; }
 bool layout_rows(const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                  uint8_t* rows, bool write) {
     TexLayout l;
-    if (!tex_layout(g_pipe.dev->id, tex, l) || level >= l.levels || layer || !w || !h) return false;
+    if (!tex_layout(g_pipe.dev->id, tex, l) || level >= l.levels || layer >= l.images(level) || !w || !h) return false;
     const Surf& s = l.lv[level];
     const uint32_t lw = l.fmt.block ? s.width * 4 : s.width, lh = l.fmt.block ? s.height * 4 : s.height;
     if (x > lw || w > lw - x || y > lh || h > lh - y || tex.mem.size < l.size) return false;
     uint8_t* img = cpu_of(tex.mem.vram, l.size);
     if (!img || !ready(tex.mem.vram, l.size)) return false;
-    tex_rows(l, img, level, x, y, w, h, rows, write);
+    tex_rows(l, img, level, layer, x, y, w, h, rows, write);
     return true;
 }
 

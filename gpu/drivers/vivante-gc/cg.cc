@@ -158,7 +158,12 @@ bool Cg::layout() {
     _scr_base = _tmp_base + _m.temps;
     if (!_m.sbufs.empty() || !_m.images.empty()) return fail("storage buffers or images");
     for (const sh::Sampler& s : _m.samplers) {
-        if (s.target != sh::TexTarget::k2D && s.target != sh::TexTarget::k1D) return fail("texture target");
+        using TT = sh::TexTarget;
+        if (s.target != TT::k2D && s.target != TT::k1D && s.target != TT::k3D && s.target != TT::kCube &&
+            s.target != TT::k1DArray && s.target != TT::k2DArray)
+            return fail("texture target");
+        if ((s.target == TT::k3D || s.target == TT::k1DArray || s.target == TT::k2DArray) && _l.halti < 0)
+            return fail("3D and array textures need HALTI0");
         if (s.ret != sh::TexRet::kFloat) return fail("integer textures");
         if (s.unit >= (fs ? _l.fs_units : _l.vs_units)) return fail("texture unit");
     }
@@ -605,20 +610,23 @@ bool Cg::tex(const sh::Inst& in) {
     Dst d;
     if (!dst(in.dst, d)) return false;
     const Src c = opnd(in.src[0]);
-    const bool one = in.target == sh::TexTarget::k1D, lod_w = op != Opc::kTexld;
+    // TE coordinates: 1D textures are 2D ones of one row, array layers go to .z, the bias or LOD to .w
+    using TT = sh::TexTarget;
+    const bool one = in.target == TT::k1D || in.target == TT::k1DArray, lod_w = op != Opc::kTexld;
+    const uint8_t spatial = one ? 0x1 : in.target == TT::k2D || in.target == TT::k2DArray ? 0x3 : 0x7;
+    const int32_t layer = in.target == TT::k1DArray ? 1 : in.target == TT::k2DArray ? 2 : -1;
     Src coord = c;
-    if (in.op == sh::Op::kTxp || one || lod_w) {
+    if (in.op == sh::Op::kTxp || one || lod_w || layer >= 0) {
         const uint32_t t = scratch();
-        const uint8_t m = one ? 0x1 : 0x3;
         if (in.op == sh::Op::kTxp) {
             const uint32_t r = scratch();
             scalar(Opc::kRcp, isa::temp_dst(r, 0x1), false, with_swz(c, rep_of(c.swz, 3)), false);
-            emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(t, m), c, isa::temp(r, isa::swiz_rep(0)), {}));
+            emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(t, spatial), c, isa::temp(r, isa::swiz_rep(0)), {}));
         } else {
-            emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, m), {}, {}, c));
+            emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, spatial), {}, {}, c));
         }
-        // 1D textures are 2D ones of one row
         if (one) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, 0x2), {}, {}, konst(kHalf)));
+        if (layer >= 0) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, 0x4), {}, {}, with_swz(c, rep_of(c.swz, static_cast<uint32_t>(layer)))));
         if (lod_w) {
             const Src w = in.op == sh::Op::kTxb || in.op == sh::Op::kTxl ? opnd(in.src[1]) : konst(0);
             emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, 0x8), {}, {}, with_swz(w, rep_of(w.swz, 0))));
