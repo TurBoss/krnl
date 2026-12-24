@@ -6,7 +6,7 @@
 
 #include "hw/arm_el2.h"
 
-namespace vrtl {
+namespace vrtl::arm64 {
 
 namespace {
 
@@ -87,4 +87,4 @@ std::vector<uint8_t> Machine::device_tree(const char* cmdline, const Image& init
     return t.finish();
 }
 
-} // namespace vrtl
+} // namespace vrtl::arm64

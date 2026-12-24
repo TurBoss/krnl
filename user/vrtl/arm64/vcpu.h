@@ -8,7 +8,7 @@
 #include "sync.h"
 #include "vm.h"
 
-namespace vrtl {
+namespace vrtl::arm64 {
 
 class Machine;
 
@@ -56,4 +56,4 @@ private:
     bool _physical_high = false;                      // its interrupt
 };
 
-} // namespace vrtl
+} // namespace vrtl::arm64

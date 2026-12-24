@@ -30,12 +30,12 @@ void Ems::install(uint32_t mib) {
     _vm.put(kVector * 4u, vector);
 }
 
-void Ems::call(abi::VmRegs& regs) {
+void Ems::call(abi::x86::VmRegs& regs) {
     const uint8_t status = carry_out(regs);
     regs.rax = (regs.rax & ~0xFF00ull) | static_cast<uint32_t>(status) << 8;
 }
 
-uint8_t Ems::carry_out(abi::VmRegs& g) {
+uint8_t Ems::carry_out(abi::x86::VmRegs& g) {
     const uint8_t function = static_cast<uint8_t>(g.rax >> 8), sub = static_cast<uint8_t>(g.rax);
     Handle* const h = handle(g.rdx);
     switch (function) {
@@ -104,7 +104,7 @@ uint8_t Ems::carry_out(abi::VmRegs& g) {
 
 // --- Handles ---
 
-uint8_t Ems::allocate(abi::VmRegs& g, bool none_too) {
+uint8_t Ems::allocate(abi::x86::VmRegs& g, bool none_too) {
     constexpr size_t kMost = 255;
     const uint32_t pages = low16(g.rbx);
     if (!pages && !none_too) return kNoPages;
@@ -148,7 +148,7 @@ uint8_t Ems::release(Handle& h) {
     return status;
 }
 
-uint8_t Ems::names(abi::VmRegs& g) {
+uint8_t Ems::names(abi::x86::VmRegs& g) {
     const uint8_t function = static_cast<uint8_t>(g.rax >> 8), sub = static_cast<uint8_t>(g.rax);
     const uint32_t from = linear(g.ds.selector, g.rsi), to = linear(g.es.selector, g.rdi);
     struct Name {
@@ -209,7 +209,7 @@ uint8_t Ems::map_page(Handle& h, uint32_t window, uint16_t page) {
     return set(map) ? kOk : kBadMap;
 }
 
-uint8_t Ems::map_pages(abi::VmRegs& g, Handle& h) {
+uint8_t Ems::map_pages(abi::x86::VmRegs& g, Handle& h) {
     const uint8_t sub = static_cast<uint8_t>(g.rax);
     if (sub > 1) return kBadSubfunction;
     for (uint32_t i = 0; i < low16(g.rcx); ++i) {
@@ -223,7 +223,7 @@ uint8_t Ems::map_pages(abi::VmRegs& g, Handle& h) {
     return kOk;
 }
 
-uint8_t Ems::page_map(abi::VmRegs& g) {
+uint8_t Ems::page_map(abi::x86::VmRegs& g) {
     const uint8_t sub = static_cast<uint8_t>(g.rax);
     if (sub == 3) return g.rax = (g.rax & ~0xFFull) | sizeof(Map), kOk;
     if (sub > 3) return kBadSubfunction;
@@ -233,7 +233,7 @@ uint8_t Ems::page_map(abi::VmRegs& g) {
 }
 
 // Some windows: their number, then the window and page of each
-uint8_t Ems::partial_map(abi::VmRegs& g) {
+uint8_t Ems::partial_map(abi::x86::VmRegs& g) {
     const uint8_t sub = static_cast<uint8_t>(g.rax);
     const uint32_t from = linear(g.ds.selector, g.rsi), to = linear(g.es.selector, g.rdi);
     if (sub > 2) return kBadSubfunction;
@@ -272,7 +272,7 @@ template <class F> uint8_t Ems::each(const Region& r, uint32_t bytes, F&& f) {
     return kOk;
 }
 
-uint8_t Ems::move(abi::VmRegs& g) {
+uint8_t Ems::move(abi::x86::VmRegs& g) {
     struct [[gnu::packed]] Request {
         uint32_t bytes;
         Region from, to;

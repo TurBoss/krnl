@@ -86,7 +86,7 @@ void Mouse::moved(Machine& machine, int32_t x, int32_t y, uint32_t picture_width
     if (_pending & _s.mask) machine.mouse_irq(true);
 }
 
-void Mouse::interrupt(Machine& machine, abi::VmRegs& g) {
+void Mouse::interrupt(Machine& machine, abi::x86::VmRegs& g) {
     const uint16_t events = _pending & _s.mask;
     _pending = 0;
     machine.mouse_irq(false);
@@ -104,7 +104,7 @@ bool Mouse::pointer(Machine& machine, uint32_t picture_width, uint32_t picture_h
     return true;
 }
 
-void Mouse::call(Machine& machine, abi::VmRegs& g) {
+void Mouse::call(Machine& machine, abi::x86::VmRegs& g) {
     constexpr uint16_t kInstalled = 0xFFFF, kVersion = 0x0800, kPs2 = 4;
     uint32_t width = 0, height = 0, cell = 1;
     size(machine, width, height, cell);

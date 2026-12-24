@@ -77,8 +77,10 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
     if (!m.host || bytes == 0 || bytes > m.bytes || offset > m.bytes - bytes) return false;
     hide(gpa);
     if (_shown_count >= kMaxShown) return false;
-    abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = m.shm, .flags = abi::kVmMapWritable, .offset = offset};
-    if (op(abi::kVmMapMem, &req) != 0) return false;
+    if (!_software) {
+        abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = m.shm, .flags = abi::kVmMapWritable, .offset = offset};
+        if (op(abi::kVmMapMem, &req) != 0) return false;
+    }
     __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&_shown[_shown_count].gpa, gpa, __ATOMIC_RELAXED);
@@ -92,8 +94,10 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
 
 bool Vm::map(uint64_t gpa, uint64_t bytes, bool present) {
     hide(gpa);
-    abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = _shm, .flags = present ? abi::kVmMapWritable : abi::kVmMapNone, .offset = gpa - _ram_base};
-    if (op(abi::kVmMapMem, &req) != 0) return false;
+    if (!_software) {
+        abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = _shm, .flags = present ? abi::kVmMapWritable : abi::kVmMapNone, .offset = gpa - _ram_base};
+        if (op(abi::kVmMapMem, &req) != 0) return false;
+    }
     __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
     return true;
 }
@@ -110,8 +114,32 @@ void Vm::give_back(abi::IoRing& ring, uint8_t* p, uint64_t bytes) {
 }
 
 bool Vm::set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors) {
+    if (_software) return true;
     abi::VmLdtReq req{.first = first, .count = count, .descriptors = reinterpret_cast<uintptr_t>(descriptors)};
     return op(abi::kVmSetLdt, &req) == 0;
+}
+
+bool Vm::create_software(uint64_t bytes) {
+    usr::ring_init(_ring);
+    _software = true;
+    _caps = {};
+    _caps.backend = abi::kVmBackendNone;
+    _caps.max_vcpus = 1;
+    _caps.max_gpa = 1ull << 32;
+    if (bytes > _caps.max_gpa || bytes > ~size_t{0}) {
+        fprintf(stderr, "vrtl: software VM is limited to %llu KiB of memory\n", static_cast<unsigned long long>(_caps.max_gpa >> 10));
+        return false;
+    }
+    const int32_t shm = usr::shm_create(_ring, static_cast<size_t>(bytes), abi::kShmLazy);
+    _ram = shm > 0 ? reinterpret_cast<uint8_t*>(usr::shm_map(_ring, static_cast<uint32_t>(shm), static_cast<size_t>(bytes))) : nullptr;
+    _shm = static_cast<uint32_t>(shm);
+    _ram_base = 0;
+    if (!_ram) {
+        fprintf(stderr, "vrtl: no memory for a guest of %llu KiB\n", static_cast<unsigned long long>(bytes >> 10));
+        return false;
+    }
+    _ram_size = bytes;
+    return true;
 }
 
 bool Vm::create(uint64_t bytes, bool user, uint64_t base) {

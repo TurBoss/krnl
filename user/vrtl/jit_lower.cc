@@ -13,8 +13,8 @@
 
 namespace vrtl {
 
-static constexpr size_t kGprOffset[] = {offsetof(abi::VmRegs, rax), offsetof(abi::VmRegs, rcx), offsetof(abi::VmRegs, rdx), offsetof(abi::VmRegs, rbx),
-                                        offsetof(abi::VmRegs, rsp), offsetof(abi::VmRegs, rbp), offsetof(abi::VmRegs, rsi), offsetof(abi::VmRegs, rdi)};
+static constexpr size_t kGprOffset[] = {offsetof(abi::x86::VmRegs, rax), offsetof(abi::x86::VmRegs, rcx), offsetof(abi::x86::VmRegs, rdx), offsetof(abi::x86::VmRegs, rbx),
+                                        offsetof(abi::x86::VmRegs, rsp), offsetof(abi::x86::VmRegs, rbp), offsetof(abi::x86::VmRegs, rsi), offsetof(abi::x86::VmRegs, rdi)};
 static constexpr size_t kRegs = offsetof(JitState, g);
 
 void Lowering::flush_flags() {
@@ -40,7 +40,7 @@ Block* Lowering::leaving(Value rip, bool retry) {
     _b.bb = leave;
     if (rip->op == ::Op::Const) rip = _b.word(static_cast<intptr_t>(rip->imm));
     flush();
-    keep(4, kRegs + offsetof(abi::VmRegs, rip), rip);
+    keep(4, kRegs + offsetof(abi::x86::VmRegs, rip), rip);
     if (retry) keep(4, offsetof(JitState, retry), _b.c(1));
     _b.ret();
     _b.bb = here;
@@ -50,7 +50,7 @@ Block* Lowering::leaving(Value rip, bool retry) {
 
 void Lowering::leave(Value rip) {
     flush();
-    keep(4, kRegs + offsetof(abi::VmRegs, rip), rip);
+    keep(4, kRegs + offsetof(abi::x86::VmRegs, rip), rip);
     _b.ret();
 }
 
@@ -78,7 +78,7 @@ void Lowering::set_reg(uint32_t n, uint32_t bytes, Value v) {
 
 void Lowering::step(const JitInsn& n) {
     flush();
-    keep(4, kRegs + offsetof(abi::VmRegs, rip), _b.c(n.rip));
+    keep(4, kRegs + offsetof(abi::x86::VmRegs, rip), _b.c(n.rip));
     const Value ok = _b.call(_calls.step, {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
     Block *const next = _b.block(), *const leave = _b.block();
     _b.br(ok, next, leave, RirBuilder::kLikely);
@@ -103,7 +103,7 @@ Value Lowering::checked(Value rip, uint32_t bytes) {
     rip = _b.zext(rip, bytes);
     if (bytes != 4) return rip; // a segment smaller than 64 KiB is rare and faults at the target
     Block* const inside = _b.block();
-    _b.br(is(::Op::LeU, rip, kept(4, kRegs + offsetof(abi::VmRegs, cs) + offsetof(abi::VmSeg, limit))), inside, retry(), RirBuilder::kLikely);
+    _b.br(is(::Op::LeU, rip, kept(4, kRegs + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, limit))), inside, retry(), RirBuilder::kLikely);
     _b.bb = inside;
     return rip;
 }

@@ -13,7 +13,7 @@
 #include <memory>
 #include <vector>
 
-namespace vrtl {
+namespace vrtl::arm64 {
 
 class Machine final : public Board {
 public:
@@ -57,4 +57,4 @@ private:
     uint64_t _count_offset = Vcpu::count();
 };
 
-} // namespace vrtl
+} // namespace vrtl::arm64

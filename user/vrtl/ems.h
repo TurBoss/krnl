@@ -20,7 +20,7 @@ public:
     explicit Ems(Vm& vm) : _vm(vm), _handles(1) { _map.fill(); }
     void install(uint32_t mib); // 0: none
     bool installed() const { return _total != 0; }
-    void call(abi::VmRegs& regs);
+    void call(abi::x86::VmRegs& regs);
 
 private:
     static constexpr uint32_t kPage = 16384, kWindows = 4, kNameBytes = 8;
@@ -46,16 +46,16 @@ private:
         uint16_t handle, offset, place; // a segment or page
     };
 
-    uint8_t carry_out(abi::VmRegs& g);
-    uint8_t allocate(abi::VmRegs& g, bool none_too);
+    uint8_t carry_out(abi::x86::VmRegs& g);
+    uint8_t allocate(abi::x86::VmRegs& g, bool none_too);
     uint8_t resize(Handle& h, uint32_t pages);
     uint8_t release(Handle& h);
     uint8_t map_page(Handle& h, uint32_t window, uint16_t page);
-    uint8_t map_pages(abi::VmRegs& g, Handle& h);
-    uint8_t page_map(abi::VmRegs& g);
-    uint8_t partial_map(abi::VmRegs& g);
-    uint8_t names(abi::VmRegs& g);
-    uint8_t move(abi::VmRegs& g);
+    uint8_t map_pages(abi::x86::VmRegs& g, Handle& h);
+    uint8_t page_map(abi::x86::VmRegs& g);
+    uint8_t partial_map(abi::x86::VmRegs& g);
+    uint8_t names(abi::x86::VmRegs& g);
+    uint8_t move(abi::x86::VmRegs& g);
     template <class F> uint8_t each(const Region& r, uint32_t bytes, F&& f); // calls f(memory, bytes) for its parts
     bool set(const Map& map);
     Handle* handle(uint64_t dx) {

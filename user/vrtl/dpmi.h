@@ -31,10 +31,10 @@ public:
     bool active() const { return _active; }
     bool protected_mode() const { return _protected; }
 
-    void describe(abi::VmRegs& g);             // INT 2Fh, AX=1687h
-    void stub(abi::VmRegs& g, uint32_t index); // from real mode
-    void fault(abi::VmRegs& g, uint32_t vector, uint32_t error);
-    void interrupt(abi::VmRegs& g, uint32_t vector); // of a device, or INT n in protected mode
+    void describe(abi::x86::VmRegs& g);             // INT 2Fh, AX=1687h
+    void stub(abi::x86::VmRegs& g, uint32_t index); // from real mode
+    void fault(abi::x86::VmRegs& g, uint32_t vector, uint32_t error);
+    void interrupt(abi::x86::VmRegs& g, uint32_t vector); // of a device, or INT n in protected mode
     // Whether interrupt() has to deliver a vector
     bool takes(uint32_t vector) const { return _protected || (_active && _vectors[vector].selector != kHostSelector); }
 
@@ -53,7 +53,7 @@ private:
     struct Saved { // what goes on after a call into the other mode
         Kind kind;
         bool protected_mode;
-        abi::VmRegs regs;
+        abi::x86::VmRegs regs;
         uint32_t block; // real mode call structure
     };
     struct [[gnu::packed]] RealCall {
@@ -83,34 +83,34 @@ private:
     // Memory above the first megabyte
 
     // INT 31h
-    void int31(abi::VmRegs& g);
-    uint16_t descriptors(abi::VmRegs& g); // these return an error or 0
-    uint16_t dos_memory(abi::VmRegs& g);
-    uint16_t vectors(abi::VmRegs& g);
-    uint16_t translate(abi::VmRegs& g);
-    uint16_t memory(abi::VmRegs& g);
+    void int31(abi::x86::VmRegs& g);
+    uint16_t descriptors(abi::x86::VmRegs& g); // these return an error or 0
+    uint16_t dos_memory(abi::x86::VmRegs& g);
+    uint16_t vectors(abi::x86::VmRegs& g);
+    uint16_t translate(abi::x86::VmRegs& g);
+    uint16_t memory(abi::x86::VmRegs& g);
 
     // Calls into the other mode
-    void push(abi::VmRegs& g, std::initializer_list<uint32_t> values);
-    uint32_t pop(abi::VmRegs& g);
-    void set(abi::VmRegs& g, bool protected_mode);
-    bool save(const abi::VmRegs& g, Kind kind, uint32_t block = 0);
-    void enter_real(abi::VmRegs& g, uint16_t cs, uint16_t ip, bool interrupt);
-    void enter_protected(abi::VmRegs& g, const Address& to);
-    void reflect(abi::VmRegs& g, uint32_t vector, Kind kind);
-    void call_real(abi::VmRegs& g, bool interrupt, bool vector);
-    void load(abi::VmRegs& g, const RealCall& c);
-    void store(const abi::VmRegs& g, RealCall& c);
-    void real_return(abi::VmRegs& g);
-    void protected_return(abi::VmRegs& g, bool exception);
-    void callback(abi::VmRegs& g, uint32_t index);
-    void default_handler(abi::VmRegs& g, uint32_t vector);
-    void exception(abi::VmRegs& g, uint32_t vector, uint32_t error);
-    void switch_mode(abi::VmRegs& g, bool to_protected);
+    void push(abi::x86::VmRegs& g, std::initializer_list<uint32_t> values);
+    uint32_t pop(abi::x86::VmRegs& g);
+    void set(abi::x86::VmRegs& g, bool protected_mode);
+    bool save(const abi::x86::VmRegs& g, Kind kind, uint32_t block = 0);
+    void enter_real(abi::x86::VmRegs& g, uint16_t cs, uint16_t ip, bool interrupt);
+    void enter_protected(abi::x86::VmRegs& g, const Address& to);
+    void reflect(abi::x86::VmRegs& g, uint32_t vector, Kind kind);
+    void call_real(abi::x86::VmRegs& g, bool interrupt, bool vector);
+    void load(abi::x86::VmRegs& g, const RealCall& c);
+    void store(const abi::x86::VmRegs& g, RealCall& c);
+    void real_return(abi::x86::VmRegs& g);
+    void protected_return(abi::x86::VmRegs& g, bool exception);
+    void callback(abi::x86::VmRegs& g, uint32_t index);
+    void default_handler(abi::x86::VmRegs& g, uint32_t vector);
+    void exception(abi::x86::VmRegs& g, uint32_t vector, uint32_t error);
+    void switch_mode(abi::x86::VmRegs& g, bool to_protected);
 
-    void enter(abi::VmRegs& g);
-    void end(abi::VmRegs& g, uint8_t code);
-    void broken(abi::VmRegs& g, const char* why);
+    void enter(abi::x86::VmRegs& g);
+    void end(abi::x86::VmRegs& g, uint8_t code);
+    void broken(abi::x86::VmRegs& g, const char* why);
 
     Vm& _vm;
     Dos& _dos;

@@ -13,7 +13,7 @@ constexpr uint32_t kDpmiPage = 4096;
 enum : uint16_t { kUnsupported = 0x8001, kNoMemoryLeft = 0x8013, kBadHandle = 0x8023 };
 
 // Functions 05xxh and 08xxh
-uint16_t Dpmi::memory(abi::VmRegs& g) {
+uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
     auto pair = [](uint64_t high, uint64_t low) { return static_cast<uint32_t>(high << 16) | static_cast<uint32_t>(low & 0xFFFFu); };
     auto set_pair = [](uint64_t& high, uint64_t& low, uint32_t v) { high = (high & ~0xFFFFull) | v >> 16, low = (low & ~0xFFFFull) | (v & 0xFFFFu); };
     switch (g.rax & 0xFFFFu) {
@@ -49,7 +49,7 @@ uint16_t Dpmi::memory(abi::VmRegs& g) {
 }
 
 // Functions 01xxh
-uint16_t Dpmi::dos_memory(abi::VmRegs& g) {
+uint16_t Dpmi::dos_memory(abi::x86::VmRegs& g) {
     auto low = [](uint64_t& r, uint32_t v) { r = (r & ~0xFFFFull) | (v & 0xFFFFu); };
     const uint32_t paragraphs = g.rbx & 0xFFFFu, bytes = paragraphs * 16u;
     uint16_t largest = 0;

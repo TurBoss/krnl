@@ -14,7 +14,7 @@ using namespace hw;
 
 constexpr uint64_t kPageBytes = 4096, kPagePresent = 1, kPageWrite = 2, kPageUser = 4, kPageAccessed = 0x20, kPageDirty = 0x40, kPageLarge = 0x80, kPaeAddress = 0x000FFFFFFFFFF000;
 
-static uint32_t privilege(const abi::VmRegs& g) { return g.ss.attrib >> 5 & 3u; }
+static uint32_t privilege(const abi::x86::VmRegs& g) { return g.ss.attrib >> 5 & 3u; }
 
 bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa) {
     Vm& vm = _machine.vm();
@@ -66,7 +66,7 @@ const Interpreter::Page* Interpreter::planes(uint64_t va, uint32_t bytes, bool w
 }
 
 uint64_t Interpreter::linear(Seg seg, uint64_t offset, uint32_t bytes, bool write) {
-    const abi::VmSeg& s = *(const abi::VmSeg*[]){&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs}[seg];
+    const abi::x86::VmSeg& s = *(const abi::x86::VmSeg*[]){&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs}[seg];
     if (_mode == 8) return seg == kFs || seg == kGs ? s.base + offset : offset;
     constexpr uint16_t kPresent = 0x80, kCode = 8, kDown = 4, kAccess = 2; // writable data, readable code
     const bool real = !(_g.cr0 & kCr0Pe) || (_g.rflags & kEflagsVm), code = s.attrib & kCode;

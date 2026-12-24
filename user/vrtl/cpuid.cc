@@ -14,7 +14,7 @@ using namespace hw;
 
 // The host's CPU without what this machine or the kernel's VM does not have: XSAVE and what builds on it, TSC_AUX, machine
 // check, MTRRs, performance counters, nested virtualization. All CPUs are cores of one package.
-void Cpu::cpuid(abi::VmRun& r) const {
+void Cpu::cpuid(abi::x86::VmRun& r) const {
     const uint32_t leaf = static_cast<uint32_t>(r.rax), sub = static_cast<uint32_t>(r.rcx);
     const bool apic = _machine.has_apic();
     const uint32_t cpus = _machine.cpus(), id_bits = cpus > 1 ? 32u - static_cast<uint32_t>(__builtin_clz(cpus - 1u)) : 0u, ids = 1u << id_bits, kMaxLeaf = apic ? 0xB : 7;
@@ -39,7 +39,18 @@ void Cpu::cpuid(abi::VmRun& r) const {
     } else if (leaf > kMaxExtended || (leaf > kMaxLeaf && leaf < kExtended)) {
         a = b = c = d = 0;
     } else {
+#if defined(__x86_64__) || defined(__i386__)
         asm volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+#else
+        a = b = c = d = 0;
+        if (leaf == 0) {
+            a = 1;
+            memcpy(&b, "Genu", 4), memcpy(&d, "ineI", 4), memcpy(&c, "ntel", 4);
+        } else if (leaf == 1) {
+            a = 0x00000683;
+            d = bits(0, 4, 8, 15, 23); // FPU, TSC, CX8, CMOV, MMX
+        }
+#endif
     }
     switch (leaf) {
     case 0:
@@ -111,7 +122,7 @@ bool Cpu::msr(uint32_t index, bool read, uint64_t& v) {
     if (_machine.has_apic() && (_lapic.msr(index, read, v) || _machine.clock().msr(_vm, index, read, v))) return true;
     switch (index) {
     case kMsrEfer: {
-        abi::VmRegs regs{};
+        abi::x86::VmRegs regs{};
         if (!get_regs(regs)) return false;
         if (read) {
             v = regs.efer;

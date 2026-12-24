@@ -7,7 +7,7 @@
 #include "libc/stdio.h"
 #include "libc/string.h"
 
-namespace vrtl {
+namespace vrtl::arm64 {
 
 namespace {
 
@@ -85,4 +85,4 @@ uint64_t Machine::device(uint64_t gpa, bool write, uint32_t bytes, uint64_t v) {
     return pci_io(gpa, kEcam, kPorts, write, bytes, static_cast<uint32_t>(v));
 }
 
-} // namespace vrtl
+} // namespace vrtl::arm64

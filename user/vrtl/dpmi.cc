@@ -18,7 +18,7 @@ namespace vrtl {
 using namespace hw;
 
 static void low(uint64_t& r, uint32_t v) { r = (r & ~0xFFFFull) | (v & 0xFFFFu); }
-static abi::VmSeg segment(uint32_t selector) { return {static_cast<uint16_t>(selector), 0, 0, 0}; }
+static abi::x86::VmSeg segment(uint32_t selector) { return {static_cast<uint16_t>(selector), 0, 0, 0}; }
 
 void Dpmi::install(Machine& machine) {
     _machine = &machine;
@@ -30,7 +30,7 @@ void Dpmi::install(Machine& machine) {
     memset(_vm.at(linear(kRom, kDpmiHalts), kDefaultException + 32u), kHlt, kDefaultException + 32u);
 }
 
-void Dpmi::describe(abi::VmRegs& g) {
+void Dpmi::describe(abi::x86::VmRegs& g) {
     if (_active) return; // one client at a time
     low(g.rax, 0), low(g.rbx, 1), g.rcx = (g.rcx & ~0xFFull) | 4u, low(g.rdx, kDpmiVersion); // 32-bit programs, a 486, version 0.9
     low(g.rsi, (kSlices + 1u) * kRealSlice / 16u);                                     // paragraphs that the client gives us
@@ -38,7 +38,7 @@ void Dpmi::describe(abi::VmRegs& g) {
     low(g.rdi, kDpmiStubs + kEnter * kDpmiStub);
 }
 
-void Dpmi::enter(abi::VmRegs& g) {
+void Dpmi::enter(abi::x86::VmRegs& g) {
     const uint32_t stack = linear(g.ss.selector, g.rsp);
     const uint16_t ip = _vm.get<uint16_t>(stack), cs = _vm.get<uint16_t>(stack + 2u);
     _wide = g.rax & 1u;
@@ -74,7 +74,7 @@ void Dpmi::enter(abi::VmRegs& g) {
     g.rflags &= ~kEflagsCf;
 }
 
-void Dpmi::stub(abi::VmRegs& g, uint32_t index) {
+void Dpmi::stub(abi::x86::VmRegs& g, uint32_t index) {
     if (index == kEnter) return enter(g);
     if (!_active) return;
     if (index == kToProtected) return switch_mode(g, true);
@@ -83,7 +83,7 @@ void Dpmi::stub(abi::VmRegs& g, uint32_t index) {
 }
 
 // Function 0306h's addresses: AX, CX, DX, (E)BX, SI and (E)DI are the new DS, ES, SS, (E)SP, CS and (E)IP.
-void Dpmi::switch_mode(abi::VmRegs& g, bool to_protected) {
+void Dpmi::switch_mode(abi::x86::VmRegs& g, bool to_protected) {
     set(g, to_protected);
     g.ds = segment(static_cast<uint32_t>(g.rax)), g.es = segment(static_cast<uint32_t>(g.rcx)), g.ss = segment(static_cast<uint32_t>(g.rdx)), g.cs = segment(static_cast<uint32_t>(g.rsi));
     g.fs = g.gs = {};
@@ -91,7 +91,7 @@ void Dpmi::switch_mode(abi::VmRegs& g, bool to_protected) {
 }
 
 // The client ends as a DOS program does: with INT 21h, AH=4Ch in real mode.
-void Dpmi::end(abi::VmRegs& g, uint8_t code) {
+void Dpmi::end(abi::x86::VmRegs& g, uint8_t code) {
     _vm.put(linear(_psp, kPspEnv), _environment);
     _active = false;
     _saved.clear();
@@ -101,7 +101,7 @@ void Dpmi::end(abi::VmRegs& g, uint8_t code) {
     low(g.rax, 0x4C00u | code);
 }
 
-void Dpmi::broken(abi::VmRegs& g, const char* why) {
+void Dpmi::broken(abi::x86::VmRegs& g, const char* why) {
     fprintf(stderr, "\r\nvrtl: DPMI: %s at %04x:%08x\r\n", why, g.cs.selector, static_cast<unsigned>(g.rip));
     end(g, 255);
 }

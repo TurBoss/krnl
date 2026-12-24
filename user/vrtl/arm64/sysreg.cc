@@ -6,7 +6,7 @@
 
 #include "hw/arm_el2.h"
 
-namespace vrtl {
+namespace vrtl::arm64 {
 
 using namespace hw::arm;
 
@@ -47,4 +47,4 @@ bool Vcpu::inject_undefined() {
     return _vm.call(_ring, abi::kVmSetRegs, &regs, _index) == 0;
 }
 
-} // namespace vrtl
+} // namespace vrtl::arm64

@@ -2534,8 +2534,11 @@ $(USER_DIR)/ext2_wg.elf $(USER_DIR)/ext2_luks.elf: private USER_CXXFLAGS += -Iin
 $(USER_DIR)/ext2_luks.elf: user/common/luks.h user/common/json.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 
 # Other architectures have their machine in a directory of their own and share what is no PC.
+# On AArch64 we also include the x86 PC/DOS/interpreter/RIR JIT stack so DOS programs run via RIR.
 VRTL_MACHINE := $(if $(filter riscv64,$(ARCH)),riscv)$(if $(filter aarch64,$(ARCH)),arm64)
-ifneq ($(VRTL_MACHINE),)
+ifeq ($(VRTL_MACHINE),arm64)
+VRTL_SRCS := $(filter-out user/vrtl/main.cc user/vrtl/load.cc user/vrtl/container.cc,$(wildcard user/vrtl/*.cc)) $(wildcard user/vrtl/arm64/*.cc)
+else ifneq ($(VRTL_MACHINE),)
 VRTL_SHARED := board bridge clock console devices image nat nat_tcp nat_udp options pci publish session share sound_in sound_out sync uart \
 	virtio virtio_9p virtio_balloon virtio_blk virtio_fs virtio_net virtio_rng virtio_snd virtio_vsock virtio_workers vm vsock
 VRTL_SRCS := $(addprefix user/vrtl/,$(addsuffix .cc,$(VRTL_SHARED))) $(wildcard user/vrtl/$(VRTL_MACHINE)/*.cc)
@@ -2968,6 +2971,7 @@ $(USER_DIR)/rivr_native.elf: $(RIVR_NATIVE_OBJS) $(filter-out %/comp/compile.o %
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(RIVR_NATIVE_OBJS) $(filter-out %/comp/compile.o %/codegen/jit.o,$(RIVR_JIT_OBJS)) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
 # The objects built with GPU_JIT_FLAGS include the rivr headers, too
 $(USER_DIR)/gpu_shader_jit.o $(USER_DIR)/gpu_sw_pipe_rast_jit.o $(USER_DIR)/gpu_sw_2d_jit.o $(USER_DIR)/fb_common_tnl.o $(filter %/jit_flags.o %/jit_insns.o %/jit_lower.o %/jit_memory.o,$(VRTL_OBJS)): $(RIVR_HDRS)
+$(USER_DIR)/ext2_vrtl.elf: $(RIVR_JIT_LIB)
 else
 RIVR_JIT_LIB  :=
 GPU_JIT_FLAGS := $(GPU_LIBC_FLAGS)

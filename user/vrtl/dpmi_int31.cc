@@ -16,7 +16,7 @@ enum : uint16_t { kUnsupported = 0x8001, kNoCallback = 0x8015, kBadValue = 0x802
 
 static void low(uint64_t& r, uint32_t v) { r = (r & ~0xFFFFull) | (v & 0xFFFFu); }
 
-void Dpmi::int31(abi::VmRegs& g) {
+void Dpmi::int31(abi::x86::VmRegs& g) {
     const uint32_t ax = g.rax & 0xFFFFu;
     uint16_t error = 0;
     switch (ax >> 8) {
@@ -58,7 +58,7 @@ void Dpmi::int31(abi::VmRegs& g) {
 }
 
 // Functions 02xxh
-uint16_t Dpmi::vectors(abi::VmRegs& g) {
+uint16_t Dpmi::vectors(abi::x86::VmRegs& g) {
     const uint32_t which = g.rbx & 0xFFu, function = g.rax & 0xFFu;
     if (function < 2) {
         uint16_t v[2] = {_vm.get<uint16_t>(which * 4u), _vm.get<uint16_t>(which * 4u + 2u)};
@@ -81,7 +81,7 @@ uint16_t Dpmi::vectors(abi::VmRegs& g) {
 }
 
 // Functions 0303h to 0306h
-uint16_t Dpmi::translate(abi::VmRegs& g) {
+uint16_t Dpmi::translate(abi::x86::VmRegs& g) {
     auto real = [](uint32_t index) { return static_cast<uint16_t>(kDpmiStubs + index * kDpmiStub); };
     auto index_register = [&](uint64_t& r, uint32_t v) { _wide ? void(r = v) : low(r, v); };
     switch (g.rax & 0xFFu) {

@@ -27,8 +27,8 @@ public:
 
     // Puts the ROM, the vectors and the data area into the memory.
     void install(Machine& machine);
-    void service(Machine& machine, abi::VmRegs& regs) final;
-    void video_service(Machine& machine, abi::VmRegs& regs, uint8_t function) final;
+    void service(Machine& machine, abi::x86::VmRegs& regs) final;
+    void video_service(Machine& machine, abi::x86::VmRegs& regs, uint8_t function) final;
     void type(Machine& machine, uint8_t c) override;
     bool room(Machine& machine) const override;
     Mouse* mouse() override { return &_mouse; }
@@ -43,7 +43,7 @@ protected:
     static void set16(uint64_t& r, uint32_t v) { r = (r & ~0xFFFFull) | (v & 0xFFFFu); }
     static void set_low(uint64_t& r, uint32_t v) { r = (r & ~0xFFull) | (v & 0xFFu); }
     static void set_high(uint64_t& r, uint32_t v) { r = (r & ~0xFF00ull) | (v & 0xFFu) << 8; }
-    static void set_seg(abi::VmSeg& s, uint16_t seg) { s = {seg, hw::kSegData16, 0xFFFF, static_cast<uint64_t>(seg) << 4}; }
+    static void set_seg(abi::x86::VmSeg& s, uint16_t seg) { s = {seg, hw::kSegData16, 0xFFFF, static_cast<uint64_t>(seg) << 4}; }
     void set_flag(uint64_t flag, bool on); // of the caller, on its stack
 
     // Lets the caller wait for an interrupt and then call again.
@@ -57,7 +57,7 @@ protected:
     Vm& _vm;
     Console& _console;
     Machine* _machine = nullptr;
-    abi::VmRegs* _g = nullptr;
+    abi::x86::VmRegs* _g = nullptr;
     bool _extended = true; // INT 15h tells of the memory above the first megabyte
 
 private:
@@ -128,8 +128,8 @@ public:
 
     bool protected_mode() const override { return _dpmi.protected_mode(); }
     bool takes(uint32_t vector) const override { return _dpmi.takes(vector); }
-    void interrupt(abi::VmRegs& regs, uint32_t vector) override { _dpmi.interrupt(regs, vector); }
-    void fault(abi::VmRegs& regs, uint32_t vector, uint32_t error) override { _dpmi.fault(regs, vector, error); }
+    void interrupt(abi::x86::VmRegs& regs, uint32_t vector) override { _dpmi.interrupt(regs, vector); }
+    void fault(abi::x86::VmRegs& regs, uint32_t vector, uint32_t error) override { _dpmi.fault(regs, vector, error); }
 
     // Memory blocks; allocate() returns 0 and the others an error if they cannot.
     uint16_t allocate(uint32_t paragraphs, uint16_t owner, uint16_t& largest);
@@ -149,7 +149,7 @@ private:
         std::string path; // of the host
     };
     struct Frame { // of a process: its last call of DOS
-        abi::VmRegs regs;
+        abi::x86::VmRegs regs;
         uint16_t psp, dta[2];
     };
     struct Entry {

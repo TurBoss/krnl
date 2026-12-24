@@ -219,7 +219,7 @@ bool Bios::vbe() {
 }
 
 // The code of function 0Ah, called in protected mode: the start is an address in units of 4 bytes, and the palette at ES:EDI.
-void Bios::video_service(Machine& machine, abi::VmRegs& regs, uint8_t function) {
+void Bios::video_service(Machine& machine, abi::x86::VmRegs& regs, uint8_t function) {
     _machine = &machine, _g = &regs;
     Vga& vga = machine.vga();
     if (function == 5) return void(vbe_window(true));

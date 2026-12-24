@@ -7,7 +7,7 @@
 
 #include "hw/arm_psci.h"
 
-namespace vrtl {
+namespace vrtl::arm64 {
 
 using namespace hw::psci;
 
@@ -68,4 +68,4 @@ void Vcpu::firmware_call(abi::VmRun& r) {
     r.x[0] = static_cast<uint64_t>(result);
 }
 
-} // namespace vrtl
+} // namespace vrtl::arm64

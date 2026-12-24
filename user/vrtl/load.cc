@@ -39,7 +39,7 @@ static bool fail(const char* why) {
 static bool enter_flat32(Vm& vm, uint32_t entry, uint32_t eax, uint32_t ebx, uint32_t esi) {
     const uint64_t gdt[] = {0, 0, 0x00CF9B000000FFFF, 0x00CF93000000FFFF}; // flat 4 GiB code and data
     vm.put(kGdt, gdt);
-    abi::VmRegs r{};
+    abi::x86::VmRegs r{};
     if (!vm.get_regs(r)) return fail("cannot read the CPU state");
     r.rax = eax, r.rbx = ebx, r.rsi = esi;
     r.rcx = r.rdx = r.rdi = r.rbp = 0;

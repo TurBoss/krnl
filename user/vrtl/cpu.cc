@@ -15,15 +15,103 @@ using namespace hw;
 
 static uint64_t min(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
-bool Cpu::run(abi::VmRun& r) {
+bool Cpu::run_software(abi::x86::VmRun& r) {
+    abi::x86::VmRegs g{};
+    if (!get_regs(g)) return false;
+    if (r.flags & abi::x86::kVmRunGprs) {
+        g.rax = r.rax, g.rbx = r.rbx, g.rcx = r.rcx, g.rdx = r.rdx, g.rip = r.rip;
+        set_regs(g);
+    }
+    if (r.event & abi::x86::kVmEventValid) {
+        const uint32_t vec = r.event & 0xFFu;
+        if (!(g.cr0 & kCr0Pe)) {
+            auto push16 = [&](uint16_t v) {
+                const uint16_t sp = static_cast<uint16_t>(g.rsp - 2u);
+                g.rsp = (g.rsp & ~0xFFFFull) | sp;
+                _vm.put((g.ss.base + sp) & 0xFFFFFFFFu, v);
+            };
+            push16(static_cast<uint16_t>(g.rflags));
+            push16(g.cs.selector);
+            push16(static_cast<uint16_t>(g.rip));
+            g.rflags &= ~(kEflagsIf | kEflagsTf);
+            const uint16_t to_ip = _vm.get<uint16_t>(vec * 4u), to_cs = _vm.get<uint16_t>(vec * 4u + 2u);
+            g.cs = {to_cs, kSegCode16, 0xFFFF, static_cast<uint64_t>(to_cs) << 4};
+            g.rip = to_ip;
+            set_regs(g);
+        }
+    } else if ((r.flags & abi::x86::kVmRunIrqWindow) && (g.rflags & kEflagsIf)) {
+        r.rax = g.rax, r.rbx = g.rbx, r.rcx = g.rcx, r.rdx = g.rdx, r.rip = g.rip, r.rflags = g.rflags;
+        r.exit = {};
+        r.exit.reason = abi::kVmExitIntr;
+        r.exit.irq_ready = 1;
+        return true;
+    }
+    const uint64_t until = r.limit_us ? now_ns() + static_cast<uint64_t>(r.limit_us) * 1000u : kNever;
+    const bool ran = _interpreter.run(until);
+    if (!get_regs(g)) return false;
+    r.rax = g.rax, r.rbx = g.rbx, r.rcx = g.rcx, r.rdx = g.rdx, r.rip = g.rip, r.rflags = g.rflags;
+    r.exit = {};
+    r.exit.irq_ready = (g.rflags & kEflagsIf) ? 1 : 0;
+    if (_machine.stopped()) {
+        r.exit.reason = abi::kVmExitIntr;
+        return true;
+    }
+    const uint64_t va = (g.cs.base + g.rip) & 0xFFFFFFFFu;
+    const uint8_t* const p = _vm.at(va, 2);
+    if (p) {
+        if (p[0] == 0xF4) { // HLT
+            g.rip = (g.rip + 1u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
+            set_regs(g);
+            r.rip = g.rip;
+            r.exit.reason = abi::kVmExitHlt;
+            r.exit.insn_len = 1;
+            return true;
+        }
+        if (p[0] == 0xE6 && (p[1] == kFirmwarePort || p[1] == kVideoPort)) { // OUT imm8, AL
+            g.rip = (g.rip + 2u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
+            set_regs(g);
+            r.rip = g.rip;
+            r.exit.reason = abi::kVmExitIo;
+            r.exit.io_port = p[1];
+            r.exit.io_size = 1;
+            r.exit.io_is_in = 0;
+            r.exit.io_data = static_cast<uint32_t>(g.rax & 0xFFu);
+            r.exit.insn_len = 2;
+            return true;
+        }
+        if (p[0] == 0xEE && ((g.rdx & 0xFFFFu) == kFirmwarePort || (g.rdx & 0xFFFFu) == kVideoPort)) { // OUT DX, AL
+            g.rip = (g.rip + 1u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
+            set_regs(g);
+            r.rip = g.rip;
+            r.exit.reason = abi::kVmExitIo;
+            r.exit.io_port = static_cast<uint32_t>(g.rdx & 0xFFFFu);
+            r.exit.io_size = 1;
+            r.exit.io_is_in = 0;
+            r.exit.io_data = static_cast<uint32_t>(g.rax & 0xFFu);
+            r.exit.insn_len = 1;
+            return true;
+        }
+    }
+    if (ran) {
+        r.exit.reason = abi::kVmExitIntr;
+        return true;
+    }
+    r.exit.reason = abi::kVmExitVendor;
+    r.exit.vendor_code = p ? static_cast<uint64_t>(p[0]) | (static_cast<uint64_t>(p[1]) << 8) : 0;
+    r.exit.vendor_info1 = va;
+    return true;
+}
+
+bool Cpu::run(abi::x86::VmRun& r) {
+    if (_vm.software()) return run_software(r);
     const int32_t e = _vm.call(_ring, abi::kVmRun, &r, _index);
     if (e == abi::kErrNoMem) fprintf(stderr, "\r\nvrtl: the host has no memory left for the guest\r\n");
     else if (e != 0) fprintf(stderr, "\r\nvrtl: the kernel cannot run CPU %u: error %d\r\n", _index, e);
     return e == 0;
 }
 
-bool Cpu::handle(abi::VmRun& r, uint64_t until) {
-    const abi::VmExit& ex = r.exit;
+bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
+    const abi::x86::VmExit& ex = r.exit;
     Firmware* const firmware = _machine.firmware();
     switch (ex.reason) {
     case abi::kVmExitIntr:
@@ -31,12 +119,12 @@ bool Cpu::handle(abi::VmRun& r, uint64_t until) {
     case abi::kVmExitInt: // VM86: the CPU leaves INT n to us
         // Those of the timer, Ctrl-C and critical errors go to protected mode as the devices' do.
         if ((ex.mmio_gpa == 0x1C || ex.mmio_gpa == 0x23 || ex.mmio_gpa == 0x24) && interrupt(r, static_cast<uint32_t>(ex.mmio_gpa))) return true;
-        r.event = abi::kVmEventSoftInt | static_cast<uint32_t>(ex.mmio_gpa & 0xFFu);
+        r.event = abi::x86::kVmEventSoftInt | static_cast<uint32_t>(ex.mmio_gpa & 0xFFu);
         return true;
     case abi::kVmExitIo: {
         if (!ex.io_size) return r.exit.irq_ready = 0, _interpreter.run(until);
         if (firmware && (ex.io_port == kFirmwarePort || ex.io_port == kVideoPort) && !ex.io_is_in) {
-            abi::VmRegs regs{};
+            abi::x86::VmRegs regs{};
             if (!get_regs(regs)) return false;
             if (ex.io_port == kFirmwarePort) firmware->service(_machine, regs);
             else firmware->video_service(_machine, regs, static_cast<uint8_t>(ex.io_data));
@@ -48,7 +136,7 @@ bool Cpu::handle(abi::VmRun& r, uint64_t until) {
         if (!ex.io_is_in) return true;
         const uint64_t mask = ex.io_size == 4 ? ~0ull : (1ull << ex.io_size * 8u) - 1u;
         r.rax = (r.rax & ~mask) | (v & (mask & 0xFFFFFFFFu));
-        r.flags |= abi::kVmRunGprs;
+        r.flags |= abi::x86::kVmRunGprs;
         return true;
     }
     case abi::kVmExitHlt:
@@ -66,19 +154,19 @@ bool Cpu::handle(abi::VmRun& r, uint64_t until) {
         return true;
     case abi::kVmExitCpuid:
         cpuid(r);
-        r.flags |= abi::kVmRunGprs;
+        r.flags |= abi::x86::kVmRunGprs;
         return true;
     case abi::kVmExitMsr: {
         uint64_t v = (r.rdx << 32) | (r.rax & 0xFFFFFFFFu);
         if (!msr(static_cast<uint32_t>(ex.mmio_gpa), ex.io_is_in, v)) {
             r.rip -= ex.insn_len;
-            r.event = abi::kVmEventFault | abi::kVmEventError | kVecGp;
+            r.event = abi::x86::kVmEventFault | abi::x86::kVmEventError | kVecGp;
             r.event_error = 0;
         } else if (ex.io_is_in) {
             r.rax = v & 0xFFFFFFFFu;
             r.rdx = v >> 32;
         }
-        r.flags |= abi::kVmRunGprs;
+        r.flags |= abi::x86::kVmRunGprs;
         return true;
     }
     case abi::kVmExitMmio:
@@ -92,7 +180,7 @@ bool Cpu::handle(abi::VmRun& r, uint64_t until) {
         return fault(r, static_cast<uint32_t>(ex.mmio_gpa), static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitVmmcall: // KVM's, of which there are none
         r.rax = static_cast<uint64_t>(-int64_t{kKvmErrNoCall});
-        r.flags |= abi::kVmRunGprs;
+        r.flags |= abi::x86::kVmRunGprs;
         return true;
     case abi::kVmExitShutdown: // a triple fault is how some guests reset
         _machine.stop(Machine::Stop::kReset);
@@ -102,33 +190,33 @@ bool Cpu::handle(abi::VmRun& r, uint64_t until) {
     }
 }
 
-bool Cpu::interrupt(abi::VmRun& r, uint32_t vector) {
+bool Cpu::interrupt(abi::x86::VmRun& r, uint32_t vector) {
     Firmware* const firmware = _machine.firmware();
-    abi::VmRegs regs{};
+    abi::x86::VmRegs regs{};
     if (!firmware || !firmware->takes(vector) || !get_regs(regs)) return false;
     firmware->interrupt(regs, vector);
     r.exit.irq_ready = 0;
     return set_regs(regs);
 }
 
-bool Cpu::fault(abi::VmRun& r, uint32_t vector, uint32_t error) {
+bool Cpu::fault(abi::x86::VmRun& r, uint32_t vector, uint32_t error) {
     Firmware* const firmware = _machine.firmware();
-    abi::VmRegs regs{};
+    abi::x86::VmRegs regs{};
     if (!firmware || !firmware->protected_mode() || !get_regs(regs)) return false;
     firmware->fault(regs, vector, error);
     r.exit.irq_ready = 0;
     return set_regs(regs);
 }
 
-void Cpu::report(const abi::VmRun& r) {
+void Cpu::report(const abi::x86::VmRun& r) {
     _machine.flush_output();
-    const abi::VmExit& ex = r.exit;
+    const abi::x86::VmExit& ex = r.exit;
     auto x = [](uint64_t v) { return static_cast<unsigned long long>(v); };
     if (ex.reason == abi::kVmExitMmio) fprintf(stderr, "\r\nvrtl: cannot emulate the guest's %s 0x%llx", ex.io_is_in ? "read of" : "write to", x(ex.mmio_gpa));
     else if (ex.reason == abi::kVmExitFpu) fprintf(stderr, "\r\nvrtl: x87 error with interrupts off");
     else fprintf(stderr, "\r\nvrtl: unhandled exit %u", ex.reason);
     fprintf(stderr, " of CPU %u (%s code 0x%llx info 0x%llx 0x%llx)\r\n", _index, abi::vm_backend_name(_vm.caps().backend), x(ex.vendor_code), x(ex.vendor_info1), x(ex.vendor_info2));
-    abi::VmRegs g{};
+    abi::x86::VmRegs g{};
     if (!get_regs(g)) return;
     fprintf(stderr, "rip %04x:%016llx rflags %llx rsp %04x:%016llx\r\ncr0 %llx cr3 %llx cr4 %llx efer %llx\r\n", g.cs.selector, x(g.rip), x(g.rflags), g.ss.selector, x(g.rsp),
             x(g.cr0), x(g.cr3), x(g.cr4), x(g.efer));
@@ -181,16 +269,16 @@ void Cpu::nmi() {
     signal();
 }
 
-void Cpu::take_signals(abi::VmRun& r) {
+void Cpu::take_signals(abi::x86::VmRun& r) {
     const uint32_t asked = __atomic_load_n(&_asked, __ATOMIC_SEQ_CST) ? __atomic_exchange_n(&_asked, 0u, __ATOMIC_SEQ_CST) : 0;
     if (asked & kInit) {
         _lapic.reset();
         _stopped = true, _halted = false;
         set_dead(true);
-        r = abi::VmRun{};
+        r = abi::x86::VmRun{};
     }
     if ((asked & kStartup) && _stopped) {
-        abi::VmRegs g{};
+        abi::x86::VmRegs g{};
         const uint32_t page = asked & 0xFFu;
         g.rflags = kEflagsFixed;
         g.cr0 = kCr0Et;
@@ -200,11 +288,11 @@ void Cpu::take_signals(abi::VmRun& r) {
         g.tr = {0, kSegTss32, 0xFFFF, 0};
         g.gdtr = g.idtr = {0, 0, 0xFFFF, 0};
         _stopped = !set_regs(g);
-        r = abi::VmRun{};
+        r = abi::x86::VmRun{};
     }
     if ((asked & kNmi) && !_stopped) {
-        if (r.event & abi::kVmEventValid) __atomic_or_fetch(&_asked, uint32_t{kNmi}, __ATOMIC_SEQ_CST);
-        else r.event = abi::kVmEventNmi | kVecNmi, _halted = false;
+        if (r.event & abi::x86::kVmEventValid) __atomic_or_fetch(&_asked, uint32_t{kNmi}, __ATOMIC_SEQ_CST);
+        else r.event = abi::x86::kVmEventNmi | kVecNmi, _halted = false;
     }
 }
 
@@ -219,7 +307,7 @@ void Cpu::wait(uint32_t seen, uint64_t until) {
 }
 
 void Cpu::work() {
-    abi::VmRun r{};
+    abi::x86::VmRun r{};
     while (!_machine.stopped()) {
         const uint32_t seen = __atomic_load_n(&_signals, __ATOMIC_SEQ_CST);
         take_signals(r);
@@ -235,13 +323,13 @@ void Cpu::work() {
         until = min(until, _lapic.deadline());
         if (vector >= 0) {
             _halted = false;
-            if (!r.exit.irq_ready || (r.event & abi::kVmEventValid)) r.flags |= abi::kVmRunIrqWindow;
+            if (!r.exit.irq_ready || (r.event & abi::x86::kVmEventValid)) r.flags |= abi::x86::kVmRunIrqWindow;
             else if (!pic) {
                 _lapic.ack(static_cast<uint32_t>(vector));
-                r.event = abi::kVmEventIrq | static_cast<uint32_t>(vector);
-            } else if (const int32_t from_pic = _machine.pic_ack(); from_pic >= 0) r.event = abi::kVmEventIrq | static_cast<uint32_t>(from_pic);
+                r.event = abi::x86::kVmEventIrq | static_cast<uint32_t>(vector);
+            } else if (const int32_t from_pic = _machine.pic_ack(); from_pic >= 0) r.event = abi::x86::kVmEventIrq | static_cast<uint32_t>(from_pic);
         }
-        if (_halted && !(r.event & abi::kVmEventValid)) {
+        if (_halted && !(r.event & abi::x86::kVmEventValid)) {
             wait(seen, until);
             continue;
         }
@@ -249,7 +337,7 @@ void Cpu::work() {
         __atomic_store_n(&_state, uint32_t{kGuest}, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&_signals, __ATOMIC_SEQ_CST) != seen) {
             __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
-            r.flags &= ~abi::kVmRunIrqWindow;
+            r.flags &= ~abi::x86::kVmRunIrqWindow;
             continue;
         }
         const bool ok = run(r);

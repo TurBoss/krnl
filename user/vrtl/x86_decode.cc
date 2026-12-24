@@ -23,7 +23,11 @@ uint8_t form(uint16_t op, bool code64) {
     const uint8_t byte = op & 1u ? 0 : kByte;
     if (op < 0x40) {
         if ((op & 7u) < 4) return kKnown | kModrm | byte;
-        return (op & 7u) == 4 ? kKnown | kImm8 | kByte : (op & 7u) == 5 ? kKnown | kImm : 0;
+        if ((op & 7u) == 4) return kKnown | kImm8 | kByte;
+        if ((op & 7u) == 5) return kKnown | kImm;
+        if (op == 0x06 || op == 0x07 || op == 0x0E || op == 0x16 || op == 0x17 || op == 0x1E || op == 0x1F) return code64 ? 0 : kKnown;
+        if (op == 0x27 || op == 0x2F || op == 0x37 || op == 0x3F) return code64 ? 0 : kKnown;
+        return 0;
     }
     if (op < 0x50) return kKnown;
     if (op < 0x60) return kKnown | kStack;
@@ -41,19 +45,27 @@ uint8_t form(uint16_t op, bool code64) {
     case 0x81: return kKnown | kModrm | kImm;
     case 0x83: return kKnown | kModrm | kImm8;
     case 0x84: case 0x85: case 0x86: case 0x87: case 0x88: case 0x89: case 0x8A: case 0x8B: return kKnown | kModrm | byte;
-    case 0x8C: case 0x8D: return kKnown | kModrm;
+    case 0x8C: case 0x8D: case 0x8E: return kKnown | kModrm;
     case 0x8F: return kKnown | kModrm | kStack;
-    case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: case 0x98: case 0x99: return kKnown;
+    case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: case 0x98: case 0x99: case 0x9B: case 0x9E: case 0x9F: return kKnown;
+    case 0x9A: case 0xEA: return code64 ? 0 : kKnown;
     case 0x9C: case 0x9D: return kKnown | kStack;
     case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4: case 0xA5: case 0xA6: case 0xA7: case 0xAA: case 0xAB: case 0xAC: case 0xAD: case 0xAE: case 0xAF: return kKnown | byte;
     case 0xA8: return kKnown | kImm8 | kByte;
     case 0xA9: return kKnown | kImm;
     case 0xC0: case 0xC1: return kKnown | kModrm | kImm8 | byte;
-    case 0xC2: return kKnown | kImm16 | kStack;
-    case 0xC3: case 0xC9: return kKnown | kStack;
+    case 0xC2: case 0xCA: return kKnown | kImm16 | kStack;
+    case 0xC3: case 0xC9: case 0xCB: case 0xCF: return kKnown | kStack;
+    case 0xC4: case 0xC5: return code64 ? 0 : kKnown | kModrm;
     case 0xC6: return kKnown | kModrm | kImm8 | kByte;
     case 0xC7: return kKnown | kModrm | kImm;
+    case 0xC8: return kKnown | kStack;
+    case 0xCC: return kKnown;
+    case 0xCD: return kKnown | kImm8;
     case 0xD0: case 0xD1: case 0xD2: case 0xD3: return kKnown | kModrm | byte;
+    case 0xD4: case 0xD5: return code64 ? 0 : kKnown | kImm8;
+    case 0xD7: return kKnown;
+    case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF: return kKnown | kModrm;
     case 0xE0: case 0xE1: case 0xE2: case 0xE3: case 0xEB: return kKnown | kImm8 | kStack;
     case 0xE4: case 0xE5: case 0xE6: case 0xE7: return kKnown | kImm8 | byte;
     case 0xE8: case 0xE9: return kKnown | kImm | kStack;
@@ -67,6 +79,8 @@ uint8_t form(uint16_t op, bool code64) {
     if (op >= (kOp0F | 0x90) && op < (kOp0F | 0xA0)) return kKnown | kModrm | kByte;
     if (op >= (kOp0F | 0xC8) && op < (kOp0F | 0xD0)) return kKnown;
     switch (op & 0xFFu) {
+    case 0x31: return op & kOp0F ? kKnown : 0;
+    case 0xA0: case 0xA1: case 0xA8: case 0xA9: return op & kOp0F ? kKnown | kStack : 0;
     case 0xA4: case 0xAC: case 0xBA: return op & kOp0F ? kKnown | kModrm | kImm8 : 0;
     case 0xA3: case 0xA5: case 0xAB: case 0xAD: case 0xAF: case 0xB3: case 0xB6: case 0xB7: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF: return op & kOp0F ? kKnown | kModrm : 0;
     default: return 0;
@@ -154,6 +168,8 @@ bool decode(const uint8_t* p, size_t n, uint8_t mode, Insn& in) {
     } else {
         in.rm = static_cast<uint8_t>((in.op & 7u) | (rex & 1u) << 3); // of the opcodes with a register
         if ((in.op & ~3u) == 0xA0) in.disp = b.number(in.address), in.disp_bytes = in.address;
+        else if (in.op == 0x9A || in.op == 0xEA) in.disp = b.number(in.size), in.disp_bytes = in.size, immediate = 2;
+        else if (in.op == 0xC8) in.disp = b.number(2), in.disp_bytes = 2, immediate = 1;
     }
     in.imm = b.number(immediate), in.imm_bytes = static_cast<uint8_t>(immediate);
     in.len = static_cast<uint8_t>(b.at);

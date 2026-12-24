@@ -17,8 +17,8 @@ public:
     Xms(Vm& vm, HighMemory& memory) : _vm(vm), _memory(memory), _handles(1) {}
     void install();
     bool installed() const { return _installed; }
-    bool multiplex(abi::VmRegs& g); // INT 2Fh; false: not for it
-    void call(abi::VmRegs& g);
+    bool multiplex(abi::x86::VmRegs& g); // INT 2Fh; false: not for it
+    void call(abi::x86::VmRegs& g);
 
 private:
     enum Error : uint8_t {
@@ -39,7 +39,7 @@ private:
         uint32_t dest_offset;
     };
 
-    uint8_t carry_out(abi::VmRegs& g, bool& status);
+    uint8_t carry_out(abi::x86::VmRegs& g, bool& status);
     uint8_t allocate(uint64_t kib, uint64_t& dx);
     uint8_t resize(Handle& h, uint64_t kib);
     uint8_t move(const Move& m);

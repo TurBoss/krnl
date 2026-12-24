@@ -8,6 +8,7 @@
 #include "jit.h"
 #include "jit_state.h"
 #include "x86_decode.h"
+#include "x87.h"
 
 #include <vector>
 
@@ -20,7 +21,7 @@ class Machine;
 
 class Interpreter {
 public:
-    static constexpr uint32_t kHot = 2048; // times until an instruction's region is translated
+    static constexpr uint32_t kHot = 2048, kSoftHot = 64; // times until an instruction's region is translated
 
     Interpreter(Machine& machine, Cpu& cpu, uint32_t hot = kHot) : _machine(machine), _cpu(cpu), _hot(hot) { _state.interpreter = this; } // hot 0: never
 
@@ -30,7 +31,7 @@ public:
     // With masked only while interrupts are off. With other CPUs in the machine it carries out just one, as its accesses
     // to RAM are not atomic.
     bool run(uint64_t until, bool masked = false);
-    void translate(bool on) { _hot = on ? kHot : 0; }
+    void translate(bool on);
     const Jit& jit() const { return _jit; }
 
 private:
@@ -80,6 +81,7 @@ private:
 
     bool step(const Insn& in);
     bool step_0f(const Insn& in);
+    bool step_x87(const Insn& in);
     bool string(const Insn& in);
     uint32_t plane_run(const Insn& in, bool from, uint32_t most);
     bool string_io(const Insn& in);
@@ -97,12 +99,13 @@ private:
     void push(uint32_t bytes, uint64_t v);
     uint64_t pop(uint32_t bytes);
     void jump(uint64_t to, uint32_t bytes);
+    bool load_seg(Seg seg, uint16_t sel);
 
     Machine& _machine;
     Cpu& _cpu;
     uint32_t _hot;
     JitState _state{};
-    abi::VmRegs& _g = _state.g;
+    abi::x86::VmRegs& _g = _state.g;
     Jit _jit{*this};
     JitShape _shape{};
     uint8_t _mode = 0, _stack = 0; // bytes of addresses in the code and stack segments
@@ -112,6 +115,7 @@ private:
     uint32_t _tlb_map_gen = 0;
     std::vector<Page> _pages{};
     std::vector<Cached> _insns{};
+    X87 _x87{};
 };
 
 } // namespace vrtl

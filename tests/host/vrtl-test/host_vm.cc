@@ -12,7 +12,7 @@ abi::VmRegs g_regs;
 namespace vrtl {
 
 Vm::~Vm() { free(_ram); }
-bool Vm::create(uint64_t bytes, bool) {
+bool Vm::create(uint64_t bytes, bool, uint64_t) {
     _ram = static_cast<uint8_t*>(calloc(1, bytes));
     _ram_size = bytes;
     _caps.max_gpa = 1ull << 40;
@@ -41,7 +41,7 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
     ++_map_gen;
     return true;
 }
-int32_t Vm::call(abi::IoRing&, abi::VmOp op, void* arg, uint32_t) {
+int32_t Vm::call(abi::IoRing&, abi::VmOp op, void* arg, uint64_t, uint64_t, uint64_t) {
     op == abi::kVmGetRegs ? memcpy(arg, &g_regs, sizeof(g_regs)) : memcpy(&g_regs, arg, sizeof(g_regs));
     return 0;
 }

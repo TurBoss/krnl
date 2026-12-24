@@ -22,7 +22,7 @@ void Xms::install() {
     _installed = true;
 }
 
-bool Xms::multiplex(abi::VmRegs& g) {
+bool Xms::multiplex(abi::x86::VmRegs& g) {
     const uint16_t ax = static_cast<uint16_t>(g.rax);
     if (!_installed || (ax != 0x4300 && ax != 0x4310)) return false;
     if (ax == 0x4300) g.rax = (g.rax & ~0xFFull) | 0x80u;
@@ -30,7 +30,7 @@ bool Xms::multiplex(abi::VmRegs& g) {
     return true;
 }
 
-void Xms::call(abi::VmRegs& g) {
+void Xms::call(abi::x86::VmRegs& g) {
     bool status = true; // AX tells whether it went well
     const uint8_t error = carry_out(g, status);
     if (status) set16(g.rax, error == kOk);
@@ -43,7 +43,7 @@ uint32_t Xms::free_handles() const {
     return static_cast<uint32_t>(kMostHandles - used);
 }
 
-uint8_t Xms::carry_out(abi::VmRegs& g, bool& status) {
+uint8_t Xms::carry_out(abi::x86::VmRegs& g, bool& status) {
     const uint8_t function = static_cast<uint8_t>(g.rax >> 8);
     Handle* const h = handle(g.rdx);
     const uint64_t largest = _memory.largest() >> 10, total = _memory.free_bytes() >> 10;

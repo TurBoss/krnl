@@ -40,8 +40,8 @@ bool read_fd(int fd, Image& image) {
 } // namespace
 
 // Registers for the entry of a program
-static void enter(abi::VmRegs& g, uint16_t psp, uint16_t cs, uint16_t ip, uint16_t ss, uint16_t sp) {
-    auto seg = [](uint16_t s, uint16_t attributes) { return abi::VmSeg{s, attributes, 0xFFFF, static_cast<uint64_t>(s) << 4}; };
+static void enter(abi::x86::VmRegs& g, uint16_t psp, uint16_t cs, uint16_t ip, uint16_t ss, uint16_t sp) {
+    auto seg = [](uint16_t s, uint16_t attributes) { return abi::x86::VmSeg{s, attributes, 0xFFFF, static_cast<uint64_t>(s) << 4}; };
     g.rax = g.rbx = g.rcx = g.rdx = g.rsi = g.rdi = g.rbp = 0;
     g.cs = seg(cs, kSegCode16), g.ss = seg(ss, kSegData16);
     g.ds = g.es = seg(psp, kSegData16);

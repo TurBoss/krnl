@@ -20,12 +20,12 @@ public:
     Cpu(Machine& machine, Vm& vm, uint32_t index) : _machine(machine), _vm(vm), _index(index), _lapic(machine, index) { usr::ring_init(_ring); }
 
     // For its own thread only
-    bool get_regs(abi::VmRegs& r) { return _vm.call(_ring, abi::kVmGetRegs, &r, _index) == 0; }
-    bool set_regs(abi::VmRegs& r) { return _vm.call(_ring, abi::kVmSetRegs, &r, _index) == 0; }
-    bool run(abi::VmRun& r); // or prints why it cannot
-    bool handle(abi::VmRun& r, uint64_t until); // the exit; false if it cannot
-    bool interrupt(abi::VmRun& r, uint32_t vector); // to the firmware, if that delivers this vector
-    void report(const abi::VmRun& r);
+    bool get_regs(abi::x86::VmRegs& r) { return _vm.software() ? _vm.get_regs(r) : _vm.call(_ring, abi::kVmGetRegs, &r, _index) == 0; }
+    bool set_regs(const abi::x86::VmRegs& r) { return _vm.software() ? _vm.set_regs(r) : _vm.call(_ring, abi::kVmSetRegs, const_cast<abi::x86::VmRegs*>(&r), _index) == 0; }
+    bool run(abi::x86::VmRun& r); // or prints why it cannot
+    bool handle(abi::x86::VmRun& r, uint64_t until); // the exit; false if it cannot
+    bool interrupt(abi::x86::VmRun& r, uint32_t vector); // to the firmware, if that delivers this vector
+    void report(const abi::x86::VmRun& r);
     Lapic& lapic() { return _lapic; }
     Interpreter& interpreter() { return _interpreter; }
     bool take_halt() { // whether it has halted, once
@@ -55,9 +55,10 @@ private:
     void work();
     void set_dead(bool on) { __atomic_store_n(&_dead, on, __ATOMIC_SEQ_CST); }
     void wait(uint32_t seen, uint64_t until);
-    void take_signals(abi::VmRun& r);
-    bool fault(abi::VmRun& r, uint32_t vector, uint32_t error);
-    void cpuid(abi::VmRun& r) const;
+    void take_signals(abi::x86::VmRun& r);
+    bool run_software(abi::x86::VmRun& r);
+    bool fault(abi::x86::VmRun& r, uint32_t vector, uint32_t error);
+    void cpuid(abi::x86::VmRun& r) const;
     bool msr(uint32_t index, bool read, uint64_t& v);
 
     Machine& _machine;

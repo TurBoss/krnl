@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/vm.h"
+#include "abi/vm_x86.h"
 #include "common/ring_client.h"
 
 #include <stddef.h>
@@ -20,6 +21,8 @@ public:
     static bool query(abi::VmCaps& caps);
     // Creates the VM with bytes of RAM from address base; prints why it cannot.
     bool create(uint64_t bytes, bool user = false, uint64_t base = 0); // user: for a DOS program, by VM86 if the kernel has it
+    bool create_software(uint64_t bytes); // userspace RAM and x86 registers, run by the interpreter and JIT
+    bool software() const { return _software; }
 
     abi::IoRing& ring() { return _ring; } // of the process
     const abi::VmCaps& caps() const { return _caps; }
@@ -112,8 +115,14 @@ public:
     void give_back(abi::IoRing& ring, uint8_t* p, uint64_t bytes);
 
     bool set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors);
-    bool get_regs(abi::VmRegs& r) { return op(abi::kVmGetRegs, &r) == 0; } // of the first vCPU
-    bool set_regs(abi::VmRegs& r) { return op(abi::kVmSetRegs, &r) == 0; }
+    bool get_regs(abi::x86::VmRegs& r) {
+        if (_software) return r = _soft_regs, true;
+        return op(abi::kVmGetRegs, &r) == 0;
+    } // of the first vCPU
+    bool set_regs(const abi::x86::VmRegs& r) {
+        if (_software) return _soft_regs = r, true;
+        return op(abi::kVmSetRegs, const_cast<abi::x86::VmRegs*>(&r)) == 0;
+    }
 
     // From any thread, each with its own ring
     int32_t call(abi::IoRing& ring, abi::VmOp op, void* arg, uint64_t aux0, uint64_t aux1 = 0, uint64_t aux2 = 0);
@@ -143,6 +152,8 @@ private:
     uint32_t _shown_count = 0;
     uint32_t _shown_seq = 0;
     uint32_t _map_gen = 0;
+    bool _software = false;
+    abi::x86::VmRegs _soft_regs{};
 };
 
 } // namespace vrtl

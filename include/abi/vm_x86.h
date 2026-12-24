@@ -6,7 +6,7 @@
 
 #include <stdint.h>
 
-namespace abi {
+namespace abi::x86 {
 
 struct VmSeg {
     uint16_t selector;
@@ -65,4 +65,25 @@ struct VmRun {
 inline bool vm_exit_writes(const VmExit& e) { return e.io_is_in == 0; } // kVmExitMmio
 inline void vm_run_again(VmRun& r) { r.event = 0; } // after the kernel filled a page: the vCPU has the event
 
+} // namespace abi::x86
+
+#if defined(__x86_64__) || defined(__i386__)
+namespace abi {
+
+using x86::VmSeg;
+using x86::VmRegs;
+using x86::VmExit;
+using x86::VmRun;
+using x86::kVmEventValid;
+using x86::kVmEventError;
+using x86::kVmEventIrq;
+using x86::kVmEventNmi;
+using x86::kVmEventFault;
+using x86::kVmEventSoftInt;
+using x86::kVmRunGprs;
+using x86::kVmRunIrqWindow;
+using x86::vm_exit_writes;
+using x86::vm_run_again;
+
 } // namespace abi
+#endif

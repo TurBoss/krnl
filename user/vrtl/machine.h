@@ -34,16 +34,16 @@ class Mouse;
 constexpr uint16_t kFirmwarePort = 0xE5, kVideoPort = 0xE6; // the latter for the code of VBE that programs call in protected mode
 class Firmware {
 public:
-    virtual void service(Machine& machine, abi::VmRegs& regs) = 0;
-    virtual void video_service(Machine& machine, abi::VmRegs& regs, uint8_t function) = 0;
+    virtual void service(Machine& machine, abi::x86::VmRegs& regs) = 0;
+    virtual void video_service(Machine& machine, abi::x86::VmRegs& regs, uint8_t function) = 0;
     virtual void type(Machine& machine, uint8_t c) = 0; // a byte of the terminal, which is the keyboard
     virtual bool room(Machine& machine) const = 0;      // for such a byte
     virtual Mouse* mouse() { return nullptr; }          // its driver for the pointer of the screen
     // Protected mode in ring 3 (kVmCapUser32), where the CPU leaves all interrupts and exceptions to the firmware
     virtual bool protected_mode() const { return false; }
     virtual bool takes(uint32_t /*vector*/) const { return false; }
-    virtual void interrupt(abi::VmRegs& /*regs*/, uint32_t /*vector*/) {}
-    virtual void fault(abi::VmRegs& /*regs*/, uint32_t /*vector*/, uint32_t /*error*/) {}
+    virtual void interrupt(abi::x86::VmRegs& /*regs*/, uint32_t /*vector*/) {}
+    virtual void fault(abi::x86::VmRegs& /*regs*/, uint32_t /*vector*/, uint32_t /*error*/) {}
 
 protected:
     ~Firmware() = default;

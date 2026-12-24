@@ -85,7 +85,7 @@ void Machine::run_alone() {
     Cpu& cpu = *_cpus[0];
     _next_frame = kNever;
     uint64_t next_input = _console.is_terminal() && !_console.at_end() ? 0 : kNever;
-    abi::VmRun r{};
+    abi::x86::VmRun r{};
     while (!stopped()) {
         const uint64_t now = now_ns();
         if (now >= next_input) {
@@ -96,8 +96,8 @@ void Machine::run_alone() {
         show_frame(now);
         uint64_t until = 0;
         if (tick(now, until)) {
-            if (!r.exit.irq_ready || (r.event & abi::kVmEventValid)) r.flags |= abi::kVmRunIrqWindow;
-            else if (const uint32_t vector = static_cast<uint32_t>(pic_ack()); !cpu.interrupt(r, vector)) r.event = abi::kVmEventIrq | vector;
+            if (!r.exit.irq_ready || (r.event & abi::x86::kVmEventValid)) r.flags |= abi::x86::kVmRunIrqWindow;
+            else if (const uint32_t vector = static_cast<uint32_t>(pic_ack()); !cpu.interrupt(r, vector)) r.event = abi::x86::kVmEventIrq | vector;
         }
         until = min(until, min(next_input, _next_frame));
         // With interrupts off the CPU would not tell about a POPF that opens them.

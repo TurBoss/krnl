@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/vm.h"
+#include "abi/vm_x86.h"
 
 #include <stdint.h>
 
@@ -29,7 +30,7 @@ struct JitState {
         uintptr_t host = 0;
     };
 
-    abi::VmRegs g{};
+    abi::x86::VmRegs g{};
     uint32_t flags = 0; // FlagOp, and the bytes of its operands from bit 8 on
     uint32_t a = 0, b = 0, c = 0;
     int32_t budget = 0;  // instructions until the code returns, counted in loops

@@ -8,7 +8,7 @@
 #include "hw/arm_el2.h"
 #include "libc/stdio.h"
 
-namespace vrtl {
+namespace vrtl::arm64 {
 
 using namespace hw::arm;
 
@@ -126,4 +126,4 @@ bool Vcpu::handle(abi::VmRun& r) {
     }
 }
 
-} // namespace vrtl
+} // namespace vrtl::arm64

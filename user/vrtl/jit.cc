@@ -21,7 +21,9 @@ Flow flow(const Insn& in) {
     case 0xE9: case 0xEB: return Flow::kJump;
     case 0xC2: case 0xC3: case 0xE8: return Flow::kLeave;
     case 0xFF: return which == 2 || which == 4 ? Flow::kLeave : which == 3 || which == 5 ? Flow::kStop : Flow::kPlain;
-    case 0x9D: case 0xFA: case 0xFB: return Flow::kStop; // may end the interpreter's run
+    case 0x07: case 0x17: case 0x1F: case 0x8E: case 0x9A: case 0x9B: case 0xC4: case 0xC5: case 0xCA: case 0xCB:
+    case 0xCC: case 0xCD: case 0xCF: case 0xEA: case kOp0F | 0xA1: case kOp0F | 0xA9:
+    case 0x9D: case 0xFA: case 0xFB: return Flow::kStop; // may change segments or end the interpreter's run
     default: return Flow::kPlain;
     }
 }

@@ -40,7 +40,7 @@ bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     _files[2] = {File::kConsole, 2, 1, {}};
     std::string tail;
     for (int i = 0; i < argc; ++i) tail += ' ', tail += argv[i];
-    abi::VmRegs regs{};
+    abi::x86::VmRegs regs{};
     if (!_vm.get_regs(regs)) return false;
     _machine = &machine, _g = &regs;
     const uint16_t error = execute(path, 0, tail, true, 0);

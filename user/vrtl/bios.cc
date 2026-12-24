@@ -58,7 +58,7 @@ void Bios::set_flag(uint64_t flag, bool on) {
     _vm.put(at, static_cast<uint16_t>(on ? f | flag : f & ~flag));
 }
 
-void Bios::service(Machine& machine, abi::VmRegs& regs) {
+void Bios::service(Machine& machine, abi::x86::VmRegs& regs) {
     if (regs.cs.selector != kRom) return;
     _machine = &machine, _g = &regs;
     const uint32_t at = static_cast<uint16_t>(regs.rip);

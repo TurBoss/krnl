@@ -8,6 +8,7 @@
 
 namespace vrtl {
 
+#if defined(__x86_64__) || defined(__i386__)
 uint64_t rdtsc() {
     uint32_t lo, hi;
     asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
@@ -42,5 +43,9 @@ uint32_t measure_tsc_khz() {
     const uint64_t khz = dc / dt * 1'000'000u + dc % dt * 1'000'000u / dt;
     return khz == 0 ? 1u : khz > 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<uint32_t>(khz);
 }
+#else
+uint64_t rdtsc() { return now_ns(); }
+uint32_t measure_tsc_khz() { return 1'000'000u; }
+#endif
 
 } // namespace vrtl

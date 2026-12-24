@@ -81,7 +81,7 @@ bool Dpmi::wide(uint16_t selector) {
 }
 
 // Functions 00xxh
-uint16_t Dpmi::descriptors(abi::VmRegs& g) {
+uint16_t Dpmi::descriptors(abi::x86::VmRegs& g) {
     const uint32_t bx = g.rbx & 0xFFFFu, cx = g.rcx & 0xFFFFu, dx = g.rdx & 0xFFFFu, function = g.rax & 0xFFu;
     auto low = [](uint64_t& r, uint32_t v) { r = (r & ~0xFFFFull) | (v & 0xFFFFu); };
     if (function == 0x00) {
@@ -116,7 +116,7 @@ uint16_t Dpmi::descriptors(abi::VmRegs& g) {
     case 0x01:
         *d = 0, _used[bx >> 3] = 0;
         update(bx);
-        for (abi::VmSeg* s : {&g.ds, &g.es, &g.fs, &g.gs})
+        for (abi::x86::VmSeg* s : {&g.ds, &g.es, &g.fs, &g.gs})
             if ((s->selector ^ bx) < 4u) *s = {};
         return 0;
     case 0x06: return low(g.rcx, base(*d) >> 16), low(g.rdx, base(*d)), uint16_t{0};

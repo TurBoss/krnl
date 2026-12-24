@@ -64,7 +64,7 @@ uint8_t Bios::disk_transfer(const Disk& d, uint64_t sector, uint32_t count, uint
 }
 
 void Bios::disk() {
-    abi::VmRegs& g = *_g;
+    abi::x86::VmRegs& g = *_g;
     const uint8_t function = ah(), drive = static_cast<uint8_t>(g.rdx);
     const auto finish = [&](uint8_t status) {
         _disk_status = status;
