@@ -15,7 +15,7 @@
 #include "hal/common/x86_cache.h"
 
 namespace kern::agp {
-extern const Family kIntel, kAli, kAmdK7, kSis, kVia, kAti, kEfficeon, kNvidia, kServerWorks;
+extern const Family kIntel, kAli, kAmdK7, kSis, kVia, kAti, kEfficeon, kNvidia, kServerWorks, kAmd64;
 }
 
 using namespace kern::agp;
@@ -201,6 +201,17 @@ const Chipset* find(const Family& f, uint16_t device) {
 }
 
 void bar(Ctx& c, uint32_t i, uint64_t a, uint64_t size) { c.bar[i] = a, c.bar_size[i] = size; }
+
+// Northbridges of K8 nodes 0 .. n-1 with an aperture; their flushes finish at once
+void k8_nodes(Model& m, uint32_t n, uint32_t ctl, uint32_t base) {
+    for (uint32_t i = 0; i < n; ++i) {
+        const Bdf d{0, static_cast<uint8_t>(0x18 + i), 3};
+        m.at(d, 0) = 0x11031022u, m.at(d, 0x90) = ctl, m.at(d, 0x94) = base;
+    }
+    m.on_cfg_write = [&m](Bdf d, uint16_t reg) {
+        if (d.slot >= 0x18 && reg == 0x9c) m.at(d, 0x9c) &= ~1u;
+    };
+}
 
 std::vector<Case> cases() {
     std::vector<Case> v;
@@ -444,12 +455,60 @@ std::vector<Case> cases() {
         k.pte = 0x7654001u;
         v.push_back(k);
     }
+    // K8: the northbridge's aperture of every node (here two), the table at bits 39:12 in 31:4, the flush of each node
+    {
+        Case k = base("amd64 8151, aperture of the northbridges", find(kAmd64, 0x7454), 0xe0000000u, 128);
+        k.setup = [](Model& m) {
+            m.at(kHost, 0xa0) = 0x00300002u, m.at(kHost, 0xb4) = 0x0f30u; // the bridge's 64 MiB: the larger northbridge's stays
+            k8_nodes(m, 2, 0x4u, 0x70u);
+        };
+        k.table_reach = 1ull << 40;
+        for (int n = 0; n < 2; ++n) k.enable.insert(k.enable.end(), {{'c', 0x94, 4, 0x70}, {'c', 0x98, 4, 0x12300}, {'c', 0x90, 4, 0x45}});
+        k.flush = {{'c', 0x9c, 4, 1}, {'c', 0x9c, 4, 1}};
+        k.enable.insert(k.enable.end(), k.flush.begin(), k.flush.end());
+        k.disable = {{'c', 0x90, 4, 0x44}, {'c', 0x90, 4, 0x44}};
+        k.pte = 0x7654003u;
+        v.push_back(k);
+    }
+    // K8 with an nForce3 and no aperture in the northbridge: the bridge's, copied into the nForce3's registers
+    {
+        Case k = base("amd64 nForce3, aperture of the bridge", find(kAmd64, 0x00d1), 0xd0000000u, 128);
+        k.setup = [](Model& m) {
+            m.at(kHost, 0x10) = 0xd0000008u, m.at(kHost, 0xa0) = 0x00300002u, m.at(kHost, 0xb4) = 0x0f20u;
+            m.at({0, 11, 0}, 0) = 0x00e210deu, m.at({0, 11, 0}, 0xa8) = 0x5u;
+            k8_nodes(m, 1, 0, 0);
+        };
+        k.fill = [](Ctx& c) { bar(c, 0, 0xd0000000u, 128u << 20); };
+        k.table_reach = 1ull << 40;
+        k.enable = {{'c', 0x10, 4, 0xd0000008u}, {'c', 0xa8, 4, 0xc},       {'c', 0x50, 4, 0xd0000000u}, {'c', 0x54, 4, 0xd7ffffffu},
+                    {'c', 0xd8, 4, 0xd0000000u}, {'c', 0xdc, 4, 0xd7ffffffu}, {'c', 0x94, 4, 0x68},        {'c', 0x98, 4, 0x12300},
+                    {'c', 0x90, 4, 0x45},        {'c', 0x9c, 4, 1}};
+        k.flush = {{'c', 0x9c, 4, 1}};
+        k.disable = {{'c', 0x90, 4, 0x44}};
+        k.pte = 0x7654003u;
+        v.push_back(k);
+    }
+    // K8 with a ULi bridge: the northbridge's aperture copied into its BAR and the partner at device 0 (here itself)
+    {
+        Case k = base("amd64 ULi, aperture copies", find(kAmd64, 0x1689), 0xe0000000u, 64);
+        k.setup = [](Model& m) {
+            m.at(kHost, 0x00) = 0x168910b9u, m.at(kHost, 0x10) = 0x00000008u, m.at(kHost, 0xa0) = 0x00300002u, m.at(kHost, 0xb4) = 0xffffu;
+            k8_nodes(m, 1, 0x2u, 0x70u);
+        };
+        k.table_reach = 1ull << 40;
+        k.enable = {{'c', 0x10, 4, 0xe0000008u}, {'c', 0x50, 4, 0xe0000000u}, {'c', 0x54, 4, 0xe3ffffffu}, {'c', 0x94, 4, 0x70},
+                    {'c', 0x98, 4, 0x12300},     {'c', 0x90, 4, 0x43},        {'c', 0x9c, 4, 1}};
+        k.flush = {{'c', 0x9c, 4, 1}};
+        k.disable = {{'c', 0x90, 4, 0x42}};
+        k.pte = 0x7654003u;
+        v.push_back(k);
+    }
     return v;
 }
 
 // Every entry of every family has a case of its ops and parameters, and each case fails with all the others
 void entries() {
-    const Family* fams[] = {&kIntel, &kAli, &kAmdK7, &kSis, &kVia, &kAti, &kEfficeon, &kNvidia, &kServerWorks};
+    const Family* fams[] = {&kIntel, &kAli, &kAmdK7, &kSis, &kVia, &kAmd64, &kAti, &kEfficeon, &kNvidia, &kServerWorks};
     const std::vector<Case> all = cases();
     for (const Case& k : all) check(k.row && run(k, *k.row, true), std::string(k.name) + " on its own entry");
     for (const Family* f : fams)
@@ -653,6 +712,66 @@ void nforce_iorr() {
     check(c.ops->probe(c) == abi::kErrNotImpl, "nforce iorr: no kernel MSR access, no GART");
 }
 
+// K8: a GART already on is refused (never shared with an IOMMU), every node gets the same table, unclaim puts each
+// node's own registers back, a flush that never finishes ends
+void k8() {
+    const Chipset& row = *find(kAmd64, 0x7454);
+    auto ctx = [&](Ctx& c) {
+        c.hw = &kHw, c.row = &row, c.ops = row.ops, c.dev = kHost, c.agp = kHost, c.cap = 0xa0;
+        bar(c, 0, 0xe0000000u, 64u << 20);
+    };
+    auto setup = [](Model& m, uint32_t nodes) {
+        m.at(kHost, 0xa0) = 0x00300002u, m.at(kHost, 0xb4) = 0xffffu;
+        k8_nodes(m, nodes, 0x4u, 0x70u);
+        for (uint32_t i = 0; i < nodes; ++i) m.at({0, static_cast<uint8_t>(0x18 + i), 3}, 0x98) = 0x100u * (i + 1);
+    };
+    Model m;
+    g = &m;
+    setup(m, 3);
+    m.at({0, 0x1a, 3}, 0x90) |= 1u;
+    Ctx c;
+    ctx(c);
+    check(row.ops->probe(c) == abi::kErrBusy, "amd64: a GART already translating on any node is refused");
+    m = Model{};
+    setup(m, 0);
+    c = Ctx{}, ctx(c);
+    check(row.ops->probe(c) == abi::kErrNoEnt, "amd64: no northbridge, no GART");
+    m = Model{};
+    setup(m, 3);
+    m.at({0, 0x19, 3}, 0x90) = 0x30u, m.at({0, 0x19, 3}, 0x94) = 0x60u; // another size and base, I/O and CPU accesses off
+    const auto before = m.cfg;
+    c = Ctx{}, ctx(c);
+    check(row.ops->probe(c) == 0 && c.geo.aper_bus == 0xe0000000u && c.geo.aper_size == 128u << 20, "amd64: node 0's aperture");
+    check(row.ops->claim(c) == 0, "amd64: claim");
+    check(row.ops->pte(0x1234567000ull) == 0x34567123u, "amd64: entry bits 39:32 in 11:4");
+    const uint64_t leaves[1] = {kTable};
+    row.ops->enable(c, Tables{kTable, leaves, 1, kScratch});
+    bool same = true;
+    for (uint8_t i = 0; i < 3; ++i) {
+        const Bdf n{0, static_cast<uint8_t>(0x18 + i), 3};
+        same = same && m.at(n, 0x90) == 0x45u && m.at(n, 0x94) == 0x70u && m.at(n, 0x98) == 0x12300u;
+    }
+    check(same, "amd64: every node the same aperture, table and translation");
+    row.ops->disable(c);
+    row.ops->unclaim(c);
+    check(m.cfg == before, "amd64: each node's registers back after disable");
+    m.on_cfg_write = nullptr; // the flush never finishes
+    m.log.clear();
+    row.ops->flush(c);
+    check(m.log.size() > 3 && m.log.size() < 400000, "amd64: a flush that never finishes ends");
+    m_release(c.saved, c.saved_bytes);
+    // nForce3 with an aperture its registers cannot hold
+    m = Model{};
+    setup(m, 1);
+    m.at({0, 0x18, 3}, 0x90) = 0xcu; // 2 GiB
+    m.at({0, 0x18, 3}, 0x94) = 0x40u;
+    m.at({0, 11, 0}, 0) = 0x00e210deu;
+    const Chipset& nf = *find(kAmd64, 0x00d1);
+    c = Ctx{};
+    c.hw = &kHw, c.row = &nf, c.ops = nf.ops, c.dev = kHost, c.agp = kHost, c.cap = 0xa0;
+    check(nf.ops->probe(c) == abi::kErrNoEnt, "amd64: nForce3 without a size for the aperture");
+}
+
 // Revoke on a chipset that keeps translating: before its tables are kept, every entry at the scratch page and flushed,
 // then every reference dropped; the directory still lists only leaves of scratch entries
 void sealed_tables() {
@@ -732,6 +851,7 @@ int main() {
     table();
     nforce_iorr();
     sealed_tables();
+    k8();
     aperture();
     cache();
     std::printf("%s: %d checks, %d failed\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);
