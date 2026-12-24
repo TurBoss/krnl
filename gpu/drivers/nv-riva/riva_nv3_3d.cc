@@ -297,6 +297,44 @@ void records(RivaDev* d, const uint32_t (&rec)[3][kD3dVertexWords], uint32_t fro
         for (uint32_t i = 0; i < kD3dVertexWords; ++i) nv3_mthd(d, kScD3d, d3d_vertex(k) + 4 * i, rec[k][i]);
 }
 
+// Screen and texture coordinates of the triangle at first; false for one without area, which traps in PGRAPH's setup
+bool tri_coords(const Draw& dr, const tnl::Batch& b, uint32_t first, float (&xs)[3], float (&ys)[3], double (&s)[3], double (&t)[3], double (&wq)[3],
+                double (&us)[3], double (&vs)[3]) {
+    const tnl::Vertex* v[3] = {&b.vertex(first), &b.vertex(first + 1), &b.vertex(first + 2)};
+    const double area = (double{v[1]->x} - v[0]->x) * (double{v[2]->y} - v[0]->y) - (double{v[2]->x} - v[0]->x) * (double{v[1]->y} - v[0]->y);
+    if (area == 0.0) return false;
+    for (uint32_t k = 0; k < 3; ++k) {
+        xs[k] = v[k]->x, ys[k] = v[k]->y, wq[k] = v[k]->rhw, s[k] = t[k] = 0;
+        if (dr.tex && b.units) {
+            const float* tc = b.tex(first + k, 0);
+            wq[k] = double{v[k]->rhw} * tc[3], s[k] = double{tc[0]} / tc[3], t[k] = dr.one_row ? 0.5 : double{tc[1]} / tc[3];
+        }
+        us[k] = s[k] * dr.tw * wq[k], vs[k] = t[k] * dr.th * wq[k];
+    }
+    return true;
+}
+
+// The level of the triangle at first, and whether its filter is linear on a level that is not square
+uint32_t tri_level(const Draw& dr, const float (&xs)[3], const float (&ys)[3], const double (&us)[3], const double (&vs)[3], const double (&wq)[3], bool& linear,
+                   bool& oblong) {
+    bool minify = false;
+    const uint32_t level = pick_level(dr, xs, ys, us, vs, wq, minify), lg = dr.l.log2[level];
+    linear = (minify ? dr.min : dr.mag) == PipeFilter::kLinear;
+    oblong = linear && (dim(dr.w, level) != 1u << lg || dim(dr.h, level) != 1u << lg);
+    return level;
+}
+
+// Whether a textured triangle of b has a linear filter on a level that is not square
+bool oblong_linear(const Draw& dr, const tnl::Batch& b) {
+    for (uint32_t first = 0; dr.tex && first + 3 <= b.verts; first += 3) {
+        float xs[3], ys[3];
+        double s[3], t[3], wq[3], us[3], vs[3];
+        bool linear, oblong;
+        if (tri_coords(dr, b, first, xs, ys, s, t, wq, us, vs) && (tri_level(dr, xs, ys, us, vs, wq, linear, oblong), oblong)) return true;
+    }
+    return false;
+}
+
 bool nv3_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     RivaDev* d = dev_of(self);
     if (d->dead) return pipe_decline(*self, "riva: engine locked up");
@@ -309,25 +347,15 @@ bool nv3_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     nv3_set_clip(d, dr.clip.x, dr.clip.y, dr.clip.w, dr.clip.h);
     for (uint32_t first = 0; first + 3 <= b.verts; first += 3) {
         const tnl::Vertex* v[3] = {&b.vertex(first), &b.vertex(first + 1), &b.vertex(first + 2)};
-        const double area = (double{v[1]->x} - v[0]->x) * (double{v[2]->y} - v[0]->y) - (double{v[2]->x} - v[0]->x) * (double{v[1]->y} - v[0]->y);
-        if (area == 0.0) continue; // they trap in the setup of PGRAPH
         float xs[3], ys[3];
-        double s[3] = {}, t[3] = {}, wq[3], us[3], vs[3];
-        for (uint32_t k = 0; k < 3; ++k) {
-            xs[k] = v[k]->x, ys[k] = v[k]->y, wq[k] = v[k]->rhw;
-            if (dr.tex && b.units) {
-                const float* tc = b.tex(first + k, 0);
-                wq[k] = double{v[k]->rhw} * tc[3], s[k] = double{tc[0]} / tc[3], t[k] = dr.one_row ? 0.5 : double{tc[1]} / tc[3];
-            }
-            us[k] = s[k] * dr.tw * wq[k], vs[k] = t[k] * dr.th * wq[k];
-        }
+        double s[3], t[3], wq[3], us[3], vs[3];
+        if (!tri_coords(dr, b, first, xs, ys, s, t, wq, us, vs)) continue;
         uint32_t off = d->scratch_off, fmt = kTexMinLog2 << kTfMaxShift | kTexMinLog2 << kTfMinShift | kTfX1R5G5B5 << kTfFormatShift, ctl = dr.ctl, ctl2 = dr.ctl2;
         double ds = 0, dt = 0;
         if (dr.tex) {
-            bool minify = false;
-            const uint32_t level = pick_level(dr, xs, ys, us, vs, wq, minify), lg = dr.l.log2[level];
-            const bool linear = (minify ? dr.min : dr.mag) == PipeFilter::kLinear;
-            if (linear && (dim(dr.w, level) != 1u << lg || dim(dr.h, level) != 1u << lg)) note(self, "linear filter of a texture that is not square");
+            bool linear, oblong;
+            const uint32_t level = tri_level(dr, xs, ys, us, vs, wq, linear, oblong), lg = dr.l.log2[level];
+            if (oblong) note(self, "linear filter of a texture that is not square");
             off = dr.base + dr.l.off[level], fmt = lg << kTfMaxShift | lg << kTfMinShift | dr.f.hw << kTfFormatShift;
             if (linear) ctl |= kCtlLinear, ctl2 |= kCtlLinear;
             // coordinates of repeating axes near 0 like the vendor's; the bilinear filter has its texel origin at the corner
@@ -461,7 +489,16 @@ bool nv3_fixed_exact(FbDev* self, const pipe::State& st) {
         Draw dr;
         bool failed;
         prepare(dev_of(self), st, dr, failed);
+        self->fixed_batch_check = dr.tex && (dr.min == PipeFilter::kLinear || dr.mag == PipeFilter::kLinear);
     }, kKept);
+}
+
+// FbDev::fixed_batch_exact: no linear filter on a level of b's triangles that is not square
+bool nv3_fixed_batch_exact(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    Draw dr;
+    bool failed, on = false;
+    fixed_exact_by_notes(*self, [&] { on = prepare(dev_of(self), st, dr, failed); });
+    return !on || !oblong_linear(dr, b) || pipe_decline(*self, "linear filter of a texture that is not square");
 }
 
 // A texel of a level: squares of the longer side in Morton order, the shorter side's texels repeated
@@ -491,7 +528,7 @@ void nv3_init_pipe(FbDev& b) {
     b.pipe_tex_size = nv3_tex_size, b.pipe_zs_size = nullptr;
     b.pipe_tex_write = nv3_tex_write, b.pipe_tex_read = nv3_tex_read;
     b.pipe_clear = nv3_pipe_clear, b.pipe_blit = nv3_pipe_blit, b.draw_tris = nv3_draw_tris;
-    b.fixed_exact = nv3_fixed_exact, b.cpu_tex_view = nv3_cpu_tex_view;
+    b.fixed_exact = nv3_fixed_exact, b.fixed_batch_exact = nv3_fixed_batch_exact, b.cpu_tex_view = nv3_cpu_tex_view;
 }
 
 } // namespace fb::riva::nv3

@@ -456,7 +456,7 @@ void emit(VirgeDev* s, const Draw& d, const uint32_t (&base)[kTriStateRegs], uin
     uint32_t block[kTriTexDwords], state[kTriStateRegs], n = 0;
     bool affine = false;
     const Vert* vv[3] = {&t[0], &t[1], &t[2]};
-    if (!setup(d, vv, level, block, n, affine, range)) return;
+    if (!setup(d, vv, level, block, n, affine, range) || !s) return;
     __builtin_memcpy(state, base, sizeof state);
     state[kCmd] |= do_cmd(!d.st.tex ? kDoGouraud : affine ? d.st.cmd - 4u : d.st.cmd);
     if (!s->tri_valid || __builtin_memcmp(state, s->tri_state, sizeof state)) {
@@ -467,12 +467,8 @@ void emit(VirgeDev* s, const Draw& d, const uint32_t (&base)[kTriStateRegs], uin
     ++s->triangles;
 }
 
-bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
-    VirgeDev* s = dev_of(self);
-    Draw d;
-    bool failed;
-    if (!prepare(s, st, d, failed)) return !failed;
-    if (b.verts < 3) return true;
+// The triangles of b, false when a value is beyond the range of the engine; s null: only that answer
+bool triangles(VirgeDev* s, const Draw& d, const pipe::State& st, const tnl::Batch& b) {
     bool range = true;
     Vert vert[3];
     for (uint32_t first = 0; first + 3 <= b.verts; first += 3) {
@@ -506,7 +502,16 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
         }
         emit(s, d, state, level, vert, 0, range);
     }
-    if (!range) note(self, "texture coordinate range");
+    return range;
+}
+
+bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    VirgeDev* s = dev_of(self);
+    Draw d;
+    bool failed;
+    if (!prepare(s, st, d, failed)) return !failed;
+    if (b.verts < 3) return true;
+    if (!triangles(s, d, st, b)) note(self, "texture coordinate range");
     s->dirty_3d = true, ++s->draws;
     return true;
 }
@@ -539,7 +544,16 @@ bool fixed_exact(FbDev* self, const pipe::State& st) {
         Draw d;
         bool failed;
         prepare(dev_of(self), st, d, failed, true);
+        self->fixed_batch_check = true;
     }, kKept);
+}
+
+// FbDev::fixed_batch_exact: whether the values of the triangles of b are within the engine's range
+bool fixed_batch_exact(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    Draw d;
+    bool failed, on = false;
+    fixed_exact_by_notes(*self, [&] { on = prepare(dev_of(self), st, d, failed, true); });
+    return !on || b.verts < 3 || triangles(nullptr, d, st, b) || pipe_decline(*self, "texture coordinate range");
 }
 
 // FbDev::cpu_tex_view: a level is the top left of its square, in rows
@@ -558,7 +572,7 @@ void virge_init_pipe(FbDev& b) {
     b.pipe_caps = pipe_caps, b.pipe_fmt_caps = pipe_fmt_caps;
     b.pipe_tex_size = pipe_tex_size, b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read, b.pipe_zs_size = pipe_zs_size;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
-    b.fixed_exact = fixed_exact, b.cpu_tex_view = cpu_tex_view;
+    b.fixed_exact = fixed_exact, b.fixed_batch_exact = fixed_batch_exact, b.cpu_tex_view = cpu_tex_view;
     b.tex_pitch_align = 8;
     // S11.20 x and 11-bit rows from the top: tnl keeps vertices on the target's side of the origin
     b.tnl_coord_min = 0.0f, b.tnl_coord_max = static_cast<float>(kMaxCoord - 1u);

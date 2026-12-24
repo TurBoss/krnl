@@ -451,6 +451,10 @@ picture at the speed of the CPU (docs/coding-style.md, "Standards Conformance").
 - `FbDev::fixed_exact(dev, st)` is false when `draw_tris` would draw `st` in a closest mode, with the mode as
   `pipe_reason`. A driver runs its state translation with `mode_missing` noted and does not touch the hardware. gpu-srv asks
   once per render state (`State::gen_render` and the fragment program) and keeps the answer.
+- Notes a driver takes from the vertices of a batch come from `FbDev::fixed_batch_exact(dev, st, batch)`, false with
+  the mode as `pipe_reason`. gpu-srv asks it after tnl made the batch and before `draw_tris`, only for states whose
+  `fixed_exact` set `fixed_batch_check` (a driver sets it where its vertices can matter, e.g. two texture stages), and
+  draws the refused batches in software. Such states take no direct vertex sink (`draw_begin`) while `fixed_sw` is on.
 - When the answer is false and software reaches every target and texture of the draw, `fixed_draw` passes the T&L batches
   to `fixed_sw_tris` instead of `draw_tris`. Otherwise the draw stays in the closest mode with `mode_missing`, as before.
   Draws with a fragment program of the client, several colour targets or a separate stencil buffer stay with the hardware.
@@ -484,9 +488,13 @@ shader. Draws the hardware does exactly cost one cached comparison.
 **Not covered.** Wide and smooth lines, smooth points and depth clamp are turned into triangles by tnl before the batch,
 so software draws them as tnl made them. Batches are in host byte order and the software pipe reads them as
 little-endian: big-endian hosts are open. Bump mapping (`kBump`), 3D or cube shadow textures and units the software
-sampler cannot address keep the closest mode. So do notes a driver takes from the vertices of a batch, which
-`fixed_exact` does not see: projective coordinates on two units (s3-savage, sis-315, via-unichrome, matrox-mga),
-colour sums above one (3dfx-voodoo), texture coordinate ranges (s3-virge), linear filters of non-square NV3 textures.
+sampler cannot address keep the closest mode.
+
+Notes of the vertices (`fixed_batch_exact`), all drawn in software, none is common in games of the time: projective
+coordinates on two units (s3-savage, sis-315, via-unichrome, matrox-mga), the G200's doubled vertex colours above one
+half (matrox-mga), interpolated alpha, saturated colour sums and coordinates beyond the sampled range (3dlabs-permedia,
+which runs its triangles without sending them), colour sums above one (3dfx-voodoo), values beyond the setup's range
+(s3-virge), linear filters on levels that are not square (nv-riva NV3, also the levels below 4x4 of square textures).
 
 **Depth encodings.** Floating depth with a short mantissa and packed stencil words of fewer bits are tested in place:
 `pipe::DepthCodec` has the driver's rounding of a window depth to its depth bits (`enc`), the depth of stored bits

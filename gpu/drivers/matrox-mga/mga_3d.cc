@@ -700,6 +700,18 @@ bool mga_draw_begin(FbDev* self, const pipe::State& st, bool fill, tnl::DirectSi
     return true;
 }
 
+// The notes of the vertices of b as the draw makes them: projective coordinates, doubled colours
+void mga_vertex_notes(const FbDev* dev, const MgaDraw& d, const tnl::Batch& b, bool warp) {
+    for (uint32_t i = 0; i + 3 <= b.verts; i += 3) {
+        MgaCoords tc;
+        if (d.c.stages) mga_coords(dev, d, b, i, tc);
+        for (uint32_t k = 0; d.c.double_color && k < 3; ++k) {
+            const tnl::Vertex& v = b.vertex(i + k);
+            mga_twice(dev, warp && d.sum ? v.argb : tnl::color_with_spec(v));
+        }
+    }
+}
+
 bool mga_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     if (m->vtx_open) mga_vtx_close(m, true);
@@ -1086,7 +1098,18 @@ bool mga_fixed_exact(FbDev* self, const pipe::State& st) {
         MgaDraw d;
         bool failed;
         mga_prepare_uncached(m, st, b, warp, d, failed);
+        self->fixed_batch_check = d.c.stages == 2 || d.c.double_color;
     }, kMgaKept);
+}
+
+// FbDev::fixed_batch_exact: the notes of the vertices of b
+bool mga_fixed_batch_exact(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    const bool warp = m->warp_enabled && m->dma_enabled && m->warp_pipe_pa[4] && (mga_is_g200(m) || m->warp_pipe_pa[5]);
+    MgaDraw d;
+    bool failed, on = false;
+    fixed_exact_by_notes(*self, [&] { on = mga_prepare_uncached(m, st, b, warp, d, failed); });
+    return !on || fixed_exact_by_notes(*self, [&] { mga_vertex_notes(self, d, b, warp); });
 }
 
 // FbDev::cpu_tex_view: levels after each other in rows, cube faces one after the other
@@ -1106,7 +1129,7 @@ void mga_init_pipe(FbDev& b) {
     b.pipe_tex_size = mga_pipe_tex_size, b.pipe_tex_write = mga_pipe_tex_write, b.pipe_tex_write_shm = mga_pipe_tex_write_shm, b.pipe_tex_read = mga_pipe_tex_read;
     b.pipe_zs_size = mga_pipe_zs_size;
     b.pipe_clear = mga_pipe_clear, b.pipe_blit = mga_pipe_blit, b.draw_tris = mga_draw_tris, b.draw_begin = mga_draw_begin;
-    b.fixed_exact = mga_fixed_exact, b.cpu_tex_view = mga_cpu_tex_view;
+    b.fixed_exact = mga_fixed_exact, b.fixed_batch_exact = mga_fixed_batch_exact, b.cpu_tex_view = mga_cpu_tex_view;
 }
 
 bool mga_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) {

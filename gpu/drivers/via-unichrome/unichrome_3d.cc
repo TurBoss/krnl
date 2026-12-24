@@ -469,6 +469,13 @@ void mark_written(UniDev* m, uint64_t lo, uint64_t hi) {
     if (hi > m->dirty_hi) m->dirty_hi = hi;
 }
 
+// One W for both stages: their q differ
+bool two_q(const Draw& d, const tnl::Batch& b) {
+    for (uint32_t i = 0; d.r.stages == 2u && i < b.verts; ++i)
+        if (b.tex(i, d.unit[0])[3] != b.tex(i, d.unit[1])[3]) return true;
+    return false;
+}
+
 bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     UniDev* m = dev_of(self);
     if (m->base.hw_lost) return pipe_decline(*self, "draw: engine lost");
@@ -476,12 +483,7 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     bool failed;
     if (!prepare(m, st, b, d, failed)) return !failed;
     if (b.verts < 3u) return true;
-    if (d.r.stages == 2u)
-        for (uint32_t i = 0; i < b.verts; ++i)
-            if (b.tex(i, d.unit[0])[3] != b.tex(i, d.unit[1])[3]) {
-                note(self, "projective texture coordinates of two units"); // one W for both
-                break;
-            }
+    if (two_q(d, b)) note(self, "projective texture coordinates of two units");
     load(m, d);
     const uint32_t cmda = kCmdA | kPmTri | kShadeGouraud, end = cmda | kPlEnd | kValidN | kFire;
     const uint32_t per = kPrimBytes / (4u * d.words) / 3u * 3u, total = b.verts / 3u * 3u;
@@ -543,7 +545,16 @@ bool fixed_exact(FbDev* self, const pipe::State& st) {
         Draw d;
         bool failed;
         prepare(reinterpret_cast<UniDev*>(self), st, b, d, failed);
+        self->fixed_batch_check = d.r.stages == 2u;
     }, kKept);
+}
+
+// FbDev::fixed_batch_exact: the notes of the vertices of b
+bool fixed_batch_exact(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    Draw d;
+    bool failed, on = false;
+    fixed_exact_by_notes(*self, [&] { on = prepare(reinterpret_cast<UniDev*>(self), st, b, d, failed); });
+    return !on || !two_q(d, b) || pipe_decline(*self, "projective texture coordinates of two units");
 }
 
 // FbDev::cpu_tex_view: levels after each other in rows; depth above the stencil byte is not a format of the CPU
@@ -558,7 +569,7 @@ void init_pipe(FbDev& b) {
     b.pipe_caps = pipe_caps, b.pipe_fmt_caps = pipe_fmt_caps;
     b.pipe_tex_size = pipe_tex_size, b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read, b.pipe_zs_size = pipe_zs_size;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
-    b.fixed_exact = fixed_exact, b.cpu_tex_view = cpu_tex_view;
+    b.fixed_exact = fixed_exact, b.fixed_batch_exact = fixed_batch_exact, b.cpu_tex_view = cpu_tex_view;
     b.hw_stencil = true;
     // Mesa clipped all vertices to the viewport: what the engine does with others is not known
     b.tnl_coord_min = 0.0f, b.tnl_coord_max = kCoordMax;

@@ -610,7 +610,19 @@ bool vd_fixed_exact(FbDev* self, const pipe::State& st) {
         Draw3d p;
         bool failed;
         prepare_uncached(dev_of(self), st, true, p, failed);
+        self->fixed_batch_check = p.sum;
     }, kKept);
+}
+
+// FbDev::fixed_batch_exact: no colour sum of the drawn triangles of b beyond full intensity
+bool vd_fixed_batch_exact(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    Draw3d p;
+    bool failed, on = false;
+    fixed_exact_by_notes(*self, [&] { on = prepare_uncached(dev_of(self), st, b.fill, p, failed); });
+    for (uint32_t i = 0; on && p.sum && i + 3 <= b.verts; i += 3)
+        for (uint32_t k = 0; drawable(b, i) && k < 3; ++k)
+            if (sum_clamps(b.vertex(i + k))) return pipe_decline(*self, "colour sum beyond full intensity");
+    return true;
 }
 
 // A texel of a level stored wider than 8:1: the shorter side is repeated up to an eighth of the longer one
@@ -641,7 +653,7 @@ void init_pipe(VoodooDev* d) {
     b.pipe_caps = vd_pipe_caps, b.pipe_fmt_caps = vd_pipe_fmt_caps;
     b.pipe_tex_size = vd_pipe_tex_size, b.pipe_tex_write = vd_pipe_tex_write, b.pipe_tex_read = vd_pipe_tex_read;
     b.pipe_clear = vd_pipe_clear, b.pipe_blit = vd_pipe_blit, b.draw_tris = vd_draw_tris;
-    b.fixed_exact = vd_fixed_exact, b.cpu_tex_view = vd_cpu_tex_view;
+    b.fixed_exact = vd_fixed_exact, b.fixed_batch_exact = vd_fixed_batch_exact, b.cpu_tex_view = vd_cpu_tex_view;
     init_tiles(d);
     // vertices are 12.4 fixed point: within -2048 and 2048 with a margin for the setup rounding
     b.tnl_coord_min = -2047.0f, b.tnl_coord_max = 2047.0f;

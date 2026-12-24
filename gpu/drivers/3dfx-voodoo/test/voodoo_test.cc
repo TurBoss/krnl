@@ -294,6 +294,7 @@ void test_color_sum() {
         for (size_t i = 0; i < hw.size(); ++i) bad += distance(PipeFmt::kB5G6R5Unorm, hw[i], sw[i]) > 18;
         if (!clamp) check(ok && !bad && g_notes.empty(), "%s: %u pixels differ", g_where.c_str(), bad);
         else check(ok && g_notes == std::set<std::string>{"colour sum beyond full intensity"}, "%s: note", g_where.c_str());
+        if (clamp) note_in_software("colour sum beyond full intensity", *st, tri);
     }
 }
 

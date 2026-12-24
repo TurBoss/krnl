@@ -332,6 +332,15 @@ void emit_regs(SavageDev* s, const Draw& d) {
 
 uint32_t fbits(float v) { return fm::bits(v); }
 
+// Whether the q of the second unit is not in proportion to that of the first within a triangle: the divide is in w
+bool two_q(const Draw& d, const tnl::Batch& b) {
+    for (uint32_t i = 0; d.c.stages > 1 && i < b.verts / 3u * 3u; ++i) {
+        const float q0 = b.tex(i, d.c.unit[0])[3], q = b.tex(i, d.c.unit[1])[3];
+        if (fm::fabs(q * b.tex(i - i % 3u, d.c.unit[0])[3] - q0 * b.tex(i - i % 3u, d.c.unit[1])[3]) > 1e-6f * fm::fabs(q * q0)) return true;
+    }
+    return false;
+}
+
 bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     SavageDev* s = dev_of(self);
     Draw d;
@@ -342,7 +351,7 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     emit_regs(s, d);
     const uint32_t per = kMaxDrawVerts / 3u * 3u;
     gpu::Vec<uint32_t>& cmd = s->cmd;
-    bool two_q = false;
+    if (two_q(d, b)) note(self, "projective coordinates on two units");
     for (uint32_t first = 0; first + 3 <= b.verts; first += per) {
         const uint32_t n = (b.verts - first) / 3u * 3u < per ? (b.verts - first) / 3u * 3u : per;
         cmd.clear();
@@ -359,7 +368,6 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
             for (uint32_t k = 0; k < d.c.stages; ++k) {
                 const float* tc = b.tex(i, d.c.unit[k]);
                 const float q = tc[3];
-                if (k && fm::fabs(q * b.tex(i - i % 3u, d.c.unit[0])[3] - q0 * b.tex(i - i % 3u, d.c.unit[k])[3]) > 1e-6f * fm::fabs(q * q0)) two_q = true;
                 cmd.push(fbits(tc[0] / q)), cmd.push(fbits(tc[1] / q));
             }
             if (s->s3d() && !d.c.stages) cmd.push(0), cmd.push(0);
@@ -367,7 +375,6 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
         savage_bci(s, cmd.data(), static_cast<uint32_t>(cmd.size()));
         s->triangles += n / 3u;
     }
-    if (two_q) note(self, "projective coordinates on two units");
     ++s->draws;
     return true;
 }
@@ -401,7 +408,16 @@ bool fixed_exact(FbDev* self, const pipe::State& st) {
         Draw d;
         bool failed;
         prepare(dev_of(self), st, d, failed);
+        self->fixed_batch_check = d.c.stages > 1;
     }, kKept);
+}
+
+// FbDev::fixed_batch_exact: the notes of the vertices of b
+bool fixed_batch_exact(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    Draw d;
+    bool failed, on = false;
+    fixed_exact_by_notes(*self, [&] { on = prepare(dev_of(self), st, d, failed); });
+    return !on || !two_q(d, b) || pipe_decline(*self, "projective coordinates on two units");
 }
 
 // A texel of a level in the tiles of the DRI1 driver, or of a 4x4 block
@@ -429,7 +445,7 @@ void savage_init_pipe(FbDev& b) {
     b.pipe_caps = pipe_caps, b.pipe_fmt_caps = pipe_fmt_caps;
     b.pipe_tex_size = pipe_tex_size, b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read, b.pipe_zs_size = pipe_zs_size;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
-    b.fixed_exact = fixed_exact, b.cpu_tex_view = cpu_tex_view;
+    b.fixed_exact = fixed_exact, b.fixed_batch_exact = fixed_batch_exact, b.cpu_tex_view = cpu_tex_view;
     b.color_layout = color_layout, b.color_show = color_show, b.color_cpu_begin = color_cpu_begin, b.color_cpu_end = color_cpu_end;
     b.color_read = color_read;
 }

@@ -106,6 +106,7 @@ struct PmDev {
     uint32_t lod[2] = {~0u, ~0u}; // PM3: LOD, LOD1 sent
     float tex_k[2] = {1, 1};  // PM3: scale of S, T, Q of the primitive
     float tex_off[2][2] = {}; // whole periods taken off the coordinates
+    bool query = false;       // triangles only for their notes (FbDev::fixed_batch_exact), nothing is sent
     glint::DeltaStores stores;
     uint64_t draws = 0, tris = 0, tex_uploads = 0, resets = 0;
 };

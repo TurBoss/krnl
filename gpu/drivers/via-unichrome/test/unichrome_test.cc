@@ -224,6 +224,7 @@ void test_notes() {
         const bool ok = dev()->draw_tris(dev(), *st, tri.b);
         g_rig.finish();
         check(ok && g_notes.size() == 1 && g_notes.count(g_where) && g_emu.triangles == before + 1, "note \"%s\"", g_where.c_str());
+        note_in_software(g_where.c_str(), *st, tri);
     }
     printf("notes: %u states drawn in software\n", g_note_software);
 }

@@ -1363,10 +1363,14 @@ void test_render_to_texture(uint32_t rounds) {
 
 uint32_t g_note_software; // notes note_in_software() saw drawn in software
 
-// A noted state the driver does not keep as a closest mode (FbDev::fixed_exact) drawn as gpu-srv does, in software,
-// and compared with the reference
+// A noted state the driver does not keep as a closest mode (FbDev::fixed_exact), or noted vertices of its batch
+// (fixed_batch_exact), drawn as gpu-srv does, in software, and compared with the reference
 void note_in_software(const char* name, P::State& state, const Triangles& tri) {
-    if (!dev()->fixed_exact || dev()->fixed_exact(dev(), state)) return;
+    if (!dev()->fixed_exact) return;
+    dev()->fixed_batch_check = false;
+    if (dev()->fixed_exact(dev(), state) &&
+        !(dev()->fixed_batch_exact && dev()->fixed_batch_check && !dev()->fixed_batch_exact(dev(), state, tri.b)))
+        return;
     P::State st = state; // without a depth buffer the card has not
     if (st.zs.valid() && !(dev()->pipe_fmt_caps(dev(), st.zs.fmt) & abi::kFmtCapRender)) st.zs = {};
     P::Clear c;

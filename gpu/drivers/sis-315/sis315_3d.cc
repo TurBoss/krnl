@@ -267,6 +267,21 @@ bool load_stipple(Sis315Dev& d, const pipe::State& st, uint32_t height) {
     return true;
 }
 
+// Projective coordinates: rhw * q of unit 0 and s / q; two_q: the q of unit 1 is not in proportion to it in a triangle
+bool projective(const Draw& w, const tnl::Batch& b, bool& two_q) {
+    const uint32_t q_unit = w.stages.n ? w.stages.unit[0] : 0;
+    bool any = false;
+    for (uint32_t s = 0; s < w.stages.n && !any; ++s)
+        for (uint32_t i = 0; i < b.verts && !any; ++i) any = b.tex(i, w.stages.unit[s])[3] != 1.0f;
+    two_q = false;
+    for (uint32_t i = 0; any && w.stages.n > 1 && !two_q && i + 3 <= b.verts; i += 3) {
+        float k[3];
+        for (uint32_t j = 0; j < 3; ++j) k[j] = b.tex(i + j, w.stages.unit[1])[3] / b.tex(i + j, q_unit)[3];
+        two_q = k[0] != k[1] || k[0] != k[2];
+    }
+    return any;
+}
+
 bool sis315_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     Sis315Dev& d = dev_of(self);
     Draw w;
@@ -275,20 +290,10 @@ bool sis315_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     if (!prepare(d, st, b, w, failed)) return !failed;
     if (w.stipple >= 0 && !load_stipple(d, st, w.height)) return false;
 
-    // Projective coordinates: rhw * q of unit 0 and s / q, exact for q of other units in proportion to it
     const uint32_t q_unit = w.stages.n ? w.stages.unit[0] : 0;
-    bool projective = false;
-    for (uint32_t s = 0; s < w.stages.n && !projective; ++s)
-        for (uint32_t i = 0; i < b.verts && !projective; ++i) projective = b.tex(i, w.stages.unit[s])[3] != 1.0f;
-    if (projective && w.stages.n > 1)
-        for (uint32_t i = 0; i < b.verts; i += 3) {
-            float k[3];
-            for (uint32_t j = 0; j < 3; ++j) k[j] = b.tex(i + j, w.stages.unit[1])[3] / b.tex(i + j, q_unit)[3];
-            if (k[0] != k[1] || k[0] != k[2]) {
-                note(self, "projective coordinates of two units");
-                break;
-            }
-        }
+    bool two_q;
+    const bool projective = sis315::projective(w, b, two_q);
+    if (two_q) note(self, "projective coordinates of two units");
 
     if (!end_2d(d) || !send_state(d, w.regs) || !q_room(d, kCacheClearDwords + 2u)) return false;
     cache_clear(d);
@@ -420,7 +425,16 @@ bool sis315_fixed_exact(FbDev* self, const pipe::State& st) {
         Draw w;
         bool failed;
         prepare(dev_of(self), st, tnl::Batch{}, w, failed);
+        self->fixed_batch_check = w.stages.n > 1;
     }, kKept);
+}
+
+// FbDev::fixed_batch_exact: the notes of the vertices of b
+bool sis315_fixed_batch_exact(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    Draw w;
+    bool failed, on = false, two_q = false;
+    fixed_exact_by_notes(*self, [&] { on = prepare(dev_of(self), st, b, w, failed); });
+    return !on || (sis315::projective(w, b, two_q), !two_q) || pipe_decline(*self, "projective coordinates of two units");
 }
 
 // Z24S8 depth of the hardware: an unsigned float E7M17 in bits 23:0, the stencil above
@@ -448,7 +462,7 @@ void sis315_init_pipe(FbDev& b) {
     b.pipe_tex_size = sis315_tex_size, b.pipe_tex_write = sis315_tex_write, b.pipe_tex_read = sis315_tex_read;
     b.pipe_zs_size = sis315_zs_size;
     b.pipe_clear = sis315_pipe_clear, b.pipe_blit = sis315_blit, b.draw_tris = sis315_draw_tris;
-    b.fixed_exact = sis315_fixed_exact, b.cpu_tex_view = sis315_cpu_tex_view;
+    b.fixed_exact = sis315_fixed_exact, b.fixed_batch_exact = sis315_fixed_batch_exact, b.cpu_tex_view = sis315_cpu_tex_view;
     b.hw_stencil = true;
     // tnl_coord_min/max stay unlimited: the ICD sends vertices off the target (trace fbsize320240), no limit is known
 }

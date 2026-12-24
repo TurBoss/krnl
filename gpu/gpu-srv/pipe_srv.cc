@@ -272,7 +272,7 @@ struct PipeClient {
     // FbDev::fixed_exact of the render state of gen_render and fixed_fs: false with exact_sw for a software draw
     uint32_t exact_gen = 0;
     const shader::Module* exact_fs = nullptr;
-    bool exact_sw = false;
+    bool exact_valid = false, exact_sw = false, batch_sw = false; // batch_sw: FbDev::fixed_batch_exact decides for each batch
     const char* exact_why = nullptr;
 };
 
@@ -1714,14 +1714,8 @@ struct FixedSwDraw {
 };
 FixedSwDraw* g_fixed_sw = nullptr;
 
-// Whether a draw of st goes to the software pipe: the driver draws it in a closest mode and software reaches all memory
-bool fixed_sw_check(fb::FbDev* dev, const pipe::State& st, const fb::ColorSurf& color, const char*& why) {
-    // batches are in host order, the software pipe reads little-endian
-    if (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__ || !g_fixed_exact_sw || !dev->fixed_exact || !dev->pixels || !g_sw_backend.draw)
-        return false;
-    reason_clear(dev);
-    if (dev->fixed_exact(dev, st)) return false;
-    why = driver_why(dev);
+// Whether software reaches every target and texture of a draw of st
+bool fixed_sw_reach(fb::FbDev* dev, const pipe::State& st, const fb::ColorSurf& color) {
     const uint32_t units = fb::tnl::tex_units(st);
     // software has the texture environments, not fragment programs of the client
     if (st.fs_ir || st.ncolor > 1 || st.stencil.valid() || !gpu::sw::sw_pipe_fixed_ok(st, units)) return false;
@@ -1731,14 +1725,33 @@ bool fixed_sw_check(fb::FbDev* dev, const pipe::State& st, const fb::ColorSurf& 
     return g_fixed_sw || (g_fixed_sw = make<FixedSwDraw>());
 }
 
+// Where a draw of st goes: kSw the software pipe (the driver draws it in a closest mode and software reaches all
+// memory), kBatch the software pipe for the batches FbDev::fixed_batch_exact refuses, kHw draw_tris
+enum class FixedRoute { kHw, kSw, kBatch };
+FixedRoute fixed_sw_check(fb::FbDev* dev, const pipe::State& st, const fb::ColorSurf& color, const char*& why) {
+    // batches are in host order, the software pipe reads little-endian
+    if (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__ || !g_fixed_exact_sw || !dev->fixed_exact || !dev->pixels || !g_sw_backend.draw)
+        return FixedRoute::kHw;
+    reason_clear(dev);
+    dev->fixed_batch_check = false;
+    if (dev->fixed_exact(dev, st)) {
+        const bool batch = dev->fixed_batch_exact && dev->fixed_batch_check;
+        return batch && fixed_sw_reach(dev, st, color) ? FixedRoute::kBatch : FixedRoute::kHw;
+    }
+    why = driver_why(dev);
+    return fixed_sw_reach(dev, st, color) ? FixedRoute::kSw : FixedRoute::kHw;
+}
+
 // fixed_sw_check for pc's draw, kept per render state
 bool fixed_sw(fb::FbDev* dev, PipeClient& pc, FileId file) {
     pipe::State& st = pc.st;
-    if (!dev->fixed_exact || !g_fixed_exact_sw) return false;
-    if (pc.exact_gen == st.gen_render && pc.exact_fs == st.fs_ir) return pc.exact_sw;
-    pc.exact_gen = st.gen_render, pc.exact_fs = st.fs_ir;
+    if (!dev->fixed_exact || !g_fixed_exact_sw) return pc.exact_valid = pc.batch_sw = false;
+    if (pc.exact_valid && pc.exact_gen == st.gen_render && pc.exact_fs == st.fs_ir) return pc.exact_sw;
+    pc.exact_valid = true, pc.exact_gen = st.gen_render, pc.exact_fs = st.fs_ir;
     const fb::ColorSurf color = st.ncolor ? bo_color(dev, file, pc.color_h[0]) : fb::ColorSurf{};
-    return pc.exact_sw = fixed_sw_check(dev, st, color, pc.exact_why);
+    const FixedRoute r = fixed_sw_check(dev, st, color, pc.exact_why);
+    pc.batch_sw = r == FixedRoute::kBatch;
+    return pc.exact_sw = r == FixedRoute::kSw;
 }
 
 // draw_tris of the software draws: the batch with the state of the draw, the box it covers staged for the CPU
@@ -1828,6 +1841,14 @@ bool fixed_sw_tris(fb::FbDev* dev, const pipe::State& st, const fb::tnl::Batch& 
     return ok && back;
 }
 
+// draw_tris of states whose batches the driver checks: software for those it would draw in a closest mode
+bool fixed_batch_tris(fb::FbDev* dev, const pipe::State& st, const fb::tnl::Batch& b) {
+    reason_clear(dev);
+    if (dev->fixed_batch_exact(dev, st, b)) return dev->draw_tris(dev, st, b);
+    g_fixed_sw->why = driver_why(dev);
+    return fixed_sw_tris(dev, st, b);
+}
+
 // Runs up to budget vertices of pc.draw from pc.at on
 int32_t fixed_draw(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t& budget) {
     pnvtime::Scope timing(pnvtime::Fixed);
@@ -1846,9 +1867,10 @@ int32_t fixed_draw(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t& budget
         return driver_ok(dev, kOpDraw), ++g_pipe_hw_draws, pc.st.clear_dirty(), 0;
     }
     fb::tnl::Tris tris = nullptr;
-    if (fixed_sw(dev, pc, file)) {
+    if (fixed_sw(dev, pc, file) || pc.batch_sw) {
         g_fixed_sw->color = pc.st.ncolor ? bo_color(dev, file, pc.color_h[0]) : fb::ColorSurf{};
-        g_fixed_sw->units = fb::tnl::tex_units(pc.st), g_fixed_sw->why = pc.exact_why, tris = fixed_sw_tris;
+        g_fixed_sw->units = fb::tnl::tex_units(pc.st), g_fixed_sw->why = pc.exact_why;
+        tris = pc.exact_sw ? fixed_sw_tris : fixed_batch_tris;
     }
     const fb::tnl::Result r = fb::tnl::draw(dev, pc.st, pc.draw, pc.at, budget, tris);
     if (r == fb::tnl::Result::kMore) return kPipeMore;
@@ -3099,9 +3121,10 @@ int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait
 // FbDev::draw_tris of a batch, or the software pipe when the driver would draw st in a closest mode (driver tests)
 bool pipe_fixed_tris(fb::FbDev* dev, const gpu::pipe::State& st, const fb::tnl::Batch& b, const fb::ColorSurf& color) {
     const char* why = nullptr;
-    if (!fixed_sw_check(dev, st, color, why)) return dev->draw_tris(dev, st, b);
+    const FixedRoute r = fixed_sw_check(dev, st, color, why);
+    if (r == FixedRoute::kHw) return dev->draw_tris(dev, st, b);
     g_fixed_sw->color = color, g_fixed_sw->units = fb::tnl::tex_units(st), g_fixed_sw->why = why;
-    return fixed_sw_tris(dev, st, b);
+    return r == FixedRoute::kSw ? fixed_sw_tris(dev, st, b) : fixed_batch_tris(dev, st, b);
 }
 
 } // namespace gpusrv

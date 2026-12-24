@@ -1051,8 +1051,9 @@ uint32_t vertex_words(const PmDev* d, const Draw& o, const Corner& c, uint32_t* 
 constexpr uint32_t kTriWords = kDeltaTriWords + 2 * 8;
 
 void emit_triangle(PmDev* d, const Draw& o, const Corner* c) {
-    if (!room(d, kTriWords)) return;
+    if (!d->query && !room(d, kTriWords)) return;
     if (o.ntex) tex_coords(d, o, c);
+    if (d->query) return;
     uint32_t w[3][kDeltaMaxWords], n[3];
     for (uint32_t k = 0; k < 3; ++k) n[k] = vertex_words(d, o, c[k], w[k]);
     delta_triangle(d->ring, d->stores, w, n, o.render, kPm3VsS1Below);
@@ -1166,13 +1167,13 @@ void triangle(PmDev* d, const Draw& o, const tnl::Batch& b, uint32_t i) {
                 break;
             }
     }
-    if (!room(d, kTriWords)) return;
+    if (!d->query && !room(d, kTriWords)) return;
     if (!is_pm3(d)) {
         if (o.alpha_mode == 1 && !alpha_pass(o.alpha_func, alpha[0], o.alpha_ref)) return;
         if (o.alpha_mode == 2) {
             const uint32_t va = o.alpha_modulate ? alpha[0] : 255;
             if (!va && !alpha_pass(o.alpha_func, 0, o.alpha_ref)) return;
-            if (va != d->alpha_scaled) pm2_chroma(d, o, va);
+            if (va != d->alpha_scaled && !d->query) pm2_chroma(d, o, va);
         }
         if (o.ntex) { // level and filter of the primitive's level of detail (Mesa pm2SelectTexLevel)
             const TexUnit& u = o.tex[0];
@@ -1186,9 +1187,10 @@ void triangle(PmDev* d, const Draw& o, const tnl::Batch& b, uint32_t i) {
                     level = l >= static_cast<float>(u.levels - 1) ? u.levels - 1 : static_cast<uint32_t>(l);
                 }
             }
-            if (level != d->tex_level || bilinear != d->tex_bilinear) pm2_bind(d, u, level, bilinear);
+            if (d->query) d->tex_level = level, d->tex_bilinear = bilinear;
+            else if (level != d->tex_level || bilinear != d->tex_bilinear) pm2_bind(d, u, level, bilinear);
         }
-    } else if (o.lod_tri) {
+    } else if (o.lod_tri && !d->query) {
         for (uint32_t k = 0; k < 2; ++k) {
             const TexUnit& u = o.tex[k];
             uint32_t lod = 0;
@@ -1371,7 +1373,28 @@ bool pm_fixed_exact(FbDev* self, const pipe::State& st) {
         Draw o;
         bool failed;
         prepare_uncached(dev_of(self), st, b, o, failed);
+        self->fixed_batch_check = o.alpha_flat || o.sum || o.ntex;
     }, kKept);
+}
+
+// FbDev::fixed_batch_exact: the notes the triangles of b raise, with nothing sent and the engine's shadows kept
+bool pm_fixed_batch_exact(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    PmDev* d = dev_of(self);
+    Draw o;
+    bool failed, on = false;
+    fixed_exact_by_notes(*self, [&] { on = prepare_uncached(d, st, b, o, failed); });
+    if (!on) return true;
+    const uint32_t level = d->tex_level;
+    const bool bilinear = d->tex_bilinear;
+    float k[2], off[2][2];
+    __builtin_memcpy(k, d->tex_k, sizeof k), __builtin_memcpy(off, d->tex_off, sizeof off);
+    d->query = true;
+    const bool exact = fixed_exact_by_notes(*self, [&] {
+        for (uint32_t i = 0; i + 3 <= b.verts; i += 3) triangle(d, o, b, i);
+    });
+    d->query = false, d->tex_level = level, d->tex_bilinear = bilinear;
+    __builtin_memcpy(d->tex_k, k, sizeof k), __builtin_memcpy(d->tex_off, off, sizeof off);
+    return exact;
 }
 
 // A texel of a level in subpatches (Permedia 2) or 2 x 2 patches (Permedia 3)
@@ -1407,7 +1430,7 @@ void pm_init_pipe(FbDev& b) {
     b.pipe_caps = pm_caps, b.pipe_fmt_caps = pm_fmt_caps;
     b.pipe_tex_size = pm_tex_size, b.pipe_tex_write = pm_tex_write, b.pipe_tex_read = pm_tex_read, b.pipe_zs_size = pm_zs_size;
     b.pipe_clear = pm_clear, b.pipe_blit = pm_blit, b.draw_tris = pm_draw_tris;
-    b.fixed_exact = pm_fixed_exact, b.cpu_tex_view = pm_cpu_tex_view;
+    b.fixed_exact = pm_fixed_exact, b.fixed_batch_exact = pm_fixed_batch_exact, b.cpu_tex_view = pm_cpu_tex_view;
     if (!is_pm3(d)) {
         b.color_layout = pm2_color_layout, b.color_show = pm2_color_show;
         b.color_cpu_begin = pm2_color_cpu_begin, b.color_cpu_end = pm2_color_cpu_end, b.color_2d = pm2_color_2d;

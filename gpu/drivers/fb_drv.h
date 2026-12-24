@@ -417,6 +417,11 @@ struct FbDev {
     // Optional, with draw_tris: false when draw_tris would draw st in a closest mode (a mode_missing note), with the mode
     // as pipe_reason. Asked before a draw once the render state changed (State::gen_render).
     bool (*fixed_exact)(FbDev* self, const gpu::pipe::State& st) = nullptr;
+    // Optional: false when draw_tris would draw this batch of st in a closest mode for its vertices (e.g. projective
+    // coordinates on two units), with the mode as pipe_reason. Asked for each batch of the states whose fixed_exact was
+    // true and set fixed_batch_check.
+    bool (*fixed_batch_exact)(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch) = nullptr;
+    mutable bool fixed_batch_check = false;
     // Optional, for those software draws: level `level` of a texture or colour target in the driver's layout as the CPU
     // reads it in place, offsets from pixels. False: the CPU cannot (no CPU mapping); the draw stays with draw_tris.
     bool (*cpu_tex_view)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, gpu::pipe::TexelView& out) = nullptr;
