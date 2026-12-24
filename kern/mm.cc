@@ -1005,8 +1005,8 @@ void shm_free_if_unreferenced(size_t idx) {
 
 // Creates a zeroed SHM object of npages with one reference; returns its id, or 0 when out of memory.
 // All pages end at or below `limit` (0 = anywhere), with `dma` they are contiguous. A `lazy` one has none yet.
-uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma, uint64_t limit, bool lazy) {
-    if (npages == 0 || (!lazy && npages > g_pmm.free_pages()) || npages > 0xFFFFFFFFu) return 0;
+uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma, uint64_t limit, bool lazy, size_t group) {
+    if (npages == 0 || group == 0 || npages % group || (!lazy && npages > g_pmm.free_pages()) || npages > 0xFFFFFFFFu) return 0;
     ShmObject obj{};
     obj.lazy = lazy;
     obj.npages = static_cast<uint32_t>(npages);
@@ -1026,13 +1026,24 @@ uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dm
     }
     for (size_t p = 1; lazy && p < npages; ++p) obj.more.push_back(0);
     size_t from = 0;
+    hal::PhysAddr run = 0;
     for (size_t p = 0; !lazy && p < npages; ++p) {
+        if (group > 1 && p % group == 0) {
+            run = g_pmm.alloc_aligned(group, kern::PageUse::kShm);
+            if (run && limit && run + group * g_boot->page_size > limit) {
+                for (size_t i = 0; i < group; ++i) g_pmm.free_page(run + i * g_boot->page_size);
+                run = 0;
+            }
+        }
         const hal::PhysAddr pa = dma ? base + static_cast<hal::PhysAddr>(p) * g_boot->page_size
-                                     : dma_alloc_page(limit, from, kern::PageUse::kShm);
+                               : group > 1 ? (run ? run + (p % group) * g_boot->page_size : 0)
+                                           : dma_alloc_page(limit, from, kern::PageUse::kShm);
         if (pa == 0) {
             discard();
             return 0;
         }
+        if (group > 1 && p % group == 0)
+            for (size_t i = 1; i < group; ++i) g_hal->phys_zero(pa + i * g_boot->page_size, g_boot->page_size);
         g_hal->phys_zero(pa, g_boot->page_size);
         if (p == 0) obj.pa0 = pa; else obj.more.push_back(pa);
     }
@@ -1158,6 +1169,9 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
         : 1ULL;
     const bool dma = (sqe.op_flags & abi::kShmDma) != 0, pages = (sqe.op_flags & abi::kShmDmaPages) != 0;
     if (dma && (pages || npages64 > abi::kDmaAllocMaxPages || sqe.aux[0] == 0)) return abi::kErrInval;
+    const uint64_t group = (sqe.op_flags & abi::kShmDmaGroup) ? sqe.aux[1] : 1u;
+    if (group != 1u && (!pages || group > abi::kDmaAllocMaxPages || (group & (group - 1u)) || npages64 % group))
+        return abi::kErrInval;
     if ((dma || pages) && (t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->pid)) return abi::kErrPerm;
     const bool lazy = (sqe.op_flags & abi::kShmLazy) != 0 && g_hal->aspace_query_page != nullptr;
     if (lazy && (dma || pages)) return abi::kErrInval;
@@ -1176,7 +1190,8 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
             }
         }
     }
-    const uint32_t sid = shm_alloc(static_cast<size_t>(npages64), t->pid, allow, dma, dma || pages ? sqe.aux[2] : 0, lazy); // takes over the list
+    const uint32_t sid = shm_alloc(static_cast<size_t>(npages64), t->pid, allow, dma, dma || pages ? sqe.aux[2] : 0, lazy,
+                                   static_cast<size_t>(group)); // takes over the list
     if (sid == 0) {
         allow.release();
         return abi::kErrNoMem;

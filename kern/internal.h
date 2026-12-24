@@ -1456,7 +1456,8 @@ int32_t dma_pin_shm(Task* t, const abi::Sqe& sqe);
 bool may_take(const Task* t, size_t pages);
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe);
 void shm_free_if_unreferenced(size_t idx);
-uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma = false, uint64_t limit = 0, bool lazy = false);
+uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma = false, uint64_t limit = 0, bool lazy = false,
+                   size_t group = 1);
 uint32_t alloc_path_shm(const ServiceEndpoint& svc, const char* p1, size_t len1,
                         const char* p2, size_t len2);
 void shm_unref(uint32_t shm_id, uint32_t n);

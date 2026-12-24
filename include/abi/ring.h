@@ -26,6 +26,7 @@ inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memor
 inline constexpr uint32_t kShmDmaPages = 2u; // kShmCreate op_flags: single pages that a device can reach, of any number
 inline constexpr uint32_t kShmPrivate = 4u; // kShmCreate: no implicit grant to a server's last client
 inline constexpr uint32_t kShmLazy = 8u; // kShmCreate: zeroed pages come with their first use, by a process or a VM; kAdvDontNeed gives them back
+inline constexpr uint32_t kShmDmaGroup = 16u; // with kShmDmaPages: physically contiguous groups of aux[1] pages (a power of two, at most kDmaAllocMaxPages) at a multiple of their size, for 16 KiB GPU pages
 inline constexpr uint32_t kShmPageBusy = 2u; // kShmUnmap: query only, is a file mapping holding the page?
 inline constexpr uint32_t kShmGivenUp = 1u; // kShmUnmap op_flags
 inline constexpr uint32_t kDmaShm = 1u, kDmaIsa = 2u, kDmaShmPages = 3u; // kDmaAlloc op_flags
