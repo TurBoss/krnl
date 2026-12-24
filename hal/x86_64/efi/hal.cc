@@ -2929,7 +2929,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .phys_write = phys_write,
         .phys_zero = phys_zero,
         .cache_clean = cache_clean,
-        .cache_wb_cpu = hal::x86::clflush_line() ? nullptr : hal::x86::wb_cpu,
+        .cache_wb_cpu = hal::x86::cache_wb_cpu_for(hal::x86::clflush_line()),
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
