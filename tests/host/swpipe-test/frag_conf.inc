@@ -24,6 +24,25 @@ static void test_conf_mip_nearest() {
     CHECKM(std::lround(o[0][0] * 255 / 50) == 1, "explicit lambda 1.5: level %g", o[0][0] * 255 / 50);
 }
 
+// GL 4.6 section 17.3.6: signed normalized buffers clamp source, destination and the blend factors to [-1, 1]
+static void test_conf_snorm_blend() {
+    Scene sc(4, 4, PipeFmt::kR8G8B8A8Snorm);
+    sc.shaders(vs_pass(0), fs_const(0.25f, 0.25f, 0.25f, -1.0f));
+    sc.verts({-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1}, 1);
+    sc.clear(0.25f, 0.25f, 0.25f, 0.25f);
+    const int8_t d0 = static_cast<int8_t>(px(sc.st.color[0], 1, 1)[0]);
+    pipe::Blend& b = sc.st.blend[0];
+    b.enable = true;
+    b.src_rgb = abi::PipeBlendFactor::kOne, b.dst_rgb = abi::PipeBlendFactor::kOneMinusSrcAlpha, b.eq_rgb = abi::PipeBlendEq::kAdd;
+    b.src_a = abi::PipeBlendFactor::kOne, b.dst_a = abi::PipeBlendFactor::kZero, b.eq_a = abi::PipeBlendEq::kAdd;
+    sc.draw(abi::PipePrim::kTriangles, 3);
+    // 1 - (-1) = 2 clamps to 1: 0.25 + d
+    const float e = 0.25f + d0 / 127.0f;
+    const int8_t* p = reinterpret_cast<const int8_t*>(px(sc.st.color[0], 1, 1));
+    CHECKM(p[0] == std::lround(e * 127) && p[3] == -127, "snorm blend %d %d, expect %ld -127", p[0], p[3], std::lround(e * 127));
+}
+
 static void test_frag_conformance() {
     test_conf_mip_nearest();
+    test_conf_snorm_blend();
 }

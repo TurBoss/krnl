@@ -258,8 +258,10 @@ template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* px, uint32_
             VF v[4];
             for (int c = 0; c < 4; ++c) {
                 const bool a = c == 3;
-                const VF sf = blend_factor(a ? b.src_a : b.src_rgb, c, o, s1, d, rt.bc);
-                const VF df = blend_factor(a ? b.dst_a : b.dst_rgb, c, o, s1, d, rt.bc);
+                VF sf = blend_factor(a ? b.src_a : b.src_rgb, c, o, s1, d, rt.bc);
+                VF df = blend_factor(a ? b.dst_a : b.dst_rgb, c, o, s1, d, rt.bc);
+                // signed normalized: the factors are clamped to [-1, 1] too (GL 4.6 section 17.3.6)
+                if constexpr (is_snorm<F>()) sf = vclamp(sf, splat(-1.0f), splat(1.0f)), df = vclamp(df, splat(-1.0f), splat(1.0f));
                 v[c] = blend_eq(a ? b.eq_a : b.eq_rgb, o[c], sf, d[c], df);
             }
             for (int c = 0; c < 4; ++c) o[c] = v[c];
