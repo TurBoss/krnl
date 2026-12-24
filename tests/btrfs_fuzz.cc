@@ -167,6 +167,7 @@ struct Fuzz : Model {
     std::vector<Open> nameless; // open, but removed
     std::mt19937 random;
     std::set<unsigned long long> removed; // subvolumes
+    std::map<uint64_t, size_t> short_ends; // inodes of mkfs.btrfs, where the last sector is not full
     size_t done = 0, refused = 0, copies = 0, groups = 0, cuts = 0, silent = 0, snapshots = 0, deleted = 0;
     std::map<uint64_t, Model> committed; // what a power cut leaves, by generation
 
@@ -267,6 +268,18 @@ struct Fuzz : Model {
         btrfs::BtrfsInode n{};
         if (!fs->resolve_path(path.data(), path.size(), &n)) std::fprintf(stderr, "FAIL after %zu operations: no %s\n", done, path.c_str()), std::exit(1);
         return n;
+    }
+
+    // btrfs-progs 7.1 "restore" has stale data, not zeros, behind the short end of a compressed extent, where Linux has zeros
+    bool is_misread(const std::string& path) {
+        const auto n = inode(path);
+        const auto old = short_ends.find(n.ino);
+        if (old == short_ends.end() || n.size <= old->second) return false;
+        usr::Vec<uint8_t> item;
+        for (uint64_t at = (old->second - 1) >> 17 << 17; at < old->second; at += fs->sectorsize) {
+            if (fs->read_item(fs->tree_of(n), btrfs::BtrfsKey{n.ino, btrfs::kKeyExtentData, at}, item) && item[btrfs::kExtentCompression] != 0) return true;
+        }
+        return false;
     }
 
     void compare(const btrfs::BtrfsInode& n, const Bytes& want) {
@@ -542,7 +555,9 @@ struct Fuzz : Model {
                 if (!worked(fs->write_file(n, content.size(), data.data(), data.size(), &wrote))) break;
             }
             compare(n, content);
-            CHECK(less > 0 && content.size() > disk.data.size() / 8 && (round == 0 || content.size() > before / 10 * 9));
+            uint64_t left = disk.data.size(), data_free = 0; // how much the file gets depends on what the others and the snapshots have
+            for (const auto& c : fs->chunks) left -= c.length * c.num_stripes, data_free += c.type & btrfs::kBgData ? fs->free_length(c) : 0;
+            CHECK(less > 0 && left <= (2u << 20) && data_free == 0 && (round == 0 || content.size() > before / 10 * 9));
             before = content.size();
             judge();
             CHECK(fs->unlink_entry("flood", 5) && fs->commit_transaction());
@@ -605,6 +620,7 @@ int main(int argc, char** argv) {
     f.random.seed(static_cast<unsigned>(std::atoi(argv[3])));
     f.mount();
     f.groups = f.fs->chunks.size();
+    for (const auto& [path, content] : f.files) if (content->size() % f.fs->sectorsize != 0) f.short_ends[f.inode(path).ino] = content->size();
     f.compare_all();
     const std::string extra = argc > 6 ? argv[6] : "";
     if (extra == "fill") f.fill();
@@ -616,11 +632,15 @@ int main(int argc, char** argv) {
     stdfs::remove_all(tree);
     stdfs::create_directories(tree);
     for (const std::string& d : f.dirs) if (f.subvol_of(d).empty()) stdfs::create_directories(tree / d);
+    std::ofstream skip(f.image + ".skip"); // "btrfs restore" goes into subvolumes that are not snapshots
     for (const auto& [path, content] : f.files) {
         if (!f.subvol_of(Model::parent(path)).empty()) continue;
+        if (f.is_misread(path)) {
+            skip << path << '\n';
+            continue;
+        }
         std::ofstream(tree / path, std::ios::binary).write(reinterpret_cast<const char*>(content->data()), static_cast<std::streamsize>(content->size()));
     }
-    std::ofstream skip(f.image + ".skip"); // "btrfs restore" goes into subvolumes that are not snapshots
     for (const auto& s : f.subvols) if (!s.first.empty()) skip << s.first << '\n';
     for (const std::string& h : f.holes) skip << h << '\n';
     size_t maps = 0;
