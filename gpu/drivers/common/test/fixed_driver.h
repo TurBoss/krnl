@@ -91,6 +91,33 @@ std::string g_where;
 fb::FbDev* dev() { return g_rig.dev; }
 std::vector<uint8_t>& vram() { return *g_rig.vram; }
 
+// Scene selector: FIXED_SCENE="<card>, scene <n>" draws only that picture scene, ends the test after it and prints
+// FIXED_RNG; the other scenes skip their draws, not their random numbers. FIXED_RNG with it jumps there, no other tests.
+struct SceneSel {
+    std::string where;
+    uint32_t round = 0;
+    bool jump = false;
+    uint64_t rng[2] = {}; // at the start of test_pictures and of the scene
+};
+const SceneSel& scene_sel() {
+    static const SceneSel sel = [] {
+        SceneSel r;
+        const char* w = getenv("FIXED_SCENE");
+        if (!w) return r;
+        r.where = w;
+        const size_t at = r.where.rfind(", scene ");
+        r.round = at == std::string::npos ? ~0u : static_cast<uint32_t>(strtoul(r.where.c_str() + at + 8, nullptr, 0));
+        if (const char* j = getenv("FIXED_RNG")) {
+            char* e;
+            r.rng[0] = strtoull(j, &e, 0);
+            if (*e == ':') r.rng[1] = strtoull(e + 1, nullptr, 0), r.jump = true;
+        }
+        return r;
+    }();
+    return sel;
+}
+bool jumping() { return scene_sel().jump; }
+
 std::set<std::string> g_notes;
 void on_missing(const fb::FbDev*, const char* mode) { g_notes.insert(mode); }
 
@@ -163,6 +190,7 @@ uint32_t rand_src(uint32_t units) { // of an argument: a texture of the units in
 
 // Every mode with every source and operand on each of the units
 void test_env(uint32_t rounds) {
+    if (jumping()) return;
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
     uint32_t all = 0;
@@ -536,6 +564,7 @@ bool clear_both(P::State& st, const P::Clear& c) {
 
 // A texture written between two draws that have the rest of the state in common
 void test_upload() {
+    if (jumping()) return;
     g_rig.open();
     g_where = g_rig.name + ", upload";
     auto f = std::make_unique<P::Fixed>();
@@ -584,6 +613,7 @@ void test_blit(const P::Surface& from) {
 
 // The hooks of the 2D commands: every byte of the card's memory after each
 void test_2d(uint32_t rounds) {
+    if (jumping()) return;
     g_rig.open();
     std::vector<uint8_t> want = vram();
     for (uint32_t round = 0; round < rounds; ++round) {
@@ -701,6 +731,10 @@ std::vector<bool> undecided_alpha(P::State& st, P::Fixed& f, float half, const s
 }
 
 void test_pictures(uint32_t rounds) {
+    const SceneSel& sel = scene_sel();
+    if (sel.jump && sel.where.rfind(g_rig.name + ", scene ", 0) != 0) return;
+    if (sel.jump) g_seed = sel.rng[0];
+    const uint64_t rng0 = g_seed;
     g_rig.open();
     g_where = g_rig.name + ", old hooks";
     const uint64_t old = g_rig.old_hooks ? g_rig.old_hooks() : 0;
@@ -727,8 +761,13 @@ void test_pictures(uint32_t rounds) {
     if ((caps.features & abi::kPipeFeatNpot) && (caps.features & abi::kPipeFeatTex3d)) add(PipeTexTarget::k3D, 21, 13, PipeFmt::kB8G8R8A8Unorm, 5, 7);
     Totals t;
     auto f = std::make_unique<P::Fixed>();
-    for (uint32_t round = 0; round < rounds; ++round) {
+    if (sel.jump) g_seed = sel.rng[1];
+    bool picked = false;
+    for (uint32_t round = sel.jump ? sel.round : 0; round < rounds && !picked; ++round) {
         g_where = g_rig.name + ", scene " + std::to_string(round);
+        const bool skip = !sel.where.empty() && g_where != sel.where;
+        picked = !sel.where.empty() && !skip;
+        if (picked) printf("%s: FIXED_RNG=%#llx:%#llx\n", g_where.c_str(), static_cast<unsigned long long>(rng0), static_cast<unsigned long long>(g_seed));
         std::unique_ptr<P::State> st(new_state(*f));
         *f = {};
         const std::vector<PipeFmt>& cfs = g_rig.color_fmts;
@@ -834,6 +873,17 @@ void test_pictures(uint32_t rounds) {
         const bool sum = f->frag_flags & abi::kPipeFragColorSum;
         random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && (c565 || g_rig.color_start || (sum && g_rig.sum_steps)), sum, false);
         tri.b.fill = stipple || rnd(2);
+        auto copies = [&] {
+            if (one_in(3)) { // a depth the CPU cannot read is not checked after a copy either
+                const bool color = rnd(3);
+                if (color || g_rig.depth_readable) test_blit(color ? st->color[0] : st->zs);
+            }
+            if (g_rig.old_hooks && one_in(5)) check(g_rig.old_hooks() == old, "%s: the old hooks draw something else", g_where.c_str());
+        };
+        if (skip) {
+            copies();
+            continue;
+        }
         // the software has no stipple in this path: what it leaves out comes back from a copy
         const std::vector<uint32_t> before[2] = {pixels(st->color[0], false), pixels(st->zs, false)};
         g_notes.clear();
@@ -962,11 +1012,12 @@ void test_pictures(uint32_t rounds) {
                 }
             if (units) printf("%s", fragment_glsl(*f, units).c_str());
         }
-        if (one_in(3)) { // a depth the CPU cannot read is not checked after a copy either
-            const bool color = rnd(3);
-            if (color || g_rig.depth_readable) test_blit(color ? st->color[0] : st->zs);
-        }
-        if (g_rig.old_hooks && one_in(5)) check(g_rig.old_hooks() == old, "%s: the old hooks draw something else", g_where.c_str());
+        copies();
+    }
+    if (picked) {
+        printf("%s: %d checks, %d failed\n", g_where.c_str(), g_pass + g_fail, g_fail);
+        fflush(stdout);
+        _Exit(g_fail ? 1 : 0);
     }
     printf("%-18s %lu scenes, %lu pixels drawn, %lu differ; %s\n", g_rig.name.c_str(), static_cast<unsigned long>(t.scenes), static_cast<unsigned long>(t.drawn),
            static_cast<unsigned long>(t.differ), g_rig.counts().c_str());
@@ -997,6 +1048,7 @@ void corners(const P::Texture& t, uint32_t level, uint32_t face, float (*tc)[3])
 // Linear filters of GL_CLAMP average the border and an edge texel: an alpha on the threshold of the alpha test, which
 // only pixels of undecided_alpha may differ on
 void test_alpha_tie() {
+    if (jumping()) return;
     if (!(g_rig.caps.tex_wraps >> static_cast<uint32_t>(abi::PipeWrap::kClamp) & 1)) return;
     g_rig.open();
     auto f = std::make_unique<P::Fixed>();
@@ -1083,6 +1135,7 @@ uint32_t quad_differs(const P::TexBinding& b, uint32_t level, uint32_t face, flo
 
 // With a level of detail of 0 at most, smaller pictures come from level 0 with the filter for magnification
 void test_max_lod() {
+    if (jumping()) return;
     g_rig.open(), g_where = g_rig.name + ", largest level of detail 0";
     P::TexBinding b;
     b.tex = make_texture(PipeTexTarget::k2D, 16, 16, PipeFmt::kB8G8R8A8Unorm, 5, g_rig.tex_at);
@@ -1098,6 +1151,7 @@ void test_max_lod() {
 
 // Every level, face and slice one to one after all of them were written: they are where the hardware looks for them
 void test_levels() {
+    if (jumping()) return;
     g_rig.open();
     struct Kind {
         PipeTexTarget target;
@@ -1133,6 +1187,7 @@ void test_levels() {
 
 // Drawing to a level or face of a texture and sampling it in the next draw, with no wait in between
 void test_render_to_texture(uint32_t rounds) {
+    if (jumping()) return;
     g_rig.open();
     auto f = std::make_unique<P::Fixed>();
     std::vector<P::Texture> tex;

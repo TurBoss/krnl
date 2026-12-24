@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds and runs the host test of the AMD R600/R700 driver against its card model: run_r600.sh [rounds [seed]]
+# Builds and runs the host test of the AMD R600/R700 driver against its card model: run_r600.sh [rounds [seed [scene [rng]]]]
+# scene, e.g. "RV730, scene 18": only that picture scene (FIXED_SCENE); rng: the FIXED_RNG it printed, to jump there
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 cd "$(dirname "$0")/../../../.." || exit 1
@@ -27,4 +28,6 @@ objs=""
     printf -- '-include %s/*.d\n' "$out"
 } > $mk
 nice -n 10 make -s -j4 -f $mk $out/r600_test || exit 1
+[ $# -gt 2 ] && export FIXED_SCENE="$3"
+[ $# -gt 3 ] && export FIXED_RNG="$4"
 exec $out/r600_test "$@"
