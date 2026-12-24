@@ -1,11 +1,14 @@
 // Host test of the CRIME driver against a model of the O2 graphics: PLL and timing words, the off/on sequence, tile
-// list frames as the GBE scans them, DDC, modes, cursor glyphs, engine reset and lockup recovery
+// list frames as the GBE scans them, DDC, modes, cursor glyphs, engine reset and lockup recovery; tiled colour
+// buffers and 2D against crimesim
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/sgi-crime/driver.cc"
 #include "drivers/sgi-crime/crime_display.cc"
+#include "drivers/sgi-crime/crime_2d.cc"
 #include "drivers/sgi-crime/test/emu.h"
+#include "drivers/sgi-crime/test/re_sim.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -24,6 +27,7 @@ void init_heap(abi::IoRing*) {}
 } // namespace usr
 
 static emu::Card g_emu;
+static emu::crimesim::Sim g_sim;
 
 namespace fb::crime {
 uint32_t r32(uintptr_t, uint32_t off) { return g_emu.r32(off); }
@@ -249,6 +253,187 @@ void test_cursor() {
     check(!b.hw_cursor_set(&b, img.data(), 0, 0), "image beyond 32 x 32 stays in software");
 }
 
+// The rendering engine of the model: crimesim behind the framebuffer TLBs the driver loads
+void attach_re() {
+    g_sim = emu::crimesim::Sim{};
+    g_sim.error = [](const std::string& s) { check(false, "crimesim: %s (%s)", s.c_str(), g_where.c_str()); };
+    g_sim.tile = [](unsigned tlb, unsigned tx, unsigned ty) -> uint8_t* {
+        const uint64_t e = g_emu.tlb[tlb * C::kReTlbFbRegs + ty * 4 + tx / 4];
+        const uint32_t id = static_cast<uint32_t>(e >> (48 - 16 * (tx & 3))) & 0xffff;
+        return id & C::kTlbIdValid ? g_emu.dev_ptr(uint64_t{id & C::kTileIdMask} << C::kTileShift) : nullptr;
+    };
+    g_emu.pipe = [](uint32_t off, uint64_t v, bool is64) { emu::crimesim::sim_write(&g_sim, off, v, is64); };
+}
+
+// Reference image of a colour buffer: pixels as the ColorOp gives them, the bytes in memory order from bit 0
+struct Ref {
+    uint32_t w, h;
+    std::vector<uint32_t> px;
+    uint32_t& at(uint32_t x, uint32_t y) { return px[size_t{y} * w + x]; }
+};
+
+fb::ColorSurf surf_at(uint64_t off, uint32_t w, uint32_t h) {
+    fb::ColorSurf c;
+    c.fmt = gpu::pipe::PipeFmt::kR8G8B8A8Unorm, c.width = w, c.height = h;
+    check(g_crime.base.color_layout(&g_crime.base, c), "layout %ux%u", w, h);
+    c.vram_off = off;
+    return c;
+}
+
+bool matches(const fb::ColorSurf& c, const Ref& r) {
+    fb::FbDev& b = g_crime.base;
+    std::vector<uint8_t> out(size_t{r.w} * r.h * 4);
+    if (!b.color_read(&b, c, {0, 0, r.w, r.h}, out.data(), r.w * 4)) return false;
+    for (size_t i = 0; i < r.px.size(); ++i) {
+        const uint32_t v = out[4 * i] | out[4 * i + 1] << 8 | out[4 * i + 2] << 16 | uint32_t{out[4 * i + 3]} << 24;
+        if (v != r.px[i]) {
+            fprintf(stderr, "  pixel %zu,%zu: %08x, expected %08x\n", i % r.w, i / r.w, v, r.px[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Random pixels through a CPU view, the reference alike
+void randomize(const fb::ColorSurf& c, Ref& r) {
+    fb::FbDev& b = g_crime.base;
+    fb::CpuRows rows;
+    check(b.color_cpu_begin(&b, c, {0, 0, r.w, r.h}, false, rows), "CPU view");
+    for (uint32_t y = 0; y < r.h; ++y)
+        for (uint32_t x = 0; x < r.w; ++x) {
+            const uint32_t v = static_cast<uint32_t>(g_rng());
+            r.at(x, y) = v;
+            uint8_t* p = rows.at + size_t{y} * rows.pitch + x * 4;
+            p[0] = static_cast<uint8_t>(v), p[1] = static_cast<uint8_t>(v >> 8), p[2] = static_cast<uint8_t>(v >> 16), p[3] = static_cast<uint8_t>(v >> 24);
+        }
+    b.color_cpu_end(&b, c, {0, 0, r.w, r.h}, true);
+}
+
+fb::ColorOp op_of(fb::ColorOpKind k, const fb::ColorSurf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    fb::ColorOp op;
+    op.kind = k, op.dst = &d, op.x = x, op.y = y, op.w = w, op.h = h;
+    return op;
+}
+
+void test_layout() {
+    g_where = "layout";
+    open_card({});
+    fb::FbDev& b = g_crime.base;
+    fb::ColorSurf c;
+    c.fmt = gpu::pipe::PipeFmt::kR8G8B8A8Unorm, c.width = 1000, c.height = 700;
+    check(b.color_layout(&b, c) && c.tiling == C::kTiling && c.pitch == 4096 && c.bytes == 8ull * 6 * C::kTileBytes && c.align == C::kTileBytes && c.shows,
+          "1000x700 RGBA: pitch %u bytes %llu", c.pitch, static_cast<unsigned long long>(c.bytes));
+    c.width = 2048, c.height = 1024;
+    check(b.color_layout(&b, c) && c.pitch == 8192 && c.bytes == 128ull * C::kTileBytes, "2048x1024: 16 x 8 tiles");
+    c.height = 2048;
+    check(!b.color_layout(&b, c), "the whole grid beyond the 16 MiB test pool");
+    c.width = 2049;
+    check(!b.color_layout(&b, c), "beyond 16 tile columns");
+    c.width = 64, c.height = 64, c.fmt = gpu::pipe::PipeFmt::kB5G6R5Unorm;
+    check(!b.color_layout(&b, c), "16-bit formats stay linear");
+    c.fmt = gpu::pipe::PipeFmt::kB8G8R8A8Unorm;
+    check(b.color_layout(&b, c) && !c.shows, "BGRA: drawn, not shown");
+    check(b.tile_scanout && b.hw_2d_accel && b.color_2d, "tiled scanout and 2D");
+}
+
+void test_fill_copy() {
+    g_where = "fill and copy";
+    open_card({});
+    attach_re();
+    fb::FbDev& b = g_crime.base;
+    const uint32_t w = 700, h = 300;
+    const fb::ColorSurf a = surf_at(4ull << 20, w, h), s = surf_at(8ull << 20, w, h);
+    Ref ra{w, h, std::vector<uint32_t>(size_t{w} * h)}, rs = ra;
+    randomize(a, ra);
+    randomize(s, rs);
+    check(matches(a, ra), "CPU view round trip");
+    for (int i = 0; i < 40; ++i) {
+        const uint32_t x = g_rng() % w, y = g_rng() % h, fw = 1 + g_rng() % (w - x), fh = 1 + g_rng() % (h - y), px = static_cast<uint32_t>(g_rng());
+        fb::ColorOp op = op_of(fb::ColorOpKind::kFill, a, x, y, fw, fh);
+        op.pixel = px;
+        check(b.color_2d(&b, op), "fill %u,%u %ux%u", x, y, fw, fh);
+        for (uint32_t j = 0; j < fh; ++j)
+            for (uint32_t k = 0; k < fw; ++k) ra.at(x + k, y + j) = px;
+    }
+    check(matches(a, ra), "fills across tile boundaries");
+    // overlapping moves in all directions, then copies between buffers
+    for (int i = 0; i < 60; ++i) {
+        const bool other = i >= 40;
+        const uint32_t cw = 1 + g_rng() % 300, ch = 1 + g_rng() % 200;
+        const uint32_t sx = g_rng() % (w - cw + 1), sy = g_rng() % (h - ch + 1);
+        const uint32_t dx = std::min<uint32_t>(w - cw, sx + g_rng() % 41 - std::min<uint32_t>(sx, 20)),
+                       dy = std::min<uint32_t>(h - ch, sy + g_rng() % 41 - std::min<uint32_t>(sy, 20));
+        fb::ColorOp op = op_of(fb::ColorOpKind::kCopy, a, dx, dy, cw, ch);
+        op.src = other ? &s : &a, op.sx = sx, op.sy = sy;
+        check(b.color_2d(&b, op), "copy %u,%u to %u,%u %ux%u", sx, sy, dx, dy, cw, ch);
+        const Ref& from = other ? rs : ra;
+        std::vector<uint32_t> tmp(size_t{cw} * ch);
+        for (uint32_t j = 0; j < ch; ++j)
+            for (uint32_t k = 0; k < cw; ++k) tmp[size_t{j} * cw + k] = from.px[size_t{sy + j} * w + sx + k];
+        for (uint32_t j = 0; j < ch; ++j)
+            for (uint32_t k = 0; k < cw; ++k) ra.at(dx + k, dy + j) = tmp[size_t{j} * cw + k];
+    }
+    check(matches(a, ra) && matches(s, rs), "overlapping and cross-buffer copies");
+    fb::ColorOp op = op_of(fb::ColorOpKind::kFill, a, w - 10, 0, 11, 1);
+    check(!b.color_2d(&b, op), "rectangle beyond the buffer refused");
+    const fb::ColorSurf part = surf_at((4ull << 20) + C::kTileBytes, 64, 64);
+    op = op_of(fb::ColorOpKind::kCopy, a, 0, 0, 8, 8);
+    op.src = &part;
+    check(!b.color_2d(&b, op), "copy between overlapping buffers refused");
+    fb::ColorSurf lin;
+    lin.fmt = gpu::pipe::PipeFmt::kR8G8B8A8Unorm, lin.width = 64, lin.height = 64, lin.pitch = 256, lin.bytes = 16384, lin.vram_off = 12ull << 20;
+    op = op_of(fb::ColorOpKind::kFill, lin, 0, 0, 8, 8);
+    check(!b.color_2d(&b, op), "linear buffers stay with the CPU");
+    check(g_sim.prims >= 100 && g_sim.outside == 0, "%lu primitives, %lu pixels outside the TLBs", g_sim.prims, g_sim.outside);
+}
+
+void test_mono() {
+    g_where = "colour expansion";
+    open_card({});
+    attach_re();
+    fb::FbDev& b = g_crime.base;
+    const uint32_t w = 600, h = 140;
+    const fb::ColorSurf a = surf_at(4ull << 20, w, h);
+    Ref ra{w, h, std::vector<uint32_t>(size_t{w} * h)};
+    randomize(a, ra);
+    for (int i = 0; i < 20; ++i) {
+        const uint32_t mw = 8 * (1 + g_rng() % 60), mh = 1 + g_rng() % 140;
+        const uint32_t x = g_rng() % (w - mw + 1), y = g_rng() % (h - mh + 1);
+        std::vector<uint8_t> bits(size_t{mw / 8} * mh);
+        for (uint8_t& v : bits) v = static_cast<uint8_t>(g_rng());
+        fb::ColorOp op = op_of(fb::ColorOpKind::kMono, a, x, y, mw, mh);
+        op.pixel = static_cast<uint32_t>(g_rng()), op.back = static_cast<uint32_t>(g_rng()), op.bits = bits.data(), op.bits_len = bits.size();
+        check(b.color_2d(&b, op), "expansion %u,%u %ux%u", x, y, mw, mh);
+        for (uint32_t j = 0; j < mh; ++j)
+            for (uint32_t k = 0; k < mw; ++k)
+                ra.at(x + k, y + j) = bits[size_t{j} * (mw / 8) + k / 8] >> (7 - k % 8) & 1 ? op.pixel : op.back;
+    }
+    check(matches(a, ra), "colour expansion, leftmost pixel in bit 7");
+}
+
+void test_tiled_show() {
+    g_where = "tiled scanout";
+    open_card(edid_1024x768());
+    attach_re();
+    fb::FbDev& b = g_crime.base;
+    const fb::ColorSurf a = surf_at(4ull << 20, 1024, 768);
+    Ref ra{1024, 768, std::vector<uint32_t>(size_t{1024} * 768)};
+    randomize(a, ra);
+    fb::ColorOp op = op_of(fb::ColorOpKind::kFill, a, 100, 100, 300, 200);
+    op.pixel = 0xff332211u;
+    check(b.color_2d(&b, op), "fill before the flip");
+    for (uint32_t j = 0; j < 200; ++j)
+        for (uint32_t k = 0; k < 300; ++k) ra.at(100 + k, 100 + j) = op.pixel;
+    check(b.color_show(&b, a, true), "tiled buffer shown");
+    std::vector<uint8_t> scan;
+    bool ok = g_emu.scan(1024, 768, scan);
+    for (size_t i = 0; ok && i < ra.px.size(); ++i)
+        ok = (scan[4 * i] | scan[4 * i + 1] << 8 | scan[4 * i + 2] << 16 | uint32_t{scan[4 * i + 3]} << 24) == ra.px[i];
+    check(ok, "the GBE scans the tiles out");
+    fb::ColorSurf small = surf_at(8ull << 20, 800, 600);
+    check(!b.color_show(&b, small, true), "a buffer smaller than the screen refused");
+}
+
 void test_lockup() {
     g_where = "lockup";
     open_card({});
@@ -287,6 +472,10 @@ int main() {
     test_cursor();
     test_lockup();
     test_flat_panel();
+    test_layout();
+    test_fill_copy();
+    test_mono();
+    test_tiled_show();
     printf("crime: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

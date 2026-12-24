@@ -244,6 +244,7 @@ bool setup(CrimeDev* d) {
     b.hw_status = hw_status_hook;
     d->intf_ctl = kIntfCtl;
     if (!re_reset(d) && d->ring) usr::KlogLine(*d->ring).s("[crime] RE did not become idle after reset");
+    init_2d(d);
     return display_init(d);
 }
 

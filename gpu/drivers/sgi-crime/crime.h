@@ -29,6 +29,12 @@ struct Frame {
     uint32_t list_slot = 0;
 };
 
+// A framebuffer TLB's map: the tile grid of a colour buffer
+struct Bound {
+    uint64_t off = ~0ull;
+    uint32_t cols = 0, rows = 0;
+};
+
 struct CrimeDev {
     FbDev base;
     abi::IoRing* ring = nullptr;
@@ -65,8 +71,11 @@ struct CrimeDev {
     uint64_t seq = 0, done = 0;
     uint32_t resets = 0, lockups = 0;
     bool re_ok = false;
+    Bound bound[3]; // TLB A (destination), B (source), C (depth and stencil)
+    gpu::Vec<uint8_t> stage; // linear rows of a CPU view of a tiled buffer
 };
 
+constexpr uint32_t kTiling = 1; // ColorSurf::tiling of buffers in CRIME tiles
 constexpr uint32_t kListSlots = kTileBytes / kGbeListAlign;
 constexpr uint64_t kPoolDefault = 32ull << 20, kPoolMin = 8ull << 20;
 constexpr uint64_t kDevLimit = uint64_t{kTileIdMask + 1} << kTileShift; // 512 MiB that 13-bit tile IDs reach
@@ -98,6 +107,10 @@ bool re_wait_idle(CrimeDev* d);
 bool re_fifo(CrimeDev* d, uint32_t n);
 void re_load_scratch_tlbs(CrimeDev* d);
 void hw_wait_idle_hook(FbDev* self);
+
+// Tiled colour buffers and 2D (crime_2d.cc)
+bool tlb_bind(CrimeDev* d, uint32_t tlb, const ColorSurf& c);
+void init_2d(CrimeDev* d);
 
 // Display (crime_display.cc)
 int32_t gbe_pll(uint32_t revision, int32_t pixclock_ps, Timing& t);
