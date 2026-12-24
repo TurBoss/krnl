@@ -85,9 +85,11 @@ enum class Result { kDone, kMore, kFailed };
 // Forget state before its storage can be reused by another client.
 void forget(const gpu::pipe::State& st);
 
-// Runs a draw whose Mem ranges for vertices, indices and edge flags are CPU addresses through FbDev::draw_tris, from
-// `at` on. Takes the vertices it processed off `budget` and returns kMore when that is used up before the end.
-Result draw(FbDev* dev, const gpu::pipe::State& st, const gpu::pipe::Draw& d, Cursor& at, uint32_t& budget);
+using Tris = bool (*)(FbDev* dev, const gpu::pipe::State& st, const Batch& batch);
+
+// Runs a draw whose Mem ranges for vertices, indices and edge flags are CPU addresses through FbDev::draw_tris (or tris),
+// from `at` on. Takes the vertices it processed off `budget` and returns kMore when that is used up before the end.
+Result draw(FbDev* dev, const gpu::pipe::State& st, const gpu::pipe::Draw& d, Cursor& at, uint32_t& budget, Tris tris = nullptr);
 
 // Units with a texture to sample, as a mask
 uint32_t tex_units(const gpu::pipe::State& st);

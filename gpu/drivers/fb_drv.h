@@ -403,13 +403,21 @@ struct FbDev {
     // textures using them as unsupported by the driver.
     bool pipe_tex_views = false;
     // Fixed-function hardware (abi::PipeLevel::kFixed) instead of pipe_draw: draws triangles the T&L layer made of a draw
-    // (drivers/common/tnl.h) with State::ff and the state after the vertex stage. What the hardware lacks is drawn in its
-    // closest mode and reported to mode_missing. Textures are always in the driver's layout (pipe_tex_size 0: it cannot
-    // sample such a texture), vertex, index and constant buffers are not in VRAM.
+    // (drivers/common/tnl.h) with State::ff and the state after the vertex stage. Textures are always in the driver's
+    // layout (pipe_tex_size 0: it cannot sample such a texture), vertex, index and constant buffers are not in VRAM.
+    // What the hardware lacks: with fixed_exact false gpu-srv draws the triangles of that draw with the software pipe
+    // (docs/gpu-3d-interface.md), when it can address the targets and textures; else draw_tris draws it in its closest
+    // mode and reports that to mode_missing.
     // Fixed-function devices with hardware vertex processing consume the original draw.
     bool (*draw_fixed)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Draw&) = nullptr;
     bool (*fixed_fragment_ok)(const gpu::shader::Module&, const float (*)[4], uint32_t) = nullptr;
     bool (*draw_tris)(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch) = nullptr;
+    // Optional, with draw_tris: false when draw_tris would draw st in a closest mode (a mode_missing note), with the mode
+    // as pipe_reason. Asked before a draw once the render state changed (State::gen_render).
+    bool (*fixed_exact)(FbDev* self, const gpu::pipe::State& st) = nullptr;
+    // Optional, for those software draws: level `level` of a texture or colour target in the driver's layout as the CPU
+    // reads it in place, offsets from pixels. False: the CPU cannot (no CPU mapping); the draw stays with draw_tris.
+    bool (*cpu_tex_view)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, gpu::pipe::TexelView& out) = nullptr;
     // Screen coordinates the rasterizer takes, in pixels of the target (e.g. 12.4 fixed point): tnl cuts triangles,
     // lines and points to them, within its guard band. Points and lines whose centre lies beyond are dropped: keep a margin.
     float tnl_coord_min = -1e30f, tnl_coord_max = 1e30f;

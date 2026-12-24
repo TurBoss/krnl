@@ -12,7 +12,7 @@ UB="-fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all" # JI
 GLSL="gpu/core/shader/glsl/*.cc gpu/core/shader/spirv.cc"
 CORE="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc tests/host/shader-test/host_usr.cc" # interp sizes its registers by the JIT
 GL=$(ls gpu/gl/*.cc | grep -v -e /gl_drm.cc -e /gl_glut.cc) # libGL without its transport and GLUT
-SW="gpu/core/util/sw_pipe.cc gpu/core/util/sw_pipe_blit.cc gpu/core/util/sw_pipe_geom.cc gpu/core/util/sw_pipe_rast.cc gpu/core/util/sw_pipe_rast_jit.cc gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc gpu/core/util/sw_compute.cc gpu/core/pipe.cc"
+SW="gpu/core/util/sw_pipe.cc gpu/core/util/sw_pipe_blit.cc gpu/core/util/sw_pipe_fixed.cc gpu/core/util/sw_pipe_geom.cc gpu/core/util/sw_pipe_rast.cc gpu/core/util/sw_pipe_rast_jit.cc gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc gpu/core/util/sw_compute.cc gpu/core/pipe.cc"
 rc=0
 
 run() {

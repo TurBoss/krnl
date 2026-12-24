@@ -132,9 +132,23 @@ struct Sampler {
     bool cube_faces = false;   // abi::kPipeSamplerCubeFaces
 };
 
+// A level of a texture in a driver layout as the CPU reads it in place, the texels the hardware samples
+// (FbDev::cpu_tex_view). Offsets are in the addressing of the texture's Mem.
+struct TexelView {
+    uint64_t off = 0;   // texel (0, 0) of layer or slice 0
+    uint64_t slice = 0; // bytes between layers or 3D slices
+    uint32_t pitch = 0; // bytes between rows of texels, 0: texels come from texel()
+    uint32_t width = 0, height = 0; // of the level
+    PipeFmt fmt = PipeFmt::kNone;   // as stored, the same for all levels
+    // Texel (x, y) of layer or slice z as RGBA floats, for layouts without rows; ctx is the driver's
+    void (*texel)(const TexelView& v, uint32_t x, uint32_t y, uint32_t z, float out[4]) = nullptr;
+    const void* ctx = nullptr;
+};
+
 struct TexBinding {
     Texture tex;
     Sampler samp;
+    const TexelView* views = nullptr; // software pipe: one per level of a driver-layout texture
     bool bound() const { return tex.fmt != PipeFmt::kNone; }
 };
 

@@ -86,6 +86,7 @@ struct Fetch {
 
 struct Engine {
     FbDev* dev;
+    Tris tris; // FbDev::draw_tris or the stand-in of the draw, which takes no direct sink
     const pipe::State* st;
     const pipe::Fixed* ff;
     const pipe::Draw* d;
@@ -349,7 +350,7 @@ bool Engine::setup() {
     for (uint64_t& k : key) k = kNoKey;
     next = scratch = nout = extra = 0, ok = fill = true, direct = false;
     direct_baked_xy = direct_baked_z = direct_simple_uv = direct_no_repeat = direct_nothing = false;
-    if (dev->draw_begin && d->prim >= PipePrim::kTriangles &&
+    if (dev->draw_begin && tris == dev->draw_tris && d->prim >= PipePrim::kTriangles &&
         st->rs.poly_front == abi::PipePolyMode::kFill && st->rs.poly_back == abi::PipePolyMode::kFill &&
         st->rs.cull != abi::PipeCull::kFrontAndBack) {
         bool nothing = false, failed = false;
@@ -777,7 +778,7 @@ bool Engine::flush() {
     }
     if (nout && ok) {
         const Batch b{out.data(), ostride, nout, units, fill};
-        ok = dev->draw_tris(dev, *st, b);
+        ok = tris(dev, *st, b);
     }
     nout = 0;
     return ok;
@@ -1096,7 +1097,7 @@ void Engine::polygon(TV* const* v, const uint8_t* fl, uint32_t n, TV* prov) {
     const bool flat = flags & abi::kPipeRsFlatShade;
     if (mode == abi::PipePolyMode::kFill) {
         kind(true);
-        if (!direct && dev->draw_begin && ok) {
+        if (!direct && dev->draw_begin && tris == dev->draw_tris && ok) {
             bool nothing = false, failed = false;
             direct = dev->draw_begin(dev, *st, true, sink, nothing, failed);
             if (failed) { ok = false; return; }
@@ -1445,12 +1446,13 @@ void forget(const pipe::State& st) {
     }
 }
 
-Result draw(FbDev* dev, const pipe::State& st, const pipe::Draw& d, Cursor& at, uint32_t& budget) {
+Result draw(FbDev* dev, const pipe::State& st, const pipe::Draw& d, Cursor& at, uint32_t& budget, Tris tris) {
     pnvtime::Scope timing(pnvtime::Geometry);
-    if (!dev->draw_tris || !st.ff || d.prim > PipePrim::kPolygon || (d.indexed && !st.ib.index_bytes)) return Result::kFailed;
+    if (!tris) tris = dev->draw_tris;
+    if (!tris || !st.ff || d.prim > PipePrim::kPolygon || (d.indexed && !st.ib.index_bytes)) return Result::kFailed;
     if (!d.count || at.instance >= d.instances || (st.rs.flags & abi::kPipeRsDiscard)) return Result::kDone;
     if (!g_engine && !(g_engine = gpu::make<Engine>())) return Result::kFailed;
-    g_engine->dev = dev, g_engine->st = &st, g_engine->ff = st.ff, g_engine->d = &d, g_engine->at = &at;
+    g_engine->dev = dev, g_engine->tris = tris, g_engine->st = &st, g_engine->ff = st.ff, g_engine->d = &d, g_engine->at = &at;
     return g_engine->run(budget);
 }
 

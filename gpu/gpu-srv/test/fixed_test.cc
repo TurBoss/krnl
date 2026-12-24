@@ -192,6 +192,36 @@ static void keyed_unplace(fb::FbDev*, uint64_t off, uint64_t) {
 }
 static void keyed_vram_free(fb::FbDev*, uint64_t off, uint64_t) { g_key_freed += off >= kKeyBase; }
 
+// FIXED_SW=1: the card reports the state of every picture as one it lacks: gpu-srv draws them in software
+static const bool g_force_sw = getenv("FIXED_SW") != nullptr;
+static bool card_exact(fb::FbDev* d, const P::State&) {
+    return !g_force_sw || !g_raster || fb::pipe_decline(*d, "every state (FIXED_SW)");
+}
+// FIXED_TEXEL=1: views of 8888 and 565 textures decode texels one by one (TexelView::texel)
+static const bool g_texel_fn = getenv("FIXED_TEXEL") != nullptr;
+static std::atomic<uint64_t> g_texels;
+static void card_texel(const P::TexelView& v, uint32_t x, uint32_t y, uint32_t z, float* out) {
+    ++g_texels;
+    const uint32_t pitch = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(v.ctx));
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(g_vram.data()) + v.off + z * v.slice + size_t{y} * pitch;
+    if (v.fmt == PipeFmt::kB5G6R5Unorm) {
+        const uint32_t c = p[x * 2] | p[x * 2 + 1] << 8;
+        out[0] = float(c >> 11) / 31.0f, out[1] = float(c >> 5 & 63) / 63.0f, out[2] = float(c & 31) / 31.0f, out[3] = 1.0f;
+        return;
+    }
+    for (int k = 0; k < 4; ++k) out[k] = p[x * 4 + (k == 3 ? 3 : 2 - k)] / 255.0f;
+}
+static bool card_tex_view(fb::FbDev*, const P::Texture& t, uint32_t level, P::TexelView& v) {
+    const uint64_t at = soft::texels_at(t.mem.vram);
+    if (at >= g_card.vram_bytes) return false; // the GPU-only heap
+    v.off = at + P::linear_offset(t, level, 0), v.pitch = P::linear_pitch(t, level), v.fmt = t.fmt;
+    v.slice = t.depth > 1 ? P::linear_offset(t, level, 1) - P::linear_offset(t, level, 0) : P::linear_level_bytes(t, level);
+    v.width = std::max(t.width >> level, 1u), v.height = std::max(t.height >> level, 1u);
+    if (g_texel_fn && (t.fmt == PipeFmt::kB8G8R8A8Unorm || t.fmt == PipeFmt::kB5G6R5Unorm))
+        v.texel = card_texel, v.ctx = reinterpret_cast<const void*>(uintptr_t{v.pitch}), v.pitch = 0;
+    return true;
+}
+
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
     g_card.name = "mock", g_card.pixels = g_vram.data(), g_card.hw_present = true;
     g_card.width = 320, g_card.height = 200, g_card.pitch = 1280, g_card.bpp = 32;
@@ -206,6 +236,7 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
     }
     soft::g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), soft::g_mem_size = kVram + kScratch, soft::g_batch_hook = card_batch;
     soft::card_hooks(g_card);
+    g_card.fixed_exact = card_exact, g_card.cpu_tex_view = card_tex_view;
     return &g_card;
 }
 
@@ -1493,7 +1524,7 @@ static void test_tiles(const Objects& o, uint32_t rounds) {
                     worst = std::max(worst, std::abs(at - (in ? mean / 4 : static_cast<int>(want[y * kW + x] >> s & 255))));
                 }
         check(ok && worst <= 2, "a scaling blit into a tiled buffer, off by %d", worst);
-        check(g_tiled_draws && g_tiled_clears && g_tiled_blits && g_views, "each path on tiled buffers: %u draws, %u clears, %u blits, %u views", g_tiled_draws,
+        check((g_tiled_draws || g_force_sw) && g_tiled_clears && g_tiled_blits && g_views, "each path on tiled buffers: %u draws, %u clears, %u blits, %u views", g_tiled_draws,
               g_tiled_clears, g_tiled_blits, g_views);
         printf("tiles: %u scenes, %u the same as on a linear buffer; %u draws, %u clears, %u blits and %u CPU views of tiled buffers\n", scenes, same,
                g_tiled_draws, g_tiled_clears, g_tiled_blits, g_views);
@@ -1658,6 +1689,8 @@ int main(int argc, char** argv) {
     }
     if (out) printf("%s", mock::g_kernel.log.c_str());
     if (g_keyed) printf("placed textures: %u, back: %u\n", g_placed_n, g_unplaced_n);
+    if (g_texel_fn && !g_keyed) check(g_texels > 0, "texels of FIXED_TEXEL: %llu", static_cast<unsigned long long>(g_texels.load()));
+    if (g_force_sw) check(gpusrv::g_pipe_sw_draws > 0, "software draws of FIXED_SW: %llu", static_cast<unsigned long long>(gpusrv::g_pipe_sw_draws));
     printf("FIXED TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

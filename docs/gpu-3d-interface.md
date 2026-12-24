@@ -27,7 +27,9 @@ A client gets this level only when it asks with `kPipeCapsFixed` in `DrmOp::kPip
 
 What the hardware lacks is not drawn by a software rasterizer. The CPU only does the small things programs rely on:
 vertex work, texture format conversion, mipmap reduction. A mode outside the caps uses the closest one of the hardware
-and is logged once, with its name.
+and is logged once, with its name. The exception are rare combinations of state within the caps that a vintage
+fixed-function card cannot draw: gpu-srv draws these in software (see "Software draws of fixed-function state" below).
+Modern GPUs convert such cases in their driver.
 
 ### OpenGL 4 extensions
 
@@ -434,6 +436,65 @@ in the middle of a draw.
 
 Render targets are textures, or the older VRAM surfaces. The driver places the textures. Vertex and index data is read
 when the draw runs.
+
+## Software draws of fixed-function state
+
+A fixed-function card offers a mode in its caps when the hardware draws it, but some combinations of state within the caps
+are beyond it (the R100 cannot scale DOT3_RGBA when the next unit samples a texture). Drawing them in the closest mode
+breaks the rule that rare paths are conformant (docs/coding-style.md, "Standards Conformance"). gpu-srv draws them with the
+software pipe instead, for vintage cards only, one draw at a time:
+
+- `FbDev::fixed_exact(dev, st)` is false when `draw_tris` would draw `st` in a closest mode, with the mode as
+  `pipe_reason`. A driver runs its state translation with `mode_missing` noted and does not touch the hardware. gpu-srv asks
+  once per render state (`State::gen_render` and the fragment program) and keeps the answer.
+- When the answer is false and software reaches every target and texture of the draw, `fixed_draw` passes the T&L batches
+  to `fixed_sw_tris` instead of `draw_tris`. Otherwise the draw stays in the closest mode with `mode_missing`, as before.
+  Draws with a fragment program of the client, several colour targets or a separate stencil buffer stay with the hardware.
+- `core/util/sw_pipe_fixed.cc` makes an IR program of `State::ff`: the texture environments of GL 2.1 3.8.13 (all
+  combiner modes, crossbar, DOT3 with `ALPHA_SCALE` on its alpha), colour sum, fog and the alpha test. A vertex program
+  passes the window coordinates, 1/w, both colours, fog and texture coordinates of the batch on. The programs are kept for
+  32 states. The software pipe does polygon stipple, depth, stencil, blending, logic op, colour masks and scissor; the
+  stipple pattern is turned to the origin of the box.
+- `soft_card.h` stays the independent reference: it draws the same state through GLSL.
+
+**Memory, zero copy.** Software works where the hardware has its data, in the hardware's layout:
+
+| Target or texture | Access |
+|---|---|
+| linear colour or depth in VRAM or system memory | in place |
+| colour or depth target in a driver layout with rows (`cpu_tex_view`) | in place |
+| tiled colour (`ColorSurf`) | the driver's CPU view, `color_cpu_begin`/`end`, of the box only |
+| depth in the driver's layout without rows (`driver_zs`) | `pipe_tex_read` of the box before, `pipe_tex_write` after when depth or stencil is written |
+| texture in the driver's layout | `FbDev::cpu_tex_view`: the level in place, as rows (`TexelView::pitch`) or as texels the driver decodes (`TexelView::texel`, for swizzled or packed layouts) |
+| linear texture | in place |
+
+The box is the bounding box of the batch within the scissor and the targets. Copies of the box are temporary, made for one
+batch and dropped after it; nothing is kept per texture or target. Memory without a CPU mapping (high heaps of the
+Wildcat, Glint, FFB) keeps the draw on the hardware in its closest mode.
+
+**Cost of a software batch.** One `gpu_wait_idle` (the queue drains), the CPU raster of the box, and for tiled colour or
+`driver_zs` depth the transfer of the box both ways. The first draw of a state builds two IR programs and a software
+shader. Draws the hardware does exactly cost one cached comparison.
+
+**Not covered.** Wide and smooth lines, smooth points and depth clamp are turned into triangles by tnl before the batch,
+so software draws them as tnl made them. Batches are in host byte order and the software pipe reads them as
+little-endian: big-endian hosts are open. Bump mapping (`kBump`), 3D or cube shadow textures and units the software
+sampler cannot address keep the closest mode.
+
+**Drivers.** A driver needs `fixed_exact`, and `cpu_tex_view` when it samples textures in its own layout. State
+functions with side effects (they write registers) first need a pure part for the query.
+
+| Driver | Colour | Depth | Textures | Hooks |
+|---|---|---|---|---|
+| gpu-srv test card (`fixed_test`, `FIXED_SW=1`, `FIXED_TEXEL=1`) | linear, tiled | linear, `driver_zs` | rows or texels | both |
+| ati-radeon R100 | linear | `driver_zs` (RV100 linear) | linear rows | planned |
+| ati-mach64, number9-i128, rendition-verite, sis-300, intel-i915, via-unichrome | linear | linear | linear rows | candidates, pure state functions |
+| matrox-mga, smi-lynx3d | linear | linear | rows; lynx3d tiles of 16 bytes by 8 need `texel` | candidates |
+| 3dlabs-permedia, nv-riva (with NV3), s3-savage, s3-virge, 3dfx-voodoo | linear | linear or own | swizzled: `texel` | candidates; the riva state function writes registers |
+| nv-nv1 | | | | state function writes registers |
+| sis-315, sgi-vpro, powervr-kyro | | floating, eye or D28S4 depth | | depth the software pipe lacks: closest mode |
+| 3dlabs-glint, 3dlabs-wildcat, sun-ffb | | | | memory without CPU mapping: closest mode |
+| trident-3dimage, powervr-pcx | | | | lossy at draw time or no depth buffer: closest mode |
 
 ## Matrox
 

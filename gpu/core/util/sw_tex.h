@@ -44,6 +44,7 @@ struct TexUnit {
     TexQuadFn quad;      // null if lanes have to be sampled one by one
     TexFetchIFn fetch_i; // integer formats only, sampled without filtering
     void* jit_tex[2][2]; // cached detail::jit_rop::Tex2dFn[rect][linear]
+    const pipe::TexelView* views; // of a driver layout, per level
     TexLevel lv[kTexMaxLevels];
 };
 
