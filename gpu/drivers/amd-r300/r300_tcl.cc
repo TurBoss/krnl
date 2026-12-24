@@ -1,0 +1,413 @@
+// amd-r300: vertex shaders on the card (r5xx 7): PVS programs of r300_pvs, the vertex fetcher on the draw's vertex
+// buffers, the VAP clipper, culling and viewport, and the rasterizer's link to the fragment program
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/amd-r300/r300_tcl.h"
+#include "drivers/amd-r300/r300_pvs.h"
+#include "common/mem.h"
+
+namespace fb::r300::tcl {
+
+namespace S = gpu::shader;
+using abi::PipeFmt;
+using abi::PipePrim;
+
+struct Vs {
+    pvs::Program p;
+    const char* why = nullptr;
+    bool ok = false;
+};
+
+Vs* create(const S::Module& vs, bool r500) {
+    Vs* v = usr::make<Vs>();
+    if (v) v->ok = pvs::compile(vs, r500, v->p, v->why);
+    return v;
+}
+void destroy(Vs* v) {
+    if (v) usr::destroy(v);
+}
+const char* why(const Vs* v) { return !v ? "vertex shader: out of memory" : v->ok ? nullptr : v->why ? v->why : "vertex shader"; }
+
+namespace {
+
+constexpr uint32_t kMaxVerts = 0xffffu, kMaxAosDwords = 127u;
+
+// PROG_STREAM_CNTL data type of a vertex format (r5xx VAP_PROG_STREAM_CNTL DATA_TYPE, SIGNED, NORMALIZE)
+struct Fetch {
+    uint32_t type = 0, dwords = 0, comps = 0;
+    bool sign = false, norm = false;
+};
+bool fetch_of(PipeFmt f, bool r500, Fetch& o) {
+    auto set = [&](uint32_t t, uint32_t dw, uint32_t c, bool s, bool n) { return o = {t, dw, c, s, n}, true; };
+    switch (f) {
+    case PipeFmt::kR32Float: return set(0, 1, 1, false, false);
+    case PipeFmt::kR32G32Float: return set(1, 2, 2, false, false);
+    case PipeFmt::kR32G32B32Float: return set(2, 3, 3, false, false);
+    case PipeFmt::kR32G32B32A32Float: return set(3, 4, 4, false, false);
+    case PipeFmt::kR8G8B8A8Unorm: return set(4, 1, 4, false, true);
+    case PipeFmt::kR8G8B8A8Snorm: return set(4, 1, 4, true, true);
+    case PipeFmt::kR8G8B8A8Uint: return set(4, 1, 4, false, false);
+    case PipeFmt::kR8G8B8A8Sint: return set(4, 1, 4, true, false);
+    case PipeFmt::kB8G8R8A8Unorm: return set(5, 1, 4, false, true);
+    case PipeFmt::kR16G16Unorm: return set(6, 1, 2, false, true);
+    case PipeFmt::kR16G16Snorm: return set(6, 1, 2, true, true);
+    case PipeFmt::kR16G16Uint: return set(6, 1, 2, false, false);
+    case PipeFmt::kR16G16Sint: return set(6, 1, 2, true, false);
+    case PipeFmt::kR16G16B16A16Unorm: return set(7, 2, 4, false, true);
+    case PipeFmt::kR16G16B16A16Snorm: return set(7, 2, 4, true, true);
+    case PipeFmt::kR16G16B16A16Uint: return set(7, 2, 4, false, false);
+    case PipeFmt::kR16G16B16A16Sint: return set(7, 2, 4, true, false);
+    case PipeFmt::kR16G16Float: return r500 && set(11, 1, 2, false, false);
+    case PipeFmt::kR16G16B16A16Float: return r500 && set(12, 2, 4, false, false);
+    default: return false;
+    }
+}
+
+// An array of the vertex fetcher (VAP_VTX_AOS_ATTR, ADDR) and the element of PROG_STREAM_CNTL reading it
+struct Elem {
+    Fetch f;
+    uint32_t addr = 0, stride = 0; // MC address; dwords
+    uint32_t divisor = 0;          // 0: per vertex
+    uint64_t room = 0;             // bytes from addr to the end of the buffer
+};
+
+struct Draw {
+    gpu::Vec<Elem> el;
+    uint32_t max_vertex = 0;
+};
+
+// The constant attribute value v in the reserved VRAM, the CPU waits for idle before the area starts over
+uint32_t constant_attr(R300Dev* d, const uint32_t* v) {
+    R300Pipe& g = *d->pipe;
+    const uint32_t tail = d->ring_vram_off - kRingOffRel + kAttrOffRel, n = kAttrBytes / 16u;
+    volatile uint32_t* a = d->base.pixels + tail / 4u;
+    for (uint32_t i = 0; i < g.attr_used; ++i)
+        if (a[i * 4] == v[0] && a[i * 4 + 1] == v[1] && a[i * 4 + 2] == v[2] && a[i * 4 + 3] == v[3]) return d->mc_fb_base + tail + i * 16u;
+    if (g.attr_used == n) r300_hw_wait_idle(&d->base), g.attr_used = 0;
+    const uint32_t i = g.attr_used++;
+    for (uint32_t k = 0; k < 4; ++k) a[i * 4 + k] = abi::cpu_to_le32(v[k]);
+    return d->mc_fb_base + tail + i * 16u;
+}
+
+// The arrays of the PVS inputs; false with why when the fetcher cannot read an attribute
+bool elements(R300Dev* d, const pipe::State& st, const Vs& v, Draw& dw, const char*& why, bool place) {
+    dw.el.clear();
+    const pvs::Program& p = v.p;
+    for (uint32_t i = 0; i < p.inputs.size(); ++i) {
+        const S::Io& io = st.vs_ir->inputs[p.inputs[i]];
+        if (io.sem != S::Sem::kGeneric || io.index >= pipe::kMaxAttribs) return why = "tcl: vertex input", false;
+        Elem e;
+        const pipe::Attrib* at = nullptr;
+        for (uint32_t a = 0; a < st.nattrib && a < pipe::kMaxAttribs; ++a)
+            if (st.attrib[a].location == io.index && st.attrib[a].slot < pipe::kMaxVertexBuffers && pipe::fmt_is_vertex(st.attrib[a].fmt)) at = &st.attrib[a];
+        if (at) {
+            const pipe::VertexBuffer& vb = st.vb[at->slot];
+            if (!fetch_of(at->fmt, d->is_r500, e.f)) return why = "tcl: vertex format", false;
+            if ((vb.stride | at->offset | vb.mem.vram) & 3u || vb.stride / 4u > kMaxAosDwords) return why = "tcl: vertex buffer alignment", false;
+            if (at->offset >= vb.mem.size) return why = "tcl: vertex buffer", false;
+            e.addr = d->mc_fb_base + static_cast<uint32_t>(vb.mem.vram) + at->offset, e.stride = vb.stride / 4u;
+            e.divisor = vb.divisor, e.room = vb.mem.size - at->offset;
+        } else { // the current value: integers of integer inputs as the floats the PVS computes with
+            e.f = {3, 4, 4, false, false};
+            if (place) {
+                uint32_t val[4];
+                for (uint32_t k = 0; k < 4; ++k) {
+                    val[k] = st.attrib_value[io.index][k];
+                    if (p.int_inputs >> i & 1u) val[k] = fm::bits(static_cast<float>(static_cast<int32_t>(val[k])));
+                }
+                e.addr = constant_attr(d, val);
+            }
+            e.room = 16;
+        }
+        if (!dw.el.push(e)) return why = "tcl: out of memory", false;
+    }
+    if (dw.el.size() == 0) { // the fetcher takes an element: (0, 0, 0, 1) to input 0
+        Elem e;
+        e.f = {3, 4, 4, false, false}, e.room = 16;
+        if (place) {
+            const uint32_t val[4] = {0, 0, 0, fm::bits(1.0f)};
+            e.addr = constant_attr(d, val);
+        }
+        if (!dw.el.push(e)) return why = "tcl: out of memory", false;
+    }
+    return true;
+}
+
+bool prim_of(PipePrim p, uint32_t& vf) {
+    switch (p) {
+    case PipePrim::kTriangles: return vf = 4, true;
+    case PipePrim::kTriangleFan: return vf = 5, true;
+    case PipePrim::kTriangleStrip: return vf = 6, true;
+    default: return false;
+    }
+}
+
+// Rasterizer slot of each fragment program input from the PVS outputs (r5xx RS_IP, RS_INST; r3xx RS_IP)
+bool rs_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, const fs::Program& f, Regs& r, const char*& why) {
+    uint32_t colors = 0, cptr[4] = {}, comps[8], base[8], total = 0;
+    for (uint32_t c = 0; c < 4; ++c)
+        if (p.out_fmt0 >> (1 + c) & 1u) cptr[c] = colors++;
+    for (uint32_t k = 0; k < 8; ++k) comps[k] = p.out_fmt1 >> 3 * k & 7u, base[k] = total, total += comps[k];
+    const uint32_t n = f.inputs.size();
+    if (n > kRsSlots) return why = "tcl: fragment inputs", false;
+    for (uint32_t i = 0; i < n; ++i) {
+        const fs::Input& in = f.inputs[i];
+        if (in.io == fs::kWpos) return why = "tcl: fragment coordinate", false;
+        const S::Io& io = st.fs_ir->inputs[in.io];
+        if (io.sem == S::Sem::kPointCoord || io.interp != S::Interp::kSmooth || io.sample) return why = "tcl: fragment input", false;
+        int color = -1, tex = -1;
+        if (io.sem == S::Sem::kColor && io.index < 2 && p.color[io.index].mask && (p.out_fmt0 >> (1 + io.index) & 1u)) color = io.index;
+        for (uint32_t k = 0; k < 8 && color < 0 && tex < 0; ++k)
+            if (p.tex[k].mask && comps[k] && p.tex[k].sem == io.sem && p.tex[k].index == io.index) tex = static_cast<int>(k);
+        const uint32_t t = in.temp;
+        uint32_t ip = 0, inst = 0;
+        if (color >= 0) {
+            ip = d->is_r500 ? cptr[color] << 24 : cptr[color] << 6; // COL_FMT 0: R, G, B, A
+            inst = d->is_r500 ? i << 12 | 1u << 16 | t << 18 : i << 11 | 1u << 14 | t << 17;
+        } else { // a texture coordinate slot, components it has not as 0, 0, 0, 1; none written by the shader: zeros
+            const uint32_t nc = tex >= 0 ? comps[tex] : 0u, b = tex >= 0 ? base[tex] : 0u;
+            for (uint32_t j = 0; j < 4; ++j) {
+                if (d->is_r500) ip |= (j < nc ? b + j : j == 3 && tex >= 0 ? 63u : 62u) << 6 * j;
+                else ip |= (j < nc ? j : j == 3 && tex >= 0 ? 5u : 4u) << (13 + 3 * j);
+            }
+            if (!d->is_r500) ip |= b;
+            inst = d->is_r500 ? i | 1u << 4 | t << 5 : i | 1u << 3 | t << 6;
+        }
+        r[kRsIp0 + i] = ip, r[kRsInst0 + i] = inst;
+    }
+    r[kRsCount] = rs_count(total, colors);
+    r[kRsInstCount] = n ? n - 1u : 0u;
+    return true;
+}
+
+void vap_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, const Draw& dw, Regs& r) {
+    const uint32_t fpus = d->chip->vert_fpus;
+    const bool halfz = st.rs.flags & abi::kPipeRsClipHalfZ;
+    r[kVapCntl] = vap_cntl(p.vap_cntl_slots, p.vap_cntl_cntlrs, fpus, 12) | (halfz ? kVapDxClipSpace : 0u); // 12: Mesa r300_emit.c:1259, UNVERIFIED
+    r[kVapStatus] = 0u, r[kVteCntl] = kVteViewport | kVteW0Fmt, r[kClipCntl] = 0u;
+    // FACE 1: a negative cross product in window space is front (r5xx SU_CULL_MODE), the pipe's counter-clockwise
+    const abi::PipeCull c = st.rs.cull;
+    r[kCullMode] = (c == abi::PipeCull::kFront || c == abi::PipeCull::kFrontAndBack ? 1u : 0u) |
+                   (c == abi::PipeCull::kBack || c == abi::PipeCull::kFrontAndBack ? 2u : 0u) | (st.rs.flags & abi::kPipeRsFrontCcw ? 4u : 0u);
+    const pipe::Viewport& vp = st.vp;
+    const float sx = vp.w * 0.5f, sy = vp.h * 0.5f;
+    const float sz = halfz ? vp.zfar - vp.znear : (vp.zfar - vp.znear) * 0.5f, tz = halfz ? vp.znear : (vp.zfar + vp.znear) * 0.5f;
+    const float vport[6] = {sx, vp.x + sx, sy, vp.y + sy, sz, tz};
+    for (uint32_t i = 0; i < 6; ++i) r[kVport0 + i] = fm::bits(vport[i]);
+    r[kVtxSize] = 0u;
+    r[kVtxStateCntl] = 0x5555u; // as Mesa r300_state_derived.c:331, UNVERIFIED
+    uint32_t assm = 1u | ((p.out_fmt0 >> 1 & 15u) ? 4u : 0u);
+    for (uint32_t k = 0; k < 8; ++k) assm |= (p.out_fmt1 >> 3 * k & 7u) ? 1u << (10 + k) : 0u;
+    r[kVsmVtxAssm] = assm; // VAP_VSM_VTX_ASSM of the outputs as Mesa r300_state_derived.c:334-397, UNVERIFIED
+    r[kOutVtxFmt0] = p.out_fmt0, r[kOutVtxFmt1] = p.out_fmt1;
+    for (uint32_t i = 0; i < 8; ++i) r[kPsc0 + i] = 0u, r[kPscExt0 + i] = 0u;
+    const uint32_t n = dw.el.size();
+    for (uint32_t i = 0; i < n; ++i) {
+        const Fetch& f = dw.el[i].f;
+        const uint32_t e = psc(f.type, p.inputs.size() ? i : 0u, i + 1u == n) | (f.sign ? 1u << 14 : 0u) | (f.norm ? 1u << 15 : 0u);
+        uint32_t ext = 15u << 12; // all four written, missing components 0, 0, 0, 1
+        for (uint32_t j = 0; j < 4; ++j) ext |= (j < f.comps ? j : j == 3 ? 5u : 4u) << 3 * j;
+        r[kPsc0 + i / 2u] |= e << (i & 1u ? 16 : 0);
+        r[kPscExt0 + i / 2u] |= ext << (i & 1u ? 16 : 0);
+    }
+}
+
+// Packets of the code and of the constants, each behind a flush of the PVS (r5xx 7.4.11)
+bool streams(const R300Dev* d, const pipe::State& st, const pvs::Program& p, R300Pipe& g) {
+    gpu::Vec<uint32_t>& c = g.pvs_code;
+    c.clear();
+    auto put = [](gpu::Vec<uint32_t>& u, uint32_t w) { (void)u.push(w); };
+    auto reg = [&](gpu::Vec<uint32_t>& u, uintptr_t a, uint32_t v) { put(u, pm4_type0(static_cast<uint32_t>(a), 1u)), put(u, v); };
+    reg(c, kRegVapPvsStateFlush, 0u);
+    reg(c, kRegVapPvsCodeCntl0, p.code_cntl0), reg(c, kRegVapPvsCodeCntl1, p.code_cntl1);
+    reg(c, kRegVapPvsVectorIndx, 0u);
+    put(c, pm4_type0(kRegVapPvsVectorData128, p.code.size()) | 1u << 15);
+    for (uint32_t w : p.code) put(c, w);
+    reg(c, kRegVapPvsFlowCntlOpc, p.fc_opc);
+    if (d->is_r500) {
+        put(c, pm4_type0(kRegVapPvsFlowAddrsLw0, 2u * pvs::kFcOps));
+        for (uint32_t i = 0; i < pvs::kFcOps; ++i) put(c, p.fc_addr[i]), put(c, p.fc_uw[i]);
+    } else {
+        put(c, pm4_type0(kRegVapPvsFlowAddrs0, pvs::kFcOps));
+        for (uint32_t i = 0; i < pvs::kFcOps; ++i) put(c, p.fc_addr[i]);
+    }
+    put(c, pm4_type0(kRegVapPvsFlowLoopIndex0, pvs::kFcOps));
+    for (uint32_t i = 0; i < pvs::kFcOps; ++i) put(c, p.fc_loop_index[i]);
+    gpu::Vec<uint32_t>& k = g.pvs_const;
+    k.clear();
+    const uint32_t n = p.consts.size();
+    reg(k, kRegVapPvsStateFlush, 0u);
+    reg(k, kRegVapPvsConstCntl, (n ? n - 1u : 0u) << 16); // PVS_CONST_BASE_OFFSET 0, PVS_MAX_CONST_ADDR
+    if (n) {
+        reg(k, kRegVapPvsVectorIndx, d->is_r500 ? kPvsConstR500 : kPvsConstR300);
+        put(k, pm4_type0(kRegVapPvsVectorData128, 4u * n) | 1u << 15);
+    }
+    for (const pvs::Const& q : p.consts) {
+        uint32_t v[4] = {q.value[0], q.value[1], q.value[2], q.value[3]};
+        if (!q.imm) {
+            uint32_t bytes = 0;
+            const pipe::CBuf& cb = st.cb[0][q.buf < pipe::kMaxCbufs ? q.buf : 0];
+            const uint8_t* b = nullptr;
+            if (q.buf < pipe::kMaxCbufs) {
+                bytes = cb.bytes;
+                b = cb.cpu;
+                if (!b && cb.mem.size) {
+                    if (!bytes || bytes > cb.mem.size) bytes = static_cast<uint32_t>(cb.mem.size);
+                    b = reinterpret_cast<const uint8_t*>(const_cast<const uint32_t*>(d->base.pixels)) + cb.mem.vram;
+                }
+            }
+            for (uint32_t j = 0; j < 4; ++j) {
+                const uint64_t at = uint64_t{q.vec4} * 16u + j * 4u;
+                v[j] = b && at + 4u <= bytes ? abi::rd_le32(b + at) : 0u;
+                if (q.to_float >> j & 1u) v[j] = fm::bits(static_cast<float>(static_cast<int32_t>(v[j])));
+            }
+        }
+        for (uint32_t w : v) put(k, w);
+    }
+    return !c.failed() && !k.failed();
+}
+
+void send(R300Dev* d, gpu::Vec<uint32_t>& u, gpu::Vec<uint32_t>& loaded) {
+    if (loaded.size() == u.size() && !__builtin_memcmp(loaded.data(), u.data(), u.size() * sizeof(uint32_t))) return;
+    r300_cp_reserve(d, static_cast<uint32_t>(u.size()));
+    for (uint32_t w : u) r300_cp_push(d, w);
+    if (!loaded.copy_from(u)) loaded.clear();
+}
+
+// 3D_LOAD_VBPNTR of the arrays for instance `inst`, vertex `first` at the array starts (GL 4.6 10.5)
+void load_arrays(R300Dev* d, const Draw& dw, uint32_t first, uint32_t inst, uint32_t base_inst) {
+    const uint32_t n = dw.el.size();
+    r300_cp_reserve(d, 2u + (n + 1u) / 2u * 3u);
+    r300_cp_push(d, pm4_type3(kPm4LoadVbpntr, 1u + n / 2u * 3u + (n & 1u) * 2u));
+    r300_cp_push(d, n);
+    for (uint32_t i = 0; i < n; i += 2) {
+        uint32_t attr = 0, addr[2] = {};
+        for (uint32_t k = 0; k < 2 && i + k < n; ++k) {
+            const Elem& e = dw.el[i + k];
+            const uint32_t elem = e.divisor ? base_inst + inst / e.divisor : first, stride = e.divisor ? 0u : e.stride;
+            attr |= (e.f.dwords | stride << 8) << 16 * k, addr[k] = e.addr + elem * e.stride * 4u;
+        }
+        r300_cp_push(d, attr), r300_cp_push(d, addr[0]);
+        if (i + 1u < n) r300_cp_push(d, addr[1]);
+    }
+}
+
+void index_range(R300Dev* d, uint32_t max) {
+    r300_emit_reg(d, kRegVapVfMaxVtxIndx, max), r300_emit_reg(d, kRegVapVfMinVtxIndx, 0u);
+}
+
+// Indices of one primitive of a strip, fan or list in packets of at most `per` indices
+void send_indices(R300Dev* d, uint32_t vf, const uint32_t* ix, uint32_t n, bool wide) {
+    const uint32_t prim = vf & 15u, per = wide ? 16380u : 32760u; // multiples of 6: whole triangles, strips in step
+    auto packet = [&](const uint32_t* a, uint32_t na, uint32_t head) { // head: a fan's first index ahead of a
+        const uint32_t k = na + (head != ~0u ? 1u : 0u), dws = wide ? k : (k + 1u) / 2u;
+        r300_cp_reserve(d, 2u + dws);
+        r300_cp_push(d, pm4_type3(kPm4DrawIndx2, 1u + dws));
+        r300_cp_push(d, vf | kVfWalkIndices | (wide ? kVfIndex32 : 0u) | k << 16);
+        uint32_t half = 0, have = 0;
+        auto out = [&](uint32_t v) {
+            if (wide) return r300_cp_push(d, v);
+            half |= (v & 0xffffu) << 16 * have;
+            if (++have == 2) r300_cp_push(d, half), half = 0, have = 0;
+        };
+        if (head != ~0u) out(head);
+        for (uint32_t i = 0; i < na; ++i) out(a[i]);
+        if (have) r300_cp_push(d, half);
+    };
+    if (n <= per) return packet(ix, n, ~0u);
+    if (prim == 4) {
+        for (uint32_t at = 0; at + 2u < n; at += per) packet(ix + at, n - at < per ? (n - at) / 3u * 3u : per, ~0u);
+    } else if (prim == 6) { // even steps keep the winding
+        for (uint32_t at = 0; at + 2u < n; at += per - 2u) packet(ix + at, n - at < per ? n - at : per, ~0u);
+    } else {
+        for (uint32_t at = 1; at + 1u < n; at += per - 2u) packet(ix + at, n - at < per - 1u ? n - at : per - 1u, ix[0]);
+    }
+}
+
+} // namespace
+
+bool usable(const R300Dev* d, const pipe::State& st, const pipe::Draw& dr, const Vs* v, const fs::Program& f, const char*& why) {
+    uint32_t vf;
+    if (!d->chip->vert_fpus) return why = "tcl: no vertex engines", false;
+    if (!v || !v->ok) return why = tcl::why(v), false;
+    if (!prim_of(dr.prim, vf)) return why = "tcl: primitive", false;
+    const uint32_t off = abi::kPipeRsTwoSide | abi::kPipeRsPolyStipple | abi::kPipeRsFlatShade | abi::kPipeRsDepthClamp | abi::kPipeRsOffsetFill;
+    if (st.rs.flags & off) return why = "tcl: rasterizer state", false;
+    if (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill) return why = "tcl: polygon mode", false;
+    if (st.rs.clip_mask || v->p.clip_tex != pvs::kNoSlot) return why = "tcl: clip distances", false;
+    if (dr.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return why = "tcl: indices", false;
+    Regs r;
+    if (!rs_regs(d, st, v->p, f, r, why)) return false;
+    Draw dw;
+    return elements(const_cast<R300Dev*>(d), st, *v, dw, why, false);
+}
+
+bool draw(R300Dev* d, const pipe::State& st, const pipe::Draw& dr, const Vs& v, const fs::Program& f, const Regs& base) {
+    R300Pipe& g = *d->pipe;
+    Regs r = base;
+    const char* why = nullptr;
+    Draw dw;
+    uint32_t vf = 0;
+    (void)prim_of(dr.prim, vf);
+    if (!elements(d, st, v, dw, why, true) || !rs_regs(d, st, v.p, f, r, why)) return false;
+    vap_regs(d, st, v.p, dw, r);
+    // the indices: of the index buffer with the base vertex, restarts as primitives of their own
+    gpu::Vec<uint32_t>& ix = g.indices;
+    ix.clear();
+    uint32_t max = 0;
+    const bool list = !dr.indexed && dr.count <= kMaxVerts;
+    if (list) {
+        max = dr.count ? dr.count - 1u : 0u;
+    } else {
+        const uint8_t* ib = dr.indexed && st.ib.mem.size ? reinterpret_cast<const uint8_t*>(const_cast<const uint32_t*>(d->base.pixels)) + st.ib.mem.vram : nullptr;
+        const uint32_t b = st.ib.index_bytes;
+        if (!ix.reserve(dr.count)) return false;
+        for (uint32_t i = 0; i < dr.count; ++i) {
+            uint32_t x = dr.first + i;
+            if (dr.indexed) {
+                const uint64_t at = (uint64_t{dr.first} + i) * b;
+                x = ib && at + b <= st.ib.mem.size ? (b == 1 ? ib[at] : b == 2 ? abi::rd_le16(ib + at) : abi::rd_le32(ib + at)) : 0u;
+                if (st.ib.restart && x == st.ib.restart_index) {
+                    (void)ix.push(~0u);
+                    continue;
+                }
+                x += static_cast<uint32_t>(dr.base_vertex);
+            }
+            (void)ix.push(x), max = x > max ? x : max;
+        }
+        if (ix.failed()) return false;
+    }
+    // vertices past a buffer's end take the CPU's vertex stage
+    const uint32_t first = list ? dr.first : 0u, top = first + max;
+    for (const Elem& e : dw.el) {
+        const uint64_t last = e.divisor ? (uint64_t{dr.base_instance} + (dr.instances ? dr.instances - 1u : 0u) / e.divisor) : uint64_t{top};
+        if ((e.stride ? last * e.stride * 4u : 0u) + e.f.dwords * 4u > e.room) return false;
+    }
+    if (!streams(d, st, v.p, g)) return false;
+    send_state(d, r);
+    send(d, g.pvs_code, g.pvs_code_loaded);
+    send(d, g.pvs_const, g.pvs_const_loaded);
+    const bool wide = max > 0xffffu;
+    for (uint32_t inst = 0; inst < dr.instances; ++inst) {
+        load_arrays(d, dw, first, inst, dr.base_instance);
+        index_range(d, max);
+        if (list) {
+            r300_cp_reserve(d, 2u);
+            r300_cp_push(d, pm4_type3(kPm4DrawVbuf2, 1u));
+            r300_cp_push(d, vf | kVfWalkList | dr.count << 16);
+            continue;
+        }
+        uint32_t at = 0;
+        while (at < ix.size()) {
+            uint32_t end = at;
+            while (end < ix.size() && ix[end] != ~0u) ++end;
+            if (end - at >= 3u) send_indices(d, vf, ix.data() + at, end - at, wide);
+            at = end + 1u;
+        }
+    }
+    d->cp_3d_dirty = true;
+    return true;
+}
+
+} // namespace fb::r300::tcl

@@ -228,6 +228,8 @@ constexpr uint32_t kRingBytes               = 32u * 1024u;
 constexpr uint32_t kRingDwords              = kRingBytes >> 2;
 constexpr uint32_t kRingMaskDw              = kRingDwords - 1u;
 constexpr uint32_t kCursorOffRel            = 0x8000u;
+// [tail + 0xC000 .. +0x10000): 16 KiB of constant vertex attributes for the vertex fetcher
+constexpr uint32_t kAttrOffRel              = 0xC000u, kAttrBytes = 0x4000u;
 
 struct R300Pipe;
 

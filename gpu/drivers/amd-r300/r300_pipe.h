@@ -34,6 +34,9 @@ struct R300Pipe {
     // programmable draws: the vertices of the CPU's vertex stage, and those sent in window space
     fallback::Output fallback;
     gpu::Vec<uint32_t> verts, line_ends; // window space vertices of a draw; the moved ends of a line
+    // vertex shaders on the card: packets of the PVS code and constants, those the card has; indices of a draw
+    gpu::Vec<uint32_t> pvs_code, pvs_code_loaded, pvs_const, pvs_const_loaded, indices;
+    uint32_t attr_used = 0; // vectors of the constant attributes taken in the reserved VRAM
     uint32_t shader_ids = 0;
 };
 
@@ -51,6 +54,7 @@ inline bool r400_up(const R300Dev* d) { return d->gen != R300Gen::kR300; }
 bool target_of(const R300Dev* d, const pipe::Surface& s, Target& t);
 bool target_regs(const R300Dev* d, const pipe::Surface* color, uint32_t n, const pipe::Surface& zs, Regs& r);
 void scissor_regs(const R300Dev* d, const pipe::Rect& c, Regs& r);
+void bypass_regs(const R300Dev* d, Regs& r);
 // Registers of the program p, its code and constants to R300Pipe::upload
 bool program_regs(R300Dev* d, const us::Program& p, Regs& r);
 // Blending, masks, depth, stencil and with st.ff the alpha test

@@ -1,10 +1,11 @@
-// amd-r300: programmable draws: fragment shaders on the pixel shader, the vertex stage on the CPU (fallback_geom.cc)
-// and its primitives as triangles in window space through the TCL bypass
+// amd-r300: programmable draws: fragment shaders on the pixel shader, the vertex stage on the PVS (r300_tcl.cc) or,
+// where it cannot run, on the CPU (fallback_geom.cc) with its primitives as triangles in window space through the bypass
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/amd-r300/r300_pipe.h"
 #include "drivers/amd-r300/r300_fs.h"
+#include "drivers/amd-r300/r300_tcl.h"
 #include "common/mem.h"
 
 namespace fb::r300::prog {
@@ -26,6 +27,7 @@ struct Variant {
 struct Shader {
     S::Stage stage = S::Stage::kVertex;
     ip::Program* cpu = nullptr; // vertex shader: the CPU's program
+    tcl::Vs* card = nullptr;    // and the PVS's
     gpu::Vec<Variant*> variants;
 };
 
@@ -178,7 +180,7 @@ bool plan(R300Dev* d, const pipe::State& st, Plan& pl, const char*& why, bool& s
     pipe::Rect clip;
     if (!clip_rect(st, w, h, clip)) return skip = true, true;
     Regs& r = pl.regs;
-    scissor_regs(d, clip, r);
+    scissor_regs(d, clip, r), bypass_regs(d, r);
     if (!target_regs(d, st.color, st.ncolor, zs, r)) return why = "draw: targets", false;
     const pipe::Viewport& vp = st.vp;
     pl.sx = vp.w * 0.5f, pl.sy = vp.h * 0.5f, pl.tx = vp.x + pl.sx, pl.ty = vp.y + pl.sy;
@@ -394,6 +396,7 @@ void shader_destroy(FbDev*, pipe::Shader* sh) {
     Shader* s = obj(sh);
     if (!s) return;
     if (s->cpu) ip::destroy(s->cpu);
+    tcl::destroy(s->card);
     for (Variant* v : s->variants) usr::destroy(v);
     usr::destroy(s);
 }
@@ -411,13 +414,16 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
     R300Pipe& g = *d->pipe;
     if (!dr.supported && !draw_supported(self, st, dr)) return false;
     Shader* vs = obj(st.vs);
-    if (!vs->cpu && !(vs->cpu = ip::create(*st.vs_ir))) return pipe_decline(d->base, "draw: out of memory");
     Plan pl;
     const char* why = nullptr;
     bool skip;
     if (st.zs.valid()) hyperz_begin(d, st.zs);
     if (!plan(d, st, pl, why, skip)) return pipe_decline(d->base, why);
     if (skip) return true;
+    // the vertex stage on the card's PVS, else on the CPU
+    if (d->chip->vert_fpus && !vs->card) vs->card = tcl::create(*st.vs_ir, d->is_r500);
+    if (tcl::usable(d, st, dr, vs->card, pl.v->fs, why) && tcl::draw(d, st, dr, *vs->card, pl.v->fs, pl.regs)) return true;
+    if (!vs->cpu && !(vs->cpu = ip::create(*st.vs_ir))) return pipe_decline(d->base, "draw: out of memory");
     fallback::Params fp;
     fp.mem = mem_cpu, fp.cbuf = cbuf_cpu;
     fp.zres = (st.zs.fmt == PipeFmt::kZ16Unorm ? 1.0f / 65535.0f : 1.0f / 16777215.0f); // one step of the depth buffer

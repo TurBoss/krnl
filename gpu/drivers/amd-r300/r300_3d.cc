@@ -221,6 +221,13 @@ void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r)
 // --- Emission ---
 
 // Sends what the card does not have yet: the targets with idle caches, the program if it changed
+// The VAP without the vertex shader: vertices in window space with 1/w, no clipping or culling
+void bypass_regs(const R300Dev* d, Regs& r) {
+    const uint32_t fpus = d->chip->vert_fpus ? d->chip->vert_fpus : 2u;
+    r[kVapCntl] = vap_cntl(10, 5, fpus, 5); // UNVERIFIED for TCL bypass: Mesa r300_context.c:334-337
+    r[kVapStatus] = kVapPvsBypass, r[kVteCntl] = kVteXyFmt | kVteZFmt, r[kClipCntl] = kVapClipDisable, r[kCullMode] = 0u;
+}
+
 void send_state(R300Dev* d, const Regs& to) {
     R300Pipe& g = *d->pipe;
     Regs& has = g.has;
@@ -234,6 +241,8 @@ void send_state(R300Dev* d, const Regs& to) {
     }
     bool tex = target;
     const bool us_format = d->chip->family == R300Family::kR520;
+    // VAP_CNTL changes, also through the mode, after a flush of the PVS (r5xx 7.5.2)
+    if (!g.valid || has[kVapCntl] != to[kVapCntl] || has[kVapStatus] != to[kVapStatus]) r300_emit_reg(d, kRegVapPvsStateFlush, 0u);
     for (uint32_t i = 0; i < kStateRegs; ++i) {
         const uint32_t a = reg_addr(i, d->is_r500, us_format);
         if (!a || (g.valid && !target && has[i] == to[i]) || (i == kZPeqConfig && !rv350_mode(d))) continue;
@@ -252,7 +261,7 @@ void send_state(R300Dev* d, const Regs& to) {
 
 namespace {
 
-void base_regs(const R300Dev* d, const pipe::Rect& clip, Regs& r) { scissor_regs(d, clip, r); }
+void base_regs(const R300Dev* d, const pipe::Rect& clip, Regs& r) { scissor_regs(d, clip, r), bypass_regs(d, r); }
 
 // --- HyperZ (r5xx 9, 10.4.4) ---
 

@@ -35,7 +35,17 @@ constexpr uintptr_t kRegVapVteCntl = 0x20b0, kRegVapVtxSize = 0x20b4, kRegVapCnt
 constexpr uintptr_t kRegVapProgStreamCntl0 = 0x2150, kRegVapVtxStateCntl = 0x2180, kRegVapPscSgnNormCntl = 0x21dc;
 constexpr uintptr_t kRegVapProgStreamCntlExt0 = 0x21e0, kRegVapClipCntl = 0x221c, kRegVapGbVertClipAdj = 0x2220;
 constexpr uintptr_t kRegVapTexToColorCntl = 0x2218, kRegVapPvsStateFlush = 0x2284, kRegVapPvsVtxTimeout = 0x2288;
+constexpr uintptr_t kRegVapVport0 = 0x2098; // XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET
+constexpr uintptr_t kRegVapVfMaxVtxIndx = 0x2134, kRegVapVfMinVtxIndx = 0x2138;
+// PVS code, constants and flow control (r5xx 7.4.11, 7.5); the vector memory takes code from 0, constants from
+// 1024 on R500 (r5xx 7.4.11) and from 512 on R300 (UNVERIFIED: Mesa r300_reg.h:402-407)
+constexpr uintptr_t kRegVapPvsVectorIndx = 0x2200, kRegVapPvsVectorData128 = 0x2208, kRegVapPvsCodeCntl0 = 0x22d0;
+constexpr uintptr_t kRegVapPvsConstCntl = 0x22d4, kRegVapPvsCodeCntl1 = 0x22d8, kRegVapPvsFlowCntlOpc = 0x22dc;
+constexpr uintptr_t kRegVapPvsFlowAddrs0 = 0x2230, kRegVapPvsFlowLoopIndex0 = 0x2290, kRegVapPvsFlowAddrsLw0 = 0x2500;
+constexpr uint32_t kPvsConstR300 = 512, kPvsConstR500 = 1024;
 constexpr uint32_t kVapPvsBypass = 1u << 8;       // VAP_CNTL_STATUS
+constexpr uint32_t kVapDxClipSpace = 1u << 22;    // VAP_CNTL: clip z in [0, w]
+constexpr uint32_t kVteViewport = 0x3fu, kVteW0Fmt = 1u << 10; // scale and offset of x, y, z; W0 is w, not 1/w
 constexpr uint32_t kVapClipDisable = 1u << 16;    // VAP_CLIP_CNTL
 constexpr uint32_t kVteXyFmt = 1u << 8, kVteZFmt = 1u << 9; // x, y, z already divided by w; W0 is 1/w
 constexpr uint32_t vap_cntl(uint32_t slots, uint32_t cntlrs, uint32_t fpus, uint32_t max_vtx) {
@@ -142,6 +152,9 @@ constexpr uint32_t kHzEnable = 1u << 0, kHzMax = 1u << 1, kHzAdjHalf = 7u << 2;
 
 // --- PM4 type 3 (r5xx 6) ---
 constexpr uint32_t kPm4DrawImmd2 = 0x35, kPm4Nop = 0x10;
+constexpr uint32_t kPm4LoadVbpntr = 0x2f, kPm4DrawVbuf2 = 0x34, kPm4DrawIndx2 = 0x36; // r5xx 6.2.3
+// VAP_VF_CNTL: PRIM_WALK indices or vertex list, INDEX_SIZE 32 bits (r5xx VAP_VF_CNTL)
+constexpr uint32_t kVfWalkIndices = 1u << 4, kVfWalkList = 2u << 4, kVfIndex32 = 1u << 11;
 // 3D_CLEAR_HIZ (r5xx 9.4): start, count, value; 3D_CLEAR_ZMASK the same (Linux r300d.h:51, UNVERIFIED)
 constexpr uint32_t kPm4ClearZmask = 0x32, kPm4ClearHiz = 0x37, kClearHizMax = 0x3fff;
 

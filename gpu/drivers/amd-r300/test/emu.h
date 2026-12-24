@@ -1,6 +1,7 @@
 // Model of the R300 to R500 drawing engines for host tests, from the register references (r3xx, r5xx): command
-// processor with microcode, 2D fills and blits, vertices around the vertex shader (TCL bypass), rasterizer, fragment
-// programs of both encodings, texture units, depth, stencil, blending, tiled memory and host data path surfaces.
+// processor with microcode, 2D fills and blits, vertices around the vertex shader (TCL bypass) and through it (vertex
+// fetch, PVS, clipping, viewport transform), rasterizer, fragment programs of both encodings, texture units, depth,
+// stencil, blending, tiled memory and host data path surfaces.
 // Precision and level of detail are ideal; the order of bytes in tiles is the model's own, which no document has:
 // the driver has to agree with itself among colour, depth, texture units and the CPU's surfaces.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
@@ -8,9 +9,11 @@
 
 #pragma once
 
+#include "drivers/amd-r300/test/pvs_sim.h"
 #include "drivers/common/test/model.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -571,6 +574,14 @@ struct Card {
         snprintf(t, sizeof(t), f, a, b);
         error(t);
     }
+    void failf(const char* f, ...) {
+        char t[320];
+        va_list ap;
+        va_start(ap, f);
+        vsnprintf(t, sizeof(t), f, ap);
+        va_end(ap);
+        error(t);
+    }
     bool clean() const {
         bool mapped = false;
         for (const Surface& s : surf) mapped |= s.mapped;
@@ -616,6 +627,11 @@ struct Card {
         for (const uint16_t a : kAll)
             if (off == a) return true;
         if (in(0x2150, 0x216c) || in(0x21e0, 0x21fc) || in(0x2220, 0x222c) || in(0x4400, 0x45fc) || in(0x46a4, 0x46b0)) return true;
+        // TCL (r5xx 7.4): viewport and its aliases, arrays, index clamps, PVS memory port, flow control and code control
+        if (in(0x2098, 0x20ac) || in(0x1d98, 0x1dac) || in(0x20c0, 0x2120) || off == 0x2134 || off == 0x2138 || in(0x2200, 0x2208) ||
+            in(0x2230, 0x226c) || in(0x2290, 0x22dc))
+            return true;
+        if (r500() && (off == 0x2088 || in(0x2500, 0x257c))) return true;
         if (in(0x4e2c, 0x4e34) || in(0x4e3c, 0x4e44)) return true; // RB3D_COLOROFFSET1-3, COLORPITCH1-3 (r5xx 10.3.2.2)
         if (r400_up() && off == 0x42c8) return true;
         if (r500())
@@ -625,14 +641,19 @@ struct Card {
     }
     void poke(uint32_t off, uint32_t v, bool cp) {
         if (off >= 0x10000 || (off & 3)) return fail("register %x", off);
-        const bool r3d = (off >= 0x2000 && off < 0x3000) || (off >= 0x4000 && off < 0x5000);
+        const bool r3d = (off >= 0x2000 && off < 0x3000) || (off >= 0x4000 && off < 0x5000) || (off >= 0x1d98 && off <= 0x1dac);
         if (r3d && !known_3d(off)) return fail("3D register %x", off);
         const bool cache = off == 0x4e4c || off == 0x4f18; // flushes the driver may also write after the CP went idle
         if (r3d && !cp && cp_started && !(cache && rptr == R(0x0714))) return fail("3D register %x written without the CP", off);
         const bool target = off == 0x4e28 || off == 0x4e38 || off == 0x4f10 || off == 0x4f20 || off == 0x4f24 || off == 0x4f1c || off == 0x4028 ||
                             off == 0x4f34 || off == 0x4f54;
         if (target && v != R(off) && (color_dirty || depth_dirty)) fail("target register %x changed with dirty caches", off);
+        // r5xx 7.5.2 and 7.4.13: slots, controllers and the guard band change only after a PVS flush
+        if (pvs_busy && v != R(off) && (off == 0x2080 ? ((v ^ R(off)) & 0xff) != 0 : off >= 0x2220 && off <= 0x222c))
+            fail("register %x changed after a TCL draw without VAP_PVS_STATE_FLUSH_REG", off);
         reg[off / 4] = v;
+        if (off >= 0x1d98 && off <= 0x1dac) reg[(off + 0x300) / 4] = v; // VAP_VPORT_* aliases
+        if (off >= 0x2098 && off <= 0x20ac) reg[(off - 0x300) / 4] = v;
         if (off >= 0x0b04 && off < 0x0b04 + 8 * 16 && (off - 0x0b04) % 16 == 8) return surface_info((off - 0x0b04) / 16, v);
         if (off >= 0x0b04 && off < 0x0b04 + 8 * 16 && surf[(off - 0x0b04) / 16].mapped) return fail("bounds of mapped surface %u changed", (off - 0x0b04) / 16);
         switch (off) {
@@ -644,6 +665,9 @@ struct Card {
         case 0x4e4c: if ((v & 0xa) == 0xa) color_dirty = false; break;
         case 0x4f18: if ((v & 3) == 3) zflush(), depth_dirty = false; break;
         case 0x4100: for (Cached& c : cached) c = {}; break;
+        case 0x2200: pvs_set_index(v); break;
+        case 0x2204: case 0x2208: pvs_data(v, off == 0x2208); break;
+        case 0x2284: pvs_busy = false; break;
         case 0x4250: us_index = v & 0x1ff, us_word = 0; break;
         case 0x4254: us_data(v); break;
         default: break;
@@ -685,15 +709,32 @@ struct Card {
             std::vector<uint32_t> w(n);
             for (uint32_t i = 0; i < n; ++i) w[i] = at(rptr + 1 + i);
             if (h >> 30 == 0) {
+                if (indx_wait.on) indx_wait.on = false, fail("3D_DRAW_INDX_2 waits for INDX_BUFFER, got packet %x", h);
                 for (uint32_t i = 0; i < n; ++i) poke((h & 0x1fff) * 4 + (h & 0x8000 ? 0 : i * 4), w[i], true);
-            } else if (h >> 30 == 3 && (h >> 8 & 255) == 0x35) {
-                draw(w.data(), n);
-            } else if (h >> 30 == 3 && ((h >> 8 & 255) == 0x32 || (h >> 8 & 255) == 0x37) && n == 3) {
-                (h >> 8 & 255) == 0x32 ? clear_zmask(w[0], w[1], w[2]) : clear_hiz(w[0], w[1], w[2]);
-            } else if (!(h >> 30 == 3 && (h >> 8 & 255) == 0x10)) {
+            } else if (h >> 30 != 3 || !packet3(h >> 8 & 255, w.data(), n)) {
                 return fail("packet %x", h);
             }
             rptr = (rptr + n + 1) & (dwords - 1);
+        }
+    }
+
+    // A type 3 packet of n dwords after its header; false: not modelled
+    bool packet3(uint32_t op, const uint32_t* w, uint32_t n) {
+        if (indx_wait.on && op != 0x33) indx_wait.on = false, fail("3D_DRAW_INDX_2 waits for INDX_BUFFER, got packet %x", op);
+        switch (op) {
+        case 0x10: return true;
+        case 0x35: draw(w, n); return true;
+        case 0x34: case 0x36:
+            if (R(0x2140) & 1u << 8) fail("3D_DRAW_VBUF_2 and 3D_DRAW_INDX_2 with PVS_BYPASS not modelled, packet %x", op);
+            else tcl_draw(op, w, n);
+            return true;
+        case 0x2f: load_vbpntr(w, n); return true;
+        case 0x33: indx_buffer(w, n); return true;
+        case 0x32: case 0x37:
+            if (n != 3) return false;
+            op == 0x32 ? clear_zmask(w[0], w[1], w[2]) : clear_hiz(w[0], w[1], w[2]);
+            return true;
+        default: return false;
         }
     }
 
@@ -1144,6 +1185,7 @@ struct Card {
     };
     uint32_t ncol = 0, ntex = 0, tex_comps[8] = {};
     void draw(const uint32_t* p, uint32_t dwords) {
+        if (!(R(0x2140) & 1u << 8)) return tcl_draw(0x35, p, dwords);
         const uint32_t vf = p[0], n = vf >> 16;
         if ((vf & 0xffff) != (4 | 3 << 4) || n % 3) return fail("VAP_VF_CNTL %x", vf);
         if (!(R(0x2140) & 1u << 8)) return fail("vertices go through the vertex shader");
@@ -1208,11 +1250,16 @@ struct Card {
             for (uint32_t k = 0; k < 8; ++k) o.tex[k] = slot[6 + k];
         }
         check_state();
+        if (!draw_setup()) return;
+        for (uint32_t i = 0; i < n; i += 3) triangle(&v[i]);
+    }
+    // HyperZ state and the texture units of a draw
+    bool draw_setup() {
         check_hyperz();
         if ((R(0x4f00) & 7) == 4) ++resolves;
         for (uint32_t u = 0; u < 16; ++u) {
             if (!(R(0x4104) >> u & 1)) continue;
-            if (!latch(u)) return;
+            if (!latch(u)) return false;
             Unit& t = unit[u];
             if (drawn_lo < t.base + t.size && t.base < drawn_hi) fail("unit %u samples memory drawn to while it is in the caches", u);
             const uint64_t h = hash(t.base, t.size);
@@ -1221,15 +1268,18 @@ struct Card {
             c = {t.base, t.size, h};
         }
         busy = 40;
-        for (uint32_t i = 0; i < n; i += 3) triangle(&v[i]);
+        return true;
     }
-    // State a draw needs as the model has it
-    void check_state() {
+    // State a draw needs as the model has it; TCL: culling, flat shading and the VAP state of the TCL path
+    void check_state(bool tcl = false) {
         auto want = [&](uint32_t off, uint32_t v) {
             if (R(off) != v) fail("register %x is %x", off, R(off));
         };
-        want(0x4288, 0), want(0x42b8, 0), want(0x4290, 0), want(0x43d0, 0xffff), want(0x43e8, 0xffffff), want(0x42c0, 0x4b7fffff), want(0x42c4, 0);
-        if ((R(0x4278) & 0xffff) != 0xaaaa) fail("GA_COLOR_CONTROL %x", R(0x4278));
+        want(0x4288, 0);
+        if (!tcl) want(0x42b8, 0);
+        want(0x4290, 0), want(0x43d0, 0xffff), want(0x43e8, 0xffffff), want(0x42c0, 0x4b7fffff), want(0x42c4, 0);
+        if (!tcl && (R(0x4278) & 0xffff) != 0xaaaa) fail("GA_COLOR_CONTROL %x", R(0x4278));
+        if (tcl) check_tcl_state();
         if ((R(0x43a8) & 31) > 15) fail("SC_EDGERULE %x", R(0x43a8));
         if ((R(0x4bd8) & ~1u) || R(0x4bc0)) fail("fog or depth source of the FG");
         if (R(0x4e00) || R(0x4e88) || R(0x4020)) fail("multiple targets, resolve or AA");
@@ -1383,6 +1433,541 @@ struct Card {
             const double z = w_out ? q.depth[l] : w[l][0] * v[0].z + w[l][1] * v[1].z + w[l][2] * v[2].z;
             fragment(qx + (l & 1), qy + (l >> 1), z, q.out[l]);
         }
+    }
+
+    // --- TCL: vertex fetch, programmable vertex shader, clipping and viewport transform (r5xx chapter 7) ---
+    // PVS vector memory in octwords (7.4.10): code from 0, then constants and the clip vectors. The doc's table of the
+    // starts is garbled; these are Mesa's (r300_reg.h:402-411, UNVERIFIED).
+    uint32_t pvs_insts() const { return r500() ? 1024 : 256; }
+    uint32_t pvs_const_start() const { return r500() ? 1024 : 512; }
+    uint32_t pvs_clip_start() const { return r500() ? 1536 : 1024; }
+    static constexpr uint32_t kPvsConsts = 256, kPvsClip = 8; // UCP 0-5, point sprite scale, point texture corners (7.4.11)
+    std::vector<uint32_t> pvs_code;
+    std::vector<float> pvs_const, pvs_clip;
+    std::vector<uint8_t> pvs_code_loaded, pvs_const_loaded, pvs_clip_loaded; // words written of each vector, bit k
+    uint32_t pvs_index = 0, pvs_dword = 0, pvs_wide = 0, pvs_acc[4] = {};
+    bool pvs_past = false; // the index ran off the end of its memory, where the hardware would wrap
+    bool pvs_busy = false; // a TCL draw since the last VAP_PVS_STATE_FLUSH_REG
+    uint32_t pvs_code_used[2] = {1, 0}, pvs_const_used[2] = {1, 0}; // code and constants of the last TCL draw
+    struct IndxWait {
+        bool on = false;
+        uint32_t vf = 0, n = 0;
+    } indx_wait;                    // a 3D_DRAW_INDX_2 without indices waits for INDX_BUFFER (6.2.3.11)
+    bool tcl_strict_outputs = true; // fail on never written components of outputs the GA takes
+    std::function<bool(uint64_t at, uint64_t bytes)> fetch_ok; // the test's vertex buffers; empty: memory bounds only
+    std::function<bool(const Vtx*)> tcl_tap;                   // each triangle after VTE and culling; false: not drawn
+    uint64_t tcl_vertices = 0, tcl_clipped = 0, tcl_culled = 0;
+
+    float Rf(uint32_t off) const {
+        float f;
+        const uint32_t v = R(off);
+        memcpy(&f, &v, 4);
+        return f;
+    }
+    void pvs_mem() {
+        if (pvs_code.size() == size_t{pvs_insts()} * 4) return;
+        pvs_code.assign(size_t{pvs_insts()} * 4, 0), pvs_code_loaded.assign(pvs_insts(), 0);
+        pvs_const.assign(kPvsConsts * 4, 0), pvs_const_loaded.assign(kPvsConsts, 0);
+        pvs_clip.assign(kPvsClip * 4, 0), pvs_clip_loaded.assign(kPvsClip, 0);
+    }
+    // VAP_PVS_VECTOR_INDX_REG: the octword, the dword counter reset (7.4.10)
+    void pvs_set_index(uint32_t v) {
+        if (pvs_wide) fail("VAP_PVS_VECTOR_INDX_REG after %u words of a DATA_REG_128 octword", pvs_wide);
+        if (v & ~0x7ffu) fail("VAP_PVS_VECTOR_INDX_REG %x", v);
+        pvs_index = v & 0x7ff, pvs_dword = 0, pvs_wide = 0, pvs_past = false;
+    }
+    void pvs_word(uint32_t k, uint32_t v) {
+        pvs_mem();
+        const uint32_t i = pvs_index, cs = pvs_const_start(), us = pvs_clip_start();
+        if (pvs_past) return fail("PVS vector upload runs off the end of its memory to octword %u", i);
+        // 7.4.11: code and constants are single-buffered, a flush has to separate them from the last draw's
+        auto used = [&](const uint32_t* r, uint32_t a) { return pvs_busy && a >= r[0] && a <= r[1]; };
+        float f;
+        memcpy(&f, &v, 4);
+        if (i < pvs_insts()) {
+            if (used(pvs_code_used, i)) fail("PVS instruction %u replaced under the last draw without VAP_PVS_STATE_FLUSH_REG", i);
+            pvs_code[size_t{i} * 4 + k] = v, pvs_code_loaded[i] |= uint8_t(1u << k);
+        } else if (i >= cs && i < cs + kPvsConsts) {
+            if (used(pvs_const_used, i - cs)) fail("PVS constant %u replaced under the last draw without VAP_PVS_STATE_FLUSH_REG", i - cs);
+            pvs_const[(i - cs) * 4 + k] = f, pvs_const_loaded[i - cs] |= uint8_t(1u << k);
+        } else if (i >= us && i < us + kPvsClip) {
+            pvs_clip[(i - us) * 4 + k] = f, pvs_clip_loaded[i - us] |= uint8_t(1u << k);
+        } else {
+            fail("PVS vector data to octword %u, outside of the code, constant and clip memories", i);
+        }
+    }
+    // Next octword; the model refuses where the hardware wraps (7.4.11: code at its end, constants at 256 vectors per
+    // the model's reading, clip vectors after the point sprite scale)
+    void pvs_next() {
+        const uint32_t i = ++pvs_index;
+        pvs_past = i == pvs_insts() || i == pvs_const_start() + kPvsConsts || i == pvs_clip_start() + kPvsClip - 1;
+    }
+    // DATA_REG counts dwords; DATA_REG_128 collects whole octwords, written as four dwords to the one register
+    // (UNVERIFIED: the doc gives a 128-bit path only, Mesa writes it dword by dword, r300_emit.c:1255-1257)
+    void pvs_data(uint32_t v, bool wide) {
+        if (!wide) {
+            if (pvs_wide) return fail("VAP_PVS_VECTOR_DATA_REG after %u words of a DATA_REG_128 octword", pvs_wide);
+            pvs_word(pvs_dword, v);
+            if (++pvs_dword == 4) pvs_dword = 0, pvs_next();
+            return;
+        }
+        if (pvs_dword) return fail("VAP_PVS_VECTOR_DATA_REG_128 in the middle of an octword, at word %u", pvs_dword);
+        pvs_acc[pvs_wide] = v;
+        if (++pvs_wide < 4) return;
+        pvs_wide = 0;
+        for (uint32_t k = 0; k < 4; ++k) pvs_word(k, pvs_acc[k]);
+        pvs_next();
+    }
+
+    // 3D_LOAD_VBPNTR (6.2.3.9): VAP_VTX_NUM_ARRAYS, then attributes and addresses of each pair of arrays
+    void load_vbpntr(const uint32_t* w, uint32_t n) {
+        const uint32_t na = w[0] & 31;
+        if (!na || na > 16) return fail("3D_LOAD_VBPNTR: VTX_NUM_ARRAYS %x", w[0]);
+        if (n != 1 + na / 2 * 3 + na % 2 * 2) return fail("3D_LOAD_VBPNTR of %u dwords for %u arrays", n, na);
+        for (uint32_t i = 0; i < n; ++i) poke(0x20c0 + 4 * i, w[i], true);
+    }
+    // Indices of a draw: 16-bit ones two to a dword, the first in the low half (6.2.3.6). NUM_VERTICES of them
+    // (UNVERIFIED: 7.4.1 says NUM_VERTICES - 1, Mesa sends NUM_VERTICES, r300_render.c:468-484).
+    bool indices(uint32_t vf, uint32_t n, const uint32_t* w, size_t words, std::vector<uint32_t>& idx) {
+        const bool i32 = vf & 1u << 11;
+        const size_t need = i32 ? n : (size_t{n} + 1) / 2;
+        if (words != need) return failf("%zu words of indices, %u %u-bit indices take %zu", words, n, i32 ? 32u : 16u, need), false;
+        idx.resize(n);
+        for (uint32_t i = 0; i < n; ++i) idx[i] = i32 ? w[i] : w[i / 2] >> (16 * (i & 1)) & 0xffff;
+        return true;
+    }
+    // INDX_BUFFER (6.2.3.11): the indices of the waiting 3D_DRAW_INDX_2 from memory to VAP_PORT_IDX0
+    void indx_buffer(const uint32_t* w, uint32_t n) {
+        if (!indx_wait.on) return fail("INDX_BUFFER without a 3D_DRAW_INDX_2 waiting for it");
+        const IndxWait iw = indx_wait;
+        indx_wait.on = false;
+        if (n != 3) return fail("INDX_BUFFER of %u dwords", n);
+        const uint32_t skip = w[0] >> 16 & 7, size = w[2] & 0x7fffff;
+        if ((w[0] & 0x1fff) != 0x2040 / 4 || (w[0] & 0x7ff8e000u) || (w[2] >> 23)) return fail("INDX_BUFFER %x, size %x", w[0], w[2]);
+        if (!(w[0] >> 31) && size > 16) return fail("INDX_BUFFER of %u dwords without ONE_REG_WR runs past VAP_PORT_IDX15", size);
+        const uint64_t at = w[1] & ~3u;
+        if ((w[1] & 3) || at < base || at - base + uint64_t{size} * 4 > vram.size() || skip > size)
+            return failf("INDX_BUFFER at %x of %u dwords, skipping %u, outside of the memory", w[1], size, skip);
+        std::vector<uint32_t> words(size - skip);
+        if (!words.empty()) memcpy(words.data(), &vram[static_cast<size_t>(at - base) + skip * 4], words.size() * 4);
+        std::vector<uint32_t> idx;
+        if (indices(iw.vf, iw.n, words.data(), words.size(), idx)) tcl_run(iw.vf, iw.n, nullptr, 0, idx);
+    }
+
+    // A draw with PVS_BYPASS clear: op 0x35 3D_DRAW_IMMD_2, 0x34 3D_DRAW_VBUF_2, 0x36 3D_DRAW_INDX_2 (6.2.3, 7.4.1)
+    void tcl_draw(uint32_t op, const uint32_t* p, uint32_t dwords) {
+        const uint32_t vf = p[0], prim = vf & 15, walk = vf >> 4 & 3, want = op == 0x35 ? 3 : op == 0x34 ? 2 : 1;
+        if (walk != want) return failf("VAP_VF_CNTL %x: PRIM_WALK %u in packet %x", vf, walk, op);
+        if ((vf & 0x7c0) || (vf & 1u << 13)) return failf("VAP_VF_CNTL %x: reserved bits or DUAL_INDEX_MODE (not modelled)", vf);
+        if ((vf & 1u << 12) && walk != 1) return failf("VAP_VF_CNTL %x: VTX_REUSE_DIS without indices", vf);
+        if ((vf & 1u << 14) && !r500()) return failf("VAP_VF_CNTL %x: USE_ALT_NUM_VERTS of the R500", vf);
+        const uint32_t n = vf & 1u << 14 ? R(0x2088) & 0xffffff : vf >> 16;
+        if (prim < 4 || prim > 6) return failf("primitive type %u not modelled in TCL mode", prim);
+        if (!n || (prim == 4 && n % 3)) return failf("VAP_VF_CNTL %x: %u vertices", vf, n);
+        std::vector<uint32_t> idx;
+        if (walk == 1) {
+            if (dwords == 1) {
+                indx_wait = {true, vf, n};
+                return;
+            }
+            if (!indices(vf, n, p + 1, dwords - 1, idx)) return;
+        } else if (walk == 2) {
+            idx.resize(n);
+            for (uint32_t i = 0; i < n; ++i) idx[i] = i;
+        }
+        tcl_run(vf, n, walk == 3 ? p + 1 : nullptr, dwords - 1, idx);
+    }
+
+    // PROG_STREAM_CNTL element (7.4.7): DATA_TYPE 3:0, SKIP_DWORDS 7:4, DST_VEC_LOC 12:8, LAST_VEC 13, SIGNED 14,
+    // NORMALIZE 15; the EXT word: swizzles of 3 bits for X to W, WRITE_ENA 15:12; SGN_NORM_METHOD of the element
+    struct Psc {
+        uint32_t type, size, skip, dst, sgn, norm, method, swz[4], we;
+    };
+    static uint32_t psc_size(uint32_t type) {
+        static constexpr uint8_t kSize[13] = {1, 2, 3, 4, 1, 1, 1, 2, 1, 1, 8, 1, 2};
+        return type < 13 ? kSize[type] : 0;
+    }
+    bool psc_elements(std::vector<Psc>& el, uint32_t& dwords) {
+        el.clear(), dwords = 0;
+        for (uint32_t i = 0; i < 16; ++i) {
+            const uint32_t e = R(0x2150 + i / 2 * 4) >> (i & 1 ? 16 : 0) & 0xffff, x = R(0x21e0 + i / 2 * 4) >> (i & 1 ? 16 : 0) & 0xffff;
+            const Psc p{e & 15, psc_size(e & 15), e >> 4 & 15, e >> 8 & 31, e >> 14 & 1, e >> 15 & 1, R(0x21dc) >> (2 * i) & 3,
+                        {x & 7, x >> 3 & 7, x >> 6 & 7, x >> 9 & 7}, x >> 12 & 15};
+            if (!p.size || p.type == 10) return fail("vertex element %u: data type %u not modelled", i, p.type), false; // FLOAT_8
+            if (p.type > 10 && !r500()) return fail("vertex element %u: data type %u, the r3xx reference has none", i, p.type), false;
+            if (p.sgn && p.norm && p.method == 3) return fail("vertex element %u: SGN_NORM_METHOD 3", i), false;
+            el.push_back(p), dwords += p.size + p.skip;
+            if (e & 1u << 13) return true;
+        }
+        return fail("vertex elements without an end"), false;
+    }
+    // SE5M10 with bias 15 and denormals (7.4.7); infinity and NaN as IEEE half (UNVERIFIED)
+    static double half(uint32_t h) {
+        const uint32_t e = h >> 10 & 31, m = h & 1023;
+        const double v = e == 31 ? (m ? NAN : INFINITY) : e ? std::ldexp(1 + m / 1024.0, static_cast<int>(e) - 15) : std::ldexp(m / 1024.0, -14);
+        return h & 0x8000 ? -v : v;
+    }
+    // Fixed point of n bits to float per SIGNED, NORMALIZE and the SGN_NORM_METHOD (VAP_PSC_SGN_NORM_CNTL)
+    static double psc_fixed(const Psc& p, uint32_t v, uint32_t n) {
+        const uint32_t m = (1u << n) - 1;
+        v &= m;
+        if (!p.sgn) return p.norm ? v / double(m) : v;
+        const int32_t s = static_cast<int32_t>(v << (32 - n)) >> (32 - n);
+        if (!p.norm) return s;
+        if (p.method == 2) return (2.0 * s + 1) / m; // the doc's example (-128 gives -255/255); its formula divides by 2^n
+        const double r = s / double(m >> 1);
+        return p.method == 1 ? std::max(r, -1.0) : r;
+    }
+    // Element e from words w to the components of input register in that its write enables select
+    bool psc_fetch(const Psc& p, uint32_t e, const uint32_t* w, float* in) {
+        double c[4] = {0, 0, 0, 1};
+        uint32_t have = 15; // components the data type defines; FLOAT_1-3 leave the others undefined in the doc
+        switch (p.type) {
+        case 0: case 1: case 2: case 3:
+            for (uint32_t k = 0; k < p.size; ++k) {
+                float f;
+                memcpy(&f, &w[k], 4), c[k] = f;
+            }
+            have = (1u << p.size) - 1;
+            break;
+        case 4: for (int k = 0; k < 4; ++k) c[k] = psc_fixed(p, w[0] >> (8 * k), 8); break;
+        case 5: for (int k = 0; k < 4; ++k) c[k] = psc_fixed(p, w[0] >> (k == 3 ? 24 : 16 - 8 * k), 8); break; // D3DCOLOR
+        case 6: c[0] = psc_fixed(p, w[0], 16), c[1] = psc_fixed(p, w[0] >> 16, 16); break;
+        case 7: for (int k = 0; k < 4; ++k) c[k] = psc_fixed(p, w[k / 2] >> (16 * (k & 1)), 16); break;
+        case 8: for (int k = 0; k < 3; ++k) c[k] = psc_fixed(p, w[0] >> (10 * k), 10); break;
+        case 9: c[0] = psc_fixed(p, w[0], 11), c[1] = psc_fixed(p, w[0] >> 11, 11), c[2] = psc_fixed(p, w[0] >> 22, 10); break;
+        case 11: c[0] = half(w[0] & 0xffff), c[1] = half(w[0] >> 16); break;
+        default: for (int k = 0; k < 4; ++k) c[k] = half(w[k / 2] >> (16 * (k & 1)) & 0xffff); break;
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (!(p.we >> k & 1)) continue;
+            const uint32_t s = p.swz[k];
+            if (s > 5) return fail("vertex element %u: reserved swizzle %u", e, s), false;
+            if (s < 4 && !(have >> s & 1)) return fail("vertex element %u: a swizzle selects component %u, undefined for its data type", e, s), false;
+            in[k] = static_cast<float>(s < 4 ? c[s] : s - 4.0);
+        }
+        return true;
+    }
+    // The dwords of vertex `index` from the arrays of VAP_VTX_NUM_ARRAYS / AOS_ATTR / AOS_ADDR (7.2, register reference),
+    // in array order; ends: where each array's dwords end
+    bool fetch(uint32_t index, std::vector<uint32_t>& words, std::vector<size_t>& ends) {
+        const uint32_t lo = R(0x2138) & 0xffffff, hi = R(0x2134) & 0xffffff, na = R(0x20c0) & 31;
+        if (index < lo || index > hi) return failf("vertex index %u outside of VAP_VF_MIN_VTX_INDX %u to MAX %u, the fetcher clamps it", index, lo, hi), false;
+        // INDEX_OFFSET after the clamps (UNVERIFIED: Mesa programs the clamps without the bias, r300_render.c:101-124)
+        const int64_t at_index = int64_t{index} + (r500() ? static_cast<int32_t>(R(0x208c) << 7) >> 7 : 0);
+        if (at_index < 0) return failf("vertex index %u with VAP_INDEX_OFFSET %x below 0", index, R(0x208c)), false;
+        if (!na || na > 16) return fail("VAP_VTX_NUM_ARRAYS %x", R(0x20c0)), false;
+        words.clear(), ends.clear();
+        for (uint32_t a = 0; a < na; ++a) {
+            const uint32_t attr = R(0x20c4 + a / 2 * 12) >> (a & 1 ? 16 : 0), count = attr & 127, stride = attr >> 8 & 127;
+            const uint32_t addr = R(0x20c8 + a / 2 * 12 + (a & 1) * 4);
+            const uint64_t at = addr + static_cast<uint64_t>(at_index) * stride * 4, bytes = uint64_t{count} * 4;
+            if (addr & 3) return failf("VTX_AOS_ADDR%u %x", a, addr), false;
+            if (at < base || at - base + bytes > vram.size()) return failf("vertex %u: array %u at %llx outside of the memory", index, a, (unsigned long long)at), false;
+            if (fetch_ok && !fetch_ok(at, bytes)) return failf("vertex %u: array %u at %llx, %u dwords, outside of its buffer", index, a, (unsigned long long)at, count), false;
+            if (count && drawn_lo < at + bytes && at < drawn_hi) fail("vertex fetch from memory drawn to while it is in the caches");
+            for (uint32_t k = 0; k < count; ++k) {
+                uint32_t v;
+                memcpy(&v, &vram[static_cast<size_t>(at - base) + k * 4], 4);
+                words.push_back(v);
+            }
+            ends.push_back(words.size());
+        }
+        return true;
+    }
+
+    // What a program uses from its first to its last instruction (absolute addresses; 7.5.9 fields)
+    struct PvsUse {
+        uint32_t inputs = 0, ivm = 0, ovm = 0, trm = 0, atrm = 0;
+        bool rel_const = false;
+    };
+    bool pvs_scan(uint32_t first, uint32_t last, uint32_t cbase, uint32_t maxc, PvsUse& u) {
+        for (uint32_t pc = first; pc <= last; ++pc) {
+            const uint32_t* w = &pvs_code[size_t{pc} * 4];
+            const uint32_t d = w[0], op = d & 63, type = d >> 8 & 15, off = d >> 13 & 127;
+            const bool math = d >> 6 & 1, macro = d >> 7 & 1, rel = (d >> 12 & 1) || (d >> 31);
+            if (!(!macro && op == 0) && !rel && (d >> 20 & 15)) {
+                if (type == 0) u.trm = std::max(u.trm, off + 1);
+                else if (type == 2 || type == 3) u.ovm = std::max(u.ovm, off + 1);
+                else if (type == 4) u.atrm = std::max(u.atrm, off + 1);
+            }
+            const uint32_t ns = math || macro ? 3 : pvssim::vec_srcs(op);
+            for (uint32_t k = 0; k < ns; ++k) {
+                const pvssim::Src s = pvssim::decode_src(w[1 + k]);
+                bool reads = false;
+                for (const uint32_t z : s.swz) reads |= z < 4;
+                if (!reads) continue;
+                if (s.mode) {
+                    u.rel_const |= s.type == 2;
+                    continue;
+                }
+                if (s.type == 0) {
+                    u.trm = std::max(u.trm, s.offset + 1);
+                } else if (s.type == 1) {
+                    if (s.offset < 32) u.inputs |= 1u << s.offset;
+                    u.ivm = std::max(u.ivm, s.offset + 1);
+                } else if (s.type == 3) {
+                    u.atrm = std::max(u.atrm, s.offset + 1);
+                } else if (s.offset > maxc) {
+                    return failf("PVS instruction %u reads constant %u beyond PVS_MAX_CONST_ADDR %u, which reads 0 (7.5.1)", pc, s.offset, maxc), false;
+                } else if (pvs_const_loaded[cbase + s.offset] != 15) {
+                    return failf("PVS instruction %u reads constant %u (memory %u), which was not uploaded", pc, s.offset, cbase + s.offset), false;
+                }
+            }
+        }
+        for (uint32_t c = 0; u.rel_const && c <= maxc; ++c)
+            if (pvs_const_loaded[cbase + c] != 15) return failf("relative constant reads, constant %u of 0 to %u not uploaded", c, maxc), false;
+        return true;
+    }
+    // r5xx 7.5.2 with the memory sizes of 7.5.1 (72 vectors before the R500): NUM_SLOTS <= min(10, IVM / inputs,
+    // OVM / outputs), NUM_CNTLRS <= min(5, TRM / temporaries, 20 / alternate temporaries); 7.4.2 says 6 controllers
+    bool vap_cntl(uint32_t ivm, uint32_t ovm, uint32_t trm, uint32_t atrm) {
+        const uint32_t vc = R(0x2080), slots = vc & 15, cntlrs = vc >> 4 & 15, mem = r500() ? 128 : 72;
+        const uint32_t ms = std::min({10u, mem / std::max(ivm, 1u), mem / std::max(ovm, 1u)});
+        const uint32_t mc = std::min({5u, mem / std::max(trm, 1u), atrm ? 20 / atrm : 5u});
+        if (ivm > 32 || trm > 32) return failf("%u input and %u temporary vectors a vertex, 32 at most (7.4.2)", ivm, trm), false;
+        if (!slots || slots > ms) return failf("VAP_CNTL %x: PVS_NUM_SLOTS %u, at most %u for %u input and %u output vectors", vc, slots, ms, ivm, ovm), false;
+        if (!cntlrs || cntlrs > mc)
+            return failf("VAP_CNTL %x: PVS_NUM_CNTLRS %u, at most %u for %u temporaries and %u alternate temporaries", vc, cntlrs, mc, trm, atrm), false;
+        if (!(vc >> 8 & 15)) return failf("VAP_CNTL %x: PVS_NUM_FPUS 0", vc), false;
+        return true;
+    }
+    // VAP, GA and SU state of a TCL draw
+    void check_tcl_state() {
+        const uint32_t vte = R(0x20b0), cl = R(0x221c), cm = R(0x42b8), cc = R(0x4278);
+        if (vte & ~0xf3fu) failf("VAP_VTE_CNTL %x", vte);
+        if (cl & 3u << 20) failf("VAP_CLIP_CNTL %x: COLOR2/3_IS_TEXTURE not modelled", cl);
+        else if (cl & ~(0x3fu | 3u << 14 | 7u << 16)) failf("VAP_CLIP_CNTL %x", cl);
+        if (cm & ~7u) failf("SU_CULL_MODE %x", cm);
+        for (uint32_t k = 0; k < 8; ++k)
+            if ((cc >> (2 * k) & 3) != 1 && (cc >> (2 * k) & 3) != 2) failf("GA_COLOR_CONTROL %x: shading of field %u, the model has flat and Gouraud", cc, k);
+        if (cc >> 18) failf("GA_COLOR_CONTROL %x", cc);
+        if (r500() && R(0x2218)) failf("VAP_TEX_TO_COLOR_CNTL %x not modelled", R(0x2218));
+    }
+
+    // Planes as (a, b, c, d): inside where a x + b y + c z + d w >= 0
+    struct ClipSetup {
+        bool on = false;
+        std::vector<Vec4> clip, discard;
+    };
+    // The frustum per DX_CLIP_SPACE_DEF with the guard band of VAP_GB_*_CLIP_ADJ for clipping and of *_DISC_ADJ for
+    // discarding whole triangles, and the user planes of VAP_CLIP_CNTL from the clip vectors. Where the hardware clips
+    // a triangle that leaves the band is not documented: the model clips at the band (UNVERIFIED, Mesa's guard band is a
+    // distance in clip space, r300_state.c:95-118); user planes keep a dot (plane, position) >= 0 (UNVERIFIED, Mesa
+    // loads gallium's clip-space planes as they are, r300_state.c:846-852).
+    bool clip_setup(ClipSetup& cs) {
+        const uint32_t cl = R(0x221c), vte = R(0x20b0);
+        cs = {};
+        cs.on = !(cl & 1u << 16);
+        if (!cs.on) return true;
+        if ((vte & 0x700) != 0x400) return failf("clipping with VAP_VTE_CNTL %x: the model clips homogeneous positions only", vte), false;
+        const double gv = Rf(0x2220), dv = Rf(0x2224), gh = Rf(0x2228), dh = Rf(0x222c);
+        for (const double g : {gv, dv, gh, dh})
+            if (!(g >= 1.0) || !std::isfinite(g)) return failf("guard band VAP_GB_* %g %g %g %g: below 1.0, which is no guard band", gv, dv, gh, dh), false;
+        cs.clip = {{{-1, 0, 0, gh}}, {{1, 0, 0, gh}}, {{0, -1, 0, gv}}, {{0, 1, 0, gv}}};
+        cs.discard = {{{-1, 0, 0, dh}}, {{1, 0, 0, dh}}, {{0, -1, 0, dv}}, {{0, 1, 0, dv}}};
+        const Vec4 far{{0, 0, -1, 1}}, near = R(0x2080) & 1u << 22 ? Vec4{{0, 0, 1, 0}} : Vec4{{0, 0, 1, 1}};
+        for (std::vector<Vec4>* l : {&cs.clip, &cs.discard}) l->push_back(far), l->push_back(near);
+        for (uint32_t k = 0; k < 6; ++k) {
+            if (!(cl >> k & 1)) continue;
+            if (pvs_clip_loaded[k] != 15) return fail("user clip plane %u enabled, it was not uploaded", k), false;
+            const Vec4 p{{pvs_clip[k * 4], pvs_clip[k * 4 + 1], pvs_clip[k * 4 + 2], pvs_clip[k * 4 + 3]}};
+            cs.discard.push_back(p);
+            if (!(cl & 1u << 17)) cs.clip.push_back(p); // UCP_CULL_ONLY_ENA
+        }
+        return true;
+    }
+    static double plane(const Vec4& p, const Vtx& v) { return p.v[0] * v.x + p.v[1] * v.y + p.v[2] * v.z + p.v[3] * v.w; }
+    static Vtx lerp(const Vtx& a, const Vtx& b, double t) {
+        auto l = [t](double x, double y) { return x + (y - x) * t; };
+        Vtx r{l(a.x, b.x), l(a.y, b.y), l(a.z, b.z), l(a.w, b.w), {}, {}};
+        for (int k = 0; k < 4; ++k)
+            for (int c = 0; c < 4; ++c) r.col[k].v[c] = l(a.col[k].v[c], b.col[k].v[c]);
+        for (int k = 0; k < 8; ++k)
+            for (int c = 0; c < 4; ++c) r.tex[k].v[c] = l(a.tex[k].v[c], b.tex[k].v[c]);
+        return r;
+    }
+    // Sutherland-Hodgman against one plane, interpolated from the inside vertex so shared edges get the same point
+    static std::vector<Vtx> clip_poly(const std::vector<Vtx>& p, const Vec4& pl) {
+        std::vector<Vtx> o;
+        for (size_t i = 0; i < p.size(); ++i) {
+            const Vtx &a = p[i], &b = p[(i + 1) % p.size()];
+            const double da = plane(pl, a), db = plane(pl, b);
+            if (da >= 0) o.push_back(a);
+            if ((da >= 0) != (db >= 0)) o.push_back(da >= 0 ? lerp(a, b, da / (da - db)) : lerp(b, a, db / (db - da)));
+        }
+        return o;
+    }
+    // VAP_VTE_CNTL (register reference, 7.4.17): 1/W0, perspective divide, viewport scale and offset; then subpixels as
+    // the bypass path has them. w becomes 1/W0, the weight of perspective-correct interpolation.
+    bool vte(Vtx& v) {
+        const uint32_t c = R(0x20b0);
+        const double rw = c & 1u << 10 ? 1 / v.w : v.w;
+        double x = c & 1u << 8 ? v.x : v.x * rw, y = c & 1u << 8 ? v.y : v.y * rw, z = c & 1u << 9 ? v.z : v.z * rw;
+        if (c & 1) x *= Rf(0x2098);
+        if (c & 2) x += Rf(0x209c);
+        if (c & 4) y *= Rf(0x20a0);
+        if (c & 8) y += Rf(0x20a4);
+        if (c & 16) z *= Rf(0x20a8);
+        if (c & 32) z += Rf(0x20ac);
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(rw))
+            return failf("vertex after the viewport transform (%g %g %g, 1/w %g) not finite", x, y, z, rw), false;
+        const double sub = R(0x4018) & 1u << 16 ? 16 : 12;
+        auto snap = [&](double t) { return (R(0x428c) & 3 ? std::floor(t * sub + 0.5) : std::floor(t * sub)) / sub; };
+        v.x = snap(x), v.y = snap(y), v.z = z, v.w = rw;
+        return true;
+    }
+    // SU_CULL_MODE: FACE XOR the sign of the cross product gives the facing. The doc has no formula for the cross
+    // product: the model takes the one of its rasterizer, positive with FACE 0 for front (UNVERIFIED).
+    bool culled(const Vtx* t) const {
+        const uint32_t m = R(0x42b8);
+        const double area = (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[1].y - t[0].y) * (t[2].x - t[0].x);
+        if (!(m & 3) || area == 0) return false;
+        const bool front = (area > 0) != ((m & 4) != 0);
+        return front ? m & 1 : m & 2;
+    }
+    void tcl_triangle(const Vtx* in, const ClipSetup& cs) {
+        std::vector<Vtx> poly(in, in + 3);
+        if (cs.on) {
+            for (const Vec4& p : cs.discard)
+                if (plane(p, poly[0]) < 0 && plane(p, poly[1]) < 0 && plane(p, poly[2]) < 0) {
+                    ++tcl_culled;
+                    return;
+                }
+            bool clipped = false;
+            for (size_t k = 0; k < cs.clip.size() && poly.size() >= 3; ++k) {
+                bool out = false;
+                for (const Vtx& v : poly) out |= plane(cs.clip[k], v) < 0;
+                if (out) poly = clip_poly(poly, cs.clip[k]), clipped = true;
+            }
+            tcl_clipped += clipped;
+        }
+        if (poly.size() < 3) return;
+        for (Vtx& v : poly)
+            if (!vte(v)) return;
+        for (size_t i = 1; i + 1 < poly.size(); ++i) {
+            const Vtx t[3] = {poly[0], poly[i], poly[i + 1]};
+            if (culled(t)) {
+                ++tcl_culled;
+                continue;
+            }
+            if (tcl_tap && !tcl_tap(t)) continue;
+            triangle(t);
+        }
+    }
+
+    // Vertices of a TCL draw: imm the data of 3D_DRAW_IMMD_2 (words dwords), else idx the indices into the arrays
+    void tcl_run(uint32_t vf, uint32_t n, const uint32_t* imm, size_t words_in, const std::vector<uint32_t>& idx) {
+        if (R(0x2080) & 1u << 17) return; // VAP_NO_RENDER
+        if (dirty_2d) fail("3D draw while the 2D cache is dirty");
+        for (const Surface& s : surf)
+            if (s.mapped) return fail("3D draw with a mapped surface at %x", s.lower);
+        if (pvs_wide) return fail("draw after %u words of a DATA_REG_128 octword", pvs_wide);
+        if (R(0x2140) & 3) return fail("VAP_CNTL_STATUS %x: VC_SWAP not modelled", R(0x2140));
+        pvs_mem();
+        std::vector<Psc> el;
+        uint32_t size = 0, in_mask[32] = {}, ivm = 0;
+        if (!psc_elements(el, size)) return;
+        for (const Psc& e : el) in_mask[e.dst] |= e.we, ivm = std::max(ivm, e.dst + 1);
+        if (imm && (size != (R(0x20b4) & 127) || words_in != size_t{n} * size))
+            return failf("vertex elements of %u dwords, VAP_VTX_SIZE %u, %zu dwords for %u vertices", size, R(0x20b4) & 127, words_in, n);
+        // the program (7.5): code range, constants, inputs
+        const uint32_t c0 = R(0x22d0), c1 = R(0x22d8), cc = R(0x22d4);
+        const uint32_t first = c0 & 0x3ff, last = c0 >> 20 & 0x3ff, cbase = cc & 0xff, maxc = cc >> 16 & 0xff;
+        if (last >= pvs_insts() || first > last || (c0 >> 30) || (c1 >> 10) || (cc & 0xff00ff00u))
+            return failf("VAP_PVS_CODE_CNTL_0 %x, _1 %x, CONST_CNTL %x", c0, c1, cc);
+        for (uint32_t pc = first; pc <= last; ++pc)
+            if (pvs_code_loaded[pc] != 15) return failf("the draw runs PVS instruction %u, which was not uploaded", pc);
+        if (cbase + maxc >= kPvsConsts) return failf("VAP_PVS_CONST_CNTL %x: constants beyond the %u of the memory", cc, kPvsConsts);
+        PvsUse use;
+        if (!pvs_scan(first, last, cbase, maxc, use)) return;
+        for (uint32_t r = 0; r < 32; ++r)
+            if ((use.inputs >> r & 1) && !in_mask[r]) return failf("the program reads input %u, which no vertex element writes", r);
+        // outputs (7.4.5, 7.5.1): position, point size, colours, texture coordinates, each a vector in this order
+        const uint32_t f0 = R(0x2090), f1 = R(0x2094);
+        if (!(f0 & 1) || (f0 & ~0x1001fu) || (f1 >> 24)) return failf("VAP_OUT_VTX_FMT_0 %x, _1 %x", f0, f1);
+        ncol = 0;
+        while (ncol < 4 && (f0 >> (1 + ncol) & 1)) ++ncol;
+        if (f0 >> (1 + ncol) & 15) return failf("VAP_OUT_VTX_FMT_0 %x: colours not from 0 up, not modelled", f0);
+        uint32_t vec = f0 >> 16 & 1 ? 2 : 1, col_vec[4] = {}, tex_vec[8] = {};
+        for (uint32_t k = 0; k < ncol; ++k) col_vec[k] = vec++;
+        ntex = 0;
+        for (uint32_t k = 0; k < 8; ++k) {
+            tex_comps[k] = f1 >> (3 * k) & 7;
+            if (tex_comps[k] > 4) return failf("VAP_OUT_VTX_FMT_1 %x", f1);
+            if (tex_comps[k]) tex_vec[k] = vec++, ntex = k + 1;
+        }
+        if (use.ovm > vec) return failf("the program writes output vector %u, VAP_OUT_VTX_FMT_0/1 have %u", use.ovm - 1, vec);
+        if (!vap_cntl(std::max(ivm, use.ivm), std::max(use.ovm, vec), use.trm, use.atrm)) return;
+        check_state(true);
+        ClipSetup cs;
+        if (!clip_setup(cs)) return;
+        // each vertex through the PVS
+        std::vector<uint32_t> code(pvs_code), words;
+        std::vector<float> consts(pvs_const.begin() + cbase * 4, pvs_const.begin() + (cbase + maxc + 1) * 4);
+        std::vector<size_t> ends;
+        std::vector<Vtx> cv(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (imm) words.assign(imm + size_t{i} * size, imm + size_t{i + 1} * size), ends.assign(1, size);
+            else if (!fetch(idx[i], words, ends)) return;
+            float in[32][4];
+            for (auto& r : in) std::fill(std::begin(r), std::end(r), NAN); // components no element writes
+            size_t at = 0;
+            for (size_t e = 0; e < el.size(); ++e) {
+                size_t part = 0;
+                while (part < ends.size() && ends[part] <= at) ++part;
+                if (part == ends.size() || at + el[e].size > ends[part])
+                    return failf("vertex element %zu at dword %zu runs past its array (the vertex has %zu dwords)", e, at, words.size());
+                if (!psc_fetch(el[e], static_cast<uint32_t>(e), &words[at], in[el[e].dst])) return;
+                at += el[e].size + el[e].skip;
+            }
+            if (at != words.size()) return failf("vertex elements take %zu dwords, the vertex has %zu", at, words.size());
+            pvssim::Machine m;
+            m.r500 = r500(), m.code.swap(code), m.consts.swap(consts), m.code_cntl0 = c0, m.code_cntl1 = c1, m.fc_opc = R(0x22dc);
+            for (uint32_t k = 0; k < 16; ++k) {
+                if (r500()) m.fc_addr[k] = R(0x2500 + 8 * k), m.fc_uw[k] = R(0x2504 + 8 * k);
+                else m.fc_addr[k] = R(0x2230 + 4 * k);
+                m.fc_loop_index[k] = R(0x2290 + 4 * k);
+            }
+            memcpy(m.in, in, sizeof(in));
+            const bool ok = m.run();
+            m.code.swap(code), m.consts.swap(consts);
+            if (!ok) return failf("vertex shader, vertex %u: %s", i, m.err.c_str());
+            Vtx& o = cv[i];
+            o = Vtx{m.out[0][0], m.out[0][1], m.out[0][2], m.out[0][3], {}, {}};
+            if (!std::isfinite(o.x) || !std::isfinite(o.y) || !std::isfinite(o.z) || !std::isfinite(o.w))
+                return failf("vertex %u: position (%g %g %g %g) not finite or not written", i, o.x, o.y, o.z, o.w);
+            for (uint32_t k = 0; k < 4; ++k)
+                for (uint32_t c = 0; c < 4; ++c) {
+                    if (k < ncol) o.col[k].v[c] = m.out[col_vec[k]][c];
+                    if (k < ncol && tcl_strict_outputs && std::isnan(o.col[k].v[c])) return failf("vertex %u: colour %u component %u never written", i, k, c);
+                }
+            for (uint32_t k = 0; k < 8; ++k)
+                for (uint32_t c = 0; c < 4 && tex_comps[k]; ++c) {
+                    o.tex[k].v[c] = m.out[tex_vec[k]][c];
+                    if (c < tex_comps[k] && tcl_strict_outputs && std::isnan(o.tex[k].v[c])) return failf("vertex %u: texture coordinate %u component %u never written", i, k, c);
+                }
+            ++tcl_vertices;
+        }
+        if (!draw_setup()) return;
+        // primitives (VAP_VF_CNTL.PRIM_TYPE): the provoking vertex counts in the order the vertices came, odd strip
+        // triangles turn for the winding (UNVERIFIED: the doc has no order; Mesa's choice of FIRST, SECOND and LAST for
+        // GL's provoking vertices, r300_render.c:63-97, fits it)
+        const uint32_t prim = vf & 15, color = R(0x4278), pv = std::min(color >> 16 & 3, 2u);
+        const uint32_t tris = prim == 4 ? n / 3 : n >= 3 ? n - 2 : 0;
+        for (uint32_t t = 0; t < tris; ++t) {
+            const uint32_t s[3] = {prim == 4 ? 3 * t : prim == 6 ? t : 0, prim == 4 ? 3 * t + 1 : t + 1, prim == 4 ? 3 * t + 2 : t + 2};
+            Vtx tri[3] = {cv[s[0]], cv[s[1]], cv[s[2]]};
+            const Vtx& p = cv[s[pv]];
+            for (Vtx& v : tri)
+                for (uint32_t k = 0; k < ncol; ++k)
+                    for (uint32_t c = 0; c < 4; ++c)
+                        if ((color >> (4 * k + (c == 3 ? 2 : 0)) & 3) == 1) v.col[k].v[c] = p.col[k].v[c];
+            if (prim == 6 && (t & 1)) std::swap(tri[0], tri[1]);
+            tcl_triangle(tri, cs);
+        }
+        pvs_busy = true;
+        pvs_code_used[0] = first, pvs_code_used[1] = last, pvs_const_used[0] = cbase, pvs_const_used[1] = cbase + maxc;
     }
 
     // --- fragments ---

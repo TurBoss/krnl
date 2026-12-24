@@ -114,7 +114,8 @@ enum RegId : uint32_t {
     // targets, unpipelined: they change with idle caches
     kColorOffset, kColorPitch = kColorOffset + kTargets, kDepthOffset = kColorPitch + kTargets, kDepthPitch, kZbFormat, kZbBwCntl, kZPeqConfig, kZmaskPitch, kHizPitch, kTargetRegs,
     kScissor0 = kTargetRegs, kScissor1,
-    kVtxSize, kVtxStateCntl, kVsmVtxAssm, kOutVtxFmt0, kOutVtxFmt1, kPsc0, kPscExt0 = kPsc0 + 6, kRsCount = kPscExt0 + 6, kRsInstCount,
+    kVapCntl, kVapStatus, kVteCntl, kClipCntl, kCullMode, kVport0, // VAP mode, viewport scale and offset of x, y, z
+    kVtxSize = kVport0 + 6, kVtxStateCntl, kVsmVtxAssm, kOutVtxFmt0, kOutVtxFmt1, kPsc0, kPscExt0 = kPsc0 + 8, kRsCount = kPscExt0 + 8, kRsInstCount,
     kRsIp0, kRsInst0 = kRsIp0 + kRsSlots, kTxEnable = kRsInst0 + kRsSlots,
     kUsConfig, kUsPixsize, kUsCodeOffset, kUsCodeAddr0, kR500CodeAddr = kUsCodeAddr0 + 4, kR500CodeRange, kR500CodeOffset, kR500FcCtrl,
     kUsOutFmt0, kUsWFmt = kUsOutFmt0 + 4,
@@ -131,6 +132,7 @@ inline uint32_t reg_addr(uint32_t i, bool r500, bool us_format) {
         constexpr uint16_t kTx[kUsFormat] = {0x4400, 0x4440, 0x4480, 0x44c0, 0x4500, 0x4540, 0x45c0};
         return r == kUsFormat ? (us_format ? kRegR500UsFormat0 + u * 4u : 0u) : kTx[r] + u * 4u;
     }
+    if (i >= kVport0 && i < kVtxSize) return kRegVapVport0 + (i - kVport0) * 4u;
     if (i >= kPsc0 && i < kPscExt0) return kRegVapProgStreamCntl0 + (i - kPsc0) * 4u;
     if (i >= kPscExt0 && i < kRsCount) return kRegVapProgStreamCntlExt0 + (i - kPscExt0) * 4u;
     if (i >= kRsIp0 && i < kRsInst0) return (r500 ? kRegR500RsIp0 : kRegR300RsIp0) + (i - kRsIp0) * 4u;
@@ -149,6 +151,11 @@ inline uint32_t reg_addr(uint32_t i, bool r500, bool us_format) {
     case kHizPitch: return kRegZbHizPitch;
     case kScissor0: return kRegScScissor0;
     case kScissor1: return kRegScScissor1;
+    case kVapCntl: return kRegVapCntl;
+    case kVapStatus: return kRegVapCntlStatus;
+    case kVteCntl: return kRegVapVteCntl;
+    case kClipCntl: return kRegVapClipCntl;
+    case kCullMode: return kRegSuCullMode;
     case kVtxSize: return kRegVapVtxSize;
     case kVtxStateCntl: return kRegVapVtxStateCntl;
     case kVsmVtxAssm: return kRegVapVtxStateCntl + 4u;

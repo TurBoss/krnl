@@ -13,6 +13,8 @@
 #include "drivers/amd-r300/r300_3d.cc"
 #include "drivers/amd-r300/r300_us.cc"
 #include "drivers/amd-r300/r300_fs.cc"
+#include "drivers/amd-r300/r300_pvs.cc"
+#include "drivers/amd-r300/r300_tcl.cc"
 #include "drivers/amd-r300/r300_draw.cc"
 namespace fb { using namespace r300; }
 #include "drivers/amd-r300/test/emu.h"
@@ -278,7 +280,9 @@ struct ProgCase {
     uint32_t textures; // units with textures
     bool edges = false; // a precision tie on a pixel moves an edge of the picture (see below)
     uint32_t rs = 0;    // rasterizer flags
+    uint32_t draw = 0;  // kDrawIndexed: 16-bit indices with restarts; kDrawConstColor: a_col without an array
 };
+constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2;
 const char* const kProgVs =
     "#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1; uniform vec4 vk[2]; varying vec4 v0, v1;\n"
     "void main() { gl_Position = a_pos; gl_FrontColor = a_col; gl_TexCoord[0] = a_tc0; gl_TexCoord[1] = a_tc1;\n"
@@ -311,6 +315,10 @@ const ProgCase kProgCases[] = {
      abi::kPipeRsPointSprite},
     {"sprites ll", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = vec4(gl_PointCoord, v1.z, 1.0); }", PipePrim::kPoints, 0, false,
      abi::kPipeRsPointSprite | abi::kPipeRsPointSpriteLowerLeft},
+    {"strip", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangleStrip, 0},
+    {"fan indexed", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangleFan, 0, false, 0, kDrawIndexed},
+    {"list indexed", kProgVs, "varying vec4 v0;\nvoid main() { gl_FragColor = clamp(v0 * 0.25 + 0.5, 0.0, 1.0); }", PipePrim::kTriangles, 0, false, 0, kDrawIndexed},
+    {"const colour", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangles, 0, false, 0, kDrawConstColor},
 };
 
 void test_programs(CardKind kind, uint32_t rounds) {
@@ -354,8 +362,15 @@ void test_programs(CardKind kind, uint32_t rounds) {
             }
         st->nattrib = 4;
         for (uint32_t a = 0; a < 4; ++a) st->attrib[a] = {static_cast<uint8_t>(a == 0 ? 0 : a == 1 ? 3 : 6 + a), 0, PipeFmt::kR32G32B32A32Float, 16u * a};
+        if (pc.draw & kDrawConstColor) {
+            st->nattrib = 3, st->attrib[1] = st->attrib[2], st->attrib[2] = st->attrib[3];
+            for (uint32_t k = 0; k < 4; ++k) {
+                const float f = frnd(0.0f, 1.0f);
+                memcpy(&st->attrib_value[3][k], &f, 4);
+            }
+        }
         const uint32_t per = pc.prim == PipePrim::kTriangles ? 3 : pc.prim == PipePrim::kLines ? 2 : 1;
-        const uint32_t n = per * (4 + rounds);
+        const uint32_t n = per * (4 + rounds) + (per == 1 && pc.prim != PipePrim::kPoints ? 2u : 0u);
         std::vector<float> data(size_t{n} * kF);
         for (uint32_t i = 0; i < n; ++i) {
             float* o = &data[size_t{i} * kF];
@@ -370,8 +385,21 @@ void test_programs(CardKind kind, uint32_t rounds) {
         memcpy(g_emu.vram.data() + kVbAt, data.data(), data.size() * 4);
         P::Draw d;
         d.prim = pc.prim, d.count = n;
+        // indices: each vertex once in random order, restarts between primitives of a strip or fan
+        std::vector<uint16_t> ix;
+        constexpr uint32_t kIbAt = kVbAt + (2u << 20);
+        if (pc.draw & kDrawIndexed) {
+            for (uint32_t i = 0; i < n; ++i) ix.push_back(static_cast<uint16_t>(i));
+            for (uint32_t i = n; i > 1; --i) std::swap(ix[i - 1], ix[rnd(i)]);
+            if (per == 1)
+                for (uint32_t i = 5; i + 3 < ix.size(); i += 4 + rnd(4)) ix.insert(ix.begin() + i, 0xffff);
+            memcpy(g_emu.vram.data() + kIbAt, ix.data(), ix.size() * 2);
+            d.indexed = true, d.count = static_cast<uint32_t>(ix.size());
+            st->ib = {{kIbAt, ix.size() * 2}, 2, per == 1, 0xffff, 0};
+        }
         st->vs = hw[0], st->fs = hw[1], st->vs_ir = &pr->p.vs, st->fs_ir = &pr->p.fs;
         st->vb[0] = {{kVbAt, data.size() * 4}, kF * 4, 0};
+        const uint64_t tcl_before = g_emu.tcl_vertices;
         const bool ok = dev()->pipe_draw(dev(), *st, d);
         check(ok, "%s: draw", g_where.c_str());
         // the reference
@@ -381,12 +409,17 @@ void test_programs(CardKind kind, uint32_t rounds) {
         rs->color[0].mem.vram += base, rs->zs.mem.vram += base;
         rs->vs = static_cast<P::Shader*>(sw[0]), rs->fs = static_cast<P::Shader*>(sw[1]);
         rs->vb[0] = {{reinterpret_cast<uintptr_t>(data.data()), data.size() * 4}, kF * 4, 0};
+        if (d.indexed) rs->ib.mem = {reinterpret_cast<uintptr_t>(ix.data()), ix.size() * 2};
         for (uint32_t u = 0; u < P::kMaxUnits; ++u) {
             P::TexBinding& t = rs->tex[1][u];
             if (t.tex.mem.size) t.tex.driver_layout = false, t.tex.mem.vram = soft::texels_at(t.tex.mem.vram) + base;
         }
         check(gpusrv::g_sw_backend.draw(nullptr, ~uint64_t{0}, *rs, d, nullptr, nullptr), "%s: reference", g_where.c_str());
         g_rig.finish();
+        // the PVS runs the vertex stage where it can: triangles without FragCoord, on chips with vertex engines
+        const bool tri = pc.prim == PipePrim::kTriangles || pc.prim == PipePrim::kTriangleStrip || pc.prim == PipePrim::kTriangleFan;
+        const bool tcl = kind != kRs480 && tri && !strstr(pc.fs, "gl_FragCoord");
+        check((g_emu.tcl_vertices > tcl_before) == tcl, "%s: vertex stage on the %s", g_where.c_str(), tcl ? "PVS" : "CPU");
         const std::vector<uint32_t> got = pixels(st->color[0], true), want = pixels(st->color[0], false);
         const uint32_t tol = kCard[kind].chip == emu::Card::kRv515 || kCard[kind].chip == emu::Card::kR520 ? 1 : 3;
         auto err = [](uint32_t a, uint32_t b) {
@@ -421,7 +454,8 @@ void test_programs(CardKind kind, uint32_t rounds) {
         }
         printf("%-10s program %-12s %6u pixels, %4u differ (largest %u), %u on moved edges\n", kCard[kind].name, pc.name, drawn, bad, worst, moved);
         check(bad == 0, "%s: %u of %u pixels differ, by up to %u", g_where.c_str(), bad, drawn, worst);
-        check(moved * 50u <= drawn, "%s: %u of %u pixels on moved edges", g_where.c_str(), moved, drawn); // ties only
+        // ties only: up to 2% of the pixels, 4% of thin lines and points
+        check(moved * (pc.prim == PipePrim::kLines || pc.prim == PipePrim::kPoints ? 25u : 50u) <= drawn, "%s: %u of %u pixels on moved edges", g_where.c_str(), moved, drawn);
         for (P::Shader* h : hw) dev()->pipe_shader_destroy(dev(), h);
         for (void* p : sw) gpusrv::g_sw_backend.shader_destroy(p);
     }
@@ -457,7 +491,7 @@ int main(int argc, char** argv) {
     test_probe();
     for (const CardKind k : {kR300, kR420, kR520}) open_card(k), test_env(argc > 3 ? static_cast<uint32_t>(atoi(argv[3])) : 4);
     test_notes();
-    for (const CardKind k : {kR300, kR420, kRv515}) test_programs(k, rounds / 8 + 2);
+    for (const CardKind k : {kR300, kR420, kRv515, kRs480}) test_programs(k, rounds / 8 + 2); // RS480: the CPU's vertex stage
     const int only = argc > 4 ? atoi(argv[4]) : -1;
     for (int i = 0; i < kCards; ++i) {
         const auto k = static_cast<CardKind>(i);
