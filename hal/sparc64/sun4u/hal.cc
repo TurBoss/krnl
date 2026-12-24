@@ -676,11 +676,36 @@ uint32_t tlb_locked() {
 uint32_t g_itlb_locked = 0, g_dtlb_locked = 0;
 bool g_map_check = false;
 
+// hal_probe_load below D register windows, each with a value live across its call: a resumed fault returns
+// through window fills (fill_0) of frames that the trap spilled.
+template <int D>
+[[gnu::noinline]] uint64_t probe_frames(uint64_t va, uint64_t salt) {
+    if constexpr (D == 0) {
+        return hal_probe_load(va);
+    } else {
+        uint64_t mine = salt * 7u + D;
+        asm volatile("" : "+r"(mine));
+        uint64_t r = probe_frames<D - 1>(va, salt + 1u);
+        asm volatile("" : "+r"(r));
+        return r * 3u + mine;
+    }
+}
+
+constexpr int kProbeDepth = 4;
+constexpr uint64_t probe_frames_expect(uint64_t loaded, uint64_t salt) {
+    uint64_t r = loaded;
+    for (int d = 1; d <= kProbeDepth; ++d) r = r * 3u + (salt + static_cast<uint64_t>(kProbeDepth - d)) * 7u + d;
+    return r;
+}
+
 // The direct map ends with RAM, the identity map with the kernel image: loads past them fault.
 bool check_kernel_maps() {
     const uintptr_t past_image = (reinterpret_cast<uintptr_t>(_kernel_end) + kLockedPage - 1u) & ~(kLockedPage - 1u);
-    return g_direct_end > kPageSize && hal_probe_load(phys_ptr(g_direct_end - 8u)) && !hal_probe_load(phys_ptr(g_direct_end)) &&
-           !hal_probe_load(past_image);
+    const uintptr_t in_ram = phys_ptr(g_direct_end - 8u), past_ram = phys_ptr(g_direct_end);
+    constexpr uint64_t kSalt = 0x5a;
+    return g_direct_end > kPageSize && hal_probe_load(in_ram) && !hal_probe_load(past_ram) && !hal_probe_load(past_image) &&
+           probe_frames<kProbeDepth>(past_ram, kSalt) == probe_frames_expect(0, kSalt) &&
+           probe_frames<kProbeDepth>(in_ram, kSalt) == probe_frames_expect(1, kSalt);
 }
 
 void boot_report(void (*put)(const char*, size_t)) {
