@@ -16,6 +16,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -120,6 +121,25 @@ struct Machine {
     bool sm_used = false, tile_stored[kMaxLanes] = {};
     std::map<uint32_t, uint32_t> stack[kMaxLanes];  // thread-private stack: byte offset -> word
     int32_t stack_dwords = 0;                       // reserved by stack_adjust
+    // Spill stacks in device memory (scratch.h): a SIMD group's first stack_adjust asks the core's helper program
+    // for blocks (op 0 with the size class), stop gives them back (op 1). Each request runs the helper program on the
+    // buffer header and lists in buf at va; the blocks lie in mem. Dword i of lane l is at block i / bd, offset
+    // ((i % bd) * 32 + l) * 4 (UNVERIFIED).
+    struct StackHw {
+        const std::vector<uint8_t>* code = nullptr;
+        uint64_t va = 0;
+        std::vector<uint8_t> buf;
+        uint32_t core = 0, bucket = 0, allocs = 0, frees = 0, nacks = 0;
+        std::string err;
+        std::map<size_t, std::array<uint8_t, 16>>* fields = nullptr; // decoded bits of the helper, when recording
+    };
+    std::optional<StackHw> stack_hw; // copied with the machine, as its memory
+    bool stack_mapped = false;
+    uint32_t stack_blocks[4] = {};
+    // Helper programs: the stack block slots of stack_map / stack_unmap, doorbells rung, stopped at kDbNext (32)
+    uint32_t stack_slots[4] = {};
+    std::vector<uint32_t> doorbells;
+    bool at_doorbell = false;
     uint32_t depth[kMaxLanes] = {};
     bool depth_written[kMaxLanes] = {};
     bool killed[kMaxLanes] = {};
@@ -154,13 +174,16 @@ struct Machine {
         bool stores_pending[2] = {};
         std::map<uint32_t, uint32_t> stack[kMaxLanes];
         int32_t stack_dwords = 0;
+        bool stack_mapped = false;
+        uint32_t stack_blocks[4] = {};
     };
     void swap_group(Group& g) {
         if (g.r.size() != sizeof(r) / sizeof(r[0][0])) g.r.assign(sizeof(r) / sizeof(r[0][0]), 0);
         uint16_t* rf = &r[0][0];
         for (size_t i = 0; i < g.r.size(); ++i) std::swap(rf[i], g.r[i]);
         std::swap(lanes, g.lanes), std::swap(exec, g.exec), srv.swap(g.srv), std::swap(resume_pc, g.resume_pc);
-        std::swap(at_barrier, g.at_barrier), std::swap(stack_dwords, g.stack_dwords);
+        std::swap(at_barrier, g.at_barrier), std::swap(stack_dwords, g.stack_dwords), std::swap(stack_mapped, g.stack_mapped);
+        for (uint32_t k = 0; k < 4; ++k) std::swap(stack_blocks[k], g.stack_blocks[k]);
         for (uint32_t k = 0; k < 2; ++k) pending[k].swap(g.pending[k]), std::swap(stores_pending[k], g.stores_pending[k]);
         for (uint32_t l = 0; l < kMaxLanes; ++l) stack[l].swap(g.stack[l]);
     }
@@ -322,6 +345,46 @@ struct Machine {
         return cc & 8u ? !r : r;
     }
 
+    // One request to the helper program, run from its start up to the doorbell asking for the next (helper.cl:21-40);
+    // true when it answered with an ACK. Its stack slots carry blocks in and out.
+    static bool helper_request(StackHw& hw, uint32_t op, uint32_t arg, uint32_t blocks[4], uint64_t steps = 1u << 16) {
+        Machine h;
+        h.lanes = 1, h.record = hw.fields != nullptr;
+        h.garbage(0x5c);
+        h.mem[hw.va] = std::move(hw.buf);
+        h.srv[20][0] = hw.core, h.srv[146][0] = static_cast<uint32_t>(hw.va), h.srv[147][0] = static_cast<uint32_t>(hw.va >> 32);
+        bool ok = h.run(*hw.code, steps) && h.at_doorbell;
+        if (!ok) hw.err = h.err.empty() ? "helper exited" : h.err;
+        else {
+            h.at_doorbell = false, h.doorbells.clear();
+            h.srv[144][0] = op, h.srv[146][0] = arg, h.srv[147][0] = 0;
+            for (uint32_t k = 0; k < 4; ++k) h.stack_slots[k] = blocks[k];
+            h.run(*hw.code, steps);
+            ok = h.at_doorbell && h.err.empty() && h.doorbells.size() == 2 && h.doorbells[0] == 48;
+            if (!ok) hw.err = !h.err.empty() ? h.err : !h.at_doorbell ? "helper exited" : h.doorbells.size() == 2 && h.doorbells[0] == 49 ? "nack" : "no answer";
+            if (h.doorbells.size() == 2 && h.doorbells[0] == 49) ++hw.nacks;
+            for (uint32_t k = 0; k < 4; ++k) blocks[k] = h.stack_slots[k];
+        }
+        hw.buf = std::move(h.mem[hw.va]);
+        if (hw.fields)
+            for (auto& [pc, f] : h.fields)
+                for (size_t k = 0; k < 16; ++k) (*hw.fields)[pc][k] |= f[k];
+        return ok;
+    }
+
+    // Device memory of stack byte a of lane l in the mapped blocks (StackHw)
+    std::vector<uint8_t>* stack_mem(uint32_t a, uint32_t l, uint64_t& off) {
+        uint32_t log4 = 0;
+        while (log4 < 8 && (stack_blocks[0] >> (log4 + 1) & 1u)) ++log4;
+        if (!(stack_blocks[0] & 1u)) { fail("stack block 0 without a size"); return nullptr; }
+        const uint32_t bd = 8u << 2 * log4, i = a / 4, blk = i / bd;
+        if (blk >= 4 || (blk && !(stack_blocks[blk] & 1u))) { fail("stack beyond the mapped blocks"); return nullptr; }
+        const uint64_t base = static_cast<uint64_t>(stack_blocks[blk] & ~(blk ? 1u : (2u << log4) - 1u)) << 8;
+        std::vector<uint8_t>* b = buffer_at(base + (uint64_t{i % bd} * 32 + l) * 4, 4, off);
+        if (!b) fail("stack block outside buffers");
+        return b;
+    }
+
     std::vector<uint8_t>* buffer_at(uint64_t addr, uint64_t n, uint64_t& off) {
         auto it = mem.upper_bound(addr);
         if (it == mem.begin()) return nullptr;
@@ -426,7 +489,42 @@ struct Machine {
                 // agx_nir_lower_sample_mask.c:39: with sample_mask in use every sample is killed or tested once
                 for (uint32_t l = 0; l < lanes && sm_used; ++l)
                     if (((killed_s[l] | tested_s[l]) & all_samples()) != all_samples()) fail("sample neither killed nor tested");
+                if (stack_mapped) {
+                    stack_mapped = false, ++stack_hw->frees;
+                    if (!helper_request(*stack_hw, 1, 0, stack_blocks)) fail("stack free refused: " + stack_hw->err);
+                }
                 return err.empty(); // stop (applegpu.py:3555)
+            } else if (op16 == 0x20 && !w.peek(24, 8)) {
+                size = 4; // jmp_if_skipping_doorbell (applegpu.py:5792): taken without active threads (UNVERIFIED)
+                w.get(0, 16), w.get(24, 8);
+                const int64_t off = sext(w.get(16, 8), 8);
+                if (!exec) next_pc = static_cast<size_t>(static_cast<int64_t>(pc) + off), jumped = true;
+            } else if (op8 == 0x28) {
+                size = 2; // doorbell (applegpu.py:5785)
+                w.get(0, 8);
+                const uint32_t imm = static_cast<uint32_t>(w.get(8, 8));
+                if (exec) {
+                    doorbells.push_back(imm);
+                    if (imm == 32) {
+                        at_doorbell = true, resume_pc = pc + 2;
+                        return err.empty();
+                    }
+                }
+            } else if (op8 == 0x75) {
+                size = 8; // stack_map / stack_unmap (agx_pack.c:1091-1115)
+                w.get(0, 8);
+                const bool map = w.get(16, 1);
+                const uint32_t h = static_cast<uint32_t>(w.get(10, 6) | w.get(40, 2) << 6);
+                const uint32_t slot = static_cast<uint32_t>(w.get(20, 4) | w.get(32, 4) << 4 | w.get(56, 8) << 8);
+                if (w.get(24, 1) != 1 || w.get(26, 1) != 1 || w.get(42, 5) != 16 || w.get(47, 1) != 1 || w.get(48, 5) != 16)
+                    fail("stack map constants");
+                zero(w, 8, 2), zero(w, 17, 3), zero(w, 25, 1), zero(w, 27, 5), zero(w, 36, 4), zero(w, 53, 3);
+                if (slot > 3 || (h & 1)) fail("stack map slot or register");
+                for (uint32_t l = 0; l < lanes && slot < 4; ++l) {
+                    if (!active(l)) continue;
+                    if (map) check_pending(h, 32), stack_slots[slot] = g32(h, l);
+                    else write({h, 32}, l, stack_slots[slot]);
+                }
             } else if (op16 == 0x08) {
                 fail("trap executed");
             } else if (op16 == 0xc000 || op16 == 0xc020) {
@@ -653,9 +751,18 @@ struct Machine {
                         const int64_t a = off + 4 * k;
                         if (a < 0 || a + 4 > int64_t{stack_dwords} * 4) { fail("stack access beyond the adjusted size"); break; }
                         const uint32_t h = rv + 2 * k;
+                        std::vector<uint8_t>* b = nullptr;
+                        uint64_t bo = 0;
+                        if (stack_mapped && !(b = stack_mem(static_cast<uint32_t>(a), l, bo))) break;
                         if (store) {
                             check_pending(h, 32);
-                            stack[l][static_cast<uint32_t>(a)] = g32(h, l);
+                            const uint32_t v = g32(h, l);
+                            if (b) for (uint32_t i = 0; i < 4; ++i) (*b)[bo + i] = static_cast<uint8_t>(v >> (8 * i));
+                            else stack[l][static_cast<uint32_t>(a)] = v;
+                        } else if (b) {
+                            uint32_t v = 0;
+                            for (uint32_t i = 0; i < 4; ++i) v |= static_cast<uint32_t>((*b)[bo + i]) << (8 * i);
+                            write({h, 32}, l, v);
                         } else {
                             auto it = stack[l].find(static_cast<uint32_t>(a));
                             write({h, 32}, l, it != stack[l].end() ? it->second : 0xdeadbeefu);
@@ -671,7 +778,13 @@ struct Machine {
                 w.get(0, 8), w.get(16, 4);
                 if (w.get(24, 2) != 1 || w.get(8, 2) || w.get(26, 1) != 1 || w.get(36, 3) != 2 || w.get(44, 3) || w.get(50, 6))
                     fail("stack_adjust constants");
-                stack_dwords += static_cast<int32_t>(sext(w.get(20, 4) | w.get(32, 4) << 4 | w.get(56, 8) << 8, 16));
+                const int32_t delta = static_cast<int32_t>(sext(w.get(20, 4) | w.get(32, 4) << 4 | w.get(56, 8) << 8, 16));
+                if (stack_hw && !stack_mapped && delta > 0) {
+                    ++stack_hw->allocs;
+                    if (!helper_request(*stack_hw, 0, stack_hw->bucket, stack_blocks)) fail("no stack memory: " + stack_hw->err);
+                    stack_mapped = err.empty();
+                }
+                stack_dwords += delta;
                 if (stack_dwords < 0) fail("stack_adjust below 0");
             } else if (op6 == 0x15) {
                 size = 8; // atomic (applegpu.py:5685)

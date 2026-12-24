@@ -22,7 +22,7 @@ if command -v clang++ >/dev/null 2>&1; then
 fi
 . scripts/host-rivr.sh
 ${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined \
-    -Iinclude -Iuser -Igpu -isystem rivr -isystem rivr/comp $cg $src/test/cg_test.cc \
+    -Iinclude -Iuser -Igpu -isystem rivr -isystem rivr/comp $cg $src/scratch.cc $src/test/cg_test.cc \
     gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc rivr/build/librivr.a -lpthread \
     -o $out/cg_test || exit 1
 exec $out/cg_test "$@"

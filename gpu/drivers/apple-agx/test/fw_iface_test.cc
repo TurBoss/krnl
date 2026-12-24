@@ -16,6 +16,7 @@
 #include "drivers/apple-agx/fw.h"
 #include "drivers/apple-agx/test/fake_platform.h"
 #include "drivers/apple-agx/test/fw_model.h"
+#include "drivers/apple-agx/test/scratch_rig.h"
 
 namespace usr {
 void* malloc(size_t n) { return std::malloc(n); }
@@ -409,6 +410,7 @@ struct Rig {
         b.globals = {e.glob.data(), 0, e.glob.size()};
         b.num_clusters = cb.mg == am::G::k14x ? 4 : 1;
         b.core_masks[0] = 0xff, b.core_masks[1] = cb.mg == am::G::k14x ? 0xffff : 0;
+        b.cores_per_cluster = cb.mg == am::G::k14x ? 12 : 8; // G14X: clusters of 8, 0, 4 and 12 cores
         b.vram_pa = kVramPa, b.vram_bytes = kVramBytes;
         Platform p = agx_fake::platform(e.ph);
         p.ctx = &e, p.delay_us = f_delay, p.now_us = f_now;
@@ -919,13 +921,139 @@ void test_lost(Rig& r) {
     check(!r.fw.submit_render(in.p, in.w, seq, &why), "no submits once lost");
 }
 
+// The hardware side of spilling: every present core asks the helper program for a stack of the size class, uses its
+// blocks and gives them back; the buffer state lands in GPU memory
+void serve_stacks(Rig& r, uint64_t arg, uint32_t dwords, const std::vector<uint8_t>& code, const char* what) {
+    namespace sc = fb::apple_agx::scratch;
+    Env& e = r.e;
+    const bool g14x = r.c->mg == am::G::k14x;
+    const uint32_t packed[3] = {0xff, g14x ? 0xffffu : 0u, 0};
+    gpu::Vec<uint32_t> masks;
+    check(sc::unpack_masks(packed, 3, g14x ? 4 : 1, g14x ? 12 : 8, masks), "core masks");
+    const sc::Cores c{g14x ? 4u : 1u, g14x ? 12u : 8u, masks.data()};
+    sc::Layout l;
+    check(sc::layout(dwords, c, l), "stack layout");
+    EQ(l.cores, g14x ? 24 : 8, "present cores");
+    agxsim::Machine::StackHw hw;
+    hw.code = &code, hw.va = arg;
+    hw.buf.resize(l.blocks_off);
+    check(e.rd(1, arg, hw.buf.data(), hw.buf.size()), "stack header mapped", arg);
+    EQ(abi::rd_le32(hw.buf.data()), sc::kSubgroups, "SIMD groups per core");
+    uint32_t served = 0;
+    for (uint32_t k = 0; k < c.clusters; ++k)
+        for (uint32_t i = 0; i < c.per_cluster; ++i) {
+            if (!c.present(k, i)) continue;
+            hw.core = c.index(k, i);
+            uint32_t blocks[4] = {};
+            const bool ok = agxsim::Machine::helper_request(hw, 0, sc::bucket(dwords), blocks);
+            check(ok, (std::string(what) + ": stack for a core: " + hw.err).c_str(), hw.core);
+            if (!ok) return;
+            const uint32_t low = (l.block_bytes >> 8) - 1;
+            for (uint32_t b = 0; b < 4; ++b) {
+                if (b >= l.blocks) { EQ(blocks[b], 0, "unused block"); continue; }
+                const uint64_t a = static_cast<uint64_t>(blocks[b] & ~low) << 8;
+                uint64_t pa = 0;
+                check(a >= arg + l.blocks_off && a + l.block_bytes <= arg + l.bytes && a % l.block_bytes == 0 &&
+                          e.xlate(1, a, pa) && e.xlate(1, a + l.block_bytes - 1, pa), "stack block mapped in the buffer", a);
+                EQ(blocks[b] & low, b ? 1u : (2u << l.log4) - 1, "block size bits");
+            }
+            check(agxsim::Machine::helper_request(hw, 1, 0, blocks), "stack given back", hw.core);
+            ++served;
+        }
+    check(e.wr(1, arg, hw.buf.data(), hw.buf.size()), "stack state written back");
+    const uint64_t last = arg + sc::kHdrBytes + uint64_t{hw.core} * sc::kCoreBytes;
+    EQ(e.r32(last + sc::kCoreCounts + 4 * sc::bucket(dwords), 1), 1, "size class counted in GPU memory");
+    EQ(e.r32(last + sc::kCoreMax, 1), 1, "most stacks in use");
+    EQ(e.r32(last + sc::kCoreCur, 1), 0, "no stack left in use");
+    EQ(served, l.cores, "every core served");
+}
+
+void test_scratch(Rig& r) {
+    Env& e = r.e;
+    FakeFw& f = e.fw;
+    const bool g14x = r.c->mg == am::G::k14x;
+    Inputs in;
+    make_inputs(in, 1, false, 0);
+    in.w.scratch_vs = 40, in.w.scratch_fs = 300;
+    size_t c0 = f.cmds.size();
+    uint64_t seq = 0;
+    const char* why = nullptr;
+    check(r.fw.submit_render(in.p, in.w, seq, &why), why ? why : "spilling render");
+    check(r.fw.passed(seq), "spilling render passed");
+    const FakeFw::Cmd* ta = find_cmd(f, "WorkCommandTA", c0);
+    const FakeFw::Cmd* d3 = find_cmd(f, "WorkCommand3D", c0);
+    check(ta && d3, "spilling render ran");
+    if (!ta || !d3) return;
+    uint64_t vp, va, vc, fp, fa, fc;
+    if (!g14x) {
+        vp = ta->get("struct_2.helper_program"), va = ta->get("struct_2.helper_arg"), vc = ta->get("tiling_params.helper_cfg");
+        fp = d3->get("struct_2.helper_program"), fa = d3->get("struct_2.helper_arg"), fc = d3->get("struct_1.helper_cfg");
+    } else {
+        auto mv = regs(*ta, "register_count"), mf = regs(*d3, "struct_3.register_count");
+        vp = mv[0x11801], va = mv[0x11809], vc = mv[0x11f71], fp = mf[0x11821], fa = mf[0x11829], fc = mf[0x11f79];
+    }
+    // fw::RunVertex::uses_scratch through the driver's layout: m1n1 has it unnamed (render.rs:1329-1331)
+    const fw::Layout* rvl = r.fw.layouts().get(fw::RunVertex::kSchema);
+    check(rvl != nullptr, "RunVertex layout");
+    if (rvl) EQ(fw::Obj(const_cast<uint8_t*>(ta->b.data()), ta->va, rvl).r32(fw::RunVertex::uses_scratch), 1, "vertex uses scratch");
+    check((vp & 1) && vp == fp, "one helper program, low bit set", vp, fp);
+    EQ(vc, 0, "vertex helper_cfg");
+    EQ(fc, 0, "fragment helper_cfg");
+    check(va && fa && va != fa, "stacks per stage", va, fa);
+    const std::vector<uint8_t>& want = scratch_rig::helper_code();
+    std::vector<uint8_t> code(want.size());
+    check(e.rd(1, uva::kUscBase + (vp & ~1ull), code.data(), code.size()) && code == want, "helper program in the code heap", vp);
+    serve_stacks(r, va, 40, code, "vertex");
+    serve_stacks(r, fa, 300, code, "fragment");
+    // Larger stacks replace the buffer, smaller ones reuse it
+    in.w.scratch_vs = 0, in.w.scratch_fs = 2000;
+    c0 = f.cmds.size();
+    check(r.fw.submit_render(in.p, in.w, seq, &why) && r.fw.passed(seq), "larger stack");
+    d3 = find_cmd(f, "WorkCommand3D", c0);
+    ta = find_cmd(f, "WorkCommandTA", c0);
+    uint64_t fa2 = 0;
+    if (d3 && ta) {
+        fa2 = g14x ? regs(*d3, "struct_3.register_count")[0x11829] : d3->get("struct_2.helper_arg");
+        check(fa2 && fa2 != fa, "fragment stack replaced", fa2);
+        EQ(g14x ? regs(*ta, "register_count")[0x11801] : ta->get("struct_2.helper_program"), 0, "no vertex helper");
+        if (rvl) EQ(fw::Obj(const_cast<uint8_t*>(ta->b.data()), ta->va, rvl).r32(fw::RunVertex::uses_scratch), 0, "vertex without scratch");
+        serve_stacks(r, fa2, 2000, code, "fragment grown");
+    }
+    in.w.scratch_fs = 100;
+    c0 = f.cmds.size();
+    check(r.fw.submit_render(in.p, in.w, seq, &why) && r.fw.passed(seq), "smaller stack");
+    d3 = find_cmd(f, "WorkCommand3D", c0);
+    if (d3) EQ(g14x ? regs(*d3, "struct_3.register_count")[0x11829] : d3->get("struct_2.helper_arg"), fa2, "fragment stack reused");
+    // Compute
+    enc::ComputePass cp;
+    uint64_t cva = 0;
+    uint8_t* cpu = nullptr;
+    check(r.fw.pass_alloc(0x200, 0x100, false, cva, cpu), "CDM memory");
+    cp.cdm = cva, cp.tail = cpu + 0x40, cp.dispatches = 1, cp.scratch = 600;
+    c0 = f.cmds.size();
+    check(r.fw.submit_compute(cp, seq, &why) && r.fw.passed(seq), why ? why : "spilling compute");
+    const FakeFw::Cmd* cc = find_cmd(f, "WorkCommandCP", c0);
+    if (!cc) return check(false, "spilling compute ran");
+    uint64_t cpg, carg, ccfg;
+    if (!g14x) {
+        cpg = cc->get("compute_info.helper_program"), carg = cc->get("compute_info.helper_arg"), ccfg = cc->get("compute_info.helper_cfg");
+    } else {
+        auto m = regs(*cc, "register_count");
+        cpg = m[0x11841], carg = m[0x11849], ccfg = m[0x11f81];
+    }
+    EQ(cpg, vp, "compute helper program");
+    EQ(ccfg, 0, "compute helper_cfg");
+    check(carg && carg != va && carg != fa2, "compute stack", carg);
+    serve_stacks(r, carg, 600, code, "compute");
+}
+
 void test_rejects(Rig& r) {
     Inputs in;
     make_inputs(in, 1, false, 0);
-    in.w.scratch_fs = 64;
     uint64_t seq = 0;
     const char* why = nullptr;
-    check(!r.fw.submit_render(in.p, in.w, seq, &why), "spilling programs refused");
+    in.w.scratch_fs = 0x7fffffff;
+    check(!r.fw.submit_render(in.p, in.w, seq, &why) && why && std::strstr(why, "spill"), "oversized stack refused");
     in.w.scratch_fs = 0;
     in.p.width = 0;
     check(!r.fw.submit_render(in.p, in.w, seq, &why), "empty render refused");
@@ -940,6 +1068,7 @@ void run_combo(const Combo& c) {
     test_memory(r);
     test_render(r);
     test_compute_order(r);
+    test_scratch(r);
     test_stamps(r);
     test_grow_tvb(r);
     test_fault(r);

@@ -578,6 +578,38 @@ void Emitter::stack_adjust(int32_t dwords) {
     put(_out, w, 8);
 }
 
+void Emitter::doorbell(uint32_t imm) {
+    Word w;
+    w.set(0, 16, 0x20);
+    w.set(16, 8, 6);
+    w.set(32, 8, 0x28);
+    w.set(40, 8, imm);
+    put(_out, w, 6);
+}
+
+namespace {
+// Fields as agx_pack.c:1106-1113 packs them, its constants (q4, q5 16, bits 24, 26, 47) UNVERIFIED
+void stack_map_word(gpu::Vec<uint8_t>& out, bool map, uint32_t half, uint32_t slot) {
+    Word w;
+    w.set(0, 8, 0x75);
+    w.set(16, 1, map);
+    w.set(10, 6, half & 63u);
+    w.set(40, 2, half >> 6);
+    w.set(20, 4, slot & 15u);
+    w.set(32, 4, (slot >> 4) & 15u);
+    w.set(56, 8, slot >> 8);
+    w.set(24, 1, 1);
+    w.set(26, 1, 1);
+    w.set(42, 5, 16);
+    w.set(47, 1, 1);
+    w.set(48, 5, 16);
+    put(out, w, 8);
+}
+} // namespace
+
+void Emitter::stack_map(uint32_t slot, Src r) { stack_map_word(_out, true, r.half(), slot); }
+void Emitter::stack_unmap(Dst d, uint32_t slot) { stack_map_word(_out, false, d.n * 2u, slot); }
+
 // applegpu.py:4686: D at 9 (type at 8, extension at 56, count at 30), I at 16, J at 24
 void Emitter::iter(Dst d, uint32_t count, uint32_t cf, bool persp, uint32_t w_cf) {
     Word w;

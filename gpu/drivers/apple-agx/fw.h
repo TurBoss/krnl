@@ -28,8 +28,8 @@ struct BootInfo {
     fw::Ver ver{};
     Region handoff, ttbs, pagetables;
     Region hwdata_a, hwdata_b, globals; // m1n1's initdata blobs (hw-cal-a, hw-cal-b, globals)
-    uint32_t num_clusters = 1;
-    uint32_t core_masks[3] = {};
+    uint32_t num_clusters = 1, cores_per_cluster = 0;
+    uint32_t core_masks[3] = {}; // packed, cores_per_cluster bits per cluster (regs.rs:279-293)
     uint64_t vram_pa = 0, vram_bytes = 0; // gpu-srv video memory (the display carveout)
 };
 
@@ -235,6 +235,19 @@ private:
     uint32_t max_blocks_ = 0, max_pages_ = 0, max_blocks_nomemless_ = 0;
     bool bm_rebind_ = true;
     uint64_t tpc_va_ = 0, tpc_bytes_ = 0;
+
+    // Spill stacks per stage (vertex, fragment, compute) and the helper program handing them out (scratch.h)
+    struct Stack {
+        uint64_t va = 0, bytes = 0, base = 0; // allocation, base: the layout's start
+        uint32_t dwords = 0;
+    };
+    enum StackStage : uint8_t { kStackVs, kStackFs, kStackCs, kStackStages };
+    Stack stacks_[kStackStages];
+    uint64_t helper_va_ = 0;
+    gpu::Vec<uint32_t> cluster_masks_;
+    bool stack_for(StackStage st, uint32_t dwords, uint64_t& base, const char** why);
+    // Helper fields of a command: program word, its argument and the configuration (agx_pipe.c:1412-1421)
+    uint32_t helper_word() const { return static_cast<uint32_t>(helper_va_ - uva::kUscBase) | 1u; }
 
     gpu::Vec<Alloc> pending_allocs_; // pass memory since the previous submit
     gpu::Vec<Sub*> subs_;

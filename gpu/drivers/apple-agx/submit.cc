@@ -6,6 +6,7 @@
 // which Mesa agx_pipe.c:1225-1430 fills from the same encoder state that enc::PassWords carries.
 
 #include "drivers/apple-agx/fw.h"
+#include "drivers/apple-agx/scratch.h"
 
 #include "abi/endian.h"
 #include "common/mem.h"
@@ -259,6 +260,38 @@ void Firmware::code_free(uint64_t va) {
         }
 }
 
+// Before begin_submit: a replaced stack stays until this submission retires, earlier ones of the stage may use it
+bool Firmware::stack_for(StackStage st, uint32_t dwords, uint64_t& base, const char** why) {
+    if (!ready_ || lost_) return fail(why, "GPU lost");
+    if (!helper_va_) {
+        gpu::Vec<uint8_t> code;
+        uint8_t* cpu = nullptr;
+        if (!scratch::helper_program(code) || !code_alloc(code.size(), helper_va_, cpu)) return helper_va_ = 0, fail(why, "helper program");
+        __builtin_memcpy(cpu, code.data(), code.size());
+    }
+    Stack& k = stacks_[st];
+    if (dwords <= k.dwords) return base = k.base, true;
+    if (cluster_masks_.empty() &&
+        !scratch::unpack_masks(b_.core_masks, 3, b_.num_clusters, b_.cores_per_cluster, cluster_masks_))
+        return fail(why, "core masks");
+    const scratch::Cores c{b_.num_clusters, b_.cores_per_cluster, cluster_masks_.data()};
+    scratch::Layout l;
+    if (!scratch::layout(dwords, c, l)) return fail(why, "spill stack size");
+    if (k.va && !pending_allocs_.push(Alloc{k.va, k.bytes, kUser})) return fail(why, "out of memory");
+    k = {};
+    // Blocks aligned to their size, as agx_scratch.c:108-115 allocates them
+    const uint32_t align = l.block_bytes < Heap::kMaxAlign ? l.block_bytes : Heap::kMaxAlign;
+    const uint64_t bytes = l.bytes + (l.block_bytes - align);
+    uint8_t* cpu = nullptr;
+    uint64_t va = 0;
+    if (!kalloc_raw(kUser, bytes, align, cpu, va)) return fail(why, "spill stack memory");
+    const uint64_t b = align_up(va, l.block_bytes);
+    scratch::fill(l, c, cpu + (b - va), b);
+    k = {va, bytes, b, l.dwords};
+    base = b;
+    return true;
+}
+
 uint64_t Firmware::cp_end(const enc::ComputePass& p) const {
     uint64_t va = 0;
     return heaps_[kPassH].va_of(p.tail, va) ? va : 0;
@@ -401,7 +434,6 @@ bool Firmware::finish_submit(Sub& s, uint64_t& seq) {
 
 bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64_t& seq, const char** why) {
     if (!p.width || !p.height || p.width > 16384 || p.height > 16384) return fail(why, "render size");
-    if (w.scratch_vs || w.scratch_fs) return fail(why, "spilling programs need helper programs");
     if (w.samples != 1 && w.samples != 2 && w.samples != 4) return fail(why, "sample count");
     const bool g13 = b_.ver.g == G::k13, g14x = b_.ver.g == G::k14x, v13 = b_.ver.v >= V::k13_0b4;
 
@@ -448,6 +480,12 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
     const uint32_t ppp_ctrl = 0x202; // agx_pipe.c:1239
     const uint32_t zs_pixels = w.zls.pixels;
     const uint64_t usc_base = uva::kUscBase;
+    uint64_t vs_stack = 0, fs_stack = 0;
+    if ((w.scratch_vs && !stack_for(kStackVs, w.scratch_vs, vs_stack, why)) ||
+        (w.scratch_fs && !stack_for(kStackFs, w.scratch_fs, fs_stack, why)))
+        return false;
+    // No preamble spills: helper_cfg 0 (agx_pipe.c:1415, 1420)
+    const uint32_t vs_helper = w.scratch_vs ? helper_word() : 0, fs_helper = w.scratch_fs ? helper_word() : 0;
 
     // Buffer manager growth from the last statistics (buffer.rs:446-473)
     const uint32_t used = bm_stats_.r32(BmStats::max_pages);
@@ -645,6 +683,8 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
         j.u64(VtxJobParameters1::vdm_ctrl_stream_base, w.vdm);
         j.u32(VtxJobParameters1::tiling_control, tiling_control);
         j.u64(VtxJobParameters1::usc_exec_base_ta, usc_base);
+        j.u32(VtxJobParameters1::helper_program, vs_helper);
+        j.u64(VtxJobParameters1::helper_arg, vs_stack);
         j.u64(VtxJobParameters1::unk_f0, vtx_unk_f0);
         j.u64(VtxJobParameters1::unk_f8, 0x8c60);
         j.u32(VtxJobParameters1::unk_118, 0x1c);
@@ -705,8 +745,8 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
         reg(ra, n, 0x1c1b1, 0);
         reg(ra, n, 0x1c1b9, 0);
         reg(ra, n, 0x10061, usc_base);
-        reg(ra, n, 0x11801, 0);
-        reg(ra, n, 0x11809, 0);
+        reg(ra, n, 0x11801, vs_helper);
+        reg(ra, n, 0x11809, vs_stack);
         reg(ra, n, 0x11f71, 0);
         reg(ra, n, 0x1c0b1, rgn_size);
         reg(ra, n, 0x1c850, rgn_size);
@@ -725,6 +765,7 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
         reg_finish(ra, n);
     }
     rv.u64(RunVertex::tpc, tpc_va_);
+    rv.u32(RunVertex::uses_scratch, w.scratch_vs ? 1 : 0); // render.rs:1329-1331
     rv.u64(RunVertex::tpc_size, tpc_size);
     rv.u64(RunVertex::microsequence, msv.gpu);
     rv.u32(RunVertex::microsequence_size, vms);
@@ -794,6 +835,8 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
         j.u64(FragJobParameters1::tile_config, tile_config);
         j.u64(FragJobParameters1::aux_fb, axfb.gpu);
         j.u64(FragJobParameters1::usc_exec_base_isp, usc_base);
+        j.u32(FragJobParameters1::helper_program, fs_helper);
+        j.u64(FragJobParameters1::helper_arg, fs_stack);
         j.u64(FragJobParameters1::unk_140, 0x8c60);
         j.u64(FragJobParameters1::unk_158, 0x1c);
         const Obj j2 = rf.sub(RunFragment::job_params2);
@@ -867,8 +910,8 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
         reg(ra, n, 0x16431, (4 * rgn_size) << 24);
         reg(ra, n, 0x10039, tile_config);
         reg(ra, n, 0x16451, 0);
-        reg(ra, n, 0x11821, 0);
-        reg(ra, n, 0x11829, 0);
+        reg(ra, n, 0x11821, fs_helper);
+        reg(ra, n, 0x11829, fs_stack);
         reg(ra, n, 0x11f79, 0);
         reg(ra, n, 0x15359, 0);
         reg(ra, n, 0x10069, usc_base);
@@ -964,8 +1007,11 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
 
 bool Firmware::submit_compute(const enc::ComputePass& cp, uint64_t& seq, const char** why) {
     if (!cp.cdm) return fail(why, "empty compute pass");
-    if (cp.scratch) return fail(why, "spilling programs need helper programs");
     const bool g14x = b_.ver.g == G::k14x;
+    // helper_cfg 0: no preamble spills, and gallium leaves 0x40 off (agx_pipe.c:1530-1536)
+    uint64_t cs_stack = 0;
+    if (cp.scratch && !stack_for(kStackCs, cp.scratch, cs_stack, why)) return false;
+    const uint32_t cs_helper = cp.scratch ? helper_word() : 0;
     if (!begin_submit(why)) return false;
     Sub& s = *cur_;
     Wq &vq = wq_[0], &fq = wq_[1], &cq = wq_[2];
@@ -1026,6 +1072,8 @@ bool Firmware::submit_compute(const enc::ComputePass& cp, uint64_t& seq, const c
         j.u64(CompJobParameters1::preempt_buf4, cpmt.gpu + P + 16);
         j.u64(CompJobParameters1::preempt_buf5, cpmt.gpu + P + 24);
         j.u64(CompJobParameters1::usc_exec_base_cp, usc_base);
+        j.u32(CompJobParameters1::helper_program, cs_helper);
+        j.u64(CompJobParameters1::helper_arg, cs_stack);
         j.u64(CompJobParameters1::unk_38, 0x8c60);
         j.u32(CompJobParameters1::unk_58, 1);
     } else {
@@ -1039,8 +1087,8 @@ bool Firmware::submit_compute(const enc::ComputePass& cp, uint64_t& seq, const c
         reg(ra, n, 0x1a4e0, cpmt.gpu + P + 16);
         reg(ra, n, 0x1a4e8, cpmt.gpu + P + 24);
         reg(ra, n, 0x10071, usc_base);
-        reg(ra, n, 0x11841, 0);
-        reg(ra, n, 0x11849, 0);
+        reg(ra, n, 0x11841, cs_helper);
+        reg(ra, n, 0x11849, cs_stack);
         reg(ra, n, 0x11f81, 0);
         reg(ra, n, 0x1a440, 0x24201);
         reg(ra, n, 0x12091, 0);

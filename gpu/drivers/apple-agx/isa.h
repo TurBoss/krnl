@@ -98,6 +98,9 @@ enum class Sr : uint8_t {
     kThreadPosInGridX = 80, kThreadPosInGridY = 81, kThreadPosInGridZ = 82, kBackfacing = 62, kThreadIndexInThreadgroup = 51,
     kActiveThread = 63, // 0 in fragment helper invocations
     kThreadgroupPosX = 0, kThreadPosInThreadgroupX = 48, // + 1, + 2 for y and z (applegpu.py:24-58)
+    kCoreIndex = 20,
+    // Helper programs: request and its argument (applegpu.py:56-58 opfifo, Mesa agx_opcodes.py:145-147)
+    kHelperOp = 144, kHelperArgLo = 146, kHelperArgHi = 147,
 };
 
 // Writes instructions as little-endian bytes. Branches are emitted with offset 0 and patched later.
@@ -163,6 +166,11 @@ public:
     void stack_store(MemFmt fmt, uint32_t mask, Src r, uint32_t off);
     void stack_load(MemFmt fmt, uint32_t mask, Dst r, uint32_t off, uint32_t slot);
     void stack_adjust(int32_t dwords);
+    // Helper programs: doorbell imm after a jmp_if_skipping_doorbell over it (applegpu.py:5785-5797, the 6-byte
+    // sequence of agx_opcodes.py:431); stack block slot 0-3 from or to a 32-bit register (agx_pack.c:1091-1115)
+    void doorbell(uint32_t imm);
+    void stack_map(uint32_t slot, Src r);
+    void stack_unmap(Dst d, uint32_t slot);
 
     // Coefficient register interpolation into count (1-4) consecutive registers from d; with persp the result is
     // divided by coefficient register w (applegpu.py:4686)

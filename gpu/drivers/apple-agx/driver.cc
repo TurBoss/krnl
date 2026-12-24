@@ -278,7 +278,7 @@ bool read_ids(AgxDevice& d) {
     }
     if (!clusters || !d.cores || d.cores > 32 || d.cores * clusters > n * 32) return false;
     if ((gen == 6) != (d.chip->gen == Gen::kG14 && d.chip->variant != Variant::kG)) return false;
-    d.boot.num_clusters = clusters;
+    d.boot.num_clusters = clusters, d.boot.cores_per_cluster = d.cores;
     return true;
 }
 

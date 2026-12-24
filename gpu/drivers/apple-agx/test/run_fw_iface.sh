@@ -8,6 +8,6 @@ src=gpu/drivers/apple-agx
 mkdir -p $out/tmp || exit 1
 export TMPDIR=$PWD/$out/tmp
 ${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-    -DKRNL_HOST_TEST -Iinclude -Iuser -I. -Ihal/common -Igpu $src/fwmem.cc $src/fw.cc $src/submit.cc \
+    -DKRNL_HOST_TEST -Iinclude -Iuser -I. -Ihal/common -Igpu $src/fwmem.cc $src/fw.cc $src/submit.cc $src/isa.cc $src/scratch.cc \
     $src/test/fw_model.cc $src/test/fw_iface_test.cc -o $out/fw_iface_test || exit 1
 exec $out/fw_iface_test "$@"

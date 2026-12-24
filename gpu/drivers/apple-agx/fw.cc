@@ -464,6 +464,9 @@ void Firmware::release() {
     sys_.reset();
     sys_va_.reset();
     blocks_.reset();
+    for (Stack& k : stacks_) k = {};
+    helper_va_ = 0;
+    cluster_masks_.reset();
     for (Heap& h : heaps_) h.release();
     for (DmaBuf* b : fixed_) {
         p_.dma_free(p_.ctx, *b);

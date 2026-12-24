@@ -5,6 +5,7 @@
 #include "drivers/apple-agx/compiler.h"
 #include "core/shader/interp.h"
 #include "agx_sim.h"
+#include "scratch_rig.h"
 
 #include <array>
 #include <cfloat>
@@ -557,6 +558,20 @@ bool same_sbufs(const agxsim::Machine& s, const Env& env, const Sbufs& want, boo
     return ok;
 }
 
+// Spilling programs take their stack from the helper program as on the hardware (scratch_rig.h)
+void spill_stacks(agxsim::Machine& s, const Program& p) {
+    static const uint32_t mask = 1;
+    if (p.scratch_dwords) EXPECT(scratch_rig::attach(s, p.scratch_dwords, 0x7000000000ull, {1, 1, &mask}, 0, 8), "scratch layout");
+}
+
+// Each SIMD group that took a stack gave it back
+void spill_check(const agxsim::Machine& s, Outcome& r, bool report) {
+    if (!s.stack_hw || !r.ran) return;
+    const bool ok = s.stack_hw->allocs && s.stack_hw->allocs == s.stack_hw->frees;
+    if (report) EXPECT(ok, "stacks: %u taken, %u given back", s.stack_hw->allocs, s.stack_hw->frees);
+    if (!ok) r.ran = false;
+}
+
 struct FsRun {
     const sh::Module& m;
     const Key& key;
@@ -674,9 +689,11 @@ struct FsRun {
             s.sr_pos[0][l] = lane_x(l), s.sr_pos[1][l] = lane_y(l), s.backfacing[l] = opt.back >> l & 1, s.helper[l] = opt.helpers >> l & 1;
         s.tex = sim_tex;
         sim_images(s, env, p, m);
+        spill_stacks(s, p);
         if (init) *init = s;
         r.ran = s.run(code, report ? 1u << 22 : mut_steps);
         if (report) EXPECT(r.ran, "sim: %s after %llu instructions", s.err.c_str(), static_cast<unsigned long long>(s.steps));
+        spill_check(s, r, report);
         if (!r.ran) {
             r.match = false;
             return s;
@@ -957,6 +974,7 @@ struct CsRun {
         sim_sbufs(s, env);
         s.tex = sim_tex;
         sim_images(s, env, p, m);
+        spill_stacks(s, p);
         if (init) *init = s;
         std::vector<uint8_t> local(p.local_bytes);
         s.local = &local, s.yield_at_barrier = true;
@@ -1007,6 +1025,7 @@ struct CsRun {
                 }
         s.local = nullptr;
         if (report) EXPECT(r.ran, "sim: %s after %llu instructions", s.err.c_str(), static_cast<unsigned long long>(s.steps));
+        spill_check(s, r, report);
         r.match = r.ran && same_sbufs(s, env, irm.bufs, report) && same_images(s, env, irm.img, report);
         return s;
     }
@@ -1136,12 +1155,14 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
         sim_sbufs(s, env);
         s.tex = sim_tex;
         sim_images(s, env, p, m);
+        spill_stacks(s, p);
         if (init) *init = s;
         r.ran = s.run(code, report ? 1u << 22 : mut_steps);
         if (report) {
             EXPECT(r.ran, "sim: %s", s.err.c_str());
             EXPECT(s.final_seen || !r.ran, "no final st_var");
         }
+        spill_check(s, r, report);
         r.match = r.ran && s.final_seen && same_sbufs(s, env, irm.bufs, report) && same_images(s, env, irm.img, report);
         if (!r.ran) return s;
         auto out = [&](uint32_t o, uint32_t c, uint32_t l) { return mach.out(o, l / 4)->v[c][l % 4]; };

@@ -30,12 +30,14 @@ shader IR (`gpu/core/shader`), encoders of the descriptors and command words, im
 | `format.h`, `format.cc` | `abi::PipeFmt` to hardware channels, type, sampling and store swizzles, tile buffer format |
 | `layout.h`, `layout.cc` | GPU tiled, twiddled and linear miptrees, compression metadata, CPU tile/detile, tile buffer layout |
 | `encode.h`, `encode.cc` | Draw encoder: program variants per key, uniforms, texture/sampler state, CF bindings, USC words, PPP state, VDM draws; passes with scissor/depth bias arrays, end-of-tile and background (clear, load) programs, ZLS words, depth/stencil layout |
+| `scratch.h`, `scratch.cc` | Spill stacks: per-core scratch buffer layout and block words (agx_scratch.c), the helper program that hands the blocks out (libagx helper.cl) |
 | `hooks.h`, `hooks.cc` | `attach_pipe(FbDev, Backend)`: pipe hooks (caps, formats, shaders, draw, clear, fences, twiddled texture upload/readback) over a render submission backend |
 | `test/encode_test.cc`, `run_encode.sh` | Draws encoded into mock GPU memory, decoded by hand from cmdbuf.xml; the referenced vertex, fragment, end-of-tile and background programs run on the interpreter with the inputs the decoded bindings select |
 | `test/desc_test.cc`, `run_desc.sh` | Encoders against hand-decoded fields and bytes; layouts against Mesa's tables measured on Metal |
 | `test/agx_sim.h` | Interpreter written from the applegpu pseudocode, own field tables; registers past r0 start as a pattern, not zeros; a probe that skips one instruction's effect |
 | `test/isa_test.cc`, `run_isa.sh` | Hand-assembled encodings, encoder runs on the interpreter |
-| `test/cg_test.cc`, `run_cg.sh` | Compiled shaders against `gpu/core/shader/interp`, random IR, mutation check (below) |
+| `test/cg_test.cc`, `run_cg.sh` | Compiled shaders against `gpu/core/shader/interp`, random IR, mutation check (below); spilled programs take their stack from the helper program |
+| `test/scratch_test.cc`, `run_scratch.sh`, `test/scratch_rig.h` | Spill stack sizes and layout, block words, the helper program's protocol on the interpreter with its own mutation check, a spilling program on handed-out blocks |
 | `test/blend_test.cc`, `run_blend.sh` | Blending, logic ops and colour masks on the interpreter's tile buffer against `gpu::sw::sw_pipe_draw` of the same state: every factor and equation per format, all logic ops, all masks, 400 random one- and two-target states, 400 random coverage states on 1, 2 and 4 samples (sample mask, alpha to coverage and one, per-sample blending) against the per-sample planes |
 | `test/blit_test.cc`, `run_blit.sh` | Blit passes (resolves, sample copies, broadcasts, plain copies; mirrored and clipped) on the interpreter against `gpu::sw::sw_pipe_blit_region`; shares the objects of `run_blend.sh` |
 
@@ -113,7 +115,19 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   new registers before them, and allocation runs again. Groups read as a whole stay in registers. The program starts
   with `stack_adjust` of the slots plus 40 bytes in dwords aligned to 4 (agx_compile.c:3415-3418), the USC registers
   word carries the spill size bucket (agx_linker.c:195), passes report the largest stack per stage
-  (`PassWords::scratch_vs/fs`).
+  (`PassWords::scratch_vs/fs`, `ComputePass::scratch`).
+- Spill stacks (`scratch.cc`): the first `stack_adjust` of a SIMD group makes the hardware ask the command's helper
+  program for stack memory (request 0 with the size class), the end of the group gives it back (request 1). The
+  helper (one thread, libagx helper.cl as documentation) reads the request from SR 144 and its argument from SR 146,
+  the buffer from SR 146/147 at start and the core from SR 20, takes the core's next block list entry into the four
+  stack slots (`stack_map`) or stores them back (`stack_unmap`), and answers with doorbell 48 (done) or 49 (refused);
+  requests 4/5 (threadgroup memory for preemption) are refused, 15 ends it, others fault at 0xdead0000 | op << 8.
+  The buffer per stage: a header of SIMD groups per core and one 88-byte entry per core index (block list pointer,
+  in use, most in use, refusals, counts per size class), the block lists (16 bytes per SIMD group), then the
+  blocks, each 32 threads x 4 x (8 << 2 log4) bytes, up to four per group; the first block word holds the address
+  >> 8 with log4 + 1 low bits set, the others address >> 8 | 1 (agx_scratch.c:31-70, 97-168). Core indices place
+  clusters at powers of two of the cores per cluster; absent cores (the per-cluster core masks) get no list. 128
+  SIMD groups per core (Mesa's figure).
 - Storage buffers (LdG/StG/AtomG): per dword a select of the binding's address and word index, or of 16 scratch
   bytes and index 0 when the byte address is misaligned or past `limit` = size - 3 (sw_compute.cc dword()); loads
   and atomic results out of range read 0. Stores are `device_store` i32, atomics the `atomic` instruction
@@ -265,9 +279,6 @@ device memory (src/poly, shared with Honeykrisp); the plan follows its structure
 
 ## Open before attach_pipe
 
-- Spilled programs: the render command's vertex and fragment helper programs and the per-core scratch buffer that
-  back the stack (Mesa agx_scratch.c with the libagx helper), sized from `PassWords::scratch_vs/fs`; until then
-  `submit_render` refuses passes with scratch, and compute ignores `ComputePass::scratch` only when it is 0.
 - Lossless compression of targets and depth (kept off while the CPU copies tile and detile).
 - Occlusion query objects: the render command carries the zeroed visibility buffer of `PassWords::oq_slots`
   slots; query objects recording their slot ranges from `pass_query_boundary()` and summing them are missing.
@@ -321,6 +332,13 @@ vertex stamp (internal barrier), compute waits for the last fragment, vertex for
 barriers, uuid 0xffffbbbb). At most 127 submissions are outstanding (workqueue.rs:64). Events are drained in
 `submit`, `passed` and `wait`; a GrowTVB request is answered at the next of these calls (+10 blocks).
 
+Spilling: the helper program is built once into the code heap; each stage (vertex, fragment, compute) keeps one
+spill stack buffer in gpu-srv's VM, sized for the largest stack seen and replaced when a larger one comes (the old
+one is freed when the submission that replaced it retires). The commands carry `helper_program` = code offset from
+`usc_base` | 1, `helper_arg` = the buffer, `helper_cfg` 0 (no preamble spills; compute leaves 0x40 off as gallium
+does), and the vertex command `uses_scratch` (agx_pipe.c:1412-1421, 1530-1536, render.rs:1329-1331); on G14X the
+registers 0x11801/0x11809/0x11f71, 0x11821/0x11829/0x11f79 and 0x11841/0x11849/0x11f81.
+
 Faults halt the firmware: the pending stamps name the failed slot and value, the submission is marked failed
 (`gpu_reset` with `guilty`), and `halted`/`resume` restart it (gpu.rs:1005-1105). A wait over 5 s or a firmware
 crash declares the device lost (`hw_lost`); all outstanding work then counts as passed and submits are refused.
@@ -334,8 +352,11 @@ window, buffer manager control at both addresses; every `PassWords` field in its
 register lists on G14X), attachments resolving to video memory, the zeroed occlusion slots, microsequences
 (start, wait, finalize with the branch back, end); compute encoder and end address; pass, code, video memory and
 system memory resolving to their pages; barriers, stamp steps of 0x100, `passed`/`wait` and
-`pending_submissions`; GrowTVB ack and the new blocks; a fault with pending stamps; a timeout; the blob checks;
-DestroyContext at teardown. At 2026-12-24 1495 checks; mutation check of `fw.cc`/`submit.cc`/`fwmem.cc` 38/38
+`pending_submissions`; GrowTVB ack and the new blocks; spilling renders and compute: helper fields or registers,
+the helper program in the code heap, and per present core (24 of 4 clusters on G14X with gaps) a stack from the
+helper program run on the interpreter against the buffer in GPU memory, its blocks mapped inside the buffer, given
+back, the counts written to GPU memory; stacks replaced when larger, reused when smaller; a fault with pending stamps; a timeout; the blob checks;
+DestroyContext at teardown. At 2026-12-24 1495 checks, 3670 with spilling; mutation check of `fw.cc`/`submit.cc`/`fwmem.cc` 38/38
 killed (first run 32/34: the survivors led to the doorbell routing check and the refusal reasons in the blob test)
 and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 
@@ -346,8 +367,10 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 2. Then `agx.fw=1 agx.3d=1`: `agx=3d`, `hw_3d_accel` set. Run one clear-only pass, then a triangle, then a
    compute dispatch; `submits=` and `done=` must match, `faults=`, `timeouts=` and `chan_err=` stay 0.
 3. A resolution increase (TPC regrow) and a scene large enough for `tvb_grow=` to count.
-4. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
-5. Without the options the firmware is not touched and gpu-srv renders in software.
+4. A program that spills (more live values than registers, in the vertex, fragment and compute stage): the result
+   must match the software path; a fault at 0xdead00xx means the helper got an unknown request.
+5. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
+6. Without the options the firmware is not touched and gpu-srv renders in software.
 
 ### Firmware UNVERIFIED (nothing here has run on hardware)
 
@@ -366,6 +389,9 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 - GrowTVB answered only when gpu-srv next calls `submit`/`passed`/`wait` (gpu-srv waits on its renders, so the
   firmware's request is seen within the wait).
 - The 127-job limit counted over all queues (Asahi counts per queue; ours is stricter).
+- Spilling: `helper_program` as the offset from `usc_base` (Mesa passes the low 32 bits of the address; equal
+  here), `helper_cfg` 0, one buffer per stage shared by the vertex work of one render and the fragment work of the
+  previous, 128 SIMD groups per core, block alignment to the block size (Mesa's; the words need only 2^(9 + log4)).
 
 ## UNVERIFIED
 
@@ -399,6 +425,12 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
   elements elsewhere), their constants i1 1, i2 0, i5 4, `stack_adjust` in dwords with Mesa's 40 extra bytes and its
   constants, the spill size bucket of the USC registers word, unwritten stack slots (the interpreter returns a
   pattern; registers read before written start as 0, so their slots are stored 0 first).
+- Helper program: the doorbell sequence and `stack_map`/`stack_unmap` with Mesa's unexplained constants (q4, q5 16,
+  bits 24, 26, 47), the SR numbers 20, 144, 146, 147, `jmp_if_skipping_doorbell` taken without active threads, the
+  fence before exit; the interpreter's model of the hardware side (one request per group at its first
+  `stack_adjust`, freed at `stop`; dword i of lane l at block i / bd, byte ((i % bd) x 32 + l) x 4) is this driver's
+  own reading, not documented anywhere. Helper mutation check 84% (3354/3952, all decoded bits, no equivalence
+  filter).
 - Clip distances: the hardware clipping against the clip group slots is not exercised by the interpreter (only
   the slots the vertex shader writes and the output select bits are tested); whether sparse plane bits compact
   the slots (planes up to the highest enabled one are always selected here, as Mesa does).
