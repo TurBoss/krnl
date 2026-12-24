@@ -149,7 +149,11 @@ Frames leave at once while fewer than two transfers are under way. Behind those 
   that does not come back is off: its requests fail at once.
 
 `blk-srv` keeps a page that the disk refuses in its cache and answers a sync (a read of length 0, or a write to `/dev/blk0.ctl`) with
-`kErrIo`. `ext2-srv` does the same with its blocks, and `fsync()` returns `EIO`. No server writes to fixed raw sectors of a disk: file systems are found
+`kErrIo`. `ext2-srv` does the same with its blocks, and `fsync()` returns `EIO`. `fsync()` on a block device itself (`/dev/blk1`,
+`/dev/blk0p2`) reaches `blk-srv` as `kFileControl` with `kSync`, writes the cache of that disk and of the drive, and returns `EIO` too.
+`write()` and `close()` do not report a failed write-back: the write ends in the cache, and a close is a note without a reply. `dd` therefore
+calls `fsync` when its output is a block device, or with `conv=fsync`, and ends with `dd: fsync failed for '/dev/blk1': Input/output error` and
+status 1. No server writes to fixed raw sectors of a disk: file systems are found
 through the partition table and mounted only on request ([mounting.md](mounting.md)), so disks of other systems keep their data.
 
 `ext2-srv` mounts an ext2, ext3 or ext4 volume without writing to it. It stays read only, with the reason in the kernel log ("[ext2]

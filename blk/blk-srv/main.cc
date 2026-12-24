@@ -578,14 +578,14 @@ void add_disk(blk::BlkDev* dev, uint8_t* ram, uint32_t number) {
     d->number = number;
     d->dev = dev;
     d->ram = ram;
-    d->ep = serve(Path(number).text, abi::kServeOpenNotify | abi::kServeBlock);
+    d->ep = serve(Path(number).text, abi::kServeOpenNotify | abi::kServeBlock | abi::kServeFileControl);
     if (const char* name = mapped_name(dev)) {
         usr::Vec<char> path;
-        if (path.fmt("/dev/mapper/%s", name) && path.push('\0')) d->ep_name = serve(path.data(), abi::kServeOpenNotify | abi::kServeBlock);
+        if (path.fmt("/dev/mapper/%s", name) && path.push('\0')) d->ep_name = serve(path.data(), abi::kServeOpenNotify | abi::kServeBlock | abi::kServeFileControl);
     }
     if (dev) {
         d->scheme = blk::read_partitions(dev, g_ring, &d->parts);
-        for (blk::Partition& p : d->parts) p.ep = serve(Path(number, "p", p.number).text, abi::kServeOpenNotify | abi::kServeBlock);
+        for (blk::Partition& p : d->parts) p.ep = serve(Path(number, "p", p.number).text, abi::kServeOpenNotify | abi::kServeBlock | abi::kServeFileControl);
     }
     d->ep_parts = serve(Path(number, ".parts").text, 0); // last: tells that the partitions are there
     if (dev && dev->read_cdda) d->ep_cdda = serve(Path(number, ".cdda").text, 0);
@@ -1080,6 +1080,10 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
         if (first >= capacity || count > capacity - first) return abi::kErrInval;
         if (op == abi::OpCode::kOpen && d->dev && !d->dev->write_sector && (msg.file_offset & abi::kOpenWrite)) return abi::kErrPerm;
         if (op == abi::OpCode::kOpen) return g_opens.claim(d->number, first, first + count, (msg.file_offset & abi::kOpenExclusive) != 0);
+        if (op == abi::OpCode::kFileControl) { // fsync: also what an earlier write-back could not store
+            if (static_cast<uint32_t>(msg.file_offset) != static_cast<uint32_t>(abi::FileControl::kSync)) return abi::kErrNotImpl;
+            return sync_disk(*d) ? abi::kErrOk : static_cast<int32_t>(abi::kErrIo);
+        }
         if (close) {
             g_opens.release(msg.fid);
             if (!g_opens.in_use(d->number)) (void)sync_disk(*d); // it may be unplugged now

@@ -1158,7 +1158,10 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
         if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
         const FdEntry& fd = process_of(t).fds[sqe.handle];
         const ServiceEndpoint* const svc = service_of(fd);
-        if (!svc || !fd.server_fid || !svc->is_prefix) return kernel_fd_op(t, sqe, op, fd);
+        // a block device stores what its server still holds
+        const bool sync_block = svc && fd.server_fid && svc->block && svc->file_control &&
+                                sqe.op_flags == static_cast<uint32_t>(abi::FileControl::kSync);
+        if (!sync_block && (!svc || !fd.server_fid || !svc->is_prefix)) return kernel_fd_op(t, sqe, op, fd);
         return send_meta_op(t, fd.service_idx, op, sqe.op_flags, nullptr, 0, fd.server_fid, should_resched,
                             static_cast<uint32_t>(sqe.aux[0]));
     }
