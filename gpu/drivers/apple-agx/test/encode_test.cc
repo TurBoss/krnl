@@ -2679,6 +2679,7 @@ struct SoCase {
     int32_t base_vertex;
     uint32_t done;        // vertices written before
     uint32_t room0;       // buffer 0 capacity in vertices
+    uint32_t base_instance = 0;
 };
 
 constexpr uint64_t kSoVb0 = 0x20000, kSoVb1 = 0x24000, kSoIb = 0x28000, kSoBuf0 = 0x30000, kSoBuf1 = 0x40000;
@@ -2737,7 +2738,7 @@ uint32_t so_expect(const SoCase& c, std::vector<uint32_t>& b0, std::vector<uint3
             uint32_t* w0 = b0.data() + vtx * kSoStride0 / 4;
             uint32_t* w1 = b1.data() + vtx * kSoStride1 / 4;
             for (uint32_t e = 0; e < 4; ++e) w0[e] = so_a0(vid, e);
-            w0[4] = i, w0[5] = so_a1(i, 0);
+            w0[4] = i, w0[5] = so_a1(i + c.base_instance, 0);
             w1[1] = vid;
             w1[0] = std::bit_cast<uint32_t>(std::bit_cast<float>(so_a0(vid, 2)) * 2.0f);
             w1[2] = 0;
@@ -2765,12 +2766,13 @@ void t_stream_out() {
     cases.push_back({abi::PipePrim::kPoints, false, 0, 70, 1, 0, 0, 0, kSoVerts});       // more than a workgroup
     cases.push_back({abi::PipePrim::kQuads, true, 0, 8, 1, 0, 0, 62, kSoVerts});         // no room
     cases.push_back({abi::PipePrim::kTriangles, false, 0, 2, 4, 0, 0, 0, kSoVerts});     // no primitive
+    cases.push_back({abi::PipePrim::kPoints, false, 0, 3, 3, 0, 0, 0, kSoVerts, 4});     // instanced attribute from base 4
     uint32_t bad_words = 0, bad_counts = 0, bad_launch = 0;
     for (const SoCase& c : cases) {
         so_setup(fx, st, c);
         pp::Draw d;
         d.prim = c.prim, d.indexed = c.index_bytes != 0, d.first = c.first, d.count = c.count;
-        d.instances = c.instances, d.base_vertex = c.base_vertex;
+        d.instances = c.instances, d.base_vertex = c.base_vertex, d.base_instance = c.base_instance;
         const char* why = nullptr;
         enc::ComputePass cp;
         enc::SoResult r;

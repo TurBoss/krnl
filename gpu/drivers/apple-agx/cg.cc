@@ -1315,6 +1315,8 @@ struct Isel {
                     udivmod(ov(iid), kconst(a.divisor), &q, nullptr);
                     elem = ov(q);
                 }
+                // counted from the base instance, which gl_InstanceID leaves out (ARB_base_instance)
+                elem = ov(iadd(elem, ou(uni(UniformKind::kBaseInstance, 0, 0, 0))));
             }
             const uint32_t base = uni_addr(UniformKind::kAttribAddrLo, UniformKind::kAttribAddrHi, io.index);
             const uint32_t g = L.new_group(a.comps);

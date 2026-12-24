@@ -567,7 +567,8 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 - `st_var` bit 31, `st_tile` bit 55 (blob values), `wait_pix` semantics, `sample_mask` live 0 as discard,
   `zs_emit` ordering against `st_tile`.
 - CF binding slot space (W 0, Z 1, varyings from 2) and the UVS grouping as Mesa uses them; whether r5/r6 hold
-  base vertex / base instance, iter centre vs centroid.
+  base vertex / base instance (instanced attributes add `kBaseInstance` to r6, as the VDM index list has no base
+  instance field, cmdbuf.xml:865-899; only tessellation draws have one), iter centre vs centroid.
 - Background loads with 32-bit pixel coordinates (Mesa reads 16-bit ones) and texture_load LOD 0 relative to the
   descriptor's first level; the depth/stencil layer stride field for single layers (pages - 1 clamped at 0, Mesa
   computes it unclamped); ZLS without compression; the interpreter's tile buffer format conversions (norm formats
