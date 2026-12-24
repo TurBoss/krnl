@@ -317,6 +317,13 @@ leave a second packet with a live finger and a zero contact count.
   `intel-gen6` 2D and the USB keyboard service work. Build with `GUI=1` for a terminal on the panel; `INTERACTIVE=1` alone
   starts neither `hid-srv` nor `term`. `2dsuite` needs the screen for itself: with `term` running its screen checks fail.
 
+### Open checks on UEFI machines
+
+- Boot-services memory is taken by default since 2026-12-24 (`efi=keep` leaves it). On each UEFI machine (Air, Surface,
+  DG1 and AMD machines) look at `[efi] memory:` and `[efi] boot services memory taken` in the boot log, run the self
+  tests or a GL demo, and reboot once. A crash or corrupted data early after boot that `efi=keep` cures points at
+  firmware or a device still using that memory; note the machine in `docs/memory-management.md`.
+
 ### Broadcom Ethernet (`tg3`)
 
 - `net/drivers/tg3` drives the BCM57765 and BCM57766 chips: Apple's Thunderbolt to Gigabit Ethernet adapter (BCM57762,

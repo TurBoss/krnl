@@ -1926,7 +1926,7 @@ bool g_rdmsr_fixup_ok = false;
 uint32_t g_vtd_units = 0, g_vtd_stopped = 0, g_vtd_unreachable = 0;
 uint32_t g_dma_stopped[0x10000 / 32]; // a bit for each bus, slot and function of the devices that stop_firmware_dma() stopped
 bool g_boot_services_taken = false;
-const char* g_hidden_dma = nullptr; // why efi=take left the memory alone
+const char* g_hidden_dma = nullptr; // why the memory of the boot services was left alone
 
 // Where the memory went that the kernel does not get.
 void report_efi_memory(hal::Report& r) {
@@ -2295,7 +2295,7 @@ const char* hidden_dma_device() {
 
 // The firmware's page tables, stack, GDT and IDT are in this memory, and the loop in which the other CPUs wait.
 void take_boot_services_memory() {
-    if (!g_boot_efi || !hal::cmdline_has(g_cmdline, "efi=take")) return;
+    if (!g_boot_efi || hal::cmdline_has(g_cmdline, "efi=keep")) return;
     if (!g_lapic.active() || g_unreachable_cpus != 0 || g_vtd_unreachable != 0) return;
     g_hidden_dma = hidden_dma_device();
     if (g_hidden_dma || !stop_firmware_dma()) return;

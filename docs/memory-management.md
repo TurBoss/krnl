@@ -214,9 +214,10 @@ little memory (56 MiB) to swap at all.
 
 ### Memory of the UEFI firmware (x86_64)
 
-The boot log has a line with the size of each type of the UEFI memory map (`[efi] memory: ...`). The kernel gets the free ranges.
-With the boot option `efi=take` it also gets those of the boot services (43 MiB with OVMF, at every RAM size), in
-`take_boot_services_memory()`. The firmware's page tables, stack, GDT, IDT and the wait loop of the other CPUs are in
+The boot log has a line with the size of each type of the UEFI memory map (`[efi] memory: ...`). The kernel gets the free ranges
+and those of the boot services (43 to 61 MiB with OVMF, at every RAM size), in `take_boot_services_memory()`, as UEFI
+allows after `ExitBootServices()`. krnl calls no runtime services, so no firmware code runs that could still use them.
+The boot option `efi=keep` leaves them alone, for firmware that turns out to need it. The firmware's page tables, stack, GDT, IDT and the wait loop of the other CPUs are in
 there. By then the kernel runs on its own ones, and an INIT has taken the other CPUs out of that loop. Before that,
 page tables come from free ranges only. Never taken are the first MiB, ranges that hold an ACPI table or the
 framebuffer, and the memory of the loader and the runtime services.
@@ -232,7 +233,7 @@ are and whether they are on takes AML to tell, which runs much later, so the nam
 machine: the DMA engine INTL9C60 of its I2C controllers has `_STA` 0xF and is not on the PCI bus. The log then says
 `[efi] boot services memory left alone, may not be able to stop INTL9C60`. A MacBook Air 2011 names none.
 
-GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
+GRUB passes the option on: `chainloader /BOOTX64.EFI efi=keep`.
 
 OVMF holds `BOOTX64.EFI` about three times while it loads it (the blob from fw_cfg, the file buffer and the image).
 With 34 MiB of embedded modules the image did not load below 176 MiB of RAM ("Out of Resources"). Boot modules of
@@ -243,7 +244,7 @@ The unpacked modules stay for the life of the system, like the image: every spaw
 started from `/boot` reads them again (init restarts servers, the shell starts tools). Freeing them after the first spawn
 would take a copy of each into the page cache or on disk. What could be freed are the compressed frames inside the image
 once unpacked, about 10 MiB: their page-aligned interiors could go to the page allocator.
-On q35 with 128 MiB, 19 MiB are left to the kernel without `efi=take` (too few for gpu-srv), 80 MiB with it.
+On q35 with 128 MiB, the kernel gets 80 MiB, 19 MiB with `efi=keep` (too few for gpu-srv).
 
 ### Memory of the Open Firmware (sparc64 sun4u)
 
