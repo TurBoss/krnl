@@ -156,9 +156,16 @@ bool Cg::layout() {
         }
         if (fs && io.sem == sh::Sem::kFrontFace) continue;
         // The vertex id comes as a float from a stream of the vertex indices (draw.cc), converted in the prologue
+        // Vertex and instance id are integers, which the cores have from HALTI2 (Mesa etnaviv_screen.c:189)
         if (!fs && io.sem == sh::Sem::kVertexId) {
             if (!_l.ints()) return fail("vertex id before HALTI2 (integers)");
             _s.in_reg[i] = static_cast<uint8_t>(regs++);
+            continue;
+        }
+        // The instance id is a uniform input, which the driver writes before the draw of each instance
+        if (!fs && io.sem == sh::Sem::kInstanceId) {
+            if (!_l.ints()) return fail("instance id before HALTI2 (integers)");
+            _s.in_reg[i] = Shader::kNoReg;
             continue;
         }
         if (io.sem == sh::Sem::kVertexId || io.sem == sh::Sem::kInstanceId || io.sem == sh::Sem::kFrontFace ||

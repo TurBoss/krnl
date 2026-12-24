@@ -104,7 +104,14 @@ same plan. A draw:
   element is a stretch of its own (NONCONSECUTIVE, END = its size). Up to 10 elements (16 with HALTI0), strides up
   to 255 bytes (4095 with HALTI2), as many streams as the core has. The vertex id (HALTI2, where shaders have
   integers) is a stream of its own over a driver buffer of the floats 0, 1, 2, … that grows to the largest index of
-  the draw (at most 2^24); the shader converts it with F2I. A shader without fetched inputs gets a dummy element;
+  the draw (at most 2^24); the shader converts it with F2I. A shader without fetched inputs gets a dummy element.
+  Vertex and instance id need integers, which the cores have from HALTI2 (Mesa etnaviv_screen.c:189 exposes integers,
+  and so GLSL 1.30's gl_VertexID, only there); before they are declined;
+- instancing: each instance is a draw of its own, as many as fit a command batch after one emission of the states;
+  before each the bases of the per-instance streams (stride 0, moved by the buffer's stride every divisor instances
+  from the base instance) and the instance id, a VS uniform, are written. Mesa uses DRAW_INSTANCED with
+  NFE_VERTEX_STREAMS_VERTEX_DIVISOR on HALTI2 and the instance id of FE_HALTI5_ID_CONFIG (etnaviv_context.c:636-660,
+  etnaviv_shader.c:483-495), which the model does not have;
 - flushes colour and depth caches and stalls RA→PE ahead of each draw, as resolves of the same batch may precede it;
   draws that sample also flush both texture caches, after an FE→PE stall (Mesa etnaviv_emit.c does so before HALTI5);
 - samplers: TE type 2D (1D textures are 2D ones of one row), 3D, or cube map (5) with SEAMLESS_CUBE_MAP where the
@@ -165,7 +172,7 @@ same plan. A draw:
   and a dummy colour target for depth-only draws.
 
 Declined with a reason (no software path): BLT engine and instruction cache cores, other stages, quads and
-polygons, polygon modes, instancing, queries, stream output and stores, multisampling, several viewports or render targets,
+polygons, polygon modes, queries, stream output and stores, multisampling, several viewports or render targets,
 rasterizer discard, polygon offset clamp, clip distances, depth bounds,
 dual source blending, separate stencil targets, FragCoord from the bottom, 32-bit indices without the feature, primitive
 restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
@@ -221,8 +228,8 @@ The front face comes from internal register 0, 1.0 on the PA's CW faces (Mesa et
 etnaviv_nir.c); the prologue compares it into a boolean of the variant's winding (CgOptions::front_ccw). With
 CgOptions::two_side it selects each colour input between its varying and that of the back colour.
 
-Not yet compiled (declined with a reason): relative addressing, integer division, system values (instance
-id, point coordinate), more than one render target, doubles, memory, the other stages.
+Not yet compiled (declined with a reason): relative addressing, integer division, system values other than
+vertex id, instance id, FragCoord, front face and point coordinate, more than one render target, doubles, memory, the other stages.
 
 ## Host tests
 
@@ -260,7 +267,8 @@ colour, component masks, logic ops, flat varyings, a uniform factor, the vertex 
 depth formats (none, D16, D24S8), the targets target BOs or images of levels of textures in the driver's layout
 (2D, array layers, 3D slices at levels 0 to 2, some wider than compared so that the RS cannot clear them; read back
 with pipe_tex_read; declined on split cores). Scenes without vertex buffers place vertices on a grid by the vertex id
-(indexed with a base vertex, or from a first vertex) or have no input at all. Some scenes clear a second time
+(indexed with a base vertex, or from a first vertex) or have no input at all, some of them instanced: moved by the instance id, or
+up to 4000 instances in place (more than a command batch holds); other scenes draw instances with a per-instance colour. Some scenes clear a second time
 inside a scissor with the write masks, which the driver draws as a quad where the RS cannot. Textured scenes draw a quad whose texture coordinates give a chosen LOD (away from
 the level switches at 0 and ½), sampled with TEX, TXB, TXL, TXP or TXD (the quad's derivatives by ½, 1 or 2) in the
 fragment shader or TEX/TXL/TXD in the vertex shader, TXF (texels 2^-k a pixel apart, coordinates off the integers
@@ -388,6 +396,7 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
   - the PE taking the depth from t0.z after the shader (Mesa's placement of the depth output; the model takes it when
     the shader changed t0.z); points and lines facing either way (the driver gives both stencil faces the front state);
   - POINTCOORD over a point grown by 2 for smooth points, its derivative 1 / size.
+  - instances: uniform and stream base writes between draws taking effect for the next draw only, streams of stride 0.
 - Not implemented:
   - the BLT engine (GC7000 copies and clears; these cores have no RS and are not attached yet);
   - the PPU flop reset of some cores;

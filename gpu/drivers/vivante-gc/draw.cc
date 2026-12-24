@@ -121,6 +121,7 @@ struct Stream {
     uint32_t stride = 0;
     uint64_t bytes = 0; // reached by the draw
     uint32_t gpu = 0;   // a buffer of the driver instead (the dummy, the vertex indices)
+    uint32_t divisor = 0, inst_stride = 0; // per instance: stride 0, the base moves by inst_stride every divisor instances
 };
 
 // A sampler unit the draw uses; colour targets bound as textures resolve their cleared tiles first
@@ -158,6 +159,7 @@ struct Plan {
     TexUse tex[te::kNUnits];
     uint32_t ident = 0;      // vertex indices the vertex id stream has to hold, 0: none
     int32_t ident_stream = -1;
+    int32_t inst_uniform = -1; // VS uniform of the instance id
 };
 
 bool decline(FbDev* self, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) { return pipe_decline(*self, why, val); }
@@ -179,7 +181,7 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
     const P::Attrib* attr[P::kMaxAttribs] = {};
     for (uint32_t i = 0; i < nin; ++i) {
         const S::Io& io = vs_ir.inputs[i];
-        if (io.sem == S::Sem::kVertexId) continue;
+        if (io.sem == S::Sem::kVertexId || io.sem == S::Sem::kInstanceId) continue;
         if (io.sem != S::Sem::kGeneric) return decline(self, "vertex shader system value");
         for (uint32_t a = 0; a < st.nattrib && a < P::kMaxAttribs; ++a)
             if (st.attrib[a].location == io.index) attr[i] = &st.attrib[a];
@@ -188,8 +190,8 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
         if (!vertex_format(attr[i]->fmt, f)) return decline(self, "vertex format", static_cast<uint32_t>(attr[i]->fmt));
         if (f.type == 9 && !d.id.has(Feat::kHalfFloat)) return decline(self, "half float vertices");
         const uint32_t s = attr[i]->slot;
-        if (s >= P::kMaxVertexBuffers || st.vb[s].divisor) return decline(self, "instanced vertex buffer");
-        if (st.vb[s].stride > max_stride) return decline(self, "vertex stride", st.vb[s].stride);
+        if (s >= P::kMaxVertexBuffers) return decline(self, "vertex buffer", s);
+        if (st.vb[s].stride > max_stride && !st.vb[s].divisor) return decline(self, "vertex stride", st.vb[s].stride);
         const uint32_t end = attr[i]->offset + f.num * f.size;
         lo[s] = attr[i]->offset < lo[s] ? attr[i]->offset : lo[s], hi[s] = end > hi[s] ? end : hi[s];
     }
@@ -222,10 +224,15 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
                 Stream& t = p.streams[stream];
                 const uint32_t rel = share ? lo[s] : attr[i]->offset;
                 const P::VertexBuffer& vb = st.vb[s];
-                t.off = vb.mem.vram + rel, t.stride = vb.stride;
+                t.off = vb.mem.vram + rel, t.stride = vb.divisor ? 0 : vb.stride;
                 t.bytes = vb.mem.size > rel ? vb.mem.size - rel : 0;
-                if (last != 0xffffffffu && vb.stride) {
-                    const uint64_t need = uint64_t{last} * vb.stride + (share ? hi[s] - lo[s] : f.num * f.size);
+                const uint32_t span = share ? hi[s] - lo[s] : f.num * f.size;
+                if (vb.divisor) {
+                    const uint64_t need = (dr.base_instance + uint64_t{dr.instances ? dr.instances - 1 : 0} / vb.divisor) * vb.stride + span;
+                    t.bytes = need < t.bytes ? need : t.bytes;
+                    t.divisor = vb.divisor, t.inst_stride = vb.stride;
+                } else if (last != 0xffffffffu && vb.stride) {
+                    const uint64_t need = uint64_t{last} * vb.stride + span;
                     t.bytes = need < t.bytes ? need : t.bytes;
                 }
                 if (share) shared[s] = static_cast<int32_t>(stream);
@@ -239,6 +246,12 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
         // Each element is a stretch of its own (NONCONSECUTIVE, END = its size)
         p.elem[p.nelem] = cfg | 0x80u | stream << 8 | start << 16;
         p.in_reg[p.nelem++] = p.vs->sh.in_reg[i];
+    }
+    uint32_t k = p.vs->sh.in_uniform_base;
+    for (uint32_t i = 0; i < nin && i < p.vs->sh.in_reg.size(); ++i) {
+        if (p.vs->sh.in_reg[i] != Shader::kNoReg) continue;
+        if (vs_ir.inputs[i].sem == S::Sem::kInstanceId) p.inst_uniform = static_cast<int32_t>(k);
+        ++k;
     }
     // The FE fetches at least one element (Mesa etnaviv_state.c): a float of the dummy buffer, stride 0, into t0,
     // which the shader holds no input in and writes before it reads
@@ -493,7 +506,6 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     if (!tris && !points && p.line_width != 1.0f && !p.wide) return decline(self, "wide lines");
     p.point_size = st.rs.point_size < 1.0f ? 1.0f : st.rs.point_size < kMaxPointSize ? st.rs.point_size : kMaxPointSize;
     if (p.smooth) p.point_size += 2.0f;
-    if (dr.instances != 1 || dr.base_instance) return decline(self, "instancing");
     if (st.so.nbuf || st.count_prims || st.count_stats || st.count_samples || st.gfx_stores)
         return decline(self, "queries, stream output or stores");
     if (P::target_samples(st) != 1) return decline(self, "multisampling");
@@ -611,6 +623,11 @@ bool uniforms(const P::State& st, const S::Module& ir, const Shader& sh, uint32_
     uint32_t k = sh.in_uniform_base;
     for (uint32_t i = 0; i < ir.inputs.size() && i < sh.in_reg.size(); ++i) {
         if (sh.in_reg[i] != Shader::kNoReg) continue;
+        if (ir.inputs[i].sem == S::Sem::kInstanceId) {
+            if (uint64_t{k} * 4 + 4 > u.size()) return false;
+            u[uint64_t{k} * 4] = 0, ++k;
+            continue;
+        }
         const uint32_t loc = ir.inputs[i].index;
         if (loc >= P::kMaxAttribs || uint64_t{k} * 4 + 4 > u.size()) return false;
         for (uint32_t c = 0; c < 4; ++c) u[uint64_t{k} * 4 + c] = st.attrib_value[loc][c];
@@ -703,17 +720,17 @@ void emit_shaders(Cmds& c, const Device& d, const Plan& p, const gpu::Vec<uint32
     c.state(r3::kPsControl, 2); // SATURATE_RT0: unorm targets
 }
 
+uint32_t stream_base_reg(const Device& d, uint32_t i) {
+    return d.id.has(Feat::kHalti2) ? r3::kNfeStreamBase + 4 * i : d.id.stream_count > 1 ? r3::kStreamBases + 4 * i : r3::kStreamBase;
+}
+
 void emit_vertex(Cmds& c, const Device& d, const P::State& st, const P::Draw& dr, const Plan& p, const uint32_t* base) {
     c.states(r3::kVertexElement, p.elem, p.nelem);
     for (uint32_t i = 0; i < p.nstream; ++i) {
-        const Stream& s = p.streams[i];
-        if (d.id.has(Feat::kHalti2)) {
-            c.state(r3::kNfeStreamBase + 4 * i, base[i]), c.state(r3::kNfeStreamControl + 4 * i, s.stride);
-        } else if (d.id.stream_count > 1) {
-            c.state(r3::kStreamBases + 4 * i, base[i]), c.state(r3::kStreamControls + 4 * i, s.stride);
-        } else {
-            c.state(r3::kStreamBase, base[i]), c.state(r3::kStreamControl, s.stride);
-        }
+        const uint32_t stride = p.streams[i].stride;
+        c.state(stream_base_reg(d, i), base[i]);
+        if (d.id.has(Feat::kHalti2)) c.state(r3::kNfeStreamControl + 4 * i, stride);
+        else c.state(d.id.stream_count > 1 ? r3::kStreamControls + 4 * i : r3::kStreamControl, stride);
     }
     if (dr.indexed) {
         const uint32_t type = st.ib.index_bytes == 1 ? 0u : st.ib.index_bytes == 2 ? 1u : 2u;
@@ -883,7 +900,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     display_sync(self);
     Plan p;
     if (!plan(self, st, dr, p)) return false;
-    if (!dr.count || p.nothing) return true;
+    if (!dr.count || !dr.instances || p.nothing) return true;
     gpu::Vec<uint32_t> vu, pu;
     if (!uniforms(st, *st.vs_ir, p.vs->sh, 0, vu) || !uniforms(st, *st.fs_ir, p.fs->sh, P::kStageFs, pu))
         return decline(self, "constant buffer out of reach");
@@ -891,9 +908,9 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     for (uint32_t i = 0; i < p.ntex; ++i)
         if (p.tex[i].target && !ts_flush(p.tex[i].tgt)) return decline(self, "texture resolve does not fit a command batch");
     const uint32_t vn = p.vs->sh.instructions(), pn = p.fs->sh.instructions();
-    const uint32_t words = 512 + 4 * (vn + pn) + static_cast<uint32_t>(vu.size() + pu.size()) + 64 + 64 * p.ntex;
-    Cmds* c = cmds(words);
-    if (!c) return decline(self, "draw does not fit a command batch", words);
+    // Instances are draws of their own: as many as fit after the states of a batch, the instance's states before each
+    const uint32_t per = 20 + 2 * p.nstream;
+    const uint32_t words = 512 + 4 * (vn + pn) + static_cast<uint32_t>(vu.size() + pu.size()) + 64 + 64 * p.ntex + per;
     // The vertex id stream grows to the indices of the draw; the old one is freed once the GPU is done with it
     if (p.ident > g_ident_n) {
         Device& d = *g_pipe.dev;
@@ -908,29 +925,41 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     }
     if (p.ident_stream >= 0) p.streams[p.ident_stream].gpu = g_ident.gpu;
     uint32_t base[P::kMaxAttribs] = {};
-    for (uint32_t i = 0; i < p.nstream; ++i) {
-        const Stream& s = p.streams[i];
-        base[i] = s.gpu ? s.gpu : gpu_addr(s.off);
-        if (!s.gpu) batch_uses(s.off, s.bytes);
+    for (uint32_t i = 0; i < p.nstream; ++i) base[i] = p.streams[i].gpu ? p.streams[i].gpu : gpu_addr(p.streams[i].off);
+    const uint32_t uni = (d.id.has(Feat::kHalti1) ? r3::kUnifiedUniforms : r3::kVsUniforms) + 16 * static_cast<uint32_t>(p.inst_uniform);
+    for (uint32_t inst = 0; inst < dr.instances;) {
+        Cmds* c = cmds(words);
+        if (!c) return decline(self, "draw does not fit a command batch", words);
+        for (uint32_t i = 0; i < p.nstream; ++i)
+            if (!p.streams[i].gpu) batch_uses(p.streams[i].off, p.streams[i].bytes);
+        if (dr.indexed) batch_uses(st.ib.mem.vram, st.ib.mem.size);
+        if (p.has_color) batch_uses(p.color.off, p.color.bytes);
+        if (p.has_zs) batch_uses(p.zs.off, p.zs.bytes);
+        for (uint32_t i = 0; i < p.ntex; ++i) batch_uses(p.tex[i].off, p.tex[i].bytes);
+        // After resolves in this batch the PE starts on what the RS wrote; texture caches drop what writes since changed,
+        // after an FE to PE stall before HALTI5 (Mesa etnaviv_emit.c:268-290)
+        if (p.ntex) c->stall(sync::kFe, sync::kPe);
+        c->state(gl::kFlushCache, gl::kFlushColor | gl::kFlushDepth | (p.ntex ? gl::kFlushTexture : 0u));
+        if (p.ntex) c->state(gl::kFlushCache, gl::kFlushTextureVs);
+        c->stall(sync::kRa, sync::kPe);
+        emit_shaders(*c, d, p, vu, pu);
+        emit_vertex(*c, d, st, dr, p, base);
+        emit_raster(*c, st, p);
+        emit_pe(*c, d, st, p);
+        emit_textures(*c, d, p);
+        do {
+            for (uint32_t i = 0; i < p.nstream; ++i)
+                if (p.streams[i].divisor)
+                    c->state(stream_base_reg(d, i), base[i] + (dr.base_instance + inst / p.streams[i].divisor) * p.streams[i].inst_stride);
+            if (p.inst_uniform >= 0) c->state(uni, inst);
+            // the model asks for a texture cache flush ahead of every draw that samples (UNVERIFIED)
+            if (p.ntex && inst) c->state(gl::kFlushCache, gl::kFlushTexture), c->state(gl::kFlushCache, gl::kFlushTextureVs);
+            if (dr.indexed) c->draw_indexed(p.prim, dr.first, dr.count, static_cast<uint32_t>(dr.base_vertex));
+            else c->draw(p.prim, dr.first, dr.count);
+        } while (++inst < dr.instances && c->room() >= per);
+        if (c->full()) return false;
     }
-    if (dr.indexed) batch_uses(st.ib.mem.vram, st.ib.mem.size);
-    if (p.has_color) batch_uses(p.color.off, p.color.bytes);
-    if (p.has_zs) batch_uses(p.zs.off, p.zs.bytes);
-    for (uint32_t i = 0; i < p.ntex; ++i) batch_uses(p.tex[i].off, p.tex[i].bytes);
-    // After resolves in this batch the PE starts on what the RS wrote; texture caches drop what writes since changed,
-    // after an FE to PE stall before HALTI5 (Mesa etnaviv_emit.c:268-290)
-    if (p.ntex) c->stall(sync::kFe, sync::kPe);
-    c->state(gl::kFlushCache, gl::kFlushColor | gl::kFlushDepth | (p.ntex ? gl::kFlushTexture : 0u));
-    if (p.ntex) c->state(gl::kFlushCache, gl::kFlushTextureVs);
-    c->stall(sync::kRa, sync::kPe);
-    emit_shaders(*c, d, p, vu, pu);
-    emit_vertex(*c, d, st, dr, p, base);
-    emit_raster(*c, st, p);
-    emit_pe(*c, d, st, p);
-    emit_textures(*c, d, p);
-    if (dr.indexed) c->draw_indexed(p.prim, dr.first, dr.count, static_cast<uint32_t>(dr.base_vertex));
-    else c->draw(p.prim, dr.first, dr.count);
-    return !c->full();
+    return true;
 }
 
 P::Shader* shader_create(FbDev* self, const S::Module& ir) {
