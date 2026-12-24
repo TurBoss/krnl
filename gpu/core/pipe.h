@@ -278,6 +278,7 @@ struct Raster {
     uint32_t clip_mask = 0; // enabled clip distances
     uint32_t coord_row = abi::kPipeNone; // target row FragCoord.y counts from, kPipeNone: the edge
     uint16_t line_factor = 1, line_pattern = 0xffff; // kPipeSetStipple
+    uint32_t subpixel_bits = 0; // software pipe: polygon vertices on a card's grid of 2^-bits pixel (1 - 7), 0: 1/256
     uint32_t poly_stipple[32] = {};
 };
 

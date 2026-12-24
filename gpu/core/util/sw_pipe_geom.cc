@@ -780,6 +780,10 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
     int32_t* X = snap.data();
     int32_t* Y = X + n;
     for (uint32_t i = 0; i < n; ++i) X[i] = gr::snap(pv[i]->win[0]), Y[i] = gr::snap(pv[i]->win[1]);
+    if (const uint32_t bits = st->rs.subpixel_bits; bits && bits < kSubBits) { // to the nearest point of the card's grid
+        const int32_t sh = kSubBits - static_cast<int32_t>(bits), half = 1 << (sh - 1);
+        for (uint32_t i = 0; i < 2 * n; ++i) X[i] = ((X[i] + half) >> sh) * (1 << sh);
+    }
     uint32_t bi;
     const int64_t area = gr::fan_area(X, Y, n, bi);
     if (!area) return;

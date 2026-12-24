@@ -254,7 +254,8 @@ inline void pass_state(P::State& s, const fb::tnl::Batch& b) {
     const uint32_t front_ccw = s.rs.flags & abi::kPipeRsFrontCcw;
     s.ff = nullptr, s.edge = {}, s.ib = {};
     s.vp = {-kView, -kView, 2 * kView, 2 * kView, 0.0f, 1.0f};
-    s.rs = {}, s.rs.flags = abi::kPipeRsClipHalfZ | front_ccw;
+    const uint32_t bits = s.rs.subpixel_bits;
+    s.rs = {}, s.rs.flags = abi::kPipeRsClipHalfZ | front_ccw, s.rs.subpixel_bits = bits;
     if (!b.fill) s.ds.back = s.ds.front; // points and lines have no back
     s.vb[0] = {{}, kVertexFloats * 4, 0};
     s.nattrib = 0;
