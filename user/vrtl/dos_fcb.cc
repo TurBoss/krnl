@@ -1,0 +1,219 @@
+// vrtl: DOS: files by control blocks, the functions of DOS 1
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "dos.h"
+#include "dos_data.h"
+
+#include "libc/fcntl.h"
+#include "libc/stdio.h"
+#include "libc/string.h"
+#include "libc/sys/stat.h"
+#include "libc/unistd.h"
+
+namespace vrtl {
+
+namespace {
+
+constexpr uint8_t kHidden = 2, kSystemFile = 4, kDirectory = 0x10;
+constexpr uint8_t kDone = 0, kFailed = 0xFF, kNothing = 1, kNoRoom = 2, kPart = 3; // in AL
+constexpr uint32_t kBlockRecords = 128, kNewName = 0x11, kExtendedHead = 7;
+
+struct [[gnu::packed]] Fcb {
+    uint8_t drive;
+    char name[kName + kExtension];
+    uint16_t block, record_size;
+    uint32_t size;
+    uint16_t date, time;
+    uint8_t file; // 1 + its index while it is open
+    uint16_t next, directory; // of a search
+    uint8_t reserved[3];
+    uint8_t record;
+    uint32_t random; // its highest byte is not there with records of 64 bytes and more
+};
+static_assert(sizeof(Fcb) == 37);
+
+std::string name_of(const char (&padded)[kName + kExtension]) {
+    std::string s;
+    for (size_t i = 0; i < kName && padded[i] != ' '; ++i) s += padded[i];
+    for (size_t i = kName; i < sizeof(padded) && padded[i] != ' '; ++i) s += i == kName ? "." : "", s += padded[i];
+    return s;
+}
+
+bool matches(const char (&pattern)[kName + kExtension], const char* name) {
+    char padded[kName + kExtension];
+    pad(name, padded);
+    for (size_t i = 0; i < sizeof(padded); ++i)
+        if (pattern[i] != '?' && upper(pattern[i]) != padded[i]) return false;
+    return true;
+}
+
+uint32_t random_of(const Fcb& f) { return f.record_size < 64u ? f.random : f.random & 0xFFFFFFu; }
+void set_random(Fcb& f, uint32_t v) { f.random = f.record_size < 64u ? v : (f.random & 0xFF000000u) | (v & 0xFFFFFFu); }
+
+} // namespace
+
+void Dos::fcb() {
+    uint32_t at = linear(_g->ds.selector, _g->rdx);
+    const bool extended = _vm.get<uint8_t>(at) == 0xFF;
+    const uint8_t attribute = extended ? _vm.get<uint8_t>(at + 6u) : 0;
+    if (extended) at += kExtendedHead;
+    Fcb f = _vm.get<Fcb>(at);
+    const auto answer = [this](uint8_t al) { set_low(_g->rax, al); };
+    uint32_t done = 0;
+    switch (ah()) {
+    case 0x0F:
+    case 0x16: {
+        size_t index = 0;
+        const std::string name = name_of(f.name);
+        uint16_t error = open_index(name, 2, ah() == 0x16 ? O_CREAT | O_TRUNC : 0, index);
+        if (error == kDenied && ah() == 0x0F) error = open_index(name, 0, 0, index);
+        if (error || _files[index].kind != File::kHost) {
+            if (!error) close_index(static_cast<uint8_t>(index));
+            return answer(kFailed);
+        }
+        struct stat st{};
+        (void)fstat(_files[index].fd, &st);
+        f.drive = 3, f.block = 0, f.record_size = 128, f.size = static_cast<uint32_t>(st.st_size), f.file = static_cast<uint8_t>(index + 1u);
+        dos_time(st.st_mtime, f.time, f.date);
+        _vm.put(at, f);
+        return answer(kDone);
+    }
+    case 0x10:
+        if (!f.file || f.file > _files.size() || _files[f.file - 1u].kind != File::kHost) return answer(kFailed);
+        close_index(static_cast<uint8_t>(f.file - 1u));
+        f.file = 0;
+        _vm.put(at, f);
+        return answer(kDone);
+    case 0x11:
+    case 0x12: return answer(fcb_search(at, extended, attribute, ah() == 0x11));
+    case 0x13:
+    case 0x17: return answer(fcb_each(at, ah() == 0x17));
+    case 0x14:
+    case 0x15: return answer(fcb_transfer(at, 1, false, ah() == 0x15, done));
+    case 0x21:
+    case 0x22: return answer(fcb_transfer(at, 1, true, ah() == 0x22, done));
+    case 0x27:
+    case 0x28: {
+        const uint8_t status = fcb_transfer(at, static_cast<uint16_t>(_g->rcx), true, ah() == 0x28, done);
+        set16(_g->rcx, done);
+        return answer(status);
+    }
+    case 0x23: {
+        std::string path;
+        struct stat st{};
+        if (host_path(name_of(f.name), path) != kOk || stat(path.c_str(), &st) != 0 || !f.record_size) return answer(kFailed);
+        set_random(f, static_cast<uint32_t>((static_cast<uint64_t>(st.st_size) + f.record_size - 1u) / f.record_size));
+        _vm.put(at, f);
+        return answer(kDone);
+    }
+    default: // 24h
+        set_random(f, f.block * kBlockRecords + f.record);
+        return void(_vm.put(at, f));
+    }
+}
+
+// Records at the place of the block: the current one, or with `random` the one of that field, which block reads and writes
+// (27h and 28h, any number of records) move on.
+uint8_t Dos::fcb_transfer(uint32_t at, uint32_t records, bool random, bool write, uint32_t& done) {
+    Fcb f = _vm.get<Fcb>(at);
+    const bool block = ah() == 0x27 || ah() == 0x28;
+    if (!f.file || f.file > _files.size() || _files[f.file - 1u].kind != File::kHost || !f.record_size) return kNothing;
+    const int fd = _files[f.file - 1u].fd;
+    uint32_t record = random ? random_of(f) : f.block * kBlockRecords + f.record;
+    const uint64_t position = uint64_t{record} * f.record_size, bytes = uint64_t{records} * f.record_size;
+    uint8_t* const data = _vm.at(linear(_dta[0], _dta[1]), bytes);
+    uint8_t status = kDone;
+    if (!data || uint32_t{_dta[1]} + bytes > 0x10000u) return kNoRoom;
+    if (write && !records) { // sets the size of the file
+        if (ftruncate(fd, static_cast<off_t>(position)) != 0) return kNothing;
+        f.size = static_cast<uint32_t>(position);
+    } else if (write) {
+        const ssize_t n = pwrite(fd, data, bytes, static_cast<off_t>(position));
+        done = n > 0 ? static_cast<uint32_t>(n) / f.record_size : 0;
+        if (done < records) status = kNothing; // the disk is full
+        if (position + uint64_t{done} * f.record_size > f.size) f.size = static_cast<uint32_t>(position + uint64_t{done} * f.record_size);
+    } else {
+        const ssize_t n = pread(fd, data, bytes, static_cast<off_t>(position));
+        const uint64_t got = n > 0 ? static_cast<uint64_t>(n) : 0;
+        done = static_cast<uint32_t>((got + f.record_size - 1u) / f.record_size);
+        if (got < bytes) {
+            memset(data + got, 0, uint64_t{done} * f.record_size - got); // the rest of a record
+            status = got % f.record_size ? kPart : kNothing;
+        }
+    }
+    if (!random || block) record += done;
+    f.block = static_cast<uint16_t>(record / kBlockRecords), f.record = static_cast<uint8_t>(record % kBlockRecords);
+    if (block) set_random(f, record);
+    _vm.put(at, f);
+    return status;
+}
+
+// 11h and 12h: the next entry of the current directory that the block's name with '?' has, as a directory entry behind a
+// drive in the transfer area
+uint8_t Dos::fcb_search(uint32_t at, bool extended, uint8_t attribute, bool first) {
+    struct [[gnu::packed]] Found {
+        uint8_t drive;
+        char name[kName + kExtension];
+        uint8_t attribute, reserved[10];
+        uint16_t time, date, cluster;
+        uint32_t size;
+    };
+    static_assert(sizeof(Found) == 33);
+    Fcb f = _vm.get<Fcb>(at);
+    if (first) f.next = 0;
+    if (first ? !start_search(_directory, f.directory) : !resume_search(f.directory)) return kFailed;
+    for (; f.next < _listing.size(); ++f.next) {
+        const Entry& e = _listing[f.next];
+        if ((e.attribute & (kHidden | kSystemFile | kDirectory) & ~attribute) || e.name[0] == '.' || !matches(f.name, e.name)) continue;
+        ++f.next;
+        _vm.put(at, f);
+        Found found{};
+        found.drive = 3, found.attribute = e.attribute, found.time = e.time, found.date = e.date, found.size = e.size;
+        pad(e.name, found.name);
+        uint32_t to = linear(_dta[0], _dta[1]);
+        if (extended) {
+            const uint8_t head[kExtendedHead] = {0xFF, 0, 0, 0, 0, 0, attribute};
+            _vm.put(to, head);
+            to += kExtendedHead;
+        }
+        _vm.put(to, found);
+        return kDone;
+    }
+    _vm.put(at, f);
+    return kFailed;
+}
+
+// 13h and 17h: deletes or renames the files of the current directory that the name has. The new name is in the block from
+// 11h on, and has the characters of the old one where it has '?'.
+uint8_t Dos::fcb_each(uint32_t at, bool rename_them) {
+    const Fcb f = _vm.get<Fcb>(at);
+    struct Name {
+        char padded[kName + kExtension];
+    };
+    const Name pattern = _vm.get<Name>(at + kNewName);
+    std::string directory;
+    _listed = ~size_t{0};
+    if (host_path(_directory, directory) != kOk || !list(_directory)) return kFailed;
+    bool any = false;
+    for (const Entry& e : _listing) {
+        if ((e.attribute & kDirectory) || !matches(f.name, e.name)) continue;
+        const std::string from = directory + '/' + e.host;
+        if (!rename_them) {
+            any |= unlink(from.c_str()) == 0;
+            continue;
+        }
+        Name to{};
+        pad(e.name, to.padded);
+        for (size_t i = 0; i < sizeof(to.padded); ++i)
+            if (pattern.padded[i] != '?') to.padded[i] = upper(pattern.padded[i]);
+        std::string name = name_of(to.padded), path;
+        for (char& c : name) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+        if (name.empty() || host_path(name, path) == kOk) return kFailed; // there is such a file
+        if (rename(from.c_str(), (directory + '/' + name).c_str()) != 0) return kFailed;
+        any = true;
+    }
+    return any ? kDone : kFailed;
+}
+
+} // namespace vrtl

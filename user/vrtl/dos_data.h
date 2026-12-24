@@ -9,6 +9,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <string>
+
 namespace vrtl {
 
 // Segments. Programs begin at 64 KiB, as those packed by EXEPACK do not run below.
@@ -34,5 +36,10 @@ constexpr size_t kName = 8, kExtension = 3; // of a file
 uint8_t capital(uint8_t c); // of code page 437
 inline char upper(char c) { return c >= 'a' && c <= 'z' ? static_cast<char>(c - 32) : c; }
 void dos_time(time_t when, uint16_t& time, uint16_t& date);
+bool is_dos_name(const char* s); // whether a host's name is one DOS can have
+// The name DOS has for a file of the host: its own in capitals, or two of its characters, a hash and ~1
+std::string dos_alias(const char* name);
+// To the 11 characters of a directory entry; '*' becomes '?' up to the end of its part.
+void pad(const std::string& s, char (&out)[kName + kExtension]);
 
 } // namespace vrtl

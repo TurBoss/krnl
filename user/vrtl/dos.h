@@ -138,10 +138,19 @@ private:
         uint16_t psp, dta[2];
     };
     struct Entry {
-        char name[13];
+        char name[13]; // for DOS
         uint8_t attribute;
         uint16_t time, date;
         uint32_t size;
+        std::string host; // its name there
+        int64_t modified;
+    };
+    struct LongSearch { // of the functions for long names
+        bool used = false;
+        std::vector<Entry> entries;
+        size_t next = 0;
+        std::string pattern;
+        uint8_t allowed = 0, required = 0;
     };
 
     void dos(uint32_t vector) override;
@@ -184,6 +193,15 @@ private:
     void write_file();
     void extended_open();
     uint16_t find(bool first);
+    bool start_search(const std::string& directory, uint16_t& slot); // lists it, and remembers it for the next rounds
+    bool resume_search(uint16_t slot);
+    uint16_t open_index(const std::string& name, uint8_t mode, int flags, size_t& index);
+    void fcb(); // the functions with file control blocks
+    uint8_t fcb_transfer(uint32_t at, uint32_t records, bool random, bool write, uint32_t& done);
+    uint8_t fcb_search(uint32_t at, bool extended, uint8_t attribute, bool first);
+    uint8_t fcb_each(uint32_t at, bool rename);
+    void long_names(); // INT 21h, AH=71h
+    uint16_t long_find(bool first);
     bool list(const std::string& directory);
     void device_control();
     void file_time();
@@ -197,6 +215,8 @@ private:
     std::vector<Frame> _frames;
     std::vector<std::string> _searched; // directories, whose number a search keeps in the program's memory
     std::vector<Entry> _listing;        // of the last one
+    std::vector<LongSearch> _long_searches;
+    bool _long = false; // names are taken as they are, not cut to what DOS has
     size_t _listed = ~size_t{0}, _searched_next = 0;
     std::string _directory = "\\";
     std::string _line, _input; // being typed; typed and not yet read

@@ -150,6 +150,7 @@ void Dos::int21() {
     }
     case 0x26: return make_psp(dx, _psp, _vm.get<uint16_t>(linear(_psp, kPspTop)));
     case 0x29: return parse_name();
+    case 0x0F: case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17: case 0x21: case 0x22: case 0x23: case 0x24: case 0x27: case 0x28: return fcb();
     case 0x2A:
     case 0x2C: {
         timespec now{};
@@ -371,7 +372,7 @@ void Dos::int21() {
         _vm.put(ds_dx, kInfo);
         return set_flag(kEflagsCf, false);
     }
-    case 0x71: return fail(0x7100); // no long file names
+    case 0x71: return long_names();
     case 0x67: { // a larger table of handles
         uint32_t at = 0;
         const uint16_t n = jft(_psp, at);

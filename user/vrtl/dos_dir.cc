@@ -6,6 +6,7 @@
 #include "dos_data.h"
 
 #include "libc/dirent.h"
+#include "libc/stdio.h"
 #include "libc/string.h"
 #include "libc/strings.h"
 #include "libc/sys/stat.h"
@@ -18,7 +19,8 @@ namespace {
 
 constexpr uint8_t kReadOnly = 1, kHidden = 2, kSystemFile = 4, kLabel = 8, kDirectory = 0x10, kArchive = 0x20;
 
-// Whether a host's name is one DOS can have
+} // namespace
+
 bool is_dos_name(const char* s) {
     const char* dot = strchr(s, '.');
     const size_t base = dot ? static_cast<size_t>(dot - s) : strlen(s), extension = dot ? strlen(dot + 1) : 0;
@@ -28,7 +30,6 @@ bool is_dos_name(const char* s) {
     return true;
 }
 
-// To the 11 characters of a directory entry; '*' becomes '?' up to the end of its part.
 void pad(const std::string& s, char (&out)[kName + kExtension]) {
     memset(out, ' ', sizeof(out));
     size_t at = 0, end = kName;
@@ -39,7 +40,28 @@ void pad(const std::string& s, char (&out)[kName + kExtension]) {
     }
 }
 
-} // namespace
+std::string dos_alias(const char* name) {
+    std::string out;
+    if (is_dos_name(name)) {
+        for (; *name; ++name) out += upper(*name);
+        return out;
+    }
+    const auto valid = [](char c) { return static_cast<uint8_t>(c) > ' ' && static_cast<uint8_t>(c) < 0x80 && !strchr(".\"*+,/:;<=>?[\\]|", c); };
+    const char* dot = strrchr(name, '.');
+    if (dot == name) dot = nullptr;
+    uint32_t hash = 0;
+    for (const char* p = name; *p; ++p) {
+        if (out.size() < 2 && (!dot || p < dot) && valid(*p)) out += upper(*p);
+        hash = hash * 31u + static_cast<uint8_t>(*p);
+    }
+    char digits[8];
+    snprintf(digits, sizeof(digits), "%04X~1", static_cast<unsigned>((hash ^ hash >> 16) & 0xFFFFu));
+    out += digits;
+    size_t extension = 0;
+    for (const char* p = dot ? dot + 1 : ""; *p && extension < kExtension; ++p)
+        if (valid(*p)) out += extension++ ? "" : ".", out += upper(*p);
+    return out;
+}
 
 // INT 21h, AH=29h: a file name at DS:SI into the control block at ES:DI
 void Dos::parse_name() {
@@ -86,11 +108,13 @@ bool Dos::list(const std::string& directory) {
     if (!d) return false;
     while (const dirent* e = readdir(d)) {
         const bool dots = !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..");
-        if (dots ? directory == "\\" : !is_dos_name(e->d_name)) continue;
+        if (dots && directory == "\\") continue;
         struct stat st{};
         if (lstat((path + '/' + e->d_name).c_str(), &st) != 0 || S_ISLNK(st.st_mode)) continue;
         Entry x{};
-        for (size_t i = 0; e->d_name[i]; ++i) x.name[i] = upper(e->d_name[i]);
+        const std::string alias = dots ? e->d_name : dos_alias(e->d_name);
+        memcpy(x.name, alias.c_str(), alias.size() < sizeof(x.name) ? alias.size() : sizeof(x.name) - 1u);
+        x.host = e->d_name, x.modified = st.st_mtime;
         x.attribute = static_cast<uint8_t>((S_ISDIR(st.st_mode) ? kDirectory : kArchive) | (st.st_mode & 0200u ? 0 : kReadOnly));
         dos_time(st.st_mtime, x.time, x.date);
         x.size = S_ISDIR(st.st_mode) ? 0 : st.st_size > 0xFFFFFFFFll ? 0xFFFFFFFFu : static_cast<uint32_t>(st.st_size);
@@ -98,6 +122,31 @@ bool Dos::list(const std::string& directory) {
     }
     closedir(d);
     return true;
+}
+
+bool Dos::start_search(const std::string& directory, uint16_t& slot) {
+    _listed = ~size_t{0};
+    if (!list(directory)) return false;
+    size_t i = 0;
+    while (i < _searched.size() && _searched[i] != directory) ++i;
+    if (i == _searched.size()) {
+        constexpr size_t kMaxSearched = 256;
+        if (_searched.size() < kMaxSearched) {
+            _searched.push_back(directory);
+        } else {
+            i = _searched_next++ % kMaxSearched;
+            _searched[i] = directory;
+        }
+    }
+    slot = static_cast<uint16_t>(i), _listed = i;
+    return true;
+}
+
+bool Dos::resume_search(uint16_t slot) {
+    if (slot >= _searched.size()) return false;
+    if (_listed == slot) return true;
+    _listed = slot;
+    return list(_searched[slot]);
 }
 
 // The state of a search is in the first 21 bytes of the program's transfer area.
@@ -126,29 +175,10 @@ uint16_t Dos::find(bool first) {
         s.drive = 3;
         s.attribute = static_cast<uint8_t>(_g->rcx);
         pad(pattern, s.pattern);
-        if (!list(directory)) {
-            _listed = ~size_t{0};
-            return kNoPath;
-        }
-        size_t i = 0;
-        while (i < _searched.size() && _searched[i] != directory) ++i;
-        if (i == _searched.size()) {
-            constexpr size_t kMaxSearched = 256;
-            if (_searched.size() < kMaxSearched) {
-                _searched.push_back(directory);
-            } else {
-                i = _searched_next++ % kMaxSearched;
-                _searched[i] = directory;
-            }
-        }
-        s.directory = static_cast<uint16_t>(i);
-        _listed = i;
+        if (!start_search(directory, s.directory)) return kNoPath;
         if (s.attribute == kLabel) return kNoMoreFiles; // the drive has none
-    } else if (s.directory >= _searched.size()) {
+    } else if (!resume_search(s.directory)) {
         return kNoMoreFiles;
-    } else if (_listed != s.directory) {
-        _listed = s.directory;
-        if (!list(_searched[_listed])) return kNoMoreFiles;
     }
     for (; s.next < _listing.size(); ++s.next) {
         const Entry& e = _listing[s.next];

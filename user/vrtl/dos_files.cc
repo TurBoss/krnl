@@ -77,6 +77,10 @@ bool Dos::canonical(const std::string& name, std::string& out) const {
             path.resize(path.rfind('\\'));
             continue;
         }
+        if (_long) {
+            path += '\\', path += part;
+            continue;
+        }
         // DOS cuts what is too long.
         const size_t dot = part.find('.');
         std::string cut = part.substr(0, dot).substr(0, kName);
@@ -120,8 +124,9 @@ uint16_t Dos::host_path(const std::string& name, std::string& out, bool create) 
         DIR* d = opendir(out.c_str());
         if (!d) return kNoPath;
         std::string found;
+        const bool alias = part.find('~') != std::string::npos; // of a name DOS cannot have
         while (const dirent* e = readdir(d))
-            if (!strcasecmp(e->d_name, part.c_str())) {
+            if (!strcasecmp(e->d_name, part.c_str()) || (alias && !strcasecmp(dos_alias(e->d_name).c_str(), part.c_str()))) {
                 found = e->d_name;
                 break;
             }
@@ -136,7 +141,7 @@ uint16_t Dos::host_path(const std::string& name, std::string& out, bool create) 
         }
         if (!last || !create) return last ? kNoFile : kNoPath;
         out += '/';
-        out += lower;
+        out += _long ? part : lower;
     }
     return kOk;
 }
@@ -182,7 +187,7 @@ uint16_t Dos::close_handle(uint16_t handle) {
     return kOk;
 }
 
-uint16_t Dos::open_file(const std::string& name, uint8_t mode, int flags, uint16_t& handle) {
+uint16_t Dos::open_index(const std::string& name, uint8_t mode, int flags, size_t& index) {
     File f{File::kHost, -1, 1, {}};
     if (const Device d = device(name, _ems.installed())) {
         f.kind = d == kCon ? File::kConsole : File::kNull;
@@ -241,16 +246,21 @@ uint16_t Dos::open_file(const std::string& name, uint8_t mode, int flags, uint16
             return kDenied;
         }
     }
-    size_t index = 0;
-    while (index < _files.size() && _files[index].kind != File::kFree) ++index;
-    const uint16_t error = index < 0xFF ? new_handle(static_cast<uint8_t>(index), handle) : kNoHandles;
-    if (error) {
+    for (index = 0; index < _files.size() && _files[index].kind != File::kFree;) ++index;
+    if (index >= 0xFF) {
         if (f.fd >= 0) close(f.fd);
-        return error;
+        return kNoHandles;
     }
     if (index == _files.size()) _files.push_back(f);
     else _files[index] = f;
     return kOk;
+}
+
+uint16_t Dos::open_file(const std::string& name, uint8_t mode, int flags, uint16_t& handle) {
+    size_t index = 0;
+    uint16_t error = open_index(name, mode, flags, index);
+    if (!error && (error = new_handle(static_cast<uint8_t>(index), handle)) != kOk) close_index(static_cast<uint8_t>(index));
+    return error;
 }
 
 void Dos::extended_open() {

@@ -121,7 +121,10 @@ on every backend. A service that has to wait goes back into its stub to `HLT`, s
 (IRQ 0, 18.2 Hz) and the keyboard (IRQ 1) are those of the machine, and programs may take over their vectors.
 
 - **Files**: drive C is the current directory of the host, and `..` does not lead out of it (symbolic links do). Names are
-  found in any case; new ones get small letters. Searches show only the names that DOS can have (8.3).
+  found in any case; new ones get small letters. A name that DOS cannot have (8.3) shows as two of its characters, a
+  hash and `~1`, and opens by that. The functions for long file names of Windows 95 (`dos_long.cc`, INT 21h AH=71h) have
+  the names as they are; those for the times of a file and for deleting by a pattern are missing. The file control blocks
+  of DOS 1 work on the current directory (`dos_fcb.cc`).
 - **Memory**: the chain of memory blocks in the lower 640 KiB. `-m` sets the size of the whole memory.
 - **Extended memory** (`xms.cc`): XMS 3.0 has all memory above the high memory area, so INT 15h reports none. Blocks are
   guest memory at the address that locking tells, from one allocator (`high_memory.cc`) that the DPMI host uses, too.
@@ -191,7 +194,7 @@ DOOM (DOS/4GW) runs with SVM, where DOS/4GW switches to protected mode by itself
 
 The files of `DOS/` (`DOS_DIR=`) at the top of the source tree, which git does not have, come into `/dos` of the test image.
 
-There are no file control blocks (functions 0Fh to 24h), long names or access to disks by INT 13h. A function that is missing is reported.
+There is no access to disks by INT 13h. A function that is missing is reported.
 
 ## Screen of kernels
 
