@@ -39,7 +39,10 @@ constexpr uint32_t kGenScissorOff = 0x17100u;
 constexpr uint64_t kGenScissorVa = kGeneralVa + kGenScissorOff;
 constexpr uint32_t kGenDbiasOff = 0x17140u;
 constexpr uint64_t kGenDbiasVa = kGeneralVa + kGenDbiasOff;
-constexpr uint32_t kGenTexStateOff = 0x17200u; // 32-byte shared image/sampler block (8 units = 256B)
+// Shared registers of the fragment shader: 32-byte sampler/image block per unit, then the units' TexMeta
+constexpr uint32_t kGenTexStateOff = 0x17500u;
+constexpr uint32_t kGenTexStateBytes = 4u * (usc::kTexStateDwords + usc::kTexMetaDwords) * usc::kMaxTextureUnits;
+static_assert(kGenTexStateOff + kGenTexStateBytes <= kGenPppOff + 0x1000u);
 constexpr uint64_t kGenTexStateVa = kGeneralVa + kGenTexStateOff;
 constexpr uint32_t kGenOcqueryOff = 0x17400u;  // 64 x uint32 hardware occlusion query counters
 constexpr uint64_t kGenOcqueryVa = kGeneralVa + kGenOcqueryOff;
@@ -757,10 +760,9 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
     store_pds_prog(pds.cpu, 0x0a0u, pds::pixel_kick(0x19000u, frag.temps));
     store_pds_prog(pds.cpu, 0x0d0u, pds::coeff_program(input_count(frag), frag.perspective));
     // Texture-state PDS data block and static UniTex fetch code.
-    uint32_t tex_units = 1u;
-    for (uint32_t u = 0; u < usc::kMaxTextureUnits; ++u)
-        if (tgt.tex[u].enabled) tex_units = u + 1u;
-    store_pds_prog(pds.cpu, kPdsTexDataOff, pds::texture_state_data(kGenTexStateVa, tex_units), false);
+    SharedState shared;
+    build_shared_state(frag, tgt.tex, target_tex_image_word0(tgt), target_tex_image_word1(tgt), shared);
+    store_pds_prog(pds.cpu, kPdsTexDataOff, pds::shared_state_data(kGenTexStateVa, shared.dwords), false);
     store_pds_prog(pds.cpu, kPdsUniTexOff, pds::texture_unitex_code(), true);
     {
         const uint32_t nin = input_count(frag);
@@ -824,19 +826,7 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
     wr32(gen.cpu, kGenDbiasOff + 4u, db.factor);
     wr32(gen.cpu, kGenDbiasOff + 8u, db.clamp);
 
-    // Shared image/sampler state block in General heap, 32 bytes per sampler
-    // unit: upload only up to the highest used unit (descriptor trimming).
-    const uint64_t target_img0 = target_tex_image_word0(tgt);
-    const uint64_t target_img1 = target_tex_image_word1(tgt);
-    const uint32_t upload_units = frag.uses_texture ? tex_units : 1u;
-    for (uint32_t u = 0; u < upload_units; ++u) {
-        const TextureState& tx = tgt.tex[u];
-        const uint32_t off = kGenTexStateOff + u * 0x20u;
-        wr64(gen.cpu, off + 0x00u, tx.enabled ? tx.sampler_word0 : 0u);
-        wr64(gen.cpu, off + 0x08u, tx.enabled ? tx.sampler_word1 : 0u);
-        wr64(gen.cpu, off + 0x10u, tx.enabled ? tx.image_word0 : target_img0);
-        wr64(gen.cpu, off + 0x18u, tx.enabled ? tx.image_word1 : target_img1);
-    }
+    for (uint32_t i = 0; i < shared.dwords; ++i) wr32(gen.cpu, kGenTexStateOff + 4u * i, shared.data[i]);
 
     const uint32_t clip_x = tgt.clip_w ? tgt.clip_x : 0u;
     const uint32_t clip_y = tgt.clip_h ? tgt.clip_y : 0u;
@@ -868,7 +858,7 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
              ((usc_vary_field & 0x3fu) << 4u) |
              ((frag_textured ? 1u : 0u) << kPppSizeInfoTextureStateShift) | 1u);
     wr32(gen.cpu, kGenPppOff + kPppPdsSizeInfo2Off,
-         (frag_textured ? 8u * tex_units : 0u) << kPppSizeInfo2UscSharedShift);
+         (frag_textured ? shared.dwords : 0u) << kPppSizeInfo2UscSharedShift);
     wr32(gen.cpu, kGenPppOff + kPppRegionClip0Off, region_clip0(clip_x, clip_w));
     wr32(gen.cpu, kGenPppOff + kPppRegionClip1Off, region_clip1(clip_y, clip_h));
     wr32(gen.cpu, kGenPppOff + kPppOutputSelOff, out_count << 24u); // OUTPUT_SEL vtxsize
@@ -920,7 +910,7 @@ bool flush_draw_resources(const RogueDevice& d, const Dma& gen, const Dma& vb, c
            flush_range(gen.cpu + 0x2000u, 8u) &&
            flush_range(gen.cpu + kGenVdmOff, 0x40u) &&
            flush_range(gen.cpu + kGenPppOff, kPppBytes) &&
-           flush_range(gen.cpu + kGenTexStateOff, 32u * usc::kMaxTextureUnits) &&
+           flush_range(gen.cpu + kGenTexStateOff, kGenTexStateBytes) &&
            flush_range(gen.cpu + kGenScissorOff, 8u) &&
            flush_range(gen.cpu + kGenDbiasOff, 16u) &&
            flush_range(gen.cpu + kGenOcqueryOff, kMaxOcQuerySlots * 4u) &&

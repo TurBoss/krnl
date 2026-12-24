@@ -70,8 +70,20 @@ void test_layers() {
     CHECK_EQ(ts.image_word1, R::tex_image_word1_layered(gbase + 3 * 4096, 1, 2, 1, true, true));
     CHECK_EQ(ts.image_word0 & 7u, R::kTexType2D);
     CHECK_EQ(ts.image_word0 >> 34 & 0x3fffu, 15u); // level 0 width
-    // The array itself: no layer indexing in the TPU
+    // The array itself: typed 2D state of the first layer, the shader adds the layer offset from the meta words
     tb.tex = t;
+    tb.tex.first_layer = 1, tb.tex.layers = 3;
+    CHECK(make_texture_state(tb, ts, why));
+    CHECK_EQ(ts.image_word0 & 7u, R::kTexType2D);
+    CHECK_EQ(ts.image_word1, R::tex_image_word1_layered(gbase + 4096, 3, 3, 0, true, true));
+    CHECK_EQ(ts.meta[R::usc::kMetaLayerMax], 0x40000000u); // 2.0f
+    CHECK_EQ(ts.meta[R::usc::kMetaLayerStride], 4096u);
+    CHECK_EQ(ts.meta[R::usc::kMetaBaseLo], static_cast<uint32_t>(gbase + 4096));
+    CHECK_EQ(ts.meta[R::usc::kMetaBaseHi], static_cast<uint32_t>((gbase + 4096) >> 32));
+    CHECK_EQ(ts.meta[R::usc::kMetaLayers], 0x40400000u); // 3.0f
+    tb.tex.layers = 4; // past the storage
+    CHECK(!make_texture_state(tb, ts, why));
+    tb.tex.target = abi::PipeTexTarget::k2D, tb.tex.layers = 2; // a 2D view has one layer
     CHECK(!make_texture_state(tb, ts, why));
 
     // Cube views of a 12 layer array, 20x12: power of two levels 32x16 and 16x8, the chain to 1x1 (2732 bytes)
@@ -101,11 +113,62 @@ void test_layers() {
     CHECK_EQ(ts.image_word0 >> 34 & 0x3fffu, 15u); // the level's width
     tb.tex.base_level = 0, tb.tex.max_level = 1000; // a layer of the linear layout has no chain of levels
     CHECK(!make_texture_state(tb, ts, why));
+    // Mipmapped 1D textures and their arrays are twiddled, levels a power of two, the chain held down to 1
+    l.target = abi::PipeTexTarget::k1D, l.width = 20, l.depth = 1, l.levels = 3;
+    CHECK_EQ(hook_tex_size(nullptr, l), (32u + 16u + 8u + 4u + 2u + 1u) * 4u);
+    l.target = abi::PipeTexTarget::k1DArray, l.depth = 2, l.levels = 1;
+    CHECK_EQ(hook_tex_size(nullptr, l), 0u); // a single level is the same linear and twiddled
+    l.width = 32, l.depth = 4, l.levels = 2, l.target = abi::PipeTexTarget::k1D;
     // Typed cube state reads twiddled texels
     tb.tex = l;
     tb.tex.target = abi::PipeTexTarget::kCube, tb.tex.width = tb.tex.height = 8, tb.tex.depth = 6, tb.tex.levels = 1;
     tb.tex.layers = 6;
     CHECK(!make_texture_state(tb, ts, why));
+
+    // 3D: 4x4x4 cubes in Morton order, slices of 4x4 twiddled squares in them (Mesa pco/usclib/tex.cl:153-212)
+    P::Texture v;
+    v.fmt = abi::PipeFmt::kR8G8B8A8Unorm, v.target = abi::PipeTexTarget::k3D;
+    v.width = v.height = v.depth = 8, v.levels = 2;
+    CHECK_EQ(hook_tex_size(nullptr, v), (512u + 3u * 64u) * 4u); // levels 4, 2 and 1 take a 4x4x4 cube each
+    v.mem = {base, (512u + 3u * 64u) * 4u}, v.driver_layout = true;
+    std::memset(mem.data(), 0, mem.size() - (base - reinterpret_cast<uintptr_t>(mem.data())));
+    CHECK(hook_tex_write(nullptr, v, 0, 1, 1, 0, 1, 1, &texel)); // (1, 0, 1): slice 1, square index 2
+    std::memcpy(&got, reinterpret_cast<const uint8_t*>(base) + (16 + 2) * 4, 4);
+    CHECK_EQ(got, texel);
+    CHECK(hook_tex_write(nullptr, v, 0, 0, 4, 0, 1, 1, &texel)); // (4, 0, 0): cube 2, after y bit 0
+    std::memcpy(&got, reinterpret_cast<const uint8_t*>(base) + 128 * 4, 4);
+    CHECK_EQ(got, texel);
+    CHECK(hook_tex_write(nullptr, v, 0, 4, 0, 0, 1, 1, &texel)); // (0, 0, 4): cube 4
+    std::memcpy(&got, reinterpret_cast<const uint8_t*>(base) + 256 * 4, 4);
+    CHECK_EQ(got, texel);
+    CHECK(hook_tex_write(nullptr, v, 1, 3, 1, 2, 1, 1, &texel)); // level 1 (1, 2, 3)
+    std::memcpy(&got, reinterpret_cast<const uint8_t*>(base) + (512 + 48 + 6) * 4, 4);
+    CHECK_EQ(got, texel);
+    // 16x16x16: cube (1, 2, 3) has the bits y0 x0 z0 y1 x1 z1 = 0, 1, 1, 1, 0, 1 = 46; slice 1, square index 3
+    v.width = v.height = v.depth = 16, v.levels = 1, v.mem.size = 16u * 16u * 16u * 4u;
+    CHECK(hook_tex_write(nullptr, v, 0, 13, 5, 9, 1, 1, &texel));
+    std::memcpy(&got, reinterpret_cast<const uint8_t*>(base) + (46 * 64 + 16 + 3) * 4, 4);
+    CHECK_EQ(got, texel);
+    // Non power of two 3D levels align each axis to 4: 5x3x2 is stored as 8x4x4
+    v.width = 5, v.height = 3, v.depth = 2, v.levels = 1;
+    CHECK_EQ(hook_tex_size(nullptr, v), 8u * 4u * 4u * 4u);
+
+    // Compressed arrays twiddle 4x4 blocks: BC1 16x16, one layer of 16 blocks, layers 4K apart
+    P::Texture c;
+    c.fmt = abi::PipeFmt::kBc1Unorm, c.target = abi::PipeTexTarget::k2DArray;
+    c.width = c.height = 16, c.depth = 2, c.levels = 1;
+    CHECK_EQ(hook_tex_size(nullptr, c), 2u * 4096u);
+
+    // A single level sampler keeps the clamped LOD positive for the minification filter, at the base level
+    tb = P::TexBinding{};
+    tb.tex.fmt = abi::PipeFmt::kR8G8B8A8Unorm, tb.tex.width = tb.tex.height = 16, tb.tex.levels = 1;
+    tb.tex.mem = {base, 16 * 16 * 4};
+    tb.samp.min = abi::PipeFilter::kLinear;
+    CHECK(make_texture_state(tb, ts, why));
+    CHECK_EQ(ts.sampler_word0 >> 23 & 0x3ffu, 16u); // 0.25 in 4.6
+    tb.samp.max_lod = 0.0f;
+    CHECK(make_texture_state(tb, ts, why));
+    CHECK_EQ(ts.sampler_word0 >> 23 & 0x3ffu, 0u);
 
     // Rendered at a level or layer of a linear texture, whose surface starts there; twiddled layers are no targets
     P::Surface s;

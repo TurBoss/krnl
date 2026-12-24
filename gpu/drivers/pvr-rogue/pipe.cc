@@ -90,76 +90,95 @@ uint32_t tex_dadjust(float bias) {
     return static_cast<uint32_t>(adj < 0 ? 0 : adj > 8191 ? 8191 : adj);
 }
 
-// Twiddled (Morton Z-order) driver layout of 3D, cube and 2D array textures; t describes the storage (depth: its
-// layers), whatever view target it carries.
+// Twiddled (Morton Z-order) driver layout of 3D, cube and array textures, compressed ones in 4x4 blocks, and of 1D
+// textures with mipmaps, whose chain the linear layout cannot express; t describes the storage (depth: its layers)
 bool tex_uses_twiddled_layout(const P::Texture& t) {
     if (t.samples != 1u || t.tiling != 0u || t.driver_zs) return false;
     const auto& fi = gpu::pipe::fmt_info(t.fmt);
-    if (fi.bytes == 0u || fi.compressed) return false;
-    return t.target == abi::PipeTexTarget::k3D ||
-           t.target == abi::PipeTexTarget::kCube ||
-           t.target == abi::PipeTexTarget::k2DArray;
+    if (fi.bytes == 0u) return false;
+    switch (t.target) {
+    case abi::PipeTexTarget::k3D:
+    case abi::PipeTexTarget::kCube:
+    case abi::PipeTexTarget::k2DArray: return true;
+    case abi::PipeTexTarget::k1D:
+    case abi::PipeTexTarget::k1DArray: return !fi.compressed && t.levels > 1u;
+    default: return false;
+    }
 }
 
-uint32_t tw_dim(uint32_t v, uint32_t l) {
-    const uint32_t p = pvr::rogue::next_pow2(v) >> l;
-    return p ? p : 1u;
+uint32_t tw_blk(const P::Texture& t) { return gpu::pipe::fmt_info(t.fmt).compressed ? 4u : 1u; }
+
+// Extent of level l in elements: the power of two level 0 in elements, minified (Mesa pvr_image.c:76-90, 146-170)
+uint32_t tw_ext(uint32_t v, uint32_t blk, uint32_t l) {
+    const uint32_t e = ((pvr::rogue::next_pow2(v) + blk - 1u) / blk) >> l;
+    return e ? e : 1u;
 }
 
-// Layers and cube faces: each holds its mip chain from power of two level 0, a full chain down to 1x1 once there are
-// mipmaps, 4 KiB aligned between layers: the layer stride the TPU derives (Mesa pvr_image_setup_mip_levels)
+struct TwLevel {
+    uint32_t w = 1, h = 1, d = 1; // elements; 3D levels aligned to 4 in each axis (pvr_image.c:146-148)
+    uint64_t bytes = 0;
+};
+
+TwLevel tw_level(const P::Texture& t, uint32_t l) {
+    const uint32_t blk = tw_blk(t);
+    TwLevel v;
+    v.w = tw_ext(t.width, blk, l), v.h = tw_ext(t.height, blk, l);
+    if (t.target == abi::PipeTexTarget::k3D) {
+        v.d = tw_ext(t.depth, 1u, l);
+        v.w = (v.w + 3u) & ~3u, v.h = (v.h + 3u) & ~3u, v.d = (v.d + 3u) & ~3u;
+    }
+    v.bytes = uint64_t{v.w} * v.h * v.d * gpu::pipe::fmt_info(t.fmt).bytes;
+    return v;
+}
+
 uint64_t tw_level_offset(const P::Texture& t, uint32_t level) {
-    const uint32_t bpp = gpu::pipe::fmt_info(t.fmt).bytes;
     uint64_t off = 0u;
-    for (uint32_t l = 0; l < level; ++l) off += uint64_t{tw_dim(t.width, l)} * tw_dim(t.height, l) * bpp;
+    for (uint32_t l = 0; l < level; ++l) off += tw_level(t, l).bytes;
     return off;
 }
 
+// Layers and cube faces each hold a mip chain, full down to 1x1 elements once there are mipmaps, 4 KiB aligned between
+// layers: the layer stride the TPU derives (pvr_image.c:172-196)
 uint64_t tw_layer_stride(const P::Texture& t) {
+    const uint32_t blk = tw_blk(t);
+    const bool is3d = t.target == abi::PipeTexTarget::k3D;
     uint32_t chain = t.levels;
     if (t.levels > 1u)
-        while (tw_dim(t.width, chain - 1u) > 1u || tw_dim(t.height, chain - 1u) > 1u) ++chain;
+        while (tw_ext(t.width, blk, chain - 1u) > 1u || tw_ext(t.height, blk, chain - 1u) > 1u ||
+               (is3d && tw_ext(t.depth, 1u, chain - 1u) > 1u))
+            ++chain;
     const uint64_t bytes = tw_level_offset(t, chain);
-    return t.depth > 1u ? (bytes + 4095u) & ~uint64_t{4095u} : bytes;
-}
-
-// 3D: levels one after another, the slices of a level together
-uint64_t tw3d_level_offset(const P::Texture& t, uint32_t level) {
-    const uint32_t bpp = gpu::pipe::fmt_info(t.fmt).bytes;
-    uint64_t off = 0u;
-    for (uint32_t l = 0; l < level; ++l) {
-        const uint32_t w = (t.width >> l) ? (t.width >> l) : 1u, h = (t.height >> l) ? (t.height >> l) : 1u;
-        off += pvr::rogue::twiddled_2d_size(w, h, bpp) * ((t.depth >> l) ? (t.depth >> l) : 1u);
-    }
-    return off;
+    return !is3d && t.depth > 1u ? (bytes + 4095u) & ~uint64_t{4095u} : bytes;
 }
 
 uint64_t twiddled_size(const P::Texture& t) {
-    if (t.target == abi::PipeTexTarget::k3D) return tw3d_level_offset(t, t.levels);
-    return tw_layer_stride(t) * t.depth;
+    return tw_layer_stride(t) * (t.target == abi::PipeTexTarget::k3D ? 1u : t.depth);
 }
 
-struct TwSlice {
-    uint64_t off = 0, size = 0; // from the start of the texture
-    uint32_t pw = 1, ph = 1;    // twiddled extent
-};
-
-// Level `level` of layer, cube face or 3D slice `layer`
-bool twiddled_slice(const P::Texture& t, uint32_t level, uint32_t layer, TwSlice& out) {
-    const uint32_t bpp = gpu::pipe::fmt_info(t.fmt).bytes;
-    if (level >= t.levels) return false;
-    if (t.target == abi::PipeTexTarget::k3D) {
-        const uint32_t w = (t.width >> level) ? (t.width >> level) : 1u, h = (t.height >> level) ? (t.height >> level) : 1u;
-        if (layer >= ((t.depth >> level) ? (t.depth >> level) : 1u)) return false;
-        out.pw = pvr::rogue::next_pow2(w), out.ph = pvr::rogue::next_pow2(h);
-        out.size = uint64_t{out.pw} * out.ph * bpp;
-        out.off = tw3d_level_offset(t, level) + out.size * layer;
-        return true;
+// Copy between packed rows (pipe_tex_write data: rows of texels or 4x4 blocks) and layer or 3D slice z of a level
+bool tw_copy(const P::Texture& t, uint32_t level, uint32_t z, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+             uint8_t* rows, bool to_tex) {
+    const uint32_t blk = tw_blk(t), bpp = gpu::pipe::fmt_info(t.fmt).bytes;
+    const bool is3d = t.target == abi::PipeTexTarget::k3D;
+    if (level >= t.levels || x % blk || y % blk) return false;
+    const TwLevel lv = tw_level(t, level);
+    const uint32_t ex = x / blk, ey = y / blk, ew = (w + blk - 1u) / blk, eh = (h + blk - 1u) / blk;
+    if (ex + ew > lv.w || ey + eh > lv.h || z >= (is3d ? lv.d : t.depth)) return false;
+    const uint64_t base = tw_level_offset(t, level) + (is3d ? 0u : tw_layer_stride(t) * z);
+    if (base + lv.bytes > t.mem.size) return false;
+    uint8_t* const mem = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(t.mem.vram)) + base;
+    for (uint32_t row = 0; row < eh; ++row)
+        for (uint32_t col = 0; col < ew; ++col) {
+            const uint32_t i = is3d ? pvr::rogue::morton_3d(ex + col, ey + row, z, lv.w, lv.h, lv.d)
+                                    : pvr::rogue::morton_2d(ex + col, ey + row, lv.w, lv.h);
+            uint8_t* const r = rows + (uint64_t{row} * ew + col) * bpp;
+            if (to_tex) __builtin_memcpy(mem + uint64_t{i} * bpp, r, bpp);
+            else __builtin_memcpy(r, mem + uint64_t{i} * bpp, bpp);
+        }
+    if (to_tex) {
+        uint64_t gva = 0u;
+        if (pvr::rogue::rt::host_to_gpu(t.mem.vram + base, lv.bytes, gva)) (void)pvr::rogue::rt::flush_gpu_range(gva, lv.bytes);
     }
-    if (layer >= t.depth) return false;
-    out.pw = tw_dim(t.width, level), out.ph = tw_dim(t.height, level);
-    out.size = uint64_t{out.pw} * out.ph * bpp;
-    out.off = tw_layer_stride(t) * layer + tw_level_offset(t, level);
     return true;
 }
 
@@ -172,28 +191,30 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
     const P::Texture& t = tb.tex;
     const P::Sampler& smp = tb.samp;
     const bool rect = t.target == abi::PipeTexTarget::kRect;
-    const bool is_1d = t.target == abi::PipeTexTarget::k1D;
+    // BXE-4-32 has no TPU array indexing: the shader adds the layer's offset to the image address (Mesa pco)
+    const bool array = t.target == abi::PipeTexTarget::k1DArray || t.target == abi::PipeTexTarget::k2DArray;
+    const bool is_1d = t.target == abi::PipeTexTarget::k1D || t.target == abi::PipeTexTarget::k1DArray;
     const bool is_3d = t.target == abi::PipeTexTarget::k3D;
     const bool is_cube = t.target == abi::PipeTexTarget::kCube;
-    const bool is_2d = t.target == abi::PipeTexTarget::k2D || rect;
+    const bool is_2d = t.target == abi::PipeTexTarget::k2D || t.target == abi::PipeTexTarget::k2DArray || rect;
     const bool twiddled = t.driver_layout;
-    // BXE-4-32 has no TPU array textures: a layer index needs the layer's address from the shader (Mesa pco)
-    if (t.target == abi::PipeTexTarget::k2DArray || t.target == abi::PipeTexTarget::k1DArray) {
-        why = "array texture layers";
-        return false;
-    }
+    const uint32_t layers = gpu::pipe::view_layers(t);
     if ((!is_2d && !is_1d && !is_3d && !is_cube) ||
         t.samples == 0u || t.samples > 4u ||
         t.levels == 0u || t.levels > 15u || t.tiling != 0u || t.driver_zs) {
         why = "texture layout or format";
         return false;
     }
-    if ((is_2d || is_1d) && gpu::pipe::view_layers(t) != 1u) {
+    if ((is_2d || is_1d) && !array && layers != 1u) {
+        why = "texture layout or format";
+        return false;
+    }
+    if (layers == 0u || t.first_layer + layers > t.depth || layers > 2048u) {
         why = "texture layout or format";
         return false;
     }
     // Typed 2D, cube and 3D image state reads the twiddled layout; linear 1D is the same as twiddled
-    if (twiddled ? (rect || is_1d || (is_3d && t.first_layer)) : (is_cube || is_3d)) {
+    if (twiddled ? (rect || (is_3d && t.first_layer)) : (is_cube || is_3d)) {
         why = "texture layout or format";
         return false;
     }
@@ -347,11 +368,12 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
     const uint32_t mip_levels = last - base + 1u;
     const uint32_t base_w = (t.width >> base) ? (t.width >> base) : 1u;
     const uint32_t base_h = (t.height >> base) ? (t.height >> base) : 1u;
-    uint64_t addr_off = 0u, bytes = 0u;
+    uint64_t addr_off = 0u, bytes = 0u, layer_stride = 0u;
     uint32_t stride_px = 0u;
     if (twiddled) {
-        // Layer 0 of level 0 of the view: the TPU steps to the level and to later layers itself
-        addr_off = is_3d ? 0u : tw_layer_stride(t) * t.first_layer;
+        // First layer of the view at level 0: the TPU steps to the level, the shader to the array layer
+        layer_stride = is_3d ? 0u : tw_layer_stride(t);
+        addr_off = layer_stride * t.first_layer;
         bytes = twiddled_size(t);
     } else {
         const uint32_t pitch = gpu::pipe::linear_pitch(t, base);
@@ -366,6 +388,7 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
             return false;
         }
         addr_off = gpu::pipe::linear_offset(t, base, t.first_layer);
+        layer_stride = gpu::pipe::linear_offset(t, base, t.first_layer + 1u) - addr_off;
         bytes = gpu::pipe::linear_offset(t, t.levels, 0u);
         if (t.levels > 1u) {
             // The hardware walks a standard tight chain; reject padded/multi-level
@@ -381,7 +404,7 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
             }
         }
     }
-    if (bpp == 0u || t.mem.vram == 0u || t.mem.size < bytes) {
+    if (bpp == 0u || t.mem.vram == 0u || t.mem.size < bytes || layer_stride > UINT32_MAX) {
         why = "texture mapping";
         return false;
     }
@@ -426,6 +449,12 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
         minlod = tex_fixed6(smp.min_lod > 0.0f ? smp.min_lod : 0.0f);
         if (minlod > maxlod) minlod = maxlod;
         mipfilter = smp.mip == abi::PipeMipFilter::kLinear ? 1u : 0u;
+    } else {
+        // The TPU picks the minification filter by the clamped LOD: keep its sign, the nearest level stays the base
+        const float top = smp.max_lod < 0.25f ? smp.max_lod : 0.25f;
+        maxlod = tex_fixed6(top > 0.0f ? top : 0.0f);
+        minlod = tex_fixed6(smp.min_lod > 0.0f ? smp.min_lod : 0.0f);
+        if (minlod > maxlod) minlod = maxlod;
     }
     ts = {};
     ts.enabled = true;
@@ -435,7 +464,7 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
                              : is_3d ? pvr::rogue::kTexType3D
                              : is_cube ? pvr::rogue::kTexTypeCube
                              : pvr::rogue::kTexType2D;
-        const uint32_t depth_or_layers = is_3d ? t.depth : gpu::pipe::view_layers(t);
+        const uint32_t depth_or_layers = is_3d ? t.depth : layers;
         // Twiddled: level 0 extent and address, BASELEVEL selects the level; linear 1D starts at the level
         ts.image_word0 = pvr::rogue::tex_image_word0_typed(
             ttype, twiddled ? t.width : base_w, twiddled ? t.height : base_h, hw_fmt,
@@ -455,6 +484,28 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
         tex_dadjust(smp.lod_bias), minlod, maxlod, mag, min, mipfilter, wrap_u, wrap_v,
         wrap_w, 0u, cmp_func, false, false, rect, anisoctl);
     ts.sampler_word1 = 0u;
+    // Shader data: array layer addressing, sizes for textureSize, a point sampler with all levels for texelFetch
+    namespace U = pvr::rogue::usc;
+    auto fbits = [](float f) {
+        uint32_t v;
+        __builtin_memcpy(&v, &f, 4u);
+        return v;
+    };
+    ts.meta[U::kMetaLayerMax] = fbits(static_cast<float>(layers - 1u));
+    ts.meta[U::kMetaLayerStride] = static_cast<uint32_t>(layer_stride);
+    ts.meta[U::kMetaBaseLo] = static_cast<uint32_t>(base_gva);
+    ts.meta[U::kMetaBaseHi] = static_cast<uint32_t>(base_gva >> 32u);
+    ts.meta[U::kMetaWidth] = fbits(static_cast<float>(base_w) + 0.5f);
+    ts.meta[U::kMetaHeight] = fbits(static_cast<float>(base_h) + 0.5f);
+    ts.meta[U::kMetaLayers] = fbits(static_cast<float>(layers));
+    ts.meta[U::kMetaLevels] = fbits(static_cast<float>(mip_levels));
+    const uint64_t fetch = pvr::rogue::tex_sampler_word0(
+        pvr::rogue::kTexSamplerZeroBias, 0u, tex_fixed6(static_cast<float>(mip_levels - 1u)),
+        pvr::rogue::kTexFilterPoint, pvr::rogue::kTexFilterPoint, 0u, pvr::rogue::kTexWrapClampToEdge,
+        pvr::rogue::kTexWrapClampToEdge, pvr::rogue::kTexWrapClampToEdge, 0u, 0u, false, false, false, 0u);
+    ts.meta[U::kMetaFetchSampler] = static_cast<uint32_t>(fetch);
+    ts.meta[U::kMetaFetchSampler + 1u] = static_cast<uint32_t>(fetch >> 32u);
+    ts.meta[U::kMetaFetchSampler + 2u] = ts.meta[U::kMetaFetchSampler + 3u] = 0u;
     return true;
 }
 
@@ -798,41 +849,14 @@ uint64_t hook_tex_size(fb::FbDev*, const P::Texture& t) {
 bool hook_tex_write(fb::FbDev*, const P::Texture& t, uint32_t level, uint32_t layer,
                     uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* data) {
     if (!tex_uses_twiddled_layout(t) || !data || !t.mem.vram) return false;
-    const uint32_t bpp = gpu::pipe::fmt_info(t.fmt).bytes;
-    TwSlice sl;
-    if (!twiddled_slice(t, level, layer, sl) || sl.off + sl.size > t.mem.size) return false;
-    uint8_t* const dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(t.mem.vram)) + sl.off;
-    const uint8_t* const src = static_cast<const uint8_t*>(data);
-    for (uint32_t row = 0; row < h; ++row) {
-        const uint8_t* srow = src + uint64_t{row} * w * bpp;
-        for (uint32_t col = 0; col < w; ++col) {
-            const uint32_t idx = pvr::rogue::morton_2d(x + col, y + row, sl.pw, sl.ph);
-            __builtin_memcpy(dst + uint64_t{idx} * bpp, srow + uint64_t{col} * bpp, bpp);
-        }
-    }
-    uint64_t gva = 0u;
-    if (pvr::rogue::rt::host_to_gpu(t.mem.vram + sl.off, sl.size, gva))
-        (void)pvr::rogue::rt::flush_gpu_range(gva, sl.size);
-    return true;
+    return tw_copy(t, level, layer, x, y, w, h, const_cast<uint8_t*>(static_cast<const uint8_t*>(data)), true);
 }
 
 bool hook_tex_read(fb::FbDev*, const P::Texture& t, uint32_t level, uint32_t layer,
                    uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* data) {
     if (!tex_uses_twiddled_layout(t) || !data || !t.mem.vram) return false;
     pvr::rogue::rt::wait_idle();
-    const uint32_t bpp = gpu::pipe::fmt_info(t.fmt).bytes;
-    TwSlice sl;
-    if (!twiddled_slice(t, level, layer, sl) || sl.off + sl.size > t.mem.size) return false;
-    const uint8_t* const src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(t.mem.vram)) + sl.off;
-    uint8_t* const dst = static_cast<uint8_t*>(data);
-    for (uint32_t row = 0; row < h; ++row) {
-        uint8_t* drow = dst + uint64_t{row} * w * bpp;
-        for (uint32_t col = 0; col < w; ++col) {
-            const uint32_t idx = pvr::rogue::morton_2d(x + col, y + row, sl.pw, sl.ph);
-            __builtin_memcpy(drow + uint64_t{col} * bpp, src + uint64_t{idx} * bpp, bpp);
-        }
-    }
-    return true;
+    return tw_copy(t, level, layer, x, y, w, h, static_cast<uint8_t*>(data), false);
 }
 
 Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
@@ -956,8 +980,10 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
     if (st.fs_ir->samplers.size() > pvr::rogue::usc::kMaxTextureUnits)
         return decline("multiple fragment samplers");
     for (const auto& smp : st.fs_ir->samplers) {
-        if ((smp.target != gpu::shader::TexTarget::k2D &&
-             smp.target != gpu::shader::TexTarget::kRect) ||
+        // 3D and cube maps wait for hardware checks of their layouts (docs/pvr-rogue.md)
+        if ((smp.target != gpu::shader::TexTarget::k1D && smp.target != gpu::shader::TexTarget::k2D &&
+             smp.target != gpu::shader::TexTarget::kRect && smp.target != gpu::shader::TexTarget::k1DArray &&
+             smp.target != gpu::shader::TexTarget::k2DArray) ||
             smp.ret != gpu::shader::TexRet::kFloat)
             return decline("fragment sampler target or return type");
         if (smp.unit >= pvr::rogue::usc::kMaxTextureUnits || smp.unit >= P::kMaxUnits)

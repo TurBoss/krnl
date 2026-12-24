@@ -100,6 +100,30 @@ uint32_t enc_smp3d(uint8_t* out, Reg dst, uint32_t drc, Reg coord, Reg image,
                    Reg sampler, uint32_t channels, SmpLodMode lod_mode,
                    bool is_3d_or_cube = false, bool nncoords = false);
 
+// Instruction groups assembled field by field after the Rogue ISA (Mesa src/imagination/pco/pco_isa.py, group layout
+// pco_binary.c), each operand in its smallest source / destination form. Return the byte count, 0 if out of range.
+enum class PckFmt : uint8_t { kU8888 = 0, kU32 = 6, kS32 = 7, kF32 = 15 };
+// pck: float to fmt, rpt consecutive sources; rtz rounds to zero, scale normalises
+uint32_t enc_pck(uint8_t* out, Reg dst, Reg src, PckFmt fmt, bool rtz, bool scale, uint32_t rpt = 1u);
+// unpck: fmt to float
+uint32_t enc_unpck(uint8_t* out, Reg dst, Reg src, PckFmt fmt, bool scale_rtz);
+// imadd64: {hi, lo} = s0 * s1 + {s3, s2}, unsigned
+uint32_t enc_imadd64(uint8_t* out, Reg lo, Reg hi, Reg s0, Reg s1, Reg s2, Reg s3);
+
+// smp data words in this order: coordinates, projector, LOD (bias / replace / d/dx d/dy per axis), address lo/hi
+enum class SmpLod : uint8_t { kNormal = 0, kBias = 1, kReplace = 2, kGrad = 3 };
+struct Smp {
+    Reg dst, data, image, sampler;
+    uint32_t dim = 2u, chans = 4u; // dim 1..3
+    SmpLod lod = SmpLod::kNormal;
+    bool pplod = false;    // LOD word present (bias / replace)
+    bool tao = false;      // texture address override: two address words replace the image state address
+    bool nncoords = false; // texel unit coordinates
+    bool integer = false;  // integer coordinates
+    bool fcnorm = true;    // normalised float results
+};
+uint32_t enc_smp(uint8_t* out, const Smp& s);
+
 // Constant register aliases for common float values.
 constexpr uint16_t kConstZero = 0u; // 0.0f
 constexpr uint16_t kConstOne = 64u; // 1.0f
@@ -116,6 +140,25 @@ struct FragBlend {
 
 constexpr uint32_t kMaxTextureUnits = 8u;
 constexpr uint32_t kMaxColorTargets = 4u;
+
+// Shared registers of a draw: per sampler unit 8 dwords (sampler state, image state), then per unit the driver data the
+// shader reads for array layers (layer address = base + stride * layer), textureSize and texelFetch
+enum TexMeta : uint32_t {
+    kMetaLayerMax,     // f32 layers - 1
+    kMetaLayerStride,  // bytes
+    kMetaBaseLo,       // address of the first layer
+    kMetaBaseHi,
+    kMetaWidth,        // f32 base level extent + 0.5
+    kMetaHeight,
+    kMetaLayers,       // f32
+    kMetaLevels,       // f32
+    kMetaFetchSampler, // 4 dwords: point sampler over all levels
+    kTexMetaDwords = kMetaFetchSampler + 4u,
+};
+constexpr uint32_t kTexStateDwords = 8u;
+constexpr uint32_t tex_meta_reg(uint32_t shared_units, uint32_t unit) {
+    return kTexStateDwords * shared_units + kTexMetaDwords * unit;
+}
 
 // Fragment constant-buffer bytes supplied to compile_fragment for kConst
 // sources (inline GLSL/fixed-function constants, binding 0..15).  Buffers
@@ -143,8 +186,18 @@ struct FragProgram {
     uint32_t texture_unit = 0; // last sampled unit (compatibility/diagnostics)
     uint32_t texture_mask = 0; // bit per unit sampled by the fragment shader
     uint32_t image_mask = 0;   // bit per storage image accessed
+    uint32_t shared_units = 0; // unit state blocks before the driver data: highest declared sampler unit + 1
+    uint32_t meta_mask = 0;    // units whose driver data (TexMeta) the shader reads
     const char* why = nullptr;
 };
+
+// Shared dwords a draw loads for p, in whole state blocks
+constexpr uint32_t frag_shared_dwords(const FragProgram& p) {
+    uint32_t n = kTexStateDwords * p.shared_units;
+    for (uint32_t u = 0; u < kMaxTextureUnits; ++u)
+        if (p.meta_mask & (1u << u)) n = tex_meta_reg(p.shared_units, u) + kTexMetaDwords;
+    return (n + kTexStateDwords - 1u) / kTexStateDwords * kTexStateDwords;
+}
 
 struct ComputeProgram {
     static constexpr uint32_t kMaxBytes = 4096u;

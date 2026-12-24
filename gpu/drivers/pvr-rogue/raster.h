@@ -22,7 +22,37 @@ struct TextureState {
     bool enabled = false;
     uint64_t image_word0 = 0, image_word1 = 0;
     uint64_t sampler_word0 = 0, sampler_word1 = 0;
+    uint32_t meta[usc::kTexMetaDwords]{};
 };
+
+// Shared registers a draw loads: units' sampler and image state (fallback image state for disabled units), then the
+// TexMeta of the units the shader reads, behind the state of the units it declares
+struct SharedState {
+    uint32_t units = 1, dwords = usc::kTexStateDwords;
+    uint32_t data[(usc::kTexStateDwords + usc::kTexMetaDwords) * usc::kMaxTextureUnits]{};
+};
+
+inline void build_shared_state(const usc::FragProgram& frag, const TextureState (&tex)[usc::kMaxTextureUnits],
+                               uint64_t fallback_img0, uint64_t fallback_img1, SharedState& s) {
+    s = SharedState{};
+    for (uint32_t u = 0; u < usc::kMaxTextureUnits; ++u)
+        if (tex[u].enabled) s.units = u + 1u;
+    if (frag.meta_mask) s.units = frag.shared_units;
+    s.dwords = frag.meta_mask ? usc::frag_shared_dwords(frag) : usc::kTexStateDwords * s.units;
+    auto put64 = [&](uint32_t at, uint64_t v) {
+        s.data[at] = static_cast<uint32_t>(v), s.data[at + 1u] = static_cast<uint32_t>(v >> 32u);
+    };
+    for (uint32_t u = 0; u < s.units; ++u) {
+        const TextureState& tx = tex[u];
+        const uint32_t at = u * usc::kTexStateDwords;
+        put64(at + 0u, tx.enabled ? tx.sampler_word0 : 0u);
+        put64(at + 2u, tx.enabled ? tx.sampler_word1 : 0u);
+        put64(at + 4u, tx.enabled ? tx.image_word0 : fallback_img0);
+        put64(at + 6u, tx.enabled ? tx.image_word1 : fallback_img1);
+        if (frag.meta_mask & (1u << u))
+            for (uint32_t k = 0; k < usc::kTexMetaDwords; ++k) s.data[usc::tex_meta_reg(s.units, u) + k] = tx.meta[k];
+    }
+}
 
 struct ColorTarget {
     uint64_t gpu_va = 0;

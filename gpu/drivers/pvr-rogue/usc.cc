@@ -523,6 +523,265 @@ uint32_t enc_smp3d(uint8_t* out, Reg dst, uint32_t drc, Reg coord, Reg image,
 
 namespace {
 
+uint32_t bit_len(uint32_t v) { return v ? 32u - static_cast<uint32_t>(__builtin_clz(v)) : 0u; }
+
+// One field split over pieces (byte, high bit, low bit), most significant piece first (pco_isa.py bit_set pieces)
+struct Piece {
+    uint8_t byte, hi, lo;
+};
+template <uint32_t N> void put_field(uint8_t* b, uint32_t v, const Piece (&p)[N]) {
+    for (uint32_t i = N; i-- > 0u;) {
+        const uint32_t w = p[i].hi - p[i].lo + 1u, m = (1u << w) - 1u;
+        b[p[i].byte] = static_cast<uint8_t>((b[p[i].byte] & ~(m << p[i].lo)) | ((v & m) << p[i].lo));
+        v >>= w;
+    }
+}
+void put_bit(uint8_t* b, uint32_t byte, uint32_t bit, bool v) {
+    b[byte] = static_cast<uint8_t>((b[byte] & ~(1u << bit)) | (v ? 1u << bit : 0u));
+}
+
+// I_SRC pieces (pco_isa.py)
+constexpr Piece kSbA1[] = {{0, 6, 6}};
+constexpr Piece kSA6[] = {{0, 5, 0}};
+constexpr Piece kSbA3b1[] = {{1, 3, 2}, {0, 6, 6}};
+constexpr Piece kSA11b2[] = {{2, 2, 0}, {1, 1, 0}, {0, 5, 0}};
+constexpr Piece kMux2b1[] = {{1, 5, 4}};
+constexpr Piece kSbB1[] = {{1, 5, 5}};
+constexpr Piece kSB5[] = {{1, 4, 0}};
+constexpr Piece kSbA2b2[] = {{2, 4, 4}, {0, 6, 6}};
+constexpr Piece kSbB2b2[] = {{2, 3, 3}, {1, 5, 5}};
+constexpr Piece kSA7b2[] = {{2, 2, 2}, {0, 5, 0}};
+constexpr Piece kSB7b2[] = {{2, 1, 0}, {1, 4, 0}};
+constexpr Piece kMux2b2[] = {{2, 6, 5}};
+constexpr Piece kSA11b3[] = {{3, 7, 5}, {3, 1, 1}, {2, 2, 2}, {0, 5, 0}};
+constexpr Piece kMux3b3[] = {{3, 4, 4}, {2, 6, 5}};
+constexpr Piece kSbA3b3[] = {{3, 3, 3}, {2, 4, 4}, {0, 6, 6}};
+constexpr Piece kSB8b3[] = {{3, 0, 0}, {2, 1, 0}, {1, 4, 0}};
+constexpr Piece kSbC2b3[] = {{3, 7, 6}};
+constexpr Piece kSC6b3[] = {{3, 5, 0}};
+constexpr Piece kSbC3b4[] = {{4, 7, 7}, {3, 7, 6}};
+constexpr Piece kSC8b4[] = {{4, 6, 5}, {3, 5, 0}};
+constexpr Piece kMux3b4[] = {{4, 4, 4}, {2, 6, 5}};
+constexpr Piece kSbA3b4[] = {{4, 3, 3}, {2, 4, 4}, {0, 6, 6}};
+constexpr Piece kSA8b4[] = {{4, 1, 1}, {2, 2, 2}, {0, 5, 0}};
+constexpr Piece kSB8b4[] = {{4, 0, 0}, {2, 1, 0}, {1, 4, 0}};
+constexpr Piece kSC11b5[] = {{5, 5, 3}, {4, 6, 5}, {3, 5, 0}};
+constexpr Piece kSA11b5[] = {{5, 2, 0}, {4, 1, 1}, {2, 2, 2}, {0, 5, 0}};
+
+// A source slot; unset slots fit any form (Mesa pco_igrp_src_variant)
+struct Slot {
+    bool set = false;
+    Reg r{};
+    int bank_bits() const { return set ? static_cast<int>(bit_len(r.bank)) : -1; }
+    int num_bits() const { return set ? static_cast<int>(bit_len(r.num)) : -1; }
+};
+
+// Lower (s0..s2, is0 mux) or upper (s3..s5) sources in their smallest form; mux < 0: none
+uint32_t enc_srcs(uint8_t* b, const Slot (&s)[3], int mux, bool upper) {
+    const int ab = s[0].bank_bits(), an = s[0].num_bits(), bb = s[1].bank_bits(), bn = s[1].num_bits();
+    const int cb = s[2].bank_bits(), cn = s[2].num_bits();
+    const int mb = mux < 0 ? -1 : static_cast<int>(bit_len(static_cast<uint32_t>(mux)));
+    const uint32_t a = s[0].r.num, ba = s[0].r.bank, bv = s[1].r.num, bbv = s[1].r.bank;
+    const uint32_t c = s[2].r.num, bc = s[2].r.bank, m = mux < 0 ? 0u : static_cast<uint32_t>(mux);
+    for (uint32_t i = 0; i < 6u; ++i) b[i] = 0u;
+    const bool one = bb < 0 && cb < 0, two = cb < 0;
+    if (one && ab <= 1 && an <= 6 && mb < 0) {
+        put_field(b, ba, kSbA1), put_field(b, a, kSA6);
+        return 1u;
+    }
+    if (one && ab <= 3 && an <= 11 && mb <= 2) {
+        put_bit(b, 0, 7, true), put_field(b, ba, kSbA3b1), put_field(b, a, kSA11b2), put_field(b, m, kMux2b1);
+        return 3u;
+    }
+    if (two && ab <= 1 && an <= 6 && bb <= 1 && bn <= 5 && mb < 0) {
+        put_bit(b, 0, 7, true), put_bit(b, 1, 7, true);
+        put_field(b, ba, kSbA1), put_field(b, a, kSA6), put_field(b, bbv, kSbB1), put_field(b, bv, kSB5);
+        return 2u;
+    }
+    if (two && ab <= 2 && an <= 7 && bb <= 2 && bn <= 7 && mb <= 2) {
+        put_bit(b, 0, 7, true), put_bit(b, 1, 7, true), put_bit(b, 1, 6, true);
+        put_field(b, ba, kSbA2b2), put_field(b, a, kSA7b2), put_field(b, bbv, kSbB2b2), put_field(b, bv, kSB7b2);
+        put_field(b, m, kMux2b2);
+        return 3u;
+    }
+    if (two && ab <= 3 && an <= 11 && bb <= 2 && bn <= 8 && mb <= (upper ? -1 : 3)) {
+        put_bit(b, 0, 7, true), put_bit(b, 1, 7, true), put_bit(b, 1, 6, true), put_bit(b, 2, 7, true);
+        put_field(b, ba, kSbA3b3), put_field(b, a, kSA11b3), put_field(b, bbv, kSbB2b2), put_field(b, bv, kSB8b3);
+        put_field(b, m, kMux3b3);
+        return 4u;
+    }
+    if (ab <= 2 && an <= 7 && bb <= 2 && bn <= 7 && cb <= 2 && cn <= 6 && mb <= 2) {
+        put_bit(b, 0, 7, true), put_bit(b, 1, 6, true);
+        put_field(b, ba, kSbA2b2), put_field(b, a, kSA7b2), put_field(b, bbv, kSbB2b2), put_field(b, bv, kSB7b2);
+        put_field(b, bc, kSbC2b3), put_field(b, c, kSC6b3), put_field(b, m, kMux2b2);
+        return 4u;
+    }
+    // Upper sC: two bank bits, eight index bits
+    const int cb_max = upper ? 2 : 3;
+    if (ab <= 3 && bb <= 2 && bn <= 8 && cb <= cb_max && mb <= 3 && an <= 11 && cn <= (upper ? 8 : 11)) {
+        const bool wide = an > 8 || cn > 8;
+        put_bit(b, 0, 7, true), put_bit(b, 1, 6, true), put_bit(b, 2, 7, true), put_bit(b, 4, 2, wide);
+        put_field(b, ba, kSbA3b4), put_field(b, bbv, kSbB2b2), put_field(b, bv, kSB8b4);
+        if (upper) put_field(b, bc, kSbC2b3);
+        else put_field(b, bc, kSbC3b4);
+        put_field(b, m, kMux3b4);
+        if (wide) {
+            put_field(b, a, kSA11b5);
+            if (upper) put_field(b, c, kSC8b4);
+            else put_field(b, c, kSC11b5);
+            return 6u;
+        }
+        put_field(b, a, kSA8b4), put_field(b, c, kSC8b4);
+        return 5u;
+    }
+    return 0u;
+}
+
+// I_DST pieces
+constexpr Piece kDbN3[] = {{1, 3, 2}, {0, 6, 6}};
+constexpr Piece kDN11[] = {{1, 6, 4}, {1, 1, 0}, {0, 5, 0}};
+constexpr Piece kDb0_1[] = {{0, 7, 7}};
+constexpr Piece kD0_7[] = {{0, 6, 0}};
+constexpr Piece kDb1_1[] = {{1, 6, 6}};
+constexpr Piece kD1_6[] = {{1, 5, 0}};
+constexpr Piece kDb0_3[] = {{2, 2, 1}, {0, 7, 7}};
+constexpr Piece kD0_8[] = {{2, 0, 0}, {0, 6, 0}};
+constexpr Piece kDb1_3[] = {{2, 6, 5}, {1, 6, 6}};
+constexpr Piece kD1_8[] = {{2, 4, 3}, {1, 5, 0}};
+constexpr Piece kD0_11[] = {{3, 2, 0}, {2, 0, 0}, {0, 6, 0}};
+constexpr Piece kD1_11[] = {{3, 5, 3}, {2, 4, 3}, {1, 5, 0}};
+
+// Destinations w0 / w1 in their smallest form (Mesa pco_igrp_dest_variant)
+uint32_t enc_dsts(uint8_t* b, const Slot& w0, const Slot& w1) {
+    for (uint32_t i = 0; i < 4u; ++i) b[i] = 0u;
+    if (!w0.set && !w1.set) return 0u;
+    if (w0.set != w1.set) {
+        const Slot& w = w0.set ? w0 : w1;
+        if (w.bank_bits() <= 1 && w.num_bits() <= 6) {
+            put_field(b, w.r.bank, kSbA1), put_field(b, w.r.num, kSA6);
+            return 1u;
+        }
+        if (w.bank_bits() > 3 || w.num_bits() > 11) return 0u;
+        put_bit(b, 0, 7, true), put_field(b, w.r.bank, kDbN3), put_field(b, w.r.num, kDN11);
+        return 2u;
+    }
+    const int b0 = w0.bank_bits(), n0 = w0.num_bits(), b1 = w1.bank_bits(), n1 = w1.num_bits();
+    if (b0 <= 1 && n0 <= 7 && b1 <= 1 && n1 <= 6) {
+        put_field(b, w0.r.bank, kDb0_1), put_field(b, w0.r.num, kD0_7);
+        put_field(b, w1.r.bank, kDb1_1), put_field(b, w1.r.num, kD1_6);
+        return 2u;
+    }
+    if (b0 > 3 || b1 > 3 || n0 > 11 || n1 > 11) return 0u;
+    const bool wide = n0 > 8 || n1 > 8;
+    put_bit(b, 1, 7, true), put_bit(b, 2, 7, wide);
+    put_field(b, w0.r.bank, kDb0_3), put_field(b, w1.r.bank, kDb1_3);
+    if (wide) {
+        put_field(b, w0.r.num, kD0_11), put_field(b, w1.r.num, kD1_11);
+        return 4u;
+    }
+    put_field(b, w0.r.num, kD0_8), put_field(b, w1.r.num, kD1_8);
+    return 3u;
+}
+
+enum Phase : uint32_t { kP0 = 0, kP1 = 1, kP2 = 2, kP2Tst = 3, kP2Mov = 4, kPBackend = 5, kPhases = 6 };
+enum Oporg : uint8_t { kOpP0 = 0, kOpP2 = 1, kOpBe = 2, kOpP0P1 = 3, kOpP0P2 = 4 };
+
+// Main ALU group: header, phases from the backend down, sources, ISS, destinations, word padding (pco_binary.c)
+struct Group {
+    Oporg oporg = kOpP0;
+    uint32_t rpt = 1u;
+    uint8_t instr[kPhases][5]{};
+    uint8_t len[kPhases]{};
+    Slot lo[3], up[3], w0, w1;
+    int mux = -1;
+    uint8_t iss = 0;
+
+    uint32_t encode(uint8_t* out) const {
+        if (rpt < 1u || rpt > 4u) return 0u;
+        const bool brief = rpt == 1u;
+        uint8_t buf[40]{};
+        uint32_t at = brief ? 2u : 3u, da = at;
+        for (uint32_t p = kPhases; p-- > 0u;) {
+            for (uint32_t i = 0; i < len[p]; ++i) buf[at++] = instr[p][i];
+            if (p > kP1) da += len[p];
+        }
+        uint32_t n = enc_srcs(buf + at, lo, mux, false);
+        if (!n) return 0u;
+        at += n;
+        if (!(n = enc_srcs(buf + at, up, -1, true))) return 0u;
+        at += n;
+        buf[at++] = iss;
+        n = enc_dsts(buf + at, w0, w1);
+        if ((w0.set || w1.set) && !n) return 0u;
+        at += n;
+        if (at & 1u) buf[at++] = 0xffu;
+        if (at > 32u || da > 15u) return 0u;
+        buf[0] = static_cast<uint8_t>((da << 4u) | ((at / 2u) & 15u));
+        buf[1] = static_cast<uint8_t>((brief ? 0u : 0x80u) | (oporg << 4u) | (w1.set ? 4u : 0u) | (w0.set ? 2u : 0u));
+        if (!brief) buf[2] = static_cast<uint8_t>((rpt - 1u) << 1u);
+        for (uint32_t i = 0; i < at; ++i) out[i] = buf[i];
+        return at;
+    }
+};
+
+Slot slot(Reg r) { return Slot{true, r}; }
+
+} // namespace
+
+uint32_t enc_pck(uint8_t* out, Reg dst, Reg src, PckFmt fmt, bool rtz, bool scale, uint32_t rpt) {
+    Group g;
+    g.oporg = kOpP2, g.rpt = rpt;
+    g.instr[kP2][0] = 0x9cu; // sngl, ext0, pck
+    g.instr[kP2][1] = static_cast<uint8_t>((rtz ? 0x40u : 0u) | (scale ? 0x20u : 0u) | static_cast<uint32_t>(fmt));
+    g.len[kP2] = 2u;
+    g.lo[0] = slot(src), g.mux = 0; // is0 = s0 feeds fte, read by pck through is3
+    g.iss = 0x2cu;                  // is4 = ft2, is3 = fte
+    g.w0 = slot(dst);
+    return g.encode(out);
+}
+
+uint32_t enc_unpck(uint8_t* out, Reg dst, Reg src, PckFmt fmt, bool scale_rtz) {
+    Group g;
+    g.instr[kP0][0] = 0x9cu;
+    g.instr[kP0][1] = static_cast<uint8_t>((scale_rtz ? 0x20u : 0u) | static_cast<uint32_t>(fmt));
+    g.len[kP0] = 2u;
+    g.lo[0] = slot(src);
+    g.iss = 0x00u; // is4 = ft0
+    g.w0 = slot(dst);
+    return g.encode(out);
+}
+
+uint32_t enc_imadd64(uint8_t* out, Reg lo, Reg hi, Reg s0, Reg s1, Reg s2, Reg s3) {
+    Group g;
+    g.instr[kP0][0] = 0xe3u; // int32_64, unsigned, madd64
+    g.len[kP0] = 1u;
+    g.lo[0] = slot(s0), g.lo[1] = slot(s1), g.lo[2] = slot(s2), g.up[0] = slot(s3);
+    g.mux = 1;     // is0 = s3: the high addend
+    g.iss = 0xc0u; // is4 = ft0 (low), is5 = fte (high)
+    g.w0 = slot(lo), g.w1 = slot(hi);
+    return g.encode(out);
+}
+
+uint32_t enc_smp(uint8_t* out, const Smp& s) {
+    if (s.dim < 1u || s.dim > 3u || s.chans < 1u || s.chans > 4u) return 0u;
+    Group g;
+    g.oporg = kOpBe;
+    uint8_t* const be = g.instr[kPBackend];
+    const bool extc = s.integer, exta = true; // EXTA form as the hardware-verified enc_smp2d
+    be[0] = static_cast<uint8_t>(0xe4u | (s.fcnorm ? 0x10u : 0u)); // dma smp, DRC 0
+    be[1] = static_cast<uint8_t>((extc ? 0x80u : 0u) | (s.dim << 5u) | (exta ? 0x10u : 0u) | ((s.chans - 1u) << 2u) |
+                                 static_cast<uint32_t>(s.lod));
+    be[2] = static_cast<uint8_t>((s.pplod ? 0x80u : 0u) | (s.nncoords ? 0x08u : 0u) | (s.tao ? 0x01u : 0u));
+    be[3] = extc ? 0x80u : 0u;
+    be[4] = s.integer ? 0x02u : 0u;
+    g.len[kPBackend] = static_cast<uint8_t>(extc ? 5u : exta ? 3u : 2u);
+    g.lo[0] = slot(s.image), g.lo[1] = slot(s.data), g.lo[2] = slot(s.sampler);
+    g.up[0] = slot(const_reg(0)), g.up[1] = slot(s.dst);
+    return g.encode(out);
+}
+
+namespace {
+
 constexpr uint32_t kMaxIrTemps = 64u;
 constexpr uint32_t kMaxTempRegs = 240u;
 
@@ -887,6 +1146,281 @@ struct Compiler {
         return true;
     }
 
+    // Texture results res_base..+3 to the destination, saturated if asked
+    bool write_tex_result(const gpu::shader::Inst& in, uint8_t res_base) {
+        const bool dst_temp = in.dst.file == gpu::shader::File::kTemp;
+        for (uint32_t c = 0; c < 4u; ++c) {
+            if (!(in.dst.mask & (1u << c))) continue;
+            uint8_t ins2[16]{};
+            if (in.dst.sat) {
+                uint32_t n = enc_max(ins2, temp(res_base + c), temp(res_base + c),
+                                     const_reg(kConstZero));
+                if (!emit(ins2, n)) return false;
+                n = enc_min(ins2, temp(res_base + c), temp(res_base + c),
+                            const_reg(kConstOne));
+                if (!emit(ins2, n)) return false;
+            }
+            if (dst_temp) {
+                uint8_t& slot = temp_map[in.dst.index][c];
+                if (slot == 0xffu) {
+                    slot = static_cast<uint8_t>(res_base + c);
+                } else if (slot != res_base + c) {
+                    const uint32_t mn = enc_mov(ins2, temp(slot), temp(res_base + c));
+                    if (!emit(ins2, mn)) return false;
+                }
+            } else {
+                const uint32_t oidx = in.dst.index;
+                if (oidx >= num_targets) {
+                    fail("output index out of range");
+                    return false;
+                }
+                uint8_t ins3[16]{};
+                const uint32_t mn = enc_mov(ins3, temp(static_cast<uint16_t>(4u * oidx + c)),
+                                            temp(res_base + c));
+                if (!emit(ins3, mn)) return false;
+                out_written[oidx] |= 1u << c;
+            }
+        }
+        return true;
+    }
+
+    const gpu::shader::Sampler* find_sampler(uint32_t unit) const {
+        for (const auto& s : ir.samplers)
+            if (s.unit == unit) return &s;
+        return nullptr;
+    }
+
+    // Shared register of a driver data word (TexMeta) of unit
+    Reg meta_reg(uint32_t unit, uint32_t word) {
+        out.meta_mask |= 1u << unit;
+        return shared(static_cast<uint16_t>(tex_meta_reg(out.shared_units, unit) + word));
+    }
+
+    bool emit_u(const uint8_t* ins, uint32_t n, const char* why) {
+        if (!n) {
+            fail(why);
+            return false;
+        }
+        return emit(ins, n);
+    }
+
+    // Float of an i32 source component
+    bool int_to_float(const gpu::shader::Src& src, uint32_t comp, uint8_t dst) {
+        Reg r{};
+        uint8_t ins[32];
+        if (!resolve_src(src, comp, r) || !to_temp(r, r)) return false;
+        return emit_u(ins, enc_unpck(ins, temp(dst), r, PckFmt::kS32, false), "texture operand register");
+    }
+
+    // {lo, hi} = layer address: base + stride * clamp(floor(layer + 0.5), 0, layers - 1) (GL 4.6 8.14.2 array layer)
+    bool emit_layer_address(uint32_t unit, Reg layer, uint8_t lo) {
+        uint8_t ins[32];
+        Reg one{}, half{};
+        const uint8_t t0 = alloc_temp(), t1 = alloc_temp(), tm = alloc_temp(), idx = alloc_temp();
+        if (t0 == 0xffu || t1 == 0xffu || tm == 0xffu || idx == 0xffu) return false;
+        if (!to_temp(layer, layer) || !to_temp(const_reg(kConstOne), one)) return false;
+        if (!materialize_imm(0x3f000000u, half) || !to_temp(half, half)) return false;
+        if (!emit_u(ins, enc_fma(ins, temp(t0), layer, one, half), "array layer register") ||
+            !emit_u(ins, enc_max(ins, temp(t1), temp(t0), const_reg(kConstZero)), "array layer register") ||
+            !emit_u(ins, enc_mov(ins, temp(tm), meta_reg(unit, kMetaLayerMax)), "array layer register") ||
+            !emit_u(ins, enc_min(ins, temp(t0), temp(t1), temp(tm)), "array layer register") ||
+            !emit_u(ins, enc_pck(ins, temp(idx), temp(t0), PckFmt::kU32, true, false), "array layer register"))
+            return false;
+        return emit_u(ins,
+                      enc_imadd64(ins, temp(lo), temp(static_cast<uint16_t>(lo + 1u)),
+                                  meta_reg(unit, kMetaLayerStride), temp(idx), meta_reg(unit, kMetaBaseLo),
+                                  meta_reg(unit, kMetaBaseHi)),
+                      "array layer register");
+    }
+
+    // textureSize: (base level extent >> lod, at least 1; layers), levels in .w
+    bool emit_tex_size(const gpu::shader::Inst& in, gpu::shader::TexTarget tt) {
+        using TT = gpu::shader::TexTarget;
+        const uint8_t res = alloc_temp_contiguous(4u);
+        const uint8_t lod = alloc_temp(), e = alloc_temp(), t = alloc_temp(), m = alloc_temp();
+        if (res == 0xffu || lod == 0xffu || e == 0xffu || t == 0xffu || m == 0xffu) return false;
+        uint8_t ins[32];
+        const bool lods = tt != TT::kRect;
+        if (lods) {
+            if (!int_to_float(in.src[0], 0u, lod)) return false;
+            Reg one{};
+            if (!to_temp(const_reg(kConstOne), one)) return false;
+            // e = 2^-lod
+            if (!emit_u(ins, enc_fma(ins, temp(t), temp(lod), one, const_reg(kConstZero), false, true), "size register") ||
+                !emit_u(ins, enc_sngl(ins, temp(e), temp(t), SnglOp::kExp2), "size register"))
+                return false;
+        }
+        const bool arr = tt == TT::k1DArray || tt == TT::k2DArray;
+        const uint32_t dims = tt == TT::k1D || tt == TT::k1DArray ? 1u : 2u;
+        Reg one{};
+        if (!to_temp(const_reg(kConstOne), one)) return false;
+        for (uint32_t c = 0; c < 4u; ++c) {
+            const uint8_t r = static_cast<uint8_t>(res + c);
+            uint32_t word = 0u;
+            if (c < dims) word = c == 0u ? kMetaWidth : kMetaHeight;
+            else if (c == dims && arr) word = kMetaLayers;
+            else if (c == 3u) word = kMetaLevels;
+            else {
+                if (!emit_u(ins, enc_mov(ins, temp(r), const_reg(kConstZero)), "size register")) return false;
+                continue;
+            }
+            if (!emit_u(ins, enc_mov(ins, temp(m), meta_reg(in.unit, word)), "size register")) return false;
+            uint8_t v = m;
+            if (c < dims) {
+                if (lods && !emit_u(ins, enc_mul(ins, temp(t), temp(m), temp(e)), "size register")) return false;
+                if (!emit_u(ins, enc_max(ins, temp(m), temp(lods ? t : m), one), "size register")) return false;
+                v = m;
+            }
+            if (!emit_u(ins, enc_pck(ins, temp(r), temp(v), PckFmt::kU32, true, false), "size register")) return false;
+        }
+        return write_int_result(in, res);
+    }
+
+    // Integer results res..+3 to the destination
+    bool write_int_result(const gpu::shader::Inst& in, uint8_t res) {
+        if (in.dst.sat) {
+            fail("saturated integer texture result");
+            return false;
+        }
+        for (uint32_t c = 0; c < 4u; ++c) {
+            if (!(in.dst.mask & (1u << c))) continue;
+            Reg d{};
+            bool to_int = false;
+            uint8_t ins[16];
+            if (!resolve_dst(in.dst, c, false, d, to_int)) return false;
+            if (!emit(ins, enc_mov(ins, d, temp(static_cast<uint16_t>(res + c))))) return false;
+            if (!finish_dst(in.dst, c, false, d, to_int)) return false;
+        }
+        return true;
+    }
+
+    // Sampling through the general smp: 1D, 2D, rect, 3D and cube targets and 1D / 2D arrays, whose layer the shader
+    // turns into the image address (texture address override, Mesa pco_nir_tex.c:656-690); texelFetch and textureSize
+    bool emit_sample(const gpu::shader::Inst& in) {
+        using TT = gpu::shader::TexTarget;
+        using O = gpu::shader::Op;
+        const gpu::shader::Sampler* sm = find_sampler(in.unit);
+        if (!sm || in.unit >= kMaxTextureUnits || sm->target != in.target) {
+            fail("unsupported texture target or unit");
+            return false;
+        }
+        const TT tt = in.target;
+        uint32_t nc = 0u;
+        switch (tt) {
+        case TT::k1D: case TT::k1DArray: nc = 1u; break;
+        case TT::k2D: case TT::k2DArray: case TT::kRect: nc = 2u; break;
+        case TT::k3D: case TT::kCube: nc = 3u; break;
+        default: fail("unsupported sampler target or return type"); return false;
+        }
+        if (sm->ret != gpu::shader::TexRet::kFloat) {
+            fail("unsupported sampler target or return type");
+            return false;
+        }
+        if (in.offset[0] || in.offset[1] || in.offset[2]) {
+            fail("texture offset unsupported");
+            return false;
+        }
+        const bool array = tt == TT::k1DArray || tt == TT::k2DArray;
+        out.uses_texture = true;
+        out.texture_unit = in.unit;
+        out.texture_mask |= 1u << in.unit;
+        if (in.op == O::kTxs) {
+            if (tt == TT::k3D) {
+                fail("3D texture size");
+                return false;
+            }
+            return emit_tex_size(in, tt);
+        }
+        if ((in.op == O::kTxp && (array || tt == TT::kCube)) || (in.op == O::kTxd && tt == TT::kCube) ||
+            (in.op == O::kTxf && tt == TT::kCube)) {
+            fail("unsupported texture op for the target");
+            return false;
+        }
+        const bool fetch = in.op == O::kTxf;
+        uint32_t lod_words = 0u;
+        if (in.op == O::kTxb || in.op == O::kTxl || (fetch && tt != TT::kRect)) lod_words = 1u;
+        else if (in.op == O::kTxd) lod_words = 2u * nc;
+        else if (array) lod_words = 1u; // per pixel LOD bias 0 with the address override
+        const uint32_t nwords = nc + lod_words + (array ? 2u : 0u);
+        const uint8_t data = alloc_temp_contiguous(nwords);
+        const uint8_t res = alloc_temp_contiguous(4u);
+        if (data == 0xffu || res == 0xffu) return false;
+        uint8_t ins[32];
+        // Coordinates, divided by q for TXP; integer ones of TXF as floats
+        Reg rq{};
+        uint8_t rcp = 0xffu;
+        if (in.op == O::kTxp) {
+            rcp = alloc_temp();
+            if (rcp == 0xffu || !resolve_src(in.src[0], 3u, rq) || !to_temp(rq, rq) ||
+                !emit_u(ins, enc_sngl(ins, temp(rcp), rq, SnglOp::kRcp), "texture operand register"))
+                return false;
+        }
+        for (uint32_t c = 0; c < nc; ++c) {
+            const uint8_t d = static_cast<uint8_t>(data + c);
+            if (fetch) {
+                if (!int_to_float(in.src[0], c, d)) return false;
+                continue;
+            }
+            Reg r{};
+            if (!resolve_src(in.src[0], c, r)) return false;
+            if (rcp != 0xffu) {
+                if (!to_temp(r, r) || !emit_u(ins, enc_mul(ins, temp(d), r, temp(rcp)), "texture operand register"))
+                    return false;
+            } else if (!(r.bank == 1u && r.num == d) &&
+                       !emit_u(ins, enc_mov(ins, temp(d), r), "texture operand register")) {
+                return false;
+            }
+        }
+        // LOD words
+        const uint8_t lw = static_cast<uint8_t>(data + nc);
+        SmpLod lodm = SmpLod::kNormal;
+        if (in.op == O::kTxb || in.op == O::kTxl) {
+            Reg r{};
+            lodm = in.op == O::kTxb ? SmpLod::kBias : SmpLod::kReplace;
+            if (!resolve_src(in.src[1], 0u, r) || !emit_u(ins, enc_mov(ins, temp(lw), r), "texture operand register"))
+                return false;
+        } else if (fetch && tt != TT::kRect) {
+            lodm = SmpLod::kReplace;
+            if (!int_to_float(in.src[1], 0u, lw)) return false;
+        } else if (in.op == O::kTxd) {
+            lodm = SmpLod::kGrad;
+            for (uint32_t c = 0; c < nc; ++c)
+                for (uint32_t k = 0; k < 2u; ++k) {
+                    Reg r{};
+                    if (!resolve_src(in.src[1u + k], c, r) ||
+                        !emit_u(ins, enc_mov(ins, temp(static_cast<uint16_t>(lw + 2u * c + k)), r),
+                                "texture operand register"))
+                        return false;
+                }
+        } else if (array) {
+            lodm = SmpLod::kBias;
+            if (!emit_u(ins, enc_mov(ins, temp(lw), const_reg(kConstZero)), "texture operand register")) return false;
+        }
+        if (array) {
+            Reg layer{};
+            if (fetch) {
+                const uint8_t lf = alloc_temp();
+                if (lf == 0xffu || !int_to_float(in.src[0], nc, lf)) return false;
+                layer = temp(lf);
+            } else if (!resolve_src(in.src[0], nc, layer)) {
+                return false;
+            }
+            if (!emit_layer_address(in.unit, layer, static_cast<uint8_t>(lw + lod_words))) return false;
+        }
+        Smp smp;
+        smp.dst = temp(res), smp.data = temp(data);
+        smp.image = shared(static_cast<uint16_t>(in.unit * kTexStateDwords + 4u));
+        smp.sampler = fetch ? meta_reg(in.unit, kMetaFetchSampler) : shared(static_cast<uint16_t>(in.unit * kTexStateDwords));
+        smp.dim = nc, smp.lod = lodm;
+        smp.pplod = lodm == SmpLod::kBias || lodm == SmpLod::kReplace;
+        smp.tao = array;
+        smp.nncoords = fetch || tt == TT::kRect;
+        if (!emit_u(ins, enc_smp(ins, smp), "texture temporary register out of range")) return false;
+        const uint32_t pad = (8u - ((out.bytes + 4u) & 7u)) & 7u;
+        if (!emit(ins, enc_wdf(ins, 0u, pad))) return false;
+        return write_tex_result(in, res);
+    }
+
     bool emit_tex(const gpu::shader::Inst& in) {
         const gpu::shader::Sampler* sm = nullptr;
         for (const auto& s : ir.samplers)
@@ -956,38 +1490,7 @@ struct Compiler {
         const uint32_t pad = (8u - ((out.bytes + 4u) & 7u)) & 7u;
         const uint32_t wn = enc_wdf(ins, 0u, pad);
         if (!emit(ins, wn)) return false;
-        for (uint32_t c = 0; c < 4u; ++c) {
-            if (!(in.dst.mask & (1u << c))) continue;
-            uint8_t ins2[16]{};
-            if (in.dst.sat) {
-                uint32_t n = enc_max(ins2, temp(res_base + c), temp(res_base + c),
-                                     const_reg(kConstZero));
-                if (!emit(ins2, n)) return false;
-                n = enc_min(ins2, temp(res_base + c), temp(res_base + c),
-                            const_reg(kConstOne));
-                if (!emit(ins2, n)) return false;
-            }
-            if (dst_temp) {
-                uint8_t& slot = temp_map[in.dst.index][c];
-                if (slot == 0xffu) {
-                    slot = static_cast<uint8_t>(res_base + c);
-                } else if (slot != res_base + c) {
-                    const uint32_t mn = enc_mov(ins2, temp(slot), temp(res_base + c));
-                    if (!emit(ins2, mn)) return false;
-                }
-            } else {
-                const uint32_t oidx = in.dst.index;
-                if (oidx >= num_targets) {
-                    fail("output index out of range");
-                    return false;
-                }
-                uint8_t ins3[16]{};
-                const uint32_t mn = enc_mov(ins3, temp(static_cast<uint16_t>(4u * oidx + c)),
-                                            temp(res_base + c));
-                if (!emit(ins3, mn)) return false;
-                out_written[oidx] |= 1u << c;
-            }
-        }
+        if (!write_tex_result(in, res_base)) return false;
         out.uses_texture = true;
         out.texture_unit = sm->unit;
         out.texture_mask |= 1u << sm->unit;
@@ -1451,6 +1954,9 @@ struct Compiler {
             fail("unsupported fragment output count");
             return false;
         }
+        out.shared_units = 0u;
+        for (const auto& sm : ir.samplers)
+            if (sm.unit < kMaxTextureUnits && sm.unit + 1u > out.shared_units) out.shared_units = sm.unit + 1u;
         num_targets = 0;
         for (const auto& o : ir.outputs) {
             if (o.sem != gpu::shader::Sem::kColor || o.index >= kMaxColorTargets || o.mask != 0xfu) {
@@ -1484,6 +1990,7 @@ struct Compiler {
                  sm.target != gpu::shader::TexTarget::kRect &&
                  sm.target != gpu::shader::TexTarget::k3D &&
                  sm.target != gpu::shader::TexTarget::kCube &&
+                 sm.target != gpu::shader::TexTarget::k1DArray &&
                  sm.target != gpu::shader::TexTarget::k2DArray) ||
                 sm.ret != gpu::shader::TexRet::kFloat) {
                 fail("unsupported sampler target or return type");
@@ -1520,6 +2027,22 @@ struct Compiler {
                 uint8_t buf[16];
                 if (!emit(buf, enc_ialu(buf, dreg, s0, s1, iop))) return false;
                 if (!finish_dst(ins.dst, c, false, dreg, to_int)) return false;
+            }
+            return true;
+        };
+
+        // F2I / F2U round to zero (pck), I2F / U2F unpack (Mesa pco_trans_nir.c:3711-3734)
+        auto emit_conv = [&](PckFmt fmt, bool to_float, const gpu::shader::Inst& ins) -> bool {
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!(ins.dst.mask & (1u << c))) continue;
+                Reg s0{}, dreg{};
+                bool to_int = false;
+                if (!resolve_src(ins.src[0], c, s0) || !to_temp(s0, s0)) return false;
+                if (!resolve_dst(ins.dst, c, ins.dst.sat && to_float, dreg, to_int)) return false;
+                uint8_t buf[32];
+                const uint32_t n = to_float ? enc_unpck(buf, dreg, s0, fmt, false) : enc_pck(buf, dreg, s0, fmt, true, false);
+                if (!emit_u(buf, n, "conversion register")) return false;
+                if (!finish_dst(ins.dst, c, ins.dst.sat && to_float, dreg, to_int)) return false;
             }
             return true;
         };
@@ -1565,86 +2088,20 @@ struct Compiler {
                 break;
             case gpu::shader::Op::kTex:
             case gpu::shader::Op::kTxp:
-                if (ins.target == gpu::shader::TexTarget::k3D ||
-                    ins.target == gpu::shader::TexTarget::kCube ||
-                    ins.target == gpu::shader::TexTarget::k2DArray) {
-                    const uint32_t unit = ins.unit;
-                    if (unit >= kMaxTextureUnits) { fail("fragment sampler unit"); return false; }
-                    out.uses_texture = true;
-                    out.texture_unit = unit;
-                    out.texture_mask |= (1u << unit);
-                    const uint8_t coord_base = alloc_temp_contiguous(3u);
-                    const uint8_t res_base = alloc_temp_contiguous(4u);
-                    if (coord_base == 0xffu || res_base == 0xffu) return false;
-                    uint8_t buf[16];
-                    for (uint32_t k = 0; k < 3u; ++k) {
-                        Reg cr{};
-                        if (!resolve_src(ins.src[0], k, cr)) return false;
-                        if (!emit(buf, enc_mov(buf, temp(static_cast<uint16_t>(coord_base + k)), cr))) return false;
-                    }
-                    const uint16_t smp_sh = static_cast<uint16_t>(unit * 8u);
-                    const uint16_t img_sh = static_cast<uint16_t>(unit * 8u + 4u);
-                    if (!emit(buf, enc_smp3d(buf, temp(res_base), 0u, temp(coord_base),
-                                             shared(img_sh), shared(smp_sh), 4u,
-                                             SmpLodMode::kAuto, true, false))) return false;
-                    if (!emit(buf, enc_wdf(buf, 0u))) return false;
-                    for (uint32_t c = 0; c < 4u; ++c) {
-                        if (!(ins.dst.mask & (1u << c))) continue;
-                        Reg dreg{};
-                        bool to_int = false;
-                        if (!resolve_dst(ins.dst, c, false, dreg, to_int)) return false;
-                        if (!emit(buf, enc_mov(buf, dreg, temp(static_cast<uint16_t>(res_base + c))))) return false;
-                        if (!finish_dst(ins.dst, c, false, dreg, to_int)) return false;
-                    }
-                } else {
+                if ((ins.target == gpu::shader::TexTarget::k2D || ins.target == gpu::shader::TexTarget::kRect) &&
+                    !ins.offset[0] && !ins.offset[1] && !ins.offset[2]) {
                     if (!emit_tex(ins)) return false;
+                } else if (!emit_sample(ins)) {
+                    return false;
                 }
                 break;
             case gpu::shader::Op::kTxb:
             case gpu::shader::Op::kTxl:
             case gpu::shader::Op::kTxd:
-            case gpu::shader::Op::kTxf: {
-                const uint32_t unit = ins.unit;
-                if (unit >= kMaxTextureUnits) { fail("fragment sampler unit"); return false; }
-                out.uses_texture = true;
-                out.texture_unit = unit;
-                out.texture_mask |= (1u << unit);
-                const bool is3d = ins.target == gpu::shader::TexTarget::k3D ||
-                                  ins.target == gpu::shader::TexTarget::kCube ||
-                                  ins.target == gpu::shader::TexTarget::k2DArray;
-                const uint32_t ncoord = is3d ? 4u : 3u;
-                const uint8_t coord_base = alloc_temp_contiguous(ncoord);
-                const uint8_t res_base = alloc_temp_contiguous(4u);
-                if (coord_base == 0xffu || res_base == 0xffu) return false;
-                uint8_t buf[16];
-                for (uint32_t k = 0; k < (is3d ? 3u : 2u); ++k) {
-                    Reg cr{};
-                    if (!resolve_src(ins.src[0], k, cr)) return false;
-                    if (!emit(buf, enc_mov(buf, temp(static_cast<uint16_t>(coord_base + k)), cr))) return false;
-                }
-                Reg lod_r{};
-                if (!resolve_src(ins.src[1], 0u, lod_r)) return false;
-                if (!emit(buf, enc_mov(buf, temp(static_cast<uint16_t>(coord_base + (is3d ? 3u : 2u))), lod_r))) return false;
-                const SmpLodMode lmode = ins.op == gpu::shader::Op::kTxb ? SmpLodMode::kBias
-                                       : ins.op == gpu::shader::Op::kTxl ? SmpLodMode::kReplace
-                                       : ins.op == gpu::shader::Op::kTxd ? SmpLodMode::kGrad
-                                       : SmpLodMode::kFetch;
-                const uint16_t smp_sh = static_cast<uint16_t>(unit * 8u);
-                const uint16_t img_sh = static_cast<uint16_t>(unit * 8u + 4u);
-                if (!emit(buf, enc_smp3d(buf, temp(res_base), 0u, temp(coord_base),
-                                         shared(img_sh), shared(smp_sh), 4u, lmode,
-                                         is3d, ins.op == gpu::shader::Op::kTxf))) return false;
-                if (!emit(buf, enc_wdf(buf, 0u))) return false;
-                for (uint32_t c = 0; c < 4u; ++c) {
-                    if (!(ins.dst.mask & (1u << c))) continue;
-                    Reg dreg{};
-                    bool to_int = false;
-                    if (!resolve_dst(ins.dst, c, false, dreg, to_int)) return false;
-                    if (!emit(buf, enc_mov(buf, dreg, temp(static_cast<uint16_t>(res_base + c))))) return false;
-                    if (!finish_dst(ins.dst, c, false, dreg, to_int)) return false;
-                }
+            case gpu::shader::Op::kTxf:
+            case gpu::shader::Op::kTxs:
+                if (!emit_sample(ins)) return false;
                 break;
-            }
             case gpu::shader::Op::kDdx:
             case gpu::shader::Op::kDdy:
                 for (uint32_t c = 0; c < 4u; ++c) {
@@ -1703,10 +2160,10 @@ struct Compiler {
             case gpu::shader::Op::kNot:  if (!emit_ialu_op(IntOp::kNot,  true,  ins)) return false; break;
             case gpu::shader::Op::kINeg: if (!emit_ialu_op(IntOp::kINeg, true,  ins)) return false; break;
             case gpu::shader::Op::kIAbs: if (!emit_ialu_op(IntOp::kIAbs, true,  ins)) return false; break;
-            case gpu::shader::Op::kF2I:  if (!emit_ialu_op(IntOp::kF2I,  true,  ins)) return false; break;
-            case gpu::shader::Op::kF2U:  if (!emit_ialu_op(IntOp::kF2U,  true,  ins)) return false; break;
-            case gpu::shader::Op::kI2F:  if (!emit_ialu_op(IntOp::kI2F,  true,  ins)) return false; break;
-            case gpu::shader::Op::kU2F:  if (!emit_ialu_op(IntOp::kU2F,  true,  ins)) return false; break;
+            case gpu::shader::Op::kF2I:  if (!emit_conv(PckFmt::kS32, false, ins)) return false; break;
+            case gpu::shader::Op::kF2U:  if (!emit_conv(PckFmt::kU32, false, ins)) return false; break;
+            case gpu::shader::Op::kI2F:  if (!emit_conv(PckFmt::kS32, true, ins)) return false; break;
+            case gpu::shader::Op::kU2F:  if (!emit_conv(PckFmt::kU32, true, ins)) return false; break;
             case gpu::shader::Op::kIf: {
                 out.uses_control_flow = true;
                 in_control_flow = true;

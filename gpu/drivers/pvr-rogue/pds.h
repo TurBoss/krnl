@@ -55,6 +55,8 @@ Program coeff_program(uint32_t ninputs, bool perspective);
 // Texture-state PDS data block: DOUTD fetch of 8 dwords per sampler unit
 // (image + sampler state) at `state_va` into common store (1..8 units).
 Program texture_state_data(uint64_t state_va, uint32_t num_units = 2u);
+// The same DOUTD for `dwords` consecutive shared dwords
+Program shared_state_data(uint64_t state_va, uint32_t dwords);
 
 // 8-byte static PDS UniTex code (DOUTD both words then HALT).
 Program texture_unitex_code();

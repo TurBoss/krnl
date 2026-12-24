@@ -554,36 +554,118 @@ image state with `non_normalized_coords` in the sampler word and the `nncoords`
 bit in the `smp2d` instruction, so texel-unit coordinates sample directly.
 
 Layers and texture views (`FbDev::pipe_tex_views` set):
-- **Twiddled layout** (`pipe_tex_size`; uncompressed single-sample 2D arrays
-  and cubes): every layer or cube face holds its own mip chain, with
-  power-of-two level extents from the rounded-up level 0. With mipmaps the
-  chain runs down to 1x1, and layers are 4 KiB aligned when there is more
-  than one. This is the layer stride the TPU derives itself (Mesa
-  `pvr_image_setup_mip_levels`, `mipmaps_present` in `texstate.xml`).
+- **Twiddled layout** (`pipe_tex_size`; single-sample 2D arrays, cubes and
+  3D textures, compressed ones included, and 1D textures and 1D arrays with
+  mipmaps): every layer or cube face holds its own mip chain, with
+  power-of-two level extents from the rounded-up level 0 in elements (texels
+  or 4x4 blocks). With mipmaps the chain runs down to 1x1, and layers are
+  4 KiB aligned when there is more than one. This is the layer stride the
+  TPU derives itself (Mesa `pvr_image.c:76-90, 146-196`, `mipmaps_present`
+  in `texstate.xml`).
   - Typed image state takes layer `first_layer` of level 0 as `texaddr`,
     the level 0 extent and `baselevel`.
   - A 2D view of one layer uses `TEXTYPE_2D`, a cube view of six layers
     `TEXTYPE_CUBE`.
-  - 3D textures keep levels one after another, the 2D-twiddled slices of a
-    level together. Mesa uses a 3D twiddle there (`PVR_MEMLAYOUT_3DTWIDDLED`);
-    this is open.
+  - 3D textures use Mesa's 3D twiddle (`PVR_MEMLAYOUT_3DTWIDDLED`,
+    `pvr_image.c:49-71`): each level a power of two per axis, aligned to 4,
+    in 4x4x4 cubes in Morton order (bits y, x, z), within a cube 16 texels
+    per slice, each slice a twiddled 4x4 square (`morton_3d` in `target.h`
+    after `pco/usclib/tex.cl:153-212`).
+  - Compressed layered textures twiddle their 4x4 blocks like texels.
+  - 1D textures without mipmaps stay linear: one row is the same in both
+    layouts, and it stays a render target. With mipmaps the TPU walks
+    power-of-two levels, which the tight linear chain does not have.
 - **Linear layout:** a view takes `linear_offset(level, first_layer)`.
   Arrays keep the layers of a level together, so a layer of a mipmapped
-  linear array is sampled one level at a time. Typed 2D, cube and 3D state
-  reads twiddled texels, so those are declined on linear storage.
-- **2D and 1D array targets** are declined: BXE-4-32 has no
-  `tpu_array_textures`. Mesa's compiler clamps the layer index, multiplies
-  it by the layer stride and samples through a texture address override
-  (`pco_nir_tex.c`); the USC code generator has no such path yet.
+  linear array is sampled one level at a time; since mipmapped arrays are
+  twiddled, that decline is only reached for multisampled, tiled or
+  depth/stencil storage. Typed cube and 3D state reads twiddled texels: cube
+  maps and 3D textures always get the twiddled layout at creation, the
+  linear decline is only reached for storage gpu-srv made without
+  `pipe_tex_size`.
+- **2D and 1D array targets:** BXE-4-32 has no `tpu_array_textures`, so the
+  compiler turns the layer into the image address, like Mesa's
+  `pco_nir_tex.c:656-690` (own code): `clamp(floor(layer + 0.5), 0,
+  layers - 1)` (GL 4.6 8.14.2) from `fma`, `max`, `min` and `pck.u32.rtz`,
+  then `imadd64` gives `base + index * stride` as the 64-bit texture
+  address override (`tao`) of the general `smp`. The image state is typed
+  2D or 1D of the view's first layer with depth = layers. TAO needs a
+  per-pixel LOD word (`pplod`), so plain sampling passes LOD bias 0.
+- **Per-unit shader data (`usc::TexMeta`):** units whose arrays,
+  `texelFetch` or `textureSize` the shader uses get 12 more shared dwords
+  behind the image/sampler state of all units it declares
+  (`tex_meta_reg`): layer maximum (float), layer stride, base address
+  lo/hi, base level width and height (+0.5, float), layer count, level
+  count, and a point sampler with all levels and clamp-to-edge for
+  `texelFetch`. `raster::build_shared_state` fills them; the shared state
+  block moved to General heap `0x17500` (640 bytes, inside the PPP region),
+  `usc_sharedsize` and the DOUTD count follow `frag_shared_dwords`.
+- **General `smp`:** besides the hardware-verified 2D form, the compiler
+  emits the `smp` backend for 1D, 2D, rectangle and the arrays with LOD
+  bias (`Txb`), replace (`Txl`), gradients (`Txd`, two words per
+  coordinate), `texelFetch` (float texel coordinates with `nncoords` and
+  LOD replace, `pco_nir_tex.c:727-730`) and `textureSize` (shader math on
+  the meta words: `max(1, trunc((w + 0.5) * 2^-lod))`). Data words follow
+  `pco_nir_tex.c:230-350`: coordinates, LOD, TAO address, in that order.
+  3D and cube maps compile but `hook_raster` still sends them to software
+  until they ran on the board; texel offsets and gather are declined.
+- **Conversions:** `F2I`/`F2U` use `pck.s32`/`pck.u32` with round toward
+  zero, `I2F`/`U2F` `unpck.s32`/`unpck.u32` (`pco_trans_nir.c:3711-3734`).
+  The group assembler for these (`Group` in `usc.cc`) packs the operand
+  variants of `pco_isa.py`; a host cross-check against the generated Mesa
+  packers gave 0 differences in 57378 random groups, and `enc_smp` emits the
+  same bytes as the verified `enc_smp2d`.
+- **Sampler LOD clamp:** without a mipmap filter the clamp is
+  `[min(min_lod, 0.25), min(max_lod, 0.25)]` instead of `[0, 0]`: the TPU
+  picks the minification filter by the sign of the clamped LOD (Mesa
+  `pvr_arch_sampler.c:93-110`), and 0.25 still rounds to the base level.
+- **Cube face spacing:** faces are 4 KiB apart like any layers.
+  `CR_TPU.TAG_CEM_4K_FACE_PACKING_EN` (bit 5, `cr.xml:1289-1320`) is not
+  written: Mesa only sets it for BRN 49927 (`pvr_arch_job_render.c:806-816`,
+  `pvr_arch_job_compute.c:164-171`), which BXE-4-32 does not have
+  (`bxe-4-32.h`), and the register's MMIO offset is neither in Linux nor
+  Mesa. Mesa aligns faces to 4 KiB regardless (`pvr_device.c:1105-1112`,
+  `pvr_image.c:189-196`), so the layout matches both settings for faces of
+  4 KiB or more.
 - **Render targets and blit destinations** may be any level or layer of a
   linear texture, since gpu-srv's surface starts there. Twiddled layers are
   not render targets.
 - **Blit sources** in the twiddled layout are sampled as a 2D view of their
   level and layer.
+
+Host tests: `test/tpu_test.sh` compiles fragment shaders with `usc.cc`,
+builds the texture state, layout and shared registers with the driver code
+and runs them on a USC/TPU model (`test/rogue_model.h`: group decoder after
+`pco_isa.py`, operand routing after `pco_map.py`, sampling after
+`texstate.xml`), compared with the software pipe's sampling of a linear copy:
+random 1D/2D textures and arrays (layers, views, base/max level, levels,
+nearest/linear/mipmap filters, wraps, bias), with `texture`, `textureLod`,
+`texture` with bias, `textureGrad`, `texelFetch` and `textureSize`, plus GL
+layer rounding at every half. `test/tex_test.sh` checks layouts and state
+words.
+
+UNVERIFIED on hardware (host model and Mesa sources only):
+- `smp` with `tao` + `pplod`, LOD replace, gradients, `nncoords` for
+  `texelFetch`, 1D `smp`, and the TAO address as a full byte address.
+- TPU level extents of twiddled non-power-of-two textures: the allocation
+  uses `pow2(w) >> l` (Mesa `pvr_image.c`), Mesa's usclib twiddle
+  `pow2(w >> l)`; they differ for non-power-of-two mipmapped textures. The
+  driver and model follow the allocation.
+- LOD from base level texel space with `baselevel` and level 0 extents in
+  the image state.
+- The 3D twiddle and 4x4-block twiddling of compressed layered textures.
+- `pck`/`unpck` integer conversions, `imadd64`, and `exp2` being exact for
+  integer arguments (`textureSize`).
+- The relocated shared state block at `0x17500` and `usc_sharedsize` above
+  16 dwords.
+- The 0.25 LOD clamp of single-level samplers.
+- Cube faces 4 KiB apart without `TAG_CEM_4K_FACE_PACKING_EN`.
+- Already before this: STRIDE textures with a tight linear mip chain.
+
 Texture destinations may be partial-masked, `kColor0` output or saturated:
 the compiler applies `max`/`min` clamps before writing the output/register.
 Up to two fragment sampler units are supported: each unit's sampler/image state occupies eight shared dwords (sh0..3
-sampler and sh4..7 image for unit 0, sh8..15 for unit 1), loaded by the PDS
+sampler and sh4..7 image for unit 0, sh8..15 for unit 1), followed by the TexMeta words, loaded by the PDS
 texture-state DOUTD program at `TA_STATE_PDS_TEXUNICODEBASE` /
 `TA_STATE_PDS_TEXTUREDATABASE` (PPP `pres_pds_state_ptr2` and
 `pds_texturestatesize`).  The PPP `usc_sharedsize` field must cover all loaded
@@ -716,12 +798,13 @@ alpha test/discard/loops requiring comparisons and control flow.
 
 Blending and colour mask stay on hardware for the supported factors and
 equations; logic ops, dual-source factors and multiple colour targets are
-still declined to software.  Texture support is limited to two 2D/rectangle
-float samplers per fragment shader and linear RGBA8/BGRA8 or packed 16-bit
-STRIDE targets (with mipmaps for 2D); more samplers, cube map, S3TC and other
-layouts are declined and covered by `gltest`/software paths.
-The layered twiddled layout, cube and layer views and the level/layer
-targets are host tested only (`test/tex_test.sh`), not yet on the board.
+still declined to software.  Texture support is limited to two float
+samplers per fragment shader of 1D, 2D, rectangle, 1D array and 2D array
+targets; more samplers, cube maps, 3D textures, texel offsets and gather
+are declined and covered by `gltest`/software paths.
+The layered twiddled layout, array sampling, cube and layer views and the
+level/layer targets are host tested only (`test/tex_test.sh`,
+`test/tpu_test.sh`), not yet on the board; see the UNVERIFIED list above.
 
 The driver does not advertise GL/Vulkan capabilities it cannot execute:
 `pipe_caps` reports level `kSm3`, `kPipeFeatHw | kPipeFeatFallback` and

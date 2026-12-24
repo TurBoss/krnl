@@ -96,10 +96,13 @@ Program coeff_noperspective_vec4(uint32_t f16_off) {
 }
 
 Program texture_state_data(uint64_t state_va, uint32_t num_units) {
-    Program p{};
     if (num_units == 0u) num_units = 1u;
     if (num_units > 8u) num_units = 8u;
-    const uint32_t dwords = num_units * 8u;
+    return shared_state_data(state_va, num_units * 8u);
+}
+
+Program shared_state_data(uint64_t state_va, uint32_t dwords) {
+    Program p{};
     p.data[0] = static_cast<uint32_t>(state_va);
     p.data[1] = static_cast<uint32_t>(state_va >> 32u);
     p.data[2] = 0x90000000u | (dwords & 0xfffu); // DOUTD: 8 dwords/unit into common store, last

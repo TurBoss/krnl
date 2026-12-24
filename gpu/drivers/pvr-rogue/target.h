@@ -122,6 +122,18 @@ constexpr uint64_t twiddled_2d_size(uint32_t w, uint32_t h, uint32_t bpp) {
     return uint64_t{next_pow2(w)} * next_pow2(h) * bpp;
 }
 
+// 3D twiddle index in a w x h x d level (powers of two, each at least 4): 4x4x4 cubes in y, x, z bit order, in a cube
+// the four z slices one after another, each 2D twiddled (Mesa pco/usclib/tex.cl:153-212)
+constexpr uint32_t morton_3d(uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d) {
+    uint32_t cube = 0u, shift = 0u;
+    for (uint32_t bit = 0u, mw = w / 4u, mh = h / 4u, md = d / 4u; mw > 1u || mh > 1u || md > 1u; ++bit) {
+        if (mh > 1u) cube |= ((y >> (bit + 2u)) & 1u) << shift++, mh >>= 1u;
+        if (mw > 1u) cube |= ((x >> (bit + 2u)) & 1u) << shift++, mw >>= 1u;
+        if (md > 1u) cube |= ((z >> (bit + 2u)) & 1u) << shift++, md >>= 1u;
+    }
+    return cube * 64u + (z & 3u) * 16u + morton_2d(x & 3u, y & 3u, 4u, 4u);
+}
+
 inline void twiddle_2d_copy(uint8_t* dst, const uint8_t* src, uint32_t w, uint32_t h,
                             uint32_t src_pitch, uint32_t bpp) {
     const uint32_t pw = next_pow2(w), ph = next_pow2(h);
