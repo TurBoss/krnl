@@ -30,6 +30,7 @@ static emu::Card g_emu;
 static emu::crimesim::Sim g_sim;
 
 namespace fb::crime {
+void init_3d(CrimeDev*) {} // crime3d_test.cc tests the 3D
 uint32_t r32(uintptr_t, uint32_t off) { return g_emu.r32(off); }
 void w32(uintptr_t, uint32_t off, uint32_t v) { g_emu.w32(off, v); }
 void w64(uintptr_t, uint32_t off, uint64_t v) { g_emu.w64(off, v); }

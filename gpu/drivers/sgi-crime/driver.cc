@@ -190,6 +190,8 @@ bool re_reset(CrimeDev* d) {
     d->fifo_full = intf_full(d->intf_ctl), d->room = 0;
     if (!wait_for(d, [&] { return re_idle(re_r32(d, kReStatus)); })) return false;
     re_load_scratch_tlbs(d);
+    for (Bound& b : d->bound) b = Bound{};
+    d->tex_bound = ~0ull, d->drawmode = ~0u;
     mb();
     d->re_ok = wait_for(d, [&] { return re_idle(re_r32(d, kReStatus)); });
     return d->re_ok;
@@ -245,6 +247,7 @@ bool setup(CrimeDev* d) {
     d->intf_ctl = kIntfCtl;
     if (!re_reset(d) && d->ring) usr::KlogLine(*d->ring).s("[crime] RE did not become idle after reset");
     init_2d(d);
+    init_3d(d);
     return display_init(d);
 }
 

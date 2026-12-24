@@ -74,6 +74,13 @@ struct CrimeDev {
     Bound bound[3]; // TLB A (destination), B (source), C (depth and stencil)
     gpu::Vec<uint8_t> stage; // linear rows of a CPU view across tiles
     bool staged = false;     // the open view is in stage
+    uint32_t drawmode = ~0u; // of the pixel pipe, ~0: not known
+    uint64_t tex_bound = ~0ull; // texture the texture TLB maps
+    uint32_t tex_tiles = 0;
+    gpu::Vec<uint32_t> zs_rows; // depth words of a read or write
+    gpu::Vec<void*> views;      // TexelView records of crime_3d.cc
+    uint32_t views_used = 0;
+    uint64_t tris = 0, draws = 0;
 };
 
 constexpr uint32_t kTiling = 1; // ColorSurf::tiling of buffers in CRIME tiles
@@ -112,6 +119,7 @@ void hw_wait_idle_hook(FbDev* self);
 // Tiled colour buffers and 2D (crime_2d.cc)
 bool tlb_bind(CrimeDev* d, uint32_t tlb, const ColorSurf& c);
 void init_2d(CrimeDev* d);
+void init_3d(CrimeDev* d); // crime_3d.cc
 
 // Display (crime_display.cc)
 int32_t gbe_pll(uint32_t revision, int32_t pixclock_ps, Timing& t);

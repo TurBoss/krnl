@@ -1,0 +1,143 @@
+// Host test of the CRIME 3D: what the driver sends to crimesim, the bit-exact model of the O2 rendering engine, gives the
+// picture the software pipe draws from the same state and triangles
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#define main fixed_main
+#include "gpu-srv/test/fixed_test.cc"
+#undef main
+#include "drivers/sgi-crime/driver.cc"
+#include "drivers/sgi-crime/crime_display.cc"
+#include "drivers/sgi-crime/crime_2d.cc"
+#include "drivers/sgi-crime/crime_3d.cc"
+#include "drivers/sgi-crime/test/emu.h"
+#include "drivers/sgi-crime/test/re_sim.h"
+#include "drivers/common/test/fixed_driver.h"
+
+extern "C" {
+char __user_image_end[16]; // for the probe, which is not part of this test
+}
+
+static emu::Card g_emu;
+static emu::crimesim::Sim g_sim;
+
+namespace fb::crime {
+uint32_t r32(uintptr_t, uint32_t off) { return g_emu.r32(off); }
+void w32(uintptr_t, uint32_t off, uint32_t v) { g_emu.w32(off, v); }
+void w64(uintptr_t, uint32_t off, uint64_t v) { g_emu.w64(off, v); }
+} // namespace fb::crime
+
+namespace {
+
+namespace C = fb::crime;
+using C::g_crime;
+
+std::vector<uint8_t> g_pool(16u << 20);
+
+// The pool's tiles at shuffled device addresses, crimesim behind the framebuffer and texture TLBs
+void open_card() {
+    g_emu = emu::Card{};
+    g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
+    g_emu.reset_gbe();
+    std::fill(g_pool.begin(), g_pool.end(), 0), std::fill(g_vram.begin(), g_vram.end(), 0);
+    C::CrimeDev& d = g_crime;
+    d = C::CrimeDev{};
+    d.mmio = 0x10000000;
+    const uint32_t n = static_cast<uint32_t>(g_pool.size() >> C::kTileShift);
+    std::vector<uint32_t> ids(C::kTileIdMask + 1);
+    for (uint32_t i = 0; i < ids.size(); ++i) ids[i] = i;
+    for (uint32_t i = static_cast<uint32_t>(ids.size()) - 1; i > 1; --i) std::swap(ids[i], ids[1 + rnd(i)]);
+    (void)d.tile_dev.resize(n);
+    for (uint32_t t = 0; t < n; ++t) {
+        d.tile_dev[t] = ids[t + 1] << C::kTileShift;
+        g_emu.map_tile(d.tile_dev[t], g_pool.data() + (size_t{t} << C::kTileShift));
+    }
+    d.pool_bytes = g_pool.size();
+    d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_pool.data());
+    g_sim = emu::crimesim::Sim{};
+    g_sim.error = [](const std::string& s) { check(false, "crimesim: %s (%s)", s.c_str(), g_where.c_str()); };
+    auto lane = [](uint32_t reg, uint32_t i) -> uint8_t* {
+        const uint32_t id = static_cast<uint32_t>(g_emu.tlb[reg] >> (48 - 16 * i)) & 0xffff;
+        return id & C::kTlbIdValid ? g_emu.dev_ptr(uint64_t{id & C::kTileIdMask} << C::kTileShift) : nullptr;
+    };
+    g_sim.tile = [lane](unsigned tlb, unsigned tx, unsigned ty) { return lane(tlb * C::kReTlbFbRegs + ty * 4 + tx / 4, tx & 3); };
+    g_sim.tex = [lane](unsigned slot) { return lane((C::kReTlbTex - C::kReTlbFb) / 8 + slot / 4, slot & 3); };
+    g_emu.pipe = [](uint32_t off, uint64_t v, bool is64) { emu::crimesim::sim_write(&g_sim, off, v, is64); };
+    check(C::setup(&d) && d.re_ok, "setup");
+    d.base.mode_missing = on_missing;
+    g_rig.name = "CRIME", g_rig.dev = &d.base, g_rig.vram = &g_pool;
+    g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
+    g_rig.units = 1, g_rig.tiled_color = true, g_rig.lod_clamps = false, g_rig.lod_bias = false, g_rig.stipple4 = false;
+    g_rig.color_fmts = {PipeFmt::kR8G8B8A8Unorm}, g_rig.window_fmt = PipeFmt::kR8G8B8A8Unorm;
+    g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ24UnormS8Uint; };
+    g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv;
+    g_rig.subpixel = 64, g_rig.subpixel_bits = 6, g_rig.in_range = true;
+    g_rig.open = [] { open_card(); };
+    // three scenes in four without what the RE has not: the colour sum after texturing, wrapping stencil operations
+    g_rig.scene = [](P::State& st, P::Fixed& f) {
+        if (one_in(4)) return;
+        if (fb::tnl::tex_units(st)) f.frag_flags &= ~abi::kPipeFragColorSum;
+        using O = abi::PipeStencilOp;
+        for (P::Stencil* s : {&st.ds.front, &st.ds.back})
+            for (O* o : {&s->fail, &s->zfail, &s->zpass}) *o = *o == O::kIncrWrap ? O::kIncrSat : *o == O::kDecrWrap ? O::kDecrSat : *o;
+    };
+    g_rig.lod_error = 0.15f; // log2 as exponent and mantissa - 1 (0.086 off at most), trilinear weights in 1/16
+    g_rig.fragment = [](const P::State&, uint32_t, const emu::Color&, const emu::Color*, emu::Color&) { return false; };
+    g_rig.finish = [] { C::hw_wait_idle_hook(dev()); };
+    g_rig.counts = [] {
+        char t[160];
+        snprintf(t, sizeof(t), "%lu triangles in %lu draws, %lu primitives, %lu pixels in crimesim", static_cast<unsigned long>(g_crime.tris),
+                 static_cast<unsigned long>(g_crime.draws), g_sim.prims, g_sim.pixels);
+        return std::string(t);
+    };
+}
+
+void test_notes() {
+    open_card();
+    const P::Texture t = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 6, kTexAt);
+    auto run = [&](const char* name, bool tex, auto&& set) { expect_note(name, tex ? &t : nullptr, [] { return g_crime.tris; }, set); };
+    run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].src_a = abi::PipeBlendFactor::kDstColor; });
+    run("two-sided stencil", false, [](P::State& s, P::Fixed&) { s.ds.stencil = true, s.ds.back.ref = 3; });
+    run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kSubtract); });
+    run("texture environment scale", true, [](P::State&, P::Fixed& f) { f.unit[0].env.shift_rgb = 1; });
+    run("texture wrap mode", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToBorder; });
+    printf("notes: %u states drawn in software\n", g_note_software);
+}
+
+// Depth and stencil words after the MTE clears, a clear through the pixel pipe with part of the stencil bits, a draw
+void test_depth() {
+    open_card();
+    g_where = "depth";
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kR8G8B8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
+    check(st->zs.driver_zs, "tiled depth");
+    P::Clear c;
+    c.mask = abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks, c.depth = 0.5f, c.stencil = 0x5a;
+    check(dev()->pipe_clear(dev(), *st, c), "full clear");
+    g_rig.finish();
+    const uint32_t half = 0x5a000000u | static_cast<uint32_t>(0.5 * 16777215.0 + 0.5);
+    std::vector<uint32_t> z = pixels(st->zs, true);
+    check(z[0] == half && z.back() == half, "MTE clear: %08x %08x, want %08x", z[0], z.back(), half);
+    c.mask = abi::kPipeClearStencil, c.stencil = 0xff, st->ds.front.writemask = 0x0f, st->scissor_en = true, st->scissor = {10, 20, 30, 40};
+    check(dev()->pipe_clear(dev(), *st, c), "partial stencil clear");
+    g_rig.finish();
+    z = pixels(st->zs, true);
+    check(z[size_t{20} * kW + 10] == (half | 0x0f000000u) && z[size_t{59} * kW + 39] == (half | 0x0f000000u) && z[size_t{60} * kW + 39] == half && z[size_t{20} * kW + 9] == half,
+          "stencil clear in the pixel pipe: %08x %08x %08x %08x", z[size_t{20} * kW + 10], z[size_t{59} * kW + 39], z[size_t{60} * kW + 39], z[size_t{20} * kW + 9]);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
+    g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
+    g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
+    test_depth();
+    test_notes();
+    open_card();
+    test_levels(), test_pictures(rounds);
+    printf("CRIME 3D TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
+    fflush(stdout);
+    _Exit(g_fail ? 1 : 0);
+}
