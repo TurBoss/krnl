@@ -552,6 +552,34 @@ successive level offsets from the base stride and dimensions.  GL rectangle
 textures (`PipeTexTarget::kRect`, single-level) map to the same linear STRIDE
 image state with `non_normalized_coords` in the sampler word and the `nncoords`
 bit in the `smp2d` instruction, so texel-unit coordinates sample directly.
+
+Layers and texture views (`FbDev::pipe_tex_views` set):
+- **Twiddled layout** (`pipe_tex_size`; uncompressed single-sample 2D arrays
+  and cubes): every layer or cube face holds its own mip chain, with
+  power-of-two level extents from the rounded-up level 0. With mipmaps the
+  chain runs down to 1x1, and layers are 4 KiB aligned when there is more
+  than one. This is the layer stride the TPU derives itself (Mesa
+  `pvr_image_setup_mip_levels`, `mipmaps_present` in `texstate.xml`).
+  - Typed image state takes layer `first_layer` of level 0 as `texaddr`,
+    the level 0 extent and `baselevel`.
+  - A 2D view of one layer uses `TEXTYPE_2D`, a cube view of six layers
+    `TEXTYPE_CUBE`.
+  - 3D textures keep levels one after another, the 2D-twiddled slices of a
+    level together. Mesa uses a 3D twiddle there (`PVR_MEMLAYOUT_3DTWIDDLED`);
+    this is open.
+- **Linear layout:** a view takes `linear_offset(level, first_layer)`.
+  Arrays keep the layers of a level together, so a layer of a mipmapped
+  linear array is sampled one level at a time. Typed 2D, cube and 3D state
+  reads twiddled texels, so those are declined on linear storage.
+- **2D and 1D array targets** are declined: BXE-4-32 has no
+  `tpu_array_textures`. Mesa's compiler clamps the layer index, multiplies
+  it by the layer stride and samples through a texture address override
+  (`pco_nir_tex.c`); the USC code generator has no such path yet.
+- **Render targets and blit destinations** may be any level or layer of a
+  linear texture, since gpu-srv's surface starts there. Twiddled layers are
+  not render targets.
+- **Blit sources** in the twiddled layout are sampled as a 2D view of their
+  level and layer.
 Texture destinations may be partial-masked, `kColor0` output or saturated:
 the compiler applies `max`/`min` clamps before writing the output/register.
 Up to two fragment sampler units are supported: each unit's sampler/image state occupies eight shared dwords (sh0..3
@@ -692,6 +720,8 @@ still declined to software.  Texture support is limited to two 2D/rectangle
 float samplers per fragment shader and linear RGBA8/BGRA8 or packed 16-bit
 STRIDE targets (with mipmaps for 2D); more samplers, cube map, S3TC and other
 layouts are declined and covered by `gltest`/software paths.
+The layered twiddled layout, cube and layer views and the level/layer
+targets are host tested only (`test/tex_test.sh`), not yet on the board.
 
 The driver does not advertise GL/Vulkan capabilities it cannot execute:
 `pipe_caps` reports level `kSm3`, `kPipeFeatHw | kPipeFeatFallback` and
