@@ -939,6 +939,12 @@ void tcp_detach(const Iface* ifc) {
 }
 
 void tcp_flush() {
+    // The connection that has waited longest comes first.
+    for (size_t i = 0, k = g_dirty.size(); i + 1 < k; ++i) {
+        Conn* const c = g_dirty[i];
+        g_dirty[i] = g_dirty[--k];
+        g_dirty[k] = c;
+    }
     while (!g_dirty.empty()) {
         Conn* c = g_dirty.back();
         g_dirty.pop();
