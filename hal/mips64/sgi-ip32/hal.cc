@@ -125,6 +125,44 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint3
     mmio_w32(kMacePciBase + kMacePciCfgDat, val);
 }
 
+// IP32 RAM: the first 256 MiB mirrored at 0, all of it (up to 1 GiB) at 0x40000000
+constexpr hal::PhysAddr kRamLowEnd    = 0x10000000ULL;
+constexpr hal::PhysAddr kRamHighBase  = 0x40000000ULL;
+constexpr hal::PhysAddr kRamHighEnd   = 0x80000000ULL;
+// XKPHYS with the attribute RAM is mapped with (aspace_map_page: CCA 3, cacheable noncoherent)
+constexpr uint64_t      kXkphysNoncoherent = 0x9800000000000000ULL;
+
+// Cached address of RAM range [pa, pa + len) for hit cache ops, 0 outside RAM
+constexpr uint64_t ram_cached_va(hal::PhysAddr pa, size_t len) {
+    const hal::PhysAddr end = pa + len;
+    if (end < pa) return 0;
+    if (end <= kRamLowEnd || (pa >= kRamHighBase && end <= kRamHighEnd)) return kXkphysNoncoherent | pa;
+    return 0;
+}
+static_assert(ram_cached_va(0x40001000ULL, 4096) == 0x9800000040001000ULL);
+static_assert(ram_cached_va(0x00002000ULL, 4096) == 0x9800000000002000ULL);
+static_assert(ram_cached_va(0x0FFFF000ULL, 0x2000) == 0 && ram_cached_va(0x7FFFF000ULL, 0x2000) == 0);
+
+// IP32 does not snoop: write back and invalidate the lines of a range. The write-back secondary caches of
+// R10000/R12000/R14000/R16000 and RM7000 take Hit_Writeback_Invalidate_S; R5000/RM52xx secondary caches write through.
+void cache_clean(hal::PhysAddr pa, size_t len) {
+    const uint64_t va = ram_cached_va(pa, len);
+    if (!len || !va) return;
+    uint32_t prid = 0;
+    asm volatile("mfc0 %0, $15" : "=r"(prid));
+    const uint32_t imp = prid >> 8 & 0xFFu;
+    const bool sc_wb = imp == 0x09 || imp == 0x0E || imp == 0x0F || imp == 0x10 || imp == 0x27;
+    const uintptr_t start = static_cast<uintptr_t>(va & ~uint64_t{15});
+    const uintptr_t end = static_cast<uintptr_t>(va + len);
+    for (uintptr_t a = start; a < end; a += 16)
+        asm volatile(".set push; .set mips3; cache 0x15, 0(%0); .set pop" : : "r"(a) : "memory");
+    if (sc_wb) {
+        for (uintptr_t a = start & ~uintptr_t{31}; a < end; a += 32)
+            asm volatile(".set push; .set mips3; cache 0x17, 0(%0); .set pop" : : "r"(a) : "memory");
+    }
+    asm volatile("sync" ::: "memory");
+}
+
 void poll_mace_rx() {
     if (g_state.callbacks && g_state.callbacks->on_irq && (mmio_r8(kMaceUartBase + 0x500) & 1u)) {
         g_state.callbacks->on_irq(kConsoleIrq);
@@ -176,6 +214,7 @@ extern "C" [[noreturn]] void hal_main() {
         .phys_write         = phys_write,
         .phys_zero          = phys_zero,
         .icache_sync        = icache_sync,
+        .cache_clean        = cache_clean,
         .copy_from_user     = copy_from_user,
         .copy_to_user       = copy_to_user,
         .task_init_context  = task_init_context,
