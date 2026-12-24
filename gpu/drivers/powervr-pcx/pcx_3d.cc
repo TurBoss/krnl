@@ -120,7 +120,7 @@ bool fog_compute(PcxDev* d, const pipe::State& st, uint32_t* table, uint32_t& rg
         if (gl_fog_amount(f, fog_distance(d, st, m)) > 0.5f) lo = m;
         else hi = m;
     }
-    amount = static_cast<uint32_t>(cl(fm::iround(fm::log2(fm::max(lo * 2147483648.0f / 128.0f, 1.0f))), 0, 31));
+    amount = static_cast<uint32_t>(cl<int32_t>(fm::iround(fm::log2(fm::max(lo * 2147483648.0f / 128.0f, 1.0f))), 0, 31));
     float err_table = 0.0f, err_vendor = 0.0f; // mean error of both lookups against GL (the blend scales by f / 256)
     for (uint32_t i = 0; i < kSamples; ++i) {
         const float df = (static_cast<float>(i) + 0.5f) * dmax / kSamples;
@@ -520,7 +520,7 @@ bool tex_rows(PcxDev* d, const pipe::Texture& t, uint32_t level, uint32_t layer,
     if (t.driver_layout) {
         SrcLayout l;
         if (!l.init(t) || level >= l.levels) return false;
-        base = l.off[level], pitch = mx(t.width >> level, 1u) * cpp;
+        base = l.off[level], pitch = mx<uint32_t>(t.width >> level, 1u) * cpp;
     } else {
         pitch = t.pitch ? t.pitch : t.width * cpp;
     }

@@ -32,8 +32,8 @@ constexpr uint32_t vkey(uint32_t fmt, uint32_t mod, uint32_t ref, uint32_t ps, u
     return fmt | mod << 3 | ref << 6 | ps << 14 | pt << 17 | flip << 20 | uint32_t{mip} << 22 | l2 << 23 | uint32_t{white} << 27;
 }
 
-uint32_t level_w(const pipe::Texture& t, uint32_t l) { return mx(t.width >> l, 1u); }
-uint32_t level_h(const pipe::Texture& t, uint32_t l) { return t.target == abi::PipeTexTarget::k1D ? 1u : mx(t.height >> l, 1u); }
+uint32_t level_w(const pipe::Texture& t, uint32_t l) { return mx<uint32_t>(t.width >> l, 1u); }
+uint32_t level_h(const pipe::Texture& t, uint32_t l) { return t.target == abi::PipeTexTarget::k1D ? 1u : mx<uint32_t>(t.height >> l, 1u); }
 
 struct VParams {
     TexFmt fmt;
@@ -204,8 +204,8 @@ bool build_variant(PcxDev* d, const pipe::Texture& t, const VParams& p, TexVaria
     const uint32_t levels = l.mipmap ? log2 + 1 : 1;
     for (uint32_t k = 0; k < levels; ++k) {
         const uint32_t nk = n >> k, lk = log2 - k;
-        const uint32_t cw = mx(p.w2 >> (k + dr), 1u), ch = mx(p.h2 >> (k + dr), 1u);
-        bool ok = level_copy(d, t, p, k + dr, mx(p.gw >> (k + dr), 1u), mx(p.gh >> (k + dr), 1u), cw, ch, prev.data(), pw, ph, cur);
+        const uint32_t cw = mx<uint32_t>(p.w2 >> (k + dr), 1u), ch = mx<uint32_t>(p.h2 >> (k + dr), 1u);
+        bool ok = level_copy(d, t, p, k + dr, mx<uint32_t>(p.gw >> (k + dr), 1u), mx<uint32_t>(p.gh >> (k + dr), 1u), cw, ch, prev.data(), pw, ph, cur);
         if (!ok && k == 0 && dr) ok = level_copy(d, t, p, 0, p.gw, p.gh, cw, ch, nullptr, 0, 0, cur); // the base image resampled
         if (!ok) {
             lmem_retire(d, v.off, v.bytes, v.mirror, 0);
@@ -221,7 +221,7 @@ bool build_variant(PcxDev* d, const pipe::Texture& t, const VParams& p, TexVaria
         auto* dst = reinterpret_cast<volatile uint32_t*>(d->lmem + (off & ~3u));
         if (l.mipmap && (l.level_off[lk] & 1)) *dst = abi::cpu_to_le32(d->tex_words[0]); // the 1 x 1 level: low half word
         else tex_pack_dwords(d->tex_words.data(), count, dst);
-        d->stats.tex_bytes += mx(count * 2, 4u);
+        d->stats.tex_bytes += mx<uint32_t>(count * 2, 4u);
         prev.swap(cur);
         pw = cw, ph = ch;
     }
@@ -239,7 +239,7 @@ bool update_in_place(PcxDev* d, const pipe::Texture& t, const VParams& p, TexVar
         t.target != abi::PipeTexTarget::k2D || (v.mipmap && p.base + p.log2 > p.last))
         return false;
     for (uint32_t k = 0; k < levels; ++k)
-        if (level_w(t, p.base + k) != mx(n >> k, 1u) || level_h(t, p.base + k) != mx(n >> k, 1u)) return false;
+        if (level_w(t, p.base + k) != mx<uint32_t>(n >> k, 1u) || level_h(t, p.base + k) != mx<uint32_t>(n >> k, 1u)) return false;
     TexLayout l;
     tex_layout(l, p.log2, v.mipmap, p.fmt);
     SrcLayout sl;
@@ -249,7 +249,7 @@ bool update_in_place(PcxDev* d, const pipe::Texture& t, const VParams& p, TexVar
     uint8_t rgba[64 * 4];
     for (uint32_t k = 0; k < levels; ++k) {
         if (!(v.dirty_levels >> k & 1)) continue;
-        const uint32_t nk = mx(n >> k, 1u), lk = p.log2 - k, b = mn(nk, 8u);
+        const uint32_t nk = mx<uint32_t>(n >> k, 1u), lk = p.log2 - k, b = mn<uint32_t>(nk, 8u);
         const int x0 = cl(int{v.box[k][0]}, 0, static_cast<int>(nk)) & ~static_cast<int>(b - 1);
         const int y0 = cl(int{v.box[k][1]}, 0, static_cast<int>(nk)) & ~static_cast<int>(b - 1);
         const int x1 = static_cast<int>(fixed::align_to(static_cast<uint32_t>(cl(int{v.box[k][2]}, 0, static_cast<int>(nk))), b));
@@ -268,7 +268,7 @@ bool update_in_place(PcxDev* d, const pipe::Texture& t, const VParams& p, TexVar
                     *reinterpret_cast<volatile uint32_t*>(d->lmem + (off0 & ~3u)) = abi::cpu_to_le32(words[0]);
                 else
                     tex_pack_dwords(words, b * b, reinterpret_cast<volatile uint32_t*>(d->lmem + off0 + 2 * twiddle(bx, by)));
-                d->stats.tex_bytes += mx(b * b * 2, 4u);
+                d->stats.tex_bytes += mx<uint32_t>(b * b * 2, 4u);
             }
     }
     ++d->stats.tex_inplace;
@@ -473,7 +473,7 @@ bool tex_use(PcxDev* d, const pipe::State& st, TexMod mod, uint8_t ref, bool opa
     bool pad_s = is_clamp(dir_s) && 2 * w <= kMaxTexSize, pad_t = is_clamp(dir_t) && 2 * h <= kMaxTexSize;
     const bool shrink_s = is_clamp(dir_s) && !pad_s, shrink_t = is_clamp(dir_t) && !pad_t;
     const uint32_t ns = pad_s ? 2 * w : w, nt = pad_t ? 2 * h : h;
-    p.log2 = mn(fixed::log2_floor(mx(mx(ns, nt), 1u << kMinTexLog2)), kMaxTexLog2);
+    p.log2 = mn(fixed::log2_floor(mx<uint32_t>(mx(ns, nt), 1u << kMinTexLog2)), kMaxTexLog2);
     // mirrored repeat: replicated mirror where it fits, else the hardware flip
     bool flip_s = false, flip_t = false;
     p.place_s = pad_s ? pad_place(dir_s) : uint8_t{kPlaceRepeat};
@@ -544,14 +544,14 @@ bool tex_use(PcxDev* d, const pipe::State& st, TexMod mod, uint8_t ref, bool opa
         v = &s->var[s->nvar - 1];
     }
     const float n = static_cast<float>(1u << v->log2);
-    const uint32_t wd = mx(w >> v->drop, 1u), hd = mx(h >> v->drop, 1u);
+    const uint32_t wd = mx<uint32_t>(w >> v->drop, 1u), hd = mx<uint32_t>(h >> v->drop, 1u);
     ps.us = shrink_s ? (static_cast<float>(wd) - 1.0f) / n : static_cast<float>(wd) / n;
     ps.uo = shrink_s ? 0.5f / n : 0.0f;
     ps.vs = shrink_t ? (static_cast<float>(hd) - 1.0f) / n : static_cast<float>(hd) / n;
     ps.vo = shrink_t ? 0.5f / n : 0.0f;
     // clamps by the pad reach as far as it, shrunk maps to the edge
     auto reach = [&](bool pad, bool shrink, uint8_t place, uint32_t size, uint32_t k) {
-        const float r = pad ? static_cast<float>(n - static_cast<float>(size >> v->drop)) / static_cast<float>(mx(size >> v->drop, 1u)) : 0.0f;
+        const float r = pad ? static_cast<float>(n - static_cast<float>(size >> v->drop)) / static_cast<float>(mx<uint32_t>(size >> v->drop, 1u)) : 0.0f;
         d->tc_lo[k] = pad || shrink ? (place == kPlaceBorder ? -r : -0.5f * r) : -fm::inf();
         d->tc_hi[k] = pad || shrink ? 1.0f + (place == kPlaceBorder ? r : 0.5f * r) : fm::inf();
     };
