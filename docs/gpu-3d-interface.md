@@ -607,8 +607,9 @@ Closest modes a driver keeps on common paths also with `fixed_sw` on, where a so
   wrap mode for s and t; ViRGE games use them on nearly every textured draw.
 - 3dfx-voodoo: trilinear filters (one pass on one TMU), one filter for both directions with mipmaps, GL_CLAMP with
   linear filters: Glide games draw these on most textured triangles. The Voodoo2 also draws mirrored repeat as
-  repeat (its tLOD has no mirror bits). Software cannot read its texture memory, so its textured closest modes stay
-  in hardware with `fixed_sw` on.
+  repeat (its tLOD has no mirror bits). This and its other textured closest modes stay in hardware with `fixed_sw` on,
+  because TMU memory is write only (spec 10): software has no CPU view of the texture (`pipe_sw[kept:texture layout
+  without CPU view]`).
 - nv-nv1: painter's order instead of a depth buffer, the NV1 has none; every draw with depth would go to the CPU.
 - sis-315: GL_CLAMP with linear filters.
 
