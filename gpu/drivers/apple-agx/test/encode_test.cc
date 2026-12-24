@@ -7,6 +7,7 @@
 #include "drivers/apple-agx/format.h"
 #include "drivers/apple-agx/hooks.h"
 #include "agx_sim.h"
+#include "../../../../tests/host/caps_file.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -2467,18 +2468,11 @@ void t_queries() {
     check("hooks attach", attach_pipe(dev, b) && dev.pipe_query_create && dev.pipe_query_result);
     abi::PipeCaps caps{};
     dev.pipe_caps(&dev, caps);
-    // AGX_CAPS_OUT=file: PipeCaps, the PipeFmt count and each format's caps, for gl_glsl_test caps (run_tests.sh)
+    // AGX_CAPS_OUT=file: the caps for gl_glsl_test caps (tests/host/run_tests.sh)
     if (const char* out = std::getenv("AGX_CAPS_OUT")) {
         abi::PipeCaps fc = caps;
         if (dev.pipe_tex_views) fc.features |= abi::kPipeFeatTexView; // as gpu-srv reports it
-        FILE* f = std::fopen(out, "wb");
-        const uint32_t n = static_cast<uint32_t>(abi::PipeFmt::kCount);
-        bool ok = f && std::fwrite(&fc, sizeof(fc), 1, f) == 1 && std::fwrite(&n, 4, 1, f) == 1;
-        for (uint32_t i = 0; ok && i < n; ++i) {
-            const uint32_t v = dev.pipe_fmt_caps(&dev, static_cast<abi::PipeFmt>(i));
-            ok = std::fwrite(&v, 4, 1, f) == 1;
-        }
-        check("caps written", f && !std::fclose(f) && ok);
+        check("caps written", write_caps_file(out, fc, [&](abi::PipeFmt f) { return dev.pipe_fmt_caps(&dev, f); }));
     }
     check_eq("samples bits", caps.samples_bits, 64);
     check_eq("sample counts of the GPU the encoder supports", caps.sample_counts, 1 | 2 | 4);

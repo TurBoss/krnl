@@ -5,6 +5,7 @@
 #include "drivers/nv-fermi/pipe.cc"
 #include "drivers/nv-fermi/lost.cc"
 #include "core/shader/glsl.h"
+#include "../caps_file.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -121,21 +122,12 @@ static std::vector<uint32_t> method_order(const uint32_t* p, uint32_t n) {
     return out;
 }
 
-// NVF_CAPS_OUT=file: PipeCaps, then the PipeFmt count and the caps of each format (libvk limit reports, as nvt_test)
+// NVF_CAPS_OUT=file: the caps for gl_glsl_test caps (libvk limit reports, as nvt_test)
 static int dump_caps(const char* path) {
     abi::PipeCaps caps{};
     pipe_caps(nullptr, caps);
     caps.features |= abi::kPipeFeatTexView; // what gpu-srv adds for nv-fermi's pipe_tex_views
-    FILE* f = std::fopen(path, "wb");
-    if (!f) return 1;
-    const uint32_t n = static_cast<uint32_t>(abi::PipeFmt::kCount);
-    std::fwrite(&caps, sizeof(caps), 1, f);
-    std::fwrite(&n, 4, 1, f);
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t fc = pipe_fmt_caps(nullptr, static_cast<abi::PipeFmt>(i));
-        std::fwrite(&fc, 4, 1, f);
-    }
-    return std::fclose(f) ? 1 : 0;
+    return write_caps_file(path, caps, [](abi::PipeFmt f) { return pipe_fmt_caps(nullptr, f); }) ? 0 : 1;
 }
 
 int main() {
