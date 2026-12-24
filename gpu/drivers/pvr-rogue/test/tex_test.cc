@@ -5,8 +5,13 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
+
+namespace usr {
+void free(void* p) { std::free(p); } // caches of pipe.cc
+} // namespace usr
 
 namespace pvr::rogue::rt {
 bool host_to_gpu(uintptr_t host, uint64_t, uint64_t& gpu) { return gpu = host & 0xffffffffffu, true; } // 40 bit GPU VA

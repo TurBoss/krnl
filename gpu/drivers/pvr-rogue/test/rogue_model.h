@@ -57,6 +57,8 @@ struct Quad {
     uint32_t coeff[256]{};    // iterator coefficients A, B, C per component, 4 apart
     uint32_t pixout[4][kLanes]{};
     float x[kLanes]{}, y[kLanes]{}; // sample positions the iterators evaluate at
+    float wrcp[kLanes]{};           // 1 / W stored by a perspective iteration
+    bool wstored = false;
     bool pe[kLanes] = {true, true, true, true};
     bool p0[kLanes]{};
     bool fed[kLanes]{}; // executed a visibility test: with feedback set the others are discarded
@@ -387,19 +389,32 @@ private:
         return true;
     }
 
-    // Iterate count components at coefficient offset coff: A x + B y + C
+    // Iterate count components at coefficient offset coff: A x + B y + C. Perspective control (pco_isa.py persp_ctl):
+    // iter_mul divides by the W coefficients at woff iterated alike, iter_mul_store also keeps 1 / W, mul_stored uses
+    // the kept value (the model's reading: the test gives planes of value / w and 1 / w)
     bool ditr(const uint8_t* b, uint32_t len) {
         if (len < 8u) return fail("short ditr");
-        const uint32_t dest = b[0], coff = b[1] & 0xfcu, p = b[1] & 3u, mode = b[2] & 3u;
+        const uint32_t dest = b[0], coff = b[1] & 0xfcu, p = b[1] & 3u, woff = b[2] & 0xfcu, mode = b[2] & 3u;
         uint32_t count = b[3] >> 4;
         if (!count) count = 16u;
-        if (p != 0u || mode != 0u || (b[4] & 0x41u)) return fail("ditr mode");
+        if (mode != 0u || (b[4] & 0x41u)) return fail("ditr mode");
+        if (p == 3u && !q_.wstored) return fail("ditr mul_stored without a stored W");
+        auto iter = [&](uint32_t k, uint32_t l) {
+            return f32(u32(f32(q_.coeff[k]) * q_.x[l] + f32(q_.coeff[k + 1u]) * q_.y[l] + f32(q_.coeff[k + 2u])));
+        };
+        float rcp[Quad::kLanes];
+        for (uint32_t l = 0; l < Quad::kLanes; ++l) rcp[l] = q_.wrcp[l];
+        if (p == 1u || p == 2u) {
+            if (woff + 2u >= 256u) return fail("ditr range");
+            for (uint32_t l = 0; l < Quad::kLanes; ++l) rcp[l] = 1.0f / iter(woff, l);
+            if (p == 2u) q_.wstored = true, std::memcpy(q_.wrcp, rcp, sizeof rcp);
+        }
         for (uint32_t c = 0; c < count; ++c)
             for (uint32_t l = 0; l < Quad::kLanes; ++l) {
                 const uint32_t k = coff + 4u * c;
                 if (k + 2u >= 256u || dest + c >= 256u) return fail("ditr range");
-                if (!wr(Op{1u, dest + c, true}, l, u32(f32(q_.coeff[k]) * q_.x[l] + f32(q_.coeff[k + 1u]) * q_.y[l] + f32(q_.coeff[k + 2u]))))
-                    return false;
+                const float v = iter(k, l);
+                if (!wr(Op{1u, dest + c, true}, l, u32(p ? v * rcp[l] : v))) return false;
             }
         q_.trace.push_back("ditr");
         return true;
@@ -905,7 +920,8 @@ private:
         return true;
     }
 
-    static uint32_t bpp_of(uint32_t fmt) { return fmt == 12u ? 4u : fmt == 18u ? 4u : fmt == 61u ? 16u : 0u; }
+    // U8 0, U8U8U8U8 12, F32 18, F32F32F32F32 61 (Mesa csbgen/rogue/texstate.xml:155, 167, 173, 202)
+    static uint32_t bpp_of(uint32_t fmt) { return fmt == 0u ? 1u : fmt == 12u ? 4u : fmt == 18u ? 4u : fmt == 61u ? 16u : 0u; }
 
     // Level extents of the layout the TPU walks: power of two level 0, minified
     static uint32_t ext(uint32_t v, uint32_t l, bool twiddled) {
@@ -935,7 +951,9 @@ private:
         uint8_t px[16];
         if (!m_.read(base + off, px, bpp)) return fail("texel outside memory");
         float ch[6] = {0, 0, 0, 0, 1.0f, 0.0f};
-        if (im.fmt == 12u) {
+        if (im.fmt == 0u) {
+            ch[0] = px[0] / 255.0f;
+        } else if (im.fmt == 12u) {
             for (uint32_t c = 0; c < 4u; ++c) ch[c] = px[c] / 255.0f;
         } else if (im.fmt == 18u) {
             float v;

@@ -192,7 +192,7 @@ Program stream_out_program(uint64_t so_va, uint32_t max_bytes, uint32_t stride_d
     return p;
 }
 
-Program coeff_program(uint32_t ninputs, bool perspective) {
+Program coeff_program(uint32_t ninputs, bool perspective, uint32_t np_mask) {
     Program p{};
     if (ninputs == 0u || ninputs > 4u) return p;
     uint32_t desc[5]{}, dest[5]{};
@@ -205,7 +205,8 @@ Program coeff_program(uint32_t ninputs, bool perspective) {
     for (uint32_t j = 0; j < ninputs; ++j) {
         const uint32_t off = perspective ? (2u + 8u * j) : (8u * j);
         if (perspective) {
-            desc[niter] = 0x030d0000u | ((off & 0xffu) << 8u) | (off & 0xffu);
+            // DOUTI perspective bit 16 per iterator (Mesa csbgen/rogue/pds.xml:224)
+            desc[niter] = ((np_mask >> j & 1u) ? 0x030c0000u : 0x030d0000u) | ((off & 0xffu) << 8u) | (off & 0xffu);
             dest[niter] = 1u + 4u * j;
         } else {
             desc[niter] = 0x030c0000u | ((off & 0xffu) << 8u) | (off & 0xffu);

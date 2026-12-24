@@ -863,29 +863,129 @@ by the USC buffer layout (fragment code at `+0x1000` of the 2 page USC
 buffer, `cdm.cc`); larger programs are refused ("fragment code too
 large").
 
+### Converted primitives
+
+Points, lines, polygon modes point and line, line stipple, smooth lines and
+points and the polygon stipple are drawn as triangles, as Mesa's drivers
+convert them (no software rasterization). The shared frontend
+(`sw_pipe` `RasterBatch::prims`) emits them as the software rasterizer
+draws them (GL 4.6 sections 14.4 to 14.6), on the card's grid of 1/16
+pixel (`rs.subpixel_bits = 4`: `simple_internal_parameter_format`, Mesa
+`pvr_physical_device.c:628-629`, `bxe-4-32.h:42`):
+
+- Aliased lines: rectangles over the pixels `line_span` lights, one per
+  run of the same minor extent and set stipple bits, edges on pixel
+  borders, so neither the fill rule nor the grid of the card decides a
+  pixel. Inputs come from the line's plane along the major axis.
+- Aliased points: the square's pixels as one rectangle; `PointCoord` is a
+  vertex input (`0.5 + (centre - p) / size`, flipped for a lower-left
+  origin).
+- Smooth lines and points: quads one pixel beyond the primitive with the
+  coverage variants of `prim_aa.h` (`line_aa_fs` with the generic
+  `kLineVarying` input and stipple constants from `line_aa_params`,
+  `point_aa_fs` from the `PointCoord` derivative) on the alpha.
+- Polygon stipple (filled faces only): `prim_aa.h` `poly_stipple_fs`
+  discards where a 32x32 R8 texture (twiddled system BO, one per
+  pattern, repeat/nearest) at `FragCoord.xy / 32` reads below 0.5; the
+  texture takes the first sampler unit the shader leaves free.
+- Polygon offset of line and point modes is in the vertex depth
+  (`offset_baked`); the ISP depth bias stays for filled triangles only.
+- Inputs mix flat, perspective and noperspective interpolation in one draw:
+  the coefficient program uses the non-perspective DOUTI (`0x030c`) for
+  noperspective inputs of a perspective draw (Mesa `pds.xml:224`), and the
+  fragment program's `ditr` uses `persp_ctl` 2 (iterate and store 1/W)
+  then 3 (multiply by the stored W), Mesa `pco_isa.py:1739`.
+
+Front facing is a vertex input of 1.0 / 0.0 per primitive (the CPU
+decides the facing, the card culls nothing); the compiler turns it into
+the IR's bool with a `tst` (`bcmp`, not equal 0) after `ditr`. Logic ops (GL 4.6
+section 17.3.9; the targets are UNORM8) run in the fragment epilogue on
+the packed colour: the target is unpacked and packed again (exact for
+UNORM8), combined with the 16 operations through `or`/`and`/`xor`/
+`nor`/`nand`/`xnor`, the colour mask applied by bytes.
+
+`test/prim_test.sh` draws 528 random cases (points, sprites, smooth
+points with blending, lines, stippled, smooth and axis lines, polygon
+modes, polygon stipple, all 16 logic ops with colour masks, front facing
+on faces and polygon modes, mixed interpolation, blended triangles,
+`FragCoord` on lines) through `hook_raster` and runs the submitted
+triangles on the USC model (coverage with the top-left rule on the 1/16
+grid, planes from the snapped vertices), compared with `sw_pipe_draw`
+(+/-2 per channel, +/-3 for smooth lines). Without the conversion 389 of
+the cases are declined or wrong.
+
+UNVERIFIED on hardware: the 1/16 vertex grid and the top-left fill rule
+of the ISP, coefficients from the snapped positions, `persp_ctl` 2/3 and
+the mixed DOUTI iterators, the R8 stipple texture, the logic op chain
+on the packed colour, and that the interpolators reach the rectangles'
+pixel centres exactly enough.
+
+### Design: hardware vertex stage and compute
+
+Today the CPU frontend (`sw_pipe`) runs vertex programs, clipping and the
+viewport; the card gets window positions through a passthrough USC
+vertex program, and `kPipeFeatVertexHw` is not set. The hardware vertex
+stage would take:
+
+- VDM: index list and primitive topology from the draw instead of the
+  CPU's triangle list (`csbgen/rogue/vdm.xml:373` INDEX_LIST0..; Mesa
+  `pvr_arch_cmd_buffer.c` `pvr_emit_vdm_index_list`), instancing through
+  the VDM instance count.
+- PDS vertex program: one DOUTD per vertex buffer binding to fetch
+  attributes into the USC vertex input registers, the vertex and instance
+  index by DOUTW (Mesa `pds/pvr_pds.c:705` `pvr_pds_vertex_shader`), then DOUTU of
+  the USC vertex program.
+- USC vertex program: `compile_vertex` (encoders on main, model tested)
+  writing clip position and varyings to the output registers in the
+  layout of "Vertex/output layout and state"; the TA clips, culls and
+  applies the viewport (TA_STATE_* viewport and clip words, Mesa
+  `pvr_arch_cmd_buffer.c:6981` `pvr_setup_isp_faces_and_control`,
+  `pvr_setup_output_select`).
+- Points and lines as TA primitives where GL allows it (aliased, no
+  stipple, width 1 or point sizes from the program); line stipple,
+  smooth lines and points, polygon modes and polygon stipple keep the
+  CPU path of "Converted primitives" (the conversion runs after the
+  vertex program, there is no geometry stage), so those draws stay on
+  the CPU frontend.
+
+Compute needs a PDS input program writing the workgroup ID and local
+invocation IDs into USC registers (`pds/pvr_pds.c:1756`
+`pvr_pds_compute_shader`: DOUTW of the
+workgroup ID from the CDM, the local IDs from the PDS instance registers)
+in front of `submit_cdm`.
+
+The host model covers the USC only; the VDM control stream, PDS programs
+and TA clipping cannot be checked against it, so nothing of this is
+implemented yet: it needs captures of the vendor driver or runs on the
+board, PDS encodings checked against Mesa's `pvr_pds.c` as the USC ones
+are against `pco_isa.py`.
+
 ### Refused state
 
 gpu-srv runs nothing of this driver in software (`pipe_native_only`): a
 declined draw, clear or dispatch fails with the driver's reason in the
 pipe notices, never silently. Refused today, with the reason given:
 
-- Points, lines, polygon modes point/line, polygon stipple, depth clamp,
-  geometry and tessellation shaders, stream output, multisampling, alpha
-  to coverage and shader stores ("vertex or primitive setup": the
-  shared `prepare_triangles` frontend takes filled triangles only).
-  Points and lines are core GL and cannot be withdrawn from the caps;
-  they need hardware primitives or an in-driver expansion.
+- Depth clamp, geometry and tessellation shaders, stream output,
+  multisampling, alpha to coverage, shader stores, smooth line strips and
+  loops with line stipple ("vertex or primitive setup"); polygon stipple
+  together with polygon modes line or point ("polygon stipple with line or
+  point polygon modes"); smooth lines and points in one draw. Points,
+  lines and the rest are converted to triangles (see "Converted
+  primitives").
 - Draws with an active primitive or statistics query ("primitive or
   statistics queries").
-- Logic ops, dual-source blending, blending with several colour targets
-  ("blending or colour mask", "MRT blending not supported"), depth
-  bounds, separate stencil targets, minimum sample shading.
+- Dual-source blending, blending with several colour targets
+  ("blending or colour mask", "MRT blending not supported"), logic ops
+  with several colour targets, depth bounds, separate stencil surfaces
+  (the ISP has two-sided stencil state; only a Z24S8 surface is drawn),
+  minimum sample shading (no multisampling).
 - Render targets other than single-sample linear RGBA8/BGRA8 up to
   4096x4096 ("target layout or format"; `pipe_fmt_caps` offers no other
   render format), depth targets of another size.
-- Fragment inputs other than generic, colour, texture coordinate, fog and
-  fragment coordinate (point coordinates, front facing), non-finite
-  varyings or positions ("varying or vertex range").
+- Fragment inputs other than generic, colour, texture coordinate, fog,
+  fragment and point coordinate and front facing, non-finite varyings or
+  positions ("varying or vertex range").
 - Samplers with integer results, texel offsets, gather, `textureSize` of
   3D textures, projective cube and array lookups, cube `texelFetch` and
   gradients.
@@ -957,9 +1057,17 @@ alpha test/discard/loops requiring comparisons and control flow.  Comparisons,
 control flow and discard are compiled now; the other cases are refused (see
 "Refused state"), so these runs have to be repeated on the board.
 
+To check on the board after the primitive conversion: rerun `gltest.elf`
+and `glsuite.elf` (points, lines, wide and stippled lines, polygon modes,
+polygon stipple, smooth lines and points, point sprites, logic ops, front
+facing) and compare with the runs above; the decline counters
+`vertex_or_primitive_setup` and `fragment_shader_inputs` should drop to
+the cases of "Refused state".
+
 Blending and colour mask stay on hardware for the supported factors and
-equations; logic ops, dual-source factors and blending with several colour
-targets are refused.  Texture support is limited to float samplers of 1D,
+equations; logic ops run in the fragment program on single targets;
+dual-source factors and blending with several colour targets are
+refused.  Texture support is limited to float samplers of 1D,
 2D, rectangle, 3D, cube, 1D array and 2D array targets; texel offsets and
 gather are refused and not advertised.
 The layered twiddled layout, array sampling, cube and layer views and the

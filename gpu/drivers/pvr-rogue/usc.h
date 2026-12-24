@@ -140,7 +140,9 @@ struct FragBlend {
     uint8_t src_a = 0, dst_a = 0, eq_a = 0;
     uint8_t color_mask = 0xfu;
     float color[4] = {};
-    bool active() const { return enable || color_mask != 0xfu; }
+    bool logic = false;    // logic op on the packed UNORM8 colour instead of blending (GL 4.6 section 17.3.9)
+    uint8_t logic_op = 3u; // abi::PipeLogicOp
+    bool active() const { return enable || logic || color_mask != 0xfu; }
 };
 
 constexpr uint32_t kMaxTextureUnits = 8u;
@@ -182,6 +184,7 @@ struct FragProgram {
     uint32_t input_index = 0;
     bool uses_varying = false;
     bool perspective = false;
+    uint32_t np_mask = 0;      // perspective draws: inputs iterated without perspective (noperspective, flat)
     uint32_t input_count = 1u; // number of vec4 inputs (1..4)
     uint32_t num_targets = 1u; // number of MRT color targets (1..4)
     uint32_t target_mask = 1u; // bitmask of written color targets
@@ -233,7 +236,7 @@ bool compile_vertex(const gpu::shader::Module& ir, VertProgram& out,
 
 bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out,
                       bool perspective = false, const FragBlend& blend = {},
-                      const FragConsts* consts = nullptr);
+                      const FragConsts* consts = nullptr, uint32_t np_mask = 0);
 
 bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out);
 

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/pvr-rogue/usc.h"
+#include "abi/drm.h"
 
 namespace pvr::rogue::usc {
 
@@ -1085,6 +1086,7 @@ struct Compiler {
     uint8_t imm_cache_reg[kImmCacheSize]{};
     uint32_t imm_cache_n = 0;
     bool in_control_flow = false;
+    bool w_stored = false; // a perspective load stored 1 / W outside control flow
     bool input_loaded[4][4]{};
     uint8_t input_temp[4][4]{};
     uint32_t next_temp = 4;
@@ -1242,9 +1244,10 @@ struct Compiler {
             if (t == 0xffu) return false;
             uint8_t ins[16];
             const uint16_t cidx = coeff_index(input, vcomp);
-            const uint32_t pctrl = out.perspective ? (vcomp == 0u ? 2u : 3u) : 0u;
+            const uint32_t pctrl = persp_ctl(input, vcomp);
             uint32_t n = enc_ditr(ins, temp(t), 0u, coeff(cidx), 1u, pctrl, coeff(0u));
-            if (!emit(ins, n)) return false;
+            if (!emit(ins, n) || !front_face_bool(input, t)) return false;
+            if (pctrl == 2u && !in_control_flow) w_stored = true;
             result = temp(t);
             if (in_control_flow) return true;
             input_loaded[input][vcomp] = true;
@@ -1262,10 +1265,25 @@ struct Compiler {
         out.uses_varying = true;
         uint8_t ins[16];
         const uint16_t cidx = coeff_index(input, vcomp);
-        const uint32_t pctrl = out.perspective ? (vcomp == 0u ? 2u : 3u) : 0u;
+        const uint32_t pctrl = persp_ctl(input, vcomp);
         uint32_t n = enc_ditr(ins, temp(dst_temp), 0u, coeff(cidx), 1u, pctrl, coeff(0u));
-        if (!emit(ins, n)) return false;
+        if (!emit(ins, n) || !front_face_bool(input, dst_temp)) return false;
+        if (pctrl == 2u && !in_control_flow) w_stored = true;
         return true;
+    }
+
+    // Front facing comes as 1.0 / 0.0 with the vertices (sw_pipe prims batch): the IR's bool
+    bool front_face_bool(uint32_t input, uint8_t t) {
+        if (input >= ir.inputs.size() || ir.inputs[input].sem != gpu::shader::Sem::kFrontFace) return true;
+        uint8_t ins[40];
+        return emit(ins, enc_bcmp(ins, temp(t), temp(t), const_reg(kConstZero), TstOp::kNe, TstType::kF32));
+    }
+
+    // Perspective iteration stores 1 / W with the first component and multiplies the others by it (vendor form); until
+    // a store outside control flow every load stores. Noperspective and flat inputs: none.
+    uint32_t persp_ctl(uint32_t input, uint32_t vcomp) const {
+        if (!out.perspective || (out.np_mask >> input & 1u)) return 0u;
+        return vcomp == 0u || !w_stored ? 2u : 3u;
     }
 
     uint32_t swz_lane(const gpu::shader::Src& s, uint32_t comp) const {
@@ -2171,8 +2189,54 @@ struct Compiler {
         }
     }
 
+    // Logic op of the packed colour s_t with the packed target (unpacked and packed again: exact for UNORM8) and the
+    // colour mask by bytes, component c in byte c
+    bool emit_logic(uint8_t s) {
+        const uint32_t base = (next_temp + 3u) & ~3u;
+        if (base > 63u || base + 6u >= kMaxTempRegs) {
+            fail("logic op temp range");
+            return false;
+        }
+        next_temp = base;
+        if (alloc_temp_contiguous(6u) == 0xffu) return false;
+        const uint8_t d = static_cast<uint8_t>(base + 4u), x = static_cast<uint8_t>(base + 5u);
+        uint8_t b[16];
+        if (!emit(b, enc_unpck_u8888(b, temp(static_cast<uint16_t>(base)))) ||
+            !emit(b, enc_pack_u8888(b, temp(d), temp(static_cast<uint16_t>(base)))))
+            return false;
+        auto op = [&](uint8_t r, uint8_t p, uint8_t q, LogicOp o) { return emit(b, enc_logical(b, temp(r), temp(p), temp(q), o)); };
+        bool ok = true;
+        switch (static_cast<abi::PipeLogicOp>(blend.logic_op)) {
+        case abi::PipeLogicOp::kClear: ok = op(s, s, s, LogicOp::kXor); break;
+        case abi::PipeLogicOp::kAnd: ok = op(s, s, d, LogicOp::kAnd); break;
+        case abi::PipeLogicOp::kAndReverse: ok = op(x, s, s, LogicOp::kNor) && op(s, x, d, LogicOp::kNor); break;
+        case abi::PipeLogicOp::kCopy: break;
+        case abi::PipeLogicOp::kAndInverted: ok = op(x, d, d, LogicOp::kNor) && op(s, s, x, LogicOp::kNor); break;
+        case abi::PipeLogicOp::kNoop: ok = op(s, d, d, LogicOp::kOr); break;
+        case abi::PipeLogicOp::kXor: ok = op(s, s, d, LogicOp::kXor); break;
+        case abi::PipeLogicOp::kOr: ok = op(s, s, d, LogicOp::kOr); break;
+        case abi::PipeLogicOp::kNor: ok = op(s, s, d, LogicOp::kNor); break;
+        case abi::PipeLogicOp::kEquiv: ok = op(s, s, d, LogicOp::kXnor); break;
+        case abi::PipeLogicOp::kInvert: ok = op(s, d, d, LogicOp::kNor); break;
+        case abi::PipeLogicOp::kOrReverse: ok = op(x, s, s, LogicOp::kNor) && op(s, x, d, LogicOp::kNand); break;
+        case abi::PipeLogicOp::kCopyInverted: ok = op(s, s, s, LogicOp::kNor); break;
+        case abi::PipeLogicOp::kOrInverted: ok = op(x, d, d, LogicOp::kNor) && op(s, s, x, LogicOp::kNand); break;
+        case abi::PipeLogicOp::kNand: ok = op(s, s, d, LogicOp::kNand); break;
+        case abi::PipeLogicOp::kSet: ok = op(s, s, s, LogicOp::kXnor); break;
+        default: fail("logic op"); return false;
+        }
+        if (!ok) return false;
+        if ((blend.color_mask & 0xfu) == 0xfu) return true;
+        uint32_t m = 0;
+        for (uint32_t c = 0; c < 4u; ++c)
+            if (blend.color_mask >> c & 1u) m |= 0xffu << (8u * c);
+        uint8_t mt = 0xffu, nt = 0xffu;
+        return const_temp(m, mt) && const_temp(~m, nt) && op(s, s, mt, LogicOp::kAnd) && op(x, d, nt, LogicOp::kAnd) &&
+               op(s, s, x, LogicOp::kOr);
+    }
+
     bool emit_blend() {
-        if (!blend.active()) return true;
+        if (!blend.active() || blend.logic) return true;
         // Keep the four destination registers as a 4-aligned temp group.
         const uint32_t base = (next_temp + 3u) & ~3u;
         if (base > 63u || base + 4u >= kMaxTempRegs) {
@@ -2518,6 +2582,10 @@ struct Compiler {
         for (uint32_t t = 0; t < num_targets; ++t) {
             uint32_t n = enc_pack_u8888(ins, temp(pack_t), temp(static_cast<uint16_t>(4u * t)));
             if (!emit(ins, n)) return false;
+            if (blend.logic && (num_targets > 1u || !emit_logic(pack_t))) {
+                fail("logic op");
+                return false;
+            }
             n = enc_mov(ins, pixout(static_cast<uint16_t>(t)), temp(pack_t), t + 1u == num_targets);
             if (!emit(ins, n)) return false;
         }
@@ -2835,9 +2903,10 @@ bool compile_vertex(const gpu::shader::Module& ir, VertProgram& out,
 }
 
 bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out, bool perspective,
-                      const FragBlend& blend, const FragConsts* consts) {
+                      const FragBlend& blend, const FragConsts* consts, uint32_t np_mask) {
     out = {};
     out.perspective = perspective;
+    out.np_mask = perspective ? np_mask & 0xfu : 0u;
     Compiler c{ir, out, blend, consts};
     c.init();
     return c.run();

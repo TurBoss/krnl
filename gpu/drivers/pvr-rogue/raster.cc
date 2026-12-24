@@ -758,7 +758,7 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
     store_pds_prog(pds.cpu, 0x400u, pds::vertex_passthrough(0x18000u, kGenVbVa, vertex_dwords(frag)));
     // Triangle pixel kick and non-perspective Gouraud coefficient program.
     store_pds_prog(pds.cpu, 0x0a0u, pds::pixel_kick(0x19000u, frag.temps));
-    store_pds_prog(pds.cpu, 0x0d0u, pds::coeff_program(input_count(frag), frag.perspective));
+    store_pds_prog(pds.cpu, 0x0d0u, pds::coeff_program(input_count(frag), frag.perspective, frag.np_mask));
     // Texture-state PDS data block and static UniTex fetch code.
     SharedState shared;
     build_shared_state(frag, tgt.tex, target_tex_image_word0(tgt), target_tex_image_word1(tgt), shared);

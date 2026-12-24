@@ -5,6 +5,7 @@
 
 #include "drivers/pvr-rogue/pipe.h"
 #include "abi/endian.h"
+#include "core/util/prim_aa.h"
 #include "core/util/sw_pipe.h"
 #include "core/shader/fmath.h"
 #include "drivers/fb_drv.h"
@@ -18,6 +19,7 @@ namespace {
 
 namespace P = gpu::pipe;
 constexpr bool kEnableGpuClear = true;
+constexpr uint32_t kSubpixelBits = 4u;
 constexpr bool kEnableGpuPresent = true;
 using Result = fb::FbDev::RasterResult;
 
@@ -730,6 +732,7 @@ struct FragCacheEntry {
     const gpu::shader::Module* ir = nullptr;
     uint32_t ir_insts = 0;
     bool perspective = false;
+    uint32_t np_mask = 0;
     pvr::rogue::usc::FragBlend blend{};
     uint64_t const_hash = 0;
     pvr::rogue::usc::FragProgram prog{};
@@ -754,7 +757,7 @@ uint64_t hash_frag_consts(const pvr::rogue::usc::FragConsts& c) {
 }
 
 bool blend_eq(const pvr::rogue::usc::FragBlend& a, const pvr::rogue::usc::FragBlend& b) {
-    if (a.enable != b.enable || a.color_mask != b.color_mask) return false;
+    if (a.enable != b.enable || a.color_mask != b.color_mask || a.logic != b.logic || a.logic_op != b.logic_op) return false;
     if (!a.enable) return true;
     return a.src_rgb == b.src_rgb && a.dst_rgb == b.dst_rgb && a.eq_rgb == b.eq_rgb &&
            a.src_a == b.src_a && a.dst_a == b.dst_a && a.eq_a == b.eq_a &&
@@ -762,7 +765,7 @@ bool blend_eq(const pvr::rogue::usc::FragBlend& a, const pvr::rogue::usc::FragBl
 }
 
 const pvr::rogue::usc::FragProgram* get_or_compile_frag(
-    const gpu::shader::Module& ir, bool perspective,
+    const gpu::shader::Module& ir, bool perspective, uint32_t np_mask,
     const pvr::rogue::usc::FragBlend& fb, const pvr::rogue::usc::FragConsts& consts,
     const char*& why) {
     const uint64_t chash = hash_frag_consts(consts);
@@ -771,7 +774,7 @@ const pvr::rogue::usc::FragProgram* get_or_compile_frag(
     for (uint32_t i = 0; i < kFragCacheSize; ++i) {
         auto& e = g_frag_cache[i];
         if (e.valid && e.ir == &ir && e.ir_insts == ninst &&
-            e.perspective == perspective && e.const_hash == chash &&
+            e.perspective == perspective && e.np_mask == np_mask && e.const_hash == chash &&
             blend_eq(e.blend, fb)) {
             e.stamp = ++g_frag_cache_clock;
             return &e.prog;
@@ -786,13 +789,14 @@ const pvr::rogue::usc::FragProgram* get_or_compile_frag(
     }
     auto& slot = g_frag_cache[lru_i];
     slot.valid = false;
-    if (!pvr::rogue::usc::compile_fragment(ir, slot.prog, perspective, fb, &consts)) {
+    if (!pvr::rogue::usc::compile_fragment(ir, slot.prog, perspective, fb, &consts, np_mask)) {
         why = slot.prog.why ? slot.prog.why : "fragment shader";
         return nullptr;
     }
     slot.ir = &ir;
     slot.ir_insts = ninst;
     slot.perspective = perspective;
+    slot.np_mask = np_mask;
     slot.blend = fb;
     slot.const_hash = chash;
     slot.stamp = ++g_frag_cache_clock;
@@ -859,13 +863,101 @@ bool hook_tex_read(fb::FbDev*, const P::Texture& t, uint32_t level, uint32_t lay
     return tw_copy(t, level, layer, x, y, w, h, static_cast<uint8_t*>(data), false);
 }
 
-Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
+// Fragment program variants of converted primitives (prim_aa.h): coverage of smooth lines and points, the polygon
+// stipple. The software program of a variant links its extra inputs in the batch.
+enum class FsKind : uint8_t { kLineAa, kPointAa, kStipple };
+struct FsVariant {
+    const gpu::shader::Module* src = nullptr;
+    uint32_t src_insts = 0, stamp = 0;
+    FsKind kind{};
+    uint16_t cb = 0;  // binding of the line constants
+    uint8_t unit = 0; // sampler unit of the stipple texture
+    gpu::shader::Module ir;
+    P::Shader* sw = nullptr;
+};
+constexpr uint32_t kFsVariants = 8u;
+FsVariant g_fs_var[kFsVariants];
+uint32_t g_fs_var_clock = 0u;
+
+const FsVariant* fs_variant(const gpu::shader::Module& src, FsKind kind) {
+    const uint32_t ninst = static_cast<uint32_t>(src.code.size());
+    FsVariant* lru = &g_fs_var[0];
+    for (FsVariant& v : g_fs_var) {
+        if (v.sw && v.src == &src && v.src_insts == ninst && v.kind == kind) return v.stamp = ++g_fs_var_clock, &v;
+        if (!v.sw || v.stamp < lru->stamp) lru = &v;
+        if (!v.sw) break;
+    }
+    if (lru->sw) gpu::sw::sw_shader_destroy(lru->sw), lru->sw = nullptr;
+    for (FragCacheEntry& e : g_frag_cache)
+        if (e.ir == &lru->ir) e.valid = false;
+    const uint32_t units = pvr::rogue::usc::kMaxTextureUnits < P::kMaxUnits ? pvr::rogue::usc::kMaxTextureUnits : P::kMaxUnits;
+    const bool ok = kind == FsKind::kLineAa  ? gpu::core::util::line_aa_fs(src, lru->ir, &lru->cb)
+                    : kind == FsKind::kPointAa ? gpu::core::util::point_aa_fs(src, lru->ir)
+                                               : gpu::core::util::poly_stipple_fs(src, lru->ir, units, &lru->unit);
+    if (!ok || !(lru->sw = gpu::sw::sw_shader_create(lru->ir))) return nullptr;
+    lru->src = &src, lru->src_insts = ninst, lru->kind = kind, lru->stamp = ++g_fs_var_clock;
+    return lru;
+}
+
+// Polygon stipple textures (prim_aa.h stipple_texels), R8 twiddled in a system BO, one per pattern for the driver's life
+struct StippleTex {
+    uint32_t pattern[32];
+    P::TexBinding tb;
+};
+gpu::Vec<StippleTex> g_stipple;
+
+const P::TexBinding* stipple_texture(const uint32_t (&pattern)[32]) {
+    for (const StippleTex& s : g_stipple)
+        if (!__builtin_memcmp(s.pattern, pattern, sizeof(pattern))) return &s.tb;
+    StippleTex s{};
+    __builtin_memcpy(s.pattern, pattern, sizeof(pattern));
+    P::Texture& t = s.tb.tex;
+    t.fmt = abi::PipeFmt::kR8Unorm, t.target = abi::PipeTexTarget::k2D, t.driver_layout = true;
+    t.width = t.height = 32u, t.depth = 1u, t.levels = 1u, t.layers = 1u;
+    s.tb.samp.min = s.tb.samp.mag = abi::PipeFilter::kNearest;
+    s.tb.samp.mip = abi::PipeMipFilter::kNone;
+    s.tb.samp.wrap[0] = s.tb.samp.wrap[1] = abi::PipeWrap::kRepeat;
+    uint64_t off = 0;
+    uint8_t* cpu = nullptr;
+    if (!pvr::rogue::rt::sys_take(twiddled_size(t), off, cpu)) return nullptr;
+    t.mem.vram = reinterpret_cast<uintptr_t>(cpu), t.mem.size = twiddled_size(t);
+    uint8_t texels[32 * 32];
+    gpu::core::util::stipple_texels(pattern, texels);
+    if (!tw_copy(t, 0u, 0u, 0u, 0u, 32u, 32u, texels, true) || !g_stipple.push(s)) {
+        pvr::rogue::rt::sys_give(off);
+        return nullptr;
+    }
+    return &g_stipple[g_stipple.size() - 1].tb;
+}
+
+Result hook_raster(fb::FbDev* self, const P::State& st_in, const P::Draw& d) {
     auto decline = [&](const char* why) {
         self->pipe_reason = why;
         return Result::kDeclined;
     };
     if (!pvr::rogue::raster::ready()) return decline("raster runtime not ready");
-    if (!st.fs_ir || !st.vs || !st.fs) return decline("no shader stages");
+    if (!st_in.fs_ir || !st_in.vs || !st_in.fs) return decline("no shader stages");
+    // Points, lines and polygon modes become triangles; smooth ones weight the alpha by their coverage
+    const uint8_t kinds = gpu::sw::batch_kinds(st_in, d);
+    const bool line_aa = (kinds & gpu::sw::kBatchLines) && (st_in.rs.flags & abi::kPipeRsLineSmooth);
+    const bool point_aa = (kinds & gpu::sw::kBatchPoints) && (st_in.rs.flags & abi::kPipeRsPointSmooth);
+    if (line_aa && point_aa) return decline("smooth lines and points in one draw");
+    // GL stipples filled polygons only: with line or point modes they would need draws of their own
+    const bool stipple = (kinds & gpu::sw::kBatchTris) && (st_in.rs.flags & abi::kPipeRsPolyStipple);
+    if (stipple && kinds != gpu::sw::kBatchTris) return decline("polygon stipple with line or point polygon modes");
+    const FsVariant* var = nullptr;
+    if (line_aa || point_aa || stipple) {
+        var = fs_variant(*st_in.fs_ir, line_aa ? FsKind::kLineAa : point_aa ? FsKind::kPointAa : FsKind::kStipple);
+        if (!var) return decline(stipple ? "polygon stipple fragment shader" : "smooth primitive fragment shader");
+    }
+    static P::State st_var;
+    if (var) st_var = st_in, st_var.fs = var->sw, st_var.fs_ir = &var->ir;
+    if (stipple) {
+        const P::TexBinding* tb = stipple_texture(st_in.rs.poly_stipple);
+        if (!tb) return decline("polygon stipple texture");
+        st_var.tex[1][var->unit] = *tb;
+    }
+    const P::State& st = var ? st_var : st_in;
     if (st.ncolor == 0u || st.ncolor > pvr::rogue::usc::kMaxColorTargets)
         return decline("multiple render targets");
     const P::Surface& s = st.color[0];
@@ -880,12 +972,15 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
             return decline("MRT target layout or format");
     }
     const P::Blend& b = st.blend[0];
-    if (b.logic) return decline("blending or colour mask");
+    if (b.logic && st.ncolor > 1u) return decline("logic op with several colour targets");
     if (st.ncolor > 1u && (b.enable || (b.color_mask & 0xfu) != 0xfu))
         return decline("MRT blending not supported");
     pvr::rogue::usc::FragBlend fb{};
     fb.color_mask = b.color_mask & 0xfu;
-    if (b.enable) {
+    // the targets are UNORM8: the logic op replaces blending
+    if (b.logic) {
+        fb.logic = true, fb.logic_op = static_cast<uint8_t>(b.logic_op);
+    } else if (b.enable) {
         const auto factor_ok = [](abi::PipeBlendFactor f) {
             return static_cast<uint32_t>(f) <= static_cast<uint32_t>(abi::PipeBlendFactor::kSrcAlphaSaturate);
         };
@@ -915,7 +1010,7 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
         tgt.extra_targets[t - 1u].pitch = st.color[t].pitch;
         tgt.extra_targets[t - 1u].bgra = st.color[t].fmt == abi::PipeFmt::kB8G8R8A8Unorm;
     }
-    if ((st.rs.flags & abi::kPipeRsOffsetFill) &&
+    if ((st.rs.flags & abi::kPipeRsOffsetFill) && !(kinds & (gpu::sw::kBatchLines | gpu::sw::kBatchPoints)) &&
         (st.rs.offset_factor != 0.0f || st.rs.offset_units != 0.0f)) {
         tgt.depth_bias_en = true;
         tgt.depth_bias_factor = st.rs.offset_factor;
@@ -973,7 +1068,8 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
     for (const auto& io : st.fs_ir->inputs) {
         if (io.sem != gpu::shader::Sem::kGeneric && io.sem != gpu::shader::Sem::kColor &&
             io.sem != gpu::shader::Sem::kTexCoord && io.sem != gpu::shader::Sem::kFog &&
-            io.sem != gpu::shader::Sem::kFragCoord)
+            io.sem != gpu::shader::Sem::kFragCoord && io.sem != gpu::shader::Sem::kPointCoord &&
+            io.sem != gpu::shader::Sem::kFrontFace)
             return decline("fragment shader inputs");
     }
     pvr::rogue::raster::TextureState tstates[pvr::rogue::usc::kMaxTextureUnits]{};
@@ -996,6 +1092,10 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
     batch.input = 0u;
     batch.ninputs = nin;
     batch.limit = pvr::rogue::raster::kMaxVertices;
+    batch.prims = true;
+    // the card's grid: 4 subpixel bits with simple_internal_parameter_format (Mesa pvr_physical_device.c:628-629,
+    // bxe-4-32.h:42)
+    batch.subpixel_bits = kSubpixelBits;
     if (!gpu::sw::prepare_triangles(st, d, batch, true)) return decline("vertex or primitive setup");
     if (batch.vertices.empty()) return Result::kSubmitted;
     if (batch.clip.w == 0u || batch.clip.h == 0u ||
@@ -1057,9 +1157,20 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
             consts.bytes[b] = cb.bytes;
         }
     }
+    static uint32_t line_consts[gpu::core::util::kLineAaVec4s * 4u];
+    if (line_aa) {
+        if (var->cb >= pvr::rogue::usc::FragConsts::kMaxBufs) return decline("smooth line constants");
+        gpu::core::util::line_aa_params(st.vp.w, st.vp.h, st.rs.line_width, st.rs.flags & abi::kPipeRsLineStipple,
+                                        st.rs.line_factor, st.rs.line_pattern, line_consts);
+        consts.data[var->cb] = reinterpret_cast<const uint8_t*>(line_consts);
+        consts.bytes[var->cb] = sizeof(line_consts);
+    }
+    uint32_t np_mask = 0;
+    for (uint32_t i = 0; i < batch.ninputs && i < gpu::sw::kMaxRasterInputs; ++i)
+        if (batch.inputs[i].np) np_mask |= 1u << i;
     const char* frag_why = nullptr;
     const pvr::rogue::usc::FragProgram* const frag =
-        get_or_compile_frag(*st.fs_ir, batch.perspective, fb, consts, frag_why);
+        get_or_compile_frag(*st.fs_ir, batch.perspective, np_mask, fb, consts, frag_why);
     if (!frag) return decline(frag_why ? frag_why : "fragment shader");
     if (frag->input_count != nin) return decline("fragment shader inputs");
     for (uint32_t i = 0; i < pvr::rogue::usc::kMaxTextureUnits; ++i)

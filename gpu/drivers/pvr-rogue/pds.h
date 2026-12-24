@@ -50,7 +50,8 @@ Program coeff_noperspective_vec4(uint32_t f16_off = 0u);
 
 // Coefficient loading program for 1..4 vec4 varying iterators, optionally with
 // the leading 1D W iterator for perspective-correct interpolation.
-Program coeff_program(uint32_t ninputs, bool perspective);
+// np_mask: inputs of a perspective draw iterated without perspective
+Program coeff_program(uint32_t ninputs, bool perspective, uint32_t np_mask = 0);
 
 // Texture-state PDS data block: DOUTD fetch of 8 dwords per sampler unit
 // (image + sampler state) at `state_va` into common store (1..8 units).
