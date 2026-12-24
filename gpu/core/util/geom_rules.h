@@ -51,6 +51,17 @@ inline float offset(const int32_t* X, const int32_t* Y, const float* z, float r,
     return fmath::isnan(o) ? 0.0f : o;
 }
 
+// Clipping (GL 4.6 section 13.7): the parameter where the edge from a (distance da) to b (db) crosses the plane,
+// from the end inside; values there, those without perspective at the window space parameter
+inline float clip_t(float da, float db) { return da / (da - db); }
+inline float lerp(float a, float b, float t) { return a + (b - a) * t; }
+inline float window_t(float t, float wa, float wb) {
+    const float wd = (1.0f - t) * wa + t * wb;
+    return wd != 0.0f ? t * wb / wd : t;
+}
+// Window coordinate of clip coordinate c with iw = 1 / w, viewport scale s and centre o
+inline float window(float c, float iw, float s, float o) { return o + c * iw * s; }
+
 // Window depth after the offset is clamped to [lo, hi]: [0, 1], or the depth range with depth clamping
 struct Range {
     float lo, hi;

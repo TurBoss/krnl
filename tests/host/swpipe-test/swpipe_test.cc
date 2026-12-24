@@ -1138,6 +1138,71 @@ static void test_offset_paths() {
     ip::destroy(prog);
 }
 
+// Clip distances in the software pipe against the CPU geometry fallback re-rasterised without them: triangles and
+// strips on the 1/16 grid with w a power of two, clipped by two distances, colour and coverage bit for bit
+static void test_clip_paths() {
+    constexpr uint32_t kW = 256, kH = 128;
+    Scene sc(kW, kH);
+    pipe::Shader* vs = vs_pass(1, [](Module& m, uint32_t) {
+        const uint32_t cd = m.output(Sem::kClipDist, 0), in = m.input(Sem::kGeneric, 2);
+        m.emit(Op::kMov, odst(cd), isrc(in));
+    });
+    const Module& vm = *shaders.back()->m;
+    ip::Program* prog = ip::create(vm);
+    CHECK(prog);
+    if (!prog) return;
+    pipe::Shader* pass = vs_pass(1);
+    sc.shaders(vs, fs_vary(0));
+    sc.st.vs_ir = &vm;
+    sc.st.rs.clip_mask = 0x3;
+    fb::fallback::Params fp;
+    fp.mem = [](const pipe::Mem& m) -> const uint8_t* { return vram.data() + m.vram; };
+    fp.cbuf = [](const pipe::CBuf&, uint32_t& bytes) -> const uint8_t* { return bytes = 0, nullptr; };
+    fb::fallback::Output out;
+    std::mt19937 rng(41);
+    auto uni = [&](float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(rng); };
+    std::vector<float> a(kW * kH * 4), b(kW * kH * 4);
+    auto grab = [&](std::vector<float>& c) {
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x) sc.c(x, y, &c[(y * kW + x) * 4]);
+    };
+    int bad = 0, clipped = 0;
+    for (int t = 0; t < 300; ++t) {
+        const abi::PipePrim prim = t % 2 ? abi::PipePrim::kTriangleStrip : abi::PipePrim::kTriangles;
+        const uint32_t n = 6;
+        std::vector<float> v;
+        for (uint32_t i = 0; i < n; ++i) {
+            const float w = float(1u << (rng() % 3)) * 0.5f;
+            const float xw = std::round(uni(0, kW) * 16) / 16, yw = std::round(uni(0, kH) * 16) / 16;
+            v.insert(v.end(), {(xw / (kW / 2) - 1) * w, (yw / (kH / 2) - 1) * w, uni(-0.9f, 0.9f) * w, w});
+            v.insert(v.end(), {uni(0, 1), uni(0, 1), uni(0, 1), 1});
+            v.insert(v.end(), {uni(-1, 1), uni(-1, 1), 0, 0});
+        }
+        sc.verts(v, 3);
+        sc.clear(0, 0, 0, 0);
+        CHECK(sc.draw(prim, n));
+        grab(a);
+        pipe::Draw d;
+        d.prim = prim, d.count = n;
+        CHECK(fb::fallback::run(sc.st, d, prog, fp, out));
+        const pipe::State keep = sc.st;
+        const uint32_t nv = out.stride ? uint32_t(out.words.size() / out.stride) : 0u;
+        sc.st.vb[0].mem = buf(out.words.data(), out.words.size() * 4), sc.st.vb[0].stride = out.stride * 4;
+        sc.st.nattrib = 2, sc.st.rs.clip_mask = 0, sc.st.vs = pass;
+        sc.clear(0, 0, 0, 0);
+        if (nv) CHECK(sc.draw(abi::PipePrim::kTriangles, nv));
+        grab(b);
+        sc.st = keep;
+        clipped += nv != (prim == abi::PipePrim::kTriangles ? n : 3 * (n - 2));
+        for (size_t i = 0; i < a.size(); i += 4)
+            if (memcmp(&a[i], &b[i], 16) && ++bad <= 4)
+                printf("  clip paths: draw %d pixel %zu,%zu: %.9g %.9g %.9g %g fallback %.9g %.9g %.9g %g\n", t, i / 4 % kW, i / 4 / kW,
+                       a[i], a[i + 1], a[i + 2], a[i + 3], b[i], b[i + 1], b[i + 2], b[i + 3]);
+    }
+    ip::destroy(prog);
+    CHECKM(bad == 0 && clipped > 100, "%d pixels differ, %d draws clipped", bad, clipped);
+}
+
 // Quads, quad strips and polygons: outlines without the split diagonals, one point per vertex, in both conventions
 static void test_quad_prims(bool first) {
     Scene sc(64, 64, PipeFmt::kR32Float);
@@ -2415,6 +2480,7 @@ int main(int argc, char** argv) {
     test_points_lines();
     test_poly_mode_offset();
     test_offset_paths();
+    test_clip_paths();
     test_quad_prims(false);
     test_quad_prims(true);
     test_quad_provoking();

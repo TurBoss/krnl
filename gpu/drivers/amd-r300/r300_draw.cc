@@ -7,6 +7,7 @@
 #include "drivers/amd-r300/r300_fs.h"
 #include "drivers/amd-r300/r300_tcl.h"
 #include "common/mem.h"
+#include "core/util/geom_rules.h"
 
 namespace fb::r300::prog {
 
@@ -301,7 +302,8 @@ struct Win {
 };
 Win window(const Plan& pl, const uint32_t* v) {
     const float w = fw(v[3]), rw = 1.0f / w;
-    return {pl.tx + pl.sx * fw(v[0]) * rw, pl.ty + pl.sy * fw(v[1]) * rw, pl.tz + pl.sz * fw(v[2]) * rw, w};
+    namespace gr = gpu::geom_rules;
+    return {gr::window(fw(v[0]), rw, pl.sx, pl.tx), gr::window(fw(v[1]), rw, pl.sy, pl.ty), gr::window(fw(v[2]), rw, pl.sz, pl.tz), w};
 }
 
 // Appends a vertex at window position p of the CPU's vertex v; pc: the point coordinate, back: the back colours

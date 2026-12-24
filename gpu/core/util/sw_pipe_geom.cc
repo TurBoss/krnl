@@ -57,9 +57,9 @@ uint64_t Ctx::line_code(const Vtx* v) const {
 void Ctx::to_window(Vtx* v) const {
     const float iw = 1.0f / v->clip[3];
     const View& a = views[v->view];
-    v->win[0] = fm::clamp(a.cx - msx + v->clip[0] * iw * a.sx, -kCoordClamp, kCoordClamp);
-    v->win[1] = fm::clamp(a.cy - msy + v->clip[1] * iw * a.sy, -kCoordClamp, kCoordClamp);
-    v->win[2] = a.cz + v->clip[2] * iw * a.sz;
+    v->win[0] = fm::clamp(gr::window(v->clip[0], iw, a.sx, a.cx - msx), -kCoordClamp, kCoordClamp);
+    v->win[1] = fm::clamp(gr::window(v->clip[1], iw, a.sy, a.cy - msy), -kCoordClamp, kCoordClamp);
+    v->win[2] = gr::window(v->clip[2], iw, a.sz, a.cz);
     v->win[3] = iw;
 }
 
@@ -531,18 +531,17 @@ Vtx* Ctx::new_vtx() {
 Vtx* Ctx::lerp_vtx(const Vtx* a, const Vtx* b, float t) {
     Vtx* n = new_vtx();
     if (!n) return nullptr;
-    for (int c = 0; c < 4; ++c) n->clip[c] = a->clip[c] + (b->clip[c] - a->clip[c]) * t;
+    for (int c = 0; c < 4; ++c) n->clip[c] = gr::lerp(a->clip[c], b->clip[c], t);
     const float* aa_ = attr(a);
     const float* ba = attr(b);
     float* na = attr(n);
-    for (uint32_t k = 0; k < n_lin; ++k) na[k] = aa_[k] + (ba[k] - aa_[k]) * t;
+    for (uint32_t k = 0; k < n_lin; ++k) na[k] = gr::lerp(aa_[k], ba[k], t);
     if (n_np > n_lin) {
-        const float wd = (1.0f - t) * a->clip[3] + t * b->clip[3];
-        const float us = wd != 0.0f ? t * b->clip[3] / wd : t;
-        for (uint32_t k = n_lin; k < n_np; ++k) na[k] = aa_[k] + (ba[k] - aa_[k]) * us;
+        const float us = gr::window_t(t, a->clip[3], b->clip[3]);
+        for (uint32_t k = n_lin; k < n_np; ++k) na[k] = gr::lerp(aa_[k], ba[k], us);
     }
     __builtin_memcpy(na + n_np, aa_ + n_np, size_t(n_flat - n_np) * 4);
-    for (uint32_t k = cd_off; k < nattr; ++k) na[k] = aa_[k] + (ba[k] - aa_[k]) * t;
+    for (uint32_t k = cd_off; k < nattr; ++k) na[k] = gr::lerp(aa_[k], ba[k], t);
     n->psize = a->psize, n->code = 0, n->view = a->view;
     return n;
 }
@@ -635,7 +634,7 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
                     const bool ia = da >= 0.0f, ib_ = db >= 0.0f;
                     if (ia) out[m++] = a;
                     if (ia != ib_) {
-                        Vtx* x = ia ? lerp_vtx(a, b, da / (da - db)) : lerp_vtx(b, a, db / (db - da));
+                        Vtx* x = ia ? lerp_vtx(a, b, gr::clip_t(da, db)) : lerp_vtx(b, a, gr::clip_t(db, da));
                         if (!x) return;
                         out[m++] = x;
                     }
@@ -686,7 +685,7 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
             const bool ia = da >= 0.0f, ib_ = db >= 0.0f;
             if (ia) out[m] = a, fout[m++] = fin[i];
             if (ia != ib_) {
-                Vtx* x = ia ? lerp_vtx(a, b, da / (da - db)) : lerp_vtx(b, a, db / (db - da));
+                Vtx* x = ia ? lerp_vtx(a, b, gr::clip_t(da, db)) : lerp_vtx(b, a, gr::clip_t(db, da));
                 if (!x) return;
                 out[m] = x, fout[m++] = ia ? 0 : (fin[i] & 1);
             }
@@ -718,8 +717,8 @@ void Ctx::line_prim(int32_t i0, int32_t i1) {
                 if (!(co >> p & 1)) continue;
                 const float da = dist(a, p), db = dist(b, p);
                 if (da < 0.0f && db < 0.0f) return;
-                if (da < 0.0f) t0 = fm::max(t0, da / (da - db));
-                else if (db < 0.0f) t1 = fm::min(t1, da / (da - db));
+                if (da < 0.0f) t0 = fm::max(t0, gr::clip_t(da, db));
+                else if (db < 0.0f) t1 = fm::min(t1, gr::clip_t(da, db));
             }
             if (!(t0 < t1)) return;
             Vtx* na = t0 > 0.0f ? lerp_vtx(a, b, t0) : a;
@@ -743,8 +742,8 @@ void Ctx::line_prim(int32_t i0, int32_t i1) {
         if (!(co >> p & 1)) continue;
         const float da = line_dist(a, p), db = line_dist(b, p);
         if (da < 0.0f && db < 0.0f) return;
-        if (da < 0.0f) t0 = fm::max(t0, da / (da - db));
-        else if (db < 0.0f) t1 = fm::min(t1, da / (da - db));
+        if (da < 0.0f) t0 = fm::max(t0, gr::clip_t(da, db));
+        else if (db < 0.0f) t1 = fm::min(t1, gr::clip_t(da, db));
     }
     if (!(t0 < t1)) return;
     Vtx* na = t0 > 0.0f ? lerp_vtx(a, b, t0) : a;

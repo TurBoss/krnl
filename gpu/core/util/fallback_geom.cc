@@ -105,7 +105,8 @@ struct Ctx {
     void window(uint32_t s) {
         uint32_t* v = sv(s);
         const float q = 1.0f / f(v[3]);
-        v[4] = u(tx + sx * f(v[0]) * q), v[5] = u(ty + sy * f(v[1]) * q), v[6] = u(tz + sz * f(v[2]) * q), v[7] = u(q);
+        v[4] = u(gr::window(f(v[0]), q, sx, tx)), v[5] = u(gr::window(f(v[1]), q, sy, ty)), v[6] = u(gr::window(f(v[2]), q, sz, tz));
+        v[7] = u(q);
     }
     // clip position components in mask from the window position
     void to_clip(uint32_t* v, uint32_t mask) {
@@ -310,17 +311,17 @@ uint32_t Ctx::lerp(uint32_t a, uint32_t b, float t) {
     if (n == kNone) return kNone;
     const uint32_t *x = sv(a), *y = sv(b);
     uint32_t* r = sv(n);
-    for (uint32_t c = 0; c < 4; ++c) r[c] = u(f(x[c]) + (f(y[c]) - f(x[c])) * t);
-    const float wd = (1.0f - t) * f(x[3]) + t * f(y[3]), ts = wd != 0.0f ? t * f(y[3]) / wd : t;
+    for (uint32_t c = 0; c < 4; ++c) r[c] = u(gr::lerp(f(x[c]), f(y[c]), t));
+    const float ts = gr::window_t(t, f(x[3]), f(y[3]));
     for (uint32_t i = 0; i < nout; ++i) {
         const uint32_t at = kOut + i * 4u;
         const float k = interp[i] == kLinear ? ts : t;
         for (uint32_t c = 0; c < 4; ++c)
-            r[at + c] = interp[i] == kFlat ? x[at + c] : u(f(x[at + c]) + (f(y[at + c]) - f(x[at + c])) * k);
+            r[at + c] = interp[i] == kFlat ? x[at + c] : u(gr::lerp(f(x[at + c]), f(y[at + c]), k));
     }
     for (uint32_t j = 0; j < ncd; ++j) {
         const uint32_t at = kOut + nout * 4u + j;
-        r[at] = u(f(x[at]) + (f(y[at]) - f(x[at])) * t);
+        r[at] = u(gr::lerp(f(x[at]), f(y[at]), t));
     }
     return n;
 }
@@ -462,8 +463,8 @@ void Ctx::line(uint32_t a, uint32_t b, uint32_t prov, bool reset) {
         const float da = dist(sv(sa), pl), db = dist(sv(sb), pl);
         const bool ia = da >= 0.0f, ib_ = db >= 0.0f;
         if (!ia && !ib_) return;
-        if (!ia) t0 = fm::max(t0, da / (da - db));
-        else if (!ib_) t1 = fm::min(t1, da / (da - db));
+        if (!ia) t0 = fm::max(t0, gr::clip_t(da, db));
+        else if (!ib_) t1 = fm::min(t1, gr::clip_t(da, db));
     }
     if (!(t0 < t1)) return;
     const uint32_t na = t0 > 0.0f ? lerp(sa, sb, t0) : sa, nb = t1 < 1.0f ? lerp(sa, sb, t1) : sb;
@@ -498,7 +499,7 @@ void Ctx::polygon(const uint32_t* v, uint32_t n, uint32_t prov) {
             const bool ia = da >= 0.0f, ib_ = db >= 0.0f;
             if (ia && (!nxt.push(a) || !nfl.push(fl[i]))) return void(oom = true);
             if (ia == ib_) continue;
-            const uint32_t x = ia ? lerp(a, b, da / (da - db)) : lerp(b, a, db / (db - da));
+            const uint32_t x = ia ? lerp(a, b, gr::clip_t(da, db)) : lerp(b, a, gr::clip_t(db, da));
             const uint8_t e = ia ? (pl >= kUserPlane ? kEdge : 0) : fl[i];
             if (x == kNone || !nxt.push(x) || !nfl.push(e)) return void(oom = true);
         }
@@ -565,7 +566,7 @@ bool Ctx::split(const gpu::Vec<uint32_t>& in, float d, gpu::Vec<uint32_t>& lo, g
         }
         if ((da <= 0.0f && !lo.push(a)) || (da >= 0.0f && !hi.push(a))) return false;
         if ((da < 0.0f && db > 0.0f) || (da > 0.0f && db < 0.0f)) {
-            const uint32_t x = da < 0.0f ? screen_lerp(a, b, da / (da - db)) : screen_lerp(b, a, db / (db - da));
+            const uint32_t x = da < 0.0f ? screen_lerp(a, b, gr::clip_t(da, db)) : screen_lerp(b, a, gr::clip_t(db, da));
             if (x == kNone || !lo.push(x) || !hi.push(x)) return false;
             sv(x)[6] = u(d);
         }
