@@ -699,7 +699,7 @@ int32_t capture_read(SndDev* self, abi::IoRing& ring, void* pcm, size_t bytes) {
                 d->unread -= n / 4 * stride;
                 return static_cast<int32_t>(n);
             }
-            usr::sleep_ms(ring, 1);
+            return 0; // not yet
         }
     }
     capture_stop(d, ring);

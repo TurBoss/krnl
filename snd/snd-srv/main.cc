@@ -64,7 +64,7 @@ void Server::serve(Node node, uint32_t card) {
     uint32_t flags = 0;
     switch (node) {
     case Node::kPcm: n = usr::fmt_buf(path, "/dev/snd/pcmC%uD0p", card), flags = abi::kServeOpenNotify | abi::kServeStreaming; break;
-    case Node::kCapture: n = usr::fmt_buf(path, "/dev/snd/pcmC%uD0c", card), flags = _cards[card].drv->stop_capture ? abi::kServeOpenNotify : 0u; break;
+    case Node::kCapture: n = usr::fmt_buf(path, "/dev/snd/pcmC%uD0c", card), flags = abi::kServeStreaming | (_cards[card].drv->stop_capture ? abi::kServeOpenNotify : 0u); break;
     case Node::kControl: n = usr::fmt_buf(path, "/dev/snd/controlC%u", card); break;
     case Node::kSeq: n = usr::fmt_buf(path, "/dev/snd/seq"); break;
     case Node::kOpl3: n = usr::fmt_buf(path, "/dev/snd/opl3"), flags = abi::kServeOpenNotify; break;

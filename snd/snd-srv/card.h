@@ -43,7 +43,7 @@ public:
 
     size_t status(char* out, size_t room) const;
     int32_t control(abi::IoRing& ring, const char* p, size_t n, bool root);
-    int32_t capture(abi::IoRing& ring, const abi::IpcMsg& msg, char* buf);
+    int32_t capture(abi::IoRing& ring, const abi::IpcMsg& msg, char* buf); // a read without samples is answered by tick()
 
     SndDev* drv = nullptr;
 
@@ -61,6 +61,12 @@ private:
     Tones _tones{};
     uint32_t _volume = 80;
     bool _mute = false, _capture_open = false;
+    struct Reading { // a read that waits for samples
+        bool pending = false;
+        uint32_t request = 0, shm_id = 0, offset = 0, bytes = 0;
+        uint64_t since_us = 0;
+    } _reading;
+    void answer_reading(abi::IoRing& ring, int32_t status);
     uint64_t _frames = 0, _recorded = 0;
 };
 

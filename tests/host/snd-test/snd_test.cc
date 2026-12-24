@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "snd-srv/convert.h"
+#include "common/pcm_convert.h"
 #include "snd-srv/midi_synth.h"
 #include "snd-srv/opl3.h"
 #include "common/pcm_position.h"

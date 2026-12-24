@@ -5,7 +5,7 @@
 #pragma once
 
 #include "common/vec.h"
-#include "snd-srv/convert.h"
+#include "common/pcm_convert.h"
 #include "snd-srv/opl3.h"
 #include "snd-srv/source.h"
 

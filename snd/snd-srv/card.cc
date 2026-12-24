@@ -119,6 +119,14 @@ uint32_t Card::tick(abi::IoRing& ring, usr::ShmVaMap& shm, uint64_t now) {
             _streams[i] = _streams.back(), _streams.pop();
         } else ++i;
     }
+    if (_reading.pending) { // a driver without an end of its own gives up after a while
+        constexpr uint32_t kLookMs = 2, kGiveUpMs = 50;
+        char* const buf = shm.map(ring, _reading.shm_id, 0);
+        const int32_t got = buf ? drv->read_pcm(drv, ring, buf + _reading.offset, _reading.bytes) : abi::kErrInval;
+        if (got > 0) _recorded += static_cast<uint32_t>(got) / (uint32_t{drv->channels} * (drv->bits / 8u));
+        if (got || (!drv->stop_capture && now > _reading.since_us + kGiveUpMs * 1000u)) answer_reading(ring, got);
+        else wait = kLookMs;
+    }
     return active && (!wait || wait > Output::kTickMs) ? Output::kTickMs : wait;
 }
 
@@ -210,9 +218,8 @@ int32_t Card::capture(abi::IoRing& ring, const abi::IpcMsg& msg, char* buf) {
     int32_t got = 0;
     if (!drv->stop_capture) {
         if (op != abi::OpCode::kRead || !buf || !msg.len) return abi::kErrInval;
-        for (uint32_t tries = 0; tries < 25u && !(got = drv->read_pcm(drv, ring, buf, msg.len)); ++tries) usr::sleep_ms(ring, 2);
     } else {
-        if (op == abi::OpCode::kClose) return drv->stop_capture(drv, ring), _capture_open = false, 0;
+        if (op == abi::OpCode::kClose) return answer_reading(ring, abi::kErrIo), drv->stop_capture(drv, ring), _capture_open = false, 0;
         if (msg.client_uid != 0) return abi::kErrPerm;
         if (op == abi::OpCode::kOpen) {
             if (msg.file_offset & abi::kOpenWrite) return abi::kErrInval;
@@ -220,10 +227,19 @@ int32_t Card::capture(abi::IoRing& ring, const abi::IpcMsg& msg, char* buf) {
             return _capture_open = true, 1;
         }
         if (op != abi::OpCode::kRead || !buf || !_capture_open || msg.fid != 1) return abi::kErrInval;
-        got = drv->read_pcm(drv, ring, buf, msg.len);
     }
+    if (_reading.pending) return abi::kErrBusy;
+    got = drv->read_pcm(drv, ring, buf, msg.len);
     if (got > 0) _recorded += static_cast<uint32_t>(got) / frame;
-    return got;
+    if (got || !msg.shm_id) return got;
+    _reading = {true, msg.req_id, msg.shm_id, msg.shm_offset, msg.len, usr::clock_us(ring)};
+    return Stream::kLater;
+}
+
+void Card::answer_reading(abi::IoRing& ring, int32_t status) {
+    if (!_reading.pending) return;
+    _reading.pending = false;
+    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, _reading.request, 0, 0, static_cast<uint32_t>(status), 257));
 }
 
 } // namespace snd

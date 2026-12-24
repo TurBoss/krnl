@@ -14,7 +14,7 @@
 #include "common/pci_client.h"
 #include "common/ring_client.h"
 #include "common/vec.h"
-#include "snd-srv/convert.h"
+#include "common/pcm_convert.h"
 
 namespace snd {
 
@@ -55,6 +55,7 @@ struct SndDev {
     // room, or <0 on error.
     int32_t (*write_pcm)(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) = nullptr;
     // Optional: read captured interleaved little-endian PCM bytes from hardware; returns bytes read (>=0) or <0 on error.
+    // Recorded samples that are there, without waiting: 0 if there are none yet
     int32_t (*read_pcm)(SndDev* self, abi::IoRing& ring, void* pcm, size_t bytes) = nullptr;
     // Set output volume (0..100).
     bool    (*set_volume)(SndDev* self, uint8_t vol) = nullptr;

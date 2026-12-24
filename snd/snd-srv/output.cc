@@ -32,7 +32,10 @@ bool Output::start_mix(abi::IoRing& ring, uint32_t rate) {
     const uint32_t rates[] = {rate >= 44100u ? rate : 48000u, 48000u, 44100u, _drv->sample_rate};
     for (const uint32_t r : rates) {
         const PcmFormat f{r, _drv->channels, _drv->bits};
-        if (open(ring, f, _mem, RingSize::of(kRingRoom, f.frame()), 0)) return true;
+        if (!open(ring, f, _mem, RingSize::of(kRingRoom, f.frame()), 0)) continue;
+        // Silence for the time it stays ahead: a stream keeps what its program has queued, as when it joins later.
+        _written = _size.add(0, f.bytes(kAheadMs));
+        return true;
     }
     return false;
 }

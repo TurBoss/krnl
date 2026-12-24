@@ -41,6 +41,12 @@ A driver in `snd/drivers` has `streams` hardware streams with `play_open`, `play
 hardware reads a ring by itself: HDA, AC'97 and VirtIO. The others have one `write_pcm`, which the server feeds from the
 same rings.
 
+## Recording
+
+`pcmC<N>D0c` has the samples in the format that `controlC<N>` tells (`capture=RATE/CHANNELS/BITS`), for one program at a
+time. A read is answered when there are samples, with those that are there. Starting a recording on an HDA card takes some
+tens of milliseconds, in which the server does nothing else: what plays then may drop out once.
+
 ## FM synthesis
 
 A program writes registers to `/dev/snd/opl3`, either as `OplWrite` records with the time of each, or as text:
