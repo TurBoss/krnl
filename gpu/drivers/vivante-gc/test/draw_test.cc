@@ -512,10 +512,10 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         bad += !ok;
     }
     stats.pixels += kW * kH, stats.edge += bad;
-    // Coverage is exact on the 1/16 grid, polygon vertices the depth clipping makes snapped to it in both; their depth
-    // is not (slivers tilt with float rounding of the clipped vertices). The reference keeps clipped line ends at
-    // 1/256 (subpixel_bits snaps polygons only). Triangles that share an edge meet in depth ties near it
-    const uint32_t allowed = clipping && !tri ? kW * kH / 25 : kW * kH / 256;
+    // Coverage is exact on the 1/16 grid, vertices and line ends the depth clipping makes snapped to it in both; their
+    // depth is not (slivers tilt with float rounding of the clipped vertices). Triangles that share an edge meet in
+    // depth ties near it
+    const uint32_t allowed = kW * kH / 256;
     stats.clipped += zclip;
     check(bad <= allowed, "scene matches the reference", bad, first);
     if (bad > allowed && first != ~0u) {

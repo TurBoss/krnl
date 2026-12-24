@@ -344,8 +344,9 @@ They check the format caps, the uploads read back and the declines of what the T
 within 1 everywhere (both filter in float); at most 2 pixels may differ (TXD's positions lose bits in the difference). Some get a second pass of the same vertices that meets the first in depth ties, and
 some ask for something the driver has to decline. Vertices lie on the 1/16 pixel grid and w is a power of two, so
 coverage matches exactly; the tolerances are 2 (8-bit) or 1 (5/6-bit) for colour, 8 (D24) or 1 (D16) for depth.
-A few pixels per scene may differ where overlapping triangles share an edge (depth ties); scenes beyond the depth
-range differ more, as clipped vertices snap to 1/16 pixel in the model and 1/256 in the reference. Triangles drawn
+A few pixels per scene (at most 1/256) may differ where overlapping triangles share an edge (depth ties) or where
+the depth of clipped vertices rounds differently; the reference snaps polygon vertices, line ends and point centres
+to the 1/16 grid as the model does (Raster::subpixel_bits). Triangles drawn
 twice in another vertex rotation are avoided: the reference's depth planes are not invariant to the rotation.
 Render target scenes draw triangles into 2 to 8 targets (up to 4 before HALTI2; cores of one target decline them) of
 random formats with holes, a shared blend state and mask, an optional depth buffer, full and scissored clears (the
