@@ -183,6 +183,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->poll_until = 0;
         if (!t->in_signal) t->poll_interrupted = false;
     }
+    if (sqe.len > (abi::long_length(static_cast<abi::OpCode>(sqe.opcode)) ? SIZE_MAX : UINT32_MAX)) return abi::kErrInval;
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
         case abi::OpCode::kNop:
             return abi::kErrOk;

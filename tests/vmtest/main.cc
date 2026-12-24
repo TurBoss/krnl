@@ -60,6 +60,16 @@ bool big_memory(abi::IoRing& ring) {
 bool big_memory(abi::IoRing&) { return true; }
 #endif
 
+// Only the operations on memory take a length beyond 32 bits.
+bool long_lengths(abi::IoRing& ring) {
+    constexpr uint64_t kLong = (uint64_t{1} << 32) + 1;
+    const int32_t write = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, 1, reinterpret_cast<uintptr_t>(""), kLong, 0, 303));
+    const int32_t map = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, 0, ~uint64_t{0}, 0, 304));
+    const bool ok = write == abi::kErrInval && map == abi::kErrInval;
+    printf("[vmtest] lengths of 64 bits: write=%d map=%d %s\n", write, map, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 extern "C" int main(int /*argc*/, char** /*argv*/) {
     abi::IoRing ring{};
     usr::ring_init(ring);
@@ -110,7 +120,7 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
     bool ok = run_guest(ring, vm_fd, guest_mem, static_cast<uint32_t>(shm_id));
     (void)usr::shm_unmap(ring, static_cast<uint32_t>(shm_id));
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(vm_fd), 0, 0, 0, 302));
-    ok = big_memory(ring) && ok;
+    ok = big_memory(ring) && long_lengths(ring) && ok;
     printf("[vmtest] %s %s\n", backend, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

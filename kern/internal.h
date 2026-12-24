@@ -552,10 +552,10 @@ constexpr uint8_t kStopJob = 1u << 0, kStopDebug = 1u << 1;
 
 // A wait with a timeout that returned kErrAgain goes on if the next call is the same one.
 struct TimedCall {
-    uint64_t addr, aux0, aux1;
-    uint32_t handle, len, op_flags;
+    uint64_t addr, len, aux0, aux1;
+    uint32_t handle, op_flags;
     uint8_t opcode;
-    static TimedCall of(const abi::Sqe& s) { return {s.addr, s.aux[0], s.aux[1], s.handle, s.len, s.op_flags, s.opcode}; }
+    static TimedCall of(const abi::Sqe& s) { return {s.addr, s.len, s.aux[0], s.aux[1], s.handle, s.op_flags, s.opcode}; }
     bool operator==(const TimedCall&) const = default;
 };
 

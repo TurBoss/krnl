@@ -68,9 +68,9 @@ inline void set_serve_fstype(abi::Sqe& sq, const char* name) {
 inline abi::Sqe make_sqe(abi::OpCode op,
                          uint32_t handle,
                          uint64_t addr,
-                         uint32_t len,
+                         uint64_t len,
                          uint32_t op_flags,
-                         uint64_t user_data) {
+                         uint32_t user_data) {
     abi::Sqe sqe;
     sqe.opcode = static_cast<uint8_t>(op);
     sqe.flags = 0;
@@ -138,9 +138,7 @@ inline void still_working(abi::IoRing& ring) {
 
 // A new SHM object of any size the address space holds; returns its id, or an error (<= 0)
 inline int32_t shm_create(abi::IoRing& ring, size_t bytes, uint32_t flags = 0) {
-    abi::Sqe sqe = make_sqe(abi::OpCode::kShmCreate, 0, 0, 0, flags, 199);
-    abi::set_shm_bytes(sqe, bytes);
-    return ring_call(ring, sqe);
+    return ring_call(ring, make_sqe(abi::OpCode::kShmCreate, 0, 0, bytes, flags, 199));
 }
 
 // Maps SHM object id at a kernel-chosen VA (len 0 = whole object); returns the VA or 0.
@@ -148,8 +146,7 @@ inline int32_t shm_create(abi::IoRing& ring, size_t bytes, uint32_t flags = 0) {
 inline uintptr_t shm_map(abi::IoRing& ring, uint32_t id, size_t len = 0, uint32_t flags = 0,
                          uint64_t* bytes_out = nullptr) {
     uint64_t va = 0;
-    abi::Sqe sqe = make_sqe(abi::OpCode::kShmMap, id, 0, 0, flags, 200);
-    abi::set_shm_bytes(sqe, len);
+    abi::Sqe sqe = make_sqe(abi::OpCode::kShmMap, id, 0, len, flags, 200);
     sqe.aux[0] = reinterpret_cast<uintptr_t>(&va);
     sqe.aux[1] = reinterpret_cast<uintptr_t>(bytes_out);
     return ring_call(ring, sqe) == 0 ? static_cast<uintptr_t>(va) : 0;

@@ -50,11 +50,11 @@ enum class OpCode : uint8_t {
     kIpcReply  = 8,  // handle = req_id, op_flags = status -> 0; aux[0] = kReplyQuery only asks -> 1 if a client waits for it;
                      // aux[0] = kReplyWorking: nobody is answered now as the server works, see there -> 0
     kDevMap    = 9,  // capability-gated: op_flags=0 console, op_flags=1 virtio-blk
-    kShmCreate = 10, // allocates a shared memory object of shm_bytes() bytes (min one page) -> shm_id
+    kShmCreate = 10, // allocates a shared memory object of len bytes (min one page) -> shm_id
                      // op_flags = kShmDma, needs the rights of kDmaAlloc: for the caller and task `handle` alone,
                      // writes uint64_t phys to aux[0], aux[2] = highest end address (0 = any)
                      // op_flags = kShmDmaPages: the same without phys, each page ends at or below aux[2]
-    kShmMap    = 11, // handle = shm_id, addr = VA or 0 (kernel first fit), shm_bytes() = bytes (0 = all), op_flags = kMapGuard,
+    kShmMap    = 11, // handle = shm_id, addr = VA or 0 (kernel first fit), len = bytes (0 = all), op_flags = kMapGuard,
                      // aux[0] = uint64_t* va_out, aux[1] = uint64_t* bytes_out (mapped length) -> 0;
                      // re-mapping a mapped id returns its VA
     kBind      = 12, // Plan 9 namespace bind: addr=alias, len=alias_len, aux[0]=target, aux[1]=target_len
@@ -623,19 +623,18 @@ struct alignas(64) Sqe {
     uint32_t handle;
     uint64_t offset;
     uint64_t addr;
-    uint32_t len;
+    uint32_t user_data;
     uint32_t op_flags;
-    uint64_t user_data;
+    uint64_t len;
     uint64_t aux[3];
 };
 
 static_assert(sizeof(Sqe) == 64, "Sqe must be 64 bytes");
 
-// The length of kShmCreate and kShmMap: len, or offset for what 32 bits do not hold
-inline uint64_t shm_bytes(const Sqe& s) { return s.len != 0 ? s.len : s.offset; }
-inline void set_shm_bytes(Sqe& s, uint64_t bytes) {
-    s.len = bytes > 0xFFFFFFFFu ? 0 : static_cast<uint32_t>(bytes);
-    s.offset = s.len == bytes ? 0 : bytes;
+// The operations whose len is a size of memory; the len of every other one fits 32 bits.
+constexpr bool long_length(OpCode op) {
+    return op == OpCode::kShmCreate || op == OpCode::kShmMap || op == OpCode::kMap || op == OpCode::kUnmap ||
+           op == OpCode::kProtect || op == OpCode::kRemap || op == OpCode::kAdvise;
 }
 
 inline constexpr uint32_t kCqeFlagMore = 1u << 0; // kIpcRecv CQE: more messages are already queued on owned endpoints

@@ -961,7 +961,7 @@ bool in_group(Task& t, uint32_t gid) {
 // The supplementary groups in uint16_t[len] at addr
 static int32_t set_groups(kern::ByteBuf& groups, const abi::Sqe& sqe) {
     if (sqe.len > 0x10000u) return abi::kErrInval;
-    const size_t bytes = size_t{sqe.len} * sizeof(uint16_t);
+    const size_t bytes = static_cast<size_t>(sqe.len) * sizeof(uint16_t);
     kern::ByteBuf next{};
     ByteBufGuard guard{next};
     if (bytes != 0) {
@@ -975,7 +975,7 @@ static int32_t set_groups(kern::ByteBuf& groups, const abi::Sqe& sqe) {
 
 int32_t handle_groups(Task* t, const abi::Sqe& sqe) {
     kern::ByteBuf& groups = process_of(t).groups;
-    const size_t bytes = size_t{sqe.len} * sizeof(uint16_t);
+    const size_t bytes = static_cast<size_t>(sqe.len) * sizeof(uint16_t);
     if (sqe.op_flags == abi::kGroupsTest) {
         Task* const who = find_task_by_id(sqe.handle);
         return who ? in_group(*who, sqe.len) : 0;
