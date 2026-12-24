@@ -729,10 +729,12 @@ void scan_and_bind(abi::IoRing& ring, Registry& reg, Report& report, const Repor
         const bool off = (sen[0] == '0' && sen[1] == '\0');
         ModInfo* m = off ? nullptr : reg.match_pci(vend, dev, cls, sub, false);
 
-        const char* drv_name = m ? m->name : "none";
-        bool bound = m && usr::str_eq(sdrv, m->name);
-        int32_t drv_pid = -1;
-        if (m && (bound || m->auto_bind)) {
+        // A server may drive the device itself, though there is also a driver of its own for it.
+        const bool taken = sdrv[0] && !usr::str_eq(sdrv, "none") && !(m && usr::str_eq(sdrv, m->name));
+        const char* drv_name = taken ? sdrv : m ? m->name : "none";
+        bool bound = taken || (m && usr::str_eq(sdrv, m->name));
+        int32_t drv_pid = taken ? find_driver_pid(ring, sdrv) : -1;
+        if (m && !taken && (bound || m->auto_bind)) {
             drv_pid = find_driver_pid(ring, m->name);
             bool spawned = false;
             if (drv_pid <= 0 && m->auto_bind && (m->is_drv || usr::str_eq(m->role, "i2c"))) {
