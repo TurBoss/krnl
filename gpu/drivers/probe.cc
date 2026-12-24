@@ -348,6 +348,7 @@ uint16_t parse_hex_n(const char* s, int digs) {
 FbDev* probe_nv_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (pinfo.device == abi::kPciDevNv1_0008 || pinfo.device == abi::kPciDevNv1_0009) return nullptr; // NV1 has its own driver
     if (FbDev* d = probe_nv_riva_pci(ring, pinfo)) return d;
+    if (FbDev* d = probe_nv_curie_pci(ring, pinfo)) return d;
     if (FbDev* d = probe_nv_tesla_pci(ring, pinfo)) return d;
     if (FbDev* d = probe_nv_fermi_pci(ring, pinfo)) return d;
     return probe_nv_kepler_pci(ring, pinfo);
