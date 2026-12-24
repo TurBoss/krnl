@@ -121,6 +121,8 @@ bool open_card(CardKind k) {
     g_rig.stipple4 = false; // the driver notes polygon stipple as missing
     // SX compares IEEE floats (R6xx_3D_Registers SX_ALPHA_REF): the software's threshold half a 16-bit step from the reference, clear of float rounding
     g_rig.alpha_bits = 16;
+    // CB_COLOR*_INFO BLEND_FLOAT32 0, which 8-bit components require: source colours truncated to a 12-bit mantissa (R6xx_3D_Registers)
+    g_rig.color_mantissa = 12;
     g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB5G5R5A1Unorm, PipeFmt::kB4G4R4A4Unorm};
     g_rig.finish = [] {
         fb::r600::wait_idle(dev());
