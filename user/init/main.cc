@@ -229,14 +229,6 @@ bool writer_has_super(abi::IoRing& ring, uint32_t pid) {
     return (v & abi::kCapSuper) != 0;
 }
 
-// Commands that end, replace or spawn servers or the kernel, as only kCapSuper may
-bool needs_super(const char* cmd) {
-    static constexpr const char* kCmds[] = {"kexec ", "restart ", "stop ", "kill ", "mount ", "umount ", "load "};
-    for (const char* c : kCmds)
-        if (starts_with(cmd, c)) return true;
-    return false;
-}
-
 bool file_contains(abi::IoRing& ring, const char* path, const char* tag) {
     usr::Vec<char> text;
     if (!usr::read_all(ring, path, text)) return false;
@@ -1101,7 +1093,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             cmd[clen] = '\0';
 
             bool failed = false;
-            if (needs_super(cmd) && !writer_has_super(ring, msg.client_id)) {
+            // Each command changes services or the kernel: only for kCapSuper. Caps of what init starts come from its tables.
+            if (!writer_has_super(ring, msg.client_id)) {
                 usr::KlogLine(ring).s("[init] /proc/svc: \"").s(cmd).s("\" of #").u(msg.client_id).s(" refused, it has no kCapSuper");
                 error = abi::kErrPerm;
                 failed = true;

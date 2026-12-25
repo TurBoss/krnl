@@ -272,9 +272,18 @@ def test_files(g):
     g.failed += not good
     if not good:
         print(f"FAIL: kill by uid 0 without kCapSuper: tmpfs-srv {before and before.group(1)} -> {after and after.group(1)}")
-    for command in ("kexec /none", "restart nosuch", "stop nosuch", "kill nosuch", "mount /dev/none /none", "umount /none", "load nosuch /none"):
+    for command in ("kexec /none", "restart nosuch", "start httpd", "stop nosuch", "kill nosuch", "mount /dev/none /none", "umount /none",
+                    "load nosuch /none", "anything"):
         g.check(f"usertest svc '{command}'", False, f"svc: {-4}")  # kErrPerm before the command
     g.check("echo kexec /none | cat > /proc/svc; dmesg | grep -F '\"kexec /none\" of'", True, "refused, it has no kCapSuper")
+    # Even for kCapSuper init starts only what its tables list, with their caps
+    g.run("echo start nosuch > /proc/svc; echo load nosuch /bin/cat > /proc/svc")
+    ps = g.run("cat /proc/ps")[0]
+    good = "nosuch" not in ps and "rshd" in ps
+    g.passed += good
+    g.failed += not good
+    if not good:
+        print(f"FAIL: start or load of a service that init does not know: {ps.strip()[-300:]!r}")
     g.user("ann", "passwd ann", False)
 
 

@@ -313,7 +313,7 @@ def test_krnl(console, peer):
     console.expect(b"guest=1")
     console.send(b"/boot/sh -c 'cat /hello.txt; ls -l /'\r")
     console.expect(DISK_TEXT)
-    console.send(b"/boot/sh -c 'echo start p9-srv > /proc/svc'\r")
+    console.send(b"echo start p9-srv > /proc/svc\r")
     console.expect(b"(p9-srv)")
     console.expect(b"\r$ \x1b[K")
     console.send(b"/boot/sh -c 'cat /host/guest.txt; echo no > /host/new || ls /host'\r")
@@ -365,10 +365,10 @@ def test_bridge(console, peer):
 
 def test_screen(console, _peer):
     """With a display on the host a krnl guest has a graphics card, which its driver sets a mode on."""
-    console.run("/boot/sh -c 'echo start gpu-srv > /proc/svc'; sleep 2")
+    console.run("echo start gpu-srv > /proc/svc; sleep 2")
     console.send(b"vrtl -m 128 --kernel /krnl --disk /guest.img,ro --append 'guest=1 root=/dev/blk0'\r")
     console.expect(b"\r$ \x1b[K", 60)
-    console.send(b"/boot/sh -c 'echo start gpu-srv > /proc/svc; sleep 2; cat /dev/fb0/ctl'\r")
+    console.send(b"echo start gpu-srv > /proc/svc; /boot/sh -c 'sleep 2; cat /dev/fb0/ctl'\r")
     console.expect(b"1024x768x32 pitch=4096 fmt=xrgb8888 depth=32 depths=32 drv=virtio-gpu")
     console.send(b"\x01x")
     console.expect(b"vrtl: guest ended")
