@@ -28,6 +28,7 @@ constexpr uint32_t kTdVsSamplerBorderRed = 0xa600;
 constexpr uint32_t kGsRing = kProgUnits, kGsCbufBase = kProgUnits + 1, kVsGsvsRing = kVsCbufBase + isa::kKcacheBanks;
 constexpr uint32_t kVsPointRows = kVsGsvsRing + 1; // PointRow of points without sprites
 constexpr uint32_t kVsLayerPass = kVsGsvsRing + 2; // {pass, layers} of multisampled layered targets
+constexpr uint32_t kVsInstanceBase = kVsGsvsRing + 3; // {first instance} of draws a packet per instance
 constexpr uint32_t kPm4DrawIndex = 0x2b, kFmt32_32_32 = 47;
 constexpr uint32_t kRegPaSuPolyOffsetFrontScale = 0x28e00;
 constexpr uint32_t kFsTwoSide = 1, kFsAlphaOne = 2, kFsAlphaCoverage = 4;
@@ -43,6 +44,7 @@ struct Program {
     bool es = false;
     bool prim_id = false;         // VS key: the primitive id for the fragment shader (scenario A)
     bool layer_pass = false;      // copy shader key: culls the vertices of other layers
+    bool inst_base = false;       // VS key: CompileOptions::instance_base
     uint32_t key = 0;             // FS key
     uint8_t grid = 0;             // VS and copy shader key: CompileOptions::point_grid
 };
@@ -376,18 +378,20 @@ Program* es_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* la
 }
 
 Program* vs_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* layout, const gpu::Vec<StreamOut>& so,
-                    bool prim_id, uint8_t grid, const char*& why) {
+                    bool prim_id, uint8_t grid, bool inst_base, const char*& why) {
     for (Program* p : sh->variants)
-        if (!p->es && p->prim_id == prim_id && p->grid == grid && same_layout(p->attrs, layout) && same_so(p->so, so)) return p;
+        if (!p->es && p->prim_id == prim_id && p->grid == grid && p->inst_base == inst_base && same_layout(p->attrs, layout) &&
+            same_so(p->so, so))
+            return p;
     CompileOptions o;
-    o.prim_id = prim_id;
+    o.prim_id = prim_id, o.instance_base = inst_base ? static_cast<uint8_t>(kVsInstanceBase) : 0;
     o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
     o.cbuf_resource_base = kVsCbufBase, o.so = so.data(), o.nso = static_cast<uint32_t>(so.size());
     o.point_grid = grid, o.point_resource = kVsPointRows;
     Program* p = build(d, m, o, why);
     if (!p) return nullptr;
     __builtin_memcpy(p->attrs, layout, sizeof(p->attrs));
-    p->grid = grid;
+    p->grid = grid, p->inst_base = inst_base;
     if (!p->so.copy_from(so)) return why = "out of memory", free_program(d, p), nullptr;
     p->prim_id = prim_id;
     if (!sh->variants.push(p)) return why = "out of memory", free_program(d, p), nullptr;
@@ -1222,9 +1226,16 @@ bool listed(const P::State& st, const P::Draw& draw, abi::PipePrim& list) {
     return false;
 }
 
+// Indices [first, first + count) of a draw packet
+struct Run {
+    uint32_t first = 0, count = 0;
+};
+
 struct IndexList {
     volatile uint8_t* at = nullptr; // null: only counted
     uint32_t n = 0;
+    gpu::Vec<Run>* runs = nullptr; // with at: the list's runs between restarts
+    bool oom = false;
     void put(uint32_t v) {
         if (at) reinterpret_cast<volatile uint32_t*>(at)[n] = abi::cpu_to_le32(v);
         ++n;
@@ -1286,10 +1297,37 @@ void make_list(const R600Dev* d, const P::State& st, const P::Draw& draw, IndexL
         default: break;
         }
     };
+    auto one = [&](uint32_t r0, uint32_t n) {
+        const uint32_t at = o.n;
+        run(r0, n);
+        if (o.runs && o.at && !o.runs->push({at, o.n - at})) o.oom = true;
+    };
     uint32_t r0 = 0;
     for (uint32_t i = 0; i < draw.count; ++i)
-        if (cuts && src(i) == st.ib.restart_index) run(r0, i - r0), r0 = i + 1;
-    run(r0, draw.count - r0);
+        if (cuts && src(i) == st.ib.restart_index) one(r0, i - r0), r0 = i + 1;
+    one(r0, draw.count - r0);
+}
+
+// The runs of an indexed draw between its restart indices, a packet each (CPU reads of the indices, as make_list)
+bool restart_runs(const R600Dev* d, const P::State& st, const P::Draw& draw, gpu::Vec<Run>& runs) {
+    const uint32_t ib = st.ib.index_bytes;
+    uint32_t r0 = 0;
+    for (uint32_t i = 0; i < draw.count; ++i) {
+        const uint64_t at = st.ib.mem.vram + uint64_t{draw.first + i} * ib;
+        uint32_t v = 0;
+        for (uint32_t k = ib; k--;) v = v << 8 | d->vram[at + k];
+        if (v != st.ib.restart_index) continue;
+        if (!runs.push({r0, i - r0})) return false;
+        r0 = i + 1;
+    }
+    return runs.push({r0, draw.count - r0});
+}
+
+// Line stipple restarts with each primitive (GL 4.6 compatibility 14.5.2.1); PA_SC_LINE_STIPPLE resets per line or
+// per packet, so restarted strips and instances get packets of their own
+bool stipple_lines(const P::State& st, const P::Draw& draw) {
+    const abi::PipePrim rp = raster_prim(st, draw.prim);
+    return (st.rs.flags & abi::kPipeRsLineStipple) && !filled(rp) && rp != abi::PipePrim::kPoints;
 }
 
 bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw) {
@@ -1317,14 +1355,11 @@ bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw)
     if (st.views > 1) return pipe_decline(*self, "draw: viewport arrays");
     const uint32_t odd = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsPolyStipple;
     if (st.rs.flags & odd) return pipe_decline(*self, "draw: smooth or stippled primitives");
-    // the documents leave open where PA_SC_LINE_STIPPLE resets its counter but per line and per packet
+    // the documents leave open what PA_SC_LINE_STIPPLE counts on GS strips and polygon edges
     if (st.rs.flags & abi::kPipeRsLineStipple) {
         const bool edges = filled(draw.prim) && (st.rs.poly_front == abi::PipePolyMode::kLine || st.rs.poly_back == abi::PipePolyMode::kLine);
         if (edges) return pipe_decline(*self, "draw: line stipple of polygon edges");
         if (st.gs) return pipe_decline(*self, "draw: line stipple after a geometry shader");
-        if (draw.instances > 1) return pipe_decline(*self, "draw: line stipple of several instances");
-        if (restarts(st, draw) && draw.prim != Pr::kLines && draw.prim != Pr::kLinesAdj)
-            return pipe_decline(*self, "draw: line stipple across primitive restarts");
     }
     if (st.ds.bounds) return pipe_decline(*self, "draw: depth bounds");
     if (st.edge.on) return pipe_decline(*self, "draw: edge flags");
@@ -1385,6 +1420,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     Shader* gsh = reinterpret_cast<Shader*>(st.gs);
     if (gsh && !st.gs_ir) return pipe_decline(*self, "draw: geometry shader without its module");
     const uint8_t grid = point_grid(st, draw, gsh ? *st.gs_ir : *st.vs_ir);
+    const bool per_instance = !gsh && draw.instances > 1 && stipple_lines(st, draw);
     Program *vs = nullptr, *gp = nullptr, *out = nullptr;
     if (gsh) {
         vs = es_program(d, vsh, *st.vs_ir, layout, gsh->ring, why);
@@ -1395,7 +1431,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         out = vs ? copy_program(d, gsh, decls, grid, f.passes > 1, why) : nullptr;
     } else {
         f.passes = 1;
-        vs = out = vs_program(d, vsh, *st.vs_ir, layout, decls, reads_prim_id(*st.fs_ir), grid, why);
+        vs = out = vs_program(d, vsh, *st.vs_ir, layout, decls, reads_prim_id(*st.fs_ir), grid, per_instance, why);
     }
     Program* fs = out ? fs_program(d, fsh, *st.fs_ir, key, why) : nullptr;
     if (!out || !fs) return pipe_decline(*self, why ? why : "draw: shader");
@@ -1474,6 +1510,9 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     uint32_t index_bytes = 0, count = draw.count;
     abi::PipePrim prim = draw.prim;
     const bool listed_ = listed(st, draw, prim);
+    const bool per_run = stipple_lines(st, draw) && restarts(st, draw) && draw.prim != abi::PipePrim::kLines &&
+                       draw.prim != abi::PipePrim::kLinesAdj;
+    gpu::Vec<Run> runs;
     if (listed_) {
         if (draw.indexed && (uint64_t{draw.first} + draw.count) * st.ib.index_bytes > st.ib.mem.size)
             return pipe_decline(*self, "draw: index buffer");
@@ -1489,7 +1528,9 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         }
         if (!ib) return pipe_decline(*self, "draw: index list room");
         count = l.n, l.n = 0, index_bytes = 4;
+        l.runs = per_run ? &runs : nullptr;
         make_list(d, st, draw, l);
+        if (l.oom) return pipe_decline(*self, "draw: memory");
     } else if (draw.indexed) {
         index_bytes = st.ib.index_bytes;
         if (index_bytes == 1) {
@@ -1502,6 +1543,24 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
                 return pipe_decline(*self, "draw: index buffer");
             ib = mc(d, off);
         }
+    }
+
+    if (per_run && !listed_ && !restart_runs(d, st, draw, runs)) return pipe_decline(*self, "draw: memory");
+    if (!per_run && !runs.push({0, count})) return pipe_decline(*self, "draw: memory");
+    uint64_t inst_rows = 0; // {i} for instance i
+    Own rows_own{d};
+    if (per_instance) {
+        const uint64_t bytes = uint64_t{draw.instances} * 16;
+        volatile uint8_t* cpu = nullptr;
+        if (bytes <= kVertexBytes / 4) {
+            inst_rows = vertices(d, static_cast<uint32_t>(bytes), cpu);
+        } else if (d->base.vram_take && d->base.vram_take(&d->base, (bytes + 4095) & ~uint64_t{4095}, 256, rows_own.off)) {
+            rows_own.bytes = (bytes + 4095) & ~uint64_t{4095}, inst_rows = mc(d, rows_own.off), cpu = d->vram + rows_own.off;
+        }
+        if (!inst_rows) return pipe_decline(*self, "draw: instance rows room");
+        auto* w = reinterpret_cast<volatile uint32_t*>(cpu);
+        for (uint32_t i = 0; i < draw.instances; ++i)
+            for (uint32_t k = 0; k < 4; ++k) w[4 * i + k] = abi::cpu_to_le32(k ? 0u : i);
     }
 
     // The row transform of kFragCoord: the height of the first target, else of the depth buffer
@@ -1620,7 +1679,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     c.set(kVgtIndxOffset, static_cast<uint32_t>(draw.indexed ? draw.base_vertex : static_cast<int32_t>(draw.first)));
     c.set(kVgtMinVtxIndx, 0u);
     c.set(kVgtMaxVtxIndx, 0xffffffu);
-    const bool restart = restarts(st, draw) && !listed_;
+    const bool restart = restarts(st, draw) && !listed_ && !per_run;
     c.set(kVgtMultiPrimIbResetEn, restart ? 1u : 0u);
     if (restart)
         c.set(kVgtMultiPrimIbResetIndx, st.ib.index_bytes == 1 ? 0xffffu : st.ib.restart_index);
@@ -1637,18 +1696,25 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         if (prims && !p) emit_so_begin(c, st, so_slot);
         c.packet(kPm4IndexType, 1);
         c.emit(index_bytes == 4 ? 1u : 0u);
-        c.packet(kPm4NumInstances, 1);
-        c.emit(draw.instances);
-        if (draw.indexed || listed_) {
-            c.packet(kPm4DrawIndex, 4);
-            c.emit(static_cast<uint32_t>(ib));
-            c.emit(static_cast<uint32_t>(ib >> 32 & 0xff));
-            c.emit(count);
-            c.emit(0u); // DI_SRC_SEL_DMA
-        } else {
-            c.packet(kPm4DrawIndexAuto, 2);
-            c.emit(draw.count);
-            c.emit(2u); // DI_SRC_SEL_AUTO_INDEX
+        for (uint32_t i = 0; i < (per_instance ? draw.instances : 1u); ++i) {
+            if (per_instance) emit_vtx_resource(c, kVsInstanceBase, inst_rows + uint64_t{i} * 16, 16, 0);
+            c.packet(kPm4NumInstances, 1);
+            c.emit(per_instance ? 1u : draw.instances);
+            for (const Run& r : runs) {
+                if (!r.count) continue;
+                if (draw.indexed || listed_) {
+                    const uint64_t at = ib + uint64_t{r.first} * index_bytes;
+                    c.packet(kPm4DrawIndex, 4);
+                    c.emit(static_cast<uint32_t>(at));
+                    c.emit(static_cast<uint32_t>(at >> 32 & 0xff));
+                    c.emit(r.count);
+                    c.emit(0u); // DI_SRC_SEL_DMA
+                } else {
+                    c.packet(kPm4DrawIndexAuto, 2);
+                    c.emit(r.count);
+                    c.emit(2u); // DI_SRC_SEL_AUTO_INDEX
+                }
+            }
         }
         if (prims && !p) emit_so_end(c, st, so_slot);
         for (uint32_t i = 0; i < P::kMaxTargets; ++i)

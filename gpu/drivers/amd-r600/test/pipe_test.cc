@@ -910,6 +910,34 @@ void case_line_stipple() {
                  static_cast<double>(sc.st.rs.line_width));
         compare(sc, what);
     }
+    // restarted strips and loops and instances begin primitives of their own (GL 4.6 sections 10.3.6, 10.5)
+    Prog pi;
+    if (!program(pi, "#version 140\nin vec4 pos; in vec4 col; in vec4 icol; out vec4 v;\n"
+                     "void main() { v = col * icol; float i = float(gl_InstanceID);\n"
+                     "  gl_Position = pos + vec4(0.031 * i, 0.043 * i, 0.0, 0.0); }\n",
+                 kFsColor))
+        return;
+    std::vector<uint16_t> idx;
+    for (uint32_t i = 0; i < 24; ++i) idx.push_back(i % 7 == 6 ? 0xffff : static_cast<uint16_t>(i + 20));
+    std::vector<uint32_t> icol;
+    for (uint32_t i = 0; i < 5; ++i) icol.push_back(rnd() | 0xff808080u);
+    sc.prog = &pi;
+    sc.vbuf(2, buf(icol), 4, 1);
+    sc.attrib("icol", 2, PipeFmt::kR8G8B8A8Unorm);
+    sc.st.ib.mem = buf(idx), sc.st.ib.index_bytes = 2, sc.st.ib.restart = true, sc.st.ib.restart_index = 0xffff;
+    sc.st.rs.line_pattern = static_cast<uint16_t>(rnd() | 1), sc.st.rs.line_factor = static_cast<uint16_t>(1 + rnd() % 3);
+    sc.st.rs.line_width = 1;
+    for (uint32_t k = 0; k < 3; ++k) {
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        const PipePrim p = k == 1 ? PipePrim::kLineLoop : k == 2 ? PipePrim::kLineStripAdj : PipePrim::kLineStrip;
+        sc.draw(p, 24, 0, 1, true);
+        sc.draw(PipePrim::kLineStrip, 8, 10, 3, false, 0, 1);
+        sc.draw(p, 12, 0, 2, true, 0, 2);
+        char what[96];
+        snprintf(what, sizeof(what), "line stipple 0x%04x x%u, restarts and instances of primitive %u", sc.st.rs.line_pattern,
+                 sc.st.rs.line_factor, static_cast<uint32_t>(p));
+        compare(sc, what);
+    }
 }
 
 // Per-instance attributes with divisors, gl_InstanceID, gl_VertexID, base instance

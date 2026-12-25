@@ -672,6 +672,14 @@ private:
             if (o_.chip == isa::Chip::kR600) p_.cf(isa::kCfCutVertex);
         } else if (vs_) {
             if (o_.copy_shader) o2(isa::kAndInt, R{0, 0}, isa::gpr(0, 0), imm(0x3fffffff));
+            if (o_.instance_base && !o_.copy_shader) { // R0.w from the packet's instance on: ids and divisor fetches
+                const uint32_t g = scratch();
+                isa::Fetch f;
+                f.resource = o_.instance_base, f.fetch_type = 2, f.dst = static_cast<uint8_t>(g);
+                f.format = 34, f.num_format = 1; // FMT_32_32_32_32 integer
+                p_.fetch(f, true);
+                o2(isa::kAddInt, R{0, 3}, isa::gpr(0, 3), isa::gpr(g, 0));
+            }
             // UNVERIFIED: the VS of scenario A finds the primitive id in R0.z (Mesa sfn_shader_vs.cpp:524)
             if (o_.prim_id) o1(isa::kMov, R{pid_, 0}, isa::gpr(0, 2));
             for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
