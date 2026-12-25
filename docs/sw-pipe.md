@@ -10,6 +10,16 @@ describes how it draws.
 Results follow GL 4.6 and Vulkan 1.3 as docs/coding-style.md asks; each deviation kept is listed with its reason and
 what a fix would cost.
 
+### Gate for reference changes
+
+The software pipe, the shader interpreter and JIT and gpu-srv are the reference of the driver host tests: a change of
+them is gated by scripts/ref-gate.sh on the base and on the change, and both summaries are diffed with
+`scripts/ref-gate.sh --diff base.txt change.txt`. It finds the rigs itself (driver and gpu-srv runners that build the
+software pipe, the host tests of tests/host/run_tests.sh linking it, tnl_jit_test), runs them one after another with
+nice and JOBS (default 4) compiles each, and writes one line per rig run: status, checks, failures, pixels that differ or are
+apart. A rig without a summary line is an ERROR. Seeds and scene counts beyond the defaults are in its override
+table; `--quick` runs one seed each with fewer scenes, `--list` shows the runs, patterns select rigs.
+
 ### Fragments, textures and pixels
 
 Audited against GL 4.6 core and compatibility (GL 2.1 for fixed function) and Vulkan 1.3 where libvk shares the code;
