@@ -143,6 +143,15 @@ void open_card(CardKind k) {
     g_rig.units = fb::r300::kUnits, g_rig.cube_levels = true, g_rig.cube_border = true, g_rig.any_level = true;
     g_rig.bias_below = g_rig.bias_above = 32, g_rig.stipple4 = false, g_rig.subpixel = fb::r300::kSubpixels, g_rig.tiled_color = true;
     g_rig.subpixel_bits = k == kRs480 ? 4 : 0; // the PVS chips snap before they clip, which the reference does not
+    // coordinates of m mantissa bits (fp24 16, R5xx fp32 23) give derivatives within |c| size 2^-m texels, so log2(rho) within log2(1 + |c| size
+    // 2^-m / rho); |c| <= 10.25 (fixed_driver: 160 / 64 * 0.9 + 8), rho the least where levels change: lambda + bias 0.5 (nearest), 0 (linear)
+    const int m = k == kRv515 || k == kR520 ? 23 : 16;
+    g_rig.lod_error_of = [m](const P::TexBinding& b, const LodScene&) {
+        const P::Texture& t = b.tex;
+        const uint32_t dim = std::max({t.width, t.height, t.target == PipeTexTarget::k3D ? t.depth : 1u}) >> t.base_level;
+        const float rho = std::exp2((b.samp.mip == abi::PipeMipFilter::kNearest ? 0.5f : 0.0f) - b.samp.lod_bias);
+        return std::log2(1.0f + 10.25f * static_cast<float>(std::max(dim, 1u)) * std::ldexp(1.0f, -m) / rho);
+    };
     g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB5G5R5A1Unorm, PipeFmt::kB4G4R4A4Unorm};
     g_rig.fragment = fragment;
     g_rig.border_in_format = true;
