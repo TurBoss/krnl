@@ -1873,7 +1873,8 @@ private:
                 nz = sqi::fu(static_cast<float>(z));
                 zpass = compare(dc >> 4, static_cast<float>(z), sqi::uf(oz));
             } else {
-                nz = static_cast<uint32_t>(std::lround(std::clamp(z, 0.0, 1.0) * zmax)); // UNVERIFIED: round to nearest
+                // the fp32 depth rounded to nearest (UNVERIFIED: the interpolated Z is fp32 as the shader sees it)
+                nz = static_cast<uint32_t>(std::lround(double{static_cast<float>(std::clamp(z, 0.0, 1.0))} * zmax));
                 zpass = compare(dc >> 4, nz, oz);
             }
         }
