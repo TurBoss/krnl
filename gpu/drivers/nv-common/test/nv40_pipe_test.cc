@@ -1828,6 +1828,61 @@ void case_msaa(uint32_t ns, PipeFmt fmt, PipeFmt zfmt) {
     }
 }
 
+// Alpha to coverage and to one on a multisampled target: quads over all of it, flat colours of random alphas, so every
+// sample is covered wherever the positions lie and the reference draws multisampled itself (its sample s is the card's)
+void case_msaa_alpha(uint32_t ns) {
+    const PipeFmt fmt = PipeFmt::kB8G8R8A8Unorm;
+    const uint32_t w = 32, h = 16, bpe = 4;
+    P::Texture t;
+    t.fmt = fmt, t.target = abi::PipeTexTarget::k2D, t.width = w, t.height = h, t.samples = ns, t.driver_layout = true, t.use = abi::kTexUseTarget;
+    const uint64_t bytes = dev()->pipe_tex_size(dev(), t);
+    if (!check(bytes != 0, "multisampled texture")) return;
+    t.mem = {alloc(bytes, dev()->pipe_tex_align(dev(), t)), bytes};
+    P::Surface cs;
+    cs.mem = t.mem, cs.fmt = fmt, cs.width = cs.tex_width = w, cs.height = cs.tex_height = h, cs.samples = ns, cs.use = t.use;
+    P::Surface rs;
+    rs.fmt = fmt, rs.width = w, rs.height = h, rs.pitch = w * bpe, rs.samples = ns, rs.sample_stride = uint64_t{w} * bpe * h;
+    rs.mem = {alloc(rs.sample_stride * ns), rs.sample_stride * ns};
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene sc(w, h);
+    sc.prog = &pr;
+    sc.st.color[0] = cs, sc.st.ncolor = 1, sc.ref_color[0] = rs, sc.ref_set[0] = true;
+    sc.st.rs.flags |= abi::kPipeRsMultisample;
+    sc.st.ms.alpha_to_coverage = rnd() % 4 != 0, sc.st.ms.alpha_to_one = rnd() % 2;
+    if (rnd() % 2) {
+        P::Blend& b = sc.st.blend[0];
+        b.enable = true, b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha, b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+    }
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t q = 0; q < 6; ++q) {
+        const uint32_t c = rnd();
+        const float v[6][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
+        for (const auto& p : v) pos.insert(pos.end(), {p[0], p[1], 0, 1}), col.push_back(c);
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.clear(abi::kPipeClearColor, {0.2f, 0.4f, 0.6f, 0.5f});
+    sc.draw(PipePrim::kTriangles, 36);
+    finish();
+    const uint32_t pitch = (2 * w * bpe + 63) & ~63u;
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < ns; ++i)
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                uint8_t c[4];
+                card_pixel(fmt, t.mem.vram + uint64_t{ns == 4 ? 2 * y + i / 2 : y} * pitch + uint64_t{2 * x + (i & 1)} * bpe, c);
+                const uint8_t* r = &g_ref[rs.mem.vram + i * rs.sample_stride + uint64_t{y} * rs.pitch + uint64_t{x} * bpe];
+                ++g_pixels;
+                bool same = true;
+                for (uint32_t k = 0; k < 4; ++k) same = same && std::abs(int(c[k]) - int(r[k])) <= 2; // blending rounds
+                if (same) continue;
+                if (++bad <= 4) std::printf("  msaa alpha sample %u (%u,%u): card %02x%02x%02x%02x, software %02x%02x%02x%02x\n", i, x, y, c[3], c[2], c[1], c[0], r[3], r[2], r[1], r[0]);
+            }
+    check(!bad, "alpha to coverage %u, to one %u: %u samples differ", sc.st.ms.alpha_to_coverage, sc.st.ms.alpha_to_one, bad);
+}
+
 void run_device(const DevCfg& c, uint32_t seed, bool first) {
     g_where = std::string(c.name) + " seed " + std::to_string(seed);
     g_rng = seed;
@@ -1879,6 +1934,8 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("msaa 4x", [] { case_msaa(4, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kZ24UnormS8Uint); });
     run("msaa 2x Z16", [] { case_msaa(2, PipeFmt::kB5G6R5Unorm, PipeFmt::kZ16Unorm); });
     run("msaa 4x 565", [] { case_msaa(4, PipeFmt::kB5G6R5Unorm, PipeFmt::kNone); });
+    run("msaa alpha 2x", [] { case_msaa_alpha(2); });
+    run("msaa alpha 4x", [] { case_msaa_alpha(4); });
     if (first) {
         run("depth layout exact", [] { case_zs_exact(PipeFmt::kZ24UnormS8Uint); });
         run("depth layout exact Z16", [] { case_zs_exact(PipeFmt::kZ16Unorm); });

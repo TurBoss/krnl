@@ -530,11 +530,12 @@ inline bool ms_zeta(const P::Surface& z, uint32_t samples, Surf& o, const char*&
     return true;
 }
 // MULTISAMPLE_CONTROL: the sample mask in each pixel's nibble of a 2 x 2 quad (g70-validation.md), sample s bit s
-// (UNVERIFIED for 2x), enable with multisample rasterization; all samples and off otherwise (Mesa nv30_state_validate.c)
+// (UNVERIFIED for 2x), alpha to coverage bit 4 and to one bit 8 (Mesa nv30-40_3d.xml.h, RPCS3 rsx_decode.h:4010-4027),
+// enable with multisample rasterization; all samples and off otherwise, as GL ignores them then (nv30_state_validate.c)
 inline uint32_t ms_control(const P::State& st, uint32_t samples) {
     if (samples < 2 || !(st.rs.flags & abi::kPipeRsMultisample)) return 0xffff0000u;
     const uint32_t m = st.ms.mask & ((1u << samples) - 1u);
-    return m * 0x1111u << 16 | 1u;
+    return m * 0x1111u << 16 | (st.ms.alpha_to_one ? 0x100u : 0u) | (st.ms.alpha_to_coverage ? 0x10u : 0u) | 1u;
 }
 
 template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Draw& dr, DrawPlan& p, const char*& why) {
@@ -565,7 +566,6 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     if (rs.poly_front > abi::PipePolyMode::kPoint || rs.poly_back > abi::PipePolyMode::kPoint) return refuse(why, "draw: polygon mode");
     if (rs.offset_clamp != 0.0f && (rs.flags & (abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint)))
         return refuse(why, "draw: polygon offset clamp");
-    if (st.ms.alpha_to_coverage || st.ms.alpha_to_one) return refuse(why, "draw: alpha to coverage");
     if (st.ds.bounds) return refuse(why, "draw: depth bounds");
     // targets: one colour format, the smallest size of them all
     Targets& t = p.t;

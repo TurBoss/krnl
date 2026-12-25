@@ -257,6 +257,11 @@ private:
         msx = m ? 1 : 0, msy = m == 4 ? 1 : 0;
         return m == 0 || m == 3 || m == 4 || fail("RT_FORMAT antialias mode " + hex(m));
     }
+    // MULTISAMPLE_CONTROL bit 4 (alpha to coverage) or 8 (alpha to one), with the enable on a multisampled target
+    bool ms_alpha(uint32_t bit) const {
+        const uint32_t msc = st_[n::kMultisampleControl / 4];
+        return samples() > 1 && (msc & 1) && (msc & bit);
+    }
     uint32_t samples() const {
         const uint32_t m = st_[n::kRtFormat / 4] >> 12 & 15;
         return m == 4 ? 4 : m == 3 ? 2 : 1;
@@ -969,8 +974,14 @@ private:
             if (!cover[l]) continue;
             if (m.killed[l] && !kil_flag) return fail("KIL without the FP_CONTROL KIL bit");
             if (m.killed[l]) continue;
+            uint32_t cov = cover[l];
+            // alpha to coverage: sample s where colour 0's alpha >= (s + 0.5) / n (UNVERIFIED: the software reference's
+            // thresholds, no dither; the hardware's pattern is unknown)
+            if (ms_alpha(0x10))
+                for (uint32_t sm = 0; sm < samples(); ++sm)
+                    if (!(m.color[0][l][3] >= (float(sm) + 0.5f) / float(samples()))) cov &= ~(1u << sm);
             for (uint32_t sm = 0; sm < samples(); ++sm) {
-                if (!(cover[l] >> sm & 1)) continue;
+                if (!(cov >> sm & 1)) continue;
                 float depth = zs[l][sm] + offset_;
                 if ((st_[n::kFpControl / 4] & 0xe) == 0xe) depth = m.depth[l];
                 if (!fragment(qx + (l & 1), qy + (l >> 1), sm, depth, front, m, l)) return false;
@@ -1055,6 +1066,7 @@ private:
             const uint32_t src = en & n::kRtEnableMrt ? i : 0;
             float c[4];
             for (int k = 0; k < 4; ++k) c[k] = m.color[src][l][k];
+            if (ms_alpha(0x100)) c[3] = 1.0f; // alpha to one, before blending
             uint32_t mask;
             const uint32_t cm = st_[n::kColorMask / 4];
             // NV30 has no MRT masks or blend enables (0x036c / 0x0370 are fog there): colour 0's apply (UNVERIFIED)
