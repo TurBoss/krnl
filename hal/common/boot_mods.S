@@ -522,4 +522,11 @@ g_mod_acpi_battery_drv_end:
 g_mod_cpu_power_drv_start:
     .incbin "cpu-power-drv.elf"
 g_mod_cpu_power_drv_end:
+
+.balign 16
+.global g_mod_parport_drv_start
+.global g_mod_parport_drv_end
+g_mod_parport_drv_start:
+    .incbin "parport-drv.elf"
+g_mod_parport_drv_end:
 #endif

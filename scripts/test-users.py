@@ -36,6 +36,9 @@ def make_disk(work, passwords, size="32M"):
     root = work / "root"
     for name in ("bin", "etc", "var/tmp", "home/ann", "home/bob", "project", "root"):
         (root / name).mkdir(parents=True)
+    # A bus driver that is no boot module, for the devmgr checks
+    (root / "drv").mkdir()
+    shutil.copy("build/x86_64/user/e1000-drv.elf", root / "drv" / "e1000-drv")
     for name in TOOLS:
         shutil.copy(f"build/x86_64/user/ext2_{name}.elf", root / "bin" / name)
         (root / "bin" / name).chmod(0o755)
@@ -285,7 +288,21 @@ def test_files(g):
     g.check("usertest write /dev/drivers 'spawn usb ../bin/sh'", False, f"write: {-4}")
     g.check("su ann -c 'usertest write /dev/drivers acpi'", False, f"write: {-4}")
     g.check("su ann -c 'usertest write /dev/drivers \"spawn usb acpi-battery-drv\"'", False, f"write: {-4}")
-    g.check("usertest write /dev/drivers 'spawn usb acpi-battery-drv'", True, "write: 26")  # role caps only
+    g.check("usertest write /dev/drivers 'spawn usb acpi-battery-drv'", True, "write: 26")  # uid 0, role caps only
+    # Privileged drivers (privilege caps or a bound device) come from the boot modules; only a writer with kCapSuper
+    # (the builtin echo of the root shell) takes a binary of /drv instead, and devmgr logs it
+    g.check("usertest write /dev/drivers 'spawn 00:00.0 e1000-drv srv'", False,
+            "[devmgr] e1000-drv is privileged: the boot module, not /drv/e1000-drv")
+    g.check("cp /bin/usertest /drv/parport-drv; echo spawn usb parport-drv > /dev/drivers", True,
+            "[devmgr] override: parport-drv from /drv/parport-drv for #")
+    # The override is for that one request: devmgr's own starts afterwards do not take the planted binary
+    out = g.run("usertest write /dev/drivers scan; usertest write /dev/drivers acpi")[0]
+    good = "override:" not in out and "write: 4" in out
+    g.passed += good
+    g.failed += not good
+    if not good:
+        print(f"FAIL: devmgr took an override again: {out!r}")
+    g.run("rm /drv/parport-drv")
     # kCapHwCtl (0x100): the root session and its programs, not a program started with fewer caps, nor another user
     for line, want in (("usertest caps", True), ("usertest mask 0x90 caps", False), ("su ann -c 'usertest caps'", False)):
         found = re.search(r"caps=0x([0-9a-f]+)", g.run(line)[0])

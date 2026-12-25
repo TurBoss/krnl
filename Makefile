@@ -727,11 +727,12 @@ EXT2_DRV_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf)
 USER_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf) # as above
 endif
 
-# Optional ISA peripheral drivers (spawned by devmgr from /ext2/drv only when matching HW is present)
+# Optional ISA peripheral drivers (spawned by devmgr when matching HW is present)
 ISA_DRVS :=
 ifneq ($(filter x86 x86_64,$(ARCH)),)
 ISA_DRVS := parport-drv
 EXT2_DRV_ELFS += $(ISA_DRVS:%=$(USER_DIR)/%.elf)
+USER_ELFS += $(ISA_DRVS:%=$(USER_DIR)/%.elf) # kCapSuper: devmgr starts it only from the boot image
 endif
 
 # Apple Silicon platform servers (MacSMC hwmon/power, CPUFreq DVFS, PMP/AOP hwmon)

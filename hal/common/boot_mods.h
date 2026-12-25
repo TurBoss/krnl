@@ -156,6 +156,8 @@ extern const uint8_t g_mod_acpi_battery_drv_start[];
 extern const uint8_t g_mod_acpi_battery_drv_end[];
 extern const uint8_t g_mod_cpu_power_drv_start[];
 extern const uint8_t g_mod_cpu_power_drv_end[];
+extern const uint8_t g_mod_parport_drv_start[];
+extern const uint8_t g_mod_parport_drv_end[];
 #endif
 }
 
@@ -243,6 +245,7 @@ template <class Add> constexpr void each_boot_module(Add add) {
     add("acpi-button-drv", g_mod_acpi_button_drv_start, g_mod_acpi_button_drv_end);
     add("acpi-battery-drv", g_mod_acpi_battery_drv_start, g_mod_acpi_battery_drv_end);
     add("cpu-power-drv", g_mod_cpu_power_drv_start, g_mod_cpu_power_drv_end);
+    add("parport-drv", g_mod_parport_drv_start, g_mod_parport_drv_end);
 #endif
 #ifdef KRNL_BOOT_TOOLS
 #define ADD_TOOL(name) add(#name, g_mod_##name##_start, g_mod_##name##_end);

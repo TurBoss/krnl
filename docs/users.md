@@ -29,11 +29,18 @@ A writer with `kCapSuper` may start any driver; root administration (`client_roo
 itself, and it may rescan. Other writers get `kErrPerm`.
 A module without manifest runs with `kCapServer` at most (no caps without `srv`), never with those of devmgr or of the writer.
 
-The rule trusts that the binary next to a manifest is the one it describes. devmgr reads manifests from the boot modules first,
-then from `/ext2/drv` or `/drv`, but loads the binary from `/ext2/drv/<name>` or `/drv/<name>` before the boot module of the
-same name. A uid-0 writer without `kCapSuper` who puts a binary there gets it run with the caps of the privileged manifest at
-the next start. Modules with privilege caps should therefore come from the read-only boot modules, or their directory has to
-need `kCapSuper` for writes; that is not enforced yet.
+A driver is privileged when it gets a privilege cap from its manifest or a device bound to it (its BARs and DMA). devmgr
+starts a privileged driver only from the boot modules, also at its own scans and for "autospawn" of a writer without
+`kCapSuper`; without a boot module the start fails, and a binary of the same name in `/ext2/drv` or `/drv` is not used
+(logged as "is privileged: the boot module, not ..."). A writer with `kCapSuper` (the root console, rshd) may start one from
+there with "spawn" or "autospawn", logged as "override: <driver> from <path> for #<client>"; this keeps reloading a driver
+from rshd on the hardware. Drivers without privilege come from `/ext2/drv` or `/drv` first, as before.
+
+Known limit: an explicit start by a writer with `kCapSuper` trusts the file in `/ext2/drv` or `/drv`. The drivers that are
+privileged (bound to a PCI device) and exist only there are e1000-drv, virtio-net-drv, virtio-blk-drv, ahci-drv, nvme-drv,
+virtio-input-drv, bochs-vbe-drv and virtio-gpu-drv; none of them starts unattended (no "auto" in the manifest, and neither
+init nor acpi-srv asks for them), so devmgr starts them only for such a writer. The USB network drivers get no PCI device and
+no privilege cap and load from there as other drivers.
 
 ## Files
 
