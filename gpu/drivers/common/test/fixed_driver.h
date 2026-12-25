@@ -28,6 +28,11 @@ using abi::PipeTexTarget;
 
 constexpr uint32_t kW = 320, kH = 200, kColorAt = 1 << 20, kDepthAt = 2 << 20, kTexAt = 4 << 20, kTexRoom = 0x40000;
 
+// The geometry of a scene a level of detail error may depend on: the range of the vertices' clip w (1 / rhw)
+struct LodScene {
+    float w_min = 1.0f, w_max = 1.0f;
+};
+
 // The driver with its card
 struct Rig {
     std::string name;
@@ -72,6 +77,8 @@ struct Rig {
     float lod_error = 0;   // levels the card's level of detail may be off (an approximated log2): that share of a texel step of
                            // the base level between linear levels; with mipmaps a pixel may also lie between the reference and the
                            // reference with the level of detail biased by it, either way (the coarser levels have larger steps)
+    // the lod_error of a unit's sampling in a scene, where the rig derives it per scene
+    std::function<float(const P::TexBinding&, const LodScene&)> lod_error_of;
     bool color_start = false; // colour starts of whole steps: logic ops (which turn one step into any) on exact colours,
                               // alpha tests undecided within a step of the reference
     uint32_t color_mantissa = 0; // mantissa bits of the colour at the conversion to the target, which may then be a step
@@ -765,24 +772,38 @@ std::vector<bool> undecided_alpha(P::State& st, P::Fixed& f, float half, const s
     return undecided;
 }
 
-// The reference with the level of detail biased by -g_rig.lod_error and +g_rig.lod_error, for units with mipmaps:
+LodScene lod_scene(const fb::tnl::Batch& b) {
+    LodScene g;
+    for (uint32_t i = 0; i < b.verts; ++i) {
+        const float w = 1.0f / b.vertex(i).rhw;
+        g.w_min = i ? std::min(g.w_min, w) : w, g.w_max = i ? std::max(g.w_max, w) : w;
+    }
+    return g;
+}
+float lod_error(const P::TexBinding& b, const LodScene& g) { return g_rig.lod_error_of ? g_rig.lod_error_of(b, g) : g_rig.lod_error; }
+
+// The reference with the level of detail of each unit biased by -lod_error() and +lod_error(), for units with mipmaps:
 // colours and depths, empty without such units
 struct LodRefs {
     std::vector<uint32_t> c[2], z[2];
 };
-LodRefs lod_refs(P::State& st, uint32_t units, const std::function<void()>& reference) {
+LodRefs lod_refs(P::State& st, uint32_t units, const LodScene& g, const std::function<void()>& reference) {
     LodRefs r;
+    std::vector<float> e(g_rig.units);
     bool any = false;
-    for (uint32_t u = 0; u < g_rig.units; ++u) any |= (units >> u & 1) && st.tex[1][u].samp.mip != abi::PipeMipFilter::kNone;
-    if (g_rig.lod_error <= 0 || !any) return r;
+    for (uint32_t u = 0; u < g_rig.units; ++u) {
+        const P::TexBinding& b = st.tex[1][u];
+        e[u] = lod_error(b, g), any |= (units >> u & 1) && b.samp.mip != abi::PipeMipFilter::kNone && e[u] > 0;
+    }
+    if (!any) return r;
     const std::vector<uint8_t> start[2] = {ref_save(st.color[0]), ref_save(st.zs)};
     for (int k = 0; k < 2; ++k) {
-        for (uint32_t u = 0; u < g_rig.units; ++u) st.tex[1][u].samp.lod_bias += k ? 2 * g_rig.lod_error : -g_rig.lod_error;
+        for (uint32_t u = 0; u < g_rig.units; ++u) st.tex[1][u].samp.lod_bias += k ? 2 * e[u] : -e[u];
         reference();
         r.c[k] = pixels(st.color[0], false), r.z[k] = pixels(st.zs, false);
         ref_load(st.color[0], start[0]), ref_load(st.zs, start[1]);
     }
-    for (uint32_t u = 0; u < g_rig.units; ++u) st.tex[1][u].samp.lod_bias -= g_rig.lod_error;
+    for (uint32_t u = 0; u < g_rig.units; ++u) st.tex[1][u].samp.lod_bias -= e[u];
     return r;
 }
 
@@ -1063,21 +1084,22 @@ void test_pictures(uint32_t rounds) {
             ref_draw(alt);
             if (twice) st->ds.depth_func = PipeCompare::kEqual, ref_draw(alt);
         };
+        const LodScene geom = lod_scene(tri.b);
         uint32_t slack = 0; // texture coordinates off by a fraction of a texel: a neighbour, or a share of the step to it
-        for (uint32_t u = 0; u < g_rig.units && (g_rig.texel_slack > 0 || g_rig.lod_error > 0); ++u) {
+        for (uint32_t u = 0; u < g_rig.units && (g_rig.texel_slack > 0 || g_rig.lod_error > 0 || g_rig.lod_error_of); ++u) {
             if (!(units >> u & 1)) continue;
             const P::TexBinding& tb = st->tex[1][u];
             const bool mip = tb.samp.mip != abi::PipeMipFilter::kNone;
             const uint32_t step = texel_step(tb.tex, mip ? tb.tex.max_level : tb.tex.base_level);
             const bool nearest = tb.samp.mag == abi::PipeFilter::kNearest || tb.samp.min == abi::PipeFilter::kNearest;
             if (g_rig.texel_slack > 0) slack = std::max(slack, nearest ? step : static_cast<uint32_t>(std::ceil(step * g_rig.texel_slack)));
-            if (g_rig.lod_error > 0 && tb.samp.mip == abi::PipeMipFilter::kLinear) // a share of a texel step of the base level
-                slack = std::max(slack, static_cast<uint32_t>(std::ceil(texel_step(tb.tex, tb.tex.base_level) * g_rig.lod_error)));
+            if (tb.samp.mip == abi::PipeMipFilter::kLinear) // a share of a texel step of the base level
+                slack = std::max(slack, static_cast<uint32_t>(std::ceil(texel_step(tb.tex, tb.tex.base_level) * lod_error(tb, geom))));
         }
         float grid;
         const float center = shift8_threshold(*st, units, grid) ? (grid - f->alpha_ref) / 2 : 0.0f;
         const std::vector<bool> undecided = undecided_alpha(*st, *f, alpha_half(*st, units, slack, scale), [&] { reference(); }, center);
-        LodRefs lod = lod_refs(*st, units, [&] { reference(); });
+        LodRefs lod = lod_refs(*st, units, geom, [&] { reference(); });
         uint64_t lod_out = 0;
         // the reference with the truncation of the blender (a pixel a blend leaves unchanged in GL is not seen there) or the target's
         const bool alt = (g_rig.blend_shift8 && b.enable && b.color_mask == 15 &&
@@ -1130,7 +1152,7 @@ void test_pictures(uint32_t rounds) {
             const uint32_t ztol = zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance;
             auto zbad = [&](const std::vector<uint32_t>& z) { return g_rig.depth_readable && !inexact && distance(st->zs.fmt, hz[i], z[i]) > ztol; };
             bool bad = d > tol || zbad(sz);
-            // a level or level weight of a level of detail off by up to g_rig.lod_error: between the reference and one of its biased ones
+            // a level or level weight of a level of detail off by up to lod_error(): between the reference and one of its biased ones
             for (int k = 0; bad && k < 2 && !lod.c[0].empty(); ++k)
                 if (distance(col.fmt, hw[i], sw[i], lod.c[k][i]) <= tol && !zbad(lod.z[k])) bad = false, ++lod_out;
             if (bad) ++differ, worst = std::max(worst, d), at = i;
@@ -1138,7 +1160,7 @@ void test_pictures(uint32_t rounds) {
         ++t.scenes;
         if (inexact && twice) continue; // the first drawing left another stencil value for the second
         t.drawn += drawn, t.differ += differ;
-        // pixels only a level of detail off by g_rig.lod_error explains: those near the levels' borders, not whole levels
+        // pixels only a level of detail off by lod_error() explains: those near the levels' borders, not whole levels
         if (lod_out) {
             printf("%s: %lu of %lu pixels within the level of detail error\n", g_where.c_str(), static_cast<unsigned long>(lod_out), static_cast<unsigned long>(drawn));
             check(lod_out <= 12 + drawn / 4, "%s: %lu of %lu pixels only within the level of detail error", g_where.c_str(), static_cast<unsigned long>(lod_out), static_cast<unsigned long>(drawn));
