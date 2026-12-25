@@ -188,11 +188,16 @@ int32_t debug_copy(Task& p, const abi::Sqe& sqe, bool write) {
     return done != 0 || len == 0 ? static_cast<int32_t>(done) : abi::kErrPerm;
 }
 
+bool may_inspect(const Task* t, const Task& p) {
+    const Task& me = process_of(t);
+    if (&p == &me || (t->caps & kCapSuper) != 0) return true;
+    return p.parent_tid == me.pid && p.uid == me.uid && (p.caps & ~t->caps) == 0;
+}
+
 int32_t debug_attach(Task* t, Task& p) {
     const Task& me = process_of(t);
     if (p.pid == 0 || &p == &me) return abi::kErrInval;
-    const bool child = p.parent_tid == me.pid && p.uid == me.uid && (p.caps & ~t->caps) == 0;
-    if (!child && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+    if (!may_inspect(t, p)) return abi::kErrPerm;
     if (p.exiting || p.state == TaskState::kExited) return abi::kErrNoEnt;
     if (p.debug != 0) return abi::kErrBusy;
     for (const Task* at = &me; at && at->debug != 0;) {

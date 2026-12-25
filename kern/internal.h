@@ -1539,6 +1539,9 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe, bool* should_resched);
 bool read_aspace(hal::AspaceId aspace, hal::VirtAddr va, size_t len);
 bool debug_page(Task& p, hal::VirtAddr va, bool write, hal::PhysAddr* pa);
 int32_t debug_copy(Task& p, const abi::Sqe& sqe, bool write);
+// May the process of t look into process p: its own, a child of the same user without more capabilities, or with
+// kCapSuper any. Debug attach and the private fields of /proc follow it.
+bool may_inspect(const Task* t, const Task& p);
 int32_t debug_attach(Task* t, Task& p);
 int32_t debug_wait(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t debug_info(Task& p, const abi::Sqe& sqe);

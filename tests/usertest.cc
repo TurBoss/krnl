@@ -9,6 +9,8 @@
 #include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/sys/stat.h"
+#include "libc/sys/wait.h"
+#include "libc/fcntl.h"
 #include "libc/unistd.h"
 
 namespace {
@@ -37,6 +39,17 @@ int32_t read_in_batch(abi::IoRing& ring, uint32_t shm, const char* path, uint32_
         for (abi::Cqe c; usr::ring_pop_cqe(ring, c); ++done) if (c.user_data == 2) result = c.result;
     }
     return result;
+}
+
+// Whether the status of pid shows the wait fields of a blocked task
+bool shows_wait(pid_t pid) {
+    char path[32], text[512];
+    snprintf(path, sizeof(path), "/proc/%d/status", static_cast<int>(pid));
+    const int fd = ::open(path, O_RDONLY);
+    const ssize_t n = fd >= 0 ? ::read(fd, text, sizeof(text) - 1) : -1;
+    if (fd >= 0) ::close(fd);
+    text[n > 0 ? n : 0] = '\0';
+    return strstr(text, " wait=") != nullptr;
 }
 
 } // namespace
@@ -76,6 +89,21 @@ extern "C" int main(int argc, char** argv) {
         if (fd < 0 || setuid(static_cast<uid_t>(strtoul(argv[3], nullptr, 10))) != 0) return 1;
         const int32_t n = page.read(fd, 0);
         return printf("%.*s\n", n > 0 ? n : 0, page.data()), n <= 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "family")) { // the parent sees the wait fields of its blocked child, a sibling not
+        const pid_t a = fork();
+        if (a == 0) _exit(sleep(5) != 0);
+        if (a < 0) return 1;
+        usleep(300000);
+        const bool parent = shows_wait(a);
+        const pid_t b = fork();
+        if (b == 0) _exit(shows_wait(a) ? 1 : 0);
+        int st = -1;
+        const bool sibling = b > 0 && waitpid(b, &st, 0) == b && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        kill(a, SIGKILL);
+        waitpid(a, &st, 0);
+        printf("family: parent=%s sibling=%s\n", parent ? "OK" : "FAIL", sibling ? "OK" : "FAIL");
+        return !(parent && sibling);
     }
     if (argc == 4 && !strcmp(argv[1], "umask")) {
         umask(static_cast<mode_t>(strtoul(argv[2], nullptr, 8)));

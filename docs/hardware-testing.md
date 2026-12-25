@@ -95,7 +95,8 @@ Arches without a rivr target (riscv32) build no rivr tools: no `cat`, `test`, `s
 instead. A test that starts a server for a client must stop it when the client did not run: until 2026-12-25 the
 `httpd --once` of ext2test waited forever for the missing httpget on riscv32, with every task blocked and the CPUs idle.
 A blocked task's `/proc/<pid>/status` names what it waits for (`wait=kind:id`, service and request of a call, child,
-pipe, irq, futex). Only its owner and root see these fields, also through a descriptor kept across a change of user.
+pipe, irq, futex). Only who may attach a debugger to it sees these fields (kCapSuper, or its parent of the same user
+without more capabilities), also through a descriptor kept across a change of user; a root login shell has no kCapSuper.
 
 The host-side unit tests (GPU compiler, NVIDIA and Intel display simulators, I2C, CPU temperature)
 live untracked in the primary checkout's `tmp/`; `tmp/run_tests.sh` runs the GPU set.

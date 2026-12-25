@@ -247,13 +247,18 @@ def test_files(g):
     g.user("ann", "cat /dev/blk0", False)
     g.user("ann", "echo x > /dev/blk0", False)
     g.user("ann", "cat /proc/cmdline", False)
-    # What a blocked task waits for: its owner and root only, also through a descriptor kept across setuid
-    g.check("cat /proc/0/status", True, " wait=service:")
+    # What a blocked task waits for: only for who may debug it (kCapSuper, or its parent of the same user), also
+    # through a descriptor kept across setuid. The login shell of root has no kCapSuper.
+    def no_wait(line):
+        out = g.check(line, True, "name=init")
+        if " wait=" in out:
+            g.failed += 1
+            print(f"FAIL: wait fields of init for {line!r}: {out.strip()[-300:]!r}")
+    no_wait("cat /proc/0/status")
     g.user("ann", "cat /proc/0/status", False)
-    out = g.check("usertest status 0 1000", True, "name=init")
-    if " wait=" in out:
-        g.failed += 1
-        print(f"FAIL: wait fields of init after setuid: {out.strip()[-300:]!r}")
+    no_wait("usertest status 0 1000")
+    g.user("ann", "usertest family", True, "family: parent=OK sibling=OK")
+    g.user("ann", "dbg -c c /bin/env", True, "ended, code 0")
     g.user("ann", "cat /dev/drivers > /dev/null", True)
     g.user("ann", "echo stop ext2-srv > /proc/svc", False)
     g.user("ann", "passwd ann", False)
