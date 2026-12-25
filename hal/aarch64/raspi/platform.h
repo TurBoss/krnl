@@ -71,15 +71,20 @@ struct Platform {
         else if (ctl.has_compatible("brcm,bcm2835-gpio") || ctl.has_compatible("brcm,bcm2711-gpio")) gpio(direct).drive(pin, high);
     }
 
-    // Files of the wireless chip are named after the board. On the BCM2711 the line belongs to the host of the card slot, too.
-    static void wireless(const FdtView& fdt, hal::PlatformDevice& dev) {
-        dev.kind = abi::kPlatformBcmSdioWifi;
-        if (is(Soc::kBcm2711)) dev.irq = 0;
+    // Files of the wireless chip are named after the board.
+    static void board_name(const FdtView& fdt, hal::PlatformDevice& dev) {
         fdt.walk([&](const Node& n) {
             uint32_t len = 0;
             const uint8_t* const name = n.offset == 0 ? n.prop("compatible", &len) : nullptr;
             if (name && len) hal::fdt::copy_compat_str(dev.compat, reinterpret_cast<const char*>(name));
         });
+    }
+
+    // On the BCM2711 the line belongs to the host of the card slot, too.
+    static void wireless(const FdtView& fdt, hal::PlatformDevice& dev) {
+        dev.kind = abi::kPlatformBcmSdioWifi;
+        if (is(Soc::kBcm2711)) dev.irq = 0;
+        board_name(fdt, dev);
     }
 
     // The slow clock of the wireless chip on GPCLK2, 19.2 MHz / 585.9375. The firmware normally has it running.
@@ -151,17 +156,23 @@ struct Platform {
                 wait_us(power.prop_u32("post-power-on-delay-ms") * 1000u);
             });
         }
-        for_each_child_of(fdt, "arm,pl011", [&](const Node& parent, const Node& child) {
+        const auto bluetooth = [&](const Node& parent, const Node& child) {
             uint64_t base = 0, size = 0;
             uint32_t irq = 0;
             if (!hal::fdt::detail::str_starts_with(child.name, "bluetooth") || !parent.get_reg_phys(0, base, size) || base == console) return;
             (void)parent.first_irq(irq);
             drive(child, "shutdown-gpios", true);
             hal::PlatformDevice bt{.phys = base, .size = static_cast<uint32_t>(size), .irq = irq, .kind = abi::kPlatformBcmBtUart,
-                                   .clock_khz = mbox->clock_hz(direct, hal::bcm::kClockUart) / 1000u};
+                                   .clock_khz = is(Soc::kBcm2712) ? 96000u : mbox->clock_hz(direct, hal::bcm::kClockUart) / 1000u};
             bt.fdt_node = parent.offset + 1u;
+            board_name(fdt, bt);
+            uint32_t len = 0;
+            const uint8_t* const address = child.prop("local-bd-address", &len);
+            for (uint32_t i = 0; address && len == sizeof(bt.mac) && i < len; ++i) bt.mac[i] = address[i];
             (void)add(bt);
-        });
+        };
+        for_each_child_of(fdt, "arm,pl011", bluetooth);
+        for_each_child_of(fdt, "brcm,bcm7271-uart", bluetooth); // clk_sw_baud in bcm2712.dtsi
     }
 
     // The peripherals of the BCM2835 and its successors at their place in this one

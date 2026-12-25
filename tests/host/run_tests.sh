@@ -158,6 +158,10 @@ built fch_pm tests/host/fch-pm/build.sh && check fch_pm objs/host/fch-pm/fch_pm_
 built nand tests/host/nand-test/build.sh && check nand objs/host/nand-test/nand_test
 # SDIO Wi-Fi: BCM4330 on the Ingenic MSC and BCM43455 on SDHCI, card and firmware models
 built brcm_sdio tests/host/brcm-sdio-test/build.sh && check brcm_sdio objs/host/brcm-sdio-test/brcm_sdio_test
+# SD cards at the SDHCI: clock, bus width and high speed against a model with a card
+built sdhci tests/host/sdhci-test/build.sh && check sdhci objs/host/sdhci-test/sdhci_test
+# Bluetooth of the Raspberry Pi against models of the UARTs and the chip
+built bt_uart tests/host/bt-uart-test/build.sh && check bt_uart objs/host/bt-uart-test/bt_uart_test
 # USB Ethernet of the LAN95xx and LAN78xx against models of the chips
 built usb_lan tests/host/usb-lan/build.sh && check usb_lan objs/host/usb-lan/usb_lan_test
 # Headphone jack and random numbers of the Raspberry Pi against register models

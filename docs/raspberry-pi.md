@@ -70,6 +70,13 @@ Firmware of the wireless chip goes to `/lib/firmware/brcm/`: `brcmfmac43430-sdio
 `brcmfmac43430b0-sdio.bin`) or `brcmfmac43455-sdio.bin` (3A+, 3B+, 4B), with the `.txt` of the board, such as
 `brcmfmac43430-sdio.raspberrypi,3-model-b.txt`, and the `.clm_blob`.
 
+Bluetooth (`bt/drivers/uart_hci.cc`) is the same chip behind the PL011. Its firmware goes to the same directory:
+`BCM43430A1.hcd`, `BCM43430B0.hcd`, `BCM4345C0.hcd` or `BCM4345C5.hcd`, or such a name with the board before `.hcd`. Without the
+file the chip runs from its ROM; the driver looks for it again for a minute. A UART with `uart-has-rtscts` in the device tree
+(Pi 4 and 5) goes to 2 Mbaud then. The Pi 3B has no flow control and stays at 115200, too slow for sound.
+
+SD cards at the SDHCI get 50 MHz when they know high speed and 25 MHz otherwise, with four data lines (`tests/host/sdhci-test`).
+
 QEMU: `make ARCH=aarch64 PLATFORM=raspi3b|raspi4b run`, `RASPI_MACHINE=raspi3ap` for the 3A+. QEMU hands the command line over
 only in a device tree, so `make run` passes the minimal `qemu.dtb`; `RASPI_DTB=` takes another one. With the tree of Linux the
 console is the second serial port of QEMU, and the card of a Raspberry Pi 3 moves from the SDHCI to the SDHOST, because the
