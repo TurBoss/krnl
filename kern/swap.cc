@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "internal.h"
+#include "crypto/siphash.h"
 #include "fs/volume.h"
 
 namespace kern_int {
@@ -31,6 +32,10 @@ struct SwapArea {
     uint32_t used_slots = 0;
     uint32_t alloc_hint = 1u; // 1-based slot index
     kern::Vec<uint16_t> slot_refs; // index 0 unused; 1..total_slots
+    // A keyed hash of each slot as it went out, checked when it comes in: what else wrote there is not loaded.
+    kern::Vec<uint64_t> slot_hash;
+    uint64_t hash_key[2] = {};
+    uint64_t hash_errors = 0;
 
     // Dedicated kernel-owned 1-page SHM buffers granted to the backing server at swapon.
     uint32_t in_shm_id = 0;
@@ -87,6 +92,10 @@ SwapArea g_swap;
 
 void phys_copy_page(hal::PhysAddr dst_pa, hal::PhysAddr src_pa, uint32_t page_sz) {
     g_hal->phys_write(dst_pa, kern::PageHeap::ptr(src_pa), page_sz);
+}
+
+uint64_t page_hash(hal::PhysAddr pa) {
+    return crypto::siphash<2, 4>(g_swap.hash_key, static_cast<const uint64_t*>(kern::PageHeap::ptr(pa)), g_boot->page_size / 8u);
 }
 
 // Calls fn(start, end, exact) for the memory a call may copy from or to, until it returns true. What an operand means
@@ -234,6 +243,7 @@ void swap_finish_teardown() {
         g_swap.out_shm_pa = 0;
     }
     g_swap.slot_refs.release();
+    g_swap.slot_hash.release();
     g_swap.label.release();
     g_swap.probe_buf.release();
     g_swap.probing = false;
@@ -515,6 +525,7 @@ bool swap_try_reclaim_one() {
                 g_hal->aspace_map_page(p.aspace, va, 0, 0);
                 tlb_shootdown_broadcast(p.aspace);
                 phys_copy_page(g_swap.out_shm_pa, pa, page_sz);
+                g_swap.slot_hash[slot] = page_hash(g_swap.out_shm_pa);
                 (void)p.vm.swap_set(va, slot);
                 ++p.page_changes;
                 g_pmm.free_page(pa);
@@ -688,6 +699,16 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
         bool ok = (status == static_cast<int32_t>(page_sz));
         int32_t err_code = ok ? abi::kErrOk : abi::kErrIo;
         if (!ok) ++g_swap.io_errors;
+        if (ok && page_hash(g_swap.in_shm_pa) != g_swap.slot_hash[slot]) { // the page is lost, its owner faults
+            ok = false;
+            err_code = abi::kErrIo;
+            ++g_swap.io_errors;
+            ++g_swap.hash_errors;
+            klog_fmt_unlocked_kern("[kern] swap: slot %u of %s is not what went out, the page of task #%u at 0x%llx is lost\n",
+                                   static_cast<unsigned>(slot), g_swap.label.size() ? g_swap.label.data() : "<swap>",
+                                   vm_slot < g_task_count ? static_cast<unsigned>(g_tasks[vm_slot].id) : 0u,
+                                   static_cast<unsigned long long>(va));
+        }
 
         if (ok && vm_slot < g_task_count) {
             Task& vt = g_tasks[vm_slot];
@@ -789,6 +810,7 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (fd.kind != FdKind::kService || (fd.flags & abi::kOpenWrite) == 0) return abi::kErrInval;
         ServiceEndpoint* svc = service_of(fd);
         if (!svc || !svc->active || svc->remote_cpu != 0) return abi::kErrInval;
+        if (svc->block && (fd.flags & abi::kOpenExclusive) == 0) return abi::kErrBusy; // no mount or mkfs beside it
 
         const uint32_t page_sz = g_boot->page_size;
         const uint64_t bytes = sqe.offset;
@@ -811,6 +833,14 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         g_swap.slot_refs.clear();
         for (uint32_t i = 0; i <= total_slots; ++i) g_swap.slot_refs.push_back(0u);
+        if (!g_swap.slot_hash.reserve(total_slots + 1u)) {
+            g_swap.slot_refs.release();
+            label.release();
+            return abi::kErrNoMem;
+        }
+        g_swap.slot_hash.clear();
+        for (uint32_t i = 0; i <= total_slots; ++i) g_swap.slot_hash.push_back(0u);
+        random_bytes(reinterpret_cast<uint8_t*>(g_swap.hash_key), sizeof(g_swap.hash_key));
 
         SlotList allow;
         (void)allow.add(svc->owner_task_idx);
@@ -820,6 +850,7 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (in_shm != 0) shm_unref(in_shm, 1u);
             if (out_shm != 0) shm_unref(out_shm, 1u);
             g_swap.slot_refs.release();
+            g_swap.slot_hash.release();
             label.release();
             return abi::kErrNoMem;
         }
@@ -828,6 +859,7 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             shm_unref(in_shm, 1u);
             shm_unref(out_shm, 1u);
             g_swap.slot_refs.release();
+            g_swap.slot_hash.release();
             label.release();
             return abi::kErrNoMem;
         }

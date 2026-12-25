@@ -14,6 +14,7 @@
 #include "libc/sys/mman.h"
 #include "libc/sys/swap.h"
 #include "libc/sys/wait.h"
+#include "libc/time.h"
 #include "libc/unistd.h"
 
 namespace {
@@ -136,7 +137,9 @@ extern "C" int main(int argc, char** argv) {
     const bool is_blk = strncmp(path, "/dev/blk", 8) == 0;
     constexpr size_t kSwapBytes = 8u * 1024u * 1024u; // 8 MiB (fits on test-disk.img)
 
-    const bool on = argc >= 3 && strcmp(argv[2], "on") == 0; // swapon has been done for path
+    // on: swapon has been done for path; lose: that too, and the area is overwritten while pages are out
+    const bool lose = argc >= 3 && strcmp(argv[2], "lose") == 0;
+    const bool on = lose || (argc >= 3 && strcmp(argv[2], "on") == 0);
     if (!on && !is_blk) {
         printf("swaptest: creating %zu MiB swapfile %s\n", kSwapBytes >> 20, path);
         if (!create_swapfile(path, kSwapBytes)) return 1;
@@ -199,6 +202,12 @@ extern "C" int main(int argc, char** argv) {
         return 1;
     }
 
+    const auto ms = [] {
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<unsigned long long>(ts.tv_sec) * 1000u + static_cast<unsigned long long>(ts.tv_nsec) / 1000000u;
+    };
+    unsigned long long t0 = ms();
     // Touch every page with a unique deterministic pattern.
     for (size_t p = 0; p < target_pages; ++p) {
         uint32_t* pg = buf + p * 1024u;
@@ -208,13 +217,24 @@ extern "C" int main(int argc, char** argv) {
     }
 
     if (read_proc("/proc/meminfo", info, sizeof(info))) {
-        printf("swaptest: after write: free_pages=%llu swap_free=%llu swap_out=%llu swap_in=%llu\n",
+        printf("swaptest: after write: free_pages=%llu swap_free=%llu swap_out=%llu swap_in=%llu ms=%llu\n",
                static_cast<unsigned long long>(parse_kv(info, "free_pages=")),
                static_cast<unsigned long long>(parse_kv(info, "swap_free=")),
                static_cast<unsigned long long>(parse_kv(info, "swap_out=")),
-               static_cast<unsigned long long>(parse_kv(info, "swap_in=")));
+               static_cast<unsigned long long>(parse_kv(info, "swap_in=")), ms() - t0);
     }
 
+    if (lose) { // a writer beside the kernel: what comes in must not be loaded
+        const int fd = open(path, O_RDWR);
+        static uint8_t junk[65536];
+        memset(junk, 0xEE, sizeof(junk));
+        for (off_t at = 4096; fd >= 0 && at < (8 << 20); at += sizeof(junk)) (void)pwrite(fd, junk, sizeof(junk), at);
+        if (fd >= 0) close(fd);
+        printf("swaptest: overwrote 8 MiB of %s (fd=%d), verifying\n", path, fd);
+        fflush(stdout);
+    }
+
+    t0 = ms();
     // Verify all pages (triggers demand swap-in for swapped-out pages).
     for (size_t p = 0; p < target_pages; ++p) {
         const uint32_t* pg = buf + p * 1024u;
@@ -229,13 +249,17 @@ extern "C" int main(int argc, char** argv) {
     }
 
     if (read_proc("/proc/meminfo", info, sizeof(info))) {
-        printf("swaptest: after verify: free_pages=%llu swap_free=%llu swap_out=%llu swap_in=%llu\n",
+        printf("swaptest: after verify: free_pages=%llu swap_free=%llu swap_out=%llu swap_in=%llu ms=%llu\n",
                static_cast<unsigned long long>(parse_kv(info, "free_pages=")),
                static_cast<unsigned long long>(parse_kv(info, "swap_free=")),
                static_cast<unsigned long long>(parse_kv(info, "swap_out=")),
-               static_cast<unsigned long long>(parse_kv(info, "swap_in=")));
+               static_cast<unsigned long long>(parse_kv(info, "swap_in=")), ms() - t0);
     }
 
+    if (lose) {
+        printf("swaptest: FAIL, no page was lost\n");
+        return 1;
+    }
     if (!kernel_copies(buf, target_pages, path)) return 1;
 
     // Fork test with potentially swapped pages.

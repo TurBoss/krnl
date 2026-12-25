@@ -66,11 +66,27 @@ def main():
                 g.failed += not good
                 if not good:
                     print(f"FAIL: no page went out to {device}: {out[-600:]!r}")
+                for line in re.findall(r"swaptest: after (?:write|verify): .*", out):
+                    print(f"{device}: {line}")
             # swap fills up: the program that touches more than memory and swap ends, the system goes on
             g.check("swapon /dev/blk3 8M", True)
             check(g, "oomtest", True, "oomtest: PASS", 180, kills=True)
             g.check("swapoff /dev/blk3 && echo alive", True, "alive")
             g.run("sync")
+            # Last, as the session may end: a writer beside the kernel overwrites the slots, also those of login, whose
+            # pages are lost then, not loaded
+            g.check("swapon /dev/blk1", True)
+            g.console.send(b"swaptest /dev/blk1 lose\r")
+            try:
+                out = g.console.receive(120).decode(errors="replace")
+            except RuntimeError:
+                out = g.console.pending.decode(errors="replace")
+            for expected in ("is not what went out", "swapped-out page lost: killing task"):
+                good = expected in out
+                g.passed += good
+                g.failed += not good
+                if not good:
+                    print(f"FAIL: overwritten slots: no {expected!r} in {out[-800:]!r}")
         finally:
             g.vm.terminate()
             g.vm.wait(timeout=10)

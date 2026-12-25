@@ -191,9 +191,16 @@ swapon the kernel reads the first page and the one with the btrfs superblock
 (64 KiB) and refuses with `kErrExists` an area that holds a file system, an
 encrypted volume or a partition table and no swap header (`include/fs/volume.h`,
 the detectors of the mkfs tools); the swapon tool names what it found.
+A block device has to be opened with `kOpenExclusive`, so no mount or mkfs
+claims it beside swap; plain opens (`dd`) still can write there. So the kernel
+keeps a keyed hash of each slot as it went out (SipHash-2-4 with a random key
+per swapon, 8 bytes per page) and checks it at every swap-in: a slot that
+another writer or the disk changed is not loaded, its page is lost, the owner
+faults ("swapped-out page lost: killing task") and the log names the slot. The
+hash takes about 1 µs per 4 KiB page, a swap-in through blk-srv about 450 µs.
 `scripts/test-swap.py`, part of `scripts/test.sh x86_64`, runs `swaptest` and
 `oomtest` on a 64 MiB machine with a mkswap area, a raw area and an ext2
-volume.
+volume, and last overwrites slots while pages are out (`swaptest <dev> lose`).
 
 ## Physical memory (`kern::Pmm`)
 
