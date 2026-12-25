@@ -1175,7 +1175,7 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i], "-v")) g_verbose = true;
         if (!std::strcmp(argv[i], "-t")) targets_first = true;
     }
-    if (targets_first) formats(), color_targets();
+    if (targets_first) formats(), color_targets(), int_targets();
     points();
     lines();
     polygon_modes();
@@ -1186,7 +1186,7 @@ int main(int argc, char** argv) {
     stipple_units();
     if (!targets_first) color_targets();
     dual_source();
-    int_targets();
+    if (!targets_first) int_targets();
     program_cache();
     clear_cache();
     blit_targets();
