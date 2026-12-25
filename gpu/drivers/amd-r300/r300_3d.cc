@@ -185,7 +185,19 @@ bool program_regs(R300Dev* d, const us::Program& p, Regs& r) {
 
 // --- Fragments ---
 
-void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r, bool faces) {
+namespace {
+uint32_t stencil_op(abi::PipeStencilOp o) { return static_cast<uint32_t>(o) & 7u; }
+uint32_t stencil_refmask(const pipe::Stencil& x) { return x.ref | uint32_t{x.mask} << 8 | uint32_t{x.writemask} << 16; }
+} // namespace
+
+void face_stencil(const pipe::State& st, Regs& r, bool back) {
+    const pipe::Stencil& s = back ? st.ds.back : st.ds.front;
+    r[kZbCntl] &= ~(kZbStencilFrontBack | kZbRefmaskFrontBack);
+    r[kZsCntl] = (r[kZsCntl] & 7u) | compare_zs(s.func) << 3 | stencil_op(s.fail) << 6 | stencil_op(s.zpass) << 9 | stencil_op(s.zfail) << 12;
+    r[kStencilRef] = stencil_refmask(s);
+}
+
+void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r, bool faces, bool back) {
     const pipe::Blend& b = st.blend[0];
     const PipeFmt cf = color ? st.color[0].fmt : PipeFmt::kNone;
     const bool dst_alpha = cf == PipeFmt::kB8G8R8A8Unorm || cf == PipeFmt::kB5G5R5A1Unorm || cf == PipeFmt::kB4G4R4A4Unorm;
@@ -209,23 +221,17 @@ void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r,
         r[kZbCntl] = kZbZ | (st.ds.depth_write ? kZbZWrite : 0u), r[kZsCntl] = compare_zs(st.ds.depth_func) | 7u << 3;
     if (z24 && st.ds.stencil) {
         const pipe::Stencil &s = st.ds.front, &bk = st.ds.back;
-        auto op = [](abi::PipeStencilOp o) { return static_cast<uint32_t>(o) & 7u; };
-        auto refmask = [](const pipe::Stencil& x) { return x.ref | uint32_t{x.mask} << 8 | uint32_t{x.writemask} << 16; };
         r[kZbCntl] |= kZbStencil;
-        r[kZsCntl] = (r[kZsCntl] & 7u) | compare_zs(s.func) << 3 | op(s.fail) << 6 | op(s.zpass) << 9 | op(s.zfail) << 12;
-        r[kStencilRef] = refmask(s);
+        face_stencil(st, r, !faces && back);
         // back faces: STENCILFUNC_BF to STENCILZFAIL_BF (r3xx ZB_ZSTENCILCNTL, whose table lists names and bits apart:
         // 17:15 to 26:24, Mesa r300_reg.h:2568-2575); their own reference and masks on the R500 only
-        const bool differ = s.func != bk.func || s.fail != bk.fail || s.zfail != bk.zfail || s.zpass != bk.zpass || refmask(s) != refmask(bk);
-        // tnl::Batch has no facing for the outlines of unfilled polygons
-        if (differ && !faces && !(st.rs.poly_front == abi::PipePolyMode::kFill && st.rs.poly_back == abi::PipePolyMode::kFill))
-            note(&d->base, "two-sided stencil of unfilled polygons");
+        const bool differ = s.func != bk.func || s.fail != bk.fail || s.zfail != bk.zfail || s.zpass != bk.zpass || stencil_refmask(s) != stencil_refmask(bk);
         if (faces && differ) {
             // FACE: a negative cross product in window space is front with the pipe's counter-clockwise (r5xx SU_CULL_MODE)
             r[kCullMode] |= st.rs.flags & abi::kPipeRsFrontCcw ? kCullFace : 0u;
             r[kZbCntl] |= kZbStencilFrontBack;
-            r[kZsCntl] |= compare_zs(bk.func) << 15 | op(bk.fail) << 18 | op(bk.zpass) << 21 | op(bk.zfail) << 24;
-            if (d->is_r500 && refmask(s) != refmask(bk)) r[kZbCntl] |= kZbRefmaskFrontBack, r[kStencilRefBf] = refmask(bk);
+            r[kZsCntl] |= compare_zs(bk.func) << 15 | stencil_op(bk.fail) << 18 | stencil_op(bk.zpass) << 21 | stencil_op(bk.zfail) << 24;
+            if (d->is_r500 && stencil_refmask(s) != stencil_refmask(bk)) r[kZbCntl] |= kZbRefmaskFrontBack, r[kStencilRefBf] = stencil_refmask(bk);
         }
     }
     if (st.ff && st.ff->alpha_func != abi::PipeCompare::kAlways)
@@ -234,7 +240,7 @@ void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r,
 
 bool face_refs(const R300Dev* d, const pipe::State& st, const Regs& r, uint32_t* refs) {
     if (d->is_r500 || !(r[kZbCntl] & kZbStencilFrontBack)) return false;
-    refs[0] = r[kStencilRef], refs[1] = st.ds.back.ref | uint32_t{st.ds.back.mask} << 8 | uint32_t{st.ds.back.writemask} << 16;
+    refs[0] = r[kStencilRef], refs[1] = stencil_refmask(st.ds.back);
     return refs[0] != refs[1];
 }
 
@@ -589,7 +595,7 @@ bool prepare(R300Dev* d, const pipe::State& st, const tnl::Batch& b, Draw& dr, b
     rs_inst(d, dr.ntex, tex_reg, dr.spec, r);
     us::fixed_program({&ff, units, proj, sum, fog, ff.fog_color, d->is_r500}, d->pipe->prog);
     if (!program_regs(d, d->pipe->prog, r)) return failed = true, false;
-    fragment_regs(d, st, color.valid(), r, b.fill);
+    fragment_regs(d, st, color.valid(), r, b.fill, b.back);
     if (zs.valid()) hyperz_regs(d, zs, r), hiz_draw(d, st, r);
     if (b.fill && (st.rs.flags & abi::kPipeRsPolyStipple)) note(&d->base, "polygon stipple");
     return true;

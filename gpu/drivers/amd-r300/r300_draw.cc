@@ -471,10 +471,12 @@ bool point(R300Pipe& g, const pipe::State& st, const Plan& pl, const uint32_t* v
 
 // The window space vertices of the CPU's primitives
 bool expand(R300Pipe& g, const pipe::State& st, const Plan& pl, const fallback::Output& o) {
-    g.verts.clear();
+    g.verts.clear(), g.faces.clear();
     const bool ccw = st.rs.flags & abi::kPipeRsFrontCcw;
     for (const fallback::Run& r : o.runs) {
         const uint32_t* v = o.words.data() + size_t{r.first} * o.stride;
+        const uint32_t face = r.kind == fallback::Kind::kTriangles ? 0u : r.back ? 2u : 1u;
+        if ((g.faces.empty() || (g.faces.back() & 3u) != face) && !g.faces.push(g.verts.size() / pl.vsize << 2 | face)) return false;
         switch (r.kind) {
         case fallback::Kind::kTriangles:
             for (uint32_t i = 0; i + 2u < r.count; i += 3) {
@@ -573,28 +575,34 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
     link(st, o, pl);
     vertex_regs(d, pl.v->fs, pl);
     if (!expand(g, st, pl, o)) return pipe_decline(d->base, "draw: out of memory");
-    // the CPU's outlines of unfilled polygons are lines without the polygon's facing: the front's stencil state
-    if ((pl.regs[kZbCntl] & kZbStencilFrontBack) && !(st.rs.poly_front == abi::PipePolyMode::kFill && st.rs.poly_back == abi::PipePolyMode::kFill)) {
-        note(&d->base, "two-sided stencil of unfilled polygons on the CPU's vertex stage");
-        pl.regs[kZbCntl] &= ~(kZbStencilFrontBack | kZbRefmaskFrontBack), pl.regs[kZsCntl] &= 0x7fffu;
-    }
     const uint32_t* w = g.verts.data();
     auto vertex = [&](uint32_t i, auto& out) {
         for (uint32_t k = 0; k < pl.vsize; ++k) out(w[i * pl.vsize + k]);
     };
+    auto send = [&](uint32_t at, uint32_t n) {
+        uint32_t refs[2];
+        if (!face_refs(d, st, pl.regs, refs)) {
+            send_state(d, pl.regs, st.count_samples);
+            send_tris(d, pl.vsize, n, [&](uint32_t i, auto& out) { vertex(at + i, out); });
+            return;
+        }
+        face_runs(st, n, [&](uint32_t i) { return Xy{fm::from_bits(w[(at + i) * pl.vsize]), fm::from_bits(w[(at + i) * pl.vsize + 1u])}; },
+                  [&](uint32_t first, uint32_t count, bool back) {
+                      pl.regs[kStencilRef] = refs[back];
+                      send_state(d, pl.regs, st.count_samples);
+                      send_tris(d, pl.vsize, count, [&](uint32_t i, auto& out) { vertex(at + first + i, out); });
+                  });
+    };
     const uint32_t n = g.verts.size() / pl.vsize;
-    uint32_t refs[2];
-    if (!face_refs(d, st, pl.regs, refs)) {
-        send_state(d, pl.regs, st.count_samples);
-        send_tris(d, pl.vsize, n, vertex);
-        return true;
+    if (!(pl.regs[kZbCntl] & kZbStencilFrontBack)) return send(0, n), true;
+    // the CPU's outlines and vertices of unfilled polygons have no facing for the SU: the stencil state of their polygon's face
+    const uint32_t zb = pl.regs[kZbCntl], zs = pl.regs[kZsCntl], ref = pl.regs[kStencilRef];
+    for (uint32_t k = 0; k < g.faces.size(); ++k) {
+        const uint32_t at = g.faces[k] >> 2, end = k + 1u < g.faces.size() ? g.faces[k + 1u] >> 2 : n;
+        if (g.faces[k] & 3u) face_stencil(st, pl.regs, (g.faces[k] & 3u) == 2u);
+        else pl.regs[kZbCntl] = zb, pl.regs[kZsCntl] = zs, pl.regs[kStencilRef] = ref;
+        if (end > at) send(at, end - at);
     }
-    face_runs(st, n, [&](uint32_t i) { return Xy{fm::from_bits(w[i * pl.vsize]), fm::from_bits(w[i * pl.vsize + 1u])}; },
-              [&](uint32_t first, uint32_t count, bool back) {
-                  pl.regs[kStencilRef] = refs[back];
-                  send_state(d, pl.regs, st.count_samples);
-                  send_tris(d, pl.vsize, count, [&](uint32_t i, auto& out) { vertex(first + i, out); });
-              });
     return true;
 }
 

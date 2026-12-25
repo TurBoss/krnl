@@ -47,6 +47,7 @@ struct R300Pipe {
     // programmable draws: the vertices of the CPU's vertex stage, and those sent in window space
     fallback::Output fallback;
     gpu::Vec<uint32_t> verts, line_ends; // window space vertices of a draw; the moved ends of a line
+    gpu::Vec<uint32_t> faces; // runs of verts: first vertex << 2 | 0 facing from the SU, 1 front, 2 back (outlines, vertices)
     // vertex shaders on the card: packets of the PVS code and constants, those the card has; indices of a draw
     gpu::Vec<uint32_t> pvs_code, pvs_code_loaded, pvs_const, pvs_const_loaded, indices, tris;
     gpu::Vec<uint32_t> linear; // VS outputs of noperspective inputs
@@ -80,8 +81,10 @@ void bypass_regs(const R300Dev* d, Regs& r);
 // Registers of the program p, its code and constants to R300Pipe::upload
 bool program_regs(R300Dev* d, const us::Program& p, Regs& r);
 // Blending, masks, depth, stencil, the facing and with st.ff the alpha test; faces: the primitives have a facing
-// (polygons), else they take the front's stencil state
-void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r, bool faces = true);
+// (polygons), else they take the stencil state of the front, or with back of the back
+void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r, bool faces = true, bool back = false);
+// The stencil state of one face for primitives the SU gives no facing of their own (outlines and vertices of polygons)
+void face_stencil(const pipe::State& st, Regs& r, bool back);
 // Two-sided stencil with a reference or masks of each face on the R300/R400, which have one ZB_STENCILREFMASK: refs of the
 // front and back faces for runs of triangles of one facing in the order of the draw; false: the state of r for all
 bool face_refs(const R300Dev* d, const pipe::State& st, const Regs& r, uint32_t* refs);

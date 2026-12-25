@@ -142,6 +142,7 @@ void open_card(CardKind k) {
     g_rig.open = [k] { open_card(k); };
     g_rig.units = fb::r300::kUnits, g_rig.cube_levels = true, g_rig.cube_border = true, g_rig.any_level = true;
     g_rig.bias_below = g_rig.bias_above = 32, g_rig.stipple4 = false, g_rig.subpixel = fb::r300::kSubpixels, g_rig.tiled_color = true;
+    g_rig.outline_back = true;
     g_rig.subpixel_bits = k == kRs480 ? 4 : 0; // the PVS chips snap before they clip, which the reference does not
     // coordinates of m mantissa bits (fp24 16, R5xx fp32 23) give derivatives within |c| size 2^-m texels, so log2(rho) within log2(1 + |c| size
     // 2^-m / rho); |c| <= 10.25 (fixed_driver: 160 / 64 * 0.9 + 8), rho the least where levels change: lambda + bias 0.5 (nearest), 0 (linear)
@@ -365,12 +366,15 @@ struct ProgCase {
 };
 // kDrawStencil: two-sided, the stencil compared; kDrawVolume: t0 a mipmapped volume; kDrawShadow: t0 a Z24S8 depth
 // texture (1D for sampler1DShadow) with a compare function of shadow samplers and a depth mode; kDrawDepthPass: t0 drawn
-// as depth buffer first, after a clear through the zmask, then sampled by a draw without depth buffer
-constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2, kDrawStencil = 4, kDrawVolume = 8, kDrawShadow = 16, kDrawDepthPass = 32;
+// as depth buffer first, after a clear through the zmask, then sampled by a draw without depth buffer; kDrawFixed: the card
+// draws through tnl and draw_tris with identity transforms, the program is the reference
+constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2, kDrawStencil = 4, kDrawVolume = 8, kDrawShadow = 16, kDrawDepthPass = 32,
+                   kDrawFixed = 64;
 const char* const kProgVs =
     "#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1; uniform vec4 vk[2]; varying vec4 v0, v1;\n"
     "void main() { gl_Position = a_pos; gl_FrontColor = a_col; gl_TexCoord[0] = a_tc0; gl_TexCoord[1] = a_tc1;\n"
     " v0 = a_tc0 * vk[0] + vk[1]; v1 = a_col.wzyx; gl_PointSize = 1.0 + floor(abs(a_tc1.x) * 48.0) / 8.0; }\n";
+const char* const kFixedVs = "#version 120\nattribute vec4 a_pos, a_col; void main() { gl_Position = a_pos; gl_FrontColor = a_col; }\n";
 const char* const kInterpVs = // noperspective and flat generic varyings (GLSL 1.30)
     "#version 130\nin vec4 a_pos, a_col, a_tc0, a_tc1; noperspective out vec4 lin; flat out vec4 fl; out vec4 sm;\n"
     "void main() { gl_Position = a_pos; gl_FrontColor = a_col; lin = a_tc0; fl = a_tc1; sm = a_tc0; }\n";
@@ -434,6 +438,10 @@ const ProgCase kProgCases[] = {
     {"two-sided stencil culled", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangles, 0, false, 0, kDrawStencil,
      abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kFront},
     {"two-sided stencil lines", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kLines, 0, false, 0, kDrawStencil},
+    {"two-sided stencil unfilled", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangles, 0, false, 0, kDrawStencil,
+     abi::PipePolyMode::kLine, abi::PipePolyMode::kPoint},
+    {"fixed two-sided stencil unfilled", kFixedVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangles, 0, false, 0,
+     kDrawStencil | kDrawFixed, abi::PipePolyMode::kPoint, abi::PipePolyMode::kPoint},
     {"fan indexed", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangleFan, 0, false, 0, kDrawIndexed},
     {"list indexed", kProgVs, "varying vec4 v0;\nvoid main() { gl_FragColor = clamp(v0 * 0.25 + 0.5, 0.0, 1.0); }", PipePrim::kTriangles, 0, false, 0, kDrawIndexed},
     {"const colour", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangles, 0, false, 0, kDrawConstColor},
@@ -582,7 +590,7 @@ void test_programs(CardKind kind, uint32_t rounds) {
         st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
         st->vp = {0, 0, 512, 256, 0, 1}; // larger than the target: normalized coordinates of grid positions are exact
         // no depth test: overlapping triangles in the order of the draw, without ties of their depths
-        st->rs.flags |= (pc.prim == PipePrim::kPoints && pc.line_width != 1.0f ? 0u : abi::kPipeRsProgPointSize) | pc.rs;
+        st->rs.flags |= ((pc.prim == PipePrim::kPoints && pc.line_width != 1.0f) || (pc.draw & kDrawFixed) ? 0u : abi::kPipeRsProgPointSize) | pc.rs;
         st->rs.clip_mask = pc.clip;
         st->rs.poly_front = pc.front, st->rs.poly_back = pc.back, st->rs.cull = pc.cull, st->rs.line_width = st->rs.point_size = pc.line_width;
         st->rs.line_factor = static_cast<uint16_t>(1u + rnd(3)), st->rs.line_pattern = static_cast<uint16_t>(rnd(0x10000) | 1u);
@@ -696,6 +704,8 @@ void test_programs(CardKind kind, uint32_t rounds) {
                 const float a = 6.2832f * static_cast<float>(i) / static_cast<float>(n);
                 xw = snap(kW * 0.5f + kH * 0.45f * std::cos(a)), yw = snap(kH * 0.5f + kH * 0.45f * std::sin(a));
             }
+            // points of tnl a quarter pixel off the centres: no ties of their squares, which tnl rounds as GL does
+            if (pc.draw & kDrawFixed) xw = std::floor(xw) + 0.75f, yw = std::floor(yw) + 0.75f;
             o[0] = (xw / 256.0f - 1.0f) * w, o[1] = (yw / 128.0f - 1.0f) * w, o[2] = frnd(-0.9f, 0.9f) * w, o[3] = w;
             for (int k = 4; k < 8; ++k) o[k] = frnd(0.0f, 1.0f);
             for (int k = 8; k < 16; ++k) o[k] = frnd(-1.0f, 2.0f);
@@ -733,12 +743,28 @@ void test_programs(CardKind kind, uint32_t rounds) {
         const bool face_refs = (pc.draw & kDrawStencil) && !r5xx && pc.prim != PipePrim::kLines &&
                                (sf.ref != sb.ref || sf.mask != sb.mask || sf.writemask != sb.writemask);
         const bool tcl = kind != kRs480 && !frag_xy && !edges_stipple && !flat_tex &&
-                         !(fs_offset && !r5xx) && !strip_stipple && !face_refs;
+                         !(fs_offset && !r5xx) && !strip_stipple && !face_refs && !(pc.draw & kDrawFixed);
         // the CPU's vertex stage puts what the SU draws on its 1/16 grid after clipping, the PVS before (not modelled)
         st->rs.subpixel_bits = tcl ? 0 : 4;
         const uint64_t tcl_before = g_emu.tcl_vertices;
         if (no_fbuf) check(dev()->hw_set(dev(), "fbufxy", 6, 0), "%s: set fbufxy", g_where.c_str());
-        const bool ok = dev()->pipe_draw(dev(), *st, d);
+        bool ok;
+        if (pc.draw & kDrawFixed) {
+            P::Fixed ff;
+            P::State fst = *st;
+            fst.ff = &ff, fst.vs = fst.fs = nullptr, fst.vs_ir = fst.fs_ir = nullptr;
+            fst.vb[0] = {{reinterpret_cast<uintptr_t>(data.data()), data.size() * 4}, kF * 4, 0}; // tnl reads CPU memory
+            if (d.indexed) fst.ib.mem = {reinterpret_cast<uintptr_t>(ix.data()), ix.size() * 2};
+            fb::tnl::Cursor at;
+            fb::tnl::Result r;
+            do {
+                uint32_t budget = 1u << 16;
+                r = fb::tnl::draw(dev(), fst, d, at, budget);
+            } while (r == fb::tnl::Result::kMore);
+            ok = r == fb::tnl::Result::kDone;
+        } else {
+            ok = dev()->pipe_draw(dev(), *st, d);
+        }
         if (no_fbuf) dev()->hw_set(dev(), "fbufxy", 6, 1);
         check(ok, "%s: draw", g_where.c_str());
         // the reference, with the depth the card drew (after the draw, which took the zmask to memory)
