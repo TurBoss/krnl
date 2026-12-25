@@ -18,7 +18,7 @@ rc=0
 run() {
     name=$1; shift
     RUNARGS=""
-    case "$name" in spirv_test) RUNARGS="-f objs/host/spirv-test/spv/*.spv";; esac
+    case "$name" in spirv_test) RUNARGS="-f objs/host/spirv-test/spv/*.spv";; swpipe_test_x87) RUNARGS=noperf;; esac
     sel $name || return
     rm -f $B/$name
     if ! clang++ $F "$@" $LIBS -o $B/$name 2> $B/$name.build.log; then
@@ -49,6 +49,16 @@ run ir_test tests/host/shader-test/ir_test.cc gpu/core/shader/ir.cc tests/host/s
 run fp64_test -O2 $UB tests/host/fp64-test/fp64_test.cc gpu/core/shader/doubles.cc $CORE -lm
 run interp_test -O2 -ftrapv tests/host/swpipe-test/interp_test.cc $CORE
 run swpipe_test -O2 -ftrapv tests/host/swpipe-test/swpipe_test.cc gpu/core/util/fallback_geom.cc $CORE $SW
+# The same on i386 with the x87: JIT of 32-bit words without FMin and FMax, against a librivr of its own
+if sel swpipe_test_x87; then
+    R32=objs/host/rivr-m32
+    if make -s -C rivr -j4 CXX=clang++ "CXXFLAGS=-O2 -m32 -march=i686 -mno-sse -mno-sse2" BACKENDS=x86 BUILD="$PWD/$R32" \
+        "$PWD/$R32/librivr.a" > $B/librivr-m32.build.log 2>&1; then
+        L64=$LIBS LIBS="-no-pie $R32/librivr.a -lpthread"
+        run swpipe_test_x87 -O2 -m32 -march=i686 -mno-sse -mno-sse2 tests/host/swpipe-test/swpipe_test.cc gpu/core/util/fallback_geom.cc $CORE $SW
+        LIBS=$L64
+    else echo "librivr-m32: BUILD FAILED"; rc=1; fi
+fi
 # Smooth and stippled lines as instances without a geometry stage (core/util/line_vs) against the lines of the software pipe
 run line_vs_test -O2 tests/host/line-vs-test/line_vs_test.cc gpu/core/util/line_vs.cc gpu/core/util/prim_aa.cc $CORE $SW
 run glsl_test $UB tests/host/glsl-test/glsl_test.cc $GLSL $CORE

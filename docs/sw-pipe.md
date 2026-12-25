@@ -51,6 +51,10 @@ Kept deviations:
   contraction: on ISAs with FMA its weighted taps sum in fused multiply-adds, and bilinear results differ from x86-64
   in the last float bit. Its weights also differ from the lerps of the interpreter's sample_quad. Fix cost: 9 to 12 %
   on the bilinear, trilinear and lightmap benchmarks with the stand-in above.
+- **x87 excess precision**: on i386 without SSE2 the JIT and the C++ code built by clang keep the precision of the
+  80-bit registers between operations, so chains of float operations can differ from the other ISAs in the last bit.
+  Fix cost: rivr's -mieee rounds every JIT result to its type and was 20 to 47 % slower in the swpipe_test benchmarks
+  of an x87 host build (swpipe_test_x87); clang has no such option for the C++ code.
 - **Dithering**: GL_DITHER has no effect; section 17.3.8 leaves the algorithm open, including none.
 - **Scaled NEAREST blits of 8888 and 565 colour**: sw_2d steps in 16.16 fixed point with a 1/1024 bias, so a texel
   can be the neighbour of the exact one for scale factors that are not exact in 16 bits. Section 18.3.1 names only the

@@ -102,6 +102,14 @@ static uint32_t ds_compare(PipeFmt fmt, const std::vector<float>& in) {
     return bad;
 }
 
+// The x87 JIT of i386 keeps the excess precision of its registers between operations (docs/sw-pipe.md): there only
+// single conversions are compared
+#if defined(__i386__)
+constexpr bool kExcess = true;
+#else
+constexpr bool kExcess = false;
+#endif
+
 // Each float result rounded to its type, also with x87 excess precision
 static float r32(float x) {
     volatile float v = x;
@@ -184,7 +192,8 @@ static uint32_t mad_compare() {
 static void test() {
     using abi::PipeBlendEq;
     using abi::PipeBlendFactor;
-    const uint32_t bad_mad = mad_compare();
+    if (kExcess) printf("jit_conv: x87 JIT, chains of float operations not compared\n");
+    const uint32_t bad_mad = kExcess ? 0 : mad_compare();
     CHECKM(bad_mad == 0, "shader multiply-add and dot products: %u lanes differ from separate rounding", bad_mad);
     if (!jr::lookup_rt(PipeFmt::kR8G8B8A8Unorm, pipe::Blend{}, true)) {
         printf("jit_conv: no native code on this host, skipped\n");
@@ -269,6 +278,7 @@ static void test() {
     auto bytes = [](uint32_t k) { return uint8_t((k * 2654435761u) >> 13); };
     for (PipeFmt fmt : {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB8G8R8A8Unorm})
         for (const Mode& m : kModes) {
+            if (kExcess) break;
             pipe::Blend b{};
             b.enable = true, b.src_rgb = m.s, b.dst_rgb = m.d, b.eq_rgb = m.eq;
             b.src_a = m.s == PipeBlendFactor::kSrcAlphaSaturate ? PipeBlendFactor::kOne : m.s, b.dst_a = m.d, b.eq_a = m.eq;
@@ -276,7 +286,7 @@ static void test() {
             CHECKM(bad == 0, "native blending of format %u, factors %u %u, equation %u: %u quads differ from the interpreter", unsigned(fmt),
                    unsigned(m.s), unsigned(m.d), unsigned(m.eq), bad);
         }
-    const uint32_t bad_interp = interp_compare();
+    const uint32_t bad_interp = kExcess ? 0 : interp_compare();
     CHECKM(bad_interp == 0, "native varying interpolation: %u lanes differ from the interpreter", bad_interp);
 }
 } // namespace jit_conv
