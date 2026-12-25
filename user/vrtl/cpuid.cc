@@ -36,6 +36,16 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
         } else if (leaf == kKvmLeaf + 1u && apic) {
             a = kKvmNopIoDelay | kKvmClock2 | kKvmClockStable;
         }
+    } else if (_vm.software()) {
+        // Software 32-bit x86 CPU: present a clean i586/i686 feature set without SSE/PAE/SEP/LM.
+        a = b = c = d = 0;
+        if (leaf == 0) {
+            a = 1;
+            memcpy(&b, "Genu", 4), memcpy(&d, "ineI", 4), memcpy(&c, "ntel", 4);
+        } else if (leaf == 1) {
+            a = 0x00000583; // family 5, model 8, stepping 3
+            d = bits(0, 3, 4, 8); // FPU, PSE, TSC, CX8
+        }
     } else if (leaf > kMaxExtended || (leaf > kMaxLeaf && leaf < kExtended)) {
         a = b = c = d = 0;
     } else {
@@ -54,14 +64,18 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
     }
     switch (leaf) {
     case 0:
-        if (a > kMaxLeaf || apic) a = kMaxLeaf;
+        if (_vm.software()) a = 1;
+        else if (a > kMaxLeaf || apic) a = kMaxLeaf;
         break;
     case 1: {
         b = (b & 0xFF00u) | ids << 16 | _index << 24; // CLFLUSH size, the CPUs and the ID of this one
         c &= ~bits(2, 3, 5, 6, 7, 8, 12, 15, 17, 21, 24, 26, 27, 28, 29); // DTES64 MONITOR VMX SMX EST TM2 FMA PDCM PCID x2APIC TSC-deadline XSAVE OSXSAVE AVX F16C
         c |= bits(31);
         d &= ~bits(7, 9, 12, 14, 21, 22, 28, 29, 31); // MCE APIC MTRR MCA DS ACPI HTT TM PBE
-        if (apic) c |= bits(21, 24), d |= bits(9) | (cpus > 1 ? bits(28) : 0u);
+        if (apic) {
+            if (!_vm.software()) c |= bits(21, 24);
+            d |= bits(9) | (cpus > 1 ? bits(28) : 0u);
+        }
         break;
     }
     case 4:
@@ -116,6 +130,13 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
     if (leaf == 0x80000001 && !(_vm.caps().caps & abi::kVmCapNestedPaging)) d &= ~bits(20); // NX: the kernel's shadow tables have none
     if (leaf == 0x80000001 && !(_vm.caps().caps & abi::kVmCapLong64)) d &= ~bits(11, 29);  // SYSCALL LM
     r.rax = a, r.rbx = b, r.rcx = c, r.rdx = d;
+}
+
+void Cpu::cpuid_io(abi::x86::VmRegs& g) const {
+    abi::x86::VmRun r{};
+    r.rax = g.rax, r.rcx = g.rcx;
+    cpuid(r);
+    g.rax = r.rax, g.rbx = r.rbx, g.rcx = r.rcx, g.rdx = r.rdx;
 }
 
 bool Cpu::msr(uint32_t index, bool read, uint64_t& v) {

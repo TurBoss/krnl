@@ -220,6 +220,34 @@ int run_program(int argc, char** argv, bool jit, bool stats, bool prof, uint64_t
     return 1;
 }
 
+int run_kernel(const char* kernel, const char* initrd, const char* append, bool jit, bool stats, bool prof, uint64_t mib) {
+    Image image, ramdisk;
+    if (!image.read(kernel) || (initrd && !ramdisk.read(initrd))) return 1;
+    Vm vm;
+    Console console;
+    PciBus pci;
+    if (!vm.create_software(mib << 20, false)) return 1;
+    if (!can_run_kernel(vm, 1) || !load_kernel(vm, image, ramdisk, append)) return 1;
+    Machine machine(vm, console, pci);
+    if (!machine.set_cpus(1)) return 1;
+    machine.translate(jit);
+    console.open();
+    if (prof) prof_start();
+    const uint64_t t0 = now_ns();
+    const Stop stop = machine.run();
+    const uint64_t us = (now_ns() - t0) / 1000u;
+    if (prof) prof_stop_and_dump();
+    if (stats) {
+        const Jit::Counts c = machine.cpu(0).interpreter().jit().counts();
+        fprintf(stderr, "\r\nvrtl_dos_bench: kernel jit=%s translated=%u failed=%u entered=%llu inv=%llu elapsed_us=%llu\r\n",
+                jit ? "on" : "off", c.translated, c.failed,
+                static_cast<unsigned long long>(c.entered), static_cast<unsigned long long>(c.invalidations), static_cast<unsigned long long>(us));
+    }
+    console.flush();
+    fprintf(stderr, "\r\nvrtl_dos_bench: guest %s\r\n", stop_name(stop));
+    return stop == Stop::kError ? 1 : 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -227,6 +255,7 @@ int main(int argc, char** argv) {
     bool jit = true, stats = false, prof = false;
     uint32_t scale = 1, ems = 8;
     uint64_t mib = 16;
+    const char *kernel = nullptr, *initrd = nullptr, *append = "console=ttyS0 earlyprintk=serial,ttyS0,115200 noapic";
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; ++i) {
         if (!strcmp(argv[i], "--no-jit")) jit = false;
@@ -236,12 +265,16 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = static_cast<uint32_t>(atoi(argv[++i]));
         else if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "--memory")) && i + 1 < argc) mib = static_cast<uint64_t>(atoi(argv[++i]));
         else if (!strcmp(argv[i], "--ems") && i + 1 < argc) ems = static_cast<uint32_t>(atoi(argv[++i]));
+        else if ((!strcmp(argv[i], "-k") || !strcmp(argv[i], "--kernel")) && i + 1 < argc) kernel = argv[++i];
+        else if ((!strcmp(argv[i], "-i") || !strcmp(argv[i], "--initrd")) && i + 1 < argc) initrd = argv[++i];
+        else if ((!strcmp(argv[i], "-a") || !strcmp(argv[i], "--append")) && i + 1 < argc) append = argv[++i];
         else if (!strcmp(argv[i], "--")) { ++i; break; }
         else {
-            fprintf(stderr, "usage: %s [--scale N] | [--no-jit] [--jit-stats] [--prof] [-m MIB] [--ems MIB] PROGRAM [ARGS...]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--scale N] | [--no-jit] [--jit-stats] [--prof] [-m MIB] [--ems MIB] [--kernel FILE [--initrd FILE] [--append ARGS]] [PROGRAM [ARGS...]]\n", argv[0]);
             return 2;
         }
     }
+    if (kernel) return run_kernel(kernel, initrd, append, jit, stats, prof, mib < 64 ? 64 : mib);
     if (i < argc) return run_program(argc - i, argv + i, jit, stats, prof, mib, ems);
     return run_benchmarks(scale ? scale : 1);
 }

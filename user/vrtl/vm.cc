@@ -146,8 +146,10 @@ bool Vm::set_regs(const abi::x86::VmRegs& r) {
     _soft_regs = r;
     abi::x86::VmSeg* const segs[] = {&_soft_regs.cs, &_soft_regs.ds, &_soft_regs.es, &_soft_regs.ss, &_soft_regs.fs, &_soft_regs.gs};
     if (_soft_regs.cr0 & hw::kCr0Pe) {
-        for (abi::x86::VmSeg* s : segs)
-            if (!decode_ldt(s->selector, *s)) *s = {s->selector, 0, 0, 0};
+        if (!_ldt.empty()) {
+            for (abi::x86::VmSeg* s : segs)
+                if ((s->selector & 4u) && !decode_ldt(s->selector, *s)) *s = {s->selector, 0, 0, 0};
+        }
     } else {
         for (abi::x86::VmSeg* s : segs)
             *s = {s->selector, static_cast<uint16_t>(s == &_soft_regs.cs ? hw::kSegCode16 : hw::kSegData16), 0xFFFF, static_cast<uint64_t>(s->selector) << 4};
@@ -155,12 +157,12 @@ bool Vm::set_regs(const abi::x86::VmRegs& r) {
     return true;
 }
 
-bool Vm::create_software(uint64_t bytes) {
+bool Vm::create_software(uint64_t bytes, bool user) {
     usr::ring_init(_ring);
     _software = true;
     _caps = {};
     _caps.backend = abi::kVmBackendNone;
-    _caps.caps = abi::kVmCapRealMode | abi::kVmCapUser32 | abi::kVmCapIrqInject;
+    _caps.caps = abi::kVmCapRealMode | (user ? abi::kVmCapUser32 : abi::kVmCapProtected32) | abi::kVmCapIrqInject;
     _caps.max_vcpus = 1;
     _caps.max_gpa = 1ull << 32;
     if (bytes > _caps.max_gpa || bytes > ~size_t{0}) {
@@ -182,6 +184,7 @@ bool Vm::create_software(uint64_t bytes) {
 bool Vm::create(uint64_t bytes, bool user, uint64_t base) {
     usr::ring_init(_ring);
     if (op(abi::kVmQuery, &_caps) != 0 || _caps.backend == abi::kVmBackendNone) {
+        if (base == 0) return create_software(bytes, user);
         fprintf(stderr, "vrtl: this CPU or kernel has no virtualization\n");
         return false;
     }

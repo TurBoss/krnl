@@ -22,16 +22,23 @@ bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa) {
         gpa = va;
         return true;
     }
-    const bool pae = _g.cr4 & kCr4Pae, long_mode = _g.efer & kEferLma, user = privilege(_g) == 3;
+    const bool pae = _g.cr4 & kCr4Pae, long_mode = _g.efer & kEferLma, user = !_supervisor && privilege(_g) == 3;
     const uint32_t bits = pae ? 9 : 10, bytes = pae ? 8 : 4;
     uint64_t table = _g.cr3 & (long_mode ? kPaeAddress : pae ? 0xFFFFFFE0u : 0xFFFFF000u);
+    auto pf = [&](bool present) {
+        _pf_fault = true;
+        _pf_va = va;
+        _pf_err = (present ? 1u : 0u) | (write ? 2u : 0u) | (user ? 4u : 0u);
+        return false;
+    };
     for (uint32_t shift = long_mode ? 39 : pae ? 30 : 22;; shift -= bits) {
         const uint64_t at = table + (va >> shift & ((1u << bits) - 1u)) * bytes;
-        if (!vm.at(at, bytes)) return false;
+        if (!vm.at(at, bytes)) return pf(false);
         const uint64_t e = pae ? vm.get<uint64_t>(at) : vm.get<uint32_t>(at);
         const bool pointer = shift == 30 && !long_mode; // these have no rights
-        if (!(e & kPagePresent) || (!pointer && user && !(e & kPageUser))) return false;
-        if (write && !pointer && !(e & kPageWrite) && (user || (_g.cr0 & kCr0Wp))) return false;
+        if (!(e & kPagePresent)) return pf(false);
+        if (!pointer && user && !(e & kPageUser)) return pf(true);
+        if (write && !pointer && !(e & kPageWrite) && (user || (_g.cr0 & kCr0Wp))) return pf(true);
         const bool may_be_large = shift == 21 || (shift == 22 && (_g.cr4 & kCr4Pse)) || (shift == 30 && long_mode), leaf = shift == 12 || (may_be_large && (e & kPageLarge));
         const uint64_t used = e | (pointer ? 0 : kPageAccessed) | (leaf && write ? kPageDirty : 0);
         if (used != e) __atomic_or_fetch(vm.at(at, 1), static_cast<uint8_t>(used), __ATOMIC_SEQ_CST);
@@ -46,13 +53,20 @@ bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa) {
 }
 
 const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
+    const uint64_t exact_va = va;
     va &= ~(kPageBytes - 1u);
     Page& p = _pages[va / kPageBytes % kPages];
-    if (p.va == va && (p.write || !write)) return &p;
+    if (p.va == va && (p.write || !write) && !_supervisor) return &p;
     uint64_t gpa = 0;
-    if (!translate(va, write, gpa)) {
+    if (!translate(exact_va, write, gpa)) {
         _ok = false;
         return nullptr;
+    }
+    gpa &= ~(kPageBytes - 1u);
+    if (_supervisor) {
+        static thread_local Page sup{};
+        sup = Page{va, gpa, _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes), write, _machine.planes(gpa)};
+        return &sup;
     }
     p = Page{va, gpa, _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes), write, _machine.planes(gpa)};
     return &p;
@@ -151,9 +165,13 @@ size_t Interpreter::code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxI
     if (n >= kMaxInsn) return n;
     memcpy(joined, p, n);
     p = joined;
+    const bool prev_pf = _pf_fault;
     const Page* next = page(va + n, false);
     _ok = true; // it may be short enough
-    if (!next || !next->host) return n;
+    if (!next || !next->host) {
+        _pf_fault = prev_pf;
+        return n;
+    }
     memcpy(joined + n, next->host, kMaxInsn - n);
     return kMaxInsn;
 }

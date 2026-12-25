@@ -23,6 +23,9 @@ Flow flow(const Insn& in) {
     case 0xFF: return which == 2 || which == 4 ? Flow::kLeave : which == 3 || which == 5 ? Flow::kStop : Flow::kPlain;
     case 0x07: case 0x17: case 0x1F: case 0x8E: case 0x9A: case 0x9B: case 0xC4: case 0xC5: case 0xCA: case 0xCB:
     case 0xCC: case 0xCD: case 0xCF: case 0xEA: case kOp0F | 0xA1: case kOp0F | 0xA9:
+    case kOp0F | 0x00: case kOp0F | 0x01: case kOp0F | 0x06: case kOp0F | 0x08: case kOp0F | 0x09: case kOp0F | 0x0B:
+    case kOp0F | 0x20: case kOp0F | 0x21: case kOp0F | 0x22: case kOp0F | 0x23: case kOp0F | 0x30: case kOp0F | 0x32:
+    case kOp0F | 0xA2: case kOp0F | 0xAE:
     case kOp0F | 0xB2: case kOp0F | 0xB4: case kOp0F | 0xB5:
     case 0x9D: case 0xFA: case 0xFB: return Flow::kStop; // may change segments or end the interpreter's run
     default: return Flow::kPlain;
@@ -93,6 +96,7 @@ void Jit::clear() {
     for (Interpreter::Cached& c : _i._insns) c.region = nullptr;
     _regions.clear();
     _patched.clear();
+    _code_vas.clear();
     _page_bits.clear();
     _page_regions.clear();
     if (!_code_pages.empty()) memset(_code_pages.data(), 0, _code_pages.size());
@@ -383,6 +387,7 @@ bool Jit::enter(Region& r) {
             c.host = p->host + c.va % kPage;
             c.gpa = p->gpa + c.va % kPage;
             if (memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
+            _code_vas.insert(c.va >> JitState::kPageShift);
             mark_code_range(r, c.gpa, c.bytes);
         }
         for (Region::Field& f : r.fields) {

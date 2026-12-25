@@ -38,6 +38,14 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
             g.cs = {to_cs, kSegCode16, 0xFFFF, static_cast<uint64_t>(to_cs) << 4};
             g.rip = to_ip;
             set_regs(g);
+        } else if (!_machine.firmware()) {
+            const bool has_err = (r.event & abi::x86::kVmEventError) != 0;
+            if (!_interpreter.deliver_event(vec, has_err, r.event_error)) {
+                r.exit = {};
+                r.exit.reason = abi::kVmExitShutdown;
+                return true;
+            }
+            get_regs(g);
         }
     } else if ((r.flags & abi::x86::kVmRunIrqWindow) && (g.rflags & kEflagsIf)) {
         r.rax = g.rax, r.rbx = g.rbx, r.rcx = g.rcx, r.rdx = g.rdx, r.rip = g.rip, r.rflags = g.rflags;
@@ -57,9 +65,25 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
         return true;
     }
     const uint64_t va = (g.cs.base + g.rip) & 0xFFFFFFFFu;
-    const uint8_t* const p = _vm.at(va, 2);
+    uint8_t insn_buf[2]{};
+    const uint8_t* p = nullptr;
+    if (g.cr0 & kCr0Pg) {
+        uint64_t gpa = 0;
+        if (_interpreter.translate_va(va, gpa)) p = _vm.at(gpa, 2);
+        if (!p && _interpreter.translate_va(va, gpa)) {
+            if (const uint8_t* const b0 = _vm.at(gpa, 1)) {
+                insn_buf[0] = *b0;
+                uint64_t gpa1 = 0;
+                if (_interpreter.translate_va((va + 1u) & 0xFFFFFFFFu, gpa1))
+                    if (const uint8_t* const b1 = _vm.at(gpa1, 1)) insn_buf[1] = *b1;
+                p = insn_buf;
+            }
+        }
+    } else {
+        p = _vm.at(va, 2);
+    }
     if (p) {
-        if (g.cr0 & kCr0Pe) {
+        if ((g.cr0 & kCr0Pe) && _machine.firmware()) {
             // Ring-3 DPMI protected mode: HLT and INT n fault as #GP(0) / #GP(vec*8+2), INT 3 as #BP.
             if (p[0] == 0xF4) {
                 r.exit.reason = abi::kVmExitFault;
@@ -82,7 +106,7 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
                 r.exit.vendor_info1 = 0;
                 return true;
             }
-        } else if (p[0] == 0xF4) { // Real-mode HLT
+        } else if (p[0] == 0xF4) { // HLT (real mode or kernel ring 0)
             g.rip = (g.rip + 1u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
             set_regs(g);
             r.rip = g.rip;

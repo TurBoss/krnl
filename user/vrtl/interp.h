@@ -31,6 +31,8 @@ public:
     // With masked only while interrupts are off. With other CPUs in the machine it carries out just one, as its accesses
     // to RAM are not atomic.
     bool run(uint64_t until, bool masked = false);
+    bool deliver_event(uint32_t vector, bool has_err, uint32_t err);
+    bool translate_va(uint64_t va, uint64_t& gpa) { return translate(va, false, gpa); }
     void translate(bool on);
     const Jit& jit() const { return _jit; }
     Jit& jit() { return _jit; }
@@ -41,7 +43,7 @@ private:
 
     // About as many instructions as an exit costs time
     static constexpr uint32_t kLinger = 256, kClock = 1024, kSoftClock = 65536;
-    static constexpr size_t kPages = 64, kInsns = 4096;
+    static constexpr size_t kPages = 512, kInsns = 4096;
 
     struct Page {
         uint64_t va = ~0ull, gpa = 0;
@@ -102,7 +104,10 @@ private:
     void push(uint32_t bytes, uint64_t v);
     uint64_t pop(uint32_t bytes);
     void jump(uint64_t to, uint32_t bytes);
+    bool read_desc(uint16_t sel, abi::x86::VmSeg& out);
     bool load_seg(Seg seg, uint16_t sel);
+    bool deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t ret_ip);
+    bool raise_fault(uint32_t vec, bool has_err = false, uint32_t err = 0);
 
     Machine& _machine;
     Cpu& _cpu;
@@ -112,7 +117,10 @@ private:
     Jit _jit{*this};
     JitShape _shape{};
     uint8_t _mode = 0, _stack = 0; // bytes of addresses in the code and stack segments
-    bool _ok = true, _device = false, _last = false;
+    bool _ok = true, _device = false, _last = false, _supervisor = false;
+    bool _pf_fault = false, _fault = false, _fault_has_err = false;
+    uint32_t _pf_err = 0, _fault_vec = 0, _fault_err = 0;
+    uint64_t _pf_va = 0, _cr2 = 0, _dr[8]{};
     bool _region_changed = false; // by an instruction that the interpreter carries out for translated code
     uint64_t _tlb_cr0 = 0, _tlb_cr3 = 0, _tlb_cr4 = 0, _tlb_efer = 0;
     uint32_t _tlb_map_gen = 0;

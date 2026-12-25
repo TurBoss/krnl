@@ -71,10 +71,35 @@ void Interpreter::jump(uint64_t to, uint32_t bytes) {
     if (_mode != 8 && _g.rip > _g.cs.limit) _ok = false;
 }
 
+bool Interpreter::read_desc(uint16_t sel, abi::x86::VmSeg& out) {
+    if ((sel & 0xFFFCu) == 0) {
+        out = {sel, 0, 0, 0};
+        return true;
+    }
+    if ((sel & 4u) && _machine.firmware()) return _machine.vm().decode_ldt(sel, out);
+    const abi::x86::VmSeg& tbl = (sel & 4u) ? _g.ldtr : _g.gdtr;
+    const uint32_t off = sel & 0xFFF8u;
+    if (off + 7u > tbl.limit) return false;
+    const bool prev_sup = _supervisor, prev_ok = _ok;
+    _supervisor = true, _ok = true;
+    const uint64_t d = load((tbl.base + off) & 0xFFFFFFFFu, 8);
+    const bool ok = _ok;
+    _supervisor = prev_sup, _ok = prev_ok;
+    if (!ok || !(d & (1ull << 47))) return false; // present bit
+    const uint32_t base = static_cast<uint32_t>((d >> 16 & 0xFFFFFFu) | (d >> 32 & 0xFF000000u));
+    uint32_t limit = static_cast<uint32_t>((d & 0xFFFFu) | ((d >> 32) & 0xF0000u));
+    if (d & (1ull << 55)) limit = (limit << 12) | 0xFFFu;
+    const uint16_t attrib = static_cast<uint16_t>((d >> 40 & 0xFFu) | (d >> 44 & 0xF00u));
+    out = {sel, attrib, limit, base};
+    return true;
+}
+
 bool Interpreter::load_seg(Seg seg, uint16_t sel) {
     abi::x86::VmSeg* const s[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
     if (_g.cr0 & kCr0Pe) {
-        if (!_machine.vm().software() || !_machine.vm().decode_ldt(sel, *s[seg])) return false;
+        if (!_machine.vm().software()) return false;
+        if ((seg == kCs || seg == kSs) && (sel & 0xFFFCu) == 0) return false;
+        if (!read_desc(sel, *s[seg])) return false;
         if (seg == kCs) _mode = (_g.cs.attrib & kSegDefault32) ? 4 : 2;
         if (seg == kSs) _stack = (_g.ss.attrib & kSegDefault32) ? 4 : 2;
     } else {
@@ -82,6 +107,70 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
     }
     set_shape();
     return true;
+}
+
+bool Interpreter::raise_fault(uint32_t vec, bool has_err, uint32_t err) {
+    if (!_machine.vm().software() || _machine.firmware() || !(_g.cr0 & kCr0Pe)) return false;
+    _fault = true, _fault_vec = vec, _fault_has_err = has_err, _fault_err = err;
+    return false;
+}
+
+bool Interpreter::deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t ret_ip) {
+    if (vec * 8u + 7u > _g.idtr.limit) return false;
+    const bool prev_sup = _supervisor;
+    _supervisor = true, _ok = true;
+    const uint64_t gate = load((_g.idtr.base + vec * 8u) & 0xFFFFFFFFu, 8);
+    if (!_ok || !(gate & (1ull << 47))) return _supervisor = prev_sup, false;
+    const uint32_t type = static_cast<uint32_t>(gate >> 40 & 0xFu);
+    if (type != 0xEu && type != 0xFu && type != 0x6u && type != 0x7u) return _supervisor = prev_sup, false;
+    const uint16_t to_cs = static_cast<uint16_t>(gate >> 16);
+    const uint32_t to_ip = static_cast<uint32_t>((gate & 0xFFFFu) | ((gate >> 32) & 0xFFFF0000u));
+    const uint32_t gate_bytes = (type & 8u) ? 4u : 2u;
+    abi::x86::VmSeg cs_desc{};
+    if (!read_desc(to_cs, cs_desc)) return _supervisor = prev_sup, false;
+    const uint32_t new_cpl = (cs_desc.attrib >> 5) & 3u, old_cpl = (_g.cs.attrib >> 5) & 3u;
+    const uint16_t old_ss = _g.ss.selector, old_cs = _g.cs.selector;
+    const uint64_t old_sp = _g.rsp, old_flags = _g.rflags;
+    if (new_cpl < old_cpl) {
+        const uint32_t esp0 = static_cast<uint32_t>(load((_g.tr.base + 4u + new_cpl * 8u) & 0xFFFFFFFFu, 4));
+        const uint16_t ss0 = static_cast<uint16_t>(load((_g.tr.base + 8u + new_cpl * 8u) & 0xFFFFFFFFu, 2));
+        abi::x86::VmSeg ss_desc{};
+        if (!_ok || !read_desc(ss0, ss_desc)) return _supervisor = prev_sup, false;
+        _g.ss = ss_desc;
+        _g.ss.selector = static_cast<uint16_t>((ss0 & ~3u) | new_cpl);
+        _stack = (_g.ss.attrib & kSegDefault32) ? 4 : 2;
+        _g.rsp = esp0;
+        push(gate_bytes, old_ss);
+        push(gate_bytes, old_sp);
+    }
+    push(gate_bytes, old_flags);
+    push(gate_bytes, old_cs);
+    push(gate_bytes, ret_ip);
+    if (has_err) push(gate_bytes, err);
+    const bool ok = _ok;
+    _supervisor = prev_sup;
+    if (!ok) return false;
+    _g.cs = cs_desc;
+    _g.cs.selector = static_cast<uint16_t>((to_cs & ~3u) | new_cpl);
+    _mode = (_g.cs.attrib & kSegDefault32) ? 4 : 2;
+    _g.rip = to_ip;
+    _g.rflags &= ~(kEflagsTf | kEflagsNt | kEflagsVm | ((type == 0xEu || type == 0x6u) ? kEflagsIf : 0u));
+    if (new_cpl != old_cpl) {
+        _pages.assign(kPages, Page{});
+        _state.flush();
+    }
+    set_shape();
+    _last = true;
+    return true;
+}
+
+bool Interpreter::deliver_event(uint32_t vector, bool has_err, uint32_t err) {
+    if (!_cpu.get_regs(_g)) return false;
+    _mode = (_g.cs.attrib & kSegDefault32) ? 4 : 2;
+    _stack = (_g.ss.attrib & kSegDefault32) ? 4 : 2;
+    if (_pages.empty()) flush();
+    if (!deliver_pm(vector, has_err, err, _g.rip)) return false;
+    return _cpu.set_regs(_g);
 }
 
 void Interpreter::translate(bool on) { _hot = on ? (_machine.vm().software() ? kSoftHot : kHot) : 0; }
@@ -282,16 +371,16 @@ bool Interpreter::multiply(const Insn& in, const Operand& o) {
         return true;
     }
     const uint64_t pair = n == 1 ? _g.rax & 0xFFFFu : reg(kDx, n, true) << width | a;
-    if (v == 0) return false;
+    if (v == 0) return raise_fault(0);
     if (which == 6) {
-        if (pair / v > low(n)) return false;
+        if (pair / v > low(n)) return raise_fault(0);
         set_pair(pair / v, pair % v);
         return true;
     }
     const int64_t dividend = n == 4 ? static_cast<int64_t>(pair) : extend(pair, n * 2u), divisor = extend(v, n);
-    if (dividend == INT64_MIN) return false; // its quotient never fits
+    if (dividend == INT64_MIN) return raise_fault(0); // its quotient never fits
     const int64_t q = dividend / divisor;
-    if (q != extend(static_cast<uint64_t>(q), n)) return false;
+    if (q != extend(static_cast<uint64_t>(q), n)) return raise_fault(0);
     set_pair(static_cast<uint64_t>(q), static_cast<uint64_t>(dividend % divisor));
     return true;
 }
@@ -316,6 +405,36 @@ bool Interpreter::step_0f(const Insn& in) {
         set_reg(in.rm, n, true, n == 8 ? __builtin_bswap64(v) : __builtin_bswap32(static_cast<uint32_t>(v)));
     } else {
         switch (op) {
+        case 0x00: { // SLDT / STR / LLDT / LTR / VERR / VERW
+            if (!(_g.cr0 & kCr0Pe) || !_machine.vm().software()) return false;
+            const uint32_t sub = in.reg & 7u, bytes = in.mod == 3 ? n : 2;
+            if (sub == 0 || sub == 1) { // SLDT / STR
+                put(operand(in, bytes, true), bytes, in.rex, sub == 0 ? _g.ldtr.selector : _g.tr.selector);
+                break;
+            }
+            const uint16_t sel = static_cast<uint16_t>(get(operand(in, bytes, false), bytes, in.rex));
+            if (!_ok) return false;
+            if (sub == 2 || sub == 3) { // LLDT / LTR
+                abi::x86::VmSeg d{};
+                if ((sel & 0xFFFCu) == 0) {
+                    if (sub == 3) return raise_fault(kVecGp, true, 0);
+                    _g.ldtr = {sel, 0, 0, 0};
+                } else {
+                    if (!read_desc(sel, d)) return raise_fault(kVecGp, true, sel & 0xFFF8u);
+                    if (sub == 2) _g.ldtr = d;
+                    else _g.tr = d;
+                }
+                break;
+            }
+            if (sub == 4 || sub == 5) { // VERR / VERW
+                abi::x86::VmSeg d{};
+                const bool ok = (sel & 0xFFFCu) != 0 && read_desc(sel, d) && (d.attrib & 0x10u) &&
+                                (sub == 4 ? (!(d.attrib & 8u) || (d.attrib & 2u)) : (!(d.attrib & 8u) && (d.attrib & 2u)));
+                alu.set(kEflagsZf, ok ? kEflagsZf : 0);
+                break;
+            }
+            return false;
+        }
         case 0x01: {
             const uint32_t sub = in.reg & 7u;
             if (sub == 0 || sub == 1) { // SGDT / SIDT
@@ -326,9 +445,39 @@ bool Interpreter::step_0f(const Insn& in) {
                 store(va + 2, 4, n == 2 ? (dt.base & 0x00FFFFFFu) : (dt.base & 0xFFFFFFFFu));
                 break;
             }
+            if (sub == 2 || sub == 3) { // LGDT / LIDT
+                if (in.mod == 3 || !_machine.vm().software()) return false;
+                const uint64_t va = linear(in.seg, offset(in), 6, false);
+                const uint16_t lim = static_cast<uint16_t>(load(va, 2));
+                const uint32_t base = static_cast<uint32_t>(load(va + 2, 4)) & (n == 2 ? 0x00FFFFFFu : 0xFFFFFFFFu);
+                if (!_ok) return false;
+                abi::x86::VmSeg& dt = sub == 2 ? _g.gdtr : _g.idtr;
+                dt.limit = lim, dt.base = base;
+                break;
+            }
             if (sub == 4) { // SMSW
                 const uint32_t bytes = in.mod == 3 ? n : 2;
                 put(operand(in, bytes, true), bytes, in.rex, _g.cr0 & 0xFFFFu);
+                break;
+            }
+            if (sub == 6) { // LMSW
+                if (!_machine.vm().software()) return false;
+                const uint32_t bytes = in.mod == 3 ? n : 2;
+                const uint64_t v = get(operand(in, bytes, false), bytes, in.rex);
+                if (!_ok) return false;
+                _g.cr0 = (_g.cr0 & ~0xFu) | (v & 0xFu) | (_g.cr0 & kCr0Pe);
+                flush();
+                set_shape();
+                break;
+            }
+            if (sub == 7) { // INVLPG
+                if (in.mod == 3 || !_machine.vm().software()) return false;
+                const uint64_t va = linear(in.seg, offset(in), 1, false) & ~0xFFFull;
+                _ok = true;
+                Page& p = _pages[(va >> JitState::kPageShift) % kPages];
+                if (p.va == va) p = Page{};
+                _state.lines[(va >> JitState::kPageShift) % JitState::kLines] = JitState::Line{};
+                if (_jit.has_code_va(static_cast<uint32_t>(va))) _jit.invalidate_code();
                 break;
             }
             return false;
@@ -339,15 +488,104 @@ bool Interpreter::step_0f(const Insn& in) {
             const uint16_t sel = static_cast<uint16_t>(get(operand(in, bytes, false), bytes, in.rex));
             if (!_ok) return false;
             abi::x86::VmSeg d{};
-            const bool ok = (sel & 0xFFFCu) != 0 && _machine.vm().decode_ldt(sel, d);
+            const bool ok = (sel & 0xFFFCu) != 0 && read_desc(sel, d);
             alu.set(kEflagsZf, ok ? kEflagsZf : 0);
             if (ok) set_reg(in.reg, n, in.rex, op == 0x02 ? (static_cast<uint32_t>(d.attrib & 0xFFu) << 8 | static_cast<uint32_t>(d.attrib & 0xF00u) << 12) : d.limit);
+            break;
+        }
+        case 0x06: // CLTS
+            if (!_machine.vm().software()) return false;
+            _g.cr0 &= ~kCr0Ts;
+            break;
+        case 0x08: case 0x09: // INVD / WBINVD
+        case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F: // PREFETCH / NOP
+        case 0xAE: // CLFLUSH / LFENCE / MFENCE / SFENCE
+            break;
+        case 0x0B: // UD2
+            return raise_fault(6);
+        case 0x20: case 0x22: { // MOV r32, CRx / MOV CRx, r32
+            if (!_machine.vm().software()) return false;
+            const uint32_t cr = in.reg & 7u;
+            if (op == 0x20) {
+                uint64_t v = 0;
+                if (cr == 0) v = _g.cr0;
+                else if (cr == 2) v = _cr2;
+                else if (cr == 3) v = _g.cr3;
+                else if (cr == 4) v = _g.cr4;
+                else return raise_fault(6);
+                set_reg(in.rm, 4, true, v);
+            } else {
+                const uint64_t v = reg(in.rm, 4, true);
+                if (cr == 0) _g.cr0 = (v & 0xFFFFFFFFu) | kCr0Et;
+                else if (cr == 2) _cr2 = v;
+                else if (cr == 3) _g.cr3 = v & 0xFFFFFFFFu;
+                else if (cr == 4) _g.cr4 = v & 0xFFFFFFFFu;
+                else return raise_fault(6);
+                if (cr != 2) {
+                    _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4;
+                    flush();
+                    _jit.clear_dispatch();
+                    set_shape();
+                }
+            }
+            break;
+        }
+        case 0x21: case 0x23: { // MOV r32, DRx / MOV DRx, r32
+            if (!_machine.vm().software()) return false;
+            const uint32_t dr = in.reg & 7u;
+            if (op == 0x21) set_reg(in.rm, 4, true, _dr[dr]);
+            else _dr[dr] = reg(in.rm, 4, true);
+            break;
+        }
+        case 0x30: case 0x32: { // WRMSR / RDMSR
+            if (!_machine.vm().software()) return false;
+            uint64_t v = (_g.rdx << 32) | (_g.rax & 0xFFFFFFFFu);
+            if (!_cpu.msr_io(static_cast<uint32_t>(_g.rcx), op == 0x32, v)) return raise_fault(kVecGp, true, 0);
+            if (op == 0x32) set_reg(kAx, 4, true, v & 0xFFFFFFFFu), set_reg(kDx, 4, true, v >> 32);
             break;
         }
         case 0x31: {
             const uint64_t tsc = rdtsc();
             set_reg(kAx, 4, true, tsc & 0xFFFFFFFFu);
             set_reg(kDx, 4, true, tsc >> 32);
+            break;
+        }
+        case 0xA2: // CPUID
+            if (!_machine.vm().software()) return false;
+            _cpu.cpuid_io(_g);
+            break;
+        case 0xB0: case 0xB1: { // CMPXCHG
+            const Operand o = operand(in, n, true);
+            const uint64_t dst = get(o, n, in.rex), acc = reg(kAx, n, in.rex);
+            if (!_ok) return false;
+            alu.sub(acc, dst);
+            if (acc == dst) put(o, n, in.rex, reg(in.reg, n, in.rex));
+            else set_reg(kAx, n, in.rex, dst);
+            break;
+        }
+        case 0xC0: case 0xC1: { // XADD
+            const Operand o = operand(in, n, true);
+            const uint64_t dst = get(o, n, in.rex), src = reg(in.reg, n, in.rex);
+            if (!_ok) return false;
+            const uint64_t sum = alu.add(dst, src);
+            put(o, n, in.rex, sum);
+            set_reg(in.reg, n, in.rex, dst);
+            break;
+        }
+        case 0xC7: { // CMPXCHG8B
+            if ((in.reg & 7u) != 1 || in.mod == 3) return false;
+            const uint64_t va = linear(in.seg, offset(in), 8, true);
+            const uint64_t mem = load(va, 8);
+            if (!_ok) return false;
+            const uint64_t expected = (_g.rdx << 32) | (_g.rax & 0xFFFFFFFFu);
+            if (mem == expected) {
+                store(va, 8, (_g.rcx << 32) | (_g.rbx & 0xFFFFFFFFu));
+                alu.set(kEflagsZf, kEflagsZf);
+            } else {
+                set_reg(kAx, 4, true, mem & 0xFFFFFFFFu);
+                set_reg(kDx, 4, true, mem >> 32);
+                alu.set(kEflagsZf, 0);
+            }
             break;
         }
         case 0xB2: case 0xB4: case 0xB5: { // LSS / LFS / LGS
@@ -396,9 +634,25 @@ bool Interpreter::step_0f(const Insn& in) {
         }
         case 0xA3: case 0xAB: case 0xB3: case 0xBB: case 0xBA: {
             const uint32_t which = op == 0xBA ? in.reg & 7u : 4u | (op >> 3 & 3u);
-            if (which < 4 || (op != 0xBA && in.mod != 3)) return false; // the bit may be beyond the operand
-            const Operand o = operand(in, n, which != 4);
-            const uint64_t v = get(o, n, in.rex), bit = 1ull << ((op == 0xBA ? static_cast<uint64_t>(in.imm) : reg(in.reg, n, in.rex)) & (n * 8u - 1u));
+            if (which < 4) return false;
+            const uint32_t bits = n * 8u;
+            uint32_t pos = 0;
+            Operand o{};
+            if (op == 0xBA) {
+                pos = static_cast<uint32_t>(in.imm) & (bits - 1u);
+                o = operand(in, n, which != 4);
+            } else if (in.mod == 3) {
+                pos = static_cast<uint32_t>(reg(in.reg, n, in.rex)) & (bits - 1u);
+                o = {false, in.rm, 0};
+            } else {
+                const int64_t idx = extend(reg(in.reg, n, in.rex), n);
+                const uint32_t shift = n == 2 ? 4u : n == 4 ? 5u : 6u;
+                const int64_t elem = idx >> shift;
+                pos = static_cast<uint32_t>(idx) & (bits - 1u);
+                const uint64_t off = (offset(in) + static_cast<uint64_t>(elem * static_cast<int64_t>(n))) & low(in.address);
+                o = {true, 0, linear(in.seg, off, n, which != 4)};
+            }
+            const uint64_t v = get(o, n, in.rex), bit = 1ull << pos;
             if (!_ok) return false;
             alu.set(kEflagsCf, v & bit ? kEflagsCf : 0);
             if (which != 4) put(o, n, in.rex, which == 5 ? v | bit : which == 6 ? v & ~bit : v ^ bit);
@@ -556,7 +810,9 @@ bool Interpreter::step(const Insn& in) {
     case 0x98: set_reg(kAx, n, true, static_cast<uint64_t>(extend(reg(kAx, n / 2u, true), n / 2u))); break;
     case 0x99: set_reg(kDx, n, true, alu.top(reg(kAx, n, true)) ? ~0ull : 0); break;
     case 0x9B:
-    case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF: return step_x87(in);
+    case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
+        if ((_g.cr0 & kCr0Ts) && !_machine.firmware()) return raise_fault(7); // #NM
+        return step_x87(in);
     case 0x9A: case 0xEA: {
         if ((_g.cr0 & kCr0Pe) && !_machine.vm().software()) return false;
         const uint64_t to_ip = static_cast<uint64_t>(in.disp) & low(n);
@@ -584,7 +840,7 @@ bool Interpreter::step(const Insn& in) {
     case 0x9D: {
         if (!ports_allowed()) return false;
         const bool ring0 = !(_g.cr0 & kCr0Pe) || (_g.ss.attrib >> 5 & 3u) == 0;
-        const uint64_t may = Alu::kAll | kEflagsTf | kEflagsIf | kEflagsDf | kEflagsNt | (ring0 ? kEflagsIopl : 0u), v = pop(n);
+        const uint64_t may = Alu::kAll | kEflagsTf | kEflagsIf | kEflagsDf | kEflagsNt | 0x240000u | (ring0 ? kEflagsIopl : 0u), v = pop(n);
         _g.rflags = (_g.rflags & ~may) | (v & may);
         _last = v & kEflagsIf;
         break;
@@ -657,8 +913,12 @@ bool Interpreter::step(const Insn& in) {
         return true;
     }
     case 0xCC: case 0xCD: {
-        if ((_g.cr0 & kCr0Pe) || !_machine.vm().software()) return false;
+        if (!_machine.vm().software()) return false;
         const uint32_t vec = op == 0xCC ? 3u : static_cast<uint32_t>(in.imm & 0xFFu);
+        if (_g.cr0 & kCr0Pe) {
+            if (_machine.firmware()) return false; // DPMI intercepts protected-mode INT n
+            return deliver_pm(vec, false, 0, next);
+        }
         const uint16_t to_ip = static_cast<uint16_t>(load(vec * 4u, 2));
         const uint16_t to_cs = static_cast<uint16_t>(load(vec * 4u + 2u, 2));
         push(2, _g.rflags & 0xFFFFu);
@@ -672,11 +932,27 @@ bool Interpreter::step(const Insn& in) {
     }
     case 0xCF: {
         if (!_machine.vm().software()) return false;
+        const uint32_t old_cpl = (_g.cr0 & kCr0Pe) ? ((_g.cs.attrib >> 5) & 3u) : 0u;
         const uint64_t to_ip = pop(n);
         const uint16_t to_cs = static_cast<uint16_t>(pop(n));
         const uint64_t f = pop(n);
-        if (!_ok || !load_seg(kCs, to_cs)) return false;
-        const uint64_t mask = Alu::kAll | kEflagsTf | kEflagsIf | kEflagsDf | kEflagsNt | ((_g.cr0 & kCr0Pe) ? 0u : kEflagsIopl);
+        if (!_ok) return false;
+        uint64_t new_sp = 0;
+        uint16_t new_ss = 0;
+        const bool outer = (_g.cr0 & kCr0Pe) && !_machine.firmware() && (to_cs & 3u) > old_cpl;
+        if (outer) {
+            new_sp = pop(n);
+            new_ss = static_cast<uint16_t>(pop(n));
+            if (!_ok) return false;
+        }
+        if (!load_seg(kCs, to_cs)) return false;
+        if (outer) {
+            if (!load_seg(kSs, new_ss)) return false;
+            _g.rsp = new_sp & low(_stack);
+            _pages.assign(kPages, Page{});
+            _state.flush();
+        }
+        const uint64_t mask = Alu::kAll | kEflagsTf | kEflagsDf | kEflagsNt | 0x240000u | (old_cpl == 0 ? (kEflagsIf | kEflagsIopl) : 0u);
         _g.rflags = ((_g.rflags & ~mask) | (f & mask) | kEflagsFixed) & ~kEflagsVm;
         _g.rip = to_ip & low(n);
         _last = true;
@@ -871,7 +1147,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
     const bool ring3 = (_g.cr0 & kCr0Pe) && (_g.ss.attrib >> 5 & 3u) == 3 && ports_allowed();
     _insns.resize(kInsns);
     const uint32_t map_gen = _machine.vm().map_generation();
-    if (_pages.empty() || (_g.cr0 & kCr0Pg) || _g.cr0 != _tlb_cr0 || _g.cr3 != _tlb_cr3 || _g.cr4 != _tlb_cr4 || _g.efer != _tlb_efer || map_gen != _tlb_map_gen) {
+    if (_pages.empty() || (!_machine.vm().software() && (_g.cr0 & kCr0Pg)) || _g.cr0 != _tlb_cr0 || _g.cr3 != _tlb_cr3 || _g.cr4 != _tlb_cr4 || _g.efer != _tlb_efer || map_gen != _tlb_map_gen) {
         _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4, _tlb_efer = _g.efer;
         flush();
     } else if (!_machine.vm().software()) {
@@ -879,11 +1155,11 @@ bool Interpreter::run(uint64_t until, bool masked) {
     }
     _mode = (_g.efer & kEferLma) && (_g.cs.attrib & kSegLong) ? 8 : _g.cs.attrib & kSegDefault32 ? 4 : 2;
     _stack = _mode == 8 ? 8 : _g.ss.attrib & kSegDefault32 ? 4 : 2;
-    _last = false, _ok = true;
+    _last = false, _ok = true, _pf_fault = false, _fault = false;
     set_shape();
 
     bool any = false, alone = false; // alone: the next instruction is one that its region could not carry out
-    const bool shared = _machine.cpus() > 1, continuous = _machine.vm().software();
+    const bool shared = _machine.cpus() > 1, continuous = _machine.vm().software(), kernel_pm = continuous && !_machine.firmware();
     const int32_t jit_budget = _jit.budget();
     const uint32_t clock_limit = continuous ? kSoftClock : kClock;
     for (uint32_t left = kLinger, clock = 0; (continuous || left) && !_last && !_machine.stopped();) {
@@ -898,8 +1174,20 @@ bool Interpreter::run(uint64_t until, bool masked) {
             any |= run_region(*r, n);
             alone = _state.retry;
         } else {
+            _pf_fault = false, _fault = false;
             Cached* const c = fetch();
-            if (!c) break;
+            if (!c) {
+                if (kernel_pm && _pf_fault && (_g.cr0 & kCr0Pe)) {
+                    _cr2 = _pf_va;
+                    const uint32_t err = _pf_err | 0x10u; // instruction fetch
+                    _pf_fault = false;
+                    if (deliver_pm(kVecPf, true, err, _g.rip)) {
+                        any = true;
+                        continue;
+                    }
+                }
+                break;
+            }
             r = alone ? nullptr : region(*c);
             alone = false;
             if (r) {
@@ -911,7 +1199,29 @@ bool Interpreter::run(uint64_t until, bool masked) {
                 const bool no_trap = ci.op == 0xCC || ci.op == 0xCD || ci.op == 0xCE || ci.op == 0x17 ||
                                      (ci.op == 0x8E && (ci.reg & 7u) == 2) || ci.op == (kOp0F | 0xB2);
                 const bool trap = continuous && !(_g.cr0 & kCr0Pe) && (_g.rflags & kEflagsTf) && !no_trap;
-                if (!attempt(ci)) break;
+                _pf_fault = false, _fault = false;
+                if (!attempt(ci)) {
+                    if (kernel_pm && (_g.cr0 & kCr0Pe)) {
+                        if (_pf_fault) {
+                            _cr2 = _pf_va;
+                            const uint32_t err = _pf_err;
+                            _pf_fault = false;
+                            if (deliver_pm(kVecPf, true, err, _g.rip)) {
+                                any = true;
+                                continue;
+                            }
+                        } else if (_fault) {
+                            const uint32_t vec = _fault_vec, err = _fault_err;
+                            const bool has_err = _fault_has_err;
+                            _fault = false;
+                            if (deliver_pm(vec, has_err, err, _g.rip)) {
+                                any = true;
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
                 any = true;
                 if (trap) {
                     const uint16_t to_ip = static_cast<uint16_t>(load(4u, 2));

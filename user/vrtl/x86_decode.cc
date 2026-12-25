@@ -74,13 +74,16 @@ uint8_t form(uint16_t op, bool code64) {
     case 0xF6: case 0xF7: case 0xFE: case 0xFF: return kKnown | kModrm | byte;
     default: break;
     }
+    if (op >= (kOp0F | 0x18) && op <= (kOp0F | 0x1F)) return kKnown | kModrm; // PREFETCH / multi-byte NOP
     if (op >= (kOp0F | 0x40) && op < (kOp0F | 0x50)) return kKnown | kModrm;
     if (op >= (kOp0F | 0x80) && op < (kOp0F | 0x90)) return kKnown | kImm | kStack;
     if (op >= (kOp0F | 0x90) && op < (kOp0F | 0xA0)) return kKnown | kModrm | kByte;
     if (op >= (kOp0F | 0xC8) && op < (kOp0F | 0xD0)) return kKnown;
     switch (op & 0xFFu) {
-    case 0x01: case 0x02: case 0x03: return op & kOp0F ? kKnown | kModrm : 0;
-    case 0x31: return op & kOp0F ? kKnown : 0;
+    case 0x00: case 0x01: case 0x02: case 0x03: case 0x20: case 0x21: case 0x22: case 0x23: case 0xAE: case 0xC7: return op & kOp0F ? kKnown | kModrm : 0;
+    case 0x06: case 0x08: case 0x09: case 0x0B: case 0x30: case 0x31: case 0x32: case 0xA2: return op & kOp0F ? kKnown : 0;
+    case 0xB0: case 0xC0: return op & kOp0F ? kKnown | kModrm | kByte : 0;
+    case 0xB1: case 0xC1: return op & kOp0F ? kKnown | kModrm : 0;
     case 0xA0: case 0xA1: case 0xA8: case 0xA9: return op & kOp0F ? kKnown | kStack : 0;
     case 0xA4: case 0xAC: case 0xBA: return op & kOp0F ? kKnown | kModrm | kImm8 : 0;
     case 0xA3: case 0xA5: case 0xAB: case 0xAD: case 0xAF: case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF: return op & kOp0F ? kKnown | kModrm : 0;

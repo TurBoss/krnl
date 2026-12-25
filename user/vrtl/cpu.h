@@ -47,6 +47,8 @@ public:
     bool device(uint64_t gpa) const;
     uint64_t device_load(uint64_t gpa, uint32_t bytes);
     void device_store(uint64_t gpa, uint32_t bytes, uint64_t v);
+    void cpuid_io(abi::x86::VmRegs& g) const;
+    bool msr_io(uint32_t index, bool read, uint64_t& v) { return msr(index, read, v); }
 
 private:
     enum State : uint32_t { kBusy, kGuest, kHalted };

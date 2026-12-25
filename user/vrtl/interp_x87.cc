@@ -169,10 +169,33 @@ bool Interpreter::step_x87(const Insn& in) {
                 if (!_ok) return false;
                 if (reg == 3) _x87.pop();
                 break;
+            case 4: { // FLDENV
+                const uint32_t env = in.size == 2 ? 14u : 28u;
+                const uint32_t stride = in.size == 2 ? 2u : 4u;
+                const uint64_t va = addr(env, false);
+                const uint16_t cw = static_cast<uint16_t>(load(va, 2));
+                const uint16_t sw = static_cast<uint16_t>(load(va + stride, 2));
+                const uint16_t tw = static_cast<uint16_t>(load(va + stride * 2u, 2));
+                if (!_ok) return false;
+                _x87.cw = cw, _x87.sw = sw, _x87.tw = tw;
+                break;
+            }
             case 5: {
                 const uint16_t cw = static_cast<uint16_t>(load(addr(2, false), 2));
                 if (!_ok) return false;
                 _x87.cw = cw;
+                break;
+            }
+            case 6: { // FNSTENV
+                const uint32_t env = in.size == 2 ? 14u : 28u;
+                const uint32_t stride = in.size == 2 ? 2u : 4u;
+                const uint64_t va = addr(env, true);
+                for (uint32_t i = 0; i < env; ++i) store(va + i, 1, 0);
+                store(va, 2, _x87.cw);
+                store(va + stride, 2, _x87.sw);
+                store(va + stride * 2u, 2, _x87.tw);
+                if (!_ok) return false;
+                _x87.cw |= 0x3Fu;
                 break;
             }
             case 7:
@@ -321,6 +344,41 @@ bool Interpreter::step_x87(const Insn& in) {
                 if (!_ok) return false;
                 if (reg == 3) _x87.pop();
                 break;
+            case 4: { // FRSTOR
+                const uint32_t env = in.size == 2 ? 14u : 28u;
+                const uint32_t stride = in.size == 2 ? 2u : 4u;
+                const uint64_t va = addr(env + 80u, false);
+                const uint16_t cw = static_cast<uint16_t>(load(va, 2));
+                const uint16_t sw = static_cast<uint16_t>(load(va + stride, 2));
+                const uint16_t tw = static_cast<uint16_t>(load(va + stride * 2u, 2));
+                double regs[8]{};
+                for (uint32_t i = 0; i < 8; ++i) {
+                    uint8_t b[10];
+                    for (uint32_t j = 0; j < 10; ++j) b[j] = static_cast<uint8_t>(load(va + env + i * 10u + j, 1));
+                    regs[i] = from_f80(b);
+                }
+                if (!_ok) return false;
+                _x87.cw = cw, _x87.sw = sw, _x87.tw = tw;
+                for (uint32_t i = 0; i < 8; ++i) _x87.reg(i) = regs[i];
+                break;
+            }
+            case 6: { // FNSAVE
+                const uint32_t env = in.size == 2 ? 14u : 28u;
+                const uint32_t stride = in.size == 2 ? 2u : 4u;
+                const uint64_t va = addr(env + 80u, true);
+                for (uint32_t i = 0; i < env; ++i) store(va + i, 1, 0);
+                store(va, 2, _x87.cw);
+                store(va + stride, 2, _x87.sw);
+                store(va + stride * 2u, 2, _x87.tw);
+                for (uint32_t i = 0; i < 8; ++i) {
+                    uint8_t b[10];
+                    to_f80(_x87.reg(i), b);
+                    for (uint32_t j = 0; j < 10; ++j) store(va + env + i * 10u + j, 1, b[j]);
+                }
+                if (!_ok) return false;
+                _x87.reset();
+                break;
+            }
             case 7:
                 store(addr(2, true), 2, _x87.sw);
                 if (!_ok) return false;

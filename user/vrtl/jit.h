@@ -125,6 +125,7 @@ public:
     void invalidate_page(uint64_t gpa);
     void clear();
     bool code_page(uint64_t gpa) const { return gpa / kPage < _code_pages.size() && _code_pages[gpa / kPage]; }
+    bool has_code_va(uint32_t va) const { return _code_vas.count(va >> JitState::kPageShift) != 0; }
     bool has_code_bytes(uint64_t gpa, uint32_t bytes) const;
     struct Counts {
         uint32_t translated = 0, failed = 0;
@@ -177,7 +178,8 @@ private:
     std::vector<DispatchCtx> _dispatch_ctxs{};
     uint32_t _next_dispatch_id = 1;
     std::unordered_map<Key, std::unique_ptr<Region>, Hash> _regions{};
-    std::unordered_set<uint32_t> _patched{}; // addresses of such instructions
+    std::unordered_set<uint32_t> _patched{};
+    std::unordered_set<uint32_t> _code_vas{}; // addresses of such instructions
     std::vector<uint8_t> _code_pages{};      // by guest physical page
     std::vector<uint8_t> _code_map{};        // 64-byte code map for direct RAM
     std::unordered_map<uint32_t, std::array<uint8_t, kPage / 8u>> _page_bits{}; // exact 1-bit-per-byte immutable code map
