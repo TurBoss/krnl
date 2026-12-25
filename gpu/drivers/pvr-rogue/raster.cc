@@ -1164,7 +1164,7 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
         if (ta != KickResult::kOk) {
             if (ta == KickResult::kReset && attempt + 1u < kMaxAttempts) {
                 ++g_r.retries;
-                usr::sleep_ms(ring, 3u);
+                usr::sleep_ms(ring, 2u);
                 continue;
             }
             ++g_r.failures;
@@ -1177,7 +1177,7 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
         if (d3 != KickResult::kOk) {
             if (d3 == KickResult::kReset && attempt + 1u < kMaxAttempts) {
                 ++g_r.retries;
-                usr::sleep_ms(ring, 3u);
+                usr::sleep_ms(ring, 2u);
                 continue;
             }
             ++g_r.failures;
@@ -1187,7 +1187,7 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
         ++g_r.draws;
         // Let the firmware finish its post-job context switch and the tile
         // pipeline drain before the next submission rewrites the shared state.
-        usr::sleep_ms(ring, 3u);
+        usr::sleep_ms(ring, 2u);
         return true;
     }
 }
