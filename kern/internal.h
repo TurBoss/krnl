@@ -1606,7 +1606,7 @@ bool swap_copy_missed(Task* t, hal::VirtAddr page_va, PageFault why);
 bool swap_repeat_call(Task* t, int32_t& result);
 void swap_leave_call();
 bool swap_wait_for_memory(Task* t);
-bool swap_should_throttle(const Task* t);
+bool swap_should_throttle(const Task* t, bool no_page = false);
 bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner);
 void swap_on_service_close(uint32_t svc_idx);
 bool swap_try_reclaim_one();
@@ -1618,6 +1618,7 @@ void swap_drop_all(Task& p);
 bool swap_remap_range(Task& p, hal::VirtAddr old_va, hal::VirtAddr new_va, size_t old_bytes, size_t new_bytes);
 bool swap_clone_vmas(Task& parent, Task& child);
 bool swap_has_pending_io();
+bool swap_out_running(); // a page is written out; more can go once it is done
 size_t swap_free_slots();
 void swap_format_swaps(kern::String& out);
 void swap_format_meminfo(kern::String& out);

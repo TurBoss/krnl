@@ -132,11 +132,12 @@ bool kernel_copies(uint32_t* buf, size_t pages, const char* path) {
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
-    const char* path = (argc >= 2) ? argv[1] : "/swaptest.img";
+    const char* path = (argc >= 2) ? argv[1] : "/swaptest.img"; // [on]: swap is on there already
     const bool is_blk = strncmp(path, "/dev/blk", 8) == 0;
     constexpr size_t kSwapBytes = 8u * 1024u * 1024u; // 8 MiB (fits on test-disk.img)
 
-    if (!is_blk) {
+    const bool on = argc >= 3 && strcmp(argv[2], "on") == 0; // swapon has been done for path
+    if (!on && !is_blk) {
         printf("swaptest: creating %zu MiB swapfile %s\n", kSwapBytes >> 20, path);
         if (!create_swapfile(path, kSwapBytes)) return 1;
         if (swapon(path, 0) != 0) {
@@ -144,7 +145,7 @@ extern "C" int main(int argc, char** argv) {
             unlink(path);
             return 1;
         }
-    } else {
+    } else if (!on) {
         const int fd = open(path, O_RDWR | O_EXCL);
         if (fd < 0) {
             fprintf(stderr, "swaptest: open(%s) failed (errno=%d)\n", path, errno);
@@ -265,11 +266,11 @@ extern "C" int main(int argc, char** argv) {
 
     if (swapoff(path) != 0) {
         fprintf(stderr, "swaptest: swapoff failed (errno=%d)\n", errno);
-        if (!is_blk) unlink(path);
+        if (!is_blk && !on) unlink(path);
         return 1;
     }
 
-    if (!is_blk) unlink(path);
+    if (!is_blk && !on) unlink(path);
     printf("swaptest: PASS!\n");
     return 0;
 }

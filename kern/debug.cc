@@ -453,7 +453,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         schedule_next();
         return;
     }
-    if (res == PageFault::kSwapReclaim) {
+    if (res == PageFault::kSwapReclaim) { // waits with g_kern_lock only, given up by schedule_next()
         if (swap_wait_reclaim(t)) {
             schedule_next();
             return;

@@ -2551,10 +2551,12 @@ static PageFault fault_shm_page(Task* t, const kern::ShmRef& r, hal::VirtAddr pa
     return PageFault::kResolved;
 }
 
-// A page for memory that a program has already. The program that uses up the memory ends, not a server that runs next.
+// A page for memory that a program has already. The program that uses up the memory ends, or waits while swapping frees
+// pages, not a server that runs next; it takes from the reserve only when swapping has nothing to free.
 static hal::PhysAddr touch_page(const Task* t) {
     const Task& p = process_of(t);
-    if (!g_pmm.can_touch() && swap_free_slots() == 0 && !p.is_server && (p.caps & kCapServer) == 0 && !is_small(t, 1)) return 0;
+    if (!g_pmm.can_touch() && !p.is_server && (p.caps & kCapServer) == 0 && !is_small(t, 1) &&
+        (swap_free_slots() == 0 || swap_out_running() || swap_try_reclaim_one())) return 0;
     const hal::PhysAddr pa = g_pmm.alloc_page(kern::PageUse::kUser);
     return pa == 0 && swap_try_reclaim_one() ? g_pmm.alloc_page(kern::PageUse::kUser) : pa;
 }
@@ -2563,6 +2565,8 @@ static hal::PhysAddr touch_page(const Task* t) {
 PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool can_wait) {
     const uint32_t page_sz = g_boot->page_size;
     Task& vt = process_of(t);
+    // No page, or none for the page table: wait for swapping if it can free one, else the program ends
+    const auto no_page = [&] { return can_wait && swap_should_throttle(t, true) ? PageFault::kSwapReclaim : PageFault::kNoPage; };
     // 1. VMA-backed demand paging (lazy anon, lazy stack, demand-paged file) & VMA CoW write faults.
     const size_t vi = vt.vm.first_extent_above(page_va, page_sz);
     if (g_hal->aspace_query_page != nullptr && vi < vt.vm.vmas.size() && vt.vm.vmas[vi].start <= page_va) {
@@ -2583,7 +2587,7 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool c
                 }
                 if (can_wait && swap_should_throttle(t) && !swap_try_reclaim_one()) return PageFault::kSwapReclaim;
                 const hal::PhysAddr new_pa = touch_page(t);
-                if (new_pa == 0) return can_wait && swap_should_throttle(t) ? PageFault::kSwapReclaim : PageFault::kNoPage;
+                if (new_pa == 0) return no_page();
                 if (g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
                     g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
                     if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
@@ -2603,7 +2607,7 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool c
         if (can_wait && swap_should_throttle(t) && !swap_try_reclaim_one()) return PageFault::kSwapReclaim;
         // Non-resident page inside VMA: demand-zero or demand-paged file fill
         const hal::PhysAddr new_pa = touch_page(t);
-        if (new_pa == 0) return can_wait && swap_should_throttle(t) ? PageFault::kSwapReclaim : PageFault::kNoPage;
+        if (new_pa == 0) return no_page();
         g_hal->phys_zero(new_pa, page_sz);
         if (v.kind == VmaKind::kFile && v.mod_idx < g_boot->module_count) {
             const hal::BootModule& m = g_boot->modules[v.mod_idx];
@@ -2621,7 +2625,7 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool c
             return PageFault::kResolved;
         }
         g_pmm.free_page(new_pa);
-        return PageFault::kNoPage; // for the page table
+        return no_page();
     }
     if (const kern::ShmRef* r = vt.vm.shm_overlap(page_va, page_va + 1u, page_sz); r && page_va - r->va < static_cast<hal::VirtAddr>(r->pages) * page_sz) {
         return fault_shm_page(t, *r, page_va);
@@ -2639,7 +2643,7 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool c
                 return PageFault::kResolved;
             }
             const hal::PhysAddr new_pa = touch_page(t);
-            if (new_pa == 0) return PageFault::kNoPage;
+            if (new_pa == 0) return no_page();
             if (g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
                 g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
                 if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
@@ -2660,7 +2664,7 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool c
             const uint32_t orig_flags = static_cast<uint32_t>(vt.owned[i].flags & ~kPageFlagLazy);
             if (for_write && (orig_flags & hal::kMapWrite) == 0) return PageFault::kRefused;
             const hal::PhysAddr new_pa = touch_page(t);
-            if (new_pa == 0) return PageFault::kNoPage;
+            if (new_pa == 0) return no_page();
             g_hal->phys_zero(new_pa, page_sz);
             if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
                 vt.owned[i].pa = new_pa;
@@ -2669,7 +2673,7 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool c
                 return PageFault::kResolved;
             }
             g_pmm.free_page(new_pa);
-            return PageFault::kNoPage; // for the page table
+            return no_page();
         }
     }
     return PageFault::kRefused;

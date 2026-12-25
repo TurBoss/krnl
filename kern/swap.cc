@@ -43,6 +43,7 @@ struct SwapArea {
     uint32_t in_vm_slot = kNoTask;
     hal::VirtAddr in_va = 0;
     uint32_t in_slot = 0;
+    bool in_after_out = false; // a swap-in found no free page: ask again once the swap-out that runs has freed one
 
     // In-flight swap-out request.
     bool out_busy = false;
@@ -234,6 +235,7 @@ void swap_finish_teardown() {
     g_swap.in_vm_slot = kNoTask;
     g_swap.in_va = 0;
     g_swap.in_slot = 0;
+    g_swap.in_after_out = false;
     g_swap.out_busy = false;
     g_swap.out_req_id = 0;
     g_swap.out_slot = 0;
@@ -243,7 +245,8 @@ void swap_pump() {
     if (!g_swap.active) return;
 
     // 1. Service any pending demand fault-ins first.
-    if (!g_swap.in_busy) {
+    if (g_swap.in_after_out && !g_swap.out_busy) g_swap.in_after_out = false;
+    if (!g_swap.in_busy && !g_swap.in_after_out) {
         uint32_t target_vm = kNoTask;
         hal::VirtAddr target_va = 0;
         uint32_t target_slot = 0;
@@ -480,14 +483,17 @@ bool swap_begin_fault_in(Task* t, hal::VirtAddr page_va) {
     return true;
 }
 
-bool swap_should_throttle(const Task* t) {
+// no_page: an allocation for it failed already, also above the emergency reserve (the allocator keeps reserves of its own)
+bool swap_should_throttle(const Task* t, bool no_page) {
     if (!t || !g_swap.active || g_swap.stopping) return false;
     if (g_swap.used_slots >= g_swap.total_slots && !g_swap.out_busy) return false;
     const Task& p = process_of(t);
     if (p.is_server || (p.caps & kCapServer) != 0 || p.slot == g_swap.owner_task_idx) return false;
-    return g_pmm.free_pages() < kSwapEmergencyReserve;
+    return no_page || g_pmm.free_pages() < kSwapEmergencyReserve;
 }
 
+// Waits hold g_kern_lock only (fault entry, or ring dispatch between two calls), which schedule_next() gives up: the
+// reply of the swap-out from the backing server takes that lock. No wait while a copy runs (swap_copy_missed()).
 bool swap_wait_reclaim(Task* t) {
     if (!t || !g_swap.active || g_swap.stopping) return false;
     if (!g_swap.out_busy && swap_try_reclaim_one()) return false; // reclaimed synchronously; retry immediately
@@ -534,9 +540,10 @@ bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe) {
     return false;
 }
 
-// A copy found a page missing that swap_await_operands() does not know of, or no memory. True if the call can wait.
+// A copy found a page missing that swap_await_operands() does not know of, or no memory. True if the call can wait:
+// it fails now, and swap_repeat_call() waits after it, with no lock but g_kern_lock.
 bool swap_copy_missed(Task* t, hal::VirtAddr page_va, PageFault why) {
-    if (t->copy_miss == CopyMiss::kLost || (why != PageFault::kSwapIn && !(why == PageFault::kNoPage && swap_should_throttle(t)))) return false;
+    if (t->copy_miss == CopyMiss::kLost || (why != PageFault::kSwapIn && !(why == PageFault::kNoPage && swap_should_throttle(t, true)))) return false;
     t->copy_miss = why == PageFault::kSwapIn ? CopyMiss::kSwappedOut : CopyMiss::kNoPage;
     t->swap_wait_va = page_va;
     return true;
@@ -610,6 +617,10 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
                         (void)swap_try_reclaim_one();
                         pa = g_pmm.alloc_page(kern::PageUse::kUser);
                     }
+                    if (pa == 0 && g_swap.out_busy && !for_swapoff) {
+                        g_swap.in_after_out = true; // the task waits on
+                        return true;
+                    }
                     if (pa == 0) {
                         ok = false;
                         err_code = abi::kErrNoMem;
@@ -662,6 +673,8 @@ void swap_on_service_close(uint32_t svc_idx) {
     swap_finish_teardown();
     if (was_stopping) wake_swapoff_waiter(abi::kErrIo);
 }
+
+bool swap_out_running() { return g_swap.active && g_swap.out_busy; }
 
 bool swap_has_pending_io() {
     return g_swap.active && (g_swap.in_busy || g_swap.out_busy);
