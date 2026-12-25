@@ -21,6 +21,9 @@ array layer rounding, the GL_CLAMP wrap mode and magnification at λ ≤ 0 (GL 4
 c, the c = 0.5 of GL 2.1 is gone). Out-of-range border colours of fixed-point textures are not clamped:
 their result is undefined (section 8.14.2). libGL's CPU pixel paths (TexImage, ReadPixels, GetTexImage,
 CopyPixels, pixel store and transfer) keep no deviation.
+The native ROP code (sw_pipe_rast_jit: colour, depth, vertex fetch and 2D texel paths) rounds float and unorm
+conversions exactly as the interpreter, in float arithmetic without doubles; tests/host/swpipe-test/jit_conv.inc
+compares both bit for bit.
 
 Kept deviations:
 

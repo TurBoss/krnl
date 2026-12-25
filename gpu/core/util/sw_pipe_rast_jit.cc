@@ -17,6 +17,9 @@
 namespace gpu::sw::detail::jit_rop {
 namespace {
 
+// 1/255 as hi + lo, hi of 16 significant bits: i * hi is exact for 8-bit i, so i * hi + i * lo rounds as i / 255
+constexpr float kInv255Hi = 0x1.01p-8f, kInv255Lo = 0x1.010102p-24f;
+
 struct Builder {
     IRFunc* f;
     Block* bb;
@@ -100,19 +103,51 @@ struct Builder {
         i->sign = true;
         return add(i);
     }
+    // NaN gives 0, as fmath::clamp
     ::Inst* clamp01(::Inst* fv) {
-        return op2(::Op::FMax, IT_F32, cf32(0.0f), op2(::Op::FMin, IT_F32, cf32(1.0f), fv));
+        return op2(::Op::FMin, IT_F32, op2(::Op::FMax, IT_F32, fv, cf32(0.0f)), cf32(1.0f));
     }
-    // unorm8(f) = (int)(clamp01(f) * 255.0f + 0.5f)
-    ::Inst* packUnorm8(::Inst* fv) {
-        ::Inst* scaled = op2(::Op::FAdd, IT_F32, op2(::Op::FMul, IT_F32, clamp01(fv), cf32(255.0f)), cf32(0.5f));
-        return op2(::Op::And, IT_W, f2i(scaled), c64(0xff));
+    // round(c * (2^bits - 1)) of c in [0, 1] as unorm(): c * 2^bits - c with c * 2^bits = xi + xf exact,
+    // so the result is xi, one more when xf - c >= 1/2, one less when xf - c < -1/2 (both compares exact)
+    ::Inst* packUnorm(::Inst* c, int bits) {
+        ::Inst* x = op2(::Op::FMul, IT_F32, c, cf32(static_cast<float>(1u << bits)));
+        ::Inst* xi = f2i(x);
+        ::Inst* xf = op2(::Op::FSub, IT_F32, x, i2f(xi));
+        ::Inst* up = op2(::Op::FLe, IT_W, c, op2(::Op::FSub, IT_F32, xf, cf32(0.5f)));
+        ::Inst* down = op2(::Op::FLt, IT_W, op2(::Op::FAdd, IT_F32, xf, cf32(0.5f)), c);
+        return op2(::Op::Sub, IT_W, op2(::Op::Add, IT_W, xi, up), down);
     }
-    // unpack8(word, shift) = float((word >> shift) & 0xff) * (1.0f / 255.0f)
+    ::Inst* packUnorm8(::Inst* fv) { return packUnorm(clamp01(fv), 8); }
+    // i / 255 correctly rounded as un8()
     ::Inst* unpackUnorm8(::Inst* word, int shift) {
         ::Inst* ch = shift ? op2(::Op::ShrL, IT_W, word, c64(shift)) : word;
-        ch = op2(::Op::And, IT_W, ch, c64(0xff));
-        return op2(::Op::FMul, IT_F32, i2f(ch), cf32(1.0f / 255.0f));
+        ::Inst* fv = i2f(op2(::Op::And, IT_W, ch, c64(0xff)));
+        return op2(::Op::FAdd, IT_F32, op2(::Op::FMul, IT_F32, fv, cf32(kInv255Hi)), op2(::Op::FMul, IT_F32, fv, cf32(kInv255Lo)));
+    }
+    // Vector forms of the above on four IT_VF32 lanes, with splats made once (compare masks are all ones)
+    struct VConv {
+        ::Inst *zero, *one, *half, *hi, *lo, *scale;
+    };
+    VConv vconv(int bits) {
+        auto sp = [&](float v) { return op1(::Op::VSplat, IT_VF32, cf32(v)); };
+        return VConv{sp(0.0f), sp(1.0f), sp(0.5f), sp(kInv255Hi), sp(kInv255Lo), sp(static_cast<float>(1u << bits))};
+    }
+    ::Inst* vclamp01(::Inst* v, const VConv& k) { return op2(::Op::FMin, IT_VF32, op2(::Op::FMax, IT_VF32, v, k.zero), k.one); }
+    ::Inst* vpackUnorm(::Inst* c, const VConv& k) {
+        ::Inst* x = op2(::Op::FMul, IT_VF32, c, k.scale);
+        ::Inst* xi = add(f->newInst(::Op::FToI, IT_V32, bb, IRFunc::zeroLoc, x));
+        xi->sign = true;
+        ::Inst* xif = add(f->newInst(::Op::IToF, IT_VF32, bb, IRFunc::zeroLoc, xi));
+        xif->sign = true;
+        ::Inst* xf = op2(::Op::FSub, IT_VF32, x, xif);
+        ::Inst* up = op2(::Op::FLe, IT_V32, c, op2(::Op::FSub, IT_VF32, xf, k.half));
+        ::Inst* down = op2(::Op::FLt, IT_V32, op2(::Op::FAdd, IT_VF32, xf, k.half), c);
+        return op2(::Op::Add, IT_V32, op2(::Op::Sub, IT_V32, xi, up), down);
+    }
+    ::Inst* vunpackUnorm8(::Inst* ch, const VConv& k) {
+        ::Inst* fv = add(f->newInst(::Op::IToF, IT_VF32, bb, IRFunc::zeroLoc, ch));
+        fv->sign = true;
+        return op2(::Op::FAdd, IT_VF32, op2(::Op::FMul, IT_VF32, fv, k.hi), op2(::Op::FMul, IT_VF32, fv, k.lo));
     }
 };
 
@@ -203,9 +238,9 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
             if (l >> 1) addr = B.op2(::Op::Add, IT_W, addr, pitch);
             if (l & 1) addr = B.ptrAdd(addr, bpp);
             if (fmt == PipeFmt::kB5G6R5Unorm) {
-                ::Inst* r5 = B.op2(::Op::And, IT_W, B.f2i(B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, l * 4))), B.cf32(31.0f)), B.cf32(0.5f))), B.c64(31));
-                ::Inst* g6 = B.op2(::Op::And, IT_W, B.f2i(B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, 16 + l * 4))), B.cf32(63.0f)), B.cf32(0.5f))), B.c64(63));
-                ::Inst* b5 = B.op2(::Op::And, IT_W, B.f2i(B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, 32 + l * 4))), B.cf32(31.0f)), B.cf32(0.5f))), B.c64(31));
+                ::Inst* r5 = B.packUnorm(B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, l * 4))), 5);
+                ::Inst* g6 = B.packUnorm(B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, 16 + l * 4))), 6);
+                ::Inst* b5 = B.packUnorm(B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, 32 + l * 4))), 5);
                 ::Inst* p16 = B.op2(::Op::Or, IT_W, B.op2(::Op::Shl, IT_W, r5, B.c64(11)),
                                     B.op2(::Op::Or, IT_W, B.op2(::Op::Shl, IT_W, g6, B.c64(5)), b5));
                 B.storeRaw(2, addr, p16);
@@ -277,12 +312,11 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
         };
         auto vsplatF = [&](::Inst* sc) { return B.op1(::Op::VSplat, IT_VF32, sc); };
         auto vsplatI = [&](int64_t val) { return B.op1(::Op::VSplat, IT_V32, B.c64(val)); };
-        ::Inst* vf0 = vsplatF(B.cf32(0.0f));
-        ::Inst* vf1 = vsplatF(B.cf32(1.0f));
-        ::Inst* vf255 = vsplatF(B.cf32(255.0f));
-        ::Inst* vfHalf = vsplatF(B.cf32(0.5f));
+        const Builder::VConv vk = B.vconv(8);
+        ::Inst* vf0 = vk.zero;
+        ::Inst* vf1 = vk.one;
         ::Inst* viFF = vsplatI(0xff);
-        auto vclamp01 = [&](::Inst* v) { return B.op2(::Op::FMax, IT_VF32, vf0, B.op2(::Op::FMin, IT_VF32, vf1, v)); };
+        auto vclamp01 = [&](::Inst* v) { return B.vclamp01(v, vk); };
 
         ::Inst* vs[4];
         for (int c = 0; c < 4; ++c) vs[c] = vclamp01(vloadF(B.ptrAdd(colPtr, c * 16)));
@@ -295,17 +329,13 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
             ::Inst* vDst = B.add(qLd);
             ::Inst* vd[4];
             const int shifts[4] = {rShift, 8, bShift, 24};
-            ::Inst* vfInv255 = vsplatF(B.cf32(1.0f / 255.0f));
             for (int c = 0; c < 4; ++c) {
                 if (c == 3 && !hasAlpha) {
                     vd[c] = vf1;
                     continue;
                 }
                 ::Inst* ch = shifts[c] ? B.op2(::Op::ShrL, IT_V32, vDst, B.c64(shifts[c])) : vDst;
-                ch = B.op2(::Op::And, IT_V32, ch, viFF);
-                ::Inst* cv = f->newInst(::Op::IToF, IT_VF32, bSimd, IRFunc::zeroLoc, ch);
-                cv->sign = true;
-                vd[c] = B.op2(::Op::FMul, IT_VF32, B.add(cv), vfInv255);
+                vd[c] = B.vunpackUnorm8(B.op2(::Op::And, IT_V32, ch, viFF), vk);
             }
             ::Inst* vs1[4] = {};
             if (needSrc1)
@@ -366,10 +396,7 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
             if (c == 3 && !hasAlpha) {
                 chI = viFF;
             } else {
-                ::Inst* sc = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, vs[c], vf255), vfHalf);
-                ::Inst* fi = f->newInst(::Op::FToI, IT_V32, bSimd, IRFunc::zeroLoc, sc);
-                fi->sign = true;
-                chI = B.op2(::Op::And, IT_V32, B.add(fi), viFF);
+                chI = B.vpackUnorm(vs[c], vk);
             }
             ::Inst* sCh = pShifts[c] ? B.op2(::Op::Shl, IT_V32, chI, B.c64(pShifts[c])) : chI;
             vPack = c == 0 ? sCh : B.op2(::Op::Or, IT_V32, vPack, sCh);
@@ -510,19 +537,10 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
         ::Inst* oldV = nullptr;
 
         if (isZ24) {
-            ::Inst* vf0 = B.op1(::Op::VSplat, IT_VF32, B.cf32(0.0f));
-            ::Inst* vf1 = B.op1(::Op::VSplat, IT_VF32, B.cf32(1.0f));
-            ::Inst* vfScale = B.op1(::Op::VSplat, IT_VF32, B.cf32(16777215.0f));
-            ::Inst* vfHalf = B.op1(::Op::VSplat, IT_VF32, B.cf32(0.5f));
-            ::Inst* clamped = B.op2(::Op::FMax, IT_VF32, vf0, B.op2(::Op::FMin, IT_VF32, vf1, zf));
-            // 1.0 * 16777215 + 0.5 rounds up to 2^24 in float: limit it to the largest depth
-            ::Inst* scaled = B.op2(::Op::FMin, IT_VF32, vfScale,
-                                   B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, clamped, vfScale), vfHalf));
-            ::Inst* fi = f->newInst(::Op::FToI, IT_V32, bSimd, IRFunc::zeroLoc, scaled);
-            fi->sign = true;
+            const Builder::VConv vk = B.vconv(24);
             ::Inst* mask24 = B.op1(::Op::VSplat, IT_V32, B.c64(0xffffff));
             ::Inst* maskSt = B.op1(::Op::VSplat, IT_V32, B.c64(static_cast<i64>(0xff000000u)));
-            ::Inst* zi = B.op2(::Op::And, IT_V32, B.add(fi), mask24);
+            ::Inst* zi = B.vpackUnorm(B.vclamp01(zf, vk), vk);
             oldV = vloadQuad(IT_V32);
             ::Inst* zs = B.op2(::Op::And, IT_V32, oldV, mask24);
             newV = B.op2(::Op::Or, IT_V32, zi, B.op2(::Op::And, IT_V32, oldV, maskSt));
@@ -587,8 +605,7 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
         ::Inst* newWord = nullptr;
 
         if (isZ16) {
-            ::Inst* scaled = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(zf), B.cf32(65535.0f)), B.cf32(0.5f));
-            ::Inst* zi = B.op2(::Op::And, IT_W, B.f2i(scaled), B.c64(0xffff));
+            ::Inst* zi = B.packUnorm(B.clamp01(zf), 16);
             ::Inst* zs = B.loadRaw(IT_W, 2, addr);
             newWord = zi;
             switch (zfunc) {
@@ -601,9 +618,7 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
             default: ok = B.c64(1); break;
             }
         } else if (isZ24) {
-            ::Inst* scaled = B.op2(::Op::FMin, IT_F32, B.cf32(16777215.0f),
-                                   B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(zf), B.cf32(16777215.0f)), B.cf32(0.5f)));
-            ::Inst* zi = B.op2(::Op::And, IT_W, B.f2i(scaled), B.c64(0xffffff));
+            ::Inst* zi = B.packUnorm(B.clamp01(zf), 24);
             ::Inst* oldW = B.loadLE32(addr);
             ::Inst* zs = B.op2(::Op::And, IT_W, oldW, B.c64(0xffffff));
             newWord = B.op2(::Op::Or, IT_W, zi, B.op2(::Op::And, IT_W, oldW, B.c64(0xff000000ll)));
@@ -1016,11 +1031,9 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
     ::Inst* vl = jit_vlen4(B, T.vec.partial);
     auto vsplatF = [&](::Inst* sc) { return B.op1(::Op::VSplat, IT_VF32, sc); };
     auto vsplatI = [&](int64_t val) { return B.op1(::Op::VSplat, IT_V32, B.c64(val)); };
-    ::Inst* vf0 = vsplatF(B.cf32(0.0f));
-    ::Inst* vf1 = vsplatF(B.cf32(1.0f));
-    ::Inst* vf255 = vsplatF(B.cf32(255.0f));
-    ::Inst* vfHalf = vsplatF(B.cf32(0.5f));
-    ::Inst* vfInv255 = vsplatF(B.cf32(1.0f / 255.0f));
+    const Builder::VConv vk = B.vconv(8);
+    ::Inst* vf0 = vk.zero;
+    ::Inst* vf1 = vk.one;
     ::Inst* viFF = vsplatI(0xff);
     if (blendEn) {
         for (int c = 0; c < 4; ++c) {
@@ -1066,7 +1079,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
         i->size = 4;
         return B.add(i);
     };
-    auto vclamp01 = [&](::Inst* v) { return B.op2(::Op::FMax, IT_VF32, vf0, B.op2(::Op::FMin, IT_VF32, vf1, v)); };
+    auto vclamp01 = [&](::Inst* v) { return B.vclamp01(v, vk); };
     ::Inst* vs[4];
     for (int c = 0; c < 4; ++c) vs[c] = vclamp01(vloadF(B.ptrAdd(colPtr, c * 16)));
     if (blendEn) {
@@ -1079,10 +1092,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
         for (int c = 0; c < 4; ++c) {
             if (c == 3 && !hasAlpha) { vd[c] = vf1; continue; }
             ::Inst* ch = shifts[c] ? B.op2(::Op::ShrL, IT_V32, vDst, B.c64(shifts[c])) : vDst;
-            ch = B.op2(::Op::And, IT_V32, ch, viFF);
-            ::Inst* cv = f->newInst(::Op::IToF, IT_VF32, bSimd, IRFunc::zeroLoc, ch);
-            cv->sign = true;
-            vd[c] = B.op2(::Op::FMul, IT_VF32, B.add(cv), vfInv255);
+            vd[c] = B.vunpackUnorm8(B.op2(::Op::And, IT_V32, ch, viFF), vk);
         }
         ::Inst* vs1[4] = {};
         if (needSrc1)
@@ -1133,12 +1143,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
     for (int c = 0; c < 4; ++c) {
         ::Inst* chI = nullptr;
         if (c == 3 && !hasAlpha) chI = viFF;
-        else {
-            ::Inst* sc = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, vs[c], vf255), vfHalf);
-            ::Inst* fi = f->newInst(::Op::FToI, IT_V32, bSimd, IRFunc::zeroLoc, sc);
-            fi->sign = true;
-            chI = B.op2(::Op::And, IT_V32, B.add(fi), viFF);
-        }
+        else chI = B.vpackUnorm(vs[c], vk);
         ::Inst* sCh = pShifts[c] ? B.op2(::Op::Shl, IT_V32, chI, B.c64(pShifts[c])) : chI;
         vPack = c == 0 ? sCh : B.op2(::Op::Or, IT_V32, vPack, sCh);
     }

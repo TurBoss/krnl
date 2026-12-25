@@ -1043,7 +1043,8 @@ void test_sw_derivatives(CardKind kind, PipeFmt zf) {
     for (size_t i = 0; i < got.size(); ++i) {
         drawn += (wz[i] & zmax) != zmax;
         bad += distance(PipeFmt::kB8G8R8A8Unorm, got[i], want[i]) > 1;
-        zbad += distance(st->zs.fmt, gz[i], wz[i]) > 0;
+        // the card's codec rounds the float product z * (2^24 - 1) (z24_enc), the software pipe the exact one
+        zbad += distance(st->zs.fmt, gz[i], wz[i]) > (z24 ? 1u : 0u);
     }
     printf("%-10s derivatives in software: %u pixels drawn, %u differ, depth of %u\n", kCard[kind].name, drawn, bad, zbad);
     check(drawn > got.size() / 8, "%s: %u pixels drawn", g_where.c_str(), drawn);
