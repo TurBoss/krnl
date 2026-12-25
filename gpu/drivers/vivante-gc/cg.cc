@@ -173,6 +173,8 @@ private:
     bool inst_body(const sh::Inst& in, sh::OpClass cls);
     bool float_op(const sh::Inst& in, const Dst& d, bool sat);
     bool int_op(const sh::Inst& in, const Dst& d);
+    void imul(const Dst& d, Src a, Src b);
+    void div_op(sh::Op op, const Dst& d, Src a, Src b);
     bool addr_op(const sh::Inst& in, const Dst& d);
     bool flow(const sh::Inst& in);
     bool tex(const sh::Inst& in);
@@ -784,6 +786,61 @@ bool Cg::float_op(const sh::Inst& in, const Dst& d, bool sat) {
     return true;
 }
 
+// IMULLO0 in the scalar unit: one instruction per distinct pair of source components
+void Cg::imul(const Dst& d, Src a, Src b) {
+    const bool via = same_reg(a, isa::temp(d.reg)) || same_reg(b, isa::temp(d.reg));
+    const uint32_t target = via ? scratch() : d.reg;
+    uint8_t done = 0;
+    for (uint32_t c = 0; c < 4; ++c) {
+        if (!(d.mask >> c & 1) || done >> c & 1) continue;
+        uint8_t mask = 0;
+        for (uint32_t k = c; k < 4; ++k)
+            if (d.mask >> k & 1 && comp(a.swz, k) == comp(a.swz, c) && comp(b.swz, k) == comp(b.swz, c))
+                mask |= static_cast<uint8_t>(1u << k);
+        done |= mask;
+        emit(alu(Opc::kImullo0, Type::kS32, isa::temp_dst(target, mask), with_swz(a, rep_of(a.swz, c)),
+                 with_swz(b, rep_of(b.swz, c)), {}));
+    }
+    if (via) emit(alu(Opc::kMov, Type::kU32, d, {}, {}, isa::temp(target)));
+}
+
+// No divider: the reciprocal estimate and corrections Mesa's nir_lower_idiv describes. rl, RCP(d) lowered by about
+// 2^-11, keeps every quotient estimate below the true one; four steps leave r < 2d for RCP errors of +2^-12 to -2^-9.
+void Cg::div_op(sh::Op op, const Dst& d, Src a, Src b) {
+    const bool sgn = op == sh::Op::kIDiv || op == sh::Op::kIMod, mod = op == sh::Op::kIMod || op == sh::Op::kUMod;
+    const Type s = Type::kS32, u = Type::kU32;
+    const uint8_t m = d.mask;
+    const uint32_t r = scratch(), dv = scratch(), rl = scratch(), q = scratch(), e = scratch(), f = scratch();
+    auto R = [](uint32_t x) { return isa::temp(x); };
+    auto D = [m](uint32_t x) { return isa::temp_dst(x, m); };
+    emit(alu(sgn ? Opc::kIabs : Opc::kMov, u, D(r), {}, {}, a));
+    emit(alu(sgn ? Opc::kIabs : Opc::kMov, u, D(dv), {}, {}, b));
+    emit(alu(Opc::kI2f, u, D(f), R(dv), {}, {}));
+    scalar(Opc::kRcp, D(rl), false, R(f), false);
+    emit(alu(Opc::kAdd, s, D(rl), R(rl), {}, konst(0u - 4095u)));
+    for (uint32_t k = 0; k < 4; ++k) {
+        emit(alu(Opc::kI2f, u, D(f), R(r), {}, {}));
+        emit(alu(Opc::kMul, Type::kF32, D(f), R(f), R(rl), {}));
+        emit(alu(Opc::kF2i, u, D(k ? e : q), R(f), {}, {}));
+        if (k) emit(alu(Opc::kAdd, s, D(q), R(q), {}, R(e)));
+        imul(D(f), R(k ? e : q), R(dv));
+        emit(alu(Opc::kAdd, s, D(r), R(r), {}, negated(R(f))));
+    }
+    // r >= d: q + 1 and r - d (e is ~0 then)
+    emit(alu(Opc::kCmp, u, D(e), R(r), R(dv), konst(0xffffffffu), Cond::kGe));
+    emit(alu(Opc::kAdd, s, D(q), R(q), {}, negated(R(e))));
+    emit(alu(Opc::kAnd, u, D(e), R(e), {}, R(dv)));
+    emit(alu(Opc::kAdd, s, D(r), R(r), {}, negated(R(e))));
+    const uint32_t res = mod ? r : q;
+    if (sgn) {
+        // negative quotients where the signs differ, remainders of negative dividends
+        if (!mod) emit(alu(Opc::kXor, u, D(e), a, {}, b));
+        emit(alu(Opc::kAdd, s, D(f), konst(0), {}, negated(R(res))));
+        emit(alu(Opc::kSelect, s, D(res), mod ? a : R(e), R(f), R(res), Cond::kLz));
+    }
+    emit(alu(Opc::kSelect, u, d, b, R(res), konst(0), Cond::kNz));
+}
+
 bool Cg::int_op(const sh::Inst& in, const Dst& d) {
     if (!_l.ints()) return addr_op(in, d);
     const Src a = opnd(in.src[0], false), b = opnd(in.src[1], false);
@@ -800,24 +857,11 @@ bool Cg::int_op(const sh::Inst& in, const Dst& d) {
     case sh::Op::kISub: vec(Opc::kAdd, s, a, {}, ineg(in.src[1], b)); break;
     case sh::Op::kINeg: vec(Opc::kAdd, s, konst(0), {}, ineg(in.src[0], a)); break;
     case sh::Op::kIAbs: vec(Opc::kIabs, s, {}, {}, a); break;
-    case sh::Op::kIMul: {
-        // scalar unit: one instruction per distinct pair of source components
-        const bool via = (same_reg(a, isa::temp(d.reg)) || same_reg(b, isa::temp(d.reg)));
-        const uint32_t target = via ? scratch() : d.reg;
-        uint8_t done = 0;
-        for (uint32_t c = 0; c < 4; ++c) {
-            if (!(d.mask >> c & 1) || done >> c & 1) continue;
-            uint8_t mask = 0;
-            for (uint32_t k = c; k < 4; ++k)
-                if (d.mask >> k & 1 && comp(a.swz, k) == comp(a.swz, c) && comp(b.swz, k) == comp(b.swz, c))
-                    mask |= static_cast<uint8_t>(1u << k);
-            done |= mask;
-            emit(alu(Opc::kImullo0, s, isa::temp_dst(target, mask), with_swz(a, rep_of(a.swz, c)),
-                     with_swz(b, rep_of(b.swz, c)), {}));
-        }
-        if (via) vec(Opc::kMov, u, {}, {}, isa::temp(target));
-        break;
-    }
+    case sh::Op::kIMul: imul(d, a, b); break;
+    case sh::Op::kIDiv:
+    case sh::Op::kUDiv:
+    case sh::Op::kIMod:
+    case sh::Op::kUMod: div_op(in.op, d, a, b); break;
     case sh::Op::kIMin: vec(Opc::kSelect, s, a, b, a, Cond::kGt); break;
     case sh::Op::kIMax: vec(Opc::kSelect, s, a, b, a, Cond::kLt); break;
     case sh::Op::kUMin: vec(Opc::kSelect, u, a, b, a, Cond::kGt); break;
@@ -845,7 +889,7 @@ bool Cg::int_op(const sh::Inst& in, const Dst& d) {
     case sh::Op::kU2F: vec(Opc::kI2f, u, a, {}, {}); break;
     case sh::Op::kF2I: vec(Opc::kF2i, s, a, {}, {}); break;
     case sh::Op::kF2U: vec(Opc::kF2i, u, a, {}, {}); break;
-    default: return fail("integer division or operation");
+    default: return fail("integer operation");
     }
     return true;
 }

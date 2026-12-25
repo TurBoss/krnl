@@ -228,7 +228,7 @@ struct Gen {
                                           sh::Op::kIShr, sh::Op::kUShr, sh::Op::kAnd, sh::Op::kOr, sh::Op::kXor,
                                           sh::Op::kNot, sh::Op::kILt, sh::Op::kIGe, sh::Op::kIEq, sh::Op::kINe,
                                           sh::Op::kULt, sh::Op::kUGe, sh::Op::kI2F, sh::Op::kU2F, sh::Op::kF2I,
-                                          sh::Op::kF2U};
+                                          sh::Op::kF2U, sh::Op::kIDiv, sh::Op::kUDiv, sh::Op::kIMod, sh::Op::kUMod};
         const sh::Op op = kOps[rnd(sizeof kOps / sizeof kOps[0])];
         const bool from_float = op == sh::Op::kF2I || op == sh::Op::kF2U;
         sh::Src a, b;
@@ -959,6 +959,120 @@ void exact_cases() {
     }
 }
 
+// The IR's integer division: by 0 gives 0, idiv by -1 the wrapped negation, imod by -1 0, the C sign otherwise
+uint32_t div_ref(sh::Op op, uint32_t x, uint32_t y) {
+    const int32_t a = static_cast<int32_t>(x), b = static_cast<int32_t>(y);
+    switch (op) {
+    case sh::Op::kIDiv: return !b ? 0 : b == -1 ? 0u - x : static_cast<uint32_t>(a / b);
+    case sh::Op::kIMod: return !b || b == -1 ? 0 : static_cast<uint32_t>(a % b);
+    case sh::Op::kUDiv: return y ? x / y : 0;
+    default: return y ? x % y : 0;
+    }
+}
+
+// Integer division and modulo (HALTI2): every pair of edge values and random 32-bit pairs against C and the
+// interpreter, also with RCP results up to 2^-12 too large or 2^-9 too small (the estimates may not overshoot)
+void div_cases() {
+    std::vector<uint32_t> edge = {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 15, 16, 17, 31, 32, 33, 100, 255, 256, 1000, 0xffff, 0x10000,
+                                  0x10001, 0x7fffff, 0x800000, 0x800001, 0xffffff, 0x1000000, 0x1000001, 0x55555555,
+                                  0xaaaaaaaa, 0x12345678, 0x9abcdef0, 0xb2d05e00, 0x7ffffffe, 0x7fffffff, 0x80000000,
+                                  0x80000001, 0xc0000000, 0xfffffff0, 0xfffffffe, 0xffffffff};
+    for (uint32_t k : {2u, 3u, 7u, 10u, 1000u, 0x10000u}) edge.push_back(0u - k);
+    std::mt19937 rng(77);
+    std::vector<std::pair<uint32_t, uint32_t>> pairs;
+    for (uint32_t x : edge)
+        for (uint32_t y : edge) pairs.push_back({x, y});
+    for (uint32_t i = 0; i < 6000; ++i) {
+        const uint32_t x = static_cast<uint32_t>(rng()), y = static_cast<uint32_t>(rng());
+        const uint32_t kind = i % 4;
+        // full width, small divisors, both of random lengths, quotients near a power of two
+        if (kind == 0) pairs.push_back({x, y});
+        else if (kind == 1) pairs.push_back({x, (y % 2000) - 1000});
+        else if (kind == 2) pairs.push_back({x >> (rng() % 32), y >> (rng() % 32)});
+        else pairs.push_back({(y >> (rng() % 24)) << (rng() % 8) | (x & 1), y >> (rng() % 24)});
+    }
+    const std::vector<Core> cs = cores();
+    for (const Core& core : cs) {
+        if (!core.lim.ints()) continue;
+        for (const sh::Op op : {sh::Op::kIDiv, sh::Op::kUDiv, sh::Op::kIMod, sh::Op::kUMod}) {
+            sh::Module m;
+            m.stage = sh::Stage::kVertex;
+            const uint32_t i0 = m.input(sh::Sem::kGeneric, 0), i1 = m.input(sh::Sem::kGeneric, 1);
+            const uint32_t pos = m.output(sh::Sem::kPosition), out = m.output(sh::Sem::kGeneric, 0);
+            m.emit(sh::Op::kMov, sh::odst(pos), sh::isrc(i0));
+            m.emit(op, sh::odst(out), sh::isrc(i0), sh::isrc(i1));
+            Shader s;
+            const std::string name = std::string(core.name) + ": integer division op " + std::to_string(static_cast<uint32_t>(op));
+            const char* why = fb::viv::cg_compile(core.lim, m, s);
+            if (!check(!why, name + " compiles" + (why ? std::string(": ") + why : ""))) continue;
+            ip::Program* prog = ip::create(m);
+            ip::Machine mach;
+            mach.bind(prog);
+            uint32_t bad = 0, bad_ref = 0;
+            for (const double err : {0.0, 1.0 / 8192, -1.0 / 8192, 0.98 / 4096, -1.0 / 512}) {
+                gcsim::Machine sim;
+                sim.cfg = sim_config(core.lim);
+                sim.cfg.rcp_error = err;
+                for (size_t at = 0; at < pairs.size(); at += 16) {
+                    sim.uniforms.assign(size_t{s.uniforms} * 4, 0);
+                    for (uint32_t i = 0; i < s.imm.size(); ++i) sim.uniforms[s.imm_base * 4 + i] = s.imm[i];
+                    sim.reset();
+                    for (uint32_t j = 0; j < 16; ++j) {
+                        const auto& pr = pairs[(at + j) % pairs.size()];
+                        sim.reg(s.in_reg[i0], j % 4, j / 4) = pr.first, sim.reg(s.in_reg[i1], j % 4, j / 4) = pr.second;
+                        mach.in(i0)->v[j % 4][j / 4] = pr.first, mach.in(i1)->v[j % 4][j / 4] = pr.second;
+                    }
+                    if (!check(sim.run(s.code.data(), s.instructions(), 0xf), name + " runs")) break;
+                    if (err == 0.0) mach.run(0xf, false);
+                    for (uint32_t j = 0; j < 16; ++j) {
+                        const auto& pr = pairs[(at + j) % pairs.size()];
+                        const uint32_t want = div_ref(op, pr.first, pr.second), got = sim.reg(s.out_reg[out], j % 4, j / 4);
+                        if (got != want && !bad++)
+                            check(false, name + " of " + std::to_string(pr.first) + ", " + std::to_string(pr.second) + " (RCP error " +
+                                             std::to_string(err) + "): " + std::to_string(got) + " want " + std::to_string(want));
+                        if (err == 0.0 && mach.out(out)->v[j % 4][j / 4] != want && !bad_ref++)
+                            check(false, name + ": the interpreter differs from C at " + std::to_string(pr.first) + ", " + std::to_string(pr.second));
+                    }
+                }
+            }
+            check(!bad, name + ": " + std::to_string(pairs.size() * 5) + " pairs, " + std::to_string(bad) + " wrong");
+            ip::destroy(prog);
+            if (op == sh::Op::kIDiv && &core == &cs[2]) std::printf("integer division: %zu pairs per op and RCP error, %u instructions for a vec4 idiv\n", pairs.size(), s.instructions());
+        }
+    }
+}
+
+// IMul whose destination is a swizzled source: the scalar unit's per-component products go through scratch
+void imul_alias_case() {
+    for (const Core& core : cores()) {
+        if (!core.lim.ints()) continue;
+        sh::Module m;
+        m.stage = sh::Stage::kVertex;
+        const uint32_t i0 = m.input(sh::Sem::kGeneric, 0), i1 = m.input(sh::Sem::kGeneric, 1);
+        const uint32_t pos = m.output(sh::Sem::kPosition), out = m.output(sh::Sem::kGeneric, 0), t = m.temp(1);
+        m.emit(sh::Op::kMov, sh::odst(pos), sh::isrc(i0));
+        m.emit(sh::Op::kMov, sh::rdst(t), sh::isrc(i0));
+        m.emit(sh::Op::kIMul, sh::rdst(t, 0x3), sh::rsrc(t, sh::swz(1, 0, 2, 3)), sh::isrc(i1));
+        m.emit(sh::Op::kMov, sh::odst(out), sh::rsrc(t));
+        Shader s;
+        const std::string name = std::string(core.name) + ": imul into its swizzled source";
+        if (!check(!fb::viv::cg_compile(core.lim, m, s), name + " compiles")) continue;
+        gcsim::Machine sim;
+        sim.cfg = sim_config(core.lim);
+        sim.uniforms.assign(size_t{s.uniforms} * 4, 0);
+        for (uint32_t i = 0; i < s.imm.size(); ++i) sim.uniforms[s.imm_base * 4 + i] = s.imm[i];
+        sim.reset();
+        for (uint32_t c = 0; c < 4; ++c)
+            for (uint32_t l = 0; l < 4; ++l) sim.reg(s.in_reg[i0], c, l) = 3 + c + 10 * l, sim.reg(s.in_reg[i1], c, l) = 100 + c;
+        if (!check(sim.run(s.code.data(), s.instructions(), 0xf), name + " runs")) continue;
+        for (uint32_t l = 0; l < 4; ++l) {
+            const uint32_t x = 3 + 10 * l, y = 4 + 10 * l;
+            check(sim.reg(s.out_reg[out], 0, l) == y * 100 && sim.reg(s.out_reg[out], 1, l) == x * 101 &&
+                      sim.reg(s.out_reg[out], 2, l) == 5 + 10 * l, name);
+        }
+    }
+}
+
 // Clip distances (CgOptions::clip): lanes where an enabled distance is below 0 are killed, distances the FS reads
 // itself take no varying of their own
 void clip_cases() {
@@ -1253,6 +1367,8 @@ int main(int argc, char** argv) {
     rel_cases();
     clip_cases();
     exact_cases();
+    div_cases();
+    imul_alias_case();
     texture_cases();
     load_cases();
     uint32_t seed = 1;

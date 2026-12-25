@@ -32,6 +32,7 @@ struct Config {
     bool one_const_limit = true;
     uint32_t temps = 64;              // t0..temps-1; an access beyond is an error
     uint32_t uniforms = 256;          // vec4 uniforms
+    double rcp_error = 0;             // RCP results times 1 + rcp_error: tests of code that has to stand the unit's error
 };
 
 struct TexReq {                       // one texture instruction for the lanes in `lanes`
@@ -962,7 +963,7 @@ private:
                 if (!F(2, 0, true, a)) return false;
                 v = f32(a);
                 switch (cls) {
-                case RCP: res = 1.0f / v; break;
+                case RCP: res = cfg.rcp_error ? float(1.0 / double(v) * (1.0 + cfg.rcp_error)) : 1.0f / v; break;
                 case RSQ: res = 1.0f / std::sqrt(v); break;
                 case EXP: res = std::exp2(v); break;
                 case LOG: res = std::log2(v); split_ok = true; break;

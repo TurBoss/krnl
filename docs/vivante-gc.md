@@ -307,6 +307,14 @@ Per generation (`shader_limits()` from the feature bits):
   give zeros the sign of the operand (a SELECT against x·0), as IEEE ceil(−0.5) and roundeven(−0.25) are −0.
 - Integer immediates have no neg bit (it is value bit 17): ISub and INeg of an inline immediate take the negated
   value instead.
+- Integer division and modulo (HALTI2; the cores have no divider, IDIV0/IMOD0 of the newer ISA are unused): per
+  component, the reciprocal estimate and corrections of Mesa's nir_lower_idiv. The unsigned operands (IABS of
+  signed ones) go to floats, rl is RCP(float(d)) with 4095 subtracted from its bits (2^-12 to 2^-11 lower), so that
+  q = F2U(float(r)·rl) never exceeds r / d; four steps q += e, r −= e·d (IMULLO0) leave r < 2d, a CMP.ge step
+  brings it below d. Signed results take the sign of a ^ b (quotient) or of a (remainder) by a negating SELECT,
+  division by 0 gives 0 (SELECT on d), so INT_MIN / −1 wraps to INT_MIN and x mod −1 is 0, as the IR specifies.
+  It is exact for all 32-bit pairs as long as RCP is no more than 2^-12 too large or 2^-9 too small (UNVERIFIED
+  below); 51 instructions for a vec4.
 
 Textures: TEX becomes TEXLD; TXB and TXL become TEXLDB and TEXLDL with the bias or LOD in .w of the coordinate
 (Mesa etnaviv_nir_lower_texture.c); TXP divides by an RCP and MUL first; 1D textures sample row 0.5 of a 2D one;
@@ -372,7 +380,7 @@ etnaviv_nir.c); the prologue compares it into a boolean of the variant's winding
 CgOptions::two_side it selects each colour input between its varying and that of the back colour.
 
 Not yet compiled (declined with a reason): relative addressing of overlapping temp arrays, of inputs and
-outputs, and before HALTI2 of indices that are not F2I results moved by immediates; integer division, system values other than
+outputs, and before HALTI2 of indices that are not F2I results moved by immediates; system values other than
 vertex id, instance id, FragCoord, front face and point coordinate, colour outputs past the core's render targets,
 doubles, stores and atomics, images, the other stages.
 
@@ -393,7 +401,10 @@ runs on the instruction simulator `test/gc_sim.h` and on the IR interpreter, and
 simulator is written from etnaviv.xml without the driver's encoder. A mutation check flips one bit of the compiled
 code and expects the comparison or the simulator's strict decoding to notice. It flips only bits the hardware reads in
 instructions and lanes that a probe proves live (NOP-ing the instruction or clearing a mask bit changes a result), so
-equivalent mutants are left out. At least 80% must be caught; about 90% are.
+equivalent mutants are left out. At least 80% must be caught; about 90% are. Fixed cases follow: relative
+addressing, signed zeros, clip distance kills, and integer division of every pair of 48 edge values plus 6000
+random 32-bit pairs (full width, small divisors, random lengths) per operation against C and the interpreter, with
+RCP exact and off by the bounds above.
 
 `gpu/drivers/vivante-gc/test/run_pipe.sh` runs the pipe hooks on the core model, with the device functions replaced
 by stubs: a submit runs the batch on the model at once, BOs are host memory at their GPU addresses. It covers
@@ -606,6 +617,9 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
   branches within a thread (the driver reloads it after every branch target); a.x being usable for temps on cores
   with SH_NO_INDEX_CONST_ON_A0 and a.y to a.w for uniforms on all cores; relative destinations (blob GC2000 code has
   them, Mesa does not emit them); MOVAI on the cores that set SUPPORT_MOVAI (the GC7000 and GC8000 entries of hwdb).
+- Integer division (UNVERIFIED): RCP's error within +2^-12 and -2^-9 of 1/d (the simulator's RCP is exact, the
+  tests run it off by both bounds), F2I.u32 truncating, I2F.u32 rounding to nearest, IMULLO0 giving the low 32 bits
+  for operands up to 2^32 − 1, ADD.s32 with a neg temp source subtracting.
 - Not implemented:
   - the BLT engine (GC7000 copies and clears; these cores have no RS and are not attached yet);
   - the PPU flop reset of some cores;
