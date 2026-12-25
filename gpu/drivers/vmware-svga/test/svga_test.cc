@@ -26,6 +26,8 @@
 #include "drivers/vmware-svga/test/emu3d.h"
 #include "drivers/vmware-svga/test/emu_dx.h"
 #include "core/shader/interp.h"
+#include "core/util/sw_fmt.h"
+#include "core/util/sw_tex.h"
 
 namespace {
 
@@ -1534,16 +1536,73 @@ void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
         return x;
     };
     auto fill = [&](std::vector<uint8_t>& px, PipeFmt f) {
-        if (P::fmt_info(f).kind == P::kFloat)
+        const uint32_t bpp = P::fmt_info(f).bytes;
+        if (f == PipeFmt::kR32Float || f == PipeFmt::kR32G32B32A32Float)
             for (size_t k = 0; k + 4 <= px.size(); k += 4) { const float v = frand(rng, -0.2f, 1.2f); memcpy(&px[k], &v, 4); }
+        else if (P::fmt_info(f).kind == P::kFloat) // the narrow float formats packed from finite values
+            for (size_t k = 0; k + bpp <= px.size(); k += bpp) {
+                P::Clear c;
+                for (float& v : c.color) v = frand(rng, -0.2f, 1.2f);
+                uint8_t t[16];
+                if (f == PipeFmt::kR9G9B9E5Float) { // no target format, no clear
+                    const uint32_t v = gpu::sw::pack_rgb9e5(c.color);
+                    memcpy(t, &v, 4);
+                } else if (!gpu::sw::sw_pack_clear(f, c, t)) check(false, "texel of format %u packed", static_cast<uint32_t>(f));
+                memcpy(&px[k], t, bpp);
+            }
         else for (uint8_t& v : px) v = static_cast<uint8_t>(rng());
+    };
+    // GL 3.0 and 3.1 formats (kPipeFeatFmtWide), from a side generator to keep the other blits as they were
+    static constexpr PipeFmt kWide[] = {PipeFmt::kR16G16B16A16Unorm, PipeFmt::kR16G16B16A16Snorm, PipeFmt::kR16Unorm,
+                                        PipeFmt::kR16G16Unorm, PipeFmt::kR16Snorm, PipeFmt::kR16G16Snorm, PipeFmt::kR8Snorm,
+                                        PipeFmt::kR8G8Snorm, PipeFmt::kR8G8B8A8Snorm, PipeFmt::kR16Float, PipeFmt::kR16G16Float,
+                                        PipeFmt::kR16G16B16A16Float, PipeFmt::kR11G11B10Float, PipeFmt::kR9G9B9E5Float,
+                                        PipeFmt::kR32G32Float, PipeFmt::kR10G10B10A2Unorm, PipeFmt::kR8Unorm, PipeFmt::kR8G8Unorm};
+    static constexpr PipeFmt kInts[2][9] = {
+        {PipeFmt::kR8Uint, PipeFmt::kR8G8Uint, PipeFmt::kR8G8B8A8Uint, PipeFmt::kR16Uint, PipeFmt::kR16G16Uint,
+         PipeFmt::kR16G16B16A16Uint, PipeFmt::kR32Uint, PipeFmt::kR32G32Uint, PipeFmt::kR32G32B32A32Uint},
+        {PipeFmt::kR8Sint, PipeFmt::kR8G8Sint, PipeFmt::kR8G8B8A8Sint, PipeFmt::kR16Sint, PipeFmt::kR16G16Sint,
+         PipeFmt::kR16G16B16A16Sint, PipeFmt::kR32Sint, PipeFmt::kR32G32Sint, PipeFmt::kR32G32B32A32Sint}};
+    uint32_t wide_blits = 0;
+    bool wide_fmts[2][32] = {}; // the formats of kWide and of kInts read and written
+    // One unit in the last place of a component of the target near e: norms by their bits, floats by their mantissa
+    auto ulp = [](PipeFmt f, uint32_t c, float e) {
+        using F = PipeFmt;
+        const float a = std::fmax(std::fabs(e), 1.0f / 16384.0f);
+        switch (f) {
+        case F::kR16G16B16A16Unorm: case F::kR16Unorm: case F::kR16G16Unorm: return 1.0f / 65535.0f;
+        case F::kR16G16B16A16Snorm: case F::kR16Snorm: case F::kR16G16Snorm: return 1.0f / 32767.0f;
+        case F::kR8Snorm: case F::kR8G8Snorm: case F::kR8G8B8A8Snorm: return 1.0f / 127.0f;
+        case F::kR10G10B10A2Unorm: return c < 3 ? 1.0f / 1023.0f : 1.0f / 3.0f;
+        case F::kR16Float: case F::kR16G16Float: case F::kR16G16B16A16Float: return std::ldexp(a, -10);
+        case F::kR11G11B10Float: return std::ldexp(a, c < 2 ? -6 : -5);
+        case F::kR9G9B9E5Float: return std::ldexp(1.0f, -8); // of the shared exponent: the largest component, up to 1.2
+        case F::kR32G32Float: case F::kR32Float: case F::kR32G32B32A32Float: return std::ldexp(a, -20);
+        case F::kB5G6R5Unorm: return c == 1 ? 1.0f / 63.0f : 1.0f / 31.0f;
+        default: return 1.0f / 255.0f;
+        }
     };
     for (uint32_t n = 0; n < count; ++n) {
         const bool ints = rng() % 6 == 0;
-        const PipeFmt sf = ints ? PipeFmt::kR8G8B8A8Uint : pick(rng, {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR32Float,
-                                                                         PipeFmt::kR32G32B32A32Float});
-        const PipeFmt df = ints || rng() % 3 == 0 ? sf : pick(rng, {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB8G8R8A8Unorm,
-                                                                      PipeFmt::kR32G32B32A32Float, PipeFmt::kB5G6R5Unorm});
+        PipeFmt sf = ints ? PipeFmt::kR8G8B8A8Uint : pick(rng, {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR32Float,
+                                                                   PipeFmt::kR32G32B32A32Float});
+        PipeFmt df = ints || rng() % 3 == 0 ? sf : pick(rng, {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB8G8R8A8Unorm,
+                                                                PipeFmt::kR32G32B32A32Float, PipeFmt::kB5G6R5Unorm});
+        std::mt19937 wide(n * 977u + count);
+        const bool wf = wide() % 2;
+        if (wf && ints) { // integer formats of one kind: GL blits no others between them
+            const uint32_t k = wide() % 2, a = wide() % 9, c = wide() % 9;
+            sf = kInts[k][a], df = kInts[k][c], wide_fmts[1][9 * k + a] = wide_fmts[1][9 * k + c] = true;
+        } else if (wf) {
+            const uint32_t a = wide() % std::size(kWide);
+            uint32_t c = wide() % std::size(kWide);
+            if (kWide[c] == PipeFmt::kR9G9B9E5Float) c = 0; // sampled only
+            sf = kWide[a], wide_fmts[0][a] = true;
+            if (wide() % 3) df = kWide[c], wide_fmts[0][c] = true;
+        }
+        wide_blits += wf;
+        check((b->pipe_fmt_caps(b, sf) & abi::kFmtCapTexture) && (b->pipe_fmt_caps(b, df) & abi::kFmtCapRender),
+              "caps of blit formats %u to %u", static_cast<uint32_t>(sf), static_cast<uint32_t>(df));
         uint32_t layers = rng() % 3 == 0 ? 1 + rng() % 3 : 1;
         abi::PipeTexTarget st_ = layers > 1 ? abi::PipeTexTarget::k2DArray : abi::PipeTexTarget::k2D;
         uint32_t w0 = 1 + rng() % 70, h0 = 1 + rng() % 50;
@@ -1634,7 +1693,16 @@ void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
             uint32_t dm = 0;
             const uint8_t* g = &got[size_t{p} * dbpp];
             const uint8_t* w = &arena[dof + size_t{p} * dbpp];
-            if (df == PipeFmt::kR32G32B32A32Float || df == PipeFmt::kR32Float)
+            if (P::fmt_is_integer(df)) dm = memcmp(g, w, dbpp) ? 2 : 0;
+            else if (wf) { // one unit of the target's last place
+                float a[4], e[4];
+                gpu::sw::texel_unpack(df, g, a), gpu::sw::texel_unpack(df, w, e);
+                for (uint32_t c = 0; c < P::fmt_info(df).comps; ++c)
+                    if (a[c] != e[c]) { // filtered: the weights of the reference's fixed-point steps besides
+                        const float u = std::fmax(ulp(df, c, e[c]), nearest ? 0.0f : std::fmax(std::fabs(e[c]), 1.0f) / 255.0f);
+                        dm = std::max(dm, static_cast<uint32_t>(std::fabs(a[c] - e[c]) / u + 0.5f));
+                    }
+            } else if (df == PipeFmt::kR32G32B32A32Float || df == PipeFmt::kR32Float)
                 for (uint32_t c = 0; c < dbpp / 4; ++c) {
                     float a, e;
                     memcpy(&a, g + 4 * c, 4), memcpy(&e, w + 4 * c, 4);
@@ -1663,8 +1731,51 @@ void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
         S::bo_give(d, src.bo), S::bo_give(d, dst.bo);
     }
     check(!differ, "blits: %u of %u pixels differ", differ, pixels);
+    uint32_t fmts = 0;
+    for (const auto& k : wide_fmts) for (bool f : k) fmts += f;
+    check(count < 200 || fmts == std::size(kWide) + 18, "%u of %zu GL 3.0 formats blitted", fmts, std::size(kWide) + 18);
+    printf("%-12s %u blits of %u GL 3.0 formats\n", "dx-formats", wide_blits, fmts);
     printf("%-12s %u copies, %u drawn (from %u cube, %u cube array, %u 3D textures), %u of %u pixels differ, worst %u\n",
            "dx-blit", copies, drawn, targets[1], targets[2], targets[3], differ, pixels, worst);
+}
+
+// An integer target with blending asked for: GL blends no integer targets (GL 4.6 section 17.3.6), the FS's colour stays
+void test_int_blend(fb::FbDev* b) {
+    S::SvgaDev& d = S::dev(b);
+    constexpr uint32_t W = 8, H = 4;
+    P::Texture t;
+    t.fmt = PipeFmt::kR8G8B8A8Uint, t.width = W, t.height = H, t.driver_layout = true;
+    const uint64_t bytes = b->pipe_tex_size(b, t);
+    S::SysBo* tbo = S::bo_take(d, static_cast<uint32_t>(bytes));
+    S::SysBo* vbo = S::bo_take(d, 4096);
+    t.mem = {tbo->off, bytes};
+    std::vector<uint8_t> px(size_t{W} * H * 4, 7);
+    check(b->pipe_tex_write(b, t, 0, 0, 0, 0, W, H, px.data()), "integer target written");
+    const float v[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1}; // a triangle over the target
+    check(b->pipe_write(b, vbo->off, v, sizeof(v)), "vertices written");
+    SH::Module vs, fs;
+    vs.stage = SH::Stage::kVertex, fs.stage = SH::Stage::kFragment;
+    vs.emit(SH::Op::kMov, SH::odst(vs.output(SH::Sem::kPosition)), SH::isrc(vs.input(SH::Sem::kGeneric, 0)));
+    fs.emit(SH::Op::kMov, SH::odst(fs.output(SH::Sem::kColor, 0)), SH::msrc(fs.imm_u(9, 40, 200, 3)));
+    P::State st;
+    st.vs = b->pipe_shader_create(b, vs), st.fs = b->pipe_shader_create(b, fs), st.vs_ir = &vs, st.fs_ir = &fs;
+    st.ncolor = 1;
+    P::Surface& c = st.color[0];
+    c.mem = t.mem, c.width = W, c.height = H, c.fmt = t.fmt, c.tex_width = W, c.tex_height = H;
+    st.vb[0].mem = {vbo->off, sizeof(v)}, st.vb[0].stride = 16;
+    st.nattrib = 1, st.attrib[0] = {0, 0, PipeFmt::kR32G32B32A32Float, 0};
+    st.vp = {0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
+    st.blend[0].enable = true, st.blend[0].dst_rgb = st.blend[0].dst_a = abi::PipeBlendFactor::kOne;
+    P::Draw dr;
+    dr.prim = abi::PipePrim::kTriangles, dr.count = 3;
+    check(st.vs && st.fs && b->pipe_draw(b, st, dr), "draw to an integer target");
+    b->hw_wait_idle(b);
+    check(b->pipe_tex_read(b, t, 0, 0, 0, 0, W, H, px.data()), "integer target read");
+    uint32_t bad = 0;
+    for (uint32_t p = 0; p < W * H; ++p) bad += px[4 * p] != 9 || px[4 * p + 1] != 40 || px[4 * p + 2] != 200 || px[4 * p + 3] != 3;
+    check(!bad, "%u pixels of an integer target blended", bad);
+    b->pipe_shader_destroy(b, st.vs), b->pipe_shader_destroy(b, st.fs);
+    S::bo_give(d, tbo), S::bo_give(d, vbo);
 }
 
 // hw_lines: the device offers line stipple and widths (V:159-161), else the driver's GS draws them. evict: bounds of
@@ -1780,6 +1891,7 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
               memcmp(y->cpu, my.data(), my.size()) == 0, "BOs after copies and writes");
     S::bo_give(dd, x), S::bo_give(dd, y);
     test_blits(b, rng, scenes);
+    test_int_blend(b);
     // Differences come from rounding where the D3D path computes the same values in another order (y flip, depth range,
     // vertex order of split primitives): edge pixels and depth ties
     const double rate = ds.pixels ? static_cast<double>(ds.differ) / ds.pixels : 0;

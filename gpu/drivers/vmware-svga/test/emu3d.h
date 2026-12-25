@@ -88,7 +88,7 @@ struct Gb3d {
             const uint32_t i = f <= 144 ? f + 99 : f >= 147 ? f + 105 : 0, bw = cpp_of(f) ? block_of(f) : 0;
             if (!i || !bw) continue;
             const bool depth = f == 61 || f == 76 || f == 80 || f == 134;
-            devcaps[i] = 1 | 2 | (depth ? 8u : bw == 1 && f != 37 ? 4u : 0u);
+            devcaps[i] = 1 | 2 | (depth ? 8u : bw == 1 && f != 37 && f != 98 ? 4u : 0u); // no RGB9E5 targets in D3D10
         }
     }
     void fail(const char* what, uint64_t v = 0) {

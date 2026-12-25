@@ -566,7 +566,8 @@ uint32_t blend_state(SvgaDev& d, const P::State& st) {
     w[0] = b4(st.ms.alpha_to_coverage, 1, 0, 0);
     for (uint32_t i = 0; i < 8; ++i) {
         const P::Blend& b = st.blend[i < st.ncolor ? i : 0];
-        const bool on = b.enable && !b.logic;
+        // GL blends no integer targets (GL 4.6 section 17.3.6), D3D leaves it undefined
+        const bool on = b.enable && !b.logic && !(i < st.ncolor && P::fmt_is_integer(st.color[i].fmt));
         auto eq = [](abi::PipeBlendEq e) { return static_cast<uint32_t>(e) + 1u; };
         w[1 + 3 * i] = b4(on, blend_factor(b.src_rgb), blend_factor(b.dst_rgb), eq(b.eq_rgb));
         w[2 + 3 * i] = b4(blend_factor(b.src_a), blend_factor(b.dst_a), eq(b.eq_a), b.color_mask & 15u);
@@ -2032,7 +2033,7 @@ void caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatTexArray | abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatIndepEnable | abi::kPipeFeatDepthClamp |
                  abi::kPipeFeatShadow | abi::kPipeFeatTexOffset | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb |
-                 abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
+                 abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut | abi::kPipeFeatFmtWide |
                  (sm41 ? abi::kPipeFeatTexCubeArray : 0u);
     c.features2 = abi::kPipeFeat2CullDistance | abi::kPipeFeat2SrgbRender;
     // Multisampled textures fetched with ld2dms (SM4.1 as multisampling itself); no kPipeFeat2SampleShading, whose

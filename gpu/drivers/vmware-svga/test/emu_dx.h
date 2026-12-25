@@ -43,7 +43,38 @@ inline PipeFmt pipe_fmt(uint32_t f) {
     case 138: return PipeFmt::kBc3Unorm;
     case 76: return PipeFmt::kZ32Float;
     case 80: case 81: return PipeFmt::kZ24UnormS8Uint;
-    case 134: case 88: return PipeFmt::kZ16Unorm;
+    case 134: return PipeFmt::kZ16Unorm;
+    case 88: return PipeFmt::kR16Unorm;
+    case 90: return PipeFmt::kR16Snorm;
+    case 129: return PipeFmt::kR16G16Unorm;
+    case 130: return PipeFmt::kR16G16Snorm;
+    case 124: return PipeFmt::kR16G16B16A16Unorm;
+    case 55: return PipeFmt::kR16G16B16A16Snorm;
+    case 95: return PipeFmt::kR8Snorm;
+    case 132: return PipeFmt::kR8G8Snorm;
+    case 127: return PipeFmt::kR8G8B8A8Snorm;
+    case 133: return PipeFmt::kR16Float;
+    case 128: return PipeFmt::kR16G16Float;
+    case 66: return PipeFmt::kR11G11B10Float;
+    case 98: return PipeFmt::kR9G9B9E5Float;
+    case 94: return PipeFmt::kR8Uint;
+    case 96: return PipeFmt::kR8Sint;
+    case 85: return PipeFmt::kR8G8Uint;
+    case 86: return PipeFmt::kR8G8Sint;
+    case 71: return PipeFmt::kR8G8B8A8Sint;
+    case 89: return PipeFmt::kR16Uint;
+    case 91: return PipeFmt::kR16Sint;
+    case 73: return PipeFmt::kR16G16Uint;
+    case 74: return PipeFmt::kR16G16Sint;
+    case 54: return PipeFmt::kR16G16B16A16Uint;
+    case 56: return PipeFmt::kR16G16B16A16Sint;
+    case 78: return PipeFmt::kR32Sint;
+    case 58: return PipeFmt::kR32G32Uint;
+    case 59: return PipeFmt::kR32G32Sint;
+    case 51: return PipeFmt::kR32G32B32Uint;
+    case 52: return PipeFmt::kR32G32B32Sint;
+    case 48: return PipeFmt::kR32G32B32A32Sint;
+    case 65: return PipeFmt::kR10G10B10A2Uint;
     default: return PipeFmt::kNone;
     }
 }
@@ -516,6 +547,8 @@ struct DxModel {
             o.logic = byte(w2, 0) != 0;
             static constexpr uint8_t kGl[16] = {0, 15, 3, 12, 5, 10, 1, 14, 7, 8, 6, 9, 2, 4, 11, 13}; // D3D11.1 -> GL order
             o.logic_op = static_cast<abi::PipeLogicOp>(kGl[byte(w2, 1) & 15]);
+            if (byte(w0, 0) && i < s.ncolor && s.color[i].valid() && P::fmt_is_integer(s.color[i].fmt))
+                return g.fail("blending on an integer target", i), false; // undefined in D3D10
         }
 
         // Depth and stencil, D:1222-1240: one reference and one pair of masks for both faces
@@ -551,6 +584,11 @@ struct DxModel {
             }
             for (const gpu::shader::Sampler& sm : m.samplers) {
                 if (!texture(vram, t, sm.unit, sm.target, s.tex[stage_of[t]][sm.unit])) return false;
+                // D3D10: the declared return type of a resource matches the view's kind (sint, uint or float)
+                const PipeFmt vf = s.tex[stage_of[t]][sm.unit].tex.fmt;
+                const auto want = P::fmt_info(vf).kind == P::kUint ? gpu::shader::TexRet::kUint
+                                : P::fmt_info(vf).kind == P::kSint ? gpu::shader::TexRet::kInt : gpu::shader::TexRet::kFloat;
+                if (sm.ret != want) return g.fail("resource return type of the view's format", static_cast<uint32_t>(vf)), false;
                 for (const So& o : st.sot) // D3D unbinds a resource from input that is bound for output
                     if (st.so != kInvalid && o.sid != kInvalid && obj[2][st.srv[t][sm.unit]][0] == o.sid)
                         return g.fail("view of a stream output target", o.sid), false;

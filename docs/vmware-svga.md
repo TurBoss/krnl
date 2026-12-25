@@ -124,6 +124,11 @@ Done, host-tested, not verified on VMware:
   rows of whole blocks without padding. One surface per description and BO. Multisampled ones: `DEFINE_GB_SURFACE_V3`
   with the MULTISAMPLE flag (bit 32), the standard pattern at full quality as Mesa's vmw_screen_svga.c:529-535, one
   level, the bytes of a single-sampled surface per sample (vmw_surface_cache.h:174-188).
+- **Formats** (`format.h`, T:143-328): besides 8-bit, float, depth and compressed ones, `kPipeFeatFmtWide` (GL 3.0
+  and 3.1): 16-bit unorm and snorm, 8-bit snorm, half float, R11G11B10 and RGB9E5 (sampled only, D3D10 renders to
+  none), R10G10B10A2 and the 8-, 16- and 32-bit integer formats. What each one does comes from the device's
+  `DXFMT` devcaps. Integer targets never blend: GL skips blending for them (GL 4.6 section 17.3.6), D3D leaves it
+  undefined, so the blend state turns it off per target.
 - **Multisampling:** with SM4.1 and `SVGA_CAP2_DX2` the devcaps `MULTISAMPLE_2X` and `_4X` (V:326-328), with SM5 and
   `CAP2_DX3` also `_8X`, give `sample_counts` (Mesa's svga_screen.c:909-920); formats with `DXFMT_MULTISAMPLE` (V:365)
   get `kFmtCapMultisample`. The standard pattern is D3D's standard sample positions, which `gpu::pipe::sample_positions`
@@ -300,11 +305,13 @@ generator adds stream output to a third of the scenes (`dx-xfb`: interleaved or 
 cull and point size among the outputs, ranges cut short, draws from the start, appended or without stream output,
 rasterizer discard) and samples and primitive queries over another third; buffers are compared byte for byte with the
 bytes around them, primitive counts exactly, samples within the pixels the driver's GS moves. Then random blits and
-copies the same way; and random vertex programs through emitter, decoder and interpreter. A draw the driver leaves out
+copies the same way, half of them through the GL 3.0 and 3.1 formats (`dx-formats`: from and to the norm, snorm,
+float and packed float ones, between integer formats of one kind; one unit in the last place of the target apart,
+filtered ones 1/255), and a draw to an integer target with blending asked for; and random vertex programs through emitter, decoder and interpreter. A draw the driver leaves out
 (no whole primitive) must leave the reference unchanged. Draws with smooth lines write no depth: their lines overlap by
 a pixel's fringe at shared vertices and crossings, at depths that differ in the last bits in either pipeline.
 `test/run_sm4.sh` tests the decoder alone (1252 checks, 16000 fuzzed streams, a GS run on the interpreter).
-`run_svga.sh 3000 5` (67793 checks): 750 scenes, 1876 draws (1037 through the driver's GS, 55 in two face passes, 244
+`run_svga.sh 3000 5` (69050 checks): 750 scenes, 1876 draws (1037 through the driver's GS, 55 in two face passes, 244
 stippled strips and loops), 749 exact, 4 of 3.3 M pixels apart; 263 scenes with stream output (482 draws, 86 appended,
 97 discarded, 193 filling a buffer), 251 with queries (1303 device intervals), all samples alike; 187 scenes with the line
 devcaps, 448 draws (121 through the GS, 14 in two face passes, 57 stippled strips), all 0.8 M pixels the same; 187
@@ -376,10 +383,9 @@ Next:
    Vulkan reports `depthBounds` VK_FALSE (vk_device.cc), libGL has no EXT_depth_bounds_test, gpu-srv refuses
    `kPipeDsDepthBounds` (pipe_srv.cc), and `pipe_draw_supported` declines the flag.
 2. GL 3.x: libGL on the SM4.1 caps (`SVGA_CAPS_OUT=file svga_test`, then `gl_glsl_test caps file`, run by
-   tests/host/run_tests.sh as `svga_caps`) give GL 2.1 with GLSL 1.30, EXT_transform_feedback, NV_conditional_render,
-   ARB_occlusion_query2 and ARB_timer_query. 3.0 waits for `kPipeFeatFmtWide` (EXT_texture_integer,
-   EXT_packed_float, EXT_texture_shared_exponent, EXT_gpu_shader4), 3.1 for buffer textures and snorm formats, 3.2 for
-   user geometry shaders and seamless cube maps. Multisampled round points and stippled lines
+   tests/host/run_tests.sh as `svga_caps`) give GL 3.0 with EXT_transform_feedback, NV_conditional_render,
+   ARB_occlusion_query2, ARB_timer_query, EXT_texture_integer, EXT_packed_float, EXT_texture_shared_exponent and
+   EXT_gpu_shader4. 3.1 waits for buffer textures, 3.2 for user geometry shaders and seamless cube maps. Multisampled round points and stippled lines
    (coverage per sample in the FS through `SV_Coverage`).
 3. The shared `fixed_driver.h` rig does not apply: the driver has no fixed-function hooks, libGL's generated shaders
    take that path.
