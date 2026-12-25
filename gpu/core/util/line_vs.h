@@ -73,7 +73,8 @@ bool line_vs(const gpu::shader::Module& vs, const LineVs& o, gpu::shader::Module
 // Geometry module of gs for stippled line strips drawn with line_fs(count) by a rasterizer whose counter does not
 // restart per strip: each segment of an output strip is a strip of its own, both ends with the flat kLineSegVarying
 // of the clipped segment (as line_vs) and kLineCountVarying, the major axis pixels of the strip's segments before it
-// (geom_rules line_span). Its max_vertices are 2 (max_vertices - 1). Constants of line_vs_params() at binding.
+// (geom_rules line_span). Its max_vertices are 2 (max_vertices - 1); vertices past max_vertices, undefined in
+// GL, are dropped. Constants of line_vs_params() at binding.
 // False for other output primitives than line strips, output reads, relative output addressing, too many outputs or
 // vertices.
 struct LineGs {
