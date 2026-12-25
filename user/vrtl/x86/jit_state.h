@@ -20,7 +20,7 @@ struct Region;
 enum class FlagOp : uint8_t { kNone, kAdd, kSub, kLogic, kInc, kDec, kShl, kShr, kSar, kShld, kShrd, kProduct };
 
 struct JitState {
-    static constexpr uint32_t kPageShift = 12, kLines = 2048, kLines64 = 1024, kNoPage = 0xFFFFFFFFu, kDispatchShift = 15, kDispatchSize = 1u << kDispatchShift;
+    static constexpr uint32_t kPageShift = 12, kLines = 2048, kLines64 = 4096, kNoPage = 0xFFFFFFFFu, kDispatchShift = 15, kDispatchSize = 1u << kDispatchShift;
     static constexpr uint64_t kNoPage64 = ~uint64_t{0};
     static constexpr uint32_t line_index(uint32_t tag) { return (tag >> kPageShift) & (kLines - 1u); }
     static constexpr uint32_t line64_index(uint64_t tag) { return static_cast<uint32_t>((tag >> kPageShift) & (kLines64 - 1u)); }
@@ -78,14 +78,13 @@ struct JitState {
         Line tlb[2][kLines]{};
         Line64 tlb64[2][kLines64];
     };
-    static_assert(sizeof(tlb) == sizeof(tlb64));
 
     void settle(); // brings g.rflags up to date
     void select_tlb(bool user) {
         lines = tlb[user ? 1 : 0];
         lines64 = tlb64[user ? 1 : 0];
     }
-    void flush() { memset(tlb, 0xFF, sizeof(tlb)); }
+    void flush(bool mode64 = true) { memset(tlb64, 0xFF, mode64 ? sizeof(tlb64) : sizeof(tlb)); }
 };
 
 // Called by translated code

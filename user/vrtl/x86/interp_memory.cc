@@ -228,7 +228,7 @@ void Interpreter::flush_tlb() {
         _pages[0].assign(kPages, Page{});
         _pages[1].assign(kPages, Page{});
     }
-    _state.flush();
+    _state.flush((_g.efer & kEferLma) != 0 || _mode == 8);
     _tlb_map_gen = _machine.vm().map_generation();
 }
 

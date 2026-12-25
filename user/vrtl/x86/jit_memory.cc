@@ -198,11 +198,15 @@ Value Lowering::offset(const Insn& in) {
     return _b.zext(a, in.address);
 }
 
-static uint32_t max_u8(Value v) {
+static uint32_t max_u8(Value v, bool mode64) {
     if (!v) return 0xFFFFFFFFu;
-    if (v->op == ::Op::And && v->args[1]->op == ::Op::Const && static_cast<uint64_t>(v->args[1]->imm) <= 255u) return static_cast<uint32_t>(v->args[1]->imm);
+    if (v->op == ::Op::ZExt) return v->imm >= 32 ? max_u8(v->args[0], false) : (v->imm == 8 ? 255u : 0xFFFFFFFFu);
+    if (v->op == ::Op::And && v->args[1]->op == ::Op::Const) {
+        if (static_cast<uint64_t>(v->args[1]->imm) <= 255u) return static_cast<uint32_t>(v->args[1]->imm);
+        return max_u8(v->args[0], mode64);
+    }
     if (v->op == ::Op::Load && v->size == 1) return 255u;
-    if (v->op == ::Op::ShrL && v->args[1]->op == ::Op::Const && v->args[1]->imm >= 24) return 255u;
+    if (v->op == ::Op::ShrL && v->args[1]->op == ::Op::Const && v->args[1]->imm >= (mode64 ? 56 : 24)) return 255u;
     return 0xFFFFFFFFu;
 }
 
@@ -212,12 +216,12 @@ Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
     const Value iv = in.index != kNoReg ? gpr(in.index) : nullptr;
     const int64_t disp = in.disp;
     if (!write && _num_hoisted && in.base != kNoReg && (in.seg == kDs || in.seg == kSs)) {
-        const uint32_t idx_max = in.index == kNoReg ? 0u : max_u8(iv);
+        const uint32_t idx_max = in.index == kNoReg ? 0u : max_u8(iv, _mode64);
         if (idx_max <= 255u && in.scale <= 2) {
             const uint32_t need = (idx_max << in.scale) + bytes - 1u;
             for (uint32_t h = 0; h < _num_hoisted; ++h) {
                 const HoistedBase& hb = _hoisted[h];
-                if (hb.host && hb.base_reg == in.base && hb.disp == disp && need <= hb.span) {
+                if (hb.host && hb.base_reg == in.base && !(_env.dirty >> hb.base_reg & 1u) && hb.disp == disp && need <= hb.span) {
                     Block *const fast = _b.block(), *const slow = _b.block(), *const join = _b.block();
                     _b.br(is(::Op::Ne, hb.host, _b.word(0)), fast, slow, RirBuilder::kLikely);
                     _b.bb = fast;

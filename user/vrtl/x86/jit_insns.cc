@@ -532,8 +532,10 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         if (live_flags || (bytes != 4 && bytes != 8)) return false;
         const uint32_t bits = bytes * 8u;
         const Value v = get(place(in), bytes, in.rex);
-        const Value bit = op == 0xBC ? _b.op(::Op::Ctz, v, bits) : _b.op(::Op::Sub, _b.c(bits - 1u), _b.op(::Op::Clz, v, bits));
-        set_reg(in.reg, gpr_bytes(), _b.select(is(::Op::Ne, v, _b.c(0)), _b.zext(bit, bytes), gpr(in.reg)), true);
+        const Value bit = op == 0xBC ? _b.op(::Op::Ctz, v, bits)
+                                     : (in.rep == 0xF3 ? _b.op(::Op::Clz, v, bits) : _b.op(::Op::Sub, _b.c(bits - 1u), _b.op(::Op::Clz, v, bits)));
+        const Value zres = in.rep == 0xF3 ? _b.c(bits) : gpr(in.reg);
+        set_reg(in.reg, gpr_bytes(), _b.select(is(::Op::Ne, v, _b.c(0)), _b.zext(bit, bytes), zres), true);
         return true;
     }
     default: return (_shape.direct & 8u) && plain_sse(n);
@@ -546,8 +548,23 @@ bool Lowering::supports_sse(const Insn& in) const {
     if (f2) return op == 0x10 || op == 0x11 || op == 0x2A || op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5E;
     if (p66 && (op == 0x2E || op == 0x2F)) return true;
     if (p66 && (op == 0x57 || op == 0xEF) && in.mod == 3 && (in.reg & 15u) == (in.rm & 15u)) return true;
-    if (_mode64 && !f2 && ((!f3 && (op == 0x10 || op == 0x11 || op == 0x28 || op == 0x29)) || ((p66 || f3) && (op == 0x6F || op == 0x7F)))) return true;
-    return false;
+    if (!_mode64) return false;
+    if (!f2 && ((!f3 && (op == 0x10 || op == 0x11 || op == 0x28 || op == 0x29)) || ((p66 || f3) && (op == 0x6F || op == 0x7F)))) return true;
+    if (!p66) return false;
+    switch (op) {
+    case 0x60: case 0x61: case 0x62: case 0x68: case 0x69: case 0x6A: // PUNPCK*
+    case 0x6E: case 0x7E: // MOVD / MOVQ
+    case 0xDB: case 0xDF: case 0xEB: case 0xEF: // PAND / PANDN / POR / PXOR
+    case 0xFA: case 0xFE: // PSUBD / PADDD
+        return true;
+    case 0x76: return in.mod == 3 && (in.reg & 15u) == (in.rm & 15u); // PCMPEQD self
+    case 0x72: return in.mod == 3 && ((in.reg & 7u) == 2 || (in.reg & 7u) == 4 || (in.reg & 7u) == 6); // PSRLD/PSRAD/PSLLD imm8
+    case 0x73: {
+        const uint32_t sub = in.reg & 7u, cnt = static_cast<uint32_t>(in.imm) & 0xFFu;
+        return in.mod == 3 && (sub == 3 || sub == 7) && (cnt == 4 || cnt == 8); // PSRLDQ / PSLLDQ 4 or 8
+    }
+    default: return false;
+    }
 }
 
 bool Lowering::plain_sse(const JitInsn& n) {
@@ -608,9 +625,88 @@ bool Lowering::plain_sse(const JitInsn& n) {
         set_flags({});
         return true;
     }
-    if (op == 0x57 || op == 0xEF) { // XORPD / PXOR self-zero
+    if ((op == 0x57 || op == 0xEF) && !mem && r == rm) { // XORPD / PXOR self-zero
         zero_q(xmm_off(r));
         zero_q(xmm_off(r) + 8u);
+        return true;
+    }
+    if (op == 0x76) { // PCMPEQD self -> all 1s
+        keep(8, xmm_off(r), _b.c64(~0ull));
+        keep(8, xmm_off(r) + 8u, _b.c64(~0ull));
+        return true;
+    }
+    if (op == 0x6E || op == 0x7E) { // MOVD / MOVQ
+        const uint32_t bytes = in.size == 8 ? 8u : 4u;
+        if (op == 0x6E) {
+            const Value v = get(place(in), bytes, in.rex);
+            keep(8, xmm_off(r), bytes == 8 ? v : _b.zext(v, 4));
+            keep(8, xmm_off(r) + 8u, _b.c64(0));
+        } else {
+            put(place(in), bytes, kept(bytes, xmm_off(r)), in.rex);
+        }
+        return true;
+    }
+    if (op == 0xDB || op == 0xDF || op == 0xEB || op == 0xEF) { // PAND / PANDN / POR / PXOR
+        const Value src = mem ? access(in.seg, offset(in), 16, false, retry()) : xmm_ptr(rm);
+        const Value slo = _b.load(8, src), shi = _b.load(8, _b.at(src, 8));
+        const Value alo = kept(8, xmm_off(r)), ahi = kept(8, xmm_off(r) + 8u);
+        auto comb = [&](Value a, Value b) {
+            if (op == 0xDF) return _b.op(::Op::And, _b.op(::Op::Not, a), b);
+            return _b.op(op == 0xDB ? ::Op::And : op == 0xEB ? ::Op::Or : ::Op::Xor, a, b);
+        };
+        keep(8, xmm_off(r), comb(alo, slo));
+        keep(8, xmm_off(r) + 8u, comb(ahi, shi));
+        return true;
+    }
+    if (op == 0xFA || op == 0xFE) { // PSUBD / PADDD
+        const Value src = mem ? access(in.seg, offset(in), 16, false, retry()) : xmm_ptr(rm);
+        const Value dst = xmm_ptr(r);
+        const ::Op ao = op == 0xFE ? ::Op::Add : ::Op::Sub;
+        for (uint32_t i = 0; i < 4; ++i)
+            _b.store(4, _b.at(dst, i * 4u), _b.zext(_b.op(ao, _b.load(4, _b.at(dst, i * 4u)), _b.load(4, _b.at(src, i * 4u))), 4));
+        return true;
+    }
+    if (op == 0x60 || op == 0x68 || op == 0x61 || op == 0x69 || op == 0x62 || op == 0x6A) { // PUNPCK*
+        const uint32_t half = (op & 8u) ? 8u : 0u;
+        const uint32_t esz = (op & 3u) == 0 ? 1u : (op & 3u) == 1 ? 2u : 4u;
+        const uint32_t cnt = 8u / esz;
+        const Value src = mem ? access(in.seg, offset(in), 16, false, retry()) : xmm_ptr(rm);
+        const Value dst = xmm_ptr(r);
+        Value av[8], bv[8];
+        for (uint32_t i = 0; i < cnt; ++i)
+            av[i] = _b.load(esz, _b.at(dst, half + i * esz)), bv[i] = _b.load(esz, _b.at(src, half + i * esz));
+        for (uint32_t i = 0; i < cnt; ++i)
+            _b.store(esz, _b.at(dst, i * 2u * esz), av[i]), _b.store(esz, _b.at(dst, (i * 2u + 1u) * esz), bv[i]);
+        return true;
+    }
+    if (op == 0x72) { // PSRLD / PSRAD / PSLLD imm8
+        const uint32_t sub = in.reg & 7u, cnt = static_cast<uint32_t>(in.imm) & 0xFFu;
+        const Value dst = xmm_ptr(rm);
+        for (uint32_t i = 0; i < 4; ++i) {
+            const Value v = _b.load(4, _b.at(dst, i * 4u));
+            Value res = nullptr;
+            if (sub == 2) res = cnt >= 32 ? _b.c(0) : _b.op(::Op::ShrL, v, _b.c(cnt));
+            else if (sub == 4) res = _b.zext(_b.op(::Op::ShrA, _b.sext(v, 4), _b.c(cnt >= 32 ? 31u : cnt)), 4);
+            else res = cnt >= 32 ? _b.c(0) : _b.zext(_b.op(::Op::Shl, v, _b.c(cnt)), 4);
+            _b.store(4, _b.at(dst, i * 4u), res);
+        }
+        return true;
+    }
+    if (op == 0x73) { // PSRLDQ / PSLLDQ 4 or 8
+        const uint32_t sub = in.reg & 7u, cnt = static_cast<uint32_t>(in.imm) & 0xFFu;
+        const size_t off = xmm_off(rm);
+        if (cnt == 8) {
+            if (sub == 3) keep(8, off, kept(8, off + 8u)), keep(8, off + 8u, _b.c64(0));
+            else keep(8, off + 8u, kept(8, off)), keep(8, off, _b.c64(0));
+        } else {
+            if (sub == 3) {
+                const Value v1 = kept(4, off + 4u), v2 = kept(4, off + 8u), v3 = kept(4, off + 12u);
+                keep(4, off, v1), keep(4, off + 4u, v2), keep(4, off + 8u, v3), keep(4, off + 12u, _b.c(0));
+            } else {
+                const Value v0 = kept(4, off), v1 = kept(4, off + 4u), v2 = kept(4, off + 8u);
+                keep(4, off + 12u, v2), keep(4, off + 8u, v1), keep(4, off + 4u, v0), keep(4, off, _b.c(0));
+            }
+        }
         return true;
     }
     // 16-byte MOVUPS / MOVAPS / MOVDQA / MOVDQU (64-bit mode)
