@@ -23,14 +23,14 @@ struct Model {
     std::map<uint32_t, uint32_t> cfg, chip;     // of the RP1: configuration space, peripherals by offset
     std::vector<uint32_t> table = std::vector<uint32_t>(64 * 4, 0xDEADBEEF);
     std::vector<std::string> errors;
-    uint64_t rc = kPcieRp1, now = 0, perst_at = 0;
-    uint32_t reset_bit = 44 % 32;
+    uint64_t rc, now = 0, perst_at = 0;
+    uint32_t reset_bit;
     bool in_reset = true, calibrated = false, present = true, firmware = true, pll_dead = false;
     std::map<uint32_t, uint32_t> phy;
     uint32_t phy_reg = 0;
     std::vector<uint32_t> level_raised;
 
-    Model() {
+    explicit Model(bool external = false) : rc(external ? kPcieExternal : kPcieRp1), reset_bit(external ? 43 % 32 : 44 % 32) {
         cfg[0] = 0x00011DE4, cfg[4] = 0x00100000, cfg[0x34] = 0x40, cfg[0x40] = 0xB001, cfg[0xB0] = 0x003C0011, cfg[0xB4] = 0, cfg[0xB8] = 0x2000;
         soc[rc + 0x4304] = 1u << 27, soc[rc + 0x4DC] = 0x00000013, soc[rc + 0x188] = 0xC, soc[rc + 0x184C] = 0xFF;
         chip[0x20000] = 1u << 31 | 2u, chip[0x20008] = 20, chip[0x20014] = 1u << 31 | 1u << 16 | 0x1300, chip[0x18064] = 0x40, chip[0x18134] = 0x20;
@@ -158,7 +158,7 @@ struct Rig {
     Model m;
     Pcie<Io> rc;
     Rp1<Io> rp1;
-    Rig() { g_model = &m; }
+    explicit Rig(bool external = false) : m(external) { g_model = &m; }
     bool start() { return start_rp1(rc, rp1); }
     ~Rig() {
         for (const std::string& e : m.errors) std::printf("model: %s\n", e.c_str());
@@ -188,6 +188,31 @@ void test_interrupts() {
         CHECK((r.m.chip[0x108008 + n * 4] & 8u) == (n % 2 ? 8u : 0u));
     }
     CHECK(r.m.level_raised.size() == 30 && r.m.level_raised[3] == 7); // level: a second message if still active
+}
+
+void test_external() {
+    {
+        Rig r(true);
+        CHECK(rescal(Io{}) && start_external(r.rc) && r.rc.link_up);
+        CHECK(r.rc.cfg_read32(1, 0, 0, 0) == 0x00011DE4u && (r.m.reg(0x4DC) & 0x1F0u) == 0x10u);
+        r.rc.cfg_write32(1, 0, 0, 4, 6);
+        // RAM as the CPU has it, the window where the BARs go, message n of the second converter
+        CHECK(r.m.inbound(0x1234) == 0x1234 && r.m.inbound(0x3FFFFFFFFu) == 0x3FFFFFFFFu && r.m.inbound(kMsiTarget) == kMip1);
+        CHECK(r.m.outbound(0x1BF8000000u) == 0xF8000000u && r.m.outbound(0x1BFBFFFFFFu) == 0xFBFFFFFFu && r.m.outbound(0x1BFC000000u) == kNowhere);
+        CHECK((r.m.reg(0x20) & 0xFFF0FFF0u) == 0xFBF0F800u && r.m.soc[kMip1 + 0x20] == ~0u && !r.m.soc[kMip1 + 0x40]);
+        ExternalMsi msi;
+        uint32_t spi = 0, message = 0, seen = 0;
+        while (msi.alloc(spi, message)) {
+            CHECK(ExternalMsi::owns(spi) && message == spi - 239 && spi != 249 && spi != 250); // these two are of the V3D
+            seen |= 1u << (spi - 247);
+        }
+        CHECK(seen == 0xF2u);
+        msi.release(252);
+        CHECK(msi.alloc(spi, message) && spi == 252 && !msi.alloc(spi, message));
+    }
+    Rig r(true);
+    r.m.present = false;
+    CHECK(rescal(Io{}) && !start_external(r.rc) && r.rc.cfg_read32(0, 0, 0, 0) == ~0u);
 }
 
 void test_clocks() {
@@ -263,6 +288,7 @@ void test_failures() {
 int main() {
     test_start();
     test_interrupts();
+    test_external();
     test_clocks();
     test_pins();
     test_soc_pins();

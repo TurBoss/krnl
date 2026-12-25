@@ -285,6 +285,37 @@ void wireless_pins(const Io& io, bool d0) {
 template <class Io>
 void force_card(const Io& io, uint64_t cfg) { io.wr(cfg, (io.rd(cfg) & ~(1u << 30)) | 1u << 31); }
 
+// What the connector for PCI Express has: its memory from kExternalCpu on, and RAM at the addresses of the CPU as PCI
+// drivers know no offset. RAM at the window is out of their reach.
+constexpr uint64_t kExternalCpu = 0x1B00000000u;
+constexpr uint32_t kExternalBus = 0xF8000000u, kExternalSize = 0x4000000u;
+
+template <class Io>
+bool start_external(Pcie<Io>& rc) {
+    if (!rc.reset(kPcieExternal, 43, 1, 2)) return false;
+    rc.inbound(1, 0, 0, kInboundSize);
+    rc.inbound(2, kMsiTarget, kMip1, 4096);
+    rc.outbound(0, kExternalCpu + kExternalBus, kExternalBus, kExternalSize);
+    mip_init(rc.io, kMip1);
+    return rc.start_link(kExternalBus, kExternalSize);
+}
+
+// Message 8 + n of the second converter is shared interrupt 247 + n, for n < 8. Three of these have other sources, too.
+struct ExternalMsi {
+    static constexpr uint32_t kFirstSpi = 247, kFirstMessage = 8;
+    uint32_t free = 0xF2;
+
+    bool alloc(uint32_t& spi, uint32_t& message) {
+        if (!free) return false;
+        const uint32_t n = static_cast<uint32_t>(__builtin_ctz(free));
+        free &= free - 1u;
+        spi = kFirstSpi + n, message = kFirstMessage + n;
+        return true;
+    }
+    void release(uint32_t spi) { free |= 1u << (spi - kFirstSpi); }
+    static bool owns(uint32_t spi) { return spi - kFirstSpi < 8u && (0xF2u >> (spi - kFirstSpi) & 1u); }
+};
+
 template <class Io>
 bool start_rp1(Pcie<Io>& rc, Rp1<Io>& rp1) {
     if (!rc.reset(kPcieRp1, 44, 4, 2)) return false;

@@ -58,6 +58,8 @@ struct Platform {
     hal::bcm::Rng rng{};
     bcm2712::Pcie<HalIo> rp1_link{};
     bcm2712::Rp1<HalIo> rp1{};
+    bcm2712::Pcie<HalIo> external{};
+    bcm2712::ExternalMsi external_msi{};
     uint64_t rp1_levels = 0; // interrupts of the RP1 that are no pulses
     static constexpr uint32_t kRp1Irq = 32u + bcm2712::Rp1<HalIo>::kFirstSpi;
 
@@ -128,11 +130,25 @@ struct Platform {
         return !is(Soc::kBcm2712) && mbox->tag(direct, hal::bcm::kTagGetMaxClockRate, v, 2) ? v[1] / 1000u : 0u;
     }
 
-    // The RP1 has USB, Ethernet and the pins of the header of the Raspberry Pi 5. False: no answer from it
-    bool start_rp1(uintptr_t direct_base) {
+    // Both links. False: no answer from the RP1
+    bool start_pcie(const FdtView& fdt, uintptr_t direct_base) {
         const HalIo io{direct_base};
-        rp1_link.io = io;
-        if (!bcm2712::rescal(io) || !bcm2712::start_rp1(rp1_link, rp1) || !rp1.start_clocks()) {
+        rp1_link.io = external.io = io;
+        bool has[2]{};
+        fdt.walk([&](const Node& n) {
+            uint64_t base = 0, size = 0;
+            if (!n.is_okay() || !n.has_compatible("brcm,bcm2712-pcie") || !n.get_reg_phys(0, base, size)) return;
+            has[0] |= base == bcm2712::kPcieRp1, has[1] |= base == bcm2712::kPcieExternal;
+        });
+        if (!has[0] && !has[1]) return true;
+        const bool calibrated = bcm2712::rescal(io);
+        if (calibrated && has[1]) (void)bcm2712::start_external(external);
+        return !has[0] || (calibrated && start_rp1());
+    }
+
+    // The RP1 has USB, Ethernet and the pins of the header of the Raspberry Pi 5. False: no answer from it
+    bool start_rp1() {
+        if (!bcm2712::start_rp1(rp1_link, rp1) || !rp1.start_clocks()) {
             rp1.base = 0;
             return false;
         }
@@ -287,6 +303,14 @@ struct Platform {
         if (is(Soc::kBcm2712)) {
             uint32_t v[2]{};
             if (mbox->tag(direct, hal::bcm::kTagGetTemperature, v, 2) && v[1]) (void)add({.phys = g_board->mbox, .size = 0x40u, .irq = 0u, .kind = abi::kPlatformBcmThermal});
+            (void)add({.phys = g_board->mbox, .size = 0x40u, .irq = 0u, .kind = abi::kPlatformBcmVc4Disp});
+            if (fdt) discover_v3d(*fdt);
+            if (!rp1.base) return;
+            for (uint32_t pin = 2; pin < 4u; ++pin) rp1.function(pin, 3, 2); // I2C 1 on the header. Linux drivers/pinctrl/pinctrl-rp1.c:566
+            hal::PlatformDevice i2c{.phys = bcm2712::Rp1<HalIo>::kCpuWindow + 0x74000u, .size = 0x1000u, .irq = kRp1Irq + 8u,
+                                    .kind = abi::kPlatformJh7110I2c, .clock_khz = bcm2712::Rp1<HalIo>::kSysHz / 1000u};
+            hal::fdt::copy_compat_str(i2c.compat, "snps,designware-i2c");
+            (void)add(i2c);
             return;
         }
 
@@ -336,9 +360,12 @@ struct Platform {
     void discover_v3d(const FdtView& fdt) {
         Node n;
         uint32_t irq = 0;
-        if (!find(fdt, "brcm,2711-v3d", n) || !n.first_irq(irq)) return;
-        hal::PlatformDevice gpu{.phys = 0xFEC00000u, .size = 0x12000u, .irq = irq, .kind = abi::kPlatformBcmV3d};
-        hal::fdt::copy_compat_str(gpu.compat, "brcm,2711-v3d");
+        const bool pi5 = is(Soc::kBcm2712);
+        const char* const compat = pi5 ? "brcm,2712-v3d" : "brcm,2711-v3d";
+        if (!find(fdt, compat, n) || !n.first_irq(irq)) return;
+        if (pi5 && n.interrupts_len >= 24u) irq = 32u + abi::rd_be32(n.interrupts_data + 16); // the second one is that of the core
+        hal::PlatformDevice gpu{.phys = pi5 ? 0x1002000000u : 0xFEC00000u, .size = pi5 ? 0x31000u : 0x12000u, .irq = irq, .kind = abi::kPlatformBcmV3d};
+        hal::fdt::copy_compat_str(gpu.compat, compat);
         (void)add(gpu);
         (void)add({.phys = g_board->pm, .size = 0x1000u, .irq = 0u, .kind = abi::kPlatformBcmPm});
     }

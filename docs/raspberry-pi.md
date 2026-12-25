@@ -111,6 +111,12 @@ the UART of the 3-pin connector between the HDMI ports, 115200 baud, unless the 
   card to 1.8 V, and runs it at 3.3 V and up to 50 MHz.
 - USB: two DWC3 with xHCI in the RP1, polled. Ethernet: Cadence GEM with a BCM54213PE (`net/drivers/cadence-gem`), which
   computes checksums for TCP and UDP in both directions.
+- Connector for PCI Express: one device, such as an NVMe disk, no switches. The tree of the firmware has the port only with
+  `dtparam=pciex1` in `config.txt`. The memory of the device is at PCI address 0xF8000000, 64 MiB, for the CPU at 0x1BF8000000. RAM
+  at 0xF8000000 stays unused then, as the device could not reach it. It has message interrupts: 5 shared ones of the GIC.
+- I2C 1 on pins 3 and 5 of the header is a DesignWare controller in the RP1 (`i2c/busses/dw_i2c.cc`).
+- Display: the frame buffer of the firmware (`bcm-vc4`), 3D by `bcm-v3d` for the V3D 7.1.
+- Not supported: SPI, PWM and the UARTs of the RP1, sound over HDMI, camera and DSI.
 
 ## Sound, sensors, random numbers and USB Ethernet
 
