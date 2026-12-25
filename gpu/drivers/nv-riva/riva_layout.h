@@ -8,6 +8,7 @@
 
 #include "core/shader/fmath.h"
 #include "drivers/common/fixed_util.h"
+#include "drivers/nv-common/nv_swizzle.h"
 
 namespace fb::riva {
 
@@ -35,13 +36,8 @@ struct Layout {
     uint32_t face() const { return fixed::align_to(off[levels], 128); }
 };
 
-// Texel index of x, y in a swizzled image: the low bits of both interleaved, the rest of the longer side above
-inline uint32_t swizzle(uint32_t w, uint32_t h, uint32_t x, uint32_t y) {
-    const uint32_t k = fixed::log2_floor(gpu::fmath::min(w, h));
-    uint32_t m = 0;
-    for (uint32_t i = 0; i < k; ++i) m |= (x >> i & 1u) << (2 * i) | (y >> i & 1u) << (2 * i + 1);
-    return m | (x >> k) << (2 * k) | (y >> k) << (2 * k);
-}
+// Texel index of x, y in a swizzled image
+inline uint32_t swizzle(uint32_t w, uint32_t h, uint32_t x, uint32_t y) { return nv::swizzle_index(x, y, 0, w, h, 1); }
 
 // Where a surface is: linear rows, or a level of a swizzled texture
 struct Place {
