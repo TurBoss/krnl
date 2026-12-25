@@ -840,6 +840,9 @@ void test_programs(CardKind kind, uint32_t rounds) {
         rs->vs = static_cast<P::Shader*>(sw[0]), rs->fs = static_cast<P::Shader*>(sw[1]);
         rs->vb[0] = {{reinterpret_cast<uintptr_t>(data.data()), data.size() * 4}, kF * 4, 0};
         if (d.indexed) rs->ib.mem = {reinterpret_cast<uintptr_t>(ix.data()), ix.size() * 2};
+        // lines of the GA and the CPU's quads: corners with their end's values, inputs by the major axis (UNVERIFIED for
+        // the GA, emu.h ga_line)
+        rs->rs.line_major = 1;
         for (uint32_t u = 0; u < P::kMaxUnits; ++u) {
             P::TexBinding& t = rs->tex[1][u];
             if (t.tex.mem.size) t.tex.driver_layout = false, t.tex.mem.vram = soft::texels_at(t.tex.mem.vram) + base;
