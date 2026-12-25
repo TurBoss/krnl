@@ -763,6 +763,30 @@ Vtx vertex(const Hw& h, const tnl::Batch& b, uint32_t i, bool spec = false) {
     return o;
 }
 
+// The end of the triangles from `first` on whose pixel boxes do not overlap: their pass pairs need no order between them
+uint32_t sum_group(CrimeDev* d, const Hw& h, const tnl::Batch& b, uint32_t first) {
+    constexpr uint32_t kMax = 64; // bounds the box comparisons
+    gpu::Vec<int32_t>& box = d->sum_boxes;
+    if (!box.resize(kMax * 4)) return first + 3;
+    uint32_t n = 0, i = first;
+    for (; i + 3 <= b.verts && n < kMax; i += 3, ++n) {
+        int32_t x0 = 0x7fffffff, y0 = x0, x1 = -x0, y1 = x1;
+        for (uint32_t k = 0; k < 3; ++k) {
+            const Vtx v = vertex(h, b, i + k);
+            x0 = v.fx < x0 ? v.fx : x0, y0 = v.fy < y0 ? v.fy : y0, x1 = v.fx > x1 ? v.fx : x1, y1 = v.fy > y1 ? v.fy : y1;
+        }
+        // the RE samples integer points of the snapped coordinates
+        x0 = (x0 + 63) >> 6, y0 = (y0 + 63) >> 6, x1 >>= 6, y1 >>= 6;
+        for (uint32_t j = 0; j < n; ++j) {
+            const int32_t* o = &box[j * 4];
+            if (x0 <= o[2] && o[0] <= x1 && y0 <= o[3] && o[1] <= y1) return i;
+        }
+        int32_t* o = &box[n * 4];
+        o[0] = x0, o[1] = y0, o[2] = x1, o[3] = y1;
+    }
+    return i;
+}
+
 // The sum of the colours at the vertices interpolates as the sum per pixel does while no vertex saturates
 bool sum_saturates(const tnl::Batch& b) {
     for (uint32_t i = 0; i < b.verts; ++i) {
@@ -855,14 +879,23 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
                       static_cast<uint32_t>(blend_factor(PipeBlendFactor::kOne, false));
     }
     bool ok = emit_state(d, h);
-    for (uint32_t i = 0; ok && i + 3 <= b.verts; i += 3) {
+    for (uint32_t i = 0; ok && i + 3 <= b.verts;) {
+        uint32_t end = i + 3;
         if (h.sum_pass) {
-            const Vtx s0 = vertex(h, b, i, true), s1 = vertex(h, b, i + 1, true), s2 = vertex(h, b, i + 2, true);
-            ok = sum_pass_state(d, hs) && triangle(d, hs, s0, s1, s2) && sum_pass_state(d, h);
-            ++d->sum_passes;
+            end = sum_group(d, h, b, i);
+            ok = sum_pass_state(d, hs);
+            for (uint32_t k = i; ok && k < end; k += 3) {
+                const Vtx s0 = vertex(h, b, k, true), s1 = vertex(h, b, k + 1, true), s2 = vertex(h, b, k + 2, true);
+                ok = triangle(d, hs, s0, s1, s2);
+            }
+            ok = ok && sum_pass_state(d, h);
+            d->sum_passes += (end - i) / 3, ++d->sum_groups;
         }
-        const Vtx v0 = vertex(h, b, i), v1 = vertex(h, b, i + 1), v2 = vertex(h, b, i + 2);
-        ok = ok && triangle(d, h, v0, v1, v2);
+        for (uint32_t k = i; ok && k < end; k += 3) {
+            const Vtx v0 = vertex(h, b, k), v1 = vertex(h, b, k + 1), v2 = vertex(h, b, k + 2);
+            ok = triangle(d, h, v0, v1, v2);
+        }
+        i = end;
     }
     ++d->seq, ++d->draws;
     if (h.stencil_stipple) { // the GL stencil back, also after a failed draw

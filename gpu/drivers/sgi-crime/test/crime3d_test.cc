@@ -226,8 +226,10 @@ void test_stencil_stipple() {
 void test_sum_pass() {
     open_card();
     const P::Texture t = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
-    for (int kind = 0; kind < 3; ++kind) {
-        g_where = kind == 0 ? "sum pass, overlapping textured" : kind == 1 ? "sum pass, saturating with depth and stencil" : "sum pass, stencil test";
+    for (int kind = 0; kind < 4; ++kind) {
+        static const char* const kWhere[] = {"sum pass, overlapping textured", "sum pass, saturating with depth and stencil", "sum pass, stencil test",
+                                             "sum pass, apart"};
+        g_where = kWhere[kind];
         auto f = std::make_unique<P::Fixed>();
         std::unique_ptr<P::State> st(new_state(*f));
         st->ncolor = 1, st->color[0] = window(PipeFmt::kR8G8B8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
@@ -259,20 +261,36 @@ void test_sum_pass() {
             st->ds.stencil = true;
             for (P::Stencil* sp : {&st->ds.front, &st->ds.back}) sp->func = PipeCompare::kEqual, sp->ref = 1, sp->mask = 0xff;
         }
-        // two overlapping quads, the second behind the first; 4 pixels a texel, no pixel centre on a texel edge
+        // two overlapping quads, the second behind the first; 4 pixels a texel, no pixel centre on a texel edge. Apart:
+        // eight triangles in one pass pair
         std::vector<float> d;
         const float tc[4][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}};
-        quad(d, tex ? 1 : 0, 16, 144, 128, 0.5f, 0xffc0a080u, tc);
-        quad(d, tex ? 1 : 0, 80, 208, 128, 0.6f, 0xc0c0c0c0u, tc);
+        uint32_t verts = 12;
+        if (kind == 3) {
+            verts = 24;
+            for (uint32_t k = 0; k < 8; ++k) {
+                std::vector<float> q;
+                quad(q, 1, 0, 32, 32, 0.5f, 0xffc0a080u + k * 0x081008u, tc);
+                for (uint32_t v = 0; v < 3; ++v) { // the first triangle of the quad, moved to its own place
+                    q[size_t{v} * 10] += static_cast<float>(k % 4 * 72 + 8), q[size_t{v} * 10 + 1] += static_cast<float>(k / 4 * 80 + 8);
+                    d.insert(d.end(), q.begin() + v * 10, q.begin() + v * 10 + 10);
+                }
+            }
+        } else {
+            quad(d, tex ? 1 : 0, 16, 144, 128, 0.5f, 0xffc0a080u, tc);
+            quad(d, tex ? 1 : 0, 80, 208, 128, 0.6f, 0xc0c0c0c0u, tc);
+        }
         fb::tnl::Batch b;
-        b.stride = tex ? 10 : 6, b.data = d.data(), b.verts = 12, b.units = tex ? 1 : 0, b.fill = true;
-        for (uint32_t i = 0; i < 12; ++i) {
+        b.stride = tex ? 10 : 6, b.data = d.data(), b.verts = verts, b.units = tex ? 1 : 0, b.fill = true;
+        for (uint32_t i = 0; i < verts; ++i) {
             fb::tnl::Vertex* v = reinterpret_cast<fb::tnl::Vertex*>(&d[size_t{i} * b.stride]);
             v->spec = 0xff000000u | (i < 6 ? 0x00406080u : 0x00805020u) + (i % 3) * 0x00101010u;
         }
         g_notes.clear();
-        const uint64_t passes = g_crime.sum_passes;
-        check(dev()->draw_tris(dev(), *st, b) && g_notes.empty() && g_crime.sum_passes == passes + 4, "%s: drawn with the secondary colour pass", g_where.c_str());
+        const uint64_t passes = g_crime.sum_passes, groups = g_crime.sum_groups;
+        const bool drawn = dev()->draw_tris(dev(), *st, b);
+        check(drawn && g_notes.empty() && g_crime.sum_passes == passes + verts / 3 && g_crime.sum_groups == groups + (kind == 3 ? 1 : 4),
+              "%s: drawn with the secondary colour pass, %lu pass pairs", g_where.c_str(), static_cast<unsigned long>(g_crime.sum_groups - groups));
         on_reference(*st, nullptr, &b);
         g_rig.finish();
         const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false), hz = pixels(st->zs, true), sz = pixels(st->zs, false);
@@ -301,7 +319,8 @@ int main(int argc, char** argv) {
     test_levels(), test_pictures(rounds);
     printf("hardware draws: %lu with a logic op, %lu with a colour mask, %lu stippled (%lu of flat triangles)\n", static_cast<unsigned long>(g_opened.logic),
            static_cast<unsigned long>(g_opened.mask), static_cast<unsigned long>(g_opened.stipple), static_cast<unsigned long>(g_opened.flat));
-    printf("secondary colour passes: %lu triangles\n", static_cast<unsigned long>(g_crime.sum_passes));
+    printf("secondary colour passes: %lu triangles in %lu pass pairs\n", static_cast<unsigned long>(g_crime.sum_passes),
+           static_cast<unsigned long>(g_crime.sum_groups));
     printf("stippled through the stencil: %lu draws, %lu pixels in their boxes\n", static_cast<unsigned long>(g_crime.stencil_stipples),
            static_cast<unsigned long>(g_crime.stencil_stipple_px));
     printf("CPU views of tiled targets: %lu in place, %lu refused\n", static_cast<unsigned long>(g_tile_views), static_cast<unsigned long>(g_tile_refused));

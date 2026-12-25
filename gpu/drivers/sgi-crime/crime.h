@@ -81,7 +81,8 @@ struct CrimeDev {
     gpu::Vec<uint8_t> stencil_saved; // the stencil bytes under a draw stippled through the stencil
     uint64_t tris = 0, draws = 0;
     uint64_t stencil_stipples = 0, stencil_stipple_px = 0; // such draws, the pixels of their boxes
-    uint64_t sum_passes = 0; // triangles drawn with a secondary colour pass
+    uint64_t sum_passes = 0, sum_groups = 0; // triangles drawn with a secondary colour pass, groups of their pass pairs
+    gpu::Vec<int32_t> sum_boxes;              // pixel boxes of a group, x0 y0 x1 y1 each
 };
 
 constexpr uint32_t kTiling = 1; // ColorSurf::tiling of buffers in CRIME tiles
