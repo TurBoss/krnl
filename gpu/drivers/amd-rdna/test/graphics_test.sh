@@ -16,7 +16,14 @@ import subprocess
 import sys
 
 def encoding(text):
-    return "".join(re.findall(r"0x([0-9a-f]{2})", "".join(re.findall(r"encoding: \[([^]]*)\]", text))))
+    out = []
+    for line in text.splitlines():
+        enc = re.findall(r"0x([0-9a-f]{2})", "".join(re.findall(r"encoding: \[([^]]*)\]", line)))
+        # V_MBCNT_LO has no SRC2: newer LLVM fills it with inline zero, the driver leaves it clear
+        if "v_mbcnt_lo_u32_b32" in line and len(enc) == 8 and (int(enc[6], 16) | int(enc[7], 16) << 8) >> 2 & 0x1ff == 0x80:
+            enc[7] = "%02x" % (int(enc[7], 16) & ~0x02)
+        out += enc
+    return "".join(out)
 
 mc = os.getenv("LLVM_MC") or shutil.which("llvm-mc") or "llvm-mc-19"
 data = iter(subprocess.check_output([sys.argv[1]], text=True).splitlines())
