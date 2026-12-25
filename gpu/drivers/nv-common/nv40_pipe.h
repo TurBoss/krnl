@@ -77,8 +77,9 @@ inline bool tex_format(PipeFmt f, bool curie, TexFmt& t) {
     case PipeFmt::kR8Unorm: return set(kTexL8, 1, 1, 0, kComp0, kComp0, kComp1);
     case PipeFmt::kR8G8Unorm: return set(kTexA8L8, 2, 2, 0, 3, kComp0, kComp1);
     // NV4x filters half floats, not 32-bit floats (nv30_texture.c "can't filter 32-bit float formats")
-    case PipeFmt::kR16G16B16A16Float: return curie && set(kTexRgba16F, 8, 2, 0, 1, 2, 3);
-    case PipeFmt::kR32G32B32A32Float: return curie && set(kTexRgba32F, 16, 4, 0, 1, 2, 3, false);
+    // r, g, b, a in memory are components 2, 1, 0, 3 as in A8R8G8B8 (nv30_format.c:257,259)
+    case PipeFmt::kR16G16B16A16Float: return curie && set(kTexRgba16F, 8, 2, 2, 1, 0, 3);
+    case PipeFmt::kR32G32B32A32Float: return curie && set(kTexRgba32F, 16, 4, 2, 1, 0, 3, false);
     default: return false;
     }
 }
@@ -228,7 +229,7 @@ inline bool same_key(const fp::Key& a, const fp::Key& b) {
     for (int i = 0; i < 4; ++i)
         if (a.remap[i] != b.remap[i]) return false;
     for (int i = 0; i < 16; ++i)
-        if (!(a.zread[i] == b.zread[i])) return false;
+        if (!(a.zread[i] == b.zread[i]) || !(a.tswz[i] == b.tswz[i])) return false;
     return true;
 }
 
@@ -385,6 +386,26 @@ inline bool nv30_scaled(bool curie, const P::TexBinding& b, bool zswz) {
            !b.samp.unnormalized;
 }
 
+// RSX: 16-bit and float formats remap only with identity inputs, the components 2, 1, 0, 3 (STATE_INVALID otherwise,
+// ps3 Mesa 39a822a2a93); constant outputs are fine
+constexpr uint8_t kIdentityComp[4] = {2, 1, 0, 3};
+inline bool identity_remap_code(uint32_t code) {
+    return code == kTexA16 || code == kTexA16L16 || code == kTexRgba16F || code == kTexRgba32F;
+}
+// The view swizzle of a colour texture the program applies (true) where the unit's identity remap cannot
+template <typename D> bool fp_remap(const D* d, const P::TexBinding& b, fp::TexSwz& ts) {
+    TexFmt f;
+    if (!trait_identity_remap(d) || b.tex.driver_zs || !tex_format(b.tex.fmt, curie(d), f) || !identity_remap_code(f.code)) return false;
+    bool need = false;
+    for (int c = 0; c < 4; ++c) {
+        const uint8_t sel = b.tex.swizzle[c];
+        const uint8_t fc = sel < 4 ? f.comp[sel] : sel == abi::kPipeSwz0 ? kComp0 : kComp1;
+        ts.s[c] = fc == kComp0 ? 4 : fc == kComp1 ? 5 : kIdentityComp[fc]; // the identity puts component k in result kIdentityComp[k]
+        need = need || (fc < 4 && fc != kIdentityComp[c]);
+    }
+    return need;
+}
+
 // A texture unit from its binding (nv30_texture.c, nv40_texture.c); zswz: a depth buffer in the swizzled layout
 template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool zswz, TexUnit& u, const char*& why) {
     const P::Texture& t = b.tex;
@@ -411,7 +432,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
             f.comp[0] = 0, f.comp[1] = f.comp[2] = kComp0, f.comp[3] = kComp1; // the result as (r, 0, 0, 1)
         } else if (z16 && curie(d) && trait_z16_reads_x16(d)) {
             f.code = kTexA16; // the identity remap: the R16 one faults on the RSX (ps3 Mesa nv30_texture.c)
-            f.comp[0] = 0, f.comp[1] = 1, f.comp[2] = 2, f.comp[3] = 3;
+            f.comp[0] = 2, f.comp[1] = 1, f.comp[2] = 0, f.comp[3] = 3;
         } else if (z16) {
             f.code = kTexA8L8, code_fmt = PipeFmt::kR8G8Unorm;
             f.comp[0] = f.comp[1] = f.comp[2] = 0, f.comp[3] = 3; // low byte in r, high in a
@@ -485,6 +506,11 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
         uint8_t fc = sel < 4 ? f.comp[sel] : sel == abi::kPipeSwz0 ? kComp0 : kComp1;
         if (shadow && fc < 4 && (cmp == 0 || cmp == 7)) fc = cmp ? kComp1 : kComp0;
         src[c] = fc == kComp0 ? kSwzZero : fc == kComp1 ? kSwzOne : kSwzTexel, comp[c] = fc < 4 ? fc : 0;
+    }
+    if (trait_identity_remap(d) && identity_remap_code(f.code)) {
+        fp::TexSwz ts;
+        const bool prog = fp_remap(d, b, ts);
+        for (int c = 0; c < 4; ++c) comp[c] = kIdentityComp[c], src[c] = prog ? static_cast<uint8_t>(kSwzTexel) : src[c];
     }
     u.swizzle = tex_swizzle(src, comp) | (c40 ? 0u : l.pitch << 16); // NV3x: TEX_SWIZZLE RECT_PITCH
     u.npot = w << 16 | h;
@@ -645,6 +671,11 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         z.linear = z.kind != fp::ZKind::kZ16X16 && tb.samp.mag == abi::PipeFilter::kLinear;
         z.texels = (!c40 && !(p.zs_swz >> u & 1)) || tb.tex.target == abi::PipeTexTarget::kRect;
         for (int k = 0; k < 4; ++k) z.swz[k] = tb.tex.swizzle[k];
+    }
+    for (size_t i = 0; i < st.fs_ir->samplers.size(); ++i) {
+        const uint32_t u = st.fs_ir->samplers[i].unit;
+        fp::TexSwz ts;
+        if (u < 16 && st.tex[1][u].bound() && fp_remap(d, st.tex[1][u], ts)) key.tswz[u] = ts;
     }
     const bool all = st.fs_ir->color0_all && st.ncolor > 1;
     if (all && trait_no_rt_broadcast(d)) key.targets = static_cast<uint8_t>(st.ncolor);

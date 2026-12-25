@@ -88,6 +88,7 @@ bool rt_r8_as_b8(const Dev* d) { return d->c->be; }
 bool no_rt_broadcast(const Dev* d) { return d->c->no_broadcast; }
 bool vp_psize_params(const Dev* d) { return d->c->be; } // the RSX
 bool z16_reads_x16(const Dev* d) { return d->c->be; }
+bool identity_remap(const Dev* d) { return d->c->be; }
 bool query_area(const Dev*, uint32_t& dma, uint32_t& off, uint32_t& bytes) { return dma = kDmaQuery, off = kQueryArea, bytes = kQueryBytes, true; }
 
 } // namespace rig
@@ -153,7 +154,7 @@ void open_dev(const DevCfg& c) {
     delete g_dev;
     delete g_m;
     nv40model::Config mc;
-    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be, mc.depth_alias_faults = c.be;
+    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be, mc.depth_alias_faults = c.be, mc.identity_remap = c.be;
     mc.obj_3d = 0x31337000, mc.dma_vram = 0xfeed0000, mc.dma_gart = 0xfeed0001, mc.dma_sem = 0x66626660;
     mc.dma_query = kDmaQuery, mc.query_base = kQueryArea, mc.query_bytes = kQueryBytes;
     mc.push_base = c.push_base, mc.push_in_gart = c.push_in_gart, mc.push_off = c.push_in_gart ? 0x8000 : kPushOff;
@@ -678,6 +679,7 @@ void case_textures() {
         {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k3D, 8, 8, 4, 1, false},
         {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::kCube, 8, 8, 6, 1, false},
         {PipeFmt::kR16G16B16A16Float, abi::PipeTexTarget::k2D, 8, 8, 1, 1, true},
+        {PipeFmt::kR32G32B32A32Float, abi::PipeTexTarget::k2D, 8, 4, 1, 1, true},
         {PipeFmt::kB8G8R8A8Srgb, abi::PipeTexTarget::k2D, 16, 8, 1, 4, false},
         {PipeFmt::kR8G8B8A8Srgb, abi::PipeTexTarget::k2D, 16, 16, 1, 1, false},
         {PipeFmt::kB8G8R8A8Srgb, abi::PipeTexTarget::kRect, 20, 12, 1, 1, true},
@@ -709,13 +711,18 @@ void case_textures() {
                             for (uint32_t k = 0; k < bpe; ++k) o[k] = uint8_t(rnd() >> 24);
                             if (c.fmt == PipeFmt::kR16G16B16A16Float)
                                 for (uint32_t k = 0; k < 4; ++k) o[2 * k + 1] = uint8_t(0x30 + (rnd() >> 29)); // finite, 0.125 .. 1
+                            if (c.fmt == PipeFmt::kR32G32B32A32Float)
+                                for (uint32_t k = 0; k < 4; ++k) {
+                                    const float v = float(rnd() >> 8) / 16777216.0f;
+                                    std::memcpy(o + 4 * k, &v, 4);
+                                }
                         });
         for (uint32_t round = 0; round < 3; ++round) {
             Scene sc(32, 32);
             sc.prog = &pr;
             sc.color(0, PipeFmt::kB8G8R8A8Unorm);
             P::Sampler s;
-            const bool fl = c.fmt != PipeFmt::kR16G16B16A16Float || round != 1;
+            const bool fl = (c.fmt != PipeFmt::kR16G16B16A16Float || round != 1) && c.fmt != PipeFmt::kR32G32B32A32Float; // no FP32 filtering
             s.min = round == 1 && fl ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
             s.mag = round == 2 && fl ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
             s.mip = c.levels > 1 && c.target != abi::PipeTexTarget::kRect ? (round == 2 ? abi::PipeMipFilter::kNearest : abi::PipeMipFilter::kNone)
@@ -726,6 +733,7 @@ void case_textures() {
             s.cube_faces = true;
             uint8_t swz[4] = {0, 1, 2, 3};
             if (round == 1) swz[0] = 2, swz[2] = 0, swz[3] = abi::kPipeSwz1;
+            if (round == 2) swz[2] = abi::kPipeSwz0, swz[3] = abi::kPipeSwz1; // constants only: the RSX's identity remap takes them
             sc.sampler("t", t, s, swz);
             if (cube) {
                 static const float kAx[3][9] = {{1, 0, 0, 0, 1, 0, 0, 0, 1}, {0, -1, 0, 1, 0, 0, 0, 0, -1}, {0, 0, 1, 0, 1, 0, -1, 0, 0}};

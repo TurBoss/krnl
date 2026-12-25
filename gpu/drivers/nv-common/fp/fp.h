@@ -55,6 +55,13 @@ struct ZRead {
     }
 };
 
+// The texel result swizzled in the program: 0-3 its components, 4 / 5 the constants 0 / 1 (RSX identity remap)
+struct TexSwz {
+    uint8_t s[4] = {0, 1, 2, 3};
+    bool identity() const { return s[0] == 0 && s[1] == 1 && s[2] == 2 && s[3] == 3; }
+    bool operator==(const TexSwz& o) const { return s[0] == o.s[0] && s[1] == o.s[1] && s[2] == o.s[2] && s[3] == o.s[3]; }
+};
+
 struct Key {
     uint8_t targets = 1;      // bound colour targets: gl_FragColor goes to each
     bool pcoord_flip = false; // point coordinate origin lower left: t = 1 - t of the hardware's upper left one
@@ -62,6 +69,7 @@ struct Key {
     bool fp32_out = false;    // NV4x FP32 targets: colours from R0, R2-R4 with FP_CONTROL 0x40 (H exports are FP16)
     uint16_t unnorm = 0;      // NV3x units of linear textures (rectangle codes): normalized s, t scaled by the size
     ZRead zread[16] = {};     // depth buffers read without comparison, per unit
+    TexSwz tswz[16] = {};     // view swizzles the texture unit cannot apply, per unit
 };
 
 // Uniform component patched into the program: words[word] takes component comp of vec4 index of buffer buf

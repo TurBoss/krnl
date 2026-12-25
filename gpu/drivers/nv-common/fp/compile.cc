@@ -611,8 +611,27 @@ bool Isel::tex(uint32_t i, uint32_t d) {
         break;
     default: return fail("texture operation the fragment processor does not have");
     }
-    x.sat = in.dst.sat;
+    const TexSwz& ts = key.tswz[in.unit];
+    if (ts.identity()) {
+        x.sat = in.dst.sat;
+        put(x);
+        return !why;
+    }
+    x.dst = reg();
     put(x);
+    uint8_t mt = 0, m0 = 0, m1 = 0, tsw[4] = {0, 0, 0, 0};
+    for (uint8_t k = 0; k < 4; ++k) {
+        if (ts.s[k] < 4) mt = static_cast<uint8_t>(mt | 1u << k), tsw[k] = ts.s[k];
+        else if (ts.s[k] == 4) m0 = static_cast<uint8_t>(m0 | 1u << k);
+        else m1 = static_cast<uint8_t>(m1 | 1u << k);
+    }
+    if (mt) {
+        Inst mv = op(isa::kMov, d, mt, regop(x.dst, ir::swz(tsw[0], tsw[1], tsw[2], tsw[3])));
+        mv.sat = in.dst.sat;
+        put(mv);
+    }
+    if (m0) put(op(isa::kMov, d, m0, immop(0.0f)));
+    if (m1) put(op(isa::kMov, d, m1, immop(1.0f)));
     return !why;
 }
 

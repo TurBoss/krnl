@@ -36,6 +36,7 @@ struct Config {
     bool vertex_fetch_be = false; // attributes and indices big-endian
     bool psize_params = false;    // the VP point size only with POINT_PARAMETERS_ENABLE (RSX)
     bool depth_alias_faults = false; // A8L8 / A16L16 textures on a depth buffer raise STATE_INVALID (RSX)
+    bool identity_remap = false;  // 16-bit and float textures remap with identity inputs only (RSX)
     bool round_down = false;      // unorm stores truncate, FP16 texels and registers round toward zero (UNVERIFIED which)
     uint32_t obj_3d = 0, dma_vram = 0, dma_gart = 0, dma_sem = 0;
     uint32_t dma_query = 0, query_base = 0, query_bytes = 0; // the query DMA object: video memory at query_base
@@ -1165,6 +1166,7 @@ private:
             for (int k = 0; k < 4; ++k) c[k] = fpsim::half_conv(c[k], cfg.round_down);
         return true;
     }
+    static constexpr int kArgb[4] = {2, 1, 0, 3};
     bool fetch_texel_raw(uint32_t code, const std::vector<uint8_t>& mem, uint64_t a, float c[4]) const {
         const bool be = cfg.gpu_be;
         auto u8 = [&](uint64_t o) { return o < mem.size() ? mem[o] : uint8_t(0); };
@@ -1196,13 +1198,14 @@ private:
             for (int k = 0; k < 4; ++k) c[k] = float(p >> (8 * k) & 255) / 255.0f;
             return true;
         }
+        // r, g, b, a in memory are components 2, 1, 0, 3 as in A8R8G8B8 (nv30_format.c:257,259 take r from 2)
         case n::kTexRgba16F:
-            for (int k = 0; k < 4; ++k) c[k] = half_to_float(u16(a + 2 * k));
+            for (int k = 0; k < 4; ++k) c[kArgb[k]] = half_to_float(u16(a + 2 * k));
             return true;
         case n::kTexRgba32F:
             for (int k = 0; k < 4; ++k) {
                 const uint32_t b = rd32(mem, a + 4 * k, be);
-                std::memcpy(&c[k], &b, 4);
+                std::memcpy(&c[kArgb[k]], &b, 4);
             }
             return true;
         case n::kTexZ24: {
@@ -1211,8 +1214,8 @@ private:
             return true;
         }
         case n::kTexZ16: c[0] = c[1] = c[2] = c[3] = float(u16(a)) / 65535.0f; return true;
-        case n::kTexA16: // X16: the value in g (ps3 nv30_texture.c); b as nv30_fragtex.c places its border, r and a UNVERIFIED
-            c[0] = c[1] = float(u16(a)) / 65535.0f, c[2] = 0, c[3] = 1;
+        case n::kTexA16: // X16: the value in g and a (ps3 Mesa 39a822a2a93); b as nv30_fragtex.c places its border, r UNVERIFIED
+            c[0] = c[1] = c[3] = float(u16(a)) / 65535.0f, c[2] = 0;
             return true;
         default: return false;
         }
@@ -1284,6 +1287,10 @@ private:
         if (cfg.depth_alias_faults && (code == n::kTexA8L8 || code == n::kTexA16L16) && (fmt & 3) == 1 &&
             std::find(zeta_offs_.begin(), zeta_offs_.end(), off) != zeta_offs_.end())
             return void(fail("RSX: A8L8 / A16L16 texture on a depth buffer (STATE_INVALID)"));
+        // ps3 Mesa 39a822a2a93: other inputs than each channel's own (0xe4) raise STATE_INVALID, ZERO / ONE outputs are fine
+        if (cfg.identity_remap && (code == n::kTexA16 || code == n::kTexA16L16 || code == n::kTexRgba16F || code == n::kTexRgba32F) &&
+            (swz & 0xff) != 0xe4)
+            return void(fail("RSX: 16-bit / float texture remap inputs " + hex(swz & 0xff) + " (STATE_INVALID)"));
         if ((fmt & 3) == 0 || (fmt & 3) == 3) return void(fail("texture DMA select"));
         const std::vector<uint8_t>& mem = (fmt & 3) == 2 ? gart : vram;
         const uint32_t dims = fmt >> 4 & 15;

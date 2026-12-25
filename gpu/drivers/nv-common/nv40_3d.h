@@ -164,6 +164,10 @@ template <typename D> bool trait_z16_reads_x16(const D* d) {
     if constexpr (requires { z16_reads_x16(d); }) return z16_reads_x16(d);
     else return false;
 }
+template <typename D> bool trait_identity_remap(const D* d) {
+    if constexpr (requires { identity_remap(d); }) return identity_remap(d);
+    else return false;
+}
 template <typename D> bool trait_no_rt_broadcast(const D* d) {
     if constexpr (requires { no_rt_broadcast(d); }) return no_rt_broadcast(d);
     else return false;
