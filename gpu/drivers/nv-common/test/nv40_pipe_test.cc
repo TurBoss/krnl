@@ -833,6 +833,8 @@ void case_textures() {
         {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::kCube, 8, 8, 6, 1, false},
         {PipeFmt::kR16G16B16A16Float, abi::PipeTexTarget::k2D, 8, 8, 1, 1, true},
         {PipeFmt::kR32G32B32A32Float, abi::PipeTexTarget::k2D, 8, 4, 1, 1, true},
+        {PipeFmt::kR16G16Float, abi::PipeTexTarget::k2D, 16, 8, 1, 3, true},
+        {PipeFmt::kR32Float, abi::PipeTexTarget::k2D, 8, 16, 1, 1, true},
         {PipeFmt::kB8G8R8A8Srgb, abi::PipeTexTarget::k2D, 16, 8, 1, 4, false},
         {PipeFmt::kR8G8B8A8Srgb, abi::PipeTexTarget::k2D, 16, 16, 1, 1, false},
         {PipeFmt::kB8G8R8A8Srgb, abi::PipeTexTarget::kRect, 20, 12, 1, 1, true},
@@ -871,10 +873,10 @@ void case_textures() {
         Tex t = texture(c.fmt, c.target, c.w, c.h, c.target == abi::PipeTexTarget::kCube ? 6 : c.d, c.levels,
                         [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
                             for (uint32_t k = 0; k < bpe; ++k) o[k] = uint8_t(rnd() >> 24);
-                            if (c.fmt == PipeFmt::kR16G16B16A16Float)
-                                for (uint32_t k = 0; k < 4; ++k) o[2 * k + 1] = uint8_t(0x30 + (rnd() >> 29)); // finite, 0.125 .. 1
-                            if (c.fmt == PipeFmt::kR32G32B32A32Float)
-                                for (uint32_t k = 0; k < 4; ++k) {
+                            if (c.fmt == PipeFmt::kR16G16B16A16Float || c.fmt == PipeFmt::kR16G16Float)
+                                for (uint32_t k = 0; k < bpe / 2; ++k) o[2 * k + 1] = uint8_t(0x30 + (rnd() >> 29)); // finite, 0.125 .. 1
+                            if (c.fmt == PipeFmt::kR32G32B32A32Float || c.fmt == PipeFmt::kR32Float)
+                                for (uint32_t k = 0; k < bpe / 4; ++k) {
                                     const float v = float(rnd() >> 8) / 16777216.0f;
                                     std::memcpy(o + 4 * k, &v, 4);
                                 }
@@ -884,7 +886,8 @@ void case_textures() {
             sc.prog = &pr;
             sc.color(0, PipeFmt::kB8G8R8A8Unorm);
             P::Sampler s;
-            const bool fl = (c.fmt != PipeFmt::kR16G16B16A16Float || round != 1) && c.fmt != PipeFmt::kR32G32B32A32Float; // no FP32 filtering
+            const bool fl = ((c.fmt != PipeFmt::kR16G16B16A16Float && c.fmt != PipeFmt::kR16G16Float) || round != 1) &&
+                            c.fmt != PipeFmt::kR32G32B32A32Float && c.fmt != PipeFmt::kR32Float; // no FP32 filtering
             s.min = round == 1 && fl ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
             s.mag = round == 2 && fl ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
             s.mip = c.levels > 1 && c.target != abi::PipeTexTarget::kRect ? (round == 2 ? abi::PipeMipFilter::kNearest : abi::PipeMipFilter::kNone)
@@ -920,6 +923,11 @@ void case_textures() {
             compare(sc, "texture", 0, 3.0);
         }
         g_where = base;
+    }
+    // NV4x floats: FP16 filterable, FP32 not (the item after converts)
+    if (g_cfg->curie) {
+        check(dev()->pipe_fmt_caps(dev(), PipeFmt::kR16G16Float) & abi::kFmtCapFilter, "RG16F filterable in the caps");
+        check(!(dev()->pipe_fmt_caps(dev(), PipeFmt::kR32Float) & abi::kFmtCapFilter), "R32F not filterable in the caps");
     }
     // DXT: advertised; 3D ones (VTC layout) and NV3x linear ones not made
     abi::PipeCaps pc{};

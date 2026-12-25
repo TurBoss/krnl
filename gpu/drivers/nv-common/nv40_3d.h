@@ -117,6 +117,7 @@ enum : uint32_t {
     kTexL8 = 0x01, kTexA1R5G5B5 = 0x02, kTexA4R4G4B4 = 0x03, kTexR5G6B5 = 0x04, kTexA8R8G8B8 = 0x05, kTexDxt1 = 0x06,
     kTexDxt3 = 0x07, kTexDxt5 = 0x08, kTexA8L8 = 0x0b, kTexZ24 = 0x10, kTexZ16 = 0x12, kTexA16 = 0x14,
     kTexA16L16 = 0x15, kTexHilo8 = 0x18, kTexRgba16F = 0x1a, kTexRgba32F = 0x1b,
+    kTexR32F = 0x1c, kTexRg16F = 0x1f, // nv30_format.c:46-47 (not in rnndb)
 };
 constexpr uint32_t kTexEnable40 = 0x80000000, kTexEnable30 = 0x40000000;
 

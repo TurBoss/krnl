@@ -1279,6 +1279,7 @@ private:
         case n::kTexA1R5G5B5: case n::kTexA4R4G4B4: case n::kTexR5G6B5: case n::kTexA8L8: case n::kTexZ16: case n::kTexA16: return 2;
         case n::kTexA8R8G8B8: case n::kTexZ24: case n::kTexA16L16: return 4;
         case n::kTexRgba16F: return 8;
+        case n::kTexR32F: case n::kTexRg16F: return 4;
         case n::kTexRgba32F: return 16;
         case n::kTexDxt1: return 8; // per 4x4 block
         case n::kTexDxt3: case n::kTexDxt5: return 16;
@@ -1312,7 +1313,8 @@ private:
                 float& v = c[2 - k];
                 v = v <= 0.04045f ? v / 12.92f : float(std::pow((double(v) + 0.055) / 1.055, 2.4));
             }
-        if (code != n::kTexRgba16F && code != n::kTexRgba32F && code != n::kTexZ24 && code != n::kTexZ16)
+        if (code != n::kTexRgba16F && code != n::kTexRgba32F && code != n::kTexR32F && code != n::kTexRg16F && code != n::kTexZ24 &&
+            code != n::kTexZ16)
             for (int k = 0; k < 4; ++k) c[k] = fpsim::half_conv(c[k], cfg.round_down);
         return true;
     }
@@ -1387,6 +1389,14 @@ private:
         case n::kTexRgba16F:
             for (int k = 0; k < 4; ++k) c[kArgb[k]] = half_to_float(u16(a + 2 * k));
             return true;
+        case n::kTexRg16F: // the first half in component 1, the second in 2 (ps3 Mesa 4cd93387a13; G70 UNVERIFIED)
+            c[1] = half_to_float(u16(a)), c[2] = half_to_float(u16(a + 2)), c[0] = 0, c[3] = 1;
+            return true;
+        case n::kTexR32F: {
+            const uint32_t b = rd32(mem, a, be);
+            std::memcpy(&c[2], &b, 4), c[0] = c[1] = 0, c[3] = 1;
+            return true;
+        }
         case n::kTexRgba32F:
             for (int k = 0; k < 4; ++k) {
                 const uint32_t b = rd32(mem, a + 4 * k, be);
@@ -1477,7 +1487,8 @@ private:
             std::find(zeta_offs_.begin(), zeta_offs_.end(), off) != zeta_offs_.end())
             return void(fail("RSX: A8L8 / A16L16 texture on a depth buffer (STATE_INVALID)"));
         // ps3 Mesa 39a822a2a93: other inputs than each channel's own (0xe4) raise STATE_INVALID, ZERO / ONE outputs are fine
-        if (cfg.identity_remap && (code == n::kTexA16 || code == n::kTexA16L16 || code == n::kTexRgba16F || code == n::kTexRgba32F) &&
+        if (cfg.identity_remap && (code == n::kTexA16 || code == n::kTexA16L16 || code == n::kTexRgba16F || code == n::kTexRgba32F ||
+                                   code == n::kTexR32F || code == n::kTexRg16F) &&
             (swz & 0xff) != 0xe4)
             return void(fail("RSX: 16-bit / float texture remap inputs " + hex(swz & 0xff) + " (STATE_INVALID)"));
         if ((fmt & 3) == 0 || (fmt & 3) == 3) return void(fail("texture DMA select"));
@@ -1508,8 +1519,12 @@ private:
             if (m < 1 || m > (cfg.curie ? 6u : 5u)) return void(fail("wrap mode"));
         // NV3x: the field as on NV4x (UNVERIFIED: nv30_format.c sets it for both, rnndb only lists NV40-NV44)
         if (gamma & 8) return void(fail("TEX_WRAP gamma of alpha"));
-        if (gamma && (code == n::kTexRgba16F || code == n::kTexRgba32F || code == n::kTexZ24 || code == n::kTexZ16))
+        if (gamma && (code == n::kTexRgba16F || code == n::kTexRgba32F || code == n::kTexR32F || code == n::kTexRg16F ||
+                      code == n::kTexZ24 || code == n::kTexZ16))
             return void(fail("TEX_WRAP gamma of a float or depth format"));
+        // 32-bit floats do not filter (nv30_texture.c "can't filter 32-bit float formats")
+        if ((code == n::kTexRgba32F || code == n::kTexR32F) && (magf == 2 || minf == 2 || minf >= 4))
+            return void(fail("filtered 32-bit float texture"));
         const bool depth_fmt = code == n::kTexZ24 || code == n::kTexZ16;
         static const uint32_t kFn[8] = {0x200, 0x204, 0x202, 0x206, 0x201, 0x205, 0x203, 0x207}; // RCOMP to GL functions
         for (int l = 0; l < 4; ++l) {
@@ -1567,6 +1582,8 @@ private:
                     if (depth_fmt && rcomp && (x < 0 || y < 0 || zz < 0)) return void(fail("border of a depth texture compared (UNVERIFIED)"));
                     if (gamma && (x < 0 || y < 0 || zz < 0)) return void(fail("border of an sRGB texture (UNVERIFIED)"));
                     if (sign && (x < 0 || y < 0 || zz < 0)) return void(fail("border of a signed texture (UNVERIFIED)"));
+                    if ((code == n::kTexR32F || code == n::kTexRg16F) && (x < 0 || y < 0 || zz < 0))
+                        return void(fail("border of an R32F / RG16F texture (UNVERIFIED)"));
                     if (x < 0 || y < 0 || zz < 0) {
                         // the word's bytes as texel components through the remap; NV4x float codes with bytes 0 and 2
                         // exchanged (RSX piglit texwrap bordercolor, piglit-hw-results.md); NV3x UNVERIFIED

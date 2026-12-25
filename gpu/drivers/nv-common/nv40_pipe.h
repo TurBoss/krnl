@@ -83,6 +83,10 @@ inline bool tex_format(PipeFmt f, bool curie, TexFmt& t) {
     // r, g, b, a in memory are components 2, 1, 0, 3 as in A8R8G8B8 (nv30_format.c:257,259)
     case PipeFmt::kR16G16B16A16Float: return curie && set(kTexRgba16F, 8, 2, 2, 1, 0, 3);
     case PipeFmt::kR32G32B32A32Float: return curie && set(kTexRgba32F, 16, 4, 2, 1, 0, 3, false);
+    case PipeFmt::kR32Float: return curie && set(kTexR32F, 4, 4, 2, kComp0, kComp0, kComp1, false);
+    // the first half in component 1, the second in 2 (RSX: "red in g and green in r", ps3 Mesa 4cd93387a13; NV40-wide
+    // 007f388e13a); the G70's remap unit applies it, the RSX's program (identity remap)
+    case PipeFmt::kR16G16Float: return curie && set(kTexRg16F, 4, 2, 1, 2, kComp0, kComp1);
     // signed: all four SIGNED bits as Mesa's SSSS (nv30_format.c:196, 215-245)
     case PipeFmt::kR8G8B8A8Snorm: return t.sign = true, set(kTexA8R8G8B8, 4, 4, 0, 1, 2, 3);
     case PipeFmt::kR8G8Snorm: return t.sign = true, set(kTexA8L8, 2, 2, 0, 3, kComp0, kComp1);
@@ -543,7 +547,7 @@ inline bool nv30_scaled(bool curie, const P::TexBinding& b, bool zswz) {
 // ps3 Mesa 39a822a2a93); constant outputs are fine
 constexpr uint8_t kIdentityComp[4] = {2, 1, 0, 3};
 inline bool identity_remap_code(uint32_t code) {
-    return code == kTexA16 || code == kTexA16L16 || code == kTexRgba16F || code == kTexRgba32F;
+    return code == kTexA16 || code == kTexA16L16 || code == kTexRgba16F || code == kTexRgba32F || code == kTexR32F || code == kTexRg16F;
 }
 // The view swizzle of a colour texture the program applies (true) where the unit's identity remap cannot
 template <typename D> bool fp_remap(const D* d, const P::TexBinding& b, fp::TexSwz& ts) {
@@ -599,6 +603,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
     } else if (!tex_layout(t, curie(d), l) || !tex_format(t.fmt, curie(d), f)) {
         return refuse(why, "draw: texture format");
     }
+    // reachable with GL 3.1 snorm: convert in the program then (fetch unsigned, v >= 0.5 to v - 1, rescale)
     if (f.sign && f.code == kTexA16 && trait_x16_unsigned(d)) return refuse(why, "draw: signed X16 texture");
     const bool cube = t.target == abi::PipeTexTarget::kCube;
     bool rect = t.target == abi::PipeTexTarget::kRect || s.unnormalized;
@@ -627,6 +632,9 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
     if (f.srgb && (border(0) || border(1) || border(2))) return refuse(why, "draw: border of an sRGB texture");
     // the border of a signed texture: whether the hardware takes its bytes as signed is unknown
     if (f.sign && (border(0) || border(1) || border(2))) return refuse(why, "draw: border of a signed texture");
+    // how the border maps into R32F / RG16F components is unknown (the RGBA float codes exchange red and blue)
+    if ((f.code == kTexR32F || f.code == kTexRg16F) && (border(0) || border(1) || border(2)))
+        return refuse(why, "draw: border of an R32F / RG16F texture");
     if (t.target == abi::PipeTexTarget::k1D) wrap[1] = 1; // nv30_texture.c: t ignored for 1D (piglit tex1d-2dborder)
     const uint32_t dims = t.target == abi::PipeTexTarget::k1D ? kTex1D : t.target == abi::PipeTexTarget::k3D ? kTex3D : kTex2D;
     if (t.mem.vram + l.level_off[base] > 0xffffffffu) return refuse(why, "draw: texture offset");
