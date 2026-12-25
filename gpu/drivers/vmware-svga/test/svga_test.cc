@@ -1842,7 +1842,7 @@ void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
          PipeFmt::kR16G16B16A16Uint, PipeFmt::kR32Uint, PipeFmt::kR32G32Uint, PipeFmt::kR32G32B32A32Uint},
         {PipeFmt::kR8Sint, PipeFmt::kR8G8Sint, PipeFmt::kR8G8B8A8Sint, PipeFmt::kR16Sint, PipeFmt::kR16G16Sint,
          PipeFmt::kR16G16B16A16Sint, PipeFmt::kR32Sint, PipeFmt::kR32G32Sint, PipeFmt::kR32G32B32A32Sint}};
-    uint32_t wide_blits = 0;
+    uint32_t wide_blits = 0, int_blits = 0, float_blits = 0;
     bool wide_fmts[2][32] = {}; // the formats of kWide and of kInts read and written
     // One unit in the last place of a component of the target near e: norms by their bits, floats by their mantissa
     auto ulp = [](PipeFmt f, uint32_t c, float e) {
@@ -1870,11 +1870,16 @@ void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
         std::mt19937 wide(n * 977u + count);
         const bool wf = wide() % 2;
         if (wf && ints) { // integer formats of one kind: GL blits no others between them
-            const uint32_t k = wide() % 2, a = wide() % 9, c = wide() % 9;
+            uint32_t k = wide() % 2, a = wide() % 9;
+            const uint32_t c = wide() % 9;
+            if (int_blits < 18) k = int_blits / 9, a = int_blits % 9; // each source format once first
+            ++int_blits;
             sf = kInts[k][a], df = kInts[k][c], wide_fmts[1][9 * k + a] = wide_fmts[1][9 * k + c] = true;
         } else if (wf) {
-            const uint32_t a = wide() % std::size(kWide);
+            uint32_t a = wide() % std::size(kWide);
             uint32_t c = wide() % std::size(kWide);
+            if (float_blits < std::size(kWide)) a = float_blits;
+            ++float_blits;
             if (kWide[c] == PipeFmt::kR9G9B9E5Float) c = 0; // sampled only
             sf = kWide[a], wide_fmts[0][a] = true;
             if (wide() % 3) df = kWide[c], wide_fmts[0][c] = true;
@@ -2012,7 +2017,8 @@ void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
     check(!differ, "blits: %u of %u pixels differ", differ, pixels);
     uint32_t fmts = 0;
     for (const auto& k : wide_fmts) for (bool f : k) fmts += f;
-    check(count < 200 || fmts == std::size(kWide) + 18, "%u of %zu GL 3.0 formats blitted", fmts, std::size(kWide) + 18);
+    check(int_blits < 18 || float_blits < std::size(kWide) || fmts == std::size(kWide) + 18, "%u of %zu GL 3.0 formats blitted",
+          fmts, std::size(kWide) + 18);
     printf("%-12s %u blits of %u GL 3.0 formats\n", "dx-formats", wide_blits, fmts);
     printf("%-12s %u copies, %u drawn (from %u cube, %u cube array, %u 3D textures), %u of %u pixels differ, worst %u\n",
            "dx-blit", copies, drawn, targets[1], targets[2], targets[3], differ, pixels, worst);
