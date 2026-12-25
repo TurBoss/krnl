@@ -62,6 +62,7 @@ struct TexFmt {
     bool filter = true;
     bool srgb = false;  // TEX_WRAP kTexWrapSrgb
     bool block = false; // DXT: bpp per 4x4 block, its bytes in memory order on every GPU (rpcs3 copies them unchanged)
+    bool sign = false;  // TEX_FILTER SIGNED_BLUE / GREEN / RED / ALPHA (bits 28-31): two's complement components
 };
 inline bool tex_format(PipeFmt f, bool curie, TexFmt& t) {
     auto set = [&](uint32_t code, uint32_t bpp, uint32_t elem, uint8_t r, uint8_t g, uint8_t b, uint8_t a, bool filter = true) {
@@ -82,6 +83,10 @@ inline bool tex_format(PipeFmt f, bool curie, TexFmt& t) {
     // r, g, b, a in memory are components 2, 1, 0, 3 as in A8R8G8B8 (nv30_format.c:257,259)
     case PipeFmt::kR16G16B16A16Float: return curie && set(kTexRgba16F, 8, 2, 2, 1, 0, 3);
     case PipeFmt::kR32G32B32A32Float: return curie && set(kTexRgba32F, 16, 4, 2, 1, 0, 3, false);
+    // signed: all four SIGNED bits as Mesa's SSSS (nv30_format.c:196, 215-245)
+    case PipeFmt::kR8G8B8A8Snorm: return t.sign = true, set(kTexA8R8G8B8, 4, 4, 0, 1, 2, 3);
+    case PipeFmt::kR8G8Snorm: return t.sign = true, set(kTexA8L8, 2, 2, 0, 3, kComp0, kComp1);
+    case PipeFmt::kR8Snorm: return t.sign = true, set(kTexL8, 1, 1, 0, kComp0, kComp0, kComp1);
     // DXT1/3/5 as A8R8G8B8 (nv30_format.c:233-240)
     case PipeFmt::kBc1Unorm: return t.block = true, set(kTexDxt1, 8, 1, 2, 1, 0, 3);
     case PipeFmt::kBc2Unorm: return t.block = true, set(kTexDxt3, 16, 1, 2, 1, 0, 3);
@@ -97,12 +102,13 @@ inline bool tex_format(PipeFmt f, bool curie, TexFmt& t) {
 inline uint32_t nv30_tex_code(PipeFmt f, bool rect) {
     switch (f) {
     case PipeFmt::kB8G8R8A8Unorm: case PipeFmt::kR8G8B8A8Unorm: case PipeFmt::kB8G8R8A8Srgb: case PipeFmt::kR8G8B8A8Srgb:
+    case PipeFmt::kR8G8B8A8Snorm:
         return rect ? 0x12 : 0x06;
     case PipeFmt::kB5G6R5Unorm: return rect ? 0x11 : 0x05;
     case PipeFmt::kB4G4R4A4Unorm: return rect ? 0x1d : 0x04;
     case PipeFmt::kB5G5R5A1Unorm: return rect ? 0x10 : 0x02;
-    case PipeFmt::kR8Unorm: return rect ? 0x13 : 0x00;
-    case PipeFmt::kR8G8Unorm: return rect ? 0x20 : 0x1a;
+    case PipeFmt::kR8Unorm: case PipeFmt::kR8Snorm: return rect ? 0x13 : 0x00;
+    case PipeFmt::kR8G8Unorm: case PipeFmt::kR8G8Snorm: return rect ? 0x20 : 0x1a;
     case PipeFmt::kZ24UnormS8Uint: return rect ? 0x2b : 0x2a;
     case PipeFmt::kZ16Unorm: return rect ? 0x2d : 0x2c;
     case PipeFmt::kBc1Unorm: case PipeFmt::kBc1Srgb: return rect ? ~0u : 0x0c;
@@ -614,6 +620,8 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
     if (t.driver_zs && (border(0) || border(1))) return refuse(why, "draw: border of a depth texture");
     // the border of an sRGB texture: whether the hardware decodes it is unknown
     if (f.srgb && (border(0) || border(1) || border(2))) return refuse(why, "draw: border of an sRGB texture");
+    // the border of a signed texture: whether the hardware takes its bytes as signed is unknown
+    if (f.sign && (border(0) || border(1) || border(2))) return refuse(why, "draw: border of a signed texture");
     if (t.target == abi::PipeTexTarget::k1D) wrap[1] = 1; // nv30_texture.c: t ignored for 1D (piglit tex1d-2dborder)
     const uint32_t dims = t.target == abi::PipeTexTarget::k1D ? kTex1D : t.target == abi::PipeTexTarget::k3D ? kTex3D : kTex2D;
     if (t.mem.vram + l.level_off[base] > 0xffffffffu) return refuse(why, "draw: texture offset");
@@ -647,7 +655,8 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
     u.enable = c40 ? kTexEnable40 | lod88(s.min_lod, hi) << 19 | lod88(s.max_lod, hi) << 7
                    : kTexEnable30 | lod88(s.min_lod, hi) << 18 | lod88(s.max_lod, hi) << 6; // nv30_fragtex.c
     const float bias = s.lod_bias < -15.0f ? -15.0f : s.lod_bias > 15.0f ? 15.0f : s.lod_bias;
-    u.filter = minf << 16 | (lin_mag ? 2u : 1u) << 24 | 0x2000u | (static_cast<uint32_t>(static_cast<int32_t>(bias * 256.0f)) & 0x1fffu);
+    u.filter = minf << 16 | (lin_mag ? 2u : 1u) << 24 | 0x2000u | (static_cast<uint32_t>(static_cast<int32_t>(bias * 256.0f)) & 0x1fffu) |
+               (f.sign ? 0xf0000000u : 0u);
     uint8_t src[4], comp[4];
     for (int c = 0; c < 4; ++c) {
         const uint8_t sel = zread ? static_cast<uint8_t>(c) : t.swizzle[c]; // depth reads: the view swizzle in the program

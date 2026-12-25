@@ -1410,6 +1410,45 @@ void case_two_side() {
     }
 }
 
+// Signed textures (TEX_FILTER SIGNED bits): -128 and -127 texels in every texture; red, green, alpha as t * 0.5 + 0.5,
+// blue (t.r + 1.02) * 25: -1 at 0.5, -128 / 127 would give 0.30; nearest and linear, edges clamped (no border)
+void case_signed_textures() {
+    Prog pr;
+    if (!program(pr, kVsColor, "uniform sampler2D t; varying vec4 v;\nvoid main() { vec4 c = texture2D(t, v.xy);\n"
+                               "  gl_FragColor = vec4(c.rg * 0.5 + 0.5, (c.r + 1.02) * 25.0, c.a * 0.5 + 0.5); }\n"))
+        return;
+    const PipeFmt fmts[] = {PipeFmt::kR8G8B8A8Snorm, PipeFmt::kR8G8Snorm, PipeFmt::kR8Snorm};
+    for (const PipeFmt f : fmts) {
+        const uint32_t bpe = P::fmt_info(f).bytes;
+        uint32_t n = 0;
+        const Tex t = texture(f, abi::PipeTexTarget::k2D, 8, 8, 1, 1, [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
+            for (uint32_t k = 0; k < bpe; ++k, ++n) o[k] = n < 4 ? uint8_t(0x80 + (n & 1)) : uint8_t(rnd() >> 24);
+        });
+        for (uint32_t round = 0; round < 2; ++round) {
+            Scene sc(32, 32);
+            sc.prog = &pr;
+            sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+            P::Sampler s;
+            s.min = s.mag = round ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest, s.mip = abi::PipeMipFilter::kNone;
+            for (auto& w : s.wrap) w = abi::PipeWrap::kClampToEdge;
+            sc.sampler("t", t, s);
+            std::vector<float> pos, col;
+            const float qd[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+            for (int k = 0; k < 4; ++k) {
+                pos.insert(pos.end(), {qd[k][0], qd[k][1], 0, 1});
+                col.insert(col.end(), {qd[k][0] * 0.5f + 0.5f + 0.007f, qd[k][1] * 0.5f + 0.5f + 0.013f, 0, 1});
+            }
+            sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 16);
+            sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR32G32B32A32Float);
+            sc.clear(abi::kPipeClearColor, {0, 0, 0, 0});
+            sc.draw(PipePrim::kQuads, 4);
+            char what[64];
+            std::snprintf(what, sizeof(what), "signed format %u%s", unsigned(f), round ? ", linear" : "");
+            compare(sc, what, 0);
+        }
+    }
+}
+
 // Line stipple: lines (the counter restarts per segment), strips and loops (it goes on), widths 1-3, factors 1-256.
 // Allowance as case_points_lines (the line end shift): at most 6 over seeds 5-12, 2026, 7920 x 8 rounds, the same
 // lines without stipple too, plus one
@@ -2765,6 +2804,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("polygon stipple", case_poly_stipple);
     run("smooth points and lines", case_smooth);
     run("two-sided colours", case_two_side);
+    run("signed textures", case_signed_textures);
     run("wrap modes", case_wrap_modes);
     run("uniform index", case_uniform_index);
     run("derivatives", case_derivatives);

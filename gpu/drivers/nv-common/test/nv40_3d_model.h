@@ -1291,8 +1291,20 @@ private:
     // A8R8G8B8 2 LSB off); float and depth formats as stored
     // gamma: TEX_WRAP GAMMA_DECREASE_FILTER, red / green / blue (1 / 2 / 4) decoded from sRGB per texel before
     // filtering (UNVERIFIED: as GL recommends and the software pipe does)
-    bool fetch_texel(uint32_t code, const std::vector<uint8_t>& mem, uint64_t a, float c[4], uint32_t gamma = 0, uint32_t sub = 0) const {
+    // sign: TEX_FILTER SIGNED bits 28-31 of components 0-3 (blue, green, red, alpha), two's complement as GL's snorm:
+    // max(c / 127, -1), -128 and -127 both -1 (UNVERIFIED hypothesis)
+    bool fetch_texel(uint32_t code, const std::vector<uint8_t>& mem, uint64_t a, float c[4], uint32_t gamma = 0, uint32_t sub = 0,
+                     uint32_t sign = 0) const {
         if (!(dxt(code) ? fetch_dxt(code, mem, a, sub, c) : fetch_texel_raw(code, mem, a, c))) return false;
+        if (sign && code != n::kTexL8 && code != n::kTexA8L8 && code != n::kTexA8R8G8B8 && code != n::kTexA16)
+            return false;
+        for (uint32_t k = 0; k < 4; ++k)
+            if (sign >> k & 1) {
+                const float mx = code == n::kTexA16 ? 65535.0f : 255.0f, half = code == n::kTexA16 ? 32768.0f : 128.0f;
+                float v = std::round(c[k] * mx);
+                if (v >= half) v -= 2 * half;
+                c[k] = std::fmax(v / (half - 1), -1.0f);
+            }
         for (uint32_t k = 0; k < 3; ++k) // channels in ARGB order: c[2] red, c[1] green, c[0] blue
             if (gamma >> k & 1) {
                 float& v = c[2 - k];
@@ -1488,7 +1500,7 @@ private:
             else layer_size += uint64_t(linear_layout ? pitch : w * bpp) * h * dd;
         }
         if (cube && !linear_layout) layer_size = (layer_size + 127) & ~127ull;
-        const uint32_t minf = filt >> 16 & 15, magf = filt >> 24 & 15;
+        const uint32_t minf = filt >> 16 & 15, magf = filt >> 24 & 15, sign = filt >> 28;
         const uint32_t wrap_s = wr & 0xff, wrap_t = wr >> 8 & 15, wrap_r = wr >> 16 & 15, rcomp = wr >> 28, gamma = wr >> 20 & 15;
         for (const uint32_t m : {wrap_s, wrap_t, wrap_r})
             if (m < 1 || m > (cfg.curie ? 6u : 5u)) return void(fail("wrap mode"));
@@ -1552,6 +1564,7 @@ private:
                 auto texel = [&](int x, int y, int zz, float* c) {
                     if (depth_fmt && rcomp && (x < 0 || y < 0 || zz < 0)) return void(fail("border of a depth texture compared (UNVERIFIED)"));
                     if (gamma && (x < 0 || y < 0 || zz < 0)) return void(fail("border of an sRGB texture (UNVERIFIED)"));
+                    if (sign && (x < 0 || y < 0 || zz < 0)) return void(fail("border of a signed texture (UNVERIFIED)"));
                     if (x < 0 || y < 0 || zz < 0) {
                         // the word's bytes as texel components through the remap; NV4x float codes with bytes 0 and 2
                         // exchanged (RSX piglit texwrap bordercolor, piglit-hw-results.md); NV3x UNVERIFIED
@@ -1563,13 +1576,13 @@ private:
                     const uint64_t base = off + layer * layer_size + lvoff[lv];
                     if (dxt(code)) {
                         const uint64_t row = linear_layout ? pitch : (w + 3) / 4 * bpp;
-                        if (!fetch_texel(code, mem, base + uint64_t(y / 4) * row + uint64_t(x / 4) * bpp, c, gamma, uint32_t(y & 3) * 4 + uint32_t(x & 3)))
+                        if (!fetch_texel(code, mem, base + uint64_t(y / 4) * row + uint64_t(x / 4) * bpp, c, gamma, uint32_t(y & 3) * 4 + uint32_t(x & 3), sign))
                             fail("texel fetch");
                         return;
                     }
                     const uint64_t idx = linear_layout ? uint64_t(zz) * pitch * h + uint64_t(y) * pitch + uint64_t(x) * bpp
                                                        : uint64_t(n::swizzle_index(uint32_t(x), uint32_t(y), uint32_t(zz), w, h, dd)) * bpp;
-                    if (!fetch_texel(code, mem, base + idx, c, gamma)) fail("texel fetch");
+                    if (!fetch_texel(code, mem, base + idx, c, gamma, 0, sign)) fail("texel fetch");
                     // depth compare of r with each texel before filtering (UNVERIFIED: as GL allows and the software pipe does)
                     if (depth_fmt && rcomp) c[0] = c[1] = c[2] = c[3] = cmp(kFn[rcomp & 7], ref, c[0]) ? 1.0f : 0.0f;
                 };
