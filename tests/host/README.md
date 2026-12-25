@@ -16,6 +16,14 @@ The Mesa reference libraries build into `objs/mesa-brw` (`eu-test/mesa/build.sh`
 `MESA_GENXML` (a current Mesa tree, default `~/src/mesa`). `LINUX` (default `/home/ai/src/linux`) gives the nouveau
 and i915 reference sources. Rebuild a Mesa library by removing its directory.
 
+The driver rigs (`gpu/drivers/*/test/run_*.sh`, `gpu/gpu-srv/test/run_fixed.sh`) share their objects through
+`scripts/host-objs.sh`: `host_obj <source> <compiler> <flags...>` gives the object in `objs/host-common/<hash>/`,
+one directory per compiler and flag set (include directories and defines too), and queues its compile with
+`host_job` when a file of its dependency list changed. Behind it, objects are kept by the sum of their preprocessed
+text and flags in `objs/host-common/pp/` and hard linked, so a source compiles once for all rigs that see the same
+text, also when their shadow include directories differ; a base and a change sweep reuse each other's objects.
+`sh scripts/host-objs.sh prune [days]` removes what was not used for that many days (default 14).
+
 | Name in run_tests.sh | Directory | What it checks |
 | --- | --- | --- |
 | `ir_test` | shader-test | IR builder, validator, wire round trip, malformed input |

@@ -14,10 +14,11 @@ drv="$src/isa.cc $src/cg.cc $src/cg_ra.cc $src/desc.cc $src/format.cc $src/layou
 core="gpu/core/pipe.cc gpu/core/shader/ir.cc gpu/core/util/prim_aa.cc gpu/core/util/line_vs.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/util/sw_pipe.cc \
 $(ls gpu/core/util/sw_pipe_*.cc | tr '\n' ' ') gpu/core/util/sw_tex.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_compute.cc gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc"
 srcs="$drv $core $src/test/blend_test.cc"
-obj() { echo "$out/$(echo "$1" | tr / _).o"; }
-for f in $srcs; do host_stale "$(obj "$f")" && echo "$f"; done | xargs -r -P "${JOBS:-4}" -I{} sh -c '
-    nice -n 10 ${CXX:-g++} $BLEND_FLAGS -c "{}" -o '"$out"'/$(echo "{}" | tr / _).o' || exit 1
 objs=""
-for f in $srcs; do objs="$objs $(obj "$f")"; done
+for f in $srcs; do
+    host_obj "$f" ${CXX:-g++} $BLEND_FLAGS
+    objs="$objs $host_o"
+done
+host_wait || exit 1
 ${CXX:-g++} -fsanitize=address,undefined $objs rivr/build/librivr.a -lpthread -o $out/blend_test || exit 1
 exec $out/blend_test "$@"

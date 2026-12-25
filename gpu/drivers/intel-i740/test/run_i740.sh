@@ -3,7 +3,7 @@
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 cd "$(dirname "$0")/../../../.." || exit 1
-. scripts/host-jobs.sh
+. scripts/host-objs.sh
 O=objs/i740-test
 mkdir -p $O
 . scripts/host-rivr.sh
@@ -13,15 +13,10 @@ for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc 
          gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc gpu/core/util/sw_compute.cc gpu/core/pipe.cc gpu/drivers/common/tnl.cc gpu/drivers/common/agp.cc \
          gpu/drivers/common/mode.cc i2c/core/algo_bit.cc i2c/core/core.cc gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/sw_backend.cc gpu/gpu-srv/draw2d.cc gpu/gpu-srv/draw2d_fs.cc \
          gpu/drivers/intel-i740/test/i740_test.cc; do
-    o=$O/$(echo "$f" | tr / _).o
-    objs="$objs $o"
     extra=""
     case "$f" in *i740_test.cc) extra="-Wno-unused-function" ;; esac
-    deps="include gpu/core gpu/drivers/common gpu/gpu-srv" # the driver's files only for the test itself
-    case "$f" in *i740_test.cc) deps="$deps gpu/drivers/intel-i740" ;; esac
-    if [ ! -e "$o" ] || [ -n "$(find "$f" $deps -newer "$o" -name '*.[ch]*' 2>/dev/null | head -1)" ]; then
-        host_job nice ${CXX:-g++} $flags $extra -c "$f" -o "$o"
-    fi
+    host_obj "$f" ${CXX:-g++} $flags $extra
+    objs="$objs $host_o"
 done
 host_wait || exit 1
 ${CXX:-g++} -fsanitize=address,undefined $objs rivr/build/librivr.a -lpthread -o $O/i740_test || exit 1

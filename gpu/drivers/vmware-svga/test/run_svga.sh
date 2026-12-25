@@ -15,16 +15,12 @@ lib="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc test
      gpu/core/util/sw_tex.cc gpu/core/util/sw_compute.cc gpu/core/pipe.cc"
 objs=""
 for src in $lib; do
-    o=objs/svga-test/lib_$(basename "${src%.cc}").o
-    if host_stale "$o"; then
-        ${CXX:-g++} -std=c++20 -ffp-contract=off -O2 -g -Iinclude -Iuser -Igpu -I. -isystem rivr -isystem rivr/comp -MD -c "$src" -o "$o" || exit 1
-    fi
-    objs="$objs $o"
+    host_obj "$src" ${CXX:-g++} -std=c++20 -ffp-contract=off -O2 -g -Iinclude -Iuser -Igpu -I. -isystem rivr -isystem rivr/comp
+    objs="$objs $host_o"
 done
-o=objs/svga-test/svga_test.o
-if host_stale $o; then
-    ${CXX:-g++} $flags -Wno-unused-function -MD -c gpu/drivers/vmware-svga/test/svga_test.cc -o $o || exit 1
-fi
+host_obj gpu/drivers/vmware-svga/test/svga_test.cc ${CXX:-g++} $flags -Wno-unused-function
+o=$host_o
+host_wait || exit 1
 ${CXX:-g++} -fsanitize=address,undefined -no-pie $o $objs rivr/build/librivr.a -lpthread -o objs/svga-test/svga_test || exit 1
 [ $# -gt 0 ] && exec objs/svga-test/svga_test "$@"
 objs/svga-test/svga_test 400 1 && objs/svga-test/svga_test 300 7

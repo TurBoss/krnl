@@ -12,8 +12,10 @@ srcs="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu
       gpu/drivers/common/mode.cc gpu/drivers/common/agp.cc i2c/core/algo_bit.cc i2c/core/core.cc gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/sw_backend.cc
       gpu/gpu-srv/draw2d.cc gpu/gpu-srv/draw2d_fs.cc gpu/drivers/hp-visfx/test/visfx_test.cc"
 objs=""
-for f in $srcs; do objs="$objs objs/visfx-test/$(echo "$f" | tr / _).o"; done
-for f in $srcs; do host_stale objs/visfx-test/$(echo "$f" | tr / _).o && echo "$f"; done | xargs -r -P "${JOBS:-3}" -I{} sh -c '
-    ${CXX:-g++} $VISFX_FLAGS -Wno-unused-function -MD -c "{}" -o objs/visfx-test/$(echo "{}" | tr / _).o' || exit 1
+for f in $srcs; do
+    host_obj "$f" ${CXX:-g++} $VISFX_FLAGS -Wno-unused-function
+    objs="$objs $host_o"
+done
+host_wait || exit 1
 ${CXX:-g++} -fsanitize=address,undefined $objs rivr/build/librivr.a -lpthread -o objs/visfx-test/visfx_test || exit 1
 exec objs/visfx-test/visfx_test "$@"
