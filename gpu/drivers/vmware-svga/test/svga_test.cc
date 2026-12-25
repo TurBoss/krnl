@@ -683,7 +683,9 @@ SH::Module make_vs(uint32_t kind) {
 constexpr SH::TexTarget kUnit1[4] = {SH::TexTarget::k2DArray, SH::TexTarget::kCube, SH::TexTarget::k3D, SH::TexTarget::kShadow2D};
 
 // extra bit 0: blue halved on back faces, bit 1: green from the primitive id
-SH::Module make_fs(uint32_t kind, uint32_t ncolor, uint32_t top = 0, uint32_t u1 = 4, uint32_t extra = 0) {
+// tbuf: a texel of a buffer texture on unit 2 (S::TexRet of tret) by the colour's red, averaged into it
+SH::Module make_fs(uint32_t kind, uint32_t ncolor, uint32_t top = 0, uint32_t u1 = 4, uint32_t extra = 0, uint32_t tbuf = 0,
+                   SH::TexRet tret = SH::TexRet::kFloat) {
     SH::Module m;
     m.stage = SH::Stage::kFragment;
     const uint32_t ic = m.input(SH::Sem::kGeneric, 0, kind & 16 ? SH::Interp::kFlat : kind & 64 ? SH::Interp::kNoPerspective : SH::Interp::kSmooth);
@@ -750,6 +752,22 @@ SH::Module make_fs(uint32_t kind, uint32_t ncolor, uint32_t top = 0, uint32_t u1
             m.emit(SH::Op::kMul, SH::rdst(c), SH::rsrc(c), SH::msrc(m.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
         }
     }
+    if (tbuf) { // element min(max(red, 0) * n, n - 1); integer texels scaled by 1 / 256
+        m.sampler(2, SH::TexTarget::kBuffer, tret);
+        const uint32_t i = m.temp(), t = m.temp();
+        m.emit(SH::Op::kMax, SH::rdst(i, 1), SH::rsrc(c, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_f(0, 0, 0, 0)));
+        m.emit(SH::Op::kMul, SH::rdst(i, 1), SH::rsrc(i, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_f(static_cast<float>(tbuf), 0, 0, 0)));
+        m.emit(SH::Op::kF2U, SH::rdst(i, 1), SH::rsrc(i, SH::swz(0, 0, 0, 0)));
+        m.emit(SH::Op::kUMin, SH::rdst(i, 1), SH::rsrc(i, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_u(tbuf - 1, 0, 0, 0)));
+        SH::Inst& f = m.emit(SH::Op::kTxf, SH::rdst(t), SH::rsrc(i, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_u(0, 0, 0, 0)));
+        f.unit = 2, f.target = SH::TexTarget::kBuffer;
+        if (tret != SH::TexRet::kFloat) {
+            m.emit(tret == SH::TexRet::kUint ? SH::Op::kU2F : SH::Op::kI2F, SH::rdst(t), SH::rsrc(t));
+            m.emit(SH::Op::kMul, SH::rdst(t), SH::rsrc(t), SH::msrc(m.imm_f(1 / 256.0f, 1 / 256.0f, 1 / 256.0f, 1 / 256.0f)));
+        }
+        m.emit(SH::Op::kAdd, SH::rdst(c), SH::rsrc(c), SH::rsrc(t));
+        m.emit(SH::Op::kMul, SH::rdst(c), SH::rsrc(c), SH::msrc(m.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
+    }
     if (kind & 2) {
         const uint32_t fc = m.input(SH::Sem::kFragCoord, 0, SH::Interp::kNoPerspective), t = m.temp();
         m.emit(SH::Op::kMul, SH::rdst(t, 3), SH::isrc(fc), SH::msrc(m.imm_f(1 / 64.0f, 1 / 32.0f, 0, 0)));
@@ -796,6 +814,7 @@ struct DrawStats {
     uint32_t ms_counts = 0, ms_scenes = 0, ms_layered = 0, resolves = 0, shaded = 0; // multisampled scenes: sample counts, sample shading
     uint32_t so_scenes = 0, so_draws = 0, so_appends = 0, so_discards = 0, so_full = 0, query_scenes = 0; // stream output, queries
     uint64_t samples = 0, samples_off = 0; // counted by the reference, the driver's difference
+    uint32_t tex_buffers = 0;               // scenes with a buffer texture
 };
 
 // One scene: targets, a texture, vertices and indices, then a few draws with random state on both sides
@@ -988,7 +1007,36 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
 
     // Shaders
     const uint32_t vk = rng() % 32, fk = rng() % 128, fx = rng() % 4;
-    SH::Module vs = make_vs(vk), fs = make_fs(fk, ncolor, top, u1, fx);
+    // A buffer texture on unit 2 (GL 3.1) in a quarter of the scenes, at an element offset, from a side generator
+    std::mt19937 bs(ds.scenes * 7717u + 9u);
+    static constexpr PipeFmt kTexBufFmts[] = {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kR32Float, PipeFmt::kR32G32B32A32Float,
+                                              PipeFmt::kR16G16B16A16Float, PipeFmt::kR8Unorm, PipeFmt::kR32G32Float,
+                                              PipeFmt::kR8G8B8A8Uint, PipeFmt::kR32Uint, PipeFmt::kR16G16Sint,
+                                              PipeFmt::kR32G32B32A32Sint, PipeFmt::kR16G16B16A16Unorm, PipeFmt::kR8G8B8A8Snorm};
+    const PipeFmt tbf = kTexBufFmts[bs() % std::size(kTexBufFmts)];
+    const uint32_t tbn = bs() % 4 == 0 ? 1 + bs() % 300 : 0;
+    const SH::TexRet tret = P::fmt_info(tbf).kind == P::kUint ? SH::TexRet::kUint
+                          : P::fmt_info(tbf).kind == P::kSint ? SH::TexRet::kInt : SH::TexRet::kFloat;
+    if (tbn) {
+        check(b->pipe_fmt_caps(b, tbf) & abi::kFmtCapTexBuffer, "texel buffer format %u", static_cast<uint32_t>(tbf));
+        const uint32_t es = P::fmt_info(tbf).bytes, at = es * (bs() % 64);
+        Buf& tbb = sc.take(at + uint64_t{tbn} * es);
+        std::vector<uint8_t> px(at + size_t{tbn} * es);
+        for (uint8_t& v : px) v = static_cast<uint8_t>(bs());
+        if (P::fmt_info(tbf).kind == P::kFloat)
+            for (size_t k = at; k + 4 <= px.size(); k += 4) { const float f = frand(bs, 0, 1); memcpy(&px[k], &f, 4); }
+        if (tbf == PipeFmt::kR16G16B16A16Float)
+            for (size_t k = at; k + 2 <= px.size(); k += 2) px[k + 1] = static_cast<uint8_t>(0x30 + bs() % 12); // 2^-3 .. 1
+        sc.put(tbb, 0, px.data(), static_cast<uint32_t>(px.size()));
+        P::Texture bt;
+        bt.fmt = tbf, bt.target = abi::PipeTexTarget::kBuffer, bt.width = tbn, bt.height = bt.depth = bt.levels = 1;
+        P::TexBinding sb, rb;
+        sb.tex = rb.tex = bt;
+        sb.tex.mem = {tbb.bo->off + at, uint64_t{tbn} * es}, rb.tex.mem = {tbb.ref + at, uint64_t{tbn} * es};
+        st.tex[P::kStageFs][2] = sb, rs.tex[P::kStageFs][2] = rb;
+        ++ds.tex_buffers;
+    }
+    SH::Module vs = make_vs(vk), fs = make_fs(fk, ncolor, top, u1, fx, tbn, tret);
     const char* err = nullptr;
     check(SH::validate(vs, &err) && SH::validate(fs, &err), "scene shaders: %s", err ? err : "");
     P::Shader* pvs = b->pipe_shader_create(b, vs);
@@ -1902,6 +1950,8 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
     printf("%-12s %u scenes with stream output (%u draws, %u appended, %u discarded, %u full), %u with queries (%u ended on the "
            "device), %llu of %llu samples apart\n", "dx-xfb", ds.so_scenes, ds.so_draws, ds.so_appends, ds.so_discards, ds.so_full,
            ds.query_scenes, dx.query_ends, static_cast<unsigned long long>(ds.samples_off), static_cast<unsigned long long>(ds.samples));
+    printf("%-12s %u scenes with a buffer texture\n", "dx-texbuf", ds.tex_buffers);
+    check(ds.tex_buffers || scenes < 16, "buffer textures drawn");
     printf("%-12s %u scenes (%u exact), %u draws (%u by the driver's GS, %u in two face passes, %u stippled strips, %u with "
            "stream output), %u declined, %u clears, %u shaders decoded, %u of %u pixels differ (%u depth), worst %u\n",
            g_where.c_str(), ds.scenes, ds.exact_scenes, ds.draws, dx.gs_draws, ds.face_passes, ds.strips, dx.so_draws,

@@ -129,6 +129,8 @@ Done, host-tested, not verified on VMware:
   none), R10G10B10A2 and the 8-, 16- and 32-bit integer formats. What each one does comes from the device's
   `DXFMT` devcaps. Integer targets never blend: GL skips blending for them (GL 4.6 section 17.3.6), D3D leaves it
   undefined, so the blend state turns it off per target.
+- **Buffer textures:** a buffer shader resource view from the element where the texture starts in its BO (D:852-874),
+  up to 2^27 elements (D3D10_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP); a start inside an element is declined.
 - **Multisampling:** with SM4.1 and `SVGA_CAP2_DX2` the devcaps `MULTISAMPLE_2X` and `_4X` (V:326-328), with SM5 and
   `CAP2_DX3` also `_8X`, give `sample_counts` (Mesa's svga_screen.c:909-920); formats with `DXFMT_MULTISAMPLE` (V:365)
   get `kFmtCapMultisample`. The standard pattern is D3D's standard sample positions, which `gpu::pipe::sample_positions`
@@ -304,14 +306,16 @@ random content and compared with the software pipe's per-sample planes resolved 
 generator adds stream output to a third of the scenes (`dx-xfb`: interleaved or one output per buffer, position, clip,
 cull and point size among the outputs, ranges cut short, draws from the start, appended or without stream output,
 rasterizer discard) and samples and primitive queries over another third; buffers are compared byte for byte with the
-bytes around them, primitive counts exactly, samples within the pixels the driver's GS moves. Then random blits and
-copies the same way, half of them through the GL 3.0 and 3.1 formats (`dx-formats`: from and to the norm, snorm,
-float and packed float ones, between integer formats of one kind; one unit in the last place of the target apart,
-filtered ones 1/255), and a draw to an integer target with blending asked for; and random vertex programs through emitter, decoder and interpreter. A draw the driver leaves out
-(no whole primitive) must leave the reference unchanged. Draws with smooth lines write no depth: their lines overlap by
+bytes around them, primitive counts exactly, samples within the pixels the driver's GS moves; a fourth one gives a
+quarter of the scenes a buffer texture (`dx-texbuf`: 12 formats, float, integer and normalized, at an element offset
+in its BO, fetched by the FS). Then random blits and copies the same way, half of them through the GL 3.0 and 3.1
+formats (`dx-formats`: from and to the norm, snorm, float and packed float ones, between integer formats of one kind;
+one unit in the last place of the target apart, filtered ones 1/255), a draw to an integer target with blending
+asked for, and random vertex programs through emitter, decoder and interpreter. A draw the driver leaves out (no
+whole primitive) must leave the reference unchanged. Draws with smooth lines write no depth: their lines overlap by
 a pixel's fringe at shared vertices and crossings, at depths that differ in the last bits in either pipeline.
 `test/run_sm4.sh` tests the decoder alone (1252 checks, 16000 fuzzed streams, a GS run on the interpreter).
-`run_svga.sh 3000 5` (69050 checks): 750 scenes, 1876 draws (1037 through the driver's GS, 55 in two face passes, 244
+`run_svga.sh 3000 5` (69714 checks): 750 scenes, 1876 draws (1037 through the driver's GS, 55 in two face passes, 244
 stippled strips and loops), 749 exact, 4 of 3.3 M pixels apart; 263 scenes with stream output (482 draws, 86 appended,
 97 discarded, 193 filling a buffer), 251 with queries (1303 device intervals), all samples alike; 187 scenes with the line
 devcaps, 448 draws (121 through the GS, 14 in two face passes, 57 stippled strips), all 0.8 M pixels the same; 187
@@ -331,7 +335,7 @@ floor(s0 + q) or floor(s1 - q)).
 UNVERIFIED (only the model answers them):
 
 - SV_VertexID without BaseVertexLocation and StartVertexLocation; SV_Position.w as the clip w;
-- clip distances numbered by register rank; GL_CLAMP taken as clamp to edge; texel buffer offsets;
+- clip distances numbered by register rank; GL_CLAMP taken as clamp to edge; texel buffer views at an element;
 - layered clears and layered targets on the draw path (declined); translated draws over 512 KiB (declined);
 - destroying state objects and shaders the context binds after unbinding them in the same buffer;
 - 2D array shader resource views of cube map surfaces (blit sources; D3D11 allows them);
@@ -383,9 +387,10 @@ Next:
    Vulkan reports `depthBounds` VK_FALSE (vk_device.cc), libGL has no EXT_depth_bounds_test, gpu-srv refuses
    `kPipeDsDepthBounds` (pipe_srv.cc), and `pipe_draw_supported` declines the flag.
 2. GL 3.x: libGL on the SM4.1 caps (`SVGA_CAPS_OUT=file svga_test`, then `gl_glsl_test caps file`, run by
-   tests/host/run_tests.sh as `svga_caps`) give GL 3.0 with EXT_transform_feedback, NV_conditional_render,
-   ARB_occlusion_query2, ARB_timer_query, EXT_texture_integer, EXT_packed_float, EXT_texture_shared_exponent and
-   EXT_gpu_shader4. 3.1 waits for buffer textures, 3.2 for user geometry shaders and seamless cube maps. Multisampled round points and stippled lines
-   (coverage per sample in the FS through `SV_Coverage`).
+   tests/host/run_tests.sh as `svga_caps`) give GL 3.1 with EXT_transform_feedback, NV_conditional_render,
+   ARB_occlusion_query2, ARB_timer_query, EXT_texture_integer, EXT_packed_float, EXT_texture_shared_exponent,
+   EXT_gpu_shader4, ARB_texture_buffer_object and EXT_texture_snorm. 3.2 waits for user geometry shaders with
+   layered targets and seamless cube maps. Multisampled round points and stippled lines (coverage per sample in the FS
+   through `SV_Coverage`).
 3. The shared `fixed_driver.h` rig does not apply: the driver has no fixed-function hooks, libGL's generated shaders
    take that path.

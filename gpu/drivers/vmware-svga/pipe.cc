@@ -482,7 +482,8 @@ uint32_t view_fmt(uint32_t fmt) {
     }
 }
 
-uint32_t srv(SvgaDev& d, const Res& r, const P::Texture& t) {
+// elem: the first element of a buffer view
+uint32_t srv(SvgaDev& d, const Res& r, const P::Texture& t, uint32_t elem = 0) {
     using T = abi::PipeTexTarget;
     uint32_t dim = kResTexture2d, first = t.first_layer, layers = P::view_layers(t);
     switch (t.target) {
@@ -491,7 +492,7 @@ uint32_t srv(SvgaDev& d, const Res& r, const P::Texture& t) {
     case T::kCube: case T::kCubeArray: dim = kResTextureCube; break;
     case T::kBuffer: {
         const uint32_t n = t.width;
-        const uint32_t w[] = {r.sid, svga_fmt(t.fmt), kResBuffer, 0u, n, 0u, 0u};
+        const uint32_t w[] = {r.sid, svga_fmt(t.fmt), kResBuffer, elem, n, 0u, 0u}; // D:852-874 first element, count
         return obj_get(d, kCoSrView, w, 7, r.sid);
     }
     default: break;
@@ -881,13 +882,15 @@ bool bind_textures(SvgaDev& d, const P::State& st, uint32_t stage, const S::Modu
         const P::TexBinding& tb = st.tex[stage][sm.unit];
         if (!tb.bound()) continue;
         Res* r;
+        uint32_t elem = 0;
         if (tb.tex.target == abi::PipeTexTarget::kBuffer) {
-            uint32_t o;
-            r = buffer_res(d, tb.tex.mem, kBufFlags, o);
-            if (o) return false; // texel buffers from the start of their BO only (UNVERIFIED element offsets)
+            const uint32_t es = P::fmt_info(tb.tex.fmt).bytes;
+            r = buffer_res(d, tb.tex.mem, kBufFlags, elem);
+            if (elem % es) return false; // views start at an element (GL 4.3's TEXTURE_BUFFER_OFFSET_ALIGNMENT is 16)
+            elem /= es;
         } else r = tex_res(d, tb.tex);
         if (!r || !b.add(r)) return false;
-        views[sm.unit] = srv(d, *r, tb.tex);
+        views[sm.unit] = srv(d, *r, tb.tex, elem);
         if (sm.target != S::TexTarget::kBuffer && !S::is_ms(sm.target)) samps[sm.unit] = sampler(d, tb.samp);
         if (views[sm.unit] == kInvalidId) return false;
         for (uint32_t c = 0; c < 4; ++c) key.swz[sm.unit][c] = tb.tex.swizzle[c];
@@ -2047,6 +2050,7 @@ void caps(FbDev* self, abi::PipeCaps& c) {
     c.max_point_size = c.max_line_width = fb32(4096.0f); // the driver's GS, as the software pipe
     c.sample_counts = d.gb.px ? px(d).ms_counts : 1u, c.max_aniso = 16;
     c.samples_bits = 64; // OCCLUSION64 (query.cc)
+    c.max_texel_buffer = 1u << 27; // D3D10_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP
     c.max_xfb_components = 64; // D3D10's 64 stream output entries of up to four components, GL 3.0's 64 interleaved
 }
 
