@@ -26,7 +26,7 @@ enum class Feat : uint16_t {
     kHalti3 = 6 << 5 | 9, kHalti4 = 6 << 5 | 14, kRsDepthStencilNative = 6 << 5 | 27, kHalti5 = 6 << 5 | 29,
     kBltEngine = 6 << 5 | 31,
     kCache128b256bPerLine = 7 << 5 | 14, kNewGpipe = 7 << 5 | 19, kNoDxt = 7 << 5 | 24,
-    kRsNewBaseAddr = 8 << 5 | 2, kBitSecurity = 8 << 5 | 21, kNoOneConstLimit = 9 << 5 | 18,
+    kRsNewBaseAddr = 8 << 5 | 2, kSupportMovai = 8 << 5 | 12, kBitSecurity = 8 << 5 | 21, kNoOneConstLimit = 9 << 5 | 18,
     kDec400 = 11 << 5 | 9, kSecurityAhb = 11 << 5 | 14, kWidelineTriangleEmu = 11 << 5 | 31,
 };
 constexpr uint32_t kFeatWords = 13;

@@ -47,6 +47,7 @@ using TexFn = std::function<void(const TexReq&, uint32_t out[4][kLanes])>;
 // LOAD: the dword at a GPU address, false where nothing is mapped
 using MemFn = std::function<bool(uint32_t addr, uint32_t& out)>;
 
+inline bool g_trace = false; // print every write of lane 0
 namespace detail {
 
 using u128 = unsigned __int128;
@@ -689,12 +690,14 @@ struct Machine {
 
     std::vector<uint32_t> temps;      // [temp][component][lane]
     int32_t addr[4][kLanes] = {};     // address register a.xyzw per lane
+    uint8_t addr_set[kLanes] = {};    // components of a written per lane; reading another is an error
     static constexpr uint32_t kMaxErrors = 32;
     static constexpr size_t kCallDepth = 4; // UNVERIFIED: hardware call stack depth unknown
 
     void reset() {
         temps.assign(size_t(cfg.temps) * 4 * kLanes, 0);
         std::memset(addr, 0, sizeof(addr));
+        std::memset(addr_set, 0, sizeof(addr_set));
         killed = 0;
     }
 
@@ -763,6 +766,7 @@ private:
             return true;
         }
         uint32_t sc = (s.swiz >> (2 * c)) & 3;
+        if (s.amode && !addr_ok(s.amode, lane, pc)) return false;
         int64_t idx = int64_t(s.reg) + (s.amode ? addr[s.amode - 1][lane] : 0);
         uint32_t val;
         if (s.rgroup == RG_TEMP) {
@@ -794,12 +798,23 @@ private:
         return true;
     }
 
+    // UNVERIFIED: what a component of a holds before MOVAR or MOVAI writes it; reading it then is an error
+    bool addr_ok(uint32_t amode, uint32_t lane, uint32_t pc) {
+        if (addr_set[lane] >> (amode - 1) & 1) return true;
+        error(pc, std::string("address register a.") + "xyzw"[amode - 1] + " read before it was written");
+        return false;
+    }
+
     bool write(const detail::Inst& in, uint32_t lane, const uint32_t res[4], uint32_t pc) {
+        if (in.dst_amode && !addr_ok(in.dst_amode, lane, pc)) return false;
         int64_t idx = int64_t(in.dst_reg) + (in.dst_amode ? addr[in.dst_amode - 1][lane] : 0);
         if (idx < 0 || idx >= int64_t(cfg.temps)) {
             error(pc, "destination temp index " + std::to_string(idx) + " out of range");
             return false;
         }
+        if (lane == 0 && g_trace)
+            std::fprintf(stderr, "TRACE %u t%d %g %g %g %g a=%d,%d,%d,%d\n", pc, int(idx), detail::f32(res[0]), detail::f32(res[1]),
+                         detail::f32(res[2]), detail::f32(res[3]), addr[0][0], addr[1][0], addr[2][0], addr[3][0]);
         for (uint32_t c = 0; c < 4; ++c)
             if (in.mask >> c & 1)
                 temps[(size_t(idx) * 4 + c) * kLanes + lane] = in.sat && in.type == detail::T_F32 ? detail::sat_f(res[c]) : res[c];
@@ -883,7 +898,7 @@ private:
             for (uint32_t l = 0; l < kLanes; ++l)
                 if (ex >> l & 1)
                     for (uint32_t c = 0; c < 4; ++c)
-                        if (in.mask >> c & 1) addr[c][l] = res[l][c];
+                        if (in.mask >> c & 1) addr[c][l] = res[l][c], addr_set[l] |= uint8_t(1u << c);
             advance();
             return true;
         }
@@ -1119,6 +1134,7 @@ private:
         int64_t sampler[kLanes] = {};
         for (uint32_t l = 0; l < kLanes; ++l) {
             if (!(ex >> l & 1)) continue;
+            if (in.tex_amode && !addr_ok(in.tex_amode, l, pc)) return false;
             sampler[l] = int64_t(in.tex_id) + (in.tex_amode ? addr[in.tex_amode - 1][l] : 0);
             if (sampler[l] < 0) {
                 error(pc, "negative sampler index");

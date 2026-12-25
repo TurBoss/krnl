@@ -27,6 +27,7 @@ ShaderLimits shader_limits(const Ident& id) {
     const TexUnits u = tex_units(id);
     l.fs_units = u.fs, l.vs_units = u.vs, l.vs_sampler_base = u.vs_base;
     l.rts = l.halti >= 2 ? 8 : l.halti >= 0 ? 4 : 1;
+    l.movai = id.has(Feat::kSupportMovai);
     return l;
 }
 
@@ -76,7 +77,9 @@ Src with_swz(Src s, uint8_t swz) {
     return s;
 }
 
-bool same_reg(const Src& a, const Src& b) { return a.use && b.use && a.group == b.group && a.reg == b.reg; }
+bool same_reg(const Src& a, const Src& b) { return a.use && b.use && a.group == b.group && a.reg == b.reg && a.amode == b.amode; }
+
+uint32_t fbits(float f) { return __builtin_bit_cast(uint32_t, f); }
 
 class Cg {
 public:
@@ -104,6 +107,31 @@ private:
     uint32_t _out_base = 0, _tmp_base = 0, _scr_base = 0, _scr = 0, _scr_max = 0, _loops = 0;
     uint32_t _consts = 0; // scalar constants of the compiler after the module's immediates
     const char* _err = nullptr;
+    // Relative addressing: each indexed temp array group and constant buffer has a zero register (vec4) behind it
+    // and, with float indices (before HALTI2), one ahead; indices clamp onto them, so reads outside give 0
+    gpu::Vec<uint32_t> _treg;              // GC register of each module temp
+    gpu::Vec<uint32_t> _gfirst, _gend;     // temp array groups (overlapping arrays merged)
+    gpu::Vec<uint32_t> _zeros;             // zero registers, cleared in the prologue
+    bool _rel_t = false, _rel_c = false;
+    // Address register components: what each holds; uniforms are indexed through a.y to a.w only (UNVERIFIED:
+    // SH_NO_INDEX_CONST_ON_A0 of the blob's feature database)
+    struct Addr {
+        bool valid = false;
+        bool cbuf = false;
+        uint8_t comp = 0;
+        uint32_t rel = 0, region = 0, off = 0, age = 0;
+    };
+    Addr _a[4];
+    uint8_t _a_busy = 0;
+    uint32_t _a_clock = 0;
+    // A destination written through a scratch register after the instruction: relative, or an array element
+    // that a relative source of the same instruction may read
+    bool _via = false;
+    struct Pend {
+        bool use = false;
+        sh::Dst d;
+        uint32_t reg = 0;
+    } _pend;
 
     bool fail(const char* why) {
         if (!_err) _err = why;
@@ -117,6 +145,13 @@ private:
     Type ftype() const { return _l.ints() ? Type::kU32 : Type::kF32; } // of booleans
 
     bool layout();
+    bool layout_temps();
+    int32_t array_of(uint32_t t) const;
+    int32_t addr(uint32_t rel, uint8_t rc, bool cbuf, uint32_t region, uint32_t off, uint32_t len);
+    bool rel_array(uint32_t index, uint32_t& ai);
+    void addr_written(const sh::Dst& d);
+    void flush_dst();
+    void trunc_to(const Dst& d, Src a, bool sat = false);
     Src opnd(const sh::Src& s, bool float_mods = true);
     Src konst(uint32_t bits);
     bool dst(const sh::Dst& d, Dst& out);
@@ -133,9 +168,12 @@ private:
     }
     void scalar(Opc op, const Dst& d, bool sat, Src a, bool two_factor);
     void floor_to(uint32_t reg, Src a, bool ceil);
+    uint32_t sign_zero(Src a);
     bool inst(const sh::Inst& in);
+    bool inst_body(const sh::Inst& in, sh::OpClass cls);
     bool float_op(const sh::Inst& in, const Dst& d, bool sat);
     bool int_op(const sh::Inst& in, const Dst& d);
+    bool addr_op(const sh::Inst& in, const Dst& d);
     bool flow(const sh::Inst& in);
     bool tex(const sh::Inst& in);
     bool txs(const sh::Inst& in, sh::TexTarget bt);
@@ -196,7 +234,7 @@ bool Cg::layout() {
     }
     if (!fs && _o.depth_clamp) _s.zw_reg = static_cast<uint8_t>(regs++);
     _tmp_base = regs;
-    _scr_base = _tmp_base + _m.temps;
+    if (!layout_temps()) return false;
     if (!_m.images.empty()) return fail("images");
     // Storage buffers are read with LOAD (HALTI2, Mesa's UBO loads), the address a driver uniform
     if (!_m.sbufs.empty() && !_l.ints()) return fail("storage buffers before HALTI2");
@@ -212,8 +250,8 @@ bool Cg::layout() {
         if (s.unit >= (fs ? _l.fs_units : _l.vs_units)) return fail("texture unit");
     }
     if (!_s.cbuf_base.resize(_m.cbufs.size())) return fail("out of memory");
-    uint32_t u = 0;
-    for (uint32_t i = 0; i < _m.cbufs.size(); ++i) _s.cbuf_base[i] = u, u += _m.cbufs[i].vec4s;
+    uint32_t u = _rel_c && !_l.ints() && !_m.cbufs.empty() ? 1 : 0;
+    for (uint32_t i = 0; i < _m.cbufs.size(); ++i) _s.cbuf_base[i] = u, u += _m.cbufs[i].vec4s + (_rel_c ? 1 : 0);
     _s.in_uniform_base = u;
     for (uint32_t i = 0; i < _m.inputs.size(); ++i) u += _s.in_reg[i] == Shader::kNoReg;
     // Driver uniforms and spare TE units the texture instructions need
@@ -275,6 +313,158 @@ bool Cg::layout() {
     return true;
 }
 
+// GC registers of the module temps. Arrays that are indexed get zero registers around their group.
+bool Cg::layout_temps() {
+    for (const sh::Inst& in : _m.code) {
+        const uint8_t ns = sh::op_info(in.op).srcs;
+        for (uint8_t i = 0; i < ns && i < 3; ++i) {
+            if (in.src[i].rel == sh::kNoRel) continue;
+            if (in.src[i].file == sh::File::kTemp) _rel_t = true;
+            else if (in.src[i].file == sh::File::kConst) _rel_c = true;
+            else return fail("relative addressing of this file");
+        }
+        _rel_t |= in.dst.rel != sh::kNoRel;
+    }
+    if (!_treg.resize(_m.temps)) return fail("out of memory");
+    // groups of overlapping arrays in the order of their first temp
+    for (const sh::TempArray& a : _m.arrays) {
+        uint32_t f = a.first, e = a.first + a.len;
+        for (uint32_t g = 0; g < _gfirst.size();) {
+            if (_gfirst[g] < e && f < _gend[g]) {
+                f = _gfirst[g] < f ? _gfirst[g] : f, e = _gend[g] > e ? _gend[g] : e;
+                _gfirst[g] = _gfirst.back(), _gend[g] = _gend.back(), _gfirst.pop(), _gend.pop();
+                g = 0;
+                continue;
+            }
+            ++g;
+        }
+        uint32_t at = 0;
+        while (at < _gfirst.size() && _gfirst[at] < f) ++at;
+        if (!_gfirst.push(0) || !_gend.push(0)) return fail("out of memory");
+        for (uint32_t k = static_cast<uint32_t>(_gfirst.size()) - 1; k > at; --k) _gfirst[k] = _gfirst[k - 1], _gend[k] = _gend[k - 1];
+        _gfirst[at] = f, _gend[at] = e;
+    }
+    const bool before = _rel_t && !_l.ints();
+    uint32_t r = _tmp_base, g = 0, last = ~0u;
+    for (uint32_t t = 0; t < _m.temps; ++t) {
+        // the zero register behind the group before serves as the one ahead of this one
+        if (before && g < _gfirst.size() && _gfirst[g] == t && last != t) {
+            if (!_zeros.push(r++)) return fail("out of memory");
+        }
+        _treg[t] = r++;
+        if (_rel_t && g < _gfirst.size() && _gend[g] == t + 1) {
+            if (!_zeros.push(r++)) return fail("out of memory");
+            last = t + 1, ++g;
+        }
+    }
+    _scr_base = r;
+    return true;
+}
+
+// The first array holding temp t, as the IR picks it for a relative index; -1: none
+int32_t Cg::array_of(uint32_t t) const {
+    for (uint32_t i = 0; i < _m.arrays.size(); ++i)
+        if (t >= _m.arrays[i].first && t - _m.arrays[i].first < _m.arrays[i].len) return static_cast<int32_t>(i);
+    return -1;
+}
+
+// The array of a relative temp access; it has to fill its group, whose zero registers stand for its bounds
+bool Cg::rel_array(uint32_t index, uint32_t& ai) {
+    const int32_t a = array_of(index);
+    if (a < 0) return fail("relative temp outside of an array");
+    ai = static_cast<uint32_t>(a);
+    const sh::TempArray& ar = _m.arrays[ai];
+    for (uint32_t g = 0; g < _gfirst.size(); ++g)
+        if (_gfirst[g] <= ar.first && ar.first < _gend[g])
+            return (_gfirst[g] == ar.first && _gend[g] == ar.first + ar.len) || fail("relative addressing of overlapping temp arrays");
+    return fail("relative temp outside of an array");
+}
+
+// Address register component holding element off + r[rel].rc of a region of len vec4s, clamped onto the zero
+// registers: integers (HALTI2) to [0, len] unsigned from the region's first register, float indices to
+// [0, len + 1] from the zero register ahead (NaN to 0). -1 when no component is free.
+int32_t Cg::addr(uint32_t rel, uint8_t rc, bool cbuf, uint32_t region, uint32_t off, uint32_t len) {
+    for (uint32_t c = 0; c < 4; ++c) {
+        Addr& x = _a[c];
+        if (x.valid && x.rel == rel && x.comp == rc && x.cbuf == cbuf && x.region == region && x.off == off) {
+            _a_busy |= static_cast<uint8_t>(1u << c), x.age = ++_a_clock;
+            return static_cast<int32_t>(c);
+        }
+    }
+    int32_t c = -1;
+    for (uint32_t k = cbuf ? 1 : 0; k < 4; ++k) {
+        if (_a_busy >> k & 1) continue;
+        if (c < 0 || !_a[k].valid || (_a[c].valid && _a[k].age < _a[c].age)) c = static_cast<int32_t>(k);
+        if (!_a[k].valid) break;
+    }
+    if (c < 0) {
+        fail("too many relative operands in one instruction");
+        return -1;
+    }
+    const Src idx = isa::temp(_treg[rel], isa::swiz_rep(rc));
+    const uint32_t t = scratch();
+    const Dst tx = isa::temp_dst(t, 0x1);
+    const Src ts = isa::temp(t, isa::swiz_rep(0));
+    Inst mv;
+    mv.dst.mask = static_cast<uint8_t>(1u << c);
+    if (_l.ints()) {
+        Src e = idx;
+        if (off) emit(alu(Opc::kAdd, Type::kS32, tx, idx, {}, konst(off))), e = ts;
+        // negative indices are large unsigned ones: both become len
+        emit(alu(Opc::kSelect, Type::kU32, tx, e, konst(len), e, Cond::kGt));
+        if (_l.movai) {
+            mv.op = Opc::kMovai, mv.type = Type::kU32;
+        } else {
+            emit(alu(Opc::kI2f, Type::kU32, tx, ts, {}, {}));
+            mv.op = Opc::kMovar;
+        }
+    } else {
+        emit(alu(Opc::kAdd, Type::kF32, tx, idx, {}, konst(fbits(static_cast<float>(off + 1)))));
+        emit(alu(Opc::kSelect, Type::kF32, tx, konst(0), ts, konst(0), Cond::kLe));
+        emit(alu(Opc::kSelect, Type::kF32, tx, ts, konst(fbits(static_cast<float>(len + 1))), ts, Cond::kGt));
+        mv.op = Opc::kMovar;
+    }
+    mv.src[2] = ts;
+    emit(mv);
+    _a[c] = {true, cbuf, rc, rel, region, off, ++_a_clock};
+    _a_busy |= static_cast<uint8_t>(1u << c);
+    return c;
+}
+
+// A write of the module ends what the address register holds of it
+void Cg::addr_written(const sh::Dst& d) {
+    if (d.file != sh::File::kTemp) return;
+    const int32_t arr = d.rel != sh::kNoRel ? array_of(d.index) : -1;
+    for (Addr& x : _a) {
+        if (!x.valid) continue;
+        if (d.rel == sh::kNoRel ? x.rel == d.index && (d.mask >> x.comp & 1) : array_of(x.rel) == arr) x.valid = false;
+    }
+}
+
+// The pending destination from its scratch register; out of range relative writes land in the zero registers,
+// which are cleared again
+void Cg::flush_dst() {
+    if (!_pend.use) return;
+    _pend.use = false;
+    const sh::Dst& d = _pend.d;
+    if (d.rel == sh::kNoRel) {
+        const uint32_t reg = d.file == sh::File::kTemp ? _treg[d.index] : _out_base + d.index;
+        emit(alu(Opc::kMov, ftype(), isa::temp_dst(reg, d.mask), {}, {}, isa::temp(_pend.reg)));
+        return;
+    }
+    uint32_t ai = 0;
+    if (!rel_array(d.index, ai)) return;
+    const sh::TempArray& ar = _m.arrays[ai];
+    const int32_t c = addr(d.rel, d.rel_comp, false, ai, d.index - ar.first, ar.len);
+    if (c < 0) return;
+    const uint32_t base = _treg[ar.first];
+    Dst o = isa::temp_dst(_l.ints() ? base : base - 1, d.mask);
+    o.amode = static_cast<uint8_t>(c + 1);
+    emit(alu(Opc::kMov, ftype(), o, {}, {}, isa::temp(_pend.reg)));
+    if (!_l.ints()) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(base - 1, d.mask), {}, {}, konst(0)));
+    emit(alu(Opc::kMov, ftype(), isa::temp_dst(base + ar.len, d.mask), {}, {}, konst(0)));
+}
+
 // Scalar constant of the compiler: an inline immediate where the cores have them, else a uniform
 Src Cg::konst(uint32_t bits) {
     if (_l.immediates()) {
@@ -294,12 +484,21 @@ Src Cg::konst(uint32_t bits) {
 Src Cg::opnd(const sh::Src& s, bool float_mods) {
     Src r;
     if (s.file == sh::File::kNone) return r;
-    if (s.rel != sh::kNoRel) {
-        fail("relative addressing");
-        return r;
-    }
     switch (s.file) {
-    case sh::File::kTemp: r = isa::temp(_tmp_base + s.index); break;
+    case sh::File::kTemp: {
+        if (s.rel == sh::kNoRel) {
+            r = isa::temp(_treg[s.index]);
+            break;
+        }
+        uint32_t ai = 0;
+        if (!rel_array(s.index, ai)) return r;
+        const sh::TempArray& ar = _m.arrays[ai];
+        const int32_t c = addr(s.rel, s.rel_comp, false, ai, s.index - ar.first, ar.len);
+        if (c < 0) return r;
+        r = isa::temp(_treg[ar.first] - (_l.ints() ? 0 : 1));
+        r.amode = static_cast<uint8_t>(c + 1);
+        break;
+    }
     case sh::File::kInput:
         if (s.index < _s.in_reg.size() && _s.in_reg[s.index] == Shader::kNoReg) {
             uint32_t k = 0;
@@ -317,7 +516,14 @@ Src Cg::opnd(const sh::Src& s, bool float_mods) {
             fail("constant buffer");
             return r;
         }
-        r = isa::uniform(_s.cbuf_base[k] + s.index);
+        if (s.rel == sh::kNoRel) {
+            r = isa::uniform(_s.cbuf_base[k] + s.index);
+            break;
+        }
+        const int32_t c = addr(s.rel, s.rel_comp, true, k, s.index, _m.cbufs[k].vec4s);
+        if (c < 0) return r;
+        r = isa::uniform(_s.cbuf_base[k] - (_l.ints() ? 0 : 1));
+        r.amode = static_cast<uint8_t>(c + 1);
         break;
     }
     case sh::File::kImm: {
@@ -343,8 +549,13 @@ Src Cg::opnd(const sh::Src& s, bool float_mods) {
 }
 
 bool Cg::dst(const sh::Dst& d, Dst& out) {
-    if (d.rel != sh::kNoRel) return fail("relative addressing");
-    if (d.file == sh::File::kTemp) out = isa::temp_dst(_tmp_base + d.index, d.mask);
+    if ((d.rel != sh::kNoRel || _via) && d.file == sh::File::kTemp) {
+        _pend = {true, d, scratch()};
+        out = isa::temp_dst(_pend.reg, d.mask);
+        return true;
+    }
+    if (d.rel != sh::kNoRel) return fail("relative addressing of this file");
+    if (d.file == sh::File::kTemp) out = isa::temp_dst(_treg[d.index], d.mask);
     else if (d.file == sh::File::kOutput) out = isa::temp_dst(_out_base + d.index, d.mask);
     else return fail("destination file");
     return true;
@@ -365,7 +576,7 @@ void Cg::emit(Inst in) {
             Src u = s;
             u.swz = isa::kSwzId, u.neg = u.abs = false;
             if (!_code.push(alu(Opc::kMov, Type::kF32, isa::temp_dst(t), {}, {}, u))) fail("out of memory");
-            s.group = isa::Group::kTemp, s.reg = static_cast<uint16_t>(t);
+            s.group = isa::Group::kTemp, s.reg = static_cast<uint16_t>(t), s.amode = 0;
         }
     }
     if (!_code.push(in)) fail("out of memory");
@@ -410,12 +621,28 @@ void Cg::floor_to(uint32_t reg, Src a, bool ceil) {
         return;
     }
     // floor = a - frc(a), ceil = a + frc(-a)
-    const uint32_t f = scratch();
+    const uint32_t f = scratch(), z = ceil ? sign_zero(a) : 0;
     Src n = a;
     if (ceil) n.neg = !n.neg;
     emit(alu(Opc::kFrc, Type::kF32, isa::temp_dst(f), {}, {}, n));
     emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(reg), a, {}, isa::Src{true, isa::Group::kTemp, static_cast<uint16_t>(f),
                                                                          isa::kSwzId, !ceil, false, 0}));
+    if (ceil) emit(alu(Opc::kSelect, Type::kF32, isa::temp_dst(reg), isa::temp(reg), isa::temp(reg), isa::temp(z), Cond::kNz));
+}
+
+// a · 0 into scratch: zeros with the sign of a, for results where x + -x gave +0 (ceil(-0.5), round(-0.25) are -0)
+uint32_t Cg::sign_zero(Src a) {
+    const uint32_t z = scratch();
+    emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(z), a, konst(0), {}));
+    return z;
+}
+
+// trunc(a) into d: ceil below 0, floor from 0
+void Cg::trunc_to(const Dst& d, Src a, bool sat) {
+    const uint32_t fl = scratch(), ce = scratch();
+    floor_to(fl, a, false);
+    floor_to(ce, a, true);
+    emit(alu(Opc::kSelect, Type::kF32, d, a, isa::temp(ce), isa::temp(fl), Cond::kLz, sat));
 }
 
 bool Cg::float_op(const sh::Inst& in, const Dst& d, bool sat) {
@@ -499,13 +726,7 @@ bool Cg::float_op(const sh::Inst& in, const Dst& d, bool sat) {
         vec(Opc::kAdd, isa::temp(p), {}, neg_n);
         break;
     }
-    case sh::Op::kTrunc: {
-        const uint32_t fl = scratch(), ce = scratch();
-        floor_to(fl, a, false);
-        floor_to(ce, a, true);
-        vec(Opc::kSelect, a, isa::temp(ce), isa::temp(fl), Cond::kLz);
-        break;
-    }
+    case sh::Op::kTrunc: trunc_to(d, a, sat); break;
     case sh::Op::kRound: {
         // t = floor(a + 0.5), less 1 where a + 0.5 is a whole odd number (half to even)
         const uint32_t h = scratch(), t = scratch(), tie = scratch(), odd = scratch();
@@ -519,7 +740,8 @@ bool Cg::float_op(const sh::Inst& in, const Dst& d, bool sat) {
         emit(alu(Opc::kMul, f, isa::temp_dst(tie), isa::temp(tie), isa::temp(odd), {}));
         Src neg_tie = isa::temp(tie);
         neg_tie.neg = true;
-        vec(Opc::kAdd, isa::temp(t), {}, neg_tie);
+        emit(alu(Opc::kAdd, f, isa::temp_dst(t), isa::temp(t), {}, neg_tie));
+        vec(Opc::kSelect, isa::temp(t), isa::temp(t), isa::temp(sign_zero(a)), Cond::kNz);
         break;
     }
     case sh::Op::kDdx: vec(Opc::kDsx, a, {}, a); break;
@@ -557,21 +779,20 @@ bool Cg::float_op(const sh::Inst& in, const Dst& d, bool sat) {
 }
 
 bool Cg::int_op(const sh::Inst& in, const Dst& d) {
-    if (!_l.ints()) return fail("integer operations need HALTI2");
+    if (!_l.ints()) return addr_op(in, d);
     const Src a = opnd(in.src[0], false), b = opnd(in.src[1], false);
     const Type s = Type::kS32, u = Type::kU32;
     auto vec = [&](Opc op, Type t, Src s0, Src s1, Src s2, Cond cd = Cond::kTrue) { emit(alu(op, t, d, s0, s1, s2, cd)); };
-    Src nb = b;
-    nb.neg = true;
+    // an integer immediate has no neg bit (it is value bit 17): the negated value instead
+    auto ineg = [&](const sh::Src& ir, Src x) {
+        if (x.group == isa::Group::kImm) return konst(0u - _m.imm[size_t{ir.index} * 4 + comp(ir.swizzle, 0)]);
+        x.neg = !x.neg;
+        return x;
+    };
     switch (in.op) {
     case sh::Op::kIAdd: vec(Opc::kAdd, s, a, {}, b); break;
-    case sh::Op::kISub: vec(Opc::kAdd, s, a, {}, nb); break;
-    case sh::Op::kINeg: {
-        Src na = a;
-        na.neg = true;
-        vec(Opc::kAdd, s, konst(0), {}, na);
-        break;
-    }
+    case sh::Op::kISub: vec(Opc::kAdd, s, a, {}, ineg(in.src[1], b)); break;
+    case sh::Op::kINeg: vec(Opc::kAdd, s, konst(0), {}, ineg(in.src[0], a)); break;
     case sh::Op::kIAbs: vec(Opc::kIabs, s, {}, {}, a); break;
     case sh::Op::kIMul: {
         // scalar unit: one instruction per distinct pair of source components
@@ -620,6 +841,33 @@ bool Cg::int_op(const sh::Inst& in, const Dst& d) {
     case sh::Op::kF2U: vec(Opc::kF2i, u, a, {}, {}); break;
     default: return fail("integer division or operation");
     }
+    return true;
+}
+
+// Before HALTI2 the relative indices are floats of the integer values (check_addresses): F2I truncates, IAdd and
+// ISub add the immediate's integers as floats
+bool Cg::addr_op(const sh::Inst& in, const Dst& d) {
+    if (in.op == sh::Op::kF2I) {
+        trunc_to(d, opnd(in.src[0], false));
+        return true;
+    }
+    if (in.op != sh::Op::kIAdd && in.op != sh::Op::kISub) return fail("integer operations need HALTI2");
+    const uint32_t k = in.src[0].file == sh::File::kImm ? 0 : 1;
+    const sh::Src& im = in.src[k];
+    if (im.file != sh::File::kImm || in.src[1 - k].file != sh::File::kTemp) return fail("integer operations need HALTI2");
+    const Src x = opnd(in.src[1 - k], false);
+    const bool via = x.group == isa::Group::kTemp && x.reg == d.reg;
+    const uint32_t t = via ? scratch() : d.reg;
+    for (uint32_t c = 0; c < 4; ++c) {
+        if (!(d.mask >> c & 1)) continue;
+        int32_t v = static_cast<int32_t>(_m.imm[size_t{im.index} * 4 + comp(im.swizzle, c)]);
+        if (in.op == sh::Op::kISub) v = k ? -v : v;
+        Src xs = x;
+        if (in.op == sh::Op::kISub && !k) xs.neg = !xs.neg;
+        emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(t, static_cast<uint8_t>(1u << c)), with_swz(xs, rep_of(x.swz, c)), {},
+                 konst(fbits(static_cast<float>(v)))));
+    }
+    if (via) emit(alu(Opc::kMov, Type::kF32, d, {}, {}, isa::temp(t)));
     return true;
 }
 
@@ -1053,9 +1301,25 @@ Src Cg::drv_src(uint8_t kind, uint8_t unit) {
 }
 
 bool Cg::inst(const sh::Inst& in) {
-    _scr = 0;
+    _scr = 0, _a_busy = 0;
     const sh::OpClass cls = sh::op_info(in.op).cls;
-    if (cls == sh::OpClass::kCtl) return flow(in);
+    if (cls == sh::OpClass::kCtl) {
+        // the address register differs between the paths that meet at a label
+        for (Addr& x : _a) x.valid = false;
+        const bool ok = flow(in);
+        for (Addr& x : _a) x.valid = false;
+        return ok;
+    }
+    _via = false;
+    if (in.dst.file == sh::File::kTemp && in.dst.rel == sh::kNoRel && array_of(in.dst.index) >= 0)
+        for (uint32_t i = 0; i < sh::op_info(in.op).srcs && i < 3; ++i) _via |= in.src[i].file == sh::File::kTemp && in.src[i].rel != sh::kNoRel;
+    if (!inst_body(in, cls)) return false;
+    flush_dst();
+    addr_written(in.dst);
+    return !_err;
+}
+
+bool Cg::inst_body(const sh::Inst& in, sh::OpClass cls) {
     if (cls == sh::OpClass::kTex) return tex(in);
     if (in.op == sh::Op::kLdG) return load(in);
     if (cls != sh::OpClass::kF && cls != sh::OpClass::kI && cls != sh::OpClass::kAny) return fail("operation class");
@@ -1093,8 +1357,9 @@ const char* Cg::run() {
     return nullptr;
 }
 
-// Input fixups: vertex and instance id to integers, the front face to a boolean, two-sided colour
+// Input fixups: zero registers, vertex and instance id to integers, the front face to a boolean, two-sided colour
 void Cg::prologue() {
+    for (uint32_t z : _zeros) emit(alu(Opc::kMov, ftype(), isa::temp_dst(z), {}, {}, konst(0)));
     for (uint32_t i = 0; i < _m.inputs.size(); ++i)
         if (_m.stage == sh::Stage::kVertex && (_m.inputs[i].sem == sh::Sem::kVertexId || _m.inputs[i].sem == sh::Sem::kInstanceId))
             emit(alu(Opc::kF2i, Type::kS32, isa::temp_dst(_s.in_reg[i], 0x1), isa::temp(_s.in_reg[i]), {}, {}));
@@ -1297,11 +1562,78 @@ const char* check_booleans(const sh::Module& m) {
     return nullptr;
 }
 
+// Before HALTI2 relative indices are integers only as floats: the components of temps used as an index, and those
+// connected to them by MOV, IAdd and ISub, may only come from F2I, MOV of such a component, and IAdd or ISub of one and
+// an immediate, and serve only as an index or those operands. Checked on the module before its temps are packed.
+const char* check_addresses(const sh::Module& m) {
+    constexpr const char* kErr = "integers other than relative indices from floats need HALTI2";
+    gpu::Vec<uint8_t> a;
+    if (!a.resize(size_t{m.temps} * 4)) return "out of memory";
+    auto plain = [&](const sh::Src& s) { return s.file == sh::File::kTemp && s.rel == sh::kNoRel && s.index < m.temps; };
+    auto pdst = [&](const sh::Dst& d) { return d.file == sh::File::kTemp && d.rel == sh::kNoRel && d.index < m.temps; };
+    auto linked = [](sh::Op op) { return op == sh::Op::kMov || op == sh::Op::kIAdd || op == sh::Op::kISub; };
+    for (const sh::Inst& in : m.code) {
+        for (uint32_t i = 0; i < sh::op_info(in.op).srcs && i < 3; ++i)
+            if (in.src[i].rel != sh::kNoRel && in.src[i].rel < m.temps) a[size_t{in.src[i].rel} * 4 + (in.src[i].rel_comp & 3)] = 1;
+        if (in.dst.rel != sh::kNoRel && in.dst.rel < m.temps) a[size_t{in.dst.rel} * 4 + (in.dst.rel_comp & 3)] = 1;
+        if (in.op == sh::Op::kF2I && pdst(in.dst))
+            for (uint32_t c = 0; c < 4; ++c)
+                if (in.dst.mask >> c & 1) a[size_t{in.dst.index} * 4 + c] = 1;
+    }
+    for (bool more = true; more;) {
+        more = false;
+        for (const sh::Inst& in : m.code) {
+            if (!linked(in.op) || !pdst(in.dst)) continue;
+            for (uint32_t c = 0; c < 4; ++c) {
+                if (!(in.dst.mask >> c & 1)) continue;
+                uint8_t& dc = a[size_t{in.dst.index} * 4 + c];
+                for (uint32_t i = 0; i < sh::op_info(in.op).srcs; ++i) {
+                    if (!plain(in.src[i])) continue;
+                    uint8_t& sc = a[size_t{in.src[i].index} * 4 + comp(in.src[i].swizzle, c)];
+                    if (dc != sc) dc = sc = 1, more = true;
+                }
+            }
+        }
+    }
+    for (const sh::Inst& in : m.code) {
+        const uint32_t n = sh::op_info(in.op).srcs;
+        bool to_addr = false, from_addr = false;
+        if (pdst(in.dst))
+            for (uint32_t c = 0; c < 4; ++c) to_addr |= (in.dst.mask >> c & 1) && a[size_t{in.dst.index} * 4 + c];
+        // the components read: those of the mask, all of dot products, texture and memory operands, x of conditions
+        const sh::OpClass cls = sh::op_info(in.op).cls;
+        const bool all = (in.op >= sh::Op::kDp2 && in.op <= sh::Op::kDp4) || cls == sh::OpClass::kTex || cls == sh::OpClass::kMem;
+        const uint8_t rm = all ? 0xf : in.dst.file != sh::File::kNone ? in.dst.mask : 0x1;
+        for (uint32_t i = 0; i < n && i < 3; ++i) {
+            const sh::Src& s = in.src[i];
+            if (!plain(s)) continue;
+            for (uint32_t c = 0; c < 4; ++c) from_addr |= (rm >> c & 1) && a[size_t{s.index} * 4 + comp(s.swizzle, c)] != 0;
+        }
+        if (in.dst.file == sh::File::kTemp && in.dst.index < m.temps && in.dst.rel == sh::kNoRel) {
+            for (const sh::TempArray& ar : m.arrays)
+                if (to_addr && in.dst.index >= ar.first && in.dst.index - ar.first < ar.len) return kErr;
+        }
+        if (!to_addr && !from_addr) continue;
+        // writes of index components and their reads
+        bool ok = false;
+        if (in.op == sh::Op::kF2I) ok = to_addr && !from_addr;
+        else if (in.op == sh::Op::kMov) ok = to_addr && plain(in.src[0]) && !in.src[0].neg && !in.src[0].abs && !in.dst.sat;
+        else if (in.op == sh::Op::kIAdd || in.op == sh::Op::kISub) {
+            const bool i0 = in.src[0].file == sh::File::kImm, i1 = in.src[1].file == sh::File::kImm;
+            ok = to_addr && (i0 != i1) && plain(in.src[i0 ? 1 : 0]);
+        }
+        if (!ok || !pdst(in.dst)) return kErr;
+    }
+    return nullptr;
+}
+
 } // namespace
 
 const char* cg_compile(const ShaderLimits& lim, const sh::Module& m, Shader& out, const CgOptions& opt) {
-    if (!lim.ints())
+    if (!lim.ints()) {
         if (const char* err = check_booleans(m)) return err;
+        if (const char* err = check_addresses(m)) return err;
+    }
     // Temps packed by live range first: the cores have 64 or fewer per thread
     sh::Module packed;
     if (!packed.copy_header(m) || !packed.code.copy_from(m.code)) return "out of memory";

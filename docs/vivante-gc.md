@@ -300,7 +300,10 @@ Per generation (`shader_limits()` from the feature bits):
 - SIN/COS take x·2/π, or x/π on cores with fast transcendentals. With fast transcendentals LOG/SIN/COS return two
   factors whose product is the result (Mesa etnaviv_nir.c).
 - One distinct uniform per instruction unless SH_NO_ONECONST_LIMIT: the others go through a MOV to scratch.
-- Division is rcp·mul, pow is exp2(b·log2 a), round half to even from floor and frc.
+- Division is rcp·mul, pow is exp2(b·log2 a), round half to even from floor and frc. Emulated ceil and round
+  give zeros the sign of the operand (a SELECT against x·0), as IEEE ceil(−0.5) and roundeven(−0.25) are −0.
+- Integer immediates have no neg bit (it is value bit 17): ISub and INeg of an inline immediate take the negated
+  value instead.
 
 Textures: TEX becomes TEXLD; TXB and TXL become TEXLDB and TEXLDL with the bias or LOD in .w of the coordinate
 (Mesa etnaviv_nir_lower_texture.c); TXP divides by an RCP and MUL first; 1D textures sample row 0.5 of a 2D one;
@@ -328,12 +331,37 @@ Shader::kDrvSbufAddr), type u32, the dwords x up to the highest one the mask tak
 register where the mask has holes. Stores, atomics and images stay declined; the pipe reports no storage buffers to
 GL, so only the driver's own shaders load (indexed expanded lines).
 
+Relative addressing (indexed temp arrays and constant buffers) goes through the address register a.xyzw. HALTI2
+cores with SUPPORT_MOVAI (chipMinorFeatures7 bit 12) load it from integers with MOVAI; other HALTI2 cores convert
+with I2F and use MOVAR, which truncates floats (Mesa etnaviv_compiler_tgsi.c ARL, etnaviv.xml). Before HALTI2 the
+cores have no integers: an index is the float of its integer value. F2I becomes a float trunc and IAdd/ISub with an
+immediate a float ADD, as long as those components only serve as indices (ARB's ARL, GLSL's int(f) + k); other
+integer use is declined, checked on the module before compact_temps. Indices are clamped onto zero registers, so
+that reads outside give 0 and writes outside are dropped as the IR specifies, and nothing outside the temp or
+constant file is ever addressed:
+
+- every indexed temp array group (overlapping arrays merged; a relative operand needs its array to fill the group)
+  has a zero register behind it, and before HALTI2 one ahead; constant buffers that are indexed get a zero vec4
+  behind each, and before HALTI2 one ahead of the first (`Shader::cbuf_base` moves by it). The prologue clears the
+  temp ones, the driver's uniforms are zero-filled;
+- HALTI2: e = index + offset (ADD.s32), SELECT.u32 min(e, len) (negative indices are large unsigned ones), the
+  register field is the region's first register; earlier cores: s = index + offset + 1, SELECT 0 where s ≤ 0 or
+  NaN, min(s, len + 1), the register field is the zero register ahead;
+- a relative write goes to scratch first, then a MOV through the address register, after which the zero registers
+  it may have hit are cleared again. Writes of an array element that a relative source of the same instruction
+  reads go through scratch too;
+- the components of a are cached per (index temp, component, region, offset) and reused until the index temp or
+  the array holding it is written, and at every branch target or branch. Constant buffers are indexed through
+  a.y to a.w only, a.x is left to temps (the blob's SH_NO_INDEX_CONST_ON_A0, below). Up to four distinct relative
+  operands fit in one instruction; more are declined.
+
 The vertex id input (HALTI2 and later) holds the float the FE fetched; the prologue converts it with F2I.
 The front face comes from internal register 0, 1.0 on the PA's CW faces (Mesa etnaviv_compiler_nir.c,
 etnaviv_nir.c); the prologue compares it into a boolean of the variant's winding (CgOptions::front_ccw). With
 CgOptions::two_side it selects each colour input between its varying and that of the back colour.
 
-Not yet compiled (declined with a reason): relative addressing, integer division, system values other than
+Not yet compiled (declined with a reason): relative addressing of overlapping temp arrays, of inputs and
+outputs, and before HALTI2 of indices that are not F2I results moved by immediates; integer division, system values other than
 vertex id, instance id, FragCoord, front face and point coordinate, colour outputs past the core's render targets,
 doubles, stores and atomics, images, the other stages.
 
@@ -560,6 +588,13 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
   - LOAD: the operand layout (src0 offset, src1 base, as the newer etnaviv.xml and Mesa's UBO loads), dword c of the
     mask at address + 4c, 4-byte alignment, no bounds and no fault on unmapped addresses being needed by the driver
     (it binds whole buffers and clamps vertices), the VS reading memory the FE also reads in the same draw.
+- Relative addressing (UNVERIFIED): MOVAR truncating floats toward zero and MOVAI taking u32 (the simulator's
+  model); COMPS (bits 23-26) naming the address components with DST_USE clear and PMODE as the blob sets it for MOVAI
+  (disasm.cpp:181) and as for other ALU ops for MOVAR; an address register's range (the driver never needs more than
+  the temp or uniform file holds, indices are clamped first); the address register keeping its value across
+  branches within a thread (the driver reloads it after every branch target); a.x being usable for temps on cores
+  with SH_NO_INDEX_CONST_ON_A0 and a.y to a.w for uniforms on all cores; relative destinations (blob GC2000 code has
+  them, Mesa does not emit them); MOVAI on the cores that set SUPPORT_MOVAI (the GC7000 and GC8000 entries of hwdb).
 - Not implemented:
   - the BLT engine (GC7000 copies and clears; these cores have no RS and are not attached yet);
   - the PPU flop reset of some cores;

@@ -50,7 +50,7 @@ float u2f(uint32_t u) {
 }
 
 // What a component holds, for choosing operands and comparing results
-enum class Ty : uint8_t { kNone, kExact, kApprox, kInt, kBool };
+enum class Ty : uint8_t { kNone, kExact, kApprox, kInt, kBool, kAddr };
 
 struct Core {
     const char* name;
@@ -66,7 +66,7 @@ std::vector<Core> cores() {
     v.push_back({"HALTI0 (GC2000)", l});
     l.halti = 2, l.uniforms = 256, l.rts = 8;
     v.push_back({"HALTI2", l});
-    l.halti = 5, l.fast_transcendentals = true, l.one_const_limit = false, l.uniforms = 320, l.varyings = 16;
+    l.halti = 5, l.fast_transcendentals = true, l.one_const_limit = false, l.uniforms = 320, l.varyings = 16, l.movai = true;
     v.push_back({"HALTI5 (GC7000)", l});
     return v;
 }
@@ -79,12 +79,13 @@ struct Gen {
     sh::Module m;
     bool fs;
     uint32_t temps = 0, cbuf_vec4s = 0;
+    uint32_t idx = 0, arr = 0, arr_len = 0; // relative index temp (components of Ty::kAddr), the temp array
     std::vector<uint32_t> in_idx, out_idx;
     std::vector<Ty> ty;      // 4 per temp
     std::vector<Ty> out_ty;  // 4 per output
     std::vector<bool> reserved; // loop counters and flags of the enclosing loops
     uint32_t depth = 0, loops = 0;
-    bool killed = false;
+    bool killed = false, rel = false;
     uint32_t budget = 0;
 
     Gen(std::mt19937& r, const ShaderLimits& l, bool frag) : rng(r), lim(l), fs(frag) {}
@@ -114,7 +115,9 @@ struct Gen {
                 return true;
             }
             if ((want == Ty::kExact || want == Ty::kInt) && kind == 3) {
-                const uint32_t i = want == Ty::kInt ? m.imm_u(rng() % 64, rng() % 9, 0xfffffffdu, rng() % 1000)
+                const uint32_t k = static_cast<uint32_t>(rng());
+                const uint32_t i = want == Ty::kInt && chance(30) ? m.imm_u(k, k, k, k)
+                                   : want == Ty::kInt ? m.imm_u(rng() % 64, rng() % 9, 0xfffffffdu, rng() % 1000)
                                    : chance(50)      ? m.imm_f(0.5f, -2.0f, 3.0f, 0.25f)
                                                      : m.imm_f(1.5f, 1.5f, 1.5f, 1.5f);
                 s = sh::msrc(i, static_cast<uint8_t>(rng()));
@@ -260,6 +263,75 @@ struct Gen {
         for (uint32_t k = 0; k < 4; ++k)
             if (mk >> k & 1) out_ty[o * 4 + k] = depth ? Ty::kNone : kind;
     }
+    // Relative indices: F2I of an exact value (-1 to 3), before HALTI2 also of its floor (ARB's ARL), some moved by
+    // an immediate to reach outside of the array and the constant buffer
+    void make_index() {
+        sh::Src a;
+        if (!pick(Ty::kExact, a)) return;
+        mods(a);
+        const uint8_t mk = mask();
+        if (chance(30)) {
+            const uint32_t r = dst_temp();
+            emit(sh::Op::kFloor, sh::rdst(r, mk), a);
+            set(r, mk, Ty::kExact);
+            a = sh::rsrc(r);
+        }
+        emit(sh::Op::kF2I, sh::rdst(idx, mk), a);
+        set(idx, mk, Ty::kAddr);
+        if (chance(50)) {
+            const auto k = [&] { return static_cast<uint32_t>(static_cast<int32_t>(rnd(12)) - 4); };
+            const uint32_t im = m.imm_u(k(), k(), k(), k());
+            if (chance(50)) emit(sh::Op::kIAdd, sh::rdst(idx, mk), sh::rsrc(idx), sh::msrc(im));
+            else if (chance(50)) emit(sh::Op::kISub, sh::rdst(idx, mk), sh::rsrc(idx), sh::msrc(im));
+            else emit(sh::Op::kISub, sh::rdst(idx, mk), sh::msrc(im), sh::rsrc(idx));
+        }
+    }
+    bool index_comp(uint8_t& c) {
+        uint8_t cs[4];
+        uint32_t n = 0;
+        for (uint8_t k = 0; k < 4; ++k)
+            if (t(idx, k) == Ty::kAddr) cs[n++] = k;
+        if (!n) return false;
+        c = cs[rnd(n)];
+        return true;
+    }
+    // element k + r[idx].c of the array or the constant buffer; outside of them it reads 0
+    sh::Src rel_src() {
+        uint8_t c = 0;
+        if (!index_comp(c)) return {};
+        sh::Src s = arr_len && chance(50) ? sh::rsrc(arr + rnd(arr_len), static_cast<uint8_t>(rng())) : sh::csrc(0, rnd(cbuf_vec4s), static_cast<uint8_t>(rng()));
+        s.rel = idx, s.rel_comp = c;
+        return s;
+    }
+    void rel_read() {
+        sh::Src a = rel_src(), b;
+        if (a.file == sh::File::kNone) return;
+        mods(a);
+        const uint32_t r = dst_temp();
+        const uint8_t mk = mask();
+        const uint32_t k = rnd(4);
+        if (k == 0) emit(sh::Op::kMov, sh::rdst(r, mk), a);
+        else if (k == 1 && pick(Ty::kExact, b)) emit(sh::Op::kAdd, sh::rdst(r, mk), a, b);
+        else if (k == 2) emit(sh::Op::kMul, sh::rdst(r, mk), a, rel_src().file != sh::File::kNone ? rel_src() : a);
+        else emit(sh::Op::kMax, sh::rdst(r, mk), a, a);
+        set(r, mk, Ty::kExact);
+    }
+    // array writes: relative ones (dropped outside), direct ones from a relative source
+    void rel_write() {
+        uint8_t c = 0;
+        sh::Src a;
+        if (!arr_len || !index_comp(c) || !pick(Ty::kExact, a)) return;
+        mods(a);
+        sh::Dst d = sh::rdst(arr + rnd(arr_len), mask());
+        if (chance(30)) {
+            sh::Src b = rel_src();
+            if (b.file == sh::File::kNone) return;
+            emit(sh::Op::kAdd, d, a, b);
+            return;
+        }
+        d.rel = idx, d.rel_comp = c;
+        emit(chance(70) ? sh::Op::kMov : sh::Op::kFloor, d, a).dst.sat = chance(15);
+    }
     void derivative() {
         if (!fs || depth || killed) return;
         sh::Src a;
@@ -292,6 +364,9 @@ struct Gen {
             else if (k < 88 && depth < 3) if_block();
             else if (k < 91 && depth < 2 && loops < 3) loop_block();
             else if (k < 93 && fs) kill();
+            else if (k < 95 && rel) make_index();
+            else if (k < 98 && rel) rel_read();
+            else if (k < 100 && rel) rel_write();
             else float_op();
         }
     }
@@ -366,8 +441,20 @@ struct Gen {
         m.cbuf(0, cbuf_vec4s);
         temps = 4 + rnd(8);
         m.temp(temps);
-        ty.assign(size_t{temps} * 4, Ty::kNone);
+        // the index temp follows the others, so that only index operations pick it; then the array
+        rel = chance(40);
+        idx = m.temp(1);
+        ty.assign(size_t{temps + 1} * 4, Ty::kNone);
         reserved.assign(temps, false);
+        if (rel && chance(70)) {
+            arr_len = 1 + rnd(6), arr = m.temp(arr_len);
+            m.array(arr, arr_len);
+            for (uint32_t k = 0; k < arr_len; ++k) {
+                sh::Src a;
+                pick(Ty::kExact, a);
+                emit(sh::Op::kMov, sh::rdst(arr + k), a);
+            }
+        }
         // every temp starts with a value
         for (uint32_t r = 0; r < temps; ++r) {
             sh::Src a;
@@ -400,7 +487,10 @@ struct Gen {
 };
 
 // Lane values: four lanes of a 2x2 quad
+const float* g_in0x = nullptr; // overrides input 0 .x per lane
+
 float lane_val(uint32_t lane, uint32_t i, uint32_t c) {
+    if (g_in0x && i == 0 && c == 0) return g_in0x[lane];
     return 0.25f * static_cast<float>(lane) - 1.25f + 0.375f * static_cast<float>(c) + 0.5f * static_cast<float>(i % 3) -
            0.0625f * static_cast<float>((lane * 7 + c * 3 + i) % 5);
 }
@@ -532,7 +622,11 @@ void random_modules(const Core& core, uint32_t count, uint32_t seed, Stats& st) 
                 std::swap(g.out_ty[o * 4], g.out_ty[o * 4 + 2]);
             }
         std::string err, first;
+        // CG_TRACE=module CG_CORE=name-prefix: the simulator prints the writes of that module
+        gcsim::g_trace = std::getenv("CG_TRACE") && std::getenv("CG_CORE") && std::atoi(std::getenv("CG_TRACE")) == int(n) &&
+                         std::string(core.name).rfind(std::getenv("CG_CORE"), 0) == 0;
         const bool ran = sim_run(core.lim, g.m, s, s.code.data(), cbuf, got, &err);
+        gcsim::g_trace = false;
         const uint32_t diff = ran ? differences(g, want, got, &first) : 1;
         if (!check(ran && !diff, std::string(core.name) + " module " + std::to_string(n) + ": " + (ran ? first : err))) {
             if (g_fails < 4 || g_verbose) dump(g.m, s);
@@ -640,6 +734,9 @@ void encodings() {
          {0x00801019, 0x15400804, 0x40010000, 0x74000028}, "disasm.cpp:184 lshift.s32"},
     };
     cs[4].in.type = I::Type::kS32;
+    I::Inst mova = mk(I::Opc::kMovai, {}, {}, {}, I::temp(1, I::swiz_rep(3)));
+    mova.type = I::Type::kU32, mova.dst.mask = 0x4;
+    cs.push_back({mova, {0x02000016, 0x00200000, 0x80010000, 0x003fc018}, "disasm.cpp:181 movai.u32.pack"});
     I::Inst br;
     br.op = I::Opc::kBranch, br.target = 33;
     cs.push_back({br, {0x00000016, 0, 0, 0x00001080}, "disasm.cpp:143 branch"});
@@ -682,6 +779,184 @@ void fixed_cases() {
     Shader s;
     const char* why = fb::viv::cg_compile(cs[1].lim, m, s);
     check(why && std::string(why).find("HALTI2") != std::string::npos, "integers below HALTI2 declined");
+}
+
+// Relative addressing: element 1 + idx of a constant buffer, of a temp array before and after a relative write
+// to element idx and 2 + idx, with idx = int(in.x) from inside, the edges and far outside of both; outside reads
+// give 0 and writes are dropped
+void rel_cases() {
+    std::vector<Core> cs = cores();
+    Core nomovai = cs[3];
+    nomovai.name = "HALTI5 without MOVAI", nomovai.lim.movai = false;
+    cs.push_back(nomovai);
+    const float sets[][4] = {{-3.5f, -2, -1, -0.5f}, {0, 0.9f, 1, 1.5f},   {2, 2.99f, 3, 4},
+                             {5, 100, -100, 3e9f},    {-3e9f, 1e20f, -1e20f, 7}};
+    constexpr uint32_t kCb = 4, kArr = 3;
+    for (const Core& core : cs) {
+        for (bool fs : {false, true}) {
+            sh::Module m;
+            m.stage = fs ? sh::Stage::kFragment : sh::Stage::kVertex;
+            const uint32_t in = m.input(fs ? sh::Sem::kTexCoord : sh::Sem::kGeneric, 0);
+            uint32_t o[6];
+            if (!fs) m.output(sh::Sem::kPosition);
+            for (uint32_t k = 0; k < 6; ++k) o[k] = fs ? m.output(sh::Sem::kColor, k) : m.output(sh::Sem::kGeneric, k);
+            if (fs && core.lim.rts < 6) continue;
+            m.cbuf(0, kCb);
+            const uint32_t idx = m.temp(1), idx2 = m.temp(1), arr = m.temp(kArr);
+            m.array(arr, kArr);
+            // the register ahead of the temps (the last output) holds values: reads outside the array give 0 still
+            m.emit(sh::Op::kMov, sh::odst(o[5]), sh::msrc(m.imm_f(5, 5, 5, 5)));
+            for (uint32_t k = 0; k < kArr; ++k) {
+                const float b = 100.0f + 10.0f * static_cast<float>(k);
+                m.emit(sh::Op::kMov, sh::rdst(arr + k), sh::msrc(m.imm_f(b, b + 1, b + 2, b + 3)));
+            }
+            // neg and abs do not apply to integer operations
+            sh::Src x = sh::isrc(in, sh::swz_rep(0));
+            x.neg = true;
+            m.emit(sh::Op::kF2I, sh::rdst(idx, 0x1), x);
+            // the same index through ISub: idx2 = idx - (-1), so idx2.y + 0 is element 1 + idx
+            m.emit(sh::Op::kISub, sh::rdst(idx2, 0x2), sh::rsrc(idx, sh::swz_rep(0)), sh::msrc(m.imm_u(~0u, ~0u, ~0u, ~0u)));
+            auto rel = [](sh::Src s, uint32_t r, uint8_t c) { return s.rel = r, s.rel_comp = c, s; };
+            m.emit(sh::Op::kMov, sh::odst(o[0]), rel(sh::csrc(0, 0), idx2, 1));
+            m.emit(sh::Op::kMov, sh::odst(o[1]), rel(sh::rsrc(arr + 1), idx, 0));
+            sh::Dst w = sh::rdst(arr);
+            w.rel = idx, w.rel_comp = 0;
+            m.emit(sh::Op::kMov, w, sh::msrc(m.imm_f(7, 8, 9, 6)));
+            m.emit(sh::Op::kAdd, sh::odst(o[2]), sh::rsrc(arr), rel(sh::rsrc(arr + 2), idx, 0));
+            m.emit(sh::Op::kMov, sh::odst(o[3]), sh::rsrc(arr + 1));
+            m.emit(sh::Op::kMov, sh::odst(o[4]), sh::rsrc(arr + 2));
+            // two relative uniforms: the one-const limit moves one to scratch, without its addressing mode
+            const uint32_t acc = m.temp(1);
+            m.emit(sh::Op::kMad, sh::rdst(acc), rel(sh::csrc(0, 3), idx, 0), rel(sh::csrc(0, 0), idx2, 1), rel(sh::rsrc(arr), idx2, 1));
+            // the index changes (idx2.y = idx + 1 - 2): the address register has to follow
+            m.emit(sh::Op::kIAdd, sh::rdst(idx2, 0x2), sh::rsrc(idx2), sh::msrc(m.imm_u(~1u, ~1u, ~1u, ~1u)));
+            m.emit(sh::Op::kAdd, sh::odst(o[5]), sh::rsrc(acc), rel(sh::csrc(0, 0), idx2, 1));
+            Shader s;
+            const std::string name = std::string(core.name) + (fs ? " fragment" : " vertex") + ": relative addressing";
+            const char* why = fb::viv::cg_compile(core.lim, m, s);
+            if (!check(!why, name + " compiles" + (why ? std::string(": ") + why : ""))) continue;
+            uint32_t movai = 0, movar = 0;
+            for (uint32_t i = 0; i < s.instructions(); ++i) {
+                const uint32_t op = (s.code[4 * i] & 0x3f) | (s.code[4 * i + 2] >> 16 & 1) << 6;
+                movai += op == 0x56, movar += op == 0x0a;
+            }
+            check(core.lim.ints() && core.lim.movai ? movai && !movar : movar && !movai, name + ": MOVAI only with the feature");
+            std::vector<uint32_t> cbuf(kCb * 4);
+            for (uint32_t i = 0; i < cbuf.size(); ++i) cbuf[i] = f2u(1.0f + static_cast<float>(i / 4 * 10 + i % 4));
+            for (const auto& set : sets) {
+                g_in0x = set;
+                Result want, got;
+                interp_run(m, cbuf, want);
+                std::string err;
+                const bool ran = sim_run(core.lim, m, s, s.code.data(), cbuf, got, &err);
+                g_in0x = nullptr;
+                if (!check(ran, name + " runs: " + err)) break;
+                const uint32_t fails0 = g_fails;
+                for (uint32_t l = 0; l < 4; ++l) {
+                    const double x = std::trunc(static_cast<double>(set[l]));
+                    const int64_t i = x > 2147483647.0 ? 2147483647 : x < -2147483648.0 ? -2147483648LL : static_cast<int64_t>(x);
+                    float a[kArr][4], e[6][4];
+                    for (uint32_t k = 0; k < kArr; ++k)
+                        for (uint32_t c = 0; c < 4; ++c) a[k][c] = 100.0f + 10.0f * static_cast<float>(k) + static_cast<float>(c);
+                    auto cb = [&](int64_t k, uint32_t c) { return k >= 0 && k < kCb ? u2f(cbuf[k * 4 + c]) : 0.0f; };
+                    auto ar = [&](int64_t k, uint32_t c) { return k >= 0 && k < kArr ? a[k][c] : 0.0f; };
+                    const float wv[4] = {7, 8, 9, 6};
+                    for (uint32_t c = 0; c < 4; ++c) e[0][c] = cb(1 + i, c), e[1][c] = ar(1 + i, c);
+                    if (i >= 0 && i < kArr) std::copy(wv, wv + 4, a[i]);
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        e[2][c] = a[0][c] + ar(2 + i, c), e[3][c] = a[1][c], e[4][c] = a[2][c];
+                        e[5][c] = cb(3 + i, c) * cb(1 + i, c) + ar(1 + i, c) + cb(i - 1, c);
+                    }
+                    const uint32_t first = fs ? 0 : 1;
+                    for (uint32_t k = 0; k < 6; ++k)
+                        for (uint32_t c = 0; c < 4; ++c) {
+                            const size_t at = ((first + k) * 4 + c) * 4 + l;
+                            const std::string what = name + ": output " + std::to_string(k) + "." + "xyzw"[c] + " at in.x = " + std::to_string(set[l]);
+                            check(want.out[at] == f2u(e[k][c]), what + " (reference): " + std::to_string(u2f(want.out[at])));
+                            check(got.out[at] == f2u(e[k][c]), what + ": " + std::to_string(u2f(got.out[at])));
+                        }
+                }
+                if (g_fails != fails0 && g_verbose) dump(m, s);
+            }
+        }
+    }
+    // relative operands need their array to fill its group of overlapping arrays
+    sh::Module m;
+    m.stage = sh::Stage::kVertex;
+    const uint32_t out = m.output(sh::Sem::kPosition);
+    const uint32_t idx = m.temp(1), arr = m.temp(3);
+    m.array(arr, 2), m.array(arr + 1, 2);
+    m.emit(sh::Op::kMov, sh::rdst(idx), sh::msrc(m.imm_u(0, 0, 0, 0)));
+    for (uint32_t k = 0; k < 3; ++k) m.emit(sh::Op::kMov, sh::rdst(arr + k), sh::msrc(m.imm_f(1, 2, 3, 4)));
+    sh::Src r = sh::rsrc(arr);
+    r.rel = idx, r.rel_comp = 0;
+    m.emit(sh::Op::kMov, sh::odst(out), r);
+    Shader s;
+    const char* why = fb::viv::cg_compile(cs[2].lim, m, s);
+    check(why && std::string(why).find("overlapping") != std::string::npos, "relative operand of overlapping arrays declined");
+    // before HALTI2 an index has to come from F2I
+    sh::Module p;
+    p.stage = sh::Stage::kVertex;
+    const uint32_t pout = p.output(sh::Sem::kPosition);
+    p.cbuf(0, 2);
+    const uint32_t pidx = p.temp(1);
+    p.emit(sh::Op::kMov, sh::rdst(pidx), sh::msrc(p.imm_u(1, 0, 0, 0)));
+    sh::Src c = sh::csrc(0, 0);
+    c.rel = pidx, c.rel_comp = 0;
+    p.emit(sh::Op::kMov, sh::odst(pout), c);
+    for (uint32_t k = 0; k < 2; ++k) {
+        why = fb::viv::cg_compile(cs[k].lim, p, s);
+        check(why && std::string(why).find("HALTI2") != std::string::npos, std::string(cs[k].name) + ": integer index from an immediate declined");
+    }
+    why = fb::viv::cg_compile(cs[2].lim, p, s);
+    check(!why, "HALTI2: integer index from an immediate compiles");
+}
+
+// Exact results the emulations have to get right on every core: zeros keep the sign of round, ceil and trunc
+// (IEEE), and an RCP per component whose relative source reads the array element it writes
+void exact_cases() {
+    for (const Core& core : cores()) {
+        sh::Module m;
+        m.stage = sh::Stage::kVertex;
+        const uint32_t in = m.input(sh::Sem::kGeneric, 0), pos = m.output(sh::Sem::kPosition);
+        const uint32_t o0 = m.output(sh::Sem::kGeneric, 0), o1 = m.output(sh::Sem::kGeneric, 1), o2 = m.output(sh::Sem::kGeneric, 2);
+        m.emit(sh::Op::kMov, sh::odst(pos), sh::isrc(in));
+        m.emit(sh::Op::kRound, sh::odst(o0), sh::isrc(in));
+        m.emit(sh::Op::kCeil, sh::odst(o1, 0x3), sh::isrc(in));
+        m.emit(sh::Op::kTrunc, sh::odst(o1, 0xc), sh::isrc(in));
+        const uint32_t idx = m.temp(1), arr = m.temp(2);
+        m.array(arr, 2);
+        m.emit(sh::Op::kMov, sh::rdst(arr), sh::msrc(m.imm_f(2, 4, 0.5f, 8)));
+        m.emit(sh::Op::kMov, sh::rdst(arr + 1), sh::msrc(m.imm_f(16, 32, 64, 128)));
+        m.emit(sh::Op::kF2I, sh::rdst(idx, 0x1), sh::msrc(m.imm_f(0, 0, 0, 0)));
+        sh::Src r = sh::rsrc(arr, sh::swz(1, 0, 3, 2));
+        r.rel = idx, r.rel_comp = 0;
+        m.emit(sh::Op::kRcp, sh::rdst(arr, 0x3), r);
+        m.emit(sh::Op::kMov, sh::odst(o2), sh::rsrc(arr));
+        Shader s;
+        const std::string name = std::string(core.name) + ": exact emulations";
+        const char* why = fb::viv::cg_compile(core.lim, m, s);
+        if (!check(!why, name + " compile")) continue;
+        const float lanes[4][4] = {{-0.25f, -0.5f, -0.75f, -0.0f}, {0.25f, 0.5f, -1.5f, 2.5f}, {-2.5f, -0.4f, 0.0f, -0.9f}, {1.5f, -3.5f, 0.6f, -0.1f}};
+        gcsim::Machine sim;
+        sim.cfg = sim_config(core.lim);
+        sim.uniforms.assign(size_t{s.uniforms} * 4, 0);
+        for (uint32_t i = 0; i < s.imm.size(); ++i) sim.uniforms[s.imm_base * 4 + i] = s.imm[i];
+        sim.reset();
+        for (uint32_t l = 0; l < 4; ++l)
+            for (uint32_t c = 0; c < 4; ++c) sim.reg(s.in_reg[0], c, l) = f2u(lanes[l][c]);
+        if (!check(sim.run(s.code.data(), s.instructions(), 0xf), name + " runs")) continue;
+        const float rcps[4] = {0.25f, 0.5f, 0.5f, 8};
+        for (uint32_t l = 0; l < 4; ++l)
+            for (uint32_t c = 0; c < 4; ++c) {
+                const double x = lanes[l][c];
+                const float want[3] = {static_cast<float>(std::nearbyint(x)), static_cast<float>(c < 2 ? std::ceil(x) : std::trunc(x)), rcps[c]};
+                for (uint32_t k = 0; k < 3; ++k) {
+                    const uint32_t got = sim.reg(s.out_reg[1 + k], c, l);
+                    check(got == f2u(want[k]), name + ": output " + std::to_string(k) + " of " + std::to_string(x) + ": " + std::to_string(u2f(got)));
+                }
+            }
+    }
 }
 
 // Texture instructions: the simulator's TexFn returns what reached the TE (coordinate, LOD in .w, opcode and unit),
@@ -938,6 +1213,8 @@ int main(int argc, char** argv) {
     }
     encodings();
     fixed_cases();
+    rel_cases();
+    exact_cases();
     texture_cases();
     load_cases();
     uint32_t seed = 1;

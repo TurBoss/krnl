@@ -632,6 +632,10 @@ void test_relative() {
     Prog r;
     r << alu(MOVAR, 0, 1, {{2, T(0)}}) << alu(MOV, 1, 15, {{2, rel(T(2), 1)}});
     expect_error(m, r, "temp index", "relative temp out of range");
+    Machine fresh = machine(c);
+    Prog u;
+    u << alu(MOVAR, 0, 1, {{2, T(0)}}) << alu(MOV, 1, 15, {{2, rel(U(2), 3)}});
+    expect_error(fresh, u, "read before it was written", "address component read before MOVAR wrote it");
 
     Config c2;
     c2.halti = 2;

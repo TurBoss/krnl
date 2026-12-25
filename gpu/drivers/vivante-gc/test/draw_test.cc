@@ -78,7 +78,7 @@ struct Stats {
     uint32_t tex_kinds[8] = {};
     uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_border_lod = 0, tex_mirror = 0, level_targets = 0, focused = 0, split_levels = 0, split_sampled = 0, msaa[2] = {};
     uint32_t smooth_lines = 0, stippled_lines = 0, line_declined = 0, line_reuse = 0, few_lines = 0, vid_lines = 0, inst_lines = 0, idx_lines = 0;
-    uint32_t vid_idx_lines = 0;
+    uint32_t vid_idx_lines = 0, rel_drawn = 0, rel_pixels = 0;
 };
 
 // Textured scenes: both filter in float, the 8-bit rounding of a result differs by 1 at most. Coordinates are
@@ -1470,6 +1470,95 @@ void vid_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     r.errors(chip.name);
 }
 
+// Relative addressing in a vertex shader: an index per vertex from a float attribute (floor, then F2I as ARB's ARL),
+// a relative write into a temp array, relative reads of it and of a constant buffer in one instruction; indices
+// run past both ends, where reads give 0 and writes are dropped
+void rel_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
+    Rig r(chip);
+    check(attach_draw(r.fb, r.d), "attach draw");
+    auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
+    fb::ColorSurf cs;
+    cs.fmt = F::kB8G8R8A8Unorm, cs.width = kW, cs.height = kH, cs.use = abi::kTexUseTarget;
+    check(r.fb.color_layout(&r.fb, cs), "colour layout");
+    cs.vram_off = kColor;
+    P::State st;
+    st.color[0].mem = {kColor, cs.bytes}, st.color[0].fmt = cs.fmt, st.color[0].width = kW, st.color[0].height = kH;
+    st.color[0].tiling = cs.tiling, st.color[0].pitch = cs.pitch, st.ncolor = 1;
+    st.vp = {0, 0, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
+    std::vector<uint8_t> ref(kDisplayBytes, 0);
+    constexpr uint32_t kCb = 8, kArr = 3;
+    S::Module vs, fs;
+    vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment;
+    const uint32_t in = vs.input(S::Sem::kGeneric, 0);
+    const uint32_t pos = vs.output(S::Sem::kPosition), col = vs.output(S::Sem::kGeneric, 0);
+    S::ConstBuf cb;
+    cb.binding = 0, cb.vec4s = kCb;
+    vs.cbufs.push(cb);
+    const uint32_t t = vs.temp(1), idx = vs.temp(1), arr = vs.temp(kArr);
+    vs.array(arr, kArr);
+    vs.emit(S::Op::kMov, S::odst(pos), S::msrc(vs.imm_f(0, 0, 0, 1)));
+    vs.emit(S::Op::kMov, S::odst(pos, 0x3), S::isrc(in));
+    vs.emit(S::Op::kFloor, S::rdst(t, 0x1), S::isrc(in, S::swz(2, 2, 2, 2)));
+    vs.emit(S::Op::kF2I, S::rdst(idx, 0x1), S::rsrc(t, S::swz(0, 0, 0, 0)));
+    for (uint32_t k = 0; k < kArr; ++k) vs.emit(S::Op::kMov, S::rdst(arr + k), S::csrc(0, 5 + k));
+    auto rel = [&](S::Src x) { return x.rel = idx, x.rel_comp = 0, x; };
+    S::Dst w = S::rdst(arr);
+    w.rel = idx, w.rel_comp = 0;
+    vs.emit(S::Op::kMov, w, S::csrc(0, 0));
+    vs.emit(S::Op::kMul, S::rdst(t), rel(S::rsrc(arr)), S::msrc(vs.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
+    vs.emit(S::Op::kMad, S::odst(col), rel(S::csrc(0, 1)), S::msrc(vs.imm_f(0.5f, 0.5f, 0.5f, 0.5f)), S::rsrc(t));
+    const uint32_t c = fs.input(S::Sem::kGeneric, 0), o = fs.output(S::Sem::kColor, 0);
+    fs.emit(S::Op::kMov, S::odst(o), S::isrc(c));
+    r.fb.pipe_reason = nullptr;
+    P::Shader* dvs = r.fb.pipe_shader_create(&r.fb, vs);
+    P::Shader* dfs = r.fb.pipe_shader_create(&r.fb, fs);
+    ++stats.scenes;
+    check(dvs && dfs, "relative addressing shaders created");
+    if (!dvs || !dfs) {
+        if (r.fb.pipe_reason) std::printf("  %s: %s\n", chip.name, r.fb.pipe_reason);
+        return r.errors(chip.name);
+    }
+    st.vs = dvs, st.fs = dfs, st.vs_ir = &vs, st.fs_ir = &fs;
+    float k[kCb * 4];
+    for (float& x : k) x = static_cast<float>(rnd(256)) / 255.0f;
+    st.cb[0][0].cpu = reinterpret_cast<const uint8_t*>(k), st.cb[0][0].bytes = sizeof(k);
+    // vertices on whole pixels, the index of each from -3 to 9 with fractions
+    const uint32_t nv = 3 * (1 + rnd(6));
+    for (uint32_t v = 0; v < nv; ++v) {
+        const float p[4] = {static_cast<float>(rnd(kW + 1)) * 2 / kW - 1, static_cast<float>(rnd(kH + 1)) * 2 / kH - 1,
+                            static_cast<float>(rnd(13 * 4)) / 4.0f - 3.0f, 1.0f};
+        std::memcpy(r.display.data() + kVb2 + v * 16, p, 16), std::memcpy(ref.data() + kVb2 + v * 16, p, 16);
+    }
+    st.vb[0].mem = {kVb2, uint64_t{nv} * 16}, st.vb[0].stride = 16;
+    st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.nattrib = 1;
+    P::Draw dr;
+    dr.prim = abi::PipePrim::kTriangles, dr.first = 0, dr.count = nv;
+    P::State rs = st;
+    rs.vs = rs.fs = nullptr;
+    rs.color[0] = {};
+    rs.color[0].mem = {kRefColor, uint64_t{kW} * kH * 4}, rs.color[0].fmt = cs.fmt;
+    rs.color[0].width = kW, rs.color[0].height = kH, rs.color[0].pitch = kW * 4;
+    P::Clear cl;
+    cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+    check(r.fb.pipe_clear(&r.fb, st, cl), "driver clear");
+    check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), rs, cl), "reference clear");
+    check(r.fb.pipe_draw(&r.fb, st, dr), "relative addressing draw");
+    check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), rs, dr), "reference relative addressing draw");
+    r.fb.hw_wait_idle(&r.fb);
+    std::vector<uint8_t> got(size_t{kW} * kH * 4);
+    check(r.fb.color_read(&r.fb, cs, {0, 0, kW, kH}, got.data(), kW * 4), "colour read");
+    uint32_t bad = 0, first = ~0u;
+    for (uint32_t i = 0; i < kW * kH * 4; ++i) {
+        const int dlt = int{got[i]} - int{ref[kRefColor + i]};
+        if ((dlt < -2 || dlt > 2) && !bad++) first = i / 4;
+        stats.rel_pixels += i % 4 == 3 && ref[kRefColor + i] != 0;
+    }
+    stats.pixels += kW * kH, stats.edge += bad, ++stats.rel_drawn;
+    check(bad <= kW * kH / 256, "relative addressing scene matches the reference", bad, first);
+    r.fb.pipe_shader_destroy(&r.fb, dvs), r.fb.pipe_shader_destroy(&r.fb, dfs);
+    r.errors(chip.name);
+}
+
 // Multisampled targets on MSAA cores: a 2x or 4x colour texture, some with a multisampled depth texture, cleared,
 // triangles drawn, resolved by pipe_blit_region into a colour BO. 4x samples lie at the reference's standard
 // locations; 2x ones at (2, 2) and (10, 10) / 16 against the standard (12, 12) and (4, 4): edge pixels differ there
@@ -1701,13 +1790,18 @@ int main(int argc, char** argv) {
     std::mt19937 rng(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 11);
     Stats st;
     g_lines = argc > 3 && !std::strcmp(argv[3], "lines");
+    const bool only_rel = argc > 3 && !std::strcmp(argv[3], "rel"); // relative addressing scenes only
     for (uint32_t i = 0; i < n && g_lines; ++i)
         for (const Chip& c : chips) scene(c, rng, st), vid_scene(c, rng, st);
-    for (uint32_t i = 0; i < n && !g_lines; ++i)
+    for (uint32_t i = 0; i < n && !g_lines && !only_rel; ++i)
         for (const Chip& c : chips)
             scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st), mrt_scene(c, rng, st), msaa_scene(c, rng, st);
+    // its own sequence, so that the other scenes stay the same
+    std::mt19937 rel_rng(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) ^ 0x5e1u : 11u ^ 0x5e1u);
+    for (uint32_t i = 0; i < std::max(n / 4, 1u) && !g_lines; ++i)
+        for (const Chip& c : chips) rel_scene(c, rel_rng, st);
     using T = abi::PipeTexTarget;
-    for (uint32_t i = 0; i < std::max(n / 10, 1u) && !g_lines; ++i)
+    for (uint32_t i = 0; i < std::max(n / 10, 1u) && !g_lines && !only_rel; ++i)
         for (const Chip& c : chips) {
             for (const T tgt : {T::k3D, T::k1DArray, T::k2DArray})
                 for (const S::Op op : {S::Op::kTxs, S::Op::kTxf})
@@ -1719,5 +1813,6 @@ int main(int argc, char** argv) {
     std::printf("vivante-gc lines: %u smooth, %u stippled drawn, %u declined as predicted, %u after checks with other options, %u of 0 to 2"
                 " vertices, %u by the vertex id, %u instanced, %u indexed (%u by the vertex id)\n", st.smooth_lines, st.stippled_lines, st.line_declined, st.line_reuse,
                 st.few_lines, st.vid_lines, st.inst_lines, st.idx_lines, st.vid_idx_lines);
+    std::printf("vivante-gc relative addressing: %u scenes drawn on %u pixels\n", st.rel_drawn, st.rel_pixels);
     return g_fails ? 1 : 0;
 }

@@ -19,6 +19,7 @@ struct ShaderLimits {
     bool one_const_limit = true;
     uint32_t fs_units = 8, vs_units = 4, vs_sampler_base = 8; // sampler units, TEX_ID of vertex unit 0
     uint32_t rts = 1; // render targets: 8 from HALTI2, 4 from HALTI0 (Mesa etnaviv_screen.c:754-762)
+    bool movai = false; // MOVAI loads the address register from integers (chipMinorFeatures7 SUPPORT_MOVAI)
     bool ints() const { return halti >= 2; }       // integer types and opcodes, booleans 0 / ~0
     bool immediates() const { return halti >= 2; } // inline immediates in register group 7
 };
@@ -31,8 +32,9 @@ struct Shader {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
     gpu::Vec<uint32_t> code; // 4 words per instruction
     uint32_t temps = 0;
-    // Uniforms in vec4s: constant buffers at cbuf_base (in the order of Module::cbufs), the uniform inputs from
-    // in_uniform_base (CgOptions::uniform_inputs in input order), the driver's from drv_base, then the immediates
+    // Uniforms in vec4s: constant buffers at cbuf_base (in the order of Module::cbufs; indexed ones with a zero vec4
+    // behind each and, before HALTI2, one ahead of the first), the uniform inputs from in_uniform_base
+    // (CgOptions::uniform_inputs in input order), the driver's from drv_base, then the immediates
     gpu::Vec<uint32_t> cbuf_base;
     uint32_t in_uniform_base = 0, drv_base = 0, imm_base = 0;
     // Driver uniforms, a vec4 each, of a sampler unit of the module: kDrvTexSize the base level's width, height
