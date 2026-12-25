@@ -224,21 +224,23 @@ void gs_options(CompileOptions& o) {
 }
 
 // The copy shader reads GS output k from GSVS ring vec4 k of the vertex
-void copy_layout(VsAttr* a, uint32_t n) {
-    for (uint32_t i = 0; i < P::kMaxAttribs; ++i) a[i] = VsAttr{};
-    for (uint32_t k = 0; k < n && k < P::kMaxAttribs; ++k) {
+bool copy_layout(gpu::Vec<VsAttr>& a, uint32_t n) {
+    if (!a.resize(n)) return false;
+    for (uint32_t k = 0; k < n; ++k) {
+        a[k] = VsAttr{};
         a[k].used = true, a[k].resource = kVsGsvsRing, a[k].offset = static_cast<uint16_t>(16 * k);
         a[k].format = kFmt32_32_32_32, a[k].num_format = 1, a[k].raw_index = true; // the raw words
     }
+    return true;
 }
 
 Program* copy_program(R600Dev* d, Shader* gs, const gpu::Vec<StreamOut>& so, const char*& why) {
     for (Program* p : gs->copies)
         if (same_so(p->so, so)) return p;
-    VsAttr layout[P::kMaxAttribs];
-    copy_layout(layout, static_cast<uint32_t>(gs->copy.inputs.size()));
+    gpu::Vec<VsAttr> layout; // one per GS output, beyond the vertex attributes
+    if (!copy_layout(layout, static_cast<uint32_t>(gs->copy.inputs.size()))) return why = "out of memory", nullptr;
     CompileOptions o;
-    o.attrs = layout, o.nattrs = P::kMaxAttribs, o.copy_shader = true;
+    o.attrs = layout.data(), o.nattrs = static_cast<uint32_t>(layout.size()), o.copy_shader = true;
     o.so = so.data(), o.nso = static_cast<uint32_t>(so.size());
     Program* p = build(d, gs->copy, o, why);
     if (!p) return nullptr;

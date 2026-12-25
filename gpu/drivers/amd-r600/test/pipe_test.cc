@@ -2233,6 +2233,43 @@ void case_gs_stream_out() {
     g_where = base;
 }
 
+// A geometry shader with more outputs than vertex attributes, all read by the fragment shader (max_varyings)
+void case_gs_limits() {
+    const std::string base = g_where;
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 48; ++i) {
+        pos.insert(pos.end(), {frand(-1, 1), frand(-1, 1), frand(-0.9f, 0.9f), 1.0f});
+        col.push_back(rnd() | 0xff000000u);
+    }
+    auto scene = [&](Scene& sc, Prog& pr) {
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kR8G8B8A8Unorm);
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+    };
+    {
+        g_where = base + ", 24 outputs";
+        std::string gs = "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out;\nin vec4 vc[];\n",
+                    fs = "#version 150\nout vec4 c;\n";
+        for (int k = 0; k < 24; ++k) gs += "out vec4 o" + std::to_string(k) + ";\n", fs += "in vec4 o" + std::to_string(k) + ";\n";
+        gs += "void main() { for (int i = 0; i < 3; ++i) {\n";
+        for (int k = 0; k < 24; ++k) gs += "  o" + std::to_string(k) + " = vc[i].wzyx * " + std::to_string(0.04 * (k + 1)) + ";\n";
+        gs += "  gl_Position = gl_in[i].gl_Position; EmitVertex(); } }\n";
+        fs += "void main() { c = vec4(0.0);\n";
+        for (int k = 0; k < 24; ++k) fs += "  c += o" + std::to_string(k) + (k & 1 ? " * 0.05;\n" : " * 0.03;\n");
+        fs += "}\n";
+        Prog pr;
+        if (!program(pr, kVsGs, fs.c_str(), gs.c_str())) return;
+        Scene sc;
+        scene(sc, pr);
+        sc.draw(PipePrim::kTriangles, 48);
+        compare(sc, "24 outputs", 0);
+    }
+    g_where = base;
+}
+
 // Every layer of level 0 of the card's texture against the reference, within the tolerance of compare()
 void same_layers(const Tex& t, const char* what) {
     finish();
@@ -2869,6 +2906,7 @@ int main(int argc, char** argv) {
             run(case_layers);
             run(case_prim_id);
             run(case_gs_stream_out);
+            run(case_gs_limits);
 #undef run
             // Scenes of the old single stream kept as cases of their own: the old stream's state at the case. xfail:
             // an expected failure, reported and not counted; passing fails (XPASS), the fix removes the mark
