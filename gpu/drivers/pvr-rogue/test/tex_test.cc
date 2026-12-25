@@ -19,6 +19,10 @@ bool flush_gpu_range(uint64_t, uint64_t) { return true; }
 void wait_idle() {}
 } // namespace pvr::rogue::rt
 
+namespace pvr::rogue {
+const RogueDevice* rogue_device() { return nullptr; }
+} // namespace pvr::rogue
+
 static int g_checks = 0, g_fail = 0;
 #define CHECK(c)                                                                                                   \
     do {                                                                                                           \
@@ -222,6 +226,12 @@ int main() {
     assert(!hook_fmt_caps(nullptr, abi::PipeFmt::kB8G8R8Unorm) && !hook_fmt_caps(nullptr, abi::PipeFmt::kB2G3R3Unorm));
     tb.tex.fmt = abi::PipeFmt::kB8G8R8Unorm;
     assert(!make_texture_state(tb, xbgr, why));
+    // sRGB rendering only with an sRGB format that renders
+    abi::PipeCaps caps{};
+    hook_caps(nullptr, caps);
+    const bool srgb_rt = (hook_fmt_caps(nullptr, abi::PipeFmt::kR8G8B8A8Srgb) & abi::kFmtCapRender) ||
+                         (hook_fmt_caps(nullptr, abi::PipeFmt::kB8G8R8A8Srgb) & abi::kFmtCapRender);
+    CHECK(!(caps.features2 & abi::kPipeFeat2SrgbRender) || srgb_rt);
     test_layers();
     std::printf("rogue tex test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

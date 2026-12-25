@@ -951,10 +951,9 @@ Still refused: RGB10A2, the F16 formats and sRGB need the F16 source
 format (`pvr_arch_job_common.c:71-79`: two output dwords per target in
 F16 per channel, a load-op that packs F16, sRGB through the PBE gamma),
 R32F the raw 32-bit source (packmode F32, not normalised); the fragment
-epilogue packs only U8 so far. `kPipeFeat2SrgbRender` is advertised
-although no sRGB format carries the Render cap in `pipe_fmt_caps`; draws
-into sRGB targets are declined ("target layout or format"), an
-inconsistency left for the F16 source work.
+epilogue packs only U8 so far. `kPipeFeat2SrgbRender` is not advertised
+while no sRGB format carries the Render cap in `pipe_fmt_caps`
+(`tex_test` checks the pair).
 
 UNVERIFIED on hardware: the 8 to N bit rounding of the PBE (the model
 rounds to nearest), the load-op of 16-bit and one or two channel
