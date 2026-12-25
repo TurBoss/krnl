@@ -158,6 +158,8 @@ built fch_pm tests/host/fch-pm/build.sh && check fch_pm objs/host/fch-pm/fch_pm_
 built nand tests/host/nand-test/build.sh && check nand objs/host/nand-test/nand_test
 # SDIO Wi-Fi: BCM4330 on the Ingenic MSC and BCM43455 on SDHCI, card and firmware models
 built brcm_sdio tests/host/brcm-sdio-test/build.sh && check brcm_sdio objs/host/brcm-sdio-test/brcm_sdio_test
+# USB Ethernet of the LAN95xx and LAN78xx against models of the chips
+built usb_lan tests/host/usb-lan/build.sh && check usb_lan objs/host/usb-lan/usb_lan_test
 # CI20: clock, supplies and reset of the Wi-Fi chip against register models
 built ci20_wifi_power tests/host/ci20-wifi-power/build.sh && check ci20_wifi_power objs/host/ci20-wifi-power/ci20_wifi_power_test
 # AGP: the GART chipset entries of the kernel against register models

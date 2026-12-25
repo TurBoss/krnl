@@ -73,6 +73,7 @@ struct UsbNet {
     } rndis;
     uint16_t ax_rx_filter = 0;           // reapplied on link-up
     uint32_t ax_rx_trailer = 0;          // original AX88179 includes four trailing bytes
+    uint32_t lan_mac = 0;                // LAN95xx: MAC control, LAN78xx: receive filter
 };
 
 // Control transfer: bytes transferred or a negative value.
@@ -82,10 +83,12 @@ bool usb_net_cdc_mac(UsbNet* d);
 void usb_net_cdc_start_filter(UsbNet* d);
 bool usb_net_cdc_notify(UsbNet* d, const uint8_t* msg, uint32_t len);
 void usb_net_poll_notify(UsbNet* d);
+// MAC address that the firmware put into the device tree for a soldered adapter
+bool usb_net_dt_address(UsbNet* d);
 // Copies a frame and fills it up to the Ethernet minimum; returns its length.
 uint32_t usb_net_put_frame(uint8_t* dst, const uint8_t* frame, uint32_t len);
 
-extern const UsbNetFraming kUsbNcm, kUsbEcm, kUsbRndis, kUsbAx88179;
+extern const UsbNetFraming kUsbNcm, kUsbEcm, kUsbRndis, kUsbAx88179, kUsbSmsc95xx, kUsbLan78xx;
 
 // Program of an isolated driver: serves the first unused device with this framing as /dev/etherN.
 [[noreturn]] void run_usb_nic_server(abi::IoRing& ring, const UsbNetFraming* framing);

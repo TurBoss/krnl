@@ -144,7 +144,7 @@ struct UsbFunctions {
 };
 
 // Network function models, the preferred one first.
-enum class UsbNetKind : uint8_t { kNcm, kEcm, kRndis, kAx88179, kCount };
+enum class UsbNetKind : uint8_t { kNcm, kEcm, kRndis, kAx88179, kSmsc95xx, kLan78xx, kCount };
 constexpr uint8_t net_kind_bit(UsbNetKind k) { return static_cast<uint8_t>(1u << static_cast<uint8_t>(k)); }
 
 // Network function: communications interface plus the data interface setting with the bulk pipes

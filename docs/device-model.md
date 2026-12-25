@@ -117,7 +117,7 @@ Requests and control transfers are writes that wait for the reply. Bulk, interru
 | HID keyboards, mice, tablets, touch screens, pens | `hid-srv` | UHCI, OHCI, EHCI, xHCI |
 | Mass storage with 512-byte sectors: Bulk-Only (`usb-msc`), USB Attached SCSI (`usb-uas`) | `blk-srv` | UHCI, OHCI, EHCI, xHCI |
 | Audio | `snd-srv`, started at boot when there is a PCI sound controller | UHCI, OHCI, xHCI |
-| Ethernet: CDC NCM (`usb-ncm`), CDC ECM (`usb-ecm`), RNDIS (`usb-rndis`), ASIX AX88179 (`usb-ax88179`) | `net-srv` | UHCI, OHCI, EHCI, xHCI |
+| Ethernet: CDC NCM (`usb-ncm`), CDC ECM (`usb-ecm`), RNDIS (`usb-rndis`), ASIX AX88179 (`usb-ax88179`), SMSC LAN95xx (`usb-smsc95xx`), Microchip LAN78xx (`usb-lan78xx`) | `net-srv` | UHCI, OHCI, EHCI, xHCI |
 
 A bulk pipe can have streams (`UsbPipe::streams`, xHCI only): every transfer names its stream, the device picks the stream it works on, and each has a transfer ring of its own. Transfers of different streams finish in any order and are reported in the order queued.
 
@@ -146,7 +146,7 @@ A command without an answer for 20 s, or a failed transfer, ends all commands: t
 
 `scripts/test-hid-report.cc` tests the parser on the host and takes a file with further descriptors. `scripts/usb-hid-device.cc` emulates a composite input device for QEMU.
 
-For Ethernet, enumeration reads every configuration of a device and selects a network function in this order: NCM, ECM, RNDIS, then AX88179. A function that fails to start leaves the choice to the next kind. Realtek RTL8152/RTL8153 adapters need this: their first configuration is vendor specific and a later one is ECM. The AX88179 driver matches the vendor interface on ASIX `0b95:1790`.
+For Ethernet, enumeration reads every configuration of a device and selects a network function in this order: NCM, ECM, RNDIS, then the adapters with a protocol of their own, which are known by their USB IDs. A function that fails to start leaves the choice to the next kind. Realtek RTL8152/RTL8153 adapters need this: their first configuration is vendor specific and a later one is ECM. The AX88179 driver matches the vendor interface on ASIX `0b95:1790`.
 
 `net-srv` takes every supported USB adapter, also those plugged in later, and waits for `usb-srv` at boot only if it finds no other NIC. `net=usb` on the kernel command line puts USB adapters first, and a driver name such as `net=usb-ax88179` allows only that driver (`docs/networking.md`). Each driver can also run in isolation and serve an unused adapter as `/dev/etherN`: `echo detach eth1 > /net/ctl`, `echo spawn usb usb-ecm-drv > /dev/drivers`, `echo scan > /net/ctl`.
 
@@ -158,7 +158,10 @@ The drivers share the transfer queues, notifications and link handling in `net/d
 | `usb-ncm` | NTB16 block with many frames, up to 16 KiB, aligned as the device asks | NTB parameters, input size, CRC and datagram size |
 | `usb-rndis` | packet messages, several per transfer if the device allows it | initialize, query and set messages; later status messages and keepalives |
 | `usb-ax88179` | a frame with an ASIX header on transmit; aligned frames with a packet table on receive | vendor requests for the MAC and PHY, link interrupts |
+| `usb-smsc95xx` | a frame with two command words on transmit; frames with a status word on receive, several per transfer | register requests, internal PHY, link interrupts |
+| `usb-lan78xx` | the same with several frames per transfer in both directions and three status words | register requests, internal gigabit PHY, link interrupts. No LAN7801, which has an external PHY |
 
+`usb-smsc95xx` and `usb-lan78xx` share `net/drivers/usb-lan.cc`. The adapters soldered to a Raspberry Pi 1 to 3 have no EEPROM: their MAC address comes from the device tree, where the firmware stores it as `local-mac-address` of the node that an `ethernetN` alias names. Without one the driver generates a local address, new at every start.
 Frames leave at once while fewer than two transfers are under way. Behind those they are collected, and the next transfer takes all that fit.
 
 `scripts/usb-net-device.cc` emulates such adapters for QEMU's `usb-redir` and reports every message of the host that breaks the protocol. `scripts/test.sh` uses it if `QEMU_REDIR` names a QEMU (i386 or x86_64) built with `--enable-usb-redir`, and otherwise reports these tests as skipped.

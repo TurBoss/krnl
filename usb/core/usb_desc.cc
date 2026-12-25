@@ -24,18 +24,38 @@ bool has_bulk_pair(const UsbNetFunction& f) {
     return f.ep_in && f.ep_out && f.max_pkt_in && f.max_pkt_out;
 }
 
-// The AX88179's vendor function has both bulk pipes and the link interrupt on one interface.
-bool parse_ax88179(const uint8_t* cfg, uint16_t len, UsbNetFunction* out) {
+// Adapters with a protocol of their own
+struct VendorNet {
+    uint16_t vendor, product;
+    UsbNetKind kind;
+};
+constexpr VendorNet kVendorNets[] = {
+    {0x0B95, 0x1790, UsbNetKind::kAx88179},
+    // Linux drivers/net/usb/smsc95xx.c:2072
+    {0x0424, 0x9500, UsbNetKind::kSmsc95xx}, {0x0424, 0x9505, UsbNetKind::kSmsc95xx}, {0x0424, 0x9530, UsbNetKind::kSmsc95xx},
+    {0x0424, 0x9730, UsbNetKind::kSmsc95xx}, {0x0424, 0x9900, UsbNetKind::kSmsc95xx}, {0x0424, 0x9901, UsbNetKind::kSmsc95xx},
+    {0x0424, 0x9902, UsbNetKind::kSmsc95xx}, {0x0424, 0x9903, UsbNetKind::kSmsc95xx}, {0x0424, 0x9904, UsbNetKind::kSmsc95xx},
+    {0x0424, 0x9905, UsbNetKind::kSmsc95xx}, {0x0424, 0x9906, UsbNetKind::kSmsc95xx}, {0x0424, 0x9907, UsbNetKind::kSmsc95xx},
+    {0x0424, 0x9908, UsbNetKind::kSmsc95xx}, {0x0424, 0x9909, UsbNetKind::kSmsc95xx}, {0x0424, 0x9E00, UsbNetKind::kSmsc95xx},
+    {0x0424, 0x9E01, UsbNetKind::kSmsc95xx}, {0x0424, 0x9E08, UsbNetKind::kSmsc95xx}, {0x0424, 0xEC00, UsbNetKind::kSmsc95xx},
+    {0x0878, 0x1400, UsbNetKind::kSmsc95xx}, {0x184F, 0x0051, UsbNetKind::kSmsc95xx},
+    {0x0424, 0x7800, UsbNetKind::kLan78xx},  {0x0424, 0x7850, UsbNetKind::kLan78xx},
+};
+
+// A vendor specific interface with both bulk pipes and the link interrupt
+bool parse_vendor_net(UsbNetKind kind, const uint8_t* cfg, uint16_t len, UsbNetFunction* out) {
     UsbNetFunction f{};
     bool in_iface = false;
     uint8_t* burst = nullptr;
-    auto complete = [&] { return has_bulk_pair(f) && f.ep_notify && f.max_pkt_notify >= 8u; };
+    const bool ax = kind == UsbNetKind::kAx88179;
+    const uint16_t message = ax ? 8u : 4u; // about the link
+    auto complete = [&] { return has_bulk_pair(f) && f.ep_notify && f.max_pkt_notify >= message; };
     for (uint32_t off = 0; off + 2u <= len && cfg[off] >= 2u && off + cfg[off] <= len; off += cfg[off]) {
         const uint8_t* d = cfg + off;
         if (d[1] == kDescInterface && d[0] >= 9u) {
             if (complete()) break;
             f = UsbNetFunction{};
-            in_iface = d[5] == 0xFFu && d[6] == 0xFFu && d[7] == 0u;
+            in_iface = d[5] == 0xFFu && (!ax || (d[6] == 0xFFu && d[7] == 0u));
             f.ctrl_iface = f.data_iface = d[2];
             f.data_alt = d[3];
         } else if (in_iface && d[1] == kDescEndpoint && d[0] >= 7u) {
@@ -50,7 +70,7 @@ bool parse_ax88179(const uint8_t* cfg, uint16_t len, UsbNetFunction* out) {
     }
     if (!complete()) return false;
     f.present = true;
-    f.kind = UsbNetKind::kAx88179;
+    f.kind = kind;
     *out = f;
     return true;
 }
@@ -218,10 +238,10 @@ bool parse_net(uint8_t kinds, const UsbDevice& dev, const uint8_t* cfg, uint16_t
     for (uint8_t k = 0; k < static_cast<uint8_t>(UsbNetKind::kCount); ++k) {
         const auto kind = static_cast<UsbNetKind>(k);
         if (!(kinds & net_kind_bit(kind))) continue;
-        if (kind == UsbNetKind::kAx88179) {
-            if (dev.vendor == 0x0B95u && dev.product == 0x1790u && parse_ax88179(cfg, len, out)) return true;
-        } else if (parse_net_kind(kind, cfg, len, out)) return true;
+        if (kind < UsbNetKind::kAx88179 && parse_net_kind(kind, cfg, len, out)) return true;
     }
+    for (const VendorNet& v : kVendorNets)
+        if (v.vendor == dev.vendor && v.product == dev.product) return (kinds & net_kind_bit(v.kind)) && parse_vendor_net(v.kind, cfg, len, out);
     return false;
 }
 

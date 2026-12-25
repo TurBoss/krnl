@@ -24,8 +24,8 @@ also takes the PCI address of a card instead of its name.
 
 At boot net-srv takes every supported card that no process serves: the platform device, PCI functions and
 isolated drivers (`/dev/ether0`, `/dev/ether1`, ...). USB adapters (`docs/device-model.md`) follow, or come first
-with `net=usb` (or `net=usb-ncm`, `net=usb-ecm`, `net=usb-rndis`, `net=usb-ax88179` for one driver only) on the kernel command
-line. Adapters plugged in later get an interface within a second, and it goes away when they are unplugged.
+with `net=usb` (or `net=usb-ncm`, `net=usb-ecm`, `net=usb-rndis`, `net=usb-ax88179`, `net=usb-smsc95xx`,
+`net=usb-lan78xx` for one driver only) on the kernel command line. Adapters plugged in later get an interface within a second, and it goes away when they are unplugged.
 `echo scan > /net/ctl` looks for all kinds again, also for cards that were detached.
 
 Every interface starts with DHCP and SLAAC. `cat /dev/net/interfaces` or `ifconfig` shows them all.

@@ -717,7 +717,7 @@ $(USER_DIR)/fb_probe.o: private USER_CXXFLAGS += -DFB_BUS_DRIVERS=0
 endif
 
 # USB network functions: one shared engine (net/drivers/usb-net.cc), one framing each
-USB_NET_DRVS := usb-ncm usb-ecm usb-rndis usb-ax88179
+USB_NET_DRVS := usb-ncm usb-ecm usb-rndis usb-ax88179 usb-smsc95xx usb-lan78xx
 
 EXT2_DRV_ELFS := \
 	$(USER_DIR)/e1000-drv.elf \
@@ -1849,8 +1849,8 @@ NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 INTEL_WIFI_SRCS := driver chips fw trans_pcie ipw2x00 legacy_dvm mvm_mld
 INTEL_WIFI_OBJS := $(INTEL_WIFI_SRCS:%=$(USER_DIR)/net_intel_wifi_%.o)
 BRCM_SDIO_OBJS := $(patsubst %,$(USER_DIR)/net_brcmfmac_%.o,sdio sdio_chip sdio_bus fullmac)
-NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(INTEL_WIFI_OBJS) $(BRCM_SDIO_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
-NET_HDRS := user/common/random.h net/drivers/nic.h net/drivers/usb-net.h $(NET_WIFI_HDRS) $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
+NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(USER_DIR)/net_usb-lan.o $(NET_WIFI_OBJS) $(INTEL_WIFI_OBJS) $(BRCM_SDIO_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
+NET_HDRS := user/common/random.h net/drivers/nic.h net/drivers/usb-net.h net/drivers/usb-lan.h $(NET_WIFI_HDRS) $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
 	user/common/klog.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS) $(wildcard include/crypto/*.h)
 
@@ -1893,7 +1893,7 @@ $(USER_DIR)/net_%.o: net/drivers/%.cc net/drivers/nic_server.h $(NET_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Inet -Iusb -c $< -o $@
 
 # NIC drivers that also run in a process of their own: net/drivers/<name>/main.cc
-$(USB_NET_DRVS:%=$(USER_DIR)/%-drv.elf): $(USER_DIR)/net_usb-net.o $(USER_DIR)/net_usb-net-server.o $(USB_CLIENT_OBJS)
+$(USB_NET_DRVS:%=$(USER_DIR)/%-drv.elf): $(USER_DIR)/net_usb-net.o $(USER_DIR)/net_usb-lan.o $(USER_DIR)/net_usb-net-server.o $(USB_CLIENT_OBJS)
 $(USER_DIR)/e1000-drv.elf $(USER_DIR)/virtio-net-drv.elf $(USB_NET_DRVS:%=$(USER_DIR)/%-drv.elf): $(USER_DIR)/%-drv.elf: \
 		net/drivers/%/main.cc $(USER_DIR)/net_%.o $(USER_DIR)/net_nic.o $(USER_DIR)/net_nic_server.o \
 		net/drivers/nic_server.h $(NET_HDRS) $(USER_LIB) $(USER_LD)

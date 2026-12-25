@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/usb-net.h"
+#include "common/read_all.h"
 
 namespace net {
 namespace {
@@ -277,6 +278,26 @@ bool usb_net_cdc_mac(UsbNet* d) {
     }
     if (f.max_segment >= kEthMin && f.max_segment < d->max_frame) d->max_frame = f.max_segment;
     return (mac[0] & 1u) == 0u;
+}
+
+// Devicetree binding usb-device: compatible is "usbVID,PID", and the aliases name the network adapters.
+bool usb_net_dt_address(UsbNet* d) {
+    const usb::UsbDevice& v = usb::client_device(d->hcd);
+    usr::Vec<char> want, path, text;
+    if (!want.fmt("usb%x,%x", v.vendor, v.product) || !want.push('\0')) return false;
+    for (uint32_t n = 0;; ++n) {
+        usr::Vec<char> node;
+        path.clear();
+        if (!path.fmt("/dev/dt/aliases/ethernet%u", n) || !path.push('\0') || !usr::read_all(*d->ring, path.data(), node)) return false;
+        path.clear();
+        if (!path.fmt("/dev/dt%s/compatible", node.data()) || !path.push('\0') || !usr::read_all(*d->ring, path.data(), text)) continue;
+        if (!usr::str_eq(text.data(), want.data())) continue;
+        path.clear();
+        if (!path.fmt("/dev/dt%s/local-mac-address", node.data()) || !path.push('\0') || !usr::read_all(*d->ring, path.data(), text)) return false;
+        if (text.size() != 7u) return false; // with the NUL of read_all
+        __builtin_memcpy(d->base.mac, text.data(), 6u);
+        return true;
+    }
 }
 
 void usb_net_cdc_start_filter(UsbNet* d) {

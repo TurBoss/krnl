@@ -120,7 +120,7 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendApple,    abi::kPciDevAppleIntrepid,     probe_airport_macio},
 };
 
-constexpr const UsbNetFraming* kUsbNetDrivers[] = {&kUsbNcm, &kUsbEcm, &kUsbRndis, &kUsbAx88179};
+constexpr const UsbNetFraming* kUsbNetDrivers[] = {&kUsbNcm, &kUsbEcm, &kUsbRndis, &kUsbAx88179, &kUsbSmsc95xx, &kUsbLan78xx};
 constexpr size_t kUsbNetDriverCount = sizeof(kUsbNetDrivers) / sizeof(kUsbNetDrivers[0]);
 
 struct UsbChoice {
