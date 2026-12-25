@@ -422,7 +422,11 @@ struct Scene {
         P::State a, b;
         states(a, b);
         dev()->pipe_reason = nullptr;
-        if (!check(dev()->pipe_draw_supported(dev(), a, d), "draw declined: %s", dev()->pipe_reason ? dev()->pipe_reason : "-")) return;
+        const bool ok = dev()->pipe_draw_supported(dev(), a, d);
+        const char* why = nullptr;
+        n::DrawPlan p;
+        if (!ok) n::plan_draw(g_dev, a, d, p, why); // pipe_decline keeps no reason
+        if (!check(ok, "draw declined: %s", why ? why : "-")) return;
         d.supported = true;
         const bool drawn = dev()->pipe_draw(dev(), a, d); // before the reason: argument order is unspecified
         check(drawn, "draw failed: %s %s", dev()->pipe_reason ? dev()->pipe_reason : "-", g_m->err.c_str());
@@ -1153,6 +1157,32 @@ void case_zread(PipeFmt zfmt) {
         compare(sc, lin ? "depth read linear" : "depth read", 0);
         g_float_ulps = 0, g_float_abs = 0;
     }
+    // a rectangle, its coordinate computed
+    Prog rp;
+    if (!program(rp, "attribute vec4 pos; attribute vec4 tc; varying vec4 v;\nvoid main() { v = tc; gl_Position = pos; }\n",
+                 "#extension GL_ARB_texture_rectangle : enable\nuniform sampler2DRect s; uniform vec2 k; varying vec4 v;\n"
+                 "void main() { vec4 t = texture2DRect(s, v.xy * vec2(32.0, 16.0));\n"
+                 "  gl_FragColor = vec4(t.r, fract(t.r * k.x), fract(t.r * k.y), t.a); }\n"))
+        return;
+    Tex rt = dt;
+    rt.card.target = rt.ref.target = abi::PipeTexTarget::kRect;
+    Scene sc;
+    sc.prog = &rp;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    sc.clear(abi::kPipeClearColor, {0.25f, 0.5f, 0.75f, 1.0f});
+    sc.vbuf(0, buf(std::vector<float>{-1, -1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1, -1, -1, 0, 1, 1, 1, 0, 1, -1, 1, 0, 1}), 16);
+    sc.vbuf(1, buf(std::vector<float>{0.0071f, 0.0113f, 0, 1, 0.9913f, 0.0113f, 0, 1, 0.9913f, 0.9877f, 0, 1,
+                                      0.0071f, 0.0113f, 0, 1, 0.9913f, 0.9877f, 0, 1, 0.0071f, 0.9877f, 0, 1}), 16);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("tc", 1, PipeFmt::kR32G32B32A32Float);
+    P::Sampler smp;
+    smp.min = smp.mag = abi::PipeFilter::kNearest, smp.mip = abi::PipeMipFilter::kNone;
+    smp.wrap[0] = smp.wrap[1] = abi::PipeWrap::kClampToEdge;
+    sc.sampler("s", rt, smp);
+    set_f(rp, "k", {c40 ? 1.0f : 256.0f, c40 ? 1.0f : 65536.0f});
+    g_float_ulps = g_cfg->be && zfmt == PipeFmt::kZ16Unorm ? 4097 : 1; // as above
+    sc.draw(PipePrim::kTriangles, 6);
+    compare(sc, "depth read rectangle", 0);
+    g_float_ulps = 0;
 }
 
 // Occlusion queries: intervals of draws that count (depth and stencil tests, discards), draws that do not and

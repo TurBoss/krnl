@@ -629,14 +629,14 @@ bool Isel::zread(const ir::Inst& in, const Opnd& c, uint32_t d) {
         o.c[0].comp = k0, o.c[1].comp = k1;
         return o;
     };
+    const uint8_t xy = in.target == ir::TexTarget::k1D ? 1 : 3;
     const uint32_t p = reg();
-    put(op(isa::kMov, p, 0xf, c));
+    put(op(isa::kMov, p, in.op == ir::Op::kTxp ? xy | 8 : xy, c)); // only what is read: a computed coordinate may have no more
     if (in.op == ir::Op::kTxp) { // the projection first: the taps are plain lookups
         const uint32_t q = reg();
         put(op(isa::kRcp, q, 1, regop(p, rep(3))));
         put(op(isa::kMul, p, 3, regop(p), regop(q, rep(0))));
     }
-    const uint8_t xy = in.target == ir::TexTarget::k1D ? 1 : 3;
     uint32_t dep = reg();
     if (z.kind == ZKind::kZ16X16) {
         Inst tx = op(isa::kTex, dep, 0xf, regop(p));
