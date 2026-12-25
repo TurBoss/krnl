@@ -304,6 +304,8 @@ struct ShaderObj {
     bool stipple_tried = false;
     S::Module* point_ir = nullptr; // the program weighting alpha by the smooth point's circle
     bool point_tried = false;
+    S::Module* point_ms_ir = nullptr; // the program killing samples outside a multisampled point's circle
+    bool point_ms_tried = false;
 };
 // A polygon stipple pattern as a 32 x 32 R8 texture (prim_aa.h stipple_texels) in video memory, reused by LRU
 struct StippleTex {
@@ -329,7 +331,8 @@ struct Meta {
 
 inline bool same_key(const fp::Key& a, const fp::Key& b) {
     if (a.targets != b.targets || a.pcoord_flip != b.pcoord_flip || a.fp32_out != b.fp32_out || a.unnorm != b.unnorm ||
-        a.ddy_neg != b.ddy_neg || a.stipple != b.stipple || a.point_aa != b.point_aa)
+        a.ddy_neg != b.ddy_neg || a.stipple != b.stipple || a.point_aa != b.point_aa ||
+        a.point_ms != b.point_ms)
         return false;
     for (int i = 0; i < 4; ++i)
         if (a.remap[i] != b.remap[i]) return false;
@@ -384,6 +387,8 @@ struct PipeCtx {
     bool stipple_hw = false; // set polystipple_hw: POLYGON_STIPPLE_PATTERN rather than the program's discard
     uint64_t stipple_fp_draws = 0, stipple_hw_draws = 0;
     uint64_t fp32_filter_draws = 0; // 32-bit float textures filtered in the program (fp::FiltF32)
+    uint64_t ms_point_passes = 0;   // passes of multisampled round points, one per sample (point_ms_fs)
+    float point_sample[2] = {};     // fp::kPointSampleBuf of the pass
 };
 
 inline bool same_targets(const Targets& a, const Targets& b) {
@@ -429,6 +434,8 @@ struct DrawPlan {
     const vp::Program* vp = nullptr; // the vertex program variant, and its id
     uint32_t vp_id = 0;
     uint8_t grid = 0; // points without sprite rules: VpVariant::grid
+    uint32_t ms_round = 0; // multisampled round points: one pass per sample of these (point_ms_fs)
+    bool ms_round_up = false; // PointCoord's t against the rows (pcoord_flip)
     uint32_t clip_planes = 0; // VP_CLIP_PLANES_ENABLE
     FpVariant* fv = nullptr;
     uint32_t prim = 0;
@@ -881,6 +888,8 @@ inline bool ms_zeta(const P::Surface& z, uint32_t samples, Surf& o, const char*&
 // MULTISAMPLE_CONTROL: the sample mask in each pixel's nibble of a 2 x 2 quad (g70-validation.md), sample s bit s
 // (UNVERIFIED for 2x), alpha to coverage bit 4 and to one bit 8 (Mesa nv30-40_3d.xml.h, RPCS3 rsx_decode.h:4010-4027),
 // enable with multisample rasterization; all samples and off otherwise, as GL ignores them then (nv30_state_validate.c)
+// Sample positions x | y << 4 in 1/16 pixel: 2x diagonal (UNVERIFIED which one), 4x the square grid (g70-validation.md)
+constexpr uint8_t kSamplePos2[2] = {0x44, 0xcc}, kSamplePos4[4] = {0x44, 0x4c, 0xc4, 0xcc};
 inline uint32_t ms_control(const P::State& st, uint32_t samples) {
     if (samples < 2 || !(st.rs.flags & abi::kPipeRsMultisample)) return 0xffff0000u;
     const uint32_t m = st.ms.mask & ((1u << samples) - 1u);
@@ -907,6 +916,46 @@ inline bool point_program(ShaderObj* o, const S::Module& ir) {
         else usr::destroy(m);
     }
     return o->point_ir != nullptr;
+}
+
+// Multisampled points, smooth or without sprite rules, cover the samples in the circle of their size (GL 2.1 section
+// 3.3.3), alpha unchanged. Drawn once per sample with that sample alone in MULTISAMPLE_CONTROL's mask: the copy of
+// fragment module in kills where the sample, at the offset kPointSampleBuf (pixels, PointCoord's axes) from the pixel
+// centre, lies outside; the size from the PointCoord derivative as point_aa_fs. False with forced early tests
+inline bool point_ms_fs(const S::Module& in, S::Module& out) {
+    using S::Op;
+    out = S::Module{};
+    if (in.stage != S::Stage::kFragment || !out.copy_header(in)) return false;
+    bool late = false;
+    for (const S::Inst& i : in.code) late |= i.op == Op::kKill;
+    for (const S::Io& o : in.outputs) late |= o.sem == S::Sem::kDepth || o.sem == S::Sem::kSampleMask;
+    if (in.early_depth && late) return false;
+    out.early_depth = false;
+    const uint32_t pc = out.input(S::Sem::kPointCoord, 0, S::Interp::kSmooth, 0x3), t = out.temp();
+    const uint32_t im = out.imm_f(-0.5f, 0.25f, 0.0f, 0.0f);
+    auto rx = [](uint32_t r, uint8_t c) { return S::rsrc(r, S::swz_rep(c)); };
+    // t.x = size = 1 / |d PointCoord.x / dx|; t.yz = (PointCoord - 1/2) size + offset; kill where |t.yz|^2 > size^2 / 4
+    out.emit(Op::kDdx, S::rdst(t, 0x1), S::isrc(pc, S::swz_rep(0)));
+    out.emit(Op::kRcp, S::rdst(t, 0x1), S::abs(rx(t, 0)));
+    out.emit(Op::kAdd, S::rdst(t, 0x6), S::isrc(pc, S::swz(0, 0, 1, 0)), S::msrc(im, S::swz_rep(0)));
+    out.emit(Op::kMul, S::rdst(t, 0x6), S::rsrc(t), rx(t, 0));
+    out.emit(Op::kAdd, S::rdst(t, 0x6), S::rsrc(t), S::csrc(fp::kPointSampleBuf, 0, S::swz(0, 0, 1, 0)));
+    out.emit(Op::kDp2, S::rdst(t, 0x8), S::rsrc(t, S::swz(1, 2, 1, 2)), S::rsrc(t, S::swz(1, 2, 1, 2)));
+    out.emit(Op::kMul, S::rdst(t, 0x1), rx(t, 0), rx(t, 0));
+    out.emit(Op::kMul, S::rdst(t, 0x1), rx(t, 0), S::msrc(im, S::swz_rep(1)));
+    out.emit(Op::kSgt, S::rdst(t, 0x1), rx(t, 3), rx(t, 0));
+    out.emit(Op::kKill, {}, rx(t, 0));
+    for (const S::Inst& i : in.code) out.code.push(i);
+    return !out.failed();
+}
+inline bool point_ms_program(ShaderObj* o, const S::Module& ir) {
+    if (!o->point_ms_tried) {
+        o->point_ms_tried = true;
+        S::Module* m = usr::make<S::Module>();
+        if (m && point_ms_fs(ir, *m)) o->point_ms_ir = m;
+        else usr::destroy(m);
+    }
+    return o->point_ms_ir != nullptr;
 }
 
 // stb: the stipple texture of st's pattern, when the program's discard may draw it
@@ -1007,10 +1056,15 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     uint8_t keep = vs->vp.clip_keep;
     // NV3x: POINT_SIZE unless the program's size is asked for, its writes stripped then (strip_psize)
     const bool no_psize = !c40 && vs->vp.writes_psize && !(rs.flags & abi::kPipeRsProgPointSize);
-    // points without sprite rules on GL's grid (point_grid); the vertices of polygon mode POINT stay sprites (facing and
-    // offset come from the unsnapped triangle), multisampled ones would be round (GL 2.1 3.3.3)
-    if (dr.prim == abi::PipePrim::kPoints && !(rs.flags & (abi::kPipeRsPointSprite | abi::kPipeRsPointSmooth))) {
-        if (ns > 1 && (rs.flags & abi::kPipeRsMultisample)) return refuse(why, "draw: multisampled points without sprite rules");
+    // multisampled smooth points and those without sprite rules are round (point_ms_fs); other points without sprite
+    // rules on GL's grid (point_grid), but not the vertices of polygon mode POINT, which stay sprites (facing and offset
+    // come from the unsnapped triangle)
+    const bool round = p.points && ns > 1 && (rs.flags & abi::kPipeRsMultisample) &&
+                       (rs.flags & (abi::kPipeRsPointSmooth | abi::kPipeRsPointSprite)) != abi::kPipeRsPointSprite;
+    if (round) {
+        if (polys && !(front_pts && back_pts)) return refuse(why, "draw: multisampled round points with faces not drawn as points");
+        p.ms_round = ns;
+    } else if (dr.prim == abi::PipePrim::kPoints && !(rs.flags & (abi::kPipeRsPointSprite | abi::kPipeRsPointSmooth))) {
         p.grid = vs->vp.writes_psize && (rs.flags & abi::kPipeRsProgPointSize) ? 2 : 1;
     }
     if ((cm & ~keep) || fixes || no_psize || p.grid) {
@@ -1089,16 +1143,20 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         }
     }
     // smooth points (GL 2.1 section 3.3.2): squares of their size, the program weighting alpha by the circle; multisample
-    // rasterization makes them round without changing alpha (3.3.3), not done; LINE_SMOOTH off then (GL 4.6 14.5.4)
+    // rasterization makes them round without changing alpha (3.3.3: p.ms_round); LINE_SMOOTH off then (GL 4.6 14.5.4)
     const bool ms_rast = ns > 1 && (rs.flags & abi::kPipeRsMultisample);
-    if ((rs.flags & abi::kPipeRsPointSmooth) && p.points) {
-        if (ms_rast) return refuse(why, "draw: smooth points with multisample rasterization");
+    if (p.ms_round) {
+        if (key.stipple) return refuse(why, "draw: polygon stipple with round points");
+        if (!point_ms_program(fs, *st.fs_ir)) return refuse(why, "draw: multisampled point fragment program");
+        key.point_ms = true;
+    } else if ((rs.flags & abi::kPipeRsPointSmooth) && p.points) {
         if (polys && !(front_pts && back_pts)) return refuse(why, "draw: smooth points with faces not drawn as points");
         if (!point_program(fs, *st.fs_ir)) return refuse(why, "draw: smooth point fragment program");
         key.point_aa = true;
     }
     p.line_smooth = (rs.flags & abi::kPipeRsLineSmooth) && !ms_rast;
-    const S::Module& fir = key.stipple ? *fs->stipple_ir : key.point_aa ? *fs->point_ir : *st.fs_ir;
+    p.ms_round_up = key.pcoord_flip;
+    const S::Module& fir = key.stipple ? *fs->stipple_ir : key.point_aa ? *fs->point_ir : key.point_ms ? *fs->point_ms_ir : *st.fs_ir;
     if (!(p.fv = fp_variant(d, fs, fir, key, why))) return false;
     const fp::Program& fpr = p.fv->prog;
     t.broadcast = all && key.targets == 1;
@@ -1357,6 +1415,7 @@ template <typename D> bool send_fp(D* d, const P::State& st, const FpVariant* fv
             raw = fbits(pt.comp & 2 ? 1.0f / sz : sz);
         }
         if (pt.buf == fp::kTexBorderBuf && pt.index < 16) raw = fbits(st.tex[1][pt.index].samp.border[pt.comp & 3]);
+        if (pt.buf == fp::kPointSampleBuf) raw = fbits(pt.comp < 2 ? c.point_sample[pt.comp] : 0.0f);
         if ((pt.buf == fp::kTexLevelBuf || pt.buf == fp::kTexLodBuf) && pt.index < 16) {
             const P::Texture& t = st.tex[1][pt.index].tex;
             const P::Sampler& s = st.tex[1][pt.index].samp;
@@ -1897,7 +1956,7 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
     set_viewport(d, sc, tr, vp.znear, vp.zfar, 0, 0, p.rt_w, p.rt_h);
     send_scissor(d, st, p.rt_w, p.rt_h);
     send_raster(d, st, p);
-    if (!send_vp(d, st, *p.vp, p.vp_id, p.fv->prog.texcoords) || !send_fp(d, st, p.fv, p.rt_h, p.point_sprite)) return refuse(why, "draw: program memory");
+    if (!send_vp(d, st, *p.vp, p.vp_id, p.fv->prog.texcoords)) return refuse(why, "draw: program memory");
     for (uint32_t i = 0; i < p.nunits; ++i) set_texture(d, p.units[i].unit, p.units[i].t);
     for (uint32_t u = 0; u < 16; ++u)
         if ((c.tex_on & ~p.units_mask) >> u & 1) disable_texture(d, u);
@@ -1908,11 +1967,25 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
         if (p.const_attrs >> i & 1) mn(d, 0x1c00 + 16 * i, st.attrib_value[i], 4);
     if (c40) m1(d, kPrimitiveRestartEnable, dr.indexed && st.ib.restart_fits() && !p.idx_cpu ? 1u : 0u);
     count_samples(d, c.query_open && st.count_samples);
-    if (!dr.indexed) draw_arrays(d, p.prim, dr.first, dr.count);
-    else if (!p.idx_cpu) {
-        if (c40 && st.ib.restart_fits()) m1(d, kPrimitiveRestartIndex, st.ib.restart_index);
-        draw_indexed(d, p.prim, p.idx_off, p.idx_fmt, dr.first, dr.count);
-    } else draw_split(d, st, p, dr);
+    // round points: sample s alone in the mask (ANDed with the state's, alpha to coverage after it), its offset in the
+    // program (the sample positions of the caps, g70-validation.md)
+    for (uint32_t s = 0; s < (p.ms_round ? p.ms_round : 1u); ++s) {
+        if (p.ms_round) {
+            const uint32_t bit = p.ms_ctrl >> 16 & 1u << s;
+            if (!bit) continue;
+            const uint8_t sp = p.ms_round == 2 ? kSamplePos2[s & 1] : kSamplePos4[s & 3];
+            c.point_sample[0] = float(sp & 15) / 16.0f - 0.5f, c.point_sample[1] = float(sp >> 4) / 16.0f - 0.5f;
+            if (p.ms_round_up) c.point_sample[1] = -c.point_sample[1];
+            m1(d, kMultisampleControl, (p.ms_ctrl & 0xffffu) | bit * 0x1111u << 16);
+            ++c.ms_point_passes;
+        }
+        if (!send_fp(d, st, p.fv, p.rt_h, p.point_sprite)) return refuse(why, "draw: program memory");
+        if (!dr.indexed) draw_arrays(d, p.prim, dr.first, dr.count);
+        else if (!p.idx_cpu) {
+            if (c40 && st.ib.restart_fits()) m1(d, kPrimitiveRestartIndex, st.ib.restart_index);
+            draw_indexed(d, p.prim, p.idx_off, p.idx_fmt, dr.first, dr.count);
+        } else draw_split(d, st, p, dr);
+    }
     drew(d);
     c.stipple_fp_draws += p.fp_stipple, c.stipple_hw_draws += p.hw_stipple, c.fp32_filter_draws += p.fp32_filter;
     if (!tall_end(d, p.tall, p.t)) return refuse(why, "draw: engine lost");
@@ -2510,8 +2583,7 @@ template <typename D> struct PipeHooks {
         // 2x and 4x (nv30_screen.c), resolved by drawing: 2x diagonal (UNVERIFIED which one), 4x the square grid
         // measured in g70-validation.md; x | y << 4 in 1/16 pixel, sample s at the s-th texel of its pixel's block
         c.sample_counts = 1 | 2 | 4;
-        static constexpr uint8_t kMs2[2] = {0x44, 0xcc}, kMs4[4] = {0x44, 0x4c, 0xc4, 0xcc};
-        __builtin_memcpy(c.sample_pos[0], kMs2, sizeof kMs2), __builtin_memcpy(c.sample_pos[1], kMs4, sizeof kMs4);
+        __builtin_memcpy(c.sample_pos[0], kSamplePos2, sizeof kSamplePos2), __builtin_memcpy(c.sample_pos[1], kSamplePos4, sizeof kSamplePos4);
         uint32_t qdma, qoff, qbytes;
         if (trait_query(dev3d<D>(b), qdma, qoff, qbytes)) c.samples_bits = 32; // the report's 32-bit count
     }
@@ -2532,6 +2604,7 @@ template <typename D> struct PipeHooks {
         for (size_t i = 0; i < o->vps.size(); ++i) usr::destroy(o->vps[i]);
         usr::destroy(o->stipple_ir);
         usr::destroy(o->point_ir);
+        usr::destroy(o->point_ms_ir);
         usr::destroy(o);
     }
     static P::Shader* shader_create(FbDev* b, const S::Module& ir) {

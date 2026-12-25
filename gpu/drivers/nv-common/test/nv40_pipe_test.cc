@@ -2740,6 +2740,159 @@ void case_indices() {
     compare(sc, "indices from a cleared target", 0);
 }
 
+// A multisampled texture of the driver's layout as a target, its memory 0xa5
+P::Texture ms_texture(uint32_t ns, PipeFmt f, uint32_t w, uint32_t h, P::Surface& sf) {
+    P::Texture t;
+    t.fmt = f, t.target = abi::PipeTexTarget::k2D, t.width = w, t.height = h, t.samples = ns, t.driver_layout = true;
+    t.use = abi::kTexUseTarget;
+    const uint64_t bytes = dev()->pipe_tex_size(dev(), t);
+    if (!check(bytes >= uint64_t{(2 * w * P::fmt_info(f).bytes + 63) & ~63u} * (ns == 4 ? 2 * h : h), "multisampled texture size")) return t;
+    t.mem = {alloc(bytes, dev()->pipe_tex_align(dev(), t)), bytes};
+    std::fill_n(g_m->vram.begin() + int64_t(t.mem.vram), bytes, 0xa5);
+    sf = {};
+    sf.mem = t.mem, sf.fmt = f, sf.width = sf.tex_width = w, sf.height = sf.tex_height = h, sf.samples = ns, sf.use = t.use;
+    return t;
+}
+// Sample i of pixel (x, y) of such a colour texture: 2 x 1 or 2 x 2 texels per pixel
+void ms_card_sample(const P::Texture& t, uint32_t ns, uint32_t i, uint32_t x, uint32_t y, uint8_t* c) {
+    const uint32_t bpe = P::fmt_info(t.fmt).bytes, pitch = (2 * t.width * bpe + 63) & ~63u;
+    const uint32_t ry = ns == 4 ? 2 * y + i / 2 : y, rx = 2 * x + (i & 1);
+    card_pixel(t.fmt, t.mem.vram + uint64_t{ry} * pitch + uint64_t{rx} * bpe, c);
+}
+
+// Multisampled points, smooth or without sprite rules (GL 2.1 section 3.3.3): the samples inside the circle of the
+// point's size are covered, alpha unchanged. Fixed and program sizes, polygons drawn as points, a random sample mask,
+// blending, alpha to coverage, counted by an occlusion query; pc: a program reading PointCoord with the lower left origin, which flips the
+// sample offsets' y. The reference: one single sampled plane per sample with the viewport moved by its position
+// (case_msaa), sprites whose program discards outside the circle at PointCoord, and with alpha to coverage below the
+// sample's threshold (s + 1/2) / n (the reference's, UNVERIFIED on hardware)
+void case_msaa_points(uint32_t ns, bool smooth, bool pcl) {
+    abi::PipeCaps caps{};
+    dev()->pipe_caps(dev(), caps);
+    const PipeFmt fmt = PipeFmt::kB8G8R8A8Unorm;
+    const uint32_t w = 64, h = 48, bpe = P::fmt_info(fmt).bytes;
+    P::Surface cs;
+    const P::Texture ct = ms_texture(ns, fmt, w, h, cs);
+    std::vector<P::Surface> rc(ns);
+    for (uint32_t i = 0; i < ns; ++i) rc[i] = target(fmt, w, h);
+    const char* vs = "attribute vec4 pos; attribute vec4 col; attribute float psz; varying vec4 v; varying float s;\n"
+                     "void main() { gl_PointSize = psz; gl_Position = pos; v = col; s = psz; }\n";
+    // pcl: PointCoord read without changing the colour, which the card takes at the pixel centre, the reference at the sample
+    const bool a2c = rnd() % 2;
+    const char* fs_pc = "varying vec4 v;\nvoid main() { if (gl_PointCoord.y > 2.0) discard; gl_FragColor = v; }\n";
+    Prog pc;
+    std::vector<Prog> pr(ns);
+    if (!program(pc, vs, pcl ? fs_pc : kFsColor)) return;
+    for (uint32_t i = 0; i < ns; ++i) {
+        char fs[320];
+        std::snprintf(fs, sizeof(fs), "varying vec4 v; varying float s;\nvoid main() { vec2 d = (gl_PointCoord - 0.5) * s;\n"
+                      "  if (dot(d, d) > s * s * 0.25 || v.a < %.9f) discard; gl_FragColor = v; }\n", a2c ? (double(i) + 0.5) / ns : -1.0);
+        if (!program(pr[i], vs, fs)) return;
+    }
+    // parts of 12: fixed sizes (the attribute holds it for the reference), program sizes, polygons as points; the squares
+    // within the window, as the reference planes' moved viewports bound the points (seed 11: samples at x 63, y 0)
+    std::vector<float> pos;
+    float fixed[4];
+    for (float& f : fixed) f = float(1 + rnd() % 8) + frand(0.1f, 0.9f);
+    for (uint32_t i = 0; i < 48; ++i)
+        pos.insert(pos.end(), {frand(-0.78f, 0.78f), frand(-0.78f, 0.78f), 0.0f, 1.0f, frand(0, 1), frand(0, 1), frand(0, 1), frand(0.3f, 1),
+                               i / 12 == 2 ? frand(1.2f, 9.0f) : fixed[i / 12]});
+    Scene sc(w, h);
+    sc.prog = &pc;
+    sc.st.color[0] = cs, sc.st.ncolor = 1;
+    sc.vbuf(0, buf(pos, 4), 36);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 0, PipeFmt::kR32G32B32A32Float, 16);
+    sc.attrib("psz", 0, PipeFmt::kR32Float, 32);
+    const uint32_t lower = pcl ? abi::kPipeRsPointSpriteLowerLeft : 0u;
+    sc.st.rs.flags = abi::kPipeRsMultisample | (smooth ? abi::kPipeRsPointSmooth : 0u) | lower;
+    sc.st.rs.cull = abi::PipeCull::kNone;
+    if (rnd() % 2) sc.st.ms.mask = 1 + rnd() % ((1u << ns) - 1);
+    sc.st.ms.alpha_to_coverage = a2c;
+    if (rnd() % 2) {
+        P::Blend& b = sc.st.blend[0];
+        b.enable = true, b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha, b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+    }
+    auto states = [&](P::State& a, P::State& b, uint32_t i) {
+        P::State r;
+        sc.prog = &pc;
+        sc.states(a, r);
+        sc.prog = &pr[i];
+        sc.states(r, b);
+        b.ms.alpha_to_coverage = false;
+        b.color[0] = rc[i], b.rs.flags = abi::kPipeRsPointSprite | abi::kPipeRsProgPointSize | lower, b.ms.mask = ~0u;
+        b.count_samples = a.count_samples;
+        float xy[2];
+        P::sample_position(caps, ns, i, xy);
+        b.vp.x -= xy[0] - 0.5f, b.vp.y -= xy[1] - 0.5f;
+        return (sc.st.ms.mask >> i & 1) != 0;
+    };
+    {
+        P::State a, b;
+        P::Clear cl;
+        cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+        const float cc[4] = {0.1f, 0.3f, 0.6f, 0.8f};
+        for (uint32_t k = 0; k < 4; ++k) cl.color[k] = cc[k], cl.color_bits[k] = fbits(cc[k]);
+        for (uint32_t i = 0; i < ns; ++i) {
+            states(a, b, i);
+            if (!i) check(dev()->pipe_clear(dev(), a, cl), "multisampled clear: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+            check(gpu::sw::sw_pipe_clear(g_ref.data(), g_ref.size(), b, cl), "software clear");
+        }
+    }
+    fb::FbDev* fd = dev();
+    P::Query* q = fd->pipe_query_create(fd, abi::PipeQueryType::kSamplesPassed, 0);
+    if (!check(q != nullptr, "query create")) return;
+    check(fd->pipe_query_begin(fd, q), "query begin");
+    sc.st.count_samples = true;
+    uint64_t want = 0, passes = g_dev->p3d.ms_point_passes, draws = 0;
+    for (uint32_t part = 0; part < 4; ++part) {
+        P::Draw d;
+        d.prim = part == 3 ? PipePrim::kTriangles : PipePrim::kPoints, d.count = 12, d.first = 12 * part;
+        sc.st.rs.poly_front = sc.st.rs.poly_back = part == 3 ? abi::PipePolyMode::kPoint : abi::PipePolyMode::kFill;
+        if (part == 3 && pcl) continue; // the point coordinate with mixed polygon modes: the faces are points only
+        if (part == 2) sc.st.rs.flags |= abi::kPipeRsProgPointSize;
+        else sc.st.rs.flags &= ~abi::kPipeRsProgPointSize, sc.st.rs.point_size = fixed[part];
+        P::State a, b;
+        states(a, b, 0);
+        const char* why = nullptr;
+        n::DrawPlan p;
+        if (!check(dev()->pipe_draw_supported(dev(), a, d) || (n::plan_draw(g_dev, a, d, p, why), false), "multisampled points declined: %s", why ? why : "-"))
+            return;
+        d.supported = true;
+        check(dev()->pipe_draw(dev(), a, d), "multisampled points: %s %s", dev()->pipe_reason ? dev()->pipe_reason : "-", g_m->err.c_str());
+        d.supported = false, ++draws;
+        for (uint32_t i = 0; i < ns; ++i)
+            if (states(a, b, i)) check(gpu::sw::sw_pipe_draw(g_ref.data(), g_ref.size(), b, d, &want, nullptr), "software draw");
+    }
+    check(fd->pipe_query_end(fd, q), "query end");
+    sc.st.count_samples = false;
+    uint64_t got = ~0ull;
+    check(fd->pipe_query_result(fd, q, true, got) == fb::QueryState::kReady, "query result");
+    fd->pipe_query_destroy(fd, q);
+    finish();
+    check(got == want, "multisampled points: %llu samples counted, the reference %llu", (unsigned long long)got, (unsigned long long)want);
+    const uint32_t set = uint32_t(__builtin_popcount(sc.st.ms.mask & ((1u << ns) - 1)));
+    check(g_dev->p3d.ms_point_passes == passes + draws * set, "a pass per sample of the mask");
+    uint32_t bad = 0, changed = 0;
+    for (uint32_t i = 0; i < ns; ++i)
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                uint8_t c[16];
+                ms_card_sample(ct, ns, i, x, y, c);
+                const uint8_t* r = &g_ref[rc[i].mem.vram + uint64_t{y} * rc[i].pitch + uint64_t{x} * bpe];
+                if (std::memcmp(r, &g_ref[rc[i].mem.vram], bpe)) ++changed;
+                ++g_pixels;
+                bool same = true;
+                for (uint32_t k = 0; k < 4; ++k) {
+                    double tol;
+                    same = same && std::fabs(component(fmt, c, k, tol) - component(fmt, r, k, tol)) <= tol + 1e-9;
+                }
+                if (same) continue;
+                if (++bad <= 4) std::printf("  msaa points sample %u (%u,%u): card %02x%02x%02x%02x, software %02x%02x%02x%02x\n", i, x, y, c[3], c[2], c[1], c[0], r[3], r[2], r[1], r[0]);
+            }
+    check(!bad, "multisampled %s points: %u samples differ", smooth ? "smooth" : "aliased", bad);
+    check(changed > 0, "multisampled points: nothing drawn");
+}
+
 // Multisampled targets (2x, 4x): a colour texture with a multisampled depth texture or none, cleared, flat coloured
 // triangles with depth, blending, sample masks and multisample rasterization on or off. The reference: one single
 // sampled plane per sample, drawn with the viewport moved by that sample's position from the caps, so the card's
@@ -2753,23 +2906,11 @@ void case_msaa(uint32_t ns, PipeFmt fmt, PipeFmt zfmt) {
     check(dev()->pipe_fmt_caps(dev(), fmt) & abi::kFmtCapMultisample, "multisample format cap");
     check(!(dev()->pipe_fmt_caps(dev(), PipeFmt::kR16G16B16A16Float) & abi::kFmtCapMultisample), "no multisampled float targets");
     const uint32_t w = 64, h = 48, bpe = P::fmt_info(fmt).bytes;
-    auto ms_tex = [&](PipeFmt f, P::Surface& sf) {
-        P::Texture t;
-        t.fmt = f, t.target = abi::PipeTexTarget::k2D, t.width = w, t.height = h, t.samples = ns, t.driver_layout = true;
-        t.use = abi::kTexUseTarget;
-        const uint64_t bytes = dev()->pipe_tex_size(dev(), t);
-        if (!check(bytes >= uint64_t{(2 * w * P::fmt_info(f).bytes + 63) & ~63u} * (ns == 4 ? 2 * h : h), "multisampled texture size")) return t;
-        t.mem = {alloc(bytes, dev()->pipe_tex_align(dev(), t)), bytes};
-        std::fill_n(g_m->vram.begin() + int64_t(t.mem.vram), bytes, 0xa5);
-        sf = {};
-        sf.mem = t.mem, sf.fmt = f, sf.width = sf.tex_width = w, sf.height = sf.tex_height = h, sf.samples = ns, sf.use = t.use;
-        return t;
-    };
     P::Surface cs, zs;
-    const P::Texture ct = ms_tex(fmt, cs);
+    const P::Texture ct = ms_texture(ns, fmt, w, h, cs);
     std::vector<uint8_t> row(size_t{w} * bpe);
     check(!dev()->pipe_tex_write(dev(), ct, 0, 0, 0, 0, w, 1, row.data()), "multisampled texture written by the CPU");
-    if (zfmt != PipeFmt::kNone) ms_tex(zfmt, zs);
+    if (zfmt != PipeFmt::kNone) ms_texture(ns, zfmt, w, h, zs);
     // the planes of the reference
     std::vector<P::Surface> rc(ns), rz(ns);
     for (uint32_t i = 0; i < ns; ++i) {
@@ -2862,17 +3003,12 @@ void case_msaa(uint32_t ns, PipeFmt fmt, PipeFmt zfmt) {
         }
         return true;
     };
-    const uint32_t pitch = (2 * w * bpe + 63) & ~63u;
-    auto card_sample = [&](uint32_t i, uint32_t x, uint32_t y, uint8_t* c) {
-        const uint32_t ry = ns == 4 ? 2 * y + i / 2 : y, rx = 2 * x + (i & 1);
-        card_pixel(fmt, ct.mem.vram + uint64_t{ry} * pitch + uint64_t{rx} * bpe, c);
-    };
     uint32_t bad = 0, changed = 0;
     for (uint32_t i = 0; i < ns; ++i)
         for (uint32_t y = 0; y < h; ++y)
             for (uint32_t x = 0; x < w; ++x) {
                 uint8_t c[16];
-                card_sample(i, x, y, c);
+                ms_card_sample(ct, ns, i, x, y, c);
                 const uint8_t* r = &g_ref[rc[i].mem.vram + uint64_t{y} * rc[i].pitch + uint64_t{x} * bpe];
                 if (std::memcmp(r, &g_ref[rc[i].mem.vram], bpe)) ++changed;
                 ++g_pixels;
@@ -2910,7 +3046,7 @@ void case_msaa(uint32_t ns, PipeFmt fmt, PipeFmt zfmt) {
                     uint32_t sum[4] = {};
                     for (uint32_t i = 0; i < ns; ++i) {
                         uint8_t r[16];
-                        card_sample(i, px, py, r);
+                        ms_card_sample(ct, ns, i, px, py, r);
                         if (fmt == PipeFmt::kB5G6R5Unorm) {
                             const uint32_t v = r[0] | r[1] << 8;
                             sum[0] += v >> 11, sum[1] += v >> 5 & 63, sum[2] += v & 31;
@@ -2934,7 +3070,7 @@ void case_msaa(uint32_t ns, PipeFmt fmt, PipeFmt zfmt) {
                 const uint32_t px = mx ? sx + bw - 1 - (x - dx) : sx + x - dx, py = my ? sy + bh - 1 - (y - dy) : sy + y - dy;
                 for (uint32_t i = 0; i < ns; ++i) {
                     uint8_t r[16];
-                    card_sample(i, px, py, r);
+                    ms_card_sample(ct, ns, i, px, py, r);
                     std::printf(" %02x%02x%02x%02x", r[bpe - 1], r[bpe > 2 ? 2 : 0], r[1], r[0]);
                 }
                 std::printf("\n");
@@ -3096,6 +3232,10 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("msaa 4x 565", [] { case_msaa(4, PipeFmt::kB5G6R5Unorm, PipeFmt::kNone); });
     run("msaa alpha 2x", [] { case_msaa_alpha(2); });
     run("msaa alpha 4x", [] { case_msaa_alpha(4); });
+    run("msaa points 2x", [] { case_msaa_points(2, false, false); });
+    run("msaa points 4x", [] { case_msaa_points(4, false, false); });
+    run("msaa smooth points 4x", [] { case_msaa_points(4, true, false); });
+    run("msaa points 4x PointCoord lower left", [] { case_msaa_points(4, false, true); });
     if (first) {
         run("depth layout exact", [] { case_zs_exact(PipeFmt::kZ24UnormS8Uint); });
         run("depth layout exact Z16", [] { case_zs_exact(PipeFmt::kZ16Unorm); });
