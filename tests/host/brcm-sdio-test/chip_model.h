@@ -30,7 +30,8 @@ struct ChipModel {
     struct Core { uint32_t id, rev, base, wrap; bool in_reset; uint32_t ioctl; };
 
     // --- what the test sets ---
-    bool cm3;                   // BCM4330, else BCM43455
+    uint16_t id;                // 0x4330, 0x4345 or 43430
+    bool cm3;                   // the Cortex-M3 of the first and the last
     Bytes firmware;             // that starts it
     Bytes nvram;                // expected at the end of the RAM, with its token; empty: none
     uint8_t mac[6] = {0x00, 0x90, 0x4C, 0x11, 0x22, 0x33};
@@ -59,8 +60,13 @@ struct ChipModel {
     Bytes ram;
     uint32_t ram_base;
 
-    explicit ChipModel(bool is_4330) : cm3(is_4330) {
-        if (cm3) {
+    explicit ChipModel(uint16_t chip_id) : id(chip_id), cm3(chip_id != 0x4345u) {
+        if (id == 43430u) {
+            cores = {{0x800, 49, kCc, 0x18100000, false, 1}, {0x812, 38, 0x18001000, 0x18101000, true, 0}, {0x82A, 7, 0x18002000, 0x18102000, false, 1},
+                     {0x829, 18, kSdio, 0x18104000, false, 1}, {0x80E, 24, 0x18003000, 0x18103000, true, 0}, {0x827, 24, kCc, 0, false, 0}};
+            ram.resize(16 * 32768);
+            ram_base = 0;
+        } else if (cm3) {
             cores = {{0x800, 37, kCc, 0x18100000, false, 1}, {0x812, 23, 0x18001000, 0x18101000, true, 0}, {0x82A, 3, 0x18002000, 0x18102000, false, 1},
                      {0x829, 10, kSdio, 0x18104000, false, 1}, {0x80E, 16, 0x18003000, 0x18103000, true, 0}, {0x827, 12, kCc, 0, false, 0}};
             ram.resize(9 * 32768);
@@ -385,6 +391,7 @@ private:
         if (running || cpu->in_reset || !(cpu->ioctl & 1u) || (cpu->ioctl & 0x22u)) return;
         if (ram.size() < firmware.size() || std::memcmp(ram.data(), firmware.data(), firmware.size()) != 0) return errors.push_back("other firmware in the memory");
         if (!nvram.empty() && std::memcmp(ram.data() + ram.size() - nvram.size(), nvram.data(), nvram.size()) != 0) errors.push_back("other NVRAM in the memory");
+        if (id == 43430u && bank3_remap) errors.push_back("remap of bank 3");
         if (!cm3 && start_vector != abi::rd_le32(firmware.data())) errors.push_back("start vector");
         running = true;
         ++starts;
@@ -392,16 +399,17 @@ private:
         raise(1u << 7);
     }
     uint32_t start_vector = 0;
+    bool bank3_remap = true;
 
     uint32_t bp_read(uint32_t a) {
         if (a - ram_base < ram.size() && !(a & 3u)) return abi::rd_le32(ram.data() + (a - ram_base));
         if (a - kErom < erom.size() * 4u) return erom[(a - kErom) / 4u];
-        if (a == kCc) return cm3 ? 0x10044330u : 0x10064345u;
+        if (a == kCc) return id == 43430u ? 0x10010000u | id : cm3 ? 0x10044330u : 0x10064345u;
         if (a == kCc + 0xFCu) return kErom;
         if (a == kSdio + 0x20u) return need_clock(), int_status;
         if (a == kSdio + 0x4Cu) return mail;
-        if (a == 0x18003000u) return 9u << 4;                  // SOCRAM: nine banks
-        if (a == 0x18003040u) return bank < 9u ? 3u : 0u;      // of 32 KiB
+        if (a == 0x18003000u) return uint32_t(ram.size() / 32768u) << 4; // SOCRAM: banks
+        if (a == 0x18003040u) return bank < ram.size() / 32768u ? 3u : 0u; // of 32 KiB
         for (const Core& c : cores) {
             if (c.wrap && a == c.wrap + 0x800u) return c.in_reset ? 1u : 0u;
             if (c.wrap && a == c.wrap + 0x408u) return c.ioctl;
@@ -428,6 +436,7 @@ private:
         }
         if (a == kSdio + 0x48u) { if (v != 4u << 16) errors.push_back("protocol version"); return; }
         if (a == 0x18003010u) { bank = v; return; }
+        if (a == 0x18003044u) { if (bank == 3u && !v) bank3_remap = false; return; }
         for (Core& c : cores) {
             if (!c.wrap) continue;
             if (a == c.wrap + 0x408u) { c.ioctl = v; return maybe_start(); }

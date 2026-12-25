@@ -12,6 +12,7 @@ namespace net::brcm {
 
 struct SdioChipInfo {
     uint16_t id;          // of the ChipCommon core
+    uint16_t revisions;   // a bit for each
     const char* name;
     const char* firmware; // <firmware>.bin and .txt, with the board in between first
     // Cortex-R4: its memory and wrapper. Without a wrapper the chip has a Cortex-M3 that runs from the SOCRAM core.
@@ -21,9 +22,10 @@ struct SdioChipInfo {
     uint8_t watermark;    // of function 2, in words
     uint8_t busy_words;   // room in the receive FIFO that ends its busy state, 0: chip default
     bool idle_clock_off;  // the backplane clock is requested only while there is work
+    bool bank3_remap;     // of the SOCRAM, has to go
 };
 
-const SdioChipInfo* find_sdio_chip(uint16_t id);
+const SdioChipInfo* find_sdio_chip(uint16_t id, uint8_t revision);
 
 // SDIO function 1 and 2 registers, Linux brcmfmac/sdio.h:70-114
 constexpr uint32_t kSbWatermark = 0x10008u, kSbDeviceCtl = 0x10009u, kSbWindowLow = 0x1000Au, kSbWindowMid = 0x1000Bu;

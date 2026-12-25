@@ -110,7 +110,10 @@ private:
 };
 
 struct SdhciModel final : HostModel {
-    using HostModel::HostModel;
+    // base_hz 0: the firmware has set clock, power and width up
+    SdhciModel(ChipModel& c, uint32_t base_hz) : HostModel(c), module_hz(base_hz) {}
+
+    bool line() const override { return card() && reg(0x38) & 1u << 8; }
 
     uint32_t read(uint32_t off, uint32_t bytes) override {
         if (bytes != 4u) bad("SDHCI registers take 32 bits here");
@@ -124,13 +127,22 @@ struct SdhciModel final : HostModel {
             return v;
         }
         case 0x24: return 0;
-        case 0x30: return status;
+        case 0x30: return status | (card() ? 1u << 8 : 0u);
+        case 0x2C: return regs[off] | (regs[off] & 1u ? 2u : 0u);
         default: return regs[off];
         }
     }
 
     void write(uint32_t off, uint32_t bytes, uint32_t val) override {
         if (bytes != 4u) bad("SDHCI registers take 32 bits here");
+        if (module_hz && off == last_off && fake::now_us - last_us < gap_us()) bad("write within two card clocks of the last one");
+        last_off = off;
+        last_us = fake::now_us;
+        if (off == 0x2Cu && val & 1u << 24) {
+            regs.clear();
+            status = 0;
+            return;
+        }
         if (off == 0x30u) {
             status &= ~val;
             return;
@@ -152,12 +164,29 @@ struct SdhciModel final : HostModel {
 
 private:
     std::map<uint32_t, uint32_t> regs;
+    uint32_t module_hz, last_off = ~0u;
+    uint64_t last_us = 0;
+
+    uint32_t reg(uint32_t off) const { return regs.count(off) ? regs.at(off) : 0u; }
+    bool card() const { return chip.interrupt() && reg(0x34) & 1u << 8; }
+    uint32_t card_hz() const {
+        const uint32_t clk = reg(0x2C), div = (clk >> 8 & 0xFFu) | (clk & 0xC0u) << 2;
+        return (clk & 5u) != 5u ? 0u : div ? module_hz / (2u * div) : module_hz;
+    }
+    uint64_t gap_us() const { return card_hz() && card_hz() <= 400'000u ? 5u : 0u; }
+
     uint32_t status = 0, resp = 0, pos = 0, want = 0, block = 1;
     Bytes data;
     bool failed = false, stuck = false;
 
     void start(uint32_t cmd) {
         const uint32_t op = cmd >> 24 & 0x3Fu, arg = regs[0x08];
+        if (module_hz) {
+            if (!card_hz() || card_hz() > 25'000'000u) bad("clock of the bus");
+            if ((reg(0x28) >> 8 & 0xFu) != 0xFu) bad("card without power");
+            if ((reg(0x34) & 0xFFFF003Fu) != 0xFFFF003Fu) bad("status bits are off");
+            if (cmd & 1u << 21 && (!(reg(0x28) & 2u) || card_hz() < 20'000'000u)) bad("data on one line or at the slow clock");
+        }
         if (!chip.command(op, arg, &resp)) {
             status |= 1u << 15 | 1u << 16;
             return;

@@ -26,7 +26,7 @@ constexpr uint8_t kCardCtrlWlanReset = 1u << 1;
 constexpr uint32_t kCcPmuControl = 0x600u, kPmuResReload = 2u << 13;
 
 // SOCRAM, brcmfmac/chip.c:100-170
-constexpr uint32_t kRamCoreInfo = 0x00u, kRamBankIndex = 0x10u, kRamBankInfo = 0x40u;
+constexpr uint32_t kRamCoreInfo = 0x00u, kRamBankIndex = 0x10u, kRamBankInfo = 0x40u, kRamBankPda = 0x44u;
 
 // EROM descriptors, chip.c:25-75
 constexpr uint32_t kDescTypeMask = 0xFu, kDescComponent = 1u, kDescMasterPort = 3u, kDescAddress = 5u, kDescEnd = 0xFu;
@@ -38,18 +38,26 @@ constexpr uint32_t kEromWords = 1024u;
 constexpr uint32_t kMinFirmware = 1024u, kNvramRoom = 4096u, kMaxNvramText = 32768u;
 
 constexpr SdioChipInfo kChips[] = {
-    {.id = 0x4330u, .name = "BCM4330", .firmware = "brcmfmac4330-sdio", .ram_base = 0, .ram_size = 0, .cr4_wrap = 0,
-     .ram_flag = kSbWordAccess, .f1_block = 64u, .watermark = 0x08u, .busy_words = 0, .idle_clock_off = true},
+    {.id = 0x4330u, .revisions = 0xFFFFu, .name = "BCM4330", .firmware = "brcmfmac4330-sdio", .ram_base = 0, .ram_size = 0, .cr4_wrap = 0,
+     .ram_flag = kSbWordAccess, .f1_block = 64u, .watermark = 0x08u, .busy_words = 0, .idle_clock_off = true, .bank3_remap = false},
     // Its clock stays requested as long as the save and restore of the chip (sdio.c:3445) is not set up.
-    {.id = 0x4345u, .name = "BCM43455", .firmware = "brcmfmac43455-sdio", .ram_base = 0x198000u, .ram_size = 0xC8000u,
-     .cr4_wrap = 0x18102000u, .ram_flag = 0, .f1_block = 0, .watermark = 0x60u, .busy_words = 0x50u, .idle_clock_off = false},
+    {.id = 0x4345u, .revisions = 0xFFFFu, .name = "BCM43455", .firmware = "brcmfmac43455-sdio", .ram_base = 0x198000u, .ram_size = 0xC8000u,
+     .cr4_wrap = 0x18102000u, .ram_flag = 0, .f1_block = 0, .watermark = 0x60u, .busy_words = 0x50u, .idle_clock_off = false,
+     .bank3_remap = false},
+    // Raspberry Pi 3B, Zero W and Zero 2 W; the revisions have firmware of their own (sdio.c:648-650)
+    {.id = 43430u, .revisions = 1u << 0, .name = "BCM43430A0", .firmware = "brcmfmac43430a0-sdio", .ram_base = 0, .ram_size = 0,
+     .cr4_wrap = 0, .ram_flag = kSbWordAccess, .f1_block = 64u, .watermark = 0x08u, .busy_words = 0, .idle_clock_off = false, .bank3_remap = true},
+    {.id = 43430u, .revisions = 1u << 1, .name = "BCM43430", .firmware = "brcmfmac43430-sdio", .ram_base = 0, .ram_size = 0,
+     .cr4_wrap = 0, .ram_flag = kSbWordAccess, .f1_block = 64u, .watermark = 0x08u, .busy_words = 0, .idle_clock_off = false, .bank3_remap = true},
+    {.id = 43430u, .revisions = 0xFFFCu, .name = "BCM43430B0", .firmware = "brcmfmac43430b0-sdio", .ram_base = 0, .ram_size = 0,
+     .cr4_wrap = 0, .ram_flag = kSbWordAccess, .f1_block = 64u, .watermark = 0x08u, .busy_words = 0, .idle_clock_off = false, .bank3_remap = true},
 };
 
 } // namespace
 
-const SdioChipInfo* find_sdio_chip(uint16_t id) {
+const SdioChipInfo* find_sdio_chip(uint16_t id, uint8_t revision) {
     for (const SdioChipInfo& c : kChips)
-        if (c.id == id) return &c;
+        if (c.id == id && (c.revisions >> (revision & 15u) & 1u)) return &c;
     return nullptr;
 }
 
@@ -105,7 +113,7 @@ bool SdioChip::start(bool again) {
     if (!read32(kChipCommonBase, &id)) return fail("no backplane access");
     id_ = static_cast<uint16_t>(id);
     rev_ = static_cast<uint8_t>(id >> 16 & 0xFu);
-    info_ = find_sdio_chip(id_);
+    info_ = find_sdio_chip(id_, rev_);
     if (!info_) return fail("unknown chip");
     if (info_->f1_block && !card_.set_block_size(1u, info_->f1_block)) return fail("block size of function 1");
     return true;
@@ -264,6 +272,7 @@ bool SdioChip::halt() {
     const Core *cpu = core(kCoreArmCm3), *mac = core(kCore80211), *ram = core(kCoreSocRam);
     if (!cpu || !mac || !ram || !cpu->wrap || !mac->wrap || !ram->wrap || !ram->base) return fail("no Cortex-M3, 802.11 or SOCRAM core");
     if (!disable_core(*cpu, 0, 0) || !reset_core(*mac, 0xCu, 0x4u, 0x4u) || !reset_core(*ram, 0, 0, 0)) return fail("cannot stop the Cortex-M3");
+    if (info_->bank3_remap && (!write32(ram->base + kRamBankIndex, 3u) || !write32(ram->base + kRamBankPda, 0u))) return fail("bank 3 of the SOCRAM");
     ram_base_ = 0;
     return socram_size(*ram, &ram_size_) || fail("size of the memory");
 }

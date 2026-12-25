@@ -1,4 +1,4 @@
-// Broadcom FullMAC Wi-Fi on SDIO: BCM4330 (MIPS Creator CI20) and BCM43455 (Raspberry Pi 4B)
+// Broadcom FullMAC Wi-Fi on SDIO: BCM4330 (MIPS Creator CI20), BCM43430 and BCM43455 (Raspberry Pi)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -20,6 +20,7 @@ struct Device : brcm::SdioFullmac {
     }
     MscSdioHost* msc = nullptr;
     SdhciSdioHost* sdhci = nullptr;
+    char board[sizeof(abi::PlatformDevInfo::compat)]{}; // the firmware may come later
 };
 
 } // namespace
@@ -33,12 +34,13 @@ NicDev* probe_brcmfmac_sdio(abi::IoRing& ring, const abi::PlatformDevInfo& info)
     const bool ingenic = __builtin_memcmp(info.compat, kIngenic, sizeof(kIngenic)) == 0;
     SdioHost* host = nullptr;
     if (ingenic) host = d->msc = make<MscSdioHost>(ring, info.mmio_va, info.clock_hz, info.irq);
-    else host = d->sdhci = make<SdhciSdioHost>(info.mmio_va);
+    else host = d->sdhci = make<SdhciSdioHost>(ring, info.mmio_va, info.clock_hz, info.irq);
+    __builtin_memcpy(d->board, ingenic ? "img,ci20" : info.compat, ingenic ? sizeof("img,ci20") : sizeof(d->board));
     uint8_t mac[6];
     __builtin_memcpy(mac, info.mac, 6);
     NicDev* nic = nullptr;
     // the boards are named as in their device trees, like the NVRAM files of linux-firmware
-    if (host && d->start(host, ingenic ? "img,ci20" : "raspberrypi,4-model-b", mac)) {
+    if (host && d->start(host, d->board, mac)) {
         wifi::WifiRadio radio = d->radio(mac);
         radio.destroy = [](void* c) { destroy(static_cast<Device*>(static_cast<brcm::SdioFullmac*>(c))); };
         nic = wifi::wifi_create_nic(ring, radio);

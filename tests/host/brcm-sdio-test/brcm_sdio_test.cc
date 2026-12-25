@@ -1,4 +1,4 @@
-// brcmfmac on SDIO against models: BCM4330 on the MSC of the CI20 and BCM43455 on the SDHCI of the Raspberry Pi 4
+// brcmfmac on SDIO against models: BCM4330 on the MSC of the CI20, BCM43455 and BCM43430 on the SDHCI of the Raspberry Pi 4 and 3
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -62,18 +62,29 @@ Bytes pattern(size_t n, uint32_t seed) {
     return b;
 }
 
+struct Board {
+    uint16_t chip;
+    const char *base, *name, *loaded;
+    uint32_t irq, clock_hz;
+};
+// The Raspberry Pi 4 shares the line with its card slot: none for the driver
+constexpr Board kCi20{0x4330, "brcmfmac4330-sdio", "img,ci20", "BCM4330 firmware loaded (223581 bytes, nvram ok)", 36, 24'000'000};
+constexpr Board kPi4{0x4345, "brcmfmac43455-sdio", "raspberrypi,4-model-b", "BCM43455 firmware loaded (260003 bytes, nvram ok)", 0, 0};
+constexpr Board kPi3{43430, "brcmfmac43430-sdio", "raspberrypi,3-model-b", "BCM43430 firmware loaded (260003 bytes, nvram ok)", 62, 200'000'000};
+
 struct Rig {
+    const Board& board;
     ChipModel chip;
     HostModel* host;
     abi::IoRing ring{};
     net::NicDev* nic = nullptr;
     std::vector<Bytes> received;
-    bool cm3;
     std::string dir = "/lib/firmware/brcm/", base;
 
-    explicit Rig(bool ci20, bool with_files = true) : chip(ci20), cm3(ci20) {
-        host = ci20 ? static_cast<HostModel*>(new MscModel(chip)) : new SdhciModel(chip);
-        base = ci20 ? "brcmfmac4330-sdio" : "brcmfmac43455-sdio";
+    explicit Rig(const Board& b, bool with_files = true) : board(b), chip(b.chip) {
+        const bool ci20 = &b == &kCi20;
+        host = ci20 ? static_cast<HostModel*>(new MscModel(chip)) : new SdhciModel(chip, b.clock_hz);
+        base = b.base;
         ring.mask = abi::kRingCapacity - 1u;
         g_host = host;
         g_files.clear();
@@ -97,8 +108,7 @@ struct Rig {
     void add_files() {
         g_files[dir + base + ".bin"] = chip.firmware;
         const std::string text = "# comment\nmanfid=0x2d0\r\n\nboardrev=0x1101 # late\n  sromrev=3\nRAW1=1 2 3\n";
-        const std::string board = cm3 ? ".img,ci20.txt" : ".raspberrypi,4-model-b.txt";
-        g_files[dir + base + board] = Bytes(text.begin(), text.end());
+        g_files[dir + base + "." + board.name + ".txt"] = Bytes(text.begin(), text.end());
         const std::string wrong = "wrong=1\n";
         g_files[dir + base + ".txt"] = Bytes(wrong.begin(), wrong.end());
         const char want[] = "manfid=0x2d0\0boardrev=0x1101\0sromrev=3\0"; // and the NUL of the literal
@@ -114,9 +124,9 @@ struct Rig {
         info.kind = abi::kPlatformBcmSdioWifi;
         info.mmio_va = kRegs;
         info.mmio_size = 0x1000;
-        info.irq = cm3 ? 36 : 158;
-        info.clock_hz = cm3 ? 24'000'000u : 0u;
-        if (cm3) std::strcpy(info.compat, "ingenic,jz4780-mmc");
+        info.irq = board.irq;
+        info.clock_hz = board.clock_hz;
+        std::strcpy(info.compat, &board == &kCi20 ? "ingenic,jz4780-mmc" : board.name);
         nic = net::probe_brcmfmac_sdio(ring, info);
         return nic != nullptr;
     }
@@ -163,23 +173,23 @@ struct Rig {
     }
 };
 
-void bring_up(bool ci20) {
-    Rig r(ci20);
+void bring_up(const Board& board) {
+    Rig r(board);
     CHECK(r.probe());
     if (!r.nic) return;
     CHECK(r.chip.starts == 1);
     CHECK(std::memcmp(r.nic->mac, r.chip.mac, 6) == 0 && r.nic->mac[5] == 0x33); // that of the chip
     CHECK(r.nic->wifi && !r.nic->link_up(r.nic));
-    CHECK(fake::log.find(ci20 ? "BCM4330 firmware loaded (223581 bytes, nvram ok)" : "BCM43455 firmware loaded (260003 bytes, nvram ok)") != std::string::npos);
+    CHECK(fake::log.find(board.loaded) != std::string::npos);
     CHECK(fake::log.find("model version 5.90") != std::string::npos);
-    CHECK((r.nic->irq_id == 36u) == ci20); // the line of the SDHCI belongs to the card slot
+    CHECK(r.nic->irq_id == board.irq || !board.irq);
     CHECK(r.chip.vars["bus:txglom"] == Bytes(4));
     CHECK((r.chip.vars["event_msgs"][69 / 8] >> (69 % 8) & 1) && (r.chip.vars["event_msgs"][0] & 1));
     CHECK(r.chip.max_open_credits <= r.chip.credit_window);
 }
 
-void scan(bool ci20) {
-    Rig r(ci20);
+void scan(const Board& board) {
+    Rig r(board);
     if (!r.probe()) return CHECK(false);
     CHECK(r.nic->wifi->scan(r.nic, r.ring) == 0);
     CHECK(r.status().state == net::WifiState::kScanning);
@@ -195,8 +205,8 @@ void scan(bool ci20) {
     CHECK(r.chip.last_scan.size() == 72);
 }
 
-void connect(bool ci20) {
-    Rig r(ci20);
+void connect(const Board& board) {
+    Rig r(board);
     if (!r.probe()) return CHECK(false);
     CHECK(r.connect());
     ChipModel& c = r.chip;
@@ -204,7 +214,7 @@ void connect(bool ci20) {
     CHECK(abi::rd_le32(c.vars["wpa_auth"].data()) == 0x80 && abi::rd_le32(c.vars["wsec"].data()) == 4 && abi::rd_le32(c.vars["auth"].data()) == 0);
     const Bytes& j = c.vars["join"];
     CHECK(j.size() == 70 && std::memcmp(j.data() + 4, "krnl", 4) == 0 && std::memcmp(j.data() + 56, c.ap, 6) == 0);
-    CHECK(abi::rd_le16(j.data() + 68) == (ci20 ? 0x2B06 : 0x1006));
+    CHECK(abi::rd_le16(j.data() + 68) == (r.chip.cm3 ? 0x2B06 : 0x1006));
     if (c.keys.size() == 2) {
         const Bytes &pair = c.keys[0], &group = c.keys[1];
         CHECK(pair.size() == 164 && std::memcmp(pair.data() + 8, c.ptk + 32, 16) == 0 && std::memcmp(pair.data() + 156, c.ap, 6) == 0);
@@ -234,8 +244,8 @@ void connect(bool ci20) {
     CHECK(r.status().state == net::WifiState::kIdle);
 }
 
-void data(bool ci20) {
-    Rig r(ci20);
+void data(const Board& board) {
+    Rig r(board);
     if (!r.probe() || !r.connect()) return CHECK(false);
     ChipModel& c = r.chip;
     std::vector<Bytes> sent;
@@ -285,8 +295,8 @@ void data(bool ci20) {
     CHECK(r.received == from_ap);
 }
 
-void errors(bool ci20) {
-    Rig r(ci20);
+void errors(const Board& board) {
+    Rig r(board);
     if (!r.probe() || !r.connect()) return CHECK(false);
     ChipModel& c = r.chip;
     // a data error in the first and in the second part of a frame: the chip repeats it
@@ -316,8 +326,8 @@ void errors(bool ci20) {
     CHECK(r.connect());
 }
 
-void refused(bool ci20) {
-    Rig r(ci20);
+void refused(const Board& board) {
+    Rig r(board);
     if (!r.probe()) return CHECK(false);
     CHECK(r.join("wrong password") == 0);
     CHECK(r.run_until(net::WifiState::kError, 200) && std::strcmp(r.status().error, "bad_psk") == 0);
@@ -329,20 +339,20 @@ void refused(bool ci20) {
 }
 
 // The keys wait for message 4, also when it cannot go out at once; every frame needs a credit of its own here.
-void slow_answer(bool ci20) {
-    Rig r(ci20);
+void slow_answer(const Board& board) {
+    Rig r(board);
     r.chip.credit_window = 1;
     r.chip.hold_message4 = true;
     if (!r.probe()) return CHECK(false);
     CHECK(r.connect() && r.chip.keys.size() == 2 && r.chip.max_open_credits == 1);
 }
 
-// The clock of the BCM4330 is off while there is no work; its interrupt comes on DAT1 all the same.
-void idle_and_interrupt() {
-    Rig r(true);
+// The interrupt comes on DAT1, also from the BCM4330, whose clock is off while there is no work.
+void idle_and_interrupt(const Board& board) {
+    Rig r(board);
     if (!r.probe() || !r.connect()) return CHECK(false);
     r.run(300);
-    CHECK(!r.host->line() && r.chip.clock_request() == 0);
+    CHECK(!r.host->line() && (r.chip.clock_request() == 0) == (&board == &kCi20));
     const Bytes f = r.frame(r.nic->mac, r.chip.ap, 400, 9);
     r.received.clear();
     r.chip.send_eth(f);
@@ -352,8 +362,8 @@ void idle_and_interrupt() {
     CHECK(r.chip.clock_request() != 0);
 }
 
-void restart(bool ci20) {
-    Rig r(ci20);
+void restart(const Board& board) {
+    Rig r(board);
     if (!r.probe() || !r.connect()) return CHECK(false);
     r.chip.halt();
     r.run(10);
@@ -363,8 +373,8 @@ void restart(bool ci20) {
     CHECK(r.connect());
 }
 
-void late_files(bool ci20) {
-    Rig r(ci20, false);
+void late_files(const Board& board) {
+    Rig r(board, false);
     CHECK(r.probe());
     if (!r.nic) return;
     CHECK(r.chip.starts == 0 && net::nic_mac_valid(r.nic->mac) && r.nic->mac[5] != 0x33);
@@ -382,17 +392,18 @@ uint32_t usr::host_mmio_read(uintptr_t addr, uint32_t bytes) { return g_host->re
 void usr::host_mmio_write(uintptr_t addr, uint32_t bytes, uint32_t val) { g_host->write(uint32_t(addr - kRegs), bytes, val); }
 
 int main() {
-    for (const bool ci20 : {true, false}) {
-        bring_up(ci20);
-        scan(ci20);
-        connect(ci20);
-        data(ci20);
-        errors(ci20);
-        refused(ci20);
-        restart(ci20);
-        late_files(ci20);
-        slow_answer(ci20);
+    for (const Board* b : {&kCi20, &kPi4, &kPi3}) {
+        bring_up(*b);
+        scan(*b);
+        connect(*b);
+        data(*b);
+        errors(*b);
+        refused(*b);
+        restart(*b);
+        late_files(*b);
+        slow_answer(*b);
     }
-    idle_and_interrupt();
+    idle_and_interrupt(kCi20);
+    idle_and_interrupt(kPi3);
     return fake::result("brcm_sdio_test");
 }

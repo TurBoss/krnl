@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "common/hwio.h"
+#include "common/ring_client.h"
 
 namespace usr {
 
@@ -40,9 +41,22 @@ constexpr uint32_t kIntXferDone    = 1u << 1;
 constexpr uint32_t kIntDma         = 1u << 3;
 constexpr uint32_t kIntBufWrReady  = 1u << 4;
 constexpr uint32_t kIntBufRdReady  = 1u << 5;
+constexpr uint32_t kIntCard        = 1u << 8; // follows the line of the card
 constexpr uint32_t kIntErrMask     = 0xFFFF8000u;
 
+// HOST_CTRL1 and PWR_CTRL
+constexpr uint32_t kHostWide4      = 1u << 1;
+constexpr uint32_t kPower33        = 0xFu << 8; // 3.3 V and on
+
+// CLK_CTRL and TIMEOUT
+constexpr uint32_t kClkInternal    = 1u << 0;
+constexpr uint32_t kClkStable      = 1u << 1;
+constexpr uint32_t kClkCard        = 1u << 2;
+constexpr uint32_t kClkDivMax      = 0x3FFu;    // version 3: base clock / 2N, N in bits 15:8 and 7:6
+constexpr uint32_t kTimeoutMax     = 0xEu << 16;
+
 // SW_RESET bits of kRegClkToutRst
+constexpr uint32_t kResetAll       = 1u << 24;
 constexpr uint32_t kResetCmdLine   = 1u << 25;
 constexpr uint32_t kResetDatLine   = 1u << 26;
 
@@ -66,9 +80,16 @@ constexpr uint32_t kCmdDataPresent = 1u << 21;
 
 struct SdhciRegs {
     volatile uint32_t* regs = nullptr;
+    // The Arasan controller of the BCM2835 may lose a write within two card clocks of the last one (Linux sdhci-iproc.c:91)
+    abi::IoRing* gap_ring = nullptr;
+    uint32_t gap_us = 0;
 
     uint32_t r32(uint32_t off) const { return mmio_le_r32(reinterpret_cast<uintptr_t>(regs) + off); }
-    void w32(uint32_t off, uint32_t v) { mmio_le_w32(reinterpret_cast<uintptr_t>(regs) + off, v); }
+    void w32(uint32_t off, uint32_t v) {
+        mmio_le_w32(reinterpret_cast<uintptr_t>(regs) + off, v);
+        if (!gap_us) return;
+        for (const uint64_t end = clock_us(*gap_ring) + gap_us; clock_us(*gap_ring) < end;) {}
+    }
 
     bool wait_clear(uint32_t off, uint32_t mask, uint32_t loops = 200000u) const {
         for (uint32_t i = 0; i < loops; ++i) {
