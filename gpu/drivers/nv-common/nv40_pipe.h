@@ -263,6 +263,7 @@ struct FpVariant {
 struct VpVariant {
     uint8_t keep = 0;
     uint32_t fixes = 0; // vp::kFix* per attribute
+    bool no_psize = false; // NV3x: the point size writes stripped
     uint32_t id = 0;
     vp::Program vp;
     bool ok = false;
@@ -692,14 +693,35 @@ template <typename D> FpVariant* fp_variant(const D* d, ShaderObj* o, const S::M
 
 // The vertex program with the clip distances of keep in the hardware slots and the attribute conversions of fixes,
 // compiled on first use; its id from the shader's and the variant's number (shader ids stay below 2^24)
-template <typename D> VpVariant* vp_variant(const D* d, ShaderObj* o, const S::Module& ir, uint8_t keep, uint32_t fixes, const char*& why) {
+// The vertex module without its point size writes, which go to a temp: NV3x has no VP_RESULT_EN and takes POINT_SIZE
+// only from programs writing none (UNVERIFIED: Mesa NV30 writes PSZ with no enable)
+inline bool strip_psize(const S::Module& in, S::Module& out) {
+    out = S::Module{};
+    if (!out.copy_header(in)) return false;
+    const uint32_t t = out.temp();
+    for (S::Inst i : in.code) {
+        if (i.dst.file == S::File::kOutput && i.dst.index < in.outputs.size() && in.outputs[i.dst.index].sem == S::Sem::kPointSize) {
+            if (i.dst.rel != S::kNoRel) return false;
+            i.dst.file = S::File::kTemp, i.dst.index = t;
+        }
+        if (!out.code.push(i)) return false;
+    }
+    return !out.failed();
+}
+
+template <typename D> VpVariant* vp_variant(const D* d, ShaderObj* o, const S::Module& ir, uint8_t keep, uint32_t fixes, bool no_psize,
+                                            const char*& why) {
     for (size_t i = 0; i < o->vps.size(); ++i)
-        if (o->vps[i]->keep == keep && o->vps[i]->fixes == fixes) return o->vps[i]->ok ? o->vps[i] : (why = o->vps[i]->why, nullptr);
+        if (o->vps[i]->keep == keep && o->vps[i]->fixes == fixes && o->vps[i]->no_psize == no_psize)
+            return o->vps[i]->ok ? o->vps[i] : (why = o->vps[i]->why, nullptr);
     if (o->vps.size() >= 255) return refuse(why, "draw: vertex program variants"), nullptr;
     VpVariant* v = usr::make<VpVariant>();
     if (!v) return refuse(why, "draw: out of memory"), nullptr;
-    v->keep = keep, v->fixes = fixes, v->id = static_cast<uint32_t>(o->vps.size() + 1) << 24 | o->id;
-    v->ok = vp::compile(ir, curie(d) ? vp::kNv40 : vp::kNv30, v->vp, &v->why, keep, fixes);
+    v->keep = keep, v->fixes = fixes, v->no_psize = no_psize, v->id = static_cast<uint32_t>(o->vps.size() + 1) << 24 | o->id;
+    S::Module* sm = no_psize ? usr::make<S::Module>() : nullptr;
+    if (no_psize && (!sm || !strip_psize(ir, *sm))) v->why = "vertex program without point size";
+    else v->ok = vp::compile(sm ? *sm : ir, curie(d) ? vp::kNv40 : vp::kNv30, v->vp, &v->why, keep, fixes);
+    usr::destroy(sm);
     if (!v->ok && !v->why) v->why = "vertex program";
     if (!o->vps.push(v)) return usr::destroy(v), refuse(why, "draw: out of memory"), nullptr;
     return v->ok ? v : (why = v->why, nullptr);
@@ -781,8 +803,6 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     const bool polys = dr.prim >= abi::PipePrim::kTriangles;
     const bool front_pts = polys && rs.poly_front == abi::PipePolyMode::kPoint, back_pts = polys && rs.poly_back == abi::PipePolyMode::kPoint;
     p.points = dr.prim == abi::PipePrim::kPoints || front_pts || back_pts;
-    // NV3x has no VP_RESULT_EN: how it picks the program's point size is not known (Mesa NV30 sets none)
-    if (!c40 && p.points && (rs.flags & abi::kPipeRsProgPointSize)) return refuse(why, "draw: program point size (NV30)");
     if (rs.clip_mask >> 8) return refuse(why, "draw: clip distances");
     if (rs.poly_front > abi::PipePolyMode::kPoint || rs.poly_back > abi::PipePolyMode::kPoint) return refuse(why, "draw: polygon mode");
     // where the stipple counter of polygon edges restarts on the hardware is not known
@@ -858,8 +878,10 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         if ((vs->vp.attribs >> a.location & 1) && vtx_format(a.fmt, type, size, elem, fix)) fixes |= fix << (2 * a.location);
     }
     uint8_t keep = vs->vp.clip_keep;
-    if ((cm & ~keep) || fixes) {
-        const VpVariant* v = vp_variant(d, obj(st.vs), *st.vs_ir, cm & ~keep ? cm : keep, fixes, why);
+    // NV3x: POINT_SIZE unless the program's size is asked for, its writes stripped then (strip_psize)
+    const bool no_psize = !c40 && vs->vp.writes_psize && !(rs.flags & abi::kPipeRsProgPointSize);
+    if ((cm & ~keep) || fixes || no_psize) {
+        const VpVariant* v = vp_variant(d, obj(st.vs), *st.vs_ir, cm & ~keep ? cm : keep, fixes, no_psize, why);
         if (!v) return false;
         p.vp = &v->vp, p.vp_id = v->id, keep = v->keep;
     }

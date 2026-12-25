@@ -540,6 +540,7 @@ private:
     struct Vtx {
         float clip[4];
         float out[23][4];
+        bool psz = false; // the program wrote the point size (result 6)
     };
     struct Win {
         float x, y, z, w; // window position, 1 / clip w
@@ -595,6 +596,7 @@ private:
         vs_.stack.clear(), vs_.steps = 0, vs_.err.clear();
         if (!vs_.run()) return fail("vertex program: " + vs_.err);
         std::memcpy(o.out, vs_.exports, sizeof(o.out));
+        o.psz = vs_.written >> 6 & 1;
         std::memcpy(o.clip, vs_.exports[0], sizeof(o.clip));
         return true;
     }
@@ -735,7 +737,9 @@ private:
         if (!user_planes(en)) return false;
         for (uint32_t j = 0; j < 6; ++j)
             if (en >> j & 1 && !(user_dist(v, j) >= 0)) return true;
-        const bool vp_size = (st_[n::kVpResultEn / 4] & n::kResultEnPointSize) && (!cfg.psize_params || st_[n::kPointParametersEnable / 4]);
+        // NV3x: no VP_RESULT_EN, the program's size when it writes one (UNVERIFIED: Mesa NV30 sends no enable)
+        const bool vp_size = cfg.curie ? (st_[n::kVpResultEn / 4] & n::kResultEnPointSize) && (!cfg.psize_params || st_[n::kPointParametersEnable / 4])
+                                       : v.psz;
         const float size = vp_size ? v.out[6][0] : fl(st_[n::kPointSize / 4]);
         if (!(size > 0)) return true;
         Win c = window(v, provoke ? *provoke : v);

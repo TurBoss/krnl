@@ -1263,12 +1263,10 @@ void case_points_lines() {
         sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("psz", 0, PipeFmt::kR32Float, 32);
         sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
         sc.st.rs.flags |= abi::kPipeRsPointSprite | (lower ? abi::kPipeRsPointSpriteLowerLeft : 0u);
-        if (g_cfg->curie) { // NV3x declines the program's point size
-            sc.st.rs.flags |= abi::kPipeRsProgPointSize;
-            sc.draw(PipePrim::kPoints, 10, 37);
-            compare(sc, lower ? "sprites, lower left" : "sprites", 0);
-        }
-        sc.st.rs.flags &= ~abi::kPipeRsProgPointSize; // the program's size is ignored
+        sc.st.rs.flags |= abi::kPipeRsProgPointSize;
+        sc.draw(PipePrim::kPoints, 10, 37);
+        compare(sc, lower ? "sprites, lower left" : "sprites", 0);
+        sc.st.rs.flags &= ~abi::kPipeRsProgPointSize; // the program's size is ignored (NV3x: its writes stripped)
         sc.st.rs.point_size = 4.0f;
         sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
         sc.draw(PipePrim::kPoints, 10, 37);
@@ -1276,9 +1274,6 @@ void case_points_lines() {
     }
 }
 
-// Line stipple: lines (the counter restarts per segment), strips and loops (it goes on), widths 1-3, factors 1-256.
-// Allowance as case_points_lines (the line end shift): at most 6 over seeds 5-12, 2026, 7920 x 8 rounds, the same
-// lines without stipple too, plus one
 // Polygon stipple through the program's discard and through POLYGON_STIPPLE_PATTERN (set polystipple_hw, or a
 // program sampling all 16 units), both origins, heights not multiples of 32, a program sampling a texture of its own;
 // lines are not stippled
@@ -1415,6 +1410,9 @@ void case_two_side() {
     }
 }
 
+// Line stipple: lines (the counter restarts per segment), strips and loops (it goes on), widths 1-3, factors 1-256.
+// Allowance as case_points_lines (the line end shift): at most 6 over seeds 5-12, 2026, 7920 x 8 rounds, the same
+// lines without stipple too, plus one
 void case_line_stipple() {
     std::vector<float> pos;
     for (uint32_t i = 0; i < 40; ++i) {
