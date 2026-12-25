@@ -75,6 +75,8 @@ void psb_log_display(PoulsboDev& d, const char* when) {
         .s(" lvds=0x").x(io.rd(kRegLvds), 8).s(" pfit=0x").x(io.rd(kRegPfitCtrl), 8).s(" pp=0x").x(io.rd(kRegPpStatus), 8);
     usr::KlogLine(*d.ring).s("[poulsbo] ").s(when).s(": h=0x").x(io.rd(kRegHTotalB), 8).s(",0x").x(io.rd(kRegHSyncB), 8)
         .s(" v=0x").x(io.rd(kRegVTotalB), 8).s(",0x").x(io.rd(kRegVSyncB), 8);
+    usr::KlogLine(*d.ring).s("[poulsbo] ").s(when).s(": arb=0x").x(io.rd(kRegDspArb), 8).s(" fw=0x").x(io.rd(kRegFwBlc1), 8).s(",0x")
+        .x(io.rd(kRegFwBlcSelf), 8).s(",0x").x(io.rd(kRegFwBlc3), 8).s(" pwm=0x").x(io.rd(kRegBlcPwm), 8);
 }
 
 // The panel tells its timing (EDID) or the video BIOS knows it; what the pipe runs at is the last resort.

@@ -175,6 +175,7 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
             .u(binfo.width).s("x").u(binfo.height)
             .s(" pitch=").u(binfo.pitch)
             .s(" pipe=").s(d.active_pipe == Pipe::kB ? "B" : "A");
+        if (d.panel.hdisplay) set_watermarks(io, d.panel.clock), light_panel(io);
         psb_log_display(d, "running");
         return &d.base;
     }

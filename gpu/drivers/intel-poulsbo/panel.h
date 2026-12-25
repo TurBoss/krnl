@@ -23,6 +23,10 @@ constexpr uint32_t kPfitAutoScale   = (1u << 10) | (1u << 9) | (1u << 6) | (1u <
 constexpr uint32_t kPfitDither      = 1u << 3;  // 8 to 6 bits
 constexpr uint32_t kPanelRefKhz     = 96000;
 
+constexpr uintptr_t kRegFwBlc1 = 0x20D8, kRegFwBlcSelf = 0x20E0, kRegFwBlc3 = 0x20EC, kRegBlcPwm = 0x61254;
+constexpr uint32_t kPipeUnderrun = 1u << 31;
+constexpr uint32_t kFifoEntries = 128, kMemMhz = 100; // the slower memory clock of the chip: the safe side
+
 struct PanelPll {
     uint32_t n = 0, m1 = 0, m2 = 0, p1 = 0, p2 = 0, dot = 0;
 };
@@ -140,6 +144,31 @@ bool wait_bit(Io& io, uintptr_t reg, uint32_t bit, bool set, uint32_t ms) {
     }
 }
 
+// Level at which the only plane refills its FIFO (psbCalculateWaterMark of xf86-video-psb 0.32.1, psb_crtc.c:342)
+inline uint32_t fifo_level(uint32_t khz, uint32_t bpp, bool wake) {
+    auto drain = [&](uint32_t clocks) { return (clocks * (khz / 1000u * 10000u / kMemMhz / (512u / bpp)) + 5000u) / 10000u; };
+    const uint32_t used = drain(16u * 10u) + (wake ? drain(100u) : 0u);
+    return used < kFifoEntries ? kFifoEntries - used : 0u;
+}
+
+// The BIOS leaves the levels of its own mode; with both planes on they stay
+template <class Io>
+void set_watermarks(Io& io, uint32_t khz) {
+    using namespace intel_disp;
+    io.wr(kRegDspArb, 0x3F3Eu);
+    if (khz && !(io.rd(dsp_cntr_reg(Pipe::kA)) & kDspPlaneEnable))
+        io.wr(kRegFwBlc3, (io.rd(kRegFwBlc3) & ~0xFFFFu) | fifo_level(khz, 32, false) << 8 | fifo_level(khz, 32, true));
+    (void)io.rd(kRegFwBlc1);
+    io.wr(pipe_stat_reg(Pipe::kB), (io.rd(pipe_stat_reg(Pipe::kB)) & 0x7FFF0000u) | kPipeUnderrun); // from now on it tells of this mode
+}
+
+// Full brightness if the BIOS left none (psb_intel_lvds_init)
+template <class Io>
+void light_panel(Io& io) {
+    const uint32_t pwm = io.rd(kRegBlcPwm), top = pwm >> 17 << 1;
+    if (top && !(pwm & 0xFFFFu)) io.wr(kRegBlcPwm, pwm | top);
+}
+
 // Shows width x height at offset 0; a smaller picture than the panel is scaled. The LVDS port is on pipe B only.
 template <class Io>
 bool panel_set(Io& io, const ModeTiming& panel, bool dither, uint32_t width, uint32_t height, uint32_t pitch) {
@@ -196,12 +225,13 @@ bool panel_set(Io& io, const ModeTiming& panel, bool dither, uint32_t width, uin
     (void)io.rd(kRegPipeBConf);
     for (uint32_t i = 0; i < 256; ++i) io.wr(kRegPaletteB + i * 4u, i << 16 | i << 8 | i);
     io.delay_us(20000);
-    io.wr(kRegDspArb, 0x3F3Eu);
     io.wr(kRegDspBStride, pitch);
     io.wr(kRegDspBCntr, kDspPlaneEnable | kDspPlaneGammaEn | kDspPlaneBgrx888 | kDspPlanePipeBSel);
     io.wr(kRegDspBAddr, 0);
     (void)io.rd(kRegDspBAddr);
+    set_watermarks(io, panel.clock);
     io.wr(kRegPpControl, (io.rd(kRegPpControl) & 0xFFFFu) | kPpControlUnlock | kPpControlPowerOn);
+    light_panel(io);
     return wait_bit(io, kRegPpStatus, kPpStatusOn, true, 1000);
 }
 

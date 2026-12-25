@@ -162,6 +162,8 @@ int main() {
                         CHECK(same(live_timing(io, Pipe::kB), p, false) && io.on(kRegPipeBConf) && io.on(kRegDspBCntr) && io.on(kRegPpStatus));
                         CHECK(io.r[kRegPipeBSrc] == ((s[0] - 1) << 16 | (s[1] - 1)) && io.r[kRegDspBStride] == pitch);
                         const bool scale = s[0] != p.hdisplay || s[1] != p.vdisplay;
+                        const uint32_t fw = io.r[kRegFwBlc3];
+                        CHECK(io.r[kRegDspArb] == 0x3F3E && (fw >> 8 & 0xff) > (fw & 0xff) && (fw & 0xff) >= 100 && (fw >> 8 & 0xff) < 128);
                         CHECK(io.r[kRegPfitCtrl] == ((scale ? 0x80000660u : 0u) | (dither && start < 4 ? 8u : 0u)));
                         CHECK((io.r[kRegLvds] >> 2 & 15) == (dual ? 15u : 0u));
                     }
