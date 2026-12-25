@@ -21,6 +21,21 @@ constexpr uint32_t kAx = 0, kCx = 1, kDx = 2, kSp = 4, kBp = 5, kSi = 6, kDi = 7
 
 uint64_t low(uint32_t bytes) { return bytes == 8 ? ~0ull : (1ull << bytes * 8u) - 1u; }
 
+#ifdef __SIZEOF_INT128__
+uint64_t udiv128_64(uint64_t hi, uint64_t lo, uint64_t d, uint64_t& rem) {
+    uint64_t q = 0, r = hi;
+    for (uint32_t i = 0; i < 64; ++i) {
+        const uint64_t carry = r >> 63;
+        r = (r << 1) | (lo >> 63);
+        lo <<= 1;
+        q <<= 1;
+        if (carry || r >= d) r -= d, q |= 1u;
+    }
+    rem = r;
+    return q;
+}
+#endif
+
 } // namespace
 
 uint64_t& Interpreter::gpr(uint32_t n) {
@@ -103,8 +118,8 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
         if (!read_desc(sel, next)) return false;
         if (memcmp(&next, s[seg], sizeof(next)) == 0) return true;
         *s[seg] = next;
-        if (seg == kCs) _mode = (_g.cs.attrib & kSegDefault32) ? 4 : 2;
-        if (seg == kSs) _stack = (_g.ss.attrib & kSegDefault32) ? 4 : 2;
+        if (seg == kCs) _mode = (_g.efer & kEferLma) && (_g.cs.attrib & kSegLong) ? 8 : (_g.cs.attrib & kSegDefault32) ? 4 : 2;
+        if (seg == kSs) _stack = _mode == 8 ? 8 : (_g.ss.attrib & kSegDefault32) ? 4 : 2;
     } else {
         next = {sel, static_cast<uint16_t>(seg == kCs ? kSegCode16 : kSegData16), 0xFFFF, static_cast<uint64_t>(sel) << 4};
         if (memcmp(&next, s[seg], sizeof(next)) == 0) return true;
@@ -391,7 +406,47 @@ bool Interpreter::multiply(const Insn& in, const Operand& o) {
     if (which < 2) return alu.logic(v & static_cast<uint64_t>(in.imm) & low(n)), true;
     if (which == 2) return put(o, n, in.rex, ~v), true;
     if (which == 3) return put(o, n, in.rex, alu.neg(v)), true;
-    if (n == 8) return false;
+    if (n == 8) {
+#ifdef __SIZEOF_INT128__
+        const uint64_t a = _g.rax;
+        if (which == 4) {
+            const unsigned __int128 r = static_cast<unsigned __int128>(a) * v;
+            const uint64_t lo = static_cast<uint64_t>(r), hi = static_cast<uint64_t>(r >> 64);
+            set_reg(kAx, 8, true, lo), set_reg(kDx, 8, true, hi);
+            alu.product(hi != 0);
+            return true;
+        }
+        if (which == 5) {
+            const __int128 r = static_cast<__int128>(static_cast<int64_t>(a)) * static_cast<__int128>(static_cast<int64_t>(v));
+            const uint64_t lo = static_cast<uint64_t>(r), hi = static_cast<uint64_t>(static_cast<unsigned __int128>(r) >> 64);
+            set_reg(kAx, 8, true, lo), set_reg(kDx, 8, true, hi);
+            alu.product(r != static_cast<__int128>(static_cast<int64_t>(lo)));
+            return true;
+        }
+        if (v == 0) return raise_fault(0);
+        if (which == 6) {
+            if (_g.rdx >= v) return raise_fault(0);
+            uint64_t rem = 0;
+            const uint64_t q = udiv128_64(_g.rdx, a, v, rem);
+            set_reg(kAx, 8, true, q), set_reg(kDx, 8, true, rem);
+            return true;
+        }
+        const bool neg_num = static_cast<int64_t>(_g.rdx) < 0, neg_den = static_cast<int64_t>(v) < 0;
+        const uint64_t ulo = neg_num ? (0ull - a) : a;
+        const uint64_t uhi = neg_num ? (~_g.rdx + (ulo == 0 ? 1u : 0u)) : _g.rdx;
+        const uint64_t ud = neg_den ? (0ull - v) : v;
+        if (uhi >= ud) return raise_fault(0);
+        uint64_t ur = 0;
+        const uint64_t uq = udiv128_64(uhi, ulo, ud, ur);
+        const bool neg_q = neg_num != neg_den;
+        if (neg_q ? uq > (1ull << 63) : uq >= (1ull << 63)) return raise_fault(0);
+        set_reg(kAx, 8, true, neg_q ? (0ull - uq) : uq);
+        set_reg(kDx, 8, true, neg_num ? (0ull - ur) : ur);
+        return true;
+#else
+        return false;
+#endif
+    }
 
     const uint32_t width = n * 8u;
     const uint64_t a = reg(kAx, n, true);
@@ -513,9 +568,15 @@ bool Interpreter::step_0f(const Insn& in) {
                 const uint32_t idx = JitState::line_index(static_cast<uint32_t>(va));
                 if (_pages[0][idx].va == va) _pages[0][idx] = Page{};
                 if (_pages[1][idx].va == va) _pages[1][idx] = Page{};
-                _state.tlb[0][idx] = JitState::Line{};
-                _state.tlb[1][idx] = JitState::Line{};
-                if (_jit.has_code_va(static_cast<uint32_t>(va))) _jit.invalidate_code();
+                if (_mode == 8) {
+                    const uint32_t idx64 = JitState::line64_index(va);
+                    _state.tlb64[0][idx64] = JitState::Line64{};
+                    _state.tlb64[1][idx64] = JitState::Line64{};
+                } else {
+                    _state.tlb[0][idx] = JitState::Line{};
+                    _state.tlb[1][idx] = JitState::Line{};
+                }
+                if (_jit.has_code_va(va)) _jit.invalidate_code();
                 break;
             }
             return false;
@@ -544,9 +605,9 @@ bool Interpreter::step_0f(const Insn& in) {
             break;
         case 0x0B: // UD2
             return raise_fault(6);
-        case 0x20: case 0x22: { // MOV r32, CRx / MOV CRx, r32
+        case 0x20: case 0x22: { // MOV r32/r64, CRx / MOV CRx, r32/r64
             if (!_machine.vm().software()) return false;
-            const uint32_t cr = in.reg & 7u;
+            const uint32_t cr = in.reg & 7u, cb = _mode == 8 ? 8u : 4u;
             if (op == 0x20) {
                 uint64_t v = 0;
                 if (cr == 0) v = _g.cr0;
@@ -554,13 +615,13 @@ bool Interpreter::step_0f(const Insn& in) {
                 else if (cr == 3) v = _g.cr3;
                 else if (cr == 4) v = _g.cr4;
                 else return raise_fault(6);
-                set_reg(in.rm, 4, true, v);
+                set_reg(in.rm, cb, true, v);
             } else {
-                const uint64_t v = reg(in.rm, 4, true);
-                if (cr == 0) _g.cr0 = (v & 0xFFFFFFFFu) | kCr0Et;
+                const uint64_t v = reg(in.rm, cb, true);
+                if (cr == 0) _g.cr0 = (_mode == 8 ? v : (v & 0xFFFFFFFFu)) | kCr0Et;
                 else if (cr == 2) _cr2 = v;
-                else if (cr == 3) _g.cr3 = v & 0xFFFFFFFFu;
-                else if (cr == 4) _g.cr4 = v & 0xFFFFFFFFu;
+                else if (cr == 3) _g.cr3 = _mode == 8 ? v : (v & 0xFFFFFFFFu);
+                else if (cr == 4) _g.cr4 = _mode == 8 ? v : (v & 0xFFFFFFFFu);
                 else return raise_fault(6);
                 if (cr == 3) {
                     _tlb_cr3 = _g.cr3;
@@ -570,7 +631,7 @@ bool Interpreter::step_0f(const Insn& in) {
                     _supervisor = true;
                     for (const auto& [va_pg, old_gpa_pg] : _jit.code_vas()) {
                         uint64_t gpa = 0;
-                        if (!translate(uint64_t{va_pg} << JitState::kPageShift, false, gpa) || (gpa >> JitState::kPageShift) != old_gpa_pg) {
+                        if (!translate(va_pg << JitState::kPageShift, false, gpa) || (gpa >> JitState::kPageShift) != old_gpa_pg) {
                             code_changed = true;
                             break;
                         }
@@ -668,8 +729,19 @@ bool Interpreter::step_0f(const Insn& in) {
             break;
         }
         case 0xAF: {
-            if (n == 8) return false;
-            const int64_t r = extend(reg(in.reg, n, in.rex), n) * extend(get(operand(in, n, false), n, in.rex), n);
+            const uint64_t m = get(operand(in, n, false), n, in.rex);
+            if (!_ok) return false;
+            if (n == 8) {
+#ifdef __SIZEOF_INT128__
+                const __int128 r = static_cast<__int128>(static_cast<int64_t>(reg(in.reg, 8, in.rex))) * static_cast<__int128>(static_cast<int64_t>(m));
+                set_reg(in.reg, 8, in.rex, static_cast<uint64_t>(r));
+                alu.product(r != static_cast<__int128>(static_cast<int64_t>(r)));
+                break;
+#else
+                return false;
+#endif
+            }
+            const int64_t r = extend(reg(in.reg, n, in.rex), n) * extend(m, n);
             const bool more = r != extend(static_cast<uint64_t>(r), n);
             set_reg(in.reg, n, in.rex, static_cast<uint64_t>(r));
             alu.product(more);
@@ -809,10 +881,29 @@ bool Interpreter::step(const Insn& in) {
             if (i != kSp) set_reg(i, n, true, v);
         }
         break;
+    case 0x63: {
+        if (_mode != 8) return false;
+        const uint32_t from = n == 2 ? 2u : 4u;
+        const uint64_t v = get(operand(in, from, false), from, in.rex);
+        if (!_ok) return false;
+        set_reg(in.reg, n, in.rex, static_cast<uint64_t>(extend(v, from)));
+        break;
+    }
     case 0x68: case 0x6A: push(n, imm); break;
     case 0x69: case 0x6B: {
-        if (n == 8) return false;
-        const int64_t r = extend(get(operand(in, n, false), n, in.rex), n) * in.imm;
+        const uint64_t m = get(operand(in, n, false), n, in.rex);
+        if (!_ok) return false;
+        if (n == 8) {
+#ifdef __SIZEOF_INT128__
+            const __int128 r = static_cast<__int128>(static_cast<int64_t>(m)) * static_cast<__int128>(in.imm);
+            set_reg(in.reg, 8, in.rex, static_cast<uint64_t>(r));
+            alu.product(r != static_cast<__int128>(static_cast<int64_t>(r)));
+            break;
+#else
+            return false;
+#endif
+        }
+        const int64_t r = extend(m, n) * in.imm;
         const bool more = r != extend(static_cast<uint64_t>(r), n);
         set_reg(in.reg, n, in.rex, static_cast<uint64_t>(r));
         alu.product(more);
@@ -1145,7 +1236,7 @@ static bool no_save_insn(const Insn& in, bool flat_cs) {
 }
 
 bool Interpreter::attempt(const Insn& in) {
-    if (no_save_insn(in, _mode == 4 && _g.cs.limit == 0xFFFFFFFFu)) {
+    if (no_save_insn(in, _mode == 8 || (_mode == 4 && _g.cs.limit == 0xFFFFFFFFu))) {
         if (step(in) && _ok) return true;
         _ok = true;
         return false;
@@ -1164,6 +1255,20 @@ bool Interpreter::attempt(const Insn& in) {
 // The segments as translated code uses them, which does not change them
 void Interpreter::set_shape() {
     _shape.flat = 0;
+    if (_mode == 8) {
+        _state.direct_ram = nullptr;
+        _state.direct_end = 0;
+        _state.high_end = 0;
+        _state.code_map = nullptr;
+        _state.page_map = nullptr;
+        _state.vga_direct = nullptr;
+        JitShape shape{8, 8, 0x0Fu, 0};
+        if (_machine.vm().software() && !(_g.cr0 & kCr0Ts)) shape.direct |= 8u;
+        _state.dispatch = _jit.dispatch_table();
+        _state.dispatch_tag = _jit.dispatch_tag_for(0, 0xFFFFFFFFu, shape);
+        _shape = shape;
+        return;
+    }
     JitShape shape{_mode, _stack, 0, 0};
     const abi::x86::VmSeg* const segments[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
     constexpr uint32_t kMost = 4;
@@ -1220,10 +1325,11 @@ void Interpreter::set_shape() {
 
 // The translated region at a decoded instruction, or nullptr
 Region* Interpreter::region(Cached& c, bool backedge) {
-    if (_mode == 8 || !_hot || (_g.rflags & kEflagsTf)) return nullptr;
-    const uint32_t va = static_cast<uint32_t>(c.va);
-    const uint32_t cr3 = (_g.cr0 & kCr0Pg) ? static_cast<uint32_t>(_g.cr3) : 0u;
-    if (c.region && (!(c.shape == _shape) || c.region->base != static_cast<uint32_t>(_g.cs.base) || c.cr3 != cr3)) c.region = nullptr, c.checked_gen = 0;
+    if ((_mode == 8 && sizeof(uintptr_t) < 8) || !_hot || (_g.rflags & kEflagsTf)) return nullptr;
+    const uint64_t va = c.va;
+    const uint64_t base = _mode == 8 ? 0ull : static_cast<uint32_t>(_g.cs.base);
+    const uint64_t cr3 = (_g.cr0 & kCr0Pg) ? _g.cr3 : 0ull;
+    if (c.region && (!(c.shape == _shape) || c.region->base != base || c.cr3 != cr3)) c.region = nullptr, c.checked_gen = 0;
     const uint32_t tgen = _jit.translate_gen();
     if (!c.region && c.checked_gen != tgen) {
         c.checked_gen = tgen;
@@ -1288,10 +1394,10 @@ bool Interpreter::run(uint64_t until, bool masked) {
         uint32_t n = 1;
         _device = false;
         Region* r = nullptr;
-        const uint32_t cs_base = static_cast<uint32_t>(_g.cs.base);
-        const uint32_t cur_va = static_cast<uint32_t>(cs_base + _g.rip);
-        if (!alone && _mode != 8 && _hot && !(_g.rflags & kEflagsTf) && _g.rip <= _g.cs.limit && _jit.maybe_has_va(cur_va)) {
-            const uint32_t cr3 = (_g.cr0 & kCr0Pg) ? static_cast<uint32_t>(_g.cr3) : 0u;
+        const uint64_t cs_base = _mode == 8 ? 0ull : static_cast<uint32_t>(_g.cs.base);
+        const uint64_t cur_va = _mode == 8 ? _g.rip : static_cast<uint32_t>(cs_base + _g.rip);
+        if (!alone && (_mode != 8 || sizeof(uintptr_t) == 8) && _hot && !(_g.rflags & kEflagsTf) && (_mode == 8 || _g.rip <= _g.cs.limit) && _jit.maybe_has_va(cur_va)) {
+            const uint64_t cr3 = (_g.cr0 & kCr0Pg) ? _g.cr3 : 0ull;
             r = _jit.enter_fast(cur_va, cs_base, _shape, cr3, _g.cs.limit, jit_budget, _state);
         }
         if (r) {
@@ -1323,7 +1429,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
                 }
                 break;
             }
-            const bool do_probe = !alone && (probe_jit || _jit.maybe_has_va(static_cast<uint32_t>(c->va)));
+            const bool do_probe = !alone && (probe_jit || _jit.maybe_has_va(c->va));
             const bool was_alone = alone;
             r = do_probe ? region(*c, backedge) : nullptr;
             alone = false, backedge = false;

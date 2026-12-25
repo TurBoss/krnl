@@ -29,13 +29,14 @@ uint8_t form(uint16_t op, bool code64) {
         if (op == 0x27 || op == 0x2F || op == 0x37 || op == 0x3F) return code64 ? 0 : kKnown;
         return 0;
     }
-    if (op < 0x50) return kKnown;
+    if (op < 0x50) return code64 ? 0 : kKnown;
     if (op < 0x60) return kKnown | kStack;
     if (op >= 0x70 && op < 0x80) return kKnown | kImm8 | kStack;
     if (op >= 0xB0 && op < 0xB8) return kKnown | kImm8 | kByte;
     if (op >= 0xB8 && op < 0xC0) return kKnown | kImmFull;
     switch (op) {
     case 0x60: case 0x61: return code64 ? 0 : kKnown;
+    case 0x63: return code64 ? kKnown | kModrm : 0;
     case 0x68: return kKnown | kImm | kStack;
     case 0x69: return kKnown | kModrm | kImm;
     case 0x6A: return kKnown | kImm8 | kStack;

@@ -11,6 +11,19 @@ namespace vrtl {
 
 // Goes to slow unless it is direct RAM (non-paged, SMC-safe) or RAM within one page that JitState::lines has.
 Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block* slow) {
+    if (_mode64) {
+        const Value va = (seg == kFs || seg == kGs) ? _b.op(::Op::Add, offset, _seg_base[seg]) : offset;
+        static_assert(sizeof(JitState::Line64) == 32);
+        const Value index = _b.op(::Op::And, _b.op(::Op::ShrL, va, _b.c(JitState::kPageShift - 5u)), _b.c((JitState::kLines64 - 1u) << 5));
+        const Value line = _b.op(::Op::Add, _lines_base, index);
+        const Value tag = _b.load(8, _b.at(line, write ? offsetof(JitState::Line64, store) : offsetof(JitState::Line64, load)));
+        const Value last = bytes == 1 ? va : _b.op(::Op::Add, va, _b.c64(bytes - 1u));
+        const Value page = _b.op(::Op::And, last, _b.c64(~uint64_t{(1u << JitState::kPageShift) - 1u}));
+        Block* const fast = _b.block();
+        _b.br(is(::Op::Eq, tag, page), fast, slow, RirBuilder::kLikely);
+        _b.bb = fast;
+        return _b.op(::Op::Add, _b.load(8, _b.at(line, offsetof(JitState::Line64, host))), va);
+    }
     Value va = offset;
     if (!(_shape.flat >> seg & 1u)) {
         Block* const inside = _b.block();
@@ -164,17 +177,20 @@ void Lowering::store_f64(Seg seg, Value offset, Value v) {
 Value Lowering::offset(const Insn& in) {
     Value a = nullptr;
     auto add = [&](Value v) { a = a ? _b.op(::Op::Add, a, v) : v; };
+    if (in.rip) add(_b.c64(_insn->rip + in.len));
     if (in.base != kNoReg) add(gpr(in.base));
     if (in.index != kNoReg) add(in.scale ? _b.op(::Op::Shl, gpr(in.index), _b.c(in.scale)) : gpr(in.index));
     if (_insn->patched && in.disp_bytes) {
-        const uint32_t va = _region.base + _insn->rip + in.len - in.imm_bytes - in.disp_bytes;
-        if (Jit::direct_field(_shape, va)) {
-            Value v = _b.load(in.disp_bytes, _b.op(::Op::Add, _direct_ram, _b.c(va)));
+        const uint64_t va = _region.base + _insn->rip + in.len - in.imm_bytes - in.disp_bytes;
+        if (!_mode64 && Jit::direct_field(_shape, va)) {
+            Value v = _b.load(in.disp_bytes, _b.op(::Op::Add, _direct_ram, _b.c(static_cast<uint32_t>(va))));
             add(in.disp_bytes < 4 ? _b.sext(v, in.disp_bytes) : v);
         } else {
-            add(_b.load(4, _b.word(reinterpret_cast<intptr_t>(&in.disp))));
+            add(_b.load(_mode64 ? 8 : 4, _b.word(reinterpret_cast<intptr_t>(&in.disp))));
         }
-    } else if (in.disp || !a) add(_b.c(static_cast<uint32_t>(in.disp)));
+    } else if (in.disp || !a) {
+        add(_mode64 ? _b.c64(static_cast<uint64_t>(in.disp)) : _b.c(static_cast<uint32_t>(in.disp)));
+    }
     return _b.zext(a, in.address);
 }
 
@@ -187,10 +203,10 @@ static uint32_t max_u8(Value v) {
 }
 
 Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
-    if ((_shape.direct & 3u) || in.mod == 3 || (_insn && _insn->patched && in.disp_bytes)) return nullptr;
+    if ((_shape.direct & 3u) || in.mod == 3 || in.rip || in.address != _shape.mode || (_insn && _insn->patched && in.disp_bytes)) return nullptr;
     const Value bv = in.base != kNoReg ? gpr(in.base) : nullptr;
     const Value iv = in.index != kNoReg ? gpr(in.index) : nullptr;
-    const int32_t disp = static_cast<int32_t>(in.disp);
+    const int64_t disp = in.disp;
     if (!write && _num_hoisted && in.base != kNoReg && (in.seg == kDs || in.seg == kSs)) {
         const uint32_t idx_max = in.index == kNoReg ? 0u : max_u8(iv);
         if (idx_max <= 255u && in.scale <= 2) {
@@ -225,21 +241,23 @@ Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
 
 Lowering::Place Lowering::place(const Insn& in, uint32_t rmw_bytes) {
     if (in.mod == 3) return {false, in.rm, kDs, nullptr, nullptr};
-    if (rmw_bytes && !(_shape.direct & 3u)) return {true, 0, in.seg, nullptr, cached_addr(in, rmw_bytes, true)};
+    if (rmw_bytes && !(_shape.direct & 3u))
+        if (const Value addr = cached_addr(in, rmw_bytes, true)) return {true, 0, in.seg, nullptr, addr};
     return {true, 0, in.seg, offset(in), nullptr};
 }
 
 Value Lowering::stack(int32_t offset) {
     constexpr uint8_t kSp = 4;
     const Value sp = gpr(kSp);
-    return _b.zext(offset ? _b.op(::Op::Add, sp, _b.c(static_cast<uint32_t>(offset))) : sp, _shape.stack);
+    const Value off = _mode64 ? _b.c64(static_cast<uint64_t>(static_cast<int64_t>(offset))) : _b.c(static_cast<uint32_t>(offset));
+    return _b.zext(offset ? _b.op(::Op::Add, sp, off) : sp, _shape.stack);
 }
 
 void Lowering::push(uint32_t bytes, Value v) {
     constexpr uint8_t kSp = 4;
     const Value sp = stack(-static_cast<int32_t>(bytes));
     store(kSs, sp, bytes, v);
-    set_reg(kSp, _shape.stack, sp);
+    set_reg(kSp, _shape.stack, sp, true);
 }
 
 } // namespace vrtl

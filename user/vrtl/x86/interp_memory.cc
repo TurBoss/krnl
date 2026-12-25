@@ -63,13 +63,22 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
     const uint32_t idx = JitState::line_index(static_cast<uint32_t>(va));
     Page& p = _pages[ring][idx];
     if (p.gen == _tlb_gen && p.va == va && (p.write || !write)) {
-        if (p.host && _mode != 8) {
-            const uint32_t tag = static_cast<uint32_t>(va);
-            JitState::Line& l = _state.tlb[ring][idx];
-            if (write ? l.store != tag : l.load != tag) {
-                l.load = tag;
-                l.store = p.write && !_jit.code_page(p.gpa) ? tag : JitState::kNoPage;
-                l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
+        if (p.host) {
+            if (_mode != 8) {
+                const uint32_t tag = static_cast<uint32_t>(va);
+                JitState::Line& l = _state.tlb[ring][idx];
+                if (write ? l.store != tag : l.load != tag) {
+                    l.load = tag;
+                    l.store = p.write && !_jit.code_page(p.gpa) ? tag : JitState::kNoPage;
+                    l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
+                }
+            } else if constexpr (sizeof(uintptr_t) == 8) {
+                JitState::Line64& l = _state.tlb64[ring][JitState::line64_index(va)];
+                if (write ? l.store != va : l.load != va) {
+                    l.load = va;
+                    l.store = p.write && !_jit.code_page(p.gpa) ? va : JitState::kNoPage64;
+                    l.host = reinterpret_cast<uintptr_t>(p.host) - static_cast<uintptr_t>(va);
+                }
             }
         }
         return &p;
@@ -81,12 +90,19 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
     }
     gpa &= ~(kPageBytes - 1u);
     p = Page{va, gpa, _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes), _tlb_gen, write, _machine.planes(gpa)};
-    if (p.host && _mode != 8) {
-        const uint32_t tag = static_cast<uint32_t>(va);
-        JitState::Line& l = _state.tlb[ring][idx];
-        l.load = tag;
-        l.store = write && !_jit.code_page(gpa) ? tag : JitState::kNoPage;
-        l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
+    if (p.host) {
+        if (_mode != 8) {
+            const uint32_t tag = static_cast<uint32_t>(va);
+            JitState::Line& l = _state.tlb[ring][idx];
+            l.load = tag;
+            l.store = write && !_jit.code_page(gpa) ? tag : JitState::kNoPage;
+            l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
+        } else if constexpr (sizeof(uintptr_t) == 8) {
+            JitState::Line64& l = _state.tlb64[ring][JitState::line64_index(va)];
+            l.load = va;
+            l.store = write && !_jit.code_page(gpa) ? va : JitState::kNoPage64;
+            l.host = reinterpret_cast<uintptr_t>(p.host) - static_cast<uintptr_t>(va);
+        }
     }
     return &p;
 }
@@ -116,14 +132,24 @@ uint64_t Interpreter::linear(Seg seg, uint64_t offset, uint32_t bytes, bool writ
 
 uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
     if (!_ok) return 0;
-    if (_mode != 8 && (va & (kPageBytes - 1u)) + bytes <= kPageBytes) {
-        const uint32_t va32 = static_cast<uint32_t>(va);
-        const uint32_t tag = va32 & ~static_cast<uint32_t>(kPageBytes - 1u);
-        const JitState::Line& l = _state.tlb[_supervisor ? 0u : _cpl][JitState::line_index(va32)];
-        if (l.load == tag) {
-            uint64_t v = 0;
-            memcpy(&v, reinterpret_cast<const uint8_t*>(l.host + va32), bytes);
-            return v;
+    if ((va & (kPageBytes - 1u)) + bytes <= kPageBytes) {
+        if (_mode != 8) {
+            const uint32_t va32 = static_cast<uint32_t>(va);
+            const uint32_t tag = va32 & ~static_cast<uint32_t>(kPageBytes - 1u);
+            const JitState::Line& l = _state.tlb[_supervisor ? 0u : _cpl][JitState::line_index(va32)];
+            if (l.load == tag) {
+                uint64_t v = 0;
+                memcpy(&v, reinterpret_cast<const uint8_t*>(l.host + va32), bytes);
+                return v;
+            }
+        } else if constexpr (sizeof(uintptr_t) == 8) {
+            const uint64_t tag = va & ~(kPageBytes - 1u);
+            const JitState::Line64& l = _state.tlb64[_supervisor ? 0u : _cpl][JitState::line64_index(va)];
+            if (l.load == tag) {
+                uint64_t v = 0;
+                memcpy(&v, reinterpret_cast<const uint8_t*>(l.host + static_cast<uintptr_t>(va)), bytes);
+                return v;
+            }
         }
     }
     uint64_t v = 0;
@@ -148,13 +174,22 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
 void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
     if (!_ok) return;
     const bool single = (va & (kPageBytes - 1u)) + bytes <= kPageBytes;
-    if (single && _mode != 8) {
-        const uint32_t va32 = static_cast<uint32_t>(va);
-        const uint32_t tag = va32 & ~static_cast<uint32_t>(kPageBytes - 1u);
-        const JitState::Line& l = _state.tlb[_supervisor ? 0u : _cpl][JitState::line_index(va32)];
-        if (l.store == tag) {
-            memcpy(reinterpret_cast<uint8_t*>(l.host + va32), &v, bytes);
-            return;
+    if (single) {
+        if (_mode != 8) {
+            const uint32_t va32 = static_cast<uint32_t>(va);
+            const uint32_t tag = va32 & ~static_cast<uint32_t>(kPageBytes - 1u);
+            const JitState::Line& l = _state.tlb[_supervisor ? 0u : _cpl][JitState::line_index(va32)];
+            if (l.store == tag) {
+                memcpy(reinterpret_cast<uint8_t*>(l.host + va32), &v, bytes);
+                return;
+            }
+        } else if constexpr (sizeof(uintptr_t) == 8) {
+            const uint64_t tag = va & ~(kPageBytes - 1u);
+            const JitState::Line64& l = _state.tlb64[_supervisor ? 0u : _cpl][JitState::line64_index(va)];
+            if (l.store == tag) {
+                memcpy(reinterpret_cast<uint8_t*>(l.host + static_cast<uintptr_t>(va)), &v, bytes);
+                return;
+            }
         }
     }
     const Page* first = page(va, true);
@@ -204,10 +239,20 @@ void Interpreter::flush() {
 }
 
 void Interpreter::fill(uint64_t va) {
-    const uint32_t tag = static_cast<uint32_t>(va & ~(kPageBytes - 1u));
-    const uint32_t idx = JitState::line_index(tag);
+    const uint64_t tag64 = va & ~(kPageBytes - 1u);
+    const uint32_t idx = JitState::line_index(static_cast<uint32_t>(tag64));
     const Page& p = _pages[_cpl][idx];
-    if (p.gen != _tlb_gen || p.va != tag || !p.host || _mode == 8) return;
+    if (p.gen != _tlb_gen || p.va != tag64 || !p.host) return;
+    if (_mode == 8) {
+        if constexpr (sizeof(uintptr_t) == 8) {
+            JitState::Line64& l = _state.lines64[JitState::line64_index(tag64)];
+            l.load = tag64;
+            l.store = p.write && !_jit.code_page(p.gpa) ? tag64 : JitState::kNoPage64;
+            l.host = reinterpret_cast<uintptr_t>(p.host) - static_cast<uintptr_t>(tag64);
+        }
+        return;
+    }
+    const uint32_t tag = static_cast<uint32_t>(tag64);
     JitState::Line& l = _state.lines[idx];
     l.load = tag;
     l.store = p.write && !_jit.code_page(p.gpa) ? tag : JitState::kNoPage;
@@ -244,12 +289,20 @@ Interpreter::Cached* Interpreter::fetch() {
     uint8_t joined[kMaxInsn];
     size_t n = 0;
     const uint64_t at = va & (kPageBytes - 1u);
-    if (_mode != 8 && !_supervisor && at <= kPageBytes - kMaxInsn) {
-        const uint32_t va32 = static_cast<uint32_t>(va);
-        const JitState::Line& l = _state.lines[JitState::line_index(va32)];
-        if (l.load == (va32 & ~static_cast<uint32_t>(kPageBytes - 1u))) {
-            code = reinterpret_cast<const uint8_t*>(l.host + va32);
-            n = kPageBytes - at;
+    if (!_supervisor && at <= kPageBytes - kMaxInsn) {
+        if (_mode != 8) {
+            const uint32_t va32 = static_cast<uint32_t>(va);
+            const JitState::Line& l = _state.lines[JitState::line_index(va32)];
+            if (l.load == (va32 & ~static_cast<uint32_t>(kPageBytes - 1u))) {
+                code = reinterpret_cast<const uint8_t*>(l.host + va32);
+                n = kPageBytes - at;
+            }
+        } else if constexpr (sizeof(uintptr_t) == 8) {
+            const JitState::Line64& l = _state.lines64[JitState::line64_index(va)];
+            if (l.load == (va & ~(kPageBytes - 1u))) {
+                code = reinterpret_cast<const uint8_t*>(l.host + static_cast<uintptr_t>(va));
+                n = kPageBytes - at;
+            }
         }
     }
     if (!n) {
@@ -275,8 +328,8 @@ Interpreter::Cached* Interpreter::fetch() {
         if (!patched) {
             c.hits = 0, c.checked_gen = 0, c.cr3 = 0, c.region = nullptr;
             if (!known) return c.va = ~0ull, nullptr;
-        } else if (_mode != 8) {
-            _jit.patched(static_cast<uint32_t>(va));
+        } else {
+            _jit.patched(va);
         }
         if (!known) return nullptr;
         c.va = va, c.mode = _mode, c.insn = in;

@@ -20,14 +20,21 @@ public:
         uint32_t chain_sig = 0;
     };
     Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr)
-        : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _calls(calls), _jit(jit), _fast_tier(fast_tier) {
+        : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _mode64(region.shape.mode == 8), _calls(calls), _jit(jit), _fast_tier(fast_tier) {
         for (uint32_t& id : _helper_id) id = ~0u;
     }
     void run();
 
 private:
-    static constexpr uint32_t kGprs = 8;
+    static constexpr uint32_t kGprs = 16;
     static constexpr uint8_t kCf = 1, kOther = 2, kAllFlags = 3;
+    uint32_t gpr_count() const { return _mode64 ? 16u : 8u; }
+    uint32_t gpr_bytes() const { return _mode64 ? 8u : 4u; }
+    uint32_t rip_bytes() const { return _mode64 ? 8u : 4u; }
+    uint32_t flag_bytes() const { return _b.wide ? 8u : 4u; }
+    uint32_t flag_slot_bytes(uint32_t i) const { return i == 0 ? 4u : flag_bytes(); }
+    uint16_t all_gprs() const { return _mode64 ? 0xFFFFu : 0x00FFu; }
+    Value rip_const(uint64_t r) { return _mode64 ? _b.c64(r) : _b.c(static_cast<uint32_t>(r)); }
 
     struct Flags {
         FlagOp op = FlagOp::kNone; // none: they are as the state has them
@@ -44,14 +51,14 @@ private:
     static constexpr uint32_t kMaxHoisted = 4;
     struct AddrCache {
         Value base = nullptr, index = nullptr, addr = nullptr;
-        int32_t disp = 0;
+        int64_t disp = 0;
         uint8_t seg = 0, scale = 0, bytes = 0, write = 0;
     };
     static constexpr uint32_t kAddrCache = 4;
     // Values of the registers that differ from the state or that code has read
     struct Env {
         Value gpr[kGprs]{};
-        uint8_t dirty = 0;
+        uint16_t dirty = 0;
         Flags flags{};
         bool flags_dirty = false;
         Value x87[8]{};
@@ -97,8 +104,8 @@ private:
     Block* shared_retry();
     Block* shared_chain();
     Value gpr(uint32_t n);
-    Value reg(uint32_t n, uint32_t bytes);
-    void set_reg(uint32_t n, uint32_t bytes, Value v);
+    Value reg(uint32_t n, uint32_t bytes, bool rex = false);
+    void set_reg(uint32_t n, uint32_t bytes, Value v, bool rex = false);
 
     // Memory (jit_memory.cc); it comes first in each instruction, which can be left there.
     Value access(Seg seg, Value offset, uint32_t bytes, bool write, Block* slow); // the host's address
@@ -109,8 +116,8 @@ private:
     Value offset(const Insn& in);
     Place place(const Insn& in, uint32_t rmw_bytes = 0);
     Value cached_addr(const Insn& in, uint32_t bytes, bool write);
-    Value get(const Place& p, uint32_t bytes) { return p.memory ? (p.addr ? _b.load(bytes, p.addr) : load(p.seg, p.offset, bytes)) : reg(p.reg, bytes); }
-    void put(const Place& p, uint32_t bytes, Value v) { p.memory ? (p.addr ? _b.store(bytes, p.addr, v) : store(p.seg, p.offset, bytes, v)) : set_reg(p.reg, bytes, v); }
+    Value get(const Place& p, uint32_t bytes, bool rex = false) { return p.memory ? (p.addr ? _b.load(bytes, p.addr) : load(p.seg, p.offset, bytes)) : reg(p.reg, bytes, rex); }
+    void put(const Place& p, uint32_t bytes, Value v, bool rex = false) { p.memory ? (p.addr ? _b.store(bytes, p.addr, v) : store(p.seg, p.offset, bytes, v)) : set_reg(p.reg, bytes, v, rex); }
     Value stack(int32_t offset);
     void push(uint32_t bytes, Value v);
 
@@ -126,7 +133,7 @@ private:
     Value immediate(const JitInsn& n, uint32_t bytes);
     Value arithmetic(uint32_t which, Value a, Value b, uint32_t bytes, Flags& flags);
     Value count(Value a, uint32_t bytes, bool down, Flags& flags, bool live_cf);
-    void shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n, uint8_t live_flags);
+    void shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n, uint8_t live_flags, bool rex = false);
     void shift_double(const Insn& in, uint8_t live_flags);
     void multiply(Value a, Value b, bool sign, Value& low, Value& high);
     void multiply_low(const Insn& in, Value a, Value b, uint8_t live_flags);
@@ -151,11 +158,12 @@ private:
     void leave(Value rip, uint32_t chain_cost);
     void leave_to(Value rip); // that is checked against the limit
     Value checked(Value rip, uint32_t bytes);
-    Block* target(int32_t block, uint32_t rip, uint32_t chain_cost);
+    Block* target(int32_t block, uint64_t rip, uint32_t chain_cost);
 
     RirBuilder _b;
     const Region& _region;
     const JitShape _shape;
+    const bool _mode64;
     const Calls _calls;
     uint32_t _helper_id[static_cast<size_t>(Helper::kCount)]{};
     Jit* _jit = nullptr;
@@ -166,7 +174,7 @@ private:
     Value _flag_slot[4]{};
     Value _direct_ram = nullptr, _direct_end = nullptr, _high_end = nullptr, _code_map = nullptr, _page_map = nullptr, _vga_direct = nullptr, _lines_base = nullptr;
     Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
-    uint8_t _used_gprs = 0xFF, _written_gprs = 0xFF;
+    uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF;
     bool _uses_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _has_loop = false, _pure_leaf = false, _fast_tier = false;
     HoistedBase _hoisted[kMaxHoisted]{};
     uint32_t _num_hoisted = 0;

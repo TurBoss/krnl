@@ -20,8 +20,10 @@ struct Region;
 enum class FlagOp : uint8_t { kNone, kAdd, kSub, kLogic, kInc, kDec, kShl, kShr, kSar, kShld, kShrd, kProduct };
 
 struct JitState {
-    static constexpr uint32_t kPageShift = 12, kLines = 2048, kNoPage = 0xFFFFFFFFu, kDispatchShift = 15, kDispatchSize = 1u << kDispatchShift;
+    static constexpr uint32_t kPageShift = 12, kLines = 2048, kLines64 = 1024, kNoPage = 0xFFFFFFFFu, kDispatchShift = 15, kDispatchSize = 1u << kDispatchShift;
+    static constexpr uint64_t kNoPage64 = ~uint64_t{0};
     static constexpr uint32_t line_index(uint32_t tag) { return (tag >> kPageShift) & (kLines - 1u); }
+    static constexpr uint32_t line64_index(uint64_t tag) { return static_cast<uint32_t>((tag >> kPageShift) & (kLines64 - 1u)); }
 
     // Offsets below the ends need no more checks for accesses of up to 4 bytes.
     struct Segment {
@@ -32,6 +34,12 @@ struct JitState {
         uint32_t load = kNoPage, store = kNoPage;
         uintptr_t host = 0;
     };
+    struct alignas(32) Line64 {
+        uint64_t load = kNoPage64, store = kNoPage64;
+        uintptr_t host = 0;
+        uint64_t pad = 0;
+    };
+    static_assert(sizeof(Line) == 16 && sizeof(Line64) == 32);
     // Direct-mapped in-JIT region chaining table (keyed by (shape_id<<32)|rip on 64-bit, rip on 32-bit)
     struct Dispatch {
         uintptr_t tag = ~uintptr_t{0};
@@ -42,12 +50,13 @@ struct JitState {
     abi::x86::VmRegs g{};
     uint64_t cr2 = 0;
     uint32_t flags = 0; // FlagOp, and the bytes of its operands from bit 8 on
-    uint32_t a = 0, b = 0, c = 0;
+    uintptr_t a = 0, b = 0, c = 0;
     int32_t budget = 0;  // instructions until the code returns, counted in loops
     uint32_t failed = 0; // the access has to be left to the interpreter
     uint32_t retry = 0;  // the code returned before an instruction that the interpreter has to carry out
     Segment segments[6]{};
-    Line* lines = tlb[0]; // active CPL TLB (tlb[0]=supervisor, tlb[1]=user)
+    Line* lines = tlb[0];       // active CPL TLB (tlb[0]=supervisor, tlb[1]=user)
+    Line64* lines64 = tlb64[0]; // active CPL 64-bit TLB (overlaid on tlb)
     uint8_t* direct_ram = nullptr;
     const uint8_t* code_map = nullptr; // 1 byte per 16 bytes of [0, ram_size), non-zero if code overlaps [va, va+3]
     const uint8_t* page_map = nullptr; // 1 byte per 16 bytes of [0, ram_size) for high RAM stores
@@ -59,10 +68,17 @@ struct JitState {
     Interpreter* interpreter = nullptr;
     const Region* region = nullptr; // that runs
     X87 x87{};
-    Line tlb[2][kLines]{};
+    union {
+        Line tlb[2][kLines]{};
+        Line64 tlb64[2][kLines64];
+    };
+    static_assert(sizeof(tlb) == sizeof(tlb64));
 
     void settle(); // brings g.rflags up to date
-    void select_tlb(bool user) { lines = tlb[user ? 1 : 0]; }
+    void select_tlb(bool user) {
+        lines = tlb[user ? 1 : 0];
+        lines64 = tlb64[user ? 1 : 0];
+    }
     void flush() { memset(tlb, 0xFF, sizeof(tlb)); }
 };
 
