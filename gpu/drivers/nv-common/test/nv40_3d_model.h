@@ -1128,9 +1128,57 @@ private:
                 mask = (mm >> 1 & 1) | (mm >> 1 & 2) | (mm >> 1 & 4) | (mm << 3 & 8);
             }
             const bool blend = i == 0 || !cfg.curie ? st_[n::kBlendFuncEnable / 4] & 1 : st_[n::kMrtBlendEnable / 4] >> i & 1;
+            if (st_[n::kLogicOpEnable / 4] & 1) {
+                if (blend) return fail("blending and a logic op (which one wins: UNVERIFIED)");
+                if (!logic_px(t, uint32_t(x), uint32_t(y), c, mask, sm)) return false;
+                continue;
+            }
             if (blend && !blend_px(t, uint32_t(x), uint32_t(y), c, sm)) return false;
             write_px(t, uint32_t(x), uint32_t(y), c, mask, sm);
         }
+        return true;
+    }
+
+    // COLOR_LOGIC_OP: bitwise on the packed source and destination (GL 2.1 section 4.1.10), then the colour mask; on
+    // float targets UNVERIFIED (the driver leaves it off there)
+    bool logic_px(const Target& t, uint32_t x, uint32_t y, const float c[4], uint32_t mask, uint32_t sm) {
+        if (float_rt(t.fmt)) return fail("logic op on a float target");
+        const uint32_t op = st_[n::kLogicOpOp / 4];
+        if (op < 0x1500 || op > 0x150f) return fail("COLOR_LOGIC_OP_OP " + std::to_string(op));
+        const uint64_t a = texel_addr(t, x, y, sm);
+        const uint32_t nb = t.fmt == n::kRtB8 ? 1 : t.fmt == n::kRtR5G6B5 || t.fmt == n::kRtG8B8 ? 2 : 4;
+        if (a + nb > vram.size()) return fail("logic op outside video memory");
+        uint8_t old[4];
+        for (uint32_t k = 0; k < nb; ++k) old[k] = vram[a + k];
+        write_px(t, x, y, c, 0xf, sm);
+        for (uint32_t k = 0; k < nb; ++k) {
+            const uint8_t sv = vram[a + k], dv = old[k];
+            uint8_t r = 0;
+            switch (op & 15) {
+            case 0: r = 0; break;
+            case 1: r = sv & dv; break;
+            case 2: r = sv & ~dv; break;
+            case 3: r = sv; break;
+            case 4: r = ~sv & dv; break;
+            case 5: r = dv; break;
+            case 6: r = sv ^ dv; break;
+            case 7: r = sv | dv; break;
+            case 8: r = ~(sv | dv); break;
+            case 9: r = ~(sv ^ dv); break;
+            case 10: r = ~dv; break;
+            case 11: r = sv | ~dv; break;
+            case 12: r = ~sv; break;
+            case 13: r = ~sv | dv; break;
+            case 14: r = ~(sv & dv); break;
+            default: r = 0xff; break;
+            }
+            vram[a + k] = r;
+        }
+        if (mask == 0xf) return true;
+        float v[4];
+        read_px(t, x, y, v, sm);
+        for (uint32_t k = 0; k < nb; ++k) vram[a + k] = old[k];
+        write_px(t, x, y, v, mask, sm);
         return true;
     }
 

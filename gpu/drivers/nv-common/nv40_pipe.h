@@ -331,10 +331,12 @@ struct DrawPlan {
     FpVariant* fv = nullptr;
     uint32_t prim = 0;
     uint32_t color_mask = 0, mrt_mask = 0;
+    uint32_t logic_op = 0; // COLOR_LOGIC_OP_OP (GL enum), 0: off
     uint32_t shade = kGlSmooth;
     uint32_t point_sprite = 0; // POINT_SPRITE: enable, the texcoord the point coordinate replaces
     bool points = false;       // points, or polygons in mode point
     bool stencil = false, empty = false;
+    bool blend = false; // blending on some target
     UnitPlan units[16];
     uint32_t nunits = 0, units_mask = 0;
     VtxArray arrays[16];
@@ -792,16 +794,20 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     }
     if (flat && smooth && !(rs.flags & abi::kPipeRsFlatShade)) return refuse(why, "draw: flat and smooth colours");
     p.shade = flat ? kGlFlat : kGlSmooth;
-    // one set of blend factors and equations; enables and masks per target on NV40
+    // one set of blend factors and equations; enables and masks per target on NV40. A logic op replaces blending, on
+    // float targets it has no effect (GL 2.1 section 4.1.10, GL 4.6 section 17.3.9)
+    const bool logic = st.ncolor && st.blend[0].logic && !rt_float(t.color[0].fmt);
+    if (logic) p.logic_op = 0x1500u + static_cast<uint32_t>(st.blend[0].logic_op);
     const P::Blend* b0 = nullptr;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         const P::Blend& b = st.blend[i];
-        if (b.logic) return refuse(why, "draw: logic op");
         const uint8_t m = written >> i & 1 ? b.color_mask : 0;
+        const bool on = b.enable && !st.blend[0].logic;
         if (i == 0) p.color_mask = mask_bits(m);
         else if (c40) p.mrt_mask |= mrt_bits(m, i);
-        else if (m != (st.blend[0].color_mask & 0xf) || b.enable != st.blend[0].enable) return refuse(why, "draw: per-target masks (NV30)");
-        if (!b.enable) continue;
+        else if (m != (st.blend[0].color_mask & 0xf) || on != (st.blend[0].enable && !st.blend[0].logic))
+            return refuse(why, "draw: per-target masks (NV30)");
+        if (!on) continue;
         if (b.dual_source()) return refuse(why, "draw: dual-source blending");
         if (rt_fp32(t.color[0].fmt)) return refuse(why, "draw: blending into FP32"); // nv30_format.c: FP32 targets without B
         if (gl_blend(b.src_rgb) == ~0u || gl_blend(b.dst_rgb) == ~0u || gl_blend(b.src_a) == ~0u || gl_blend(b.dst_a) == ~0u)
@@ -813,6 +819,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         b0 = &b;
     }
     if (b0 && !st.blend[0].enable && !c40) return refuse(why, "draw: blending without target 0 (NV30)");
+    p.blend = b0 != nullptr;
     // textures the fragment program samples
     for (uint32_t u = 0; u < 16; ++u) {
         if (!(fpr.units >> u & 1)) continue;
@@ -1040,9 +1047,11 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
     add(d, kAlphaFuncEnable, 0);
     const P::Blend* b = nullptr;
     uint32_t mrt_blend = 0;
-    for (uint32_t i = 0; i < st.ncolor; ++i)
+    for (uint32_t i = 0; p.blend && i < st.ncolor; ++i)
         if (st.blend[i].enable) b = b ? b : &st.blend[i], mrt_blend |= i ? 1u << i : 0u;
-    add(d, kBlendFuncEnable, st.ncolor && st.blend[0].enable ? 1u : 0u);
+    add(d, kBlendFuncEnable, b && st.blend[0].enable ? 1u : 0u);
+    add(d, kLogicOpEnable, p.logic_op ? 1u : 0u);
+    if (p.logic_op) add(d, kLogicOpOp, p.logic_op);
     if (b) {
         add(d, kBlendFuncSrc, gl_blend(b->src_a) << 16 | gl_blend(b->src_rgb));
         add(d, kBlendFuncDst, gl_blend(b->dst_a) << 16 | gl_blend(b->dst_rgb));
@@ -1240,7 +1249,7 @@ template <typename D> bool rect_draw(D* d, const uint32_t* fw, uint32_t n, uint3
     c.state.clear();
     add(d, kColorMask, mask_bits(0xf));
     if (c40) add(d, kMrtColorMask, 0), add(d, kMrtBlendEnable, 0);
-    add(d, kDitherEnable, 0), add(d, kAlphaFuncEnable, 0), add(d, kBlendFuncEnable, 0);
+    add(d, kDitherEnable, 0), add(d, kAlphaFuncEnable, 0), add(d, kBlendFuncEnable, 0), add(d, kLogicOpEnable, 0);
     add(d, kStencil, 0), add(d, kStencil + 0x20, 0), add(d, kDepthTestEnable, 0), add(d, kVpClipPlanesEnable, 0);
     add(d, kPolygonOffsetPointEnable, 0), add(d, kPolygonOffsetLineEnable, 0), add(d, kPolygonOffsetFillEnable, 0);
     add(d, kPolygonModeFront, kGlFill), add(d, kPolygonModeBack, kGlFill), add(d, kCullFaceEnable, 0);
@@ -1578,6 +1587,7 @@ template <typename D> bool clear_draw(D* d, const Targets& t, const float* rgba,
     for (uint32_t i = 1; i < t.colors; ++i) mrt |= mrt_bits(m, i);
     add(d, kMrtColorMask, mrt);
     add(d, kDitherEnable, 0), add(d, kAlphaFuncEnable, 0), add(d, kBlendFuncEnable, 0), add(d, kMrtBlendEnable, 0);
+    add(d, kLogicOpEnable, 0);
     add(d, kStencil, 0), add(d, kStencil + 0x20, 0);
     add(d, kPolygonOffsetPointEnable, 0), add(d, kPolygonOffsetLineEnable, 0), add(d, kPolygonOffsetFillEnable, 0);
     add(d, kDepthWriteEnable, 0), add(d, kDepthTestEnable, 0), add(d, kVpClipPlanesEnable, 0);

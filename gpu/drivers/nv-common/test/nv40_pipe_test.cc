@@ -711,6 +711,37 @@ void case_blend() {
     compare(sc, "blend", 0, 2.0);
 }
 
+// Every logic op over drawn colours, with random colour masks; blending enabled on odd ops (the logic op replaces it).
+// One colour per triangle, on the target's grid (5 and 6 bits for R5G6B5): the bit operations turn a one-LSB
+// difference into any other value, and FP16 colour exports may round a colour between two grid steps either way
+void case_logic_op(PipeFmt fmt) {
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, fmt);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    const bool b16 = fmt == PipeFmt::kB5G6R5Unorm;
+    auto grid = [](uint32_t bits) { const uint32_t m = (1u << bits) - 1; return (rnd() % (m + 1) * 255 + m / 2) / m; };
+    for (uint32_t i = 0; i < 3 * 8 * 17; ++i) {
+        pos.insert(pos.end(), {frand(-1, 1), frand(-1, 1), 0, 1});
+        col.push_back(i % 3 ? col.back() : b16 ? grid(5) | grid(6) << 8 | grid(5) << 16 | 0xffu << 24 : rnd());
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.clear(abi::kPipeClearColor, {0.5f, 0.25f, 0.75f, 0.5f});
+    sc.draw(PipePrim::kTriangles, 24);
+    for (uint32_t op = 0; op < 16; ++op) {
+        P::Blend& b = sc.st.blend[0];
+        b.logic = true, b.logic_op = abi::PipeLogicOp(op);
+        b.enable = op & 1, b.src_rgb = abi::PipeBlendFactor::kSrcAlpha, b.dst_rgb = abi::PipeBlendFactor::kOne;
+        b.color_mask = op % 3 ? 0xf : uint8_t(rnd() % 16);
+        sc.draw(PipePrim::kTriangles, 24, 24 * (op + 1));
+    }
+    compare(sc, fmt == PipeFmt::kB5G6R5Unorm ? "logic op 565" : "logic op", 0);
+}
+
 // Textures: formats, layouts (swizzled powers of two, linear rows), mipmaps, wraps, filters, swizzles
 void case_textures() {
     struct T {
@@ -2093,6 +2124,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("depth", [] { case_depth_stencil(PipeFmt::kZ24UnormS8Uint); });
     run("depth Z16", [] { case_depth_stencil(PipeFmt::kZ16Unorm); });
     run("blend", case_blend);
+    run("logic op", [] { case_logic_op(PipeFmt::kB8G8R8A8Unorm); case_logic_op(PipeFmt::kB5G6R5Unorm); });
     run("textures", case_textures);
     run("uniform index", case_uniform_index);
     run("derivatives", case_derivatives);
