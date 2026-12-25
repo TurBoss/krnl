@@ -378,7 +378,10 @@ self-test passes:
   `sys_reach = 512 MiB`; OOM is declined before writes.
 - `pipe_raster_clear` accepts single-sample 16-aligned linear targets of the
   render formats without a partial scissor.  It prefers one hardware raster
-  draw for colour clear, depth/stencil clear or combined colour+depth clear, and keeps
+  draw for colour clear, depth/stencil clear or combined colour+depth clear
+  (one clear program per colour mask: without `kPipeClearNoMasks` the
+  channels the mask leaves out keep the loaded target; before, the clear
+  wrote all four, `prim_test` "target format clear" checks it), and keeps
   the synchronous TQ_3D colour clear plus CPU packed depth/stencil clear as
   fallbacks for surfaces or masks the raster clear cannot cover.  Anything
   else returns `kDeclined` with a reason and gpu-srv refuses the clear.

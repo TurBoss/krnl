@@ -654,14 +654,14 @@ bool build_copy_program(pvr::rogue::usc::FragProgram& out) {
            out.uses_texture && out.texture_unit == 0u && out.input_count == 1u;
 }
 
-bool build_clear_program(bool write_color, pvr::rogue::usc::FragProgram& out) {
+bool build_clear_program(uint8_t color_mask, pvr::rogue::usc::FragProgram& out) {
     gpu::shader::Module m;
     m.stage = gpu::shader::Stage::kFragment;
     const uint32_t in = m.input(gpu::shader::Sem::kColor, 0);
     const uint32_t o = m.output(gpu::shader::Sem::kColor, 0);
     m.emit(gpu::shader::Op::kMov, gpu::shader::odst(o), gpu::shader::isrc(in));
     pvr::rogue::usc::FragBlend blend{};
-    blend.color_mask = write_color ? 0xfu : 0u;
+    blend.color_mask = color_mask & 0xfu;
     out = {};
     return !m.failed() && pvr::rogue::usc::compile_fragment(m, out, false, blend) &&
            out.input_count == 1u;
@@ -1287,13 +1287,13 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
         uint64_t cgva = 0;
         const uint64_t cbytes = uint64_t{cs.pitch} * cs.height;
         if (!pvr::rogue::rt::host_to_gpu(cs.mem.vram, cbytes, cgva)) return decline("clear target mapping");
-        static pvr::rogue::usc::FragProgram clear_color_frag{}, clear_depth_frag{};
-        static bool color_compiled = false, depth_compiled = false;
-        if (!color_compiled) color_compiled = build_clear_program(true, clear_color_frag);
-        if (!depth_compiled) depth_compiled = build_clear_program(false, clear_depth_frag);
-        const pvr::rogue::usc::FragProgram& frag = want_color ? clear_color_frag : clear_depth_frag;
-        if ((want_color && !color_compiled) || (!want_color && !depth_compiled))
-            return decline("clear shader");
+        // one program per colour mask; depth and stencil alone write no colour
+        static pvr::rogue::usc::FragProgram clear_frag[16]{};
+        static bool compiled[16]{};
+        const uint8_t cmask = !want_color ? 0u : nomask ? 0xfu : static_cast<uint8_t>(st.blend[0].color_mask & 0xfu);
+        if (!compiled[cmask]) compiled[cmask] = build_clear_program(cmask, clear_frag[cmask]);
+        if (!compiled[cmask]) return decline("clear shader");
+        const pvr::rogue::usc::FragProgram& frag = clear_frag[cmask];
         pvr::rogue::RtFmt cfmt{};
         if (!rt_fmt_of(cs.fmt, cfmt) || !pvr::rogue::target_layout_ok(cfmt, cs.width, cs.pitch, cgva))
             return decline("clear target layout or format");

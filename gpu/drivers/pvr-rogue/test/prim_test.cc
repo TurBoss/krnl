@@ -692,7 +692,7 @@ void color_targets() {
 }
 
 // Colour clear through the raster path against the software pipe's packed clear value, one format step
-bool run_clear(abi::PipeFmt fmt, uint32_t pitch_pad = 0, const char* decline = nullptr) {
+bool run_clear(abi::PipeFmt fmt, uint32_t pitch_pad = 0, const char* decline = nullptr, uint8_t mask = 0x10) {
     ++g_checks;
     const uint32_t bpp = fmt_bytes(fmt), pitch = (kW + pitch_pad) * bpp;
     std::vector<uint8_t> hw(kH * pitch, 0x5a);
@@ -701,7 +701,9 @@ bool run_clear(abi::PipeFmt fmt, uint32_t pitch_pad = 0, const char* decline = n
     st.color[0].fmt = fmt, st.color[0].width = kW, st.color[0].height = kH, st.color[0].pitch = pitch;
     st.color[0].mem = {reinterpret_cast<uintptr_t>(hw.data()), hw.size()};
     P::Clear cl;
-    cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+    // mask 0x10: kPipeClearNoMasks, else the colour mask of the state
+    cl.mask = abi::kPipeClearColor | (mask & 0x10 ? abi::kPipeClearNoMasks : 0u);
+    st.blend[0].color_mask = mask & 0xf;
     for (float& v : cl.color) v = rndf(0, 1);
     uint8_t ref[16]{};
     fb::FbDev dev{};
@@ -718,8 +720,12 @@ bool run_clear(abi::PipeFmt fmt, uint32_t pitch_pad = 0, const char* decline = n
     }
     gpu::sw::ChanLayout lay{};
     gpu::sw::chan_layout(fmt, lay);
-    float fr[4];
+    float fr[4], old[4];
+    std::vector<uint8_t> before(bpp, 0x5a);
     px_conv(fmt, false, nullptr, ref, fr);
+    px_conv(fmt, false, nullptr, before.data(), old);
+    for (uint32_t k = 0; k < 4 && !(mask & 0x10); ++k)
+        if (!(mask >> k & 1)) fr[k] = old[k];
     for (uint32_t i = 0; i < kW * kH; ++i) {
         float fh[4];
         px_conv(fmt, false, nullptr, &hw[(i / kW) * pitch + (i % kW) * bpp], fh);
@@ -753,6 +759,7 @@ void formats() {
         p.fmt = f, p.prim = abi::PipePrim::kLineStrip, p.count = 2 + rnd(6), p.fs = Fs::kFragCoord;
         run_case(p, random_verts(p.count, true, 1.0f, 1, 1));
         for (int i = 0; i < 2; ++i) run_clear(f);
+        run_clear(f, 0, nullptr, static_cast<uint8_t>(rnd(16)));
     }
     // formats the PBE is not given and rows of an odd pixel count
     Case u("unsupported target format");
