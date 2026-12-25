@@ -62,6 +62,7 @@ struct CompileOptions {
     // VS or copy shader drawing points without sprite rules: 1 size of the PointRow buffer, 2 of the shader;
     // point_resource the RESOURCE_ID of that buffer (stride 0)
     uint8_t point_grid = 0, point_resource = 0;
+    uint8_t layer_pass = 0; // copy shader: VS resource of {pass, layers}, vertices of other layers culled
 };
 
 // SPI_PS_INPUT_CNTL_n and the GPR n of a fragment shader input slot

@@ -2758,6 +2758,89 @@ MsTex ms_tex(PipeFmt fmt, uint32_t w, uint32_t h, uint32_t layers, uint32_t laye
     return m;
 }
 
+// Multisampled layered colour and depth targets, which the driver draws a layer per pass: every sample of every
+// layer, primitives generated and samples passed counted once; clears per layer
+void case_layers_ms() {
+    const std::string base = g_where;
+    const uint32_t w = 40, h = 24, layers = 3, ns = 4;
+    Prog pr;
+    if (!program(pr, kVsGs, "#version 150\nflat in vec4 v; out vec4 c;\nvoid main() { c = v; }\n",
+                 "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 12) out;\n"
+                 "in vec4 vc[]; flat out vec4 v; uniform int n;\n"
+                 "void main() { for (int l = 0; l < n; ++l) { for (int i = 0; i < 3; ++i) {\n"
+                 "  v = vc[(2 + l) % 3]; gl_Layer = l;\n"
+                 "  gl_Position = gl_in[i].gl_Position + vec4(0.12 * float(l), 0.05 * float(l), 0.2 * float(l) - 0.3, 0.0); EmitVertex(); }\n"
+                 "  EndPrimitive(); } }\n"))
+        return;
+    const MsTex col = ms_tex(PipeFmt::kR8G8B8A8Unorm, w, h, layers, 0, ns);
+    const MsTex dep = ms_tex(PipeFmt::kZ24UnormS8Uint, w, h, layers, 0, ns);
+    if (!col.t.card.mem.size || !dep.t.card.mem.size) return;
+    auto layered = [&](const MsTex& m, P::Surface& card, P::Surface& ref) {
+        card = m.card, ref = m.ref;
+        card.layer = 0, card.layers = layers;
+        ref.layers = layers, ref.layer_stride = ref.sample_stride * ns, ref.mem = m.t.ref.mem;
+    };
+    g_where = base + ", multisampled layers";
+    Scene sc(w, h);
+    sc.prog = &pr;
+    layered(col, sc.st.color[0], sc.ref_color[0]), sc.st.ncolor = 1;
+    Zs z;
+    layered(dep, z.card, z.ref);
+    sc.zs = &z;
+    sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
+    sc.st.rs.flags |= abi::kPipeRsMultisample;
+    std::vector<float> pos;
+    std::vector<uint32_t> cl;
+    for (uint32_t k = 0; k < 3 * 10; ++k) {
+        pos.insert(pos.end(), {frand(-1.2f, 1.0f), frand(-1.2f, 1.1f), frand(-0.6f, 0.6f), 1.0f});
+        cl.push_back(rnd() | 0xff000000u);
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(cl), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0.125f, 0.25f, 0.75f, 1}, 1.0f);
+    set_i(pr, "n", {static_cast<int32_t>(layers)});
+    P::Query* q[2] = {dev()->pipe_query_create(dev(), abi::PipeQueryType::kPrimsGenerated, 0),
+                      dev()->pipe_query_create(dev(), abi::PipeQueryType::kSamplesPassed, 0)};
+    if (!check(q[0] && q[1], "queries declined")) return;
+    for (P::Query* x : q) check(dev()->pipe_query_begin(dev(), x), "query begin");
+    sc.st.count_prims = sc.st.count_samples = true;
+    P::PrimCount pc;
+    uint64_t samples = 0;
+    sc.draw(PipePrim::kTriangles, 3 * 10, 0, 1, false, 0, 0, &pc, &samples);
+    sc.st.count_prims = sc.st.count_samples = false;
+    for (P::Query* x : q) check(dev()->pipe_query_end(dev(), x), "query end");
+    uint64_t got[2] = {~0ull, ~0ull};
+    for (uint32_t i = 0; i < 2; ++i) check(dev()->pipe_query_result(dev(), q[i], true, got[i]) == fb::QueryState::kReady, "query result");
+    check(got[0] == pc.stream[0].generated && got[1] == samples && samples > 0,
+          "primitives generated %lu, samples passed %lu; software %lu, %lu", static_cast<unsigned long>(got[0]),
+          static_cast<unsigned long>(got[1]), static_cast<unsigned long>(pc.stream[0].generated), static_cast<unsigned long>(samples));
+    for (P::Query* x : q) dev()->pipe_query_destroy(dev(), x);
+    // every sample of every layer: the one of (x + y + k) % ns at each pixel
+    char fs[512];
+    snprintf(fs, sizeof fs,
+             "#version 150\nout vec4 c; uniform sampler2DMSArray s; uniform int k, l;\n"
+             "void main() { ivec2 p = ivec2(gl_FragCoord.xy); c = texelFetch(s, ivec3(p, l), (p.x + p.y + k) %% %u); }\n", ns);
+    Prog rd;
+    if (!program(rd, "#version 150\nin vec2 pos;\nvoid main() { gl_Position = vec4(pos, 0.0, 1.0); }\n", fs, nullptr, 150)) return;
+    for (uint32_t l = 0; l < layers; ++l)
+        for (uint32_t k = 0; k < ns; ++k) {
+            g_where = base + ", multisampled layer " + std::to_string(l) + " sample offset " + std::to_string(k);
+            Scene out(w, h);
+            out.prog = &rd;
+            out.color(0, PipeFmt::kR32G32B32A32Float);
+            out.vbuf(0, buf(std::vector<float>{-1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, 1}), 8);
+            out.attrib("pos", 0, PipeFmt::kR32G32Float);
+            P::Sampler smp;
+            smp.min = smp.mag = abi::PipeFilter::kNearest, smp.mip = abi::PipeMipFilter::kNone;
+            out.sampler("s", col.t, smp);
+            set_i(rd, "k", {static_cast<int32_t>(k)}), set_i(rd, "l", {static_cast<int32_t>(l)});
+            out.clear(abi::kPipeClearColor);
+            out.draw(PipePrim::kTriangles, 6);
+            compare(out, "multisampled layers", 0);
+        }
+    g_where = base;
+}
+
 // A blit of all of src into dst, by the driver and the software pipe
 void blit_all(const P::Surface& dst, const P::Surface& dst_ref, const P::Surface& src, const P::Surface& src_ref, uint32_t mask,
               const char* what) {
@@ -2981,6 +3064,7 @@ int main(int argc, char** argv) {
             run(case_tex_ms);
             run(case_geometry);
             run(case_layers);
+            run(case_layers_ms);
             run(case_prim_id);
             run(case_gs_stream_out);
             run(case_gs_limits);

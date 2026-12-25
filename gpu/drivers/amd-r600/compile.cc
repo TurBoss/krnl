@@ -1358,6 +1358,24 @@ private:
         for (uint32_t c = 0; c < 4; ++c) e.sel[c] = sel ? sel[c] : static_cast<uint8_t>(c);
         exports_.push(e);
     }
+    // Multisampled layered targets, drawn a layer per pass: vertices of other layers get a position every clip
+    // plane rejects (w -1); layers past the count go with pass 0, the first layer, as SLICE_START past SLICE_MAX
+    uint32_t layer_cull(uint32_t layer, uint32_t pos) {
+        const uint32_t g = scratch(), t = scratch(), p = scratch();
+        isa::Fetch f;
+        f.resource = o_.layer_pass, f.fetch_type = 2, f.dst = static_cast<uint8_t>(g);
+        f.format = 34, f.num_format = 1; // FMT_32_32_32_32 integer: pass, layers
+        p_.fetch(f, true);
+        o2(isa::kSetEInt, R{t, 0}, isa::gpr(layer, 0), isa::gpr(g, 0));
+        o2(isa::kSetGeUint, R{t, 1}, isa::gpr(layer, 0), isa::gpr(g, 1));
+        o2(isa::kSetEInt, R{t, 2}, isa::gpr(g, 0), isa::zero());
+        o2(isa::kAndInt, R{t, 1}, isa::gpr(t, 1), isa::gpr(t, 2));
+        o2(isa::kOrInt, R{t, 0}, isa::gpr(t, 0), isa::gpr(t, 1));
+        static constexpr uint32_t kCulled[4] = {0, 0, 0, 0xbf800000u};
+        for (uint32_t c = 0; c < 4; ++c) o3(isa::kCndEInt, R{p, c}, isa::gpr(t, 0), imm(kCulled[c]), isa::gpr(pos, c));
+        return p;
+    }
+
     const char* exports() {
         static constexpr uint8_t kX[4] = {0, 7, 7, 7}, kMasked[4] = {7, 7, 7, 7}, kZero1[4] = {4, 4, 4, 5};
         // a NOP carries END_OF_PROGRAM, which ALU clause instructions have no bit for
@@ -1391,7 +1409,10 @@ private:
             for (uint32_t o = 0; o < m_.outputs.size(); ++o)
                 if (m_.outputs[o].sem == Sem::kPosition) pos = static_cast<int32_t>(o);
             static constexpr uint8_t kZero[4] = {4, 4, 4, 4};
-            if (pos >= 0) add_export(isa::Export::kPos, 60, out_base_ + static_cast<uint32_t>(pos));
+            uint32_t pos_gpr = out_base_ + static_cast<uint32_t>(pos);
+            for (uint32_t o = 0; o < m_.outputs.size() && o_.layer_pass && pos >= 0; ++o)
+                if (m_.outputs[o].sem == Sem::kLayer) pos_gpr = layer_cull(out_base_ + o, pos_gpr);
+            if (pos >= 0) add_export(isa::Export::kPos, 60, pos_gpr);
             else add_export(isa::Export::kPos, 60, 0, kZero);
             // The vectors after the position in the order of PA_CL_VS_OUT_CNTL: MISC, CCDIST0, CCDIST1, numbered as
             // exported (UNVERIFIED in AMD documents, Mesa r600_shader.c next_pos_base)

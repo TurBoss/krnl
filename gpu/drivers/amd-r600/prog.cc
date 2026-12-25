@@ -27,6 +27,7 @@ constexpr uint32_t kTdVsSamplerBorderRed = 0xa600;
 // after those of the VS, whose resources the ES takes
 constexpr uint32_t kGsRing = kProgUnits, kGsCbufBase = kProgUnits + 1, kVsGsvsRing = kVsCbufBase + isa::kKcacheBanks;
 constexpr uint32_t kVsPointRows = kVsGsvsRing + 1; // PointRow of points without sprites
+constexpr uint32_t kVsLayerPass = kVsGsvsRing + 2; // {pass, layers} of multisampled layered targets
 constexpr uint32_t kPm4DrawIndex = 0x2b, kFmt32_32_32 = 47;
 constexpr uint32_t kRegPaSuPolyOffsetFrontScale = 0x28e00;
 constexpr uint32_t kFsTwoSide = 1, kFsAlphaOne = 2;
@@ -41,6 +42,7 @@ struct Program {
     gpu::Vec<RingSlot> ring;
     bool es = false;
     bool prim_id = false;         // VS key: the primitive id for the fragment shader (scenario A)
+    bool layer_pass = false;      // copy shader key: culls the vertices of other layers
     uint32_t key = 0;             // FS key
     uint8_t grid = 0;             // VS and copy shader key: CompileOptions::point_grid
 };
@@ -236,17 +238,18 @@ bool copy_layout(gpu::Vec<VsAttr>& a, uint32_t n) {
     return true;
 }
 
-Program* copy_program(R600Dev* d, Shader* gs, const gpu::Vec<StreamOut>& so, uint8_t grid, const char*& why) {
+Program* copy_program(R600Dev* d, Shader* gs, const gpu::Vec<StreamOut>& so, uint8_t grid, bool layer_pass, const char*& why) {
     for (Program* p : gs->copies)
-        if (p->grid == grid && same_so(p->so, so)) return p;
+        if (p->grid == grid && p->layer_pass == layer_pass && same_so(p->so, so)) return p;
     gpu::Vec<VsAttr> layout; // one per GS output, beyond the vertex attributes
     if (!copy_layout(layout, static_cast<uint32_t>(gs->copy.inputs.size()))) return why = "out of memory", nullptr;
     CompileOptions o;
     o.attrs = layout.data(), o.nattrs = static_cast<uint32_t>(layout.size()), o.copy_shader = true;
     o.so = so.data(), o.nso = static_cast<uint32_t>(so.size()), o.point_grid = grid, o.point_resource = kVsPointRows;
+    o.layer_pass = layer_pass ? static_cast<uint8_t>(kVsLayerPass) : 0;
     Program* p = build(d, gs->copy, o, why);
     if (!p) return nullptr;
-    p->grid = grid;
+    p->grid = grid, p->layer_pass = layer_pass;
     if (!p->so.copy_from(so) || !gs->copies.push(p)) return why = "out of memory", free_program(d, p), nullptr;
     return p;
 }
@@ -307,7 +310,7 @@ P::Shader* prog_shader_create(FbDev* self, const S::Module& m) {
     const bool keep = m.stage != S::Stage::kVertex;
     if (p && gs && (why = gs_supported(d, p->info))) free_program(d, p), p = nullptr;
     if (p && gs && (!gs_ring_inputs(m, sh->ring) || !copy_module(m, sh->copy))) why = "out of memory", free_program(d, p), p = nullptr;
-    if (!p || (keep && !sh->variants.push(p)) || (gs && !copy_program(d, sh, {}, 0, why))) {
+    if (!p || (keep && !sh->variants.push(p)) || (gs && !copy_program(d, sh, {}, 0, false, why))) {
         if (p && !(keep && sh->variants.size())) free_program(d, p);
         prog_shader_destroy(self, reinterpret_cast<P::Shader*>(sh));
         return pipe_decline(*self, why ? why : "out of memory"), nullptr;
@@ -417,8 +420,19 @@ struct Frame {
     Depth z;
     bool has_z = false;
     uint32_t samples = 1;
+    uint32_t passes = 1; // multisampled layered targets: a pass per layer
     P::Rect clip;
 };
+
+// Layer pass of a multisampled layered target as a single layer (layered_image declines them); passes the
+// fewest layers of such targets. One layered view of FMASK/CMASK slices is UNVERIFIED, so it is not used
+P::Surface pass_layer(const P::Surface& s, uint32_t pass, uint32_t& passes) {
+    if (s.layers <= 1 || s.samples <= 1) return s;
+    passes = passes && passes < s.layers ? passes : s.layers;
+    P::Surface o = s;
+    o.layer = s.layer + pass, o.layers = 1;
+    return o;
+}
 
 // Layered targets: slice 0 of the level with CB/DB_*_VIEW SLICE_START the first layer ("added to the
 // RenderTargetArrayIndex") and SLICE_MAX the last; the layout's slices must be those of PITCH_TILE_MAX x SLICE_TILE_MAX
@@ -447,11 +461,11 @@ bool depth_target(const R600Dev* d, const P::Surface& s, Depth& z) {
     });
 }
 
-bool prepare_frame(R600Dev* d, const P::State& st, Frame& f) {
-    uint32_t w = kMaxDim, h = kMaxDim;
+bool prepare_frame(R600Dev* d, const P::State& st, Frame& f, uint32_t pass = 0) {
+    uint32_t w = kMaxDim, h = kMaxDim, passes = 0;
     bool any = false;
     for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
-        const P::Surface& s = st.color[i];
+        const P::Surface s = pass_layer(st.color[i], pass, passes);
         if (!s.valid()) continue;
         if (!color_target(d, s, f.color[i].img)) return pipe_decline(d->base, "draw: colour target", i);
         f.samples = s.samples;
@@ -466,12 +480,13 @@ bool prepare_frame(R600Dev* d, const P::State& st, Frame& f) {
     }
     if (st.stencil.valid()) return pipe_decline(d->base, "draw: separate stencil");
     if (st.zs.valid()) {
-        if (!depth_target(d, st.zs, f.z)) return pipe_decline(d->base, "draw: depth buffer");
+        if (!depth_target(d, pass_layer(st.zs, pass, passes), f.z)) return pipe_decline(d->base, "draw: depth buffer");
         f.samples = st.zs.samples;
         f.has_z = any = true;
         w = w < f.z.img.width ? w : f.z.img.width, h = h < f.z.img.height ? h : f.z.img.height;
     }
     if (!any) return pipe_decline(d->base, "draw: no target");
+    f.passes = passes ? passes : 1;
     if (!fixed::clip_rect(st, w, h, f.clip)) f.clip.w = f.clip.h = 0; // an empty scissor
     return true;
 }
@@ -1346,8 +1361,12 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (gsh) {
         vs = es_program(d, vsh, *st.vs_ir, layout, gsh->ring, why);
         gp = gsh->variants[0];
-        out = vs ? copy_program(d, gsh, decls, grid, why) : nullptr;
+        bool layered = false; // without gl_Layer every primitive goes to the first layer
+        for (const S::Io& io : st.gs_ir->outputs) layered |= io.sem == S::Sem::kLayer;
+        if (!layered) f.passes = 1;
+        out = vs ? copy_program(d, gsh, decls, grid, f.passes > 1, why) : nullptr;
     } else {
+        f.passes = 1;
         vs = out = vs_program(d, vsh, *st.vs_ir, layout, decls, reads_prim_id(*st.fs_ir), grid, why);
     }
     Program* fs = out ? fs_program(d, fsh, *st.fs_ir, key, why) : nullptr;
@@ -1480,8 +1499,21 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         const P::Mem& m = st.so.buf[b].mem;
         if (!so_position(d, m.vram, m.vram + m.size, st.so.append, so_slot[b])) return false;
     }
-    for (uint32_t i = 0; i < P::kMaxTargets; ++i)
-        if (f.color[i].on && !ms_prepare(d, f.color[i].img)) return pipe_decline(*self, "draw: multisample state");
+    // the later layer passes: their targets and {pass, layers} rows
+    gpu::Vec<Frame> frames;
+    gpu::Vec<uint64_t> rows;
+    if (!frames.resize(f.passes) || !rows.resize(f.passes)) return pipe_decline(*self, "draw: memory");
+    frames[0] = f;
+    for (uint32_t p = 0; p < f.passes && f.passes > 1; ++p) {
+        if (p && !prepare_frame(d, st, frames[p], p)) return false;
+        volatile uint8_t* cpu;
+        if (!(rows[p] = vertices(d, 16, cpu))) return pipe_decline(*self, "draw: vertex room");
+        const uint32_t row[4] = {p, f.passes, 0, 0};
+        for (uint32_t k = 0; k < 4; ++k) reinterpret_cast<volatile uint32_t*>(cpu)[k] = abi::cpu_to_le32(row[k]);
+    }
+    for (const Frame& fr : frames)
+        for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+            if (fr.color[i].on && !ms_prepare(d, fr.color[i].img)) return pipe_decline(*self, "draw: multisample state");
     hdp_flush(d);
     Commands c(*d);
     if (split.change) emit_sq_split(c, split);
@@ -1557,30 +1589,40 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (restart)
         c.set(kVgtMultiPrimIbResetIndx, st.ib.index_bytes == 1 ? 0xffffu : st.ib.restart_index);
     if (kill) c.set(kSxMisc, 1u); // MULTIPASS: kill all primitives
-    if (prims) emit_so_begin(c, st, so_slot);
-    c.packet(kPm4IndexType, 1);
-    c.emit(index_bytes == 4 ? 1u : 0u);
-    c.packet(kPm4NumInstances, 1);
-    c.emit(draw.instances);
-    if (draw.indexed || listed_) {
-        c.packet(kPm4DrawIndex, 4);
-        c.emit(static_cast<uint32_t>(ib));
-        c.emit(static_cast<uint32_t>(ib >> 32 & 0xff));
-        c.emit(count);
-        c.emit(0u); // DI_SRC_SEL_DMA
-    } else {
-        c.packet(kPm4DrawIndexAuto, 2);
-        c.emit(draw.count);
-        c.emit(2u); // DI_SRC_SEL_AUTO_INDEX
-    }
-    if (prims) emit_so_end(c, st, so_slot);
-    if (kill) c.set(kSxMisc, 0u);
-    for (uint32_t i = 0; i < P::kMaxTargets; ++i)
-        if (f.color[i].on) {
-            const Image& m = f.color[i].img;
-            c.sync(kCoherCbAction | (kCoherCb0DestBase << i), m.off, m.bytes());
+    // multisampled layered targets a layer per pass; only the first streams out and counts primitives
+    for (uint32_t p = 0; p < f.passes; ++p) {
+        const Frame& fr = frames[p];
+        if (p) {
+            for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+                if (fr.color[i].on) emit_target_prog(c, fr.color[i].img, i);
+            emit_depth_prog(c, fr);
         }
-    if (f.has_z) c.sync(kCoherDbAction | kCoherDbDestBase, f.z.img.off, f.z.img.bytes());
+        if (f.passes > 1) emit_vtx_resource(c, kVsLayerPass, rows[p], 16, 0);
+        if (prims && !p) emit_so_begin(c, st, so_slot);
+        c.packet(kPm4IndexType, 1);
+        c.emit(index_bytes == 4 ? 1u : 0u);
+        c.packet(kPm4NumInstances, 1);
+        c.emit(draw.instances);
+        if (draw.indexed || listed_) {
+            c.packet(kPm4DrawIndex, 4);
+            c.emit(static_cast<uint32_t>(ib));
+            c.emit(static_cast<uint32_t>(ib >> 32 & 0xff));
+            c.emit(count);
+            c.emit(0u); // DI_SRC_SEL_DMA
+        } else {
+            c.packet(kPm4DrawIndexAuto, 2);
+            c.emit(draw.count);
+            c.emit(2u); // DI_SRC_SEL_AUTO_INDEX
+        }
+        if (prims && !p) emit_so_end(c, st, so_slot);
+        for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+            if (fr.color[i].on) {
+                const Image& m = fr.color[i].img;
+                c.sync(kCoherCbAction | (kCoherCb0DestBase << i), m.off, m.bytes());
+            }
+        if (fr.has_z) c.sync(kCoherDbAction | kCoherDbDestBase, fr.z.img.off, fr.z.img.bytes());
+    }
+    if (kill) c.set(kSxMisc, 0u);
     emit_msaa(c, 1, false, ~0u, false);
     restore_engine(c);
     if (!c.post()) return pipe_decline(*self, "draw: ring");
@@ -1594,6 +1636,26 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
 bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
     R600Dev* d = dev_of(self);
     if (!d->ready) return false;
+    // multisampled layered targets: each layer as a single-layer target, as gpu-srv clears layers
+    uint32_t layers = 1;
+    bool ms_layered = st.zs.valid() && st.zs.samples > 1 && st.zs.layers > 1;
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i)
+        ms_layered |= st.color[i].valid() && st.color[i].samples > 1 && st.color[i].layers > 1;
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets && ms_layered; ++i)
+        if (st.color[i].valid() && st.color[i].layers > layers) layers = st.color[i].layers;
+    if (ms_layered && st.zs.valid() && st.zs.layers > layers) layers = st.zs.layers;
+    for (uint32_t l = 0; l < layers && ms_layered; ++l) {
+        P::State one = st;
+        auto at = [l](P::Surface& s) {
+            if (!s.valid() || s.layers <= 1) return;
+            if (l >= s.layers) s = P::Surface{};
+            else s.layer += l, s.layers = 1;
+        };
+        for (uint32_t i = 0; i < one.ncolor && i < P::kMaxTargets; ++i) at(one.color[i]);
+        at(one.zs);
+        if (!prog_clear(self, one, clr)) return false;
+    }
+    if (ms_layered) return true;
     const bool all = clr.mask & abi::kPipeClearNoMasks;
     Image color[P::kMaxTargets];
     uint32_t targets = 0, w = kMaxDim, h = kMaxDim, samples = 1;
