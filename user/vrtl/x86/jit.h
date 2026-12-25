@@ -96,6 +96,7 @@ struct CodeArena {
 };
 
 class Jit;
+struct CompileCache;
 // Sets the region's code; false if it cannot be compiled.
 bool compile(Region& r, uint32_t opt_level = 2, CodeArena* arena = nullptr, Jit* jit = nullptr);
 
@@ -104,7 +105,10 @@ public:
     static constexpr int32_t kBudget = 1024, kSoftBudget = 65536;
     static constexpr uint32_t kCodeGranuleShift = 4; // 16-byte granularity in code_map
 
-    explicit Jit(Interpreter& interpreter) : _i(interpreter) {}
+    explicit Jit(Interpreter& interpreter);
+    ~Jit();
+    CompileCache* compile_cache() { return _compile_cache.get(); }
+    void set_compile_cache(std::unique_ptr<CompileCache> c);
 
     int32_t budget() const;
     const uint8_t* code_map(uint64_t ram_size);
@@ -246,6 +250,7 @@ private:
     std::deque<void (*)(JitState*)> _link_pool{};
     std::unordered_map<uint32_t, std::vector<void (**)(JitState*)>> _links_by_rip{};
     CodeArena _cold_arena{}, _hot_arena{};
+    std::unique_ptr<CompileCache> _compile_cache;
 };
 
 } // namespace vrtl

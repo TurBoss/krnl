@@ -964,12 +964,71 @@ uint8_t* CodeArena::alloc(size_t bytes, size_t align) {
     return static_cast<uint8_t*>(p);
 }
 
-static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSym>& symbols, const char* entry, void (*&out)(JitState*)) {
-    if (arena.unavailable || o.data.n || o.bss || o.imports.n || o.dataRelocs.n) return false;
-    const u32 plt_ent = pltStubSize(t), got_ent = t.wordBits() / 8u;
+static void reset_obj(Obj& o) {
+    o.text.clear();
+    o.literalWords.clear();
+    o.relocs.clear();
+    o.farWait.clear();
+    o.farSeen = 0;
+    o.dataRelocs.clear();
+    o.funcs.clear();
+    o.imports.clear();
+    o.iatSlot.clear();
+    o.importArgs.clear();
+    o.startOff = o.startSize = 0;
+    o.textAlign = 64;
+    o.startCfi.clear();
+    o.rodata.clear();
+    o.data.clear();
+    o.relro.clear();
+    o.tdata.clear();
+    o.bss = o.tbss = 0;
+    o.tlsAlign = 1;
+    o.initArray = o.finiArray = o.dllMain = -1;
+    o.dataSec.clear();
+    o.dataOff.clear();
+    o.dataSize.clear();
+    o.dataExport.clear();
+    o.dataHidden.clear();
+    o.dataTls.clear();
+    o.dataName.clear();
+    o.dataSection.clear();
+    o.lines.clear();
+    o.fdesc.clear();
+    o.importWords = false;
+    o.got = -1;
+    o.usedAlign = 4;
+    o.padByte = 0;
+    o.shrinks = o.nearGp = false;
+    o.nearOff = o.gpVA = o.tdataVA = o.tlsMemsz = 0;
+    o.ehSyms = -1;
+    o.emitEhFrame = false;
+    o.ir = nullptr;
+}
+
+struct CompileCache {
+    std::unique_ptr<Target> target;
+    CallSig chain_sig;
+    bool has_sig = false;
+    Obj object;
+    ::Vec<JitSym> symbols;
     ::Vec<u32> ext_fns;
     ::Vec<void*> ext_addrs;
     ::Vec<i32> fn_slot;
+    ::Vec<u8> stub;
+};
+
+Jit::Jit(Interpreter& interpreter) : _i(interpreter) {}
+Jit::~Jit() = default;
+void Jit::set_compile_cache(std::unique_ptr<CompileCache> c) { _compile_cache = std::move(c); }
+
+static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSym>& symbols, const char* entry, void (*&out)(JitState*), CompileCache& cc) {
+    if (arena.unavailable || o.data.n || o.bss || o.imports.n || o.dataRelocs.n) return false;
+    const u32 plt_ent = pltStubSize(t), got_ent = t.wordBits() / 8u;
+    ::Vec<u32>& ext_fns = cc.ext_fns;
+    ::Vec<void*>& ext_addrs = cc.ext_addrs;
+    ::Vec<i32>& fn_slot = cc.fn_slot;
+    ext_fns.n = 0, ext_addrs.n = 0;
     fn_slot.assign(o.funcs.n, -1);
     for (const Reloc& rel : o.relocs) {
         if (rel.skind == RS_DATA && o.dataSec[rel.sym] == Global::NONE) return false;
@@ -1003,7 +1062,7 @@ static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSy
     L.dataVA = L.bssVA = L.loadVA = L.roVA;
     link(o, t, L);
     if (ext_fns.n) {
-        ::Vec<u8> stub;
+        ::Vec<u8>& stub = cc.stub;
         for (u32 k = 0; k < ext_fns.n; ++k) {
             stub.n = 0;
             if (!emitPltStub(stub, t, L.textVA + plt_base + static_cast<u64>(k) * plt_ent, L.textVA + got_off + static_cast<u64>(k) * got_ent)) return false;
@@ -1027,14 +1086,25 @@ static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSy
 }
 
 bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
-    const char* const host = hostTarget();
-    const std::unique_ptr<Target> owned(host ? targetByName(host) : nullptr); // one for each compilation, as they keep state
-    Target* const t = owned.get();
+    CompileCache local_cache;
+    CompileCache* cc = jit ? jit->compile_cache() : &local_cache;
+    if (jit && !cc) {
+        auto created = std::make_unique<CompileCache>();
+        cc = created.get();
+        jit->set_compile_cache(std::move(created));
+    }
+    if (!cc->target) {
+        const char* const host = hostTarget();
+        cc->target.reset(host ? targetByName(host) : nullptr);
+    }
+    Target* const t = cc->target.get();
     if (!t) return false;
+    t->resetPool();
     IRModule m;
     m.wordBits = t->wordBits();
     m.cc = t->cc;
-    ::Vec<JitSym> symbols;
+    ::Vec<JitSym>& symbols = cc->symbols;
+    symbols.n = 0;
     struct HelperCtx {
         IRModule* m;
         ::Vec<JitSym>* symbols;
@@ -1061,16 +1131,20 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
         c.symbols->push(JitSym{s.name, s.addr});
         return function(*c.m, s.name, s.ret, s.params)->index;
     };
-    Vec<AbiArg> cparams;
-    cparams.resize(1);
-    cparams[0].ty = IT_W, cparams[0].size = m.wordBits / 8u;
-    AbiArg cret{};
-    cret.ty = IT_VOID, cret.size = 0;
-    AbiSig asig;
-    abiSignature(m, cparams, cret, asig);
+    if (!cc->has_sig) {
+        Vec<AbiArg> cparams;
+        cparams.resize(1);
+        cparams[0].ty = IT_W, cparams[0].size = m.wordBits / 8u;
+        AbiArg cret{};
+        cret.ty = IT_VOID, cret.size = 0;
+        AbiSig asig;
+        abiSignature(m, cparams, cret, asig);
+        cc->chain_sig.locs = std::move(asig.locs), cc->chain_sig.rets = std::move(asig.rets), cc->chain_sig.locFirst = std::move(asig.locFirst);
+        cc->chain_sig.argStack = asig.argStack, cc->chain_sig.pop = asig.pop;
+        cc->has_sig = true;
+    }
     CallSig csig;
-    csig.locs = std::move(asig.locs), csig.rets = std::move(asig.rets), csig.locFirst = std::move(asig.locFirst);
-    csig.argStack = asig.argStack, csig.pop = asig.pop;
+    copyCallSig(csig, cc->chain_sig);
     const uint32_t chain_sig = m.sigs.n;
     m.sigs.push(std::move(csig));
     const Lowering::Calls calls{resolve, &hctx, chain_sig};
@@ -1084,7 +1158,8 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
     options.noLoopVec = options.noSlp = options.noInline = true;
     options.unroll = 0;
     options.exceptions = options.mathErrno = false;
-    Obj object;
+    Obj& object = cc->object;
+    reset_obj(object);
     StrBuf error;
     if (arena && !arena->unavailable) {
         resetDiagErrors();
@@ -1094,7 +1169,7 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
         clearFatalTrap();
         if (!compiled) return false;
         void (*fn)(JitState*) = nullptr;
-        if (load_in_arena(*arena, object, *t, symbols, kEntry, fn)) {
+        if (load_in_arena(*arena, object, *t, symbols, kEntry, fn, *cc)) {
             r.code = fn;
             r.image.reset();
             return true;
