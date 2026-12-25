@@ -23,6 +23,7 @@ Flow flow(const Insn& in) {
     case 0xFF: return which == 2 || which == 4 ? Flow::kLeave : which == 3 || which == 5 ? Flow::kStop : Flow::kPlain;
     case 0x07: case 0x17: case 0x1F: case 0x8E: case 0x9A: case 0x9B: case 0xC4: case 0xC5: case 0xCA: case 0xCB:
     case 0xCC: case 0xCD: case 0xCF: case 0xEA: case kOp0F | 0xA1: case kOp0F | 0xA9:
+    case kOp0F | 0xB2: case kOp0F | 0xB4: case kOp0F | 0xB5:
     case 0x9D: case 0xFA: case 0xFB: return Flow::kStop; // may change segments or end the interpreter's run
     default: return Flow::kPlain;
     }
@@ -42,19 +43,59 @@ Jit::Key Jit::key(uint32_t va) const { return {va, static_cast<uint32_t>(_i._g.c
 
 int32_t Jit::budget() const { return _i._machine.vm().software() ? kSoftBudget : kBudget; }
 
-const uint8_t* Jit::code_map() {
-    constexpr size_t kSlots = Vga::kWindow >> kCodeGranuleShift;
-    if (_code_map.empty()) _code_map.assign(kSlots, 0);
+const uint8_t* Jit::code_map(uint64_t ram_size) {
+    const size_t slots = static_cast<size_t>((ram_size + (1u << kCodeGranuleShift) - 1u) >> kCodeGranuleShift);
+    if (_code_map.size() < slots) _code_map.resize(slots, 0);
     return _code_map.data();
+}
+
+const uint8_t* Jit::page_map(uint64_t ram_size) {
+    const size_t pages = static_cast<size_t>((ram_size + kPage - 1u) / kPage);
+    if (_code_pages.size() < pages) _code_pages.resize(pages, 0);
+    return _code_pages.data();
+}
+
+void Jit::clear_dispatch() {
+    for (JitState::Dispatch& d : _dispatch) d = JitState::Dispatch{};
+    _dispatch_ctxs.clear();
+    _next_dispatch_id = 1;
+}
+
+uintptr_t Jit::dispatch_tag_for(uint32_t base, uint32_t limit, const JitShape& shape) {
+    if constexpr (sizeof(uintptr_t) < 8) {
+        if (_dispatch_ctxs.empty() || _dispatch_ctxs[0].base != base || _dispatch_ctxs[0].limit != limit || !(_dispatch_ctxs[0].shape == shape)) {
+            clear_dispatch();
+            _dispatch_ctxs.push_back({base, limit, 0, shape});
+        }
+        return 0;
+    } else {
+        for (const DispatchCtx& c : _dispatch_ctxs)
+            if (c.base == base && c.limit == limit && c.shape == shape) return static_cast<uintptr_t>(c.id) << 32;
+        if (_next_dispatch_id == 0xFFFFFFFEu) clear_dispatch();
+        const uint32_t id = _next_dispatch_id++;
+        _dispatch_ctxs.push_back({base, limit, id, shape});
+        return static_cast<uintptr_t>(id) << 32;
+    }
+}
+
+void Jit::register_dispatch(const Region& r, uint32_t cs_limit) {
+    const uintptr_t tag = dispatch_tag_for(r.base, cs_limit, r.shape);
+    _i._state.dispatch_tag = tag;
+    JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
+    d.tag = tag | r.rip;
+    d.code = r.code;
 }
 
 void Jit::clear() {
     ++_code_gen;
     for (CacheEntry& e : _cache) e = CacheEntry{};
+    clear_dispatch();
     for (Interpreter::Cached& c : _i._insns) c.region = nullptr;
     _regions.clear();
     _patched.clear();
-    _code_pages.clear();
+    _page_bits.clear();
+    _page_regions.clear();
+    if (!_code_pages.empty()) memset(_code_pages.data(), 0, _code_pages.size());
     if (!_code_map.empty()) memset(_code_map.data(), 0, _code_map.size());
     _i._state.flush();
 }
@@ -78,30 +119,34 @@ Region* Jit::translate(uint32_t va) {
             return &r;
         }
         if (r.wait) return --r.wait, nullptr;
-        if (!explore(r)) {
+        if (!explore(r, kTier1Insns)) {
             if (_i._insns[k.va % Interpreter::kInsns].region == &r) _i._insns[k.va % Interpreter::kInsns].region = nullptr;
             _regions.erase(it);
             return nullptr;
         }
         keep_code(r);
-        const bool ok = compile(r);
+        const uint32_t level = _i._machine.vm().software() ? 1u : 2u;
+        const bool ok = compile(r, level);
         ++(ok ? _counts.translated : _counts.failed);
         if (!ok) {
             if (_i._insns[k.va % Interpreter::kInsns].region == &r) _i._insns[k.va % Interpreter::kInsns].region = nullptr;
             _regions.erase(it);
             return nullptr;
         }
+        r.tier = static_cast<uint8_t>(level), r.entries = 0;
         _cache[cache_index(k)] = {k, &r, _code_gen};
         return &r;
     }
     if (_regions.size() >= kMaxRegions) clear();
     auto r = std::make_unique<Region>();
     r->rip = static_cast<uint32_t>(_i._g.rip), r->base = k.base, r->shape = k.shape;
-    if (!explore(*r)) return nullptr;
+    const uint32_t level = _i._machine.vm().software() ? 1u : 2u;
+    if (!explore(*r, level == 1u ? kTier1Insns : kRegionInsns)) return nullptr;
     keep_code(*r);
-    const bool ok = compile(*r);
+    const bool ok = compile(*r, level);
     ++(ok ? _counts.translated : _counts.failed);
     if (!ok) return nullptr;
+    r->tier = static_cast<uint8_t>(level), r->entries = 0;
     Region* const ptr = r.get();
     _regions.emplace(k, std::move(r));
     _cache[cache_index(k)] = {k, ptr, _code_gen};
@@ -109,12 +154,12 @@ Region* Jit::translate(uint32_t va) {
 }
 
 // Follows the direct branches, the nearest code first.
-bool Jit::explore(Region& r) {
+bool Jit::explore(Region& r, uint32_t max_insns) {
     r.insns.clear();
     std::unordered_map<uint32_t, uint32_t> at{};
     std::vector<uint32_t> starts{r.rip};
     for (size_t i = 0; i < starts.size(); ++i) {
-        for (uint32_t rip = starts[i]; r.insns.size() < kRegionInsns && !at.count(rip);) {
+        for (uint32_t rip = starts[i]; r.insns.size() < max_insns && !at.count(rip);) {
             JitInsn n{rip, _patched.count(r.base + rip) != 0};
             uint8_t joined[kMaxInsn];
             const uint8_t* code = nullptr;
@@ -182,7 +227,7 @@ void Jit::keep_code(Region& r) {
             const uint32_t n = std::min(bytes, kPage - va % kPage);
             Region::Chunk* const c = r.chunks.empty() ? nullptr : &r.chunks.back();
             if (c && c->va + c->bytes == va && va % kPage) c->bytes += n;
-            else r.chunks.push_back({va, static_cast<uint32_t>(r.bytes.size()), n, nullptr});
+            else r.chunks.push_back({va, static_cast<uint32_t>(r.bytes.size()), n, 0, nullptr});
             for (uint32_t i = 0; i < n; ++i) r.bytes.push_back(0);
             va += n, bytes -= n;
         }
@@ -208,14 +253,84 @@ void Jit::mark_code_page(uint64_t gpa) {
     _i._state.flush();
 }
 
-void Jit::mark_code_range(uint64_t gpa, uint32_t bytes) {
-    mark_code_page(gpa);
-    if (!bytes || gpa >= Vga::kWindow) return;
-    (void)code_map();
-    // Any <=4-byte store starting at va overlaps [gpa, gpa+bytes) only if va in [gpa-3, gpa+bytes-1].
-    const uint64_t first = (gpa >= 3u ? gpa - 3u : 0u) >> kCodeGranuleShift;
-    const uint64_t last = std::min<uint64_t>(gpa + bytes - 1u, Vga::kWindow - 1u) >> kCodeGranuleShift;
-    for (uint64_t s = first; s <= last; ++s) _code_map[static_cast<size_t>(s)] = 1;
+bool Jit::has_code_bytes(uint64_t gpa, uint32_t bytes) const {
+    if (!bytes) return false;
+    for (uint32_t done = 0; done < bytes;) {
+        const uint64_t cur = gpa + done;
+        const uint32_t pg = static_cast<uint32_t>(cur >> JitState::kPageShift);
+        const uint32_t off = static_cast<uint32_t>(cur & (kPage - 1u));
+        const uint32_t chunk = std::min<uint32_t>(bytes - done, kPage - off);
+        if (const auto it = _page_bits.find(pg); it != _page_bits.end()) {
+            const auto& bits = it->second;
+            for (uint32_t i = 0; i < chunk; ++i) {
+                const uint32_t b = off + i;
+                if (bits[b >> 3] & (1u << (b & 7u))) return true;
+            }
+        }
+        done += chunk;
+    }
+    return false;
+}
+
+void Jit::invalidate_page(uint64_t gpa) {
+    ++_counts.invalidations;
+    const uint32_t pg = static_cast<uint32_t>(gpa >> JitState::kPageShift);
+    const auto it = _page_regions.find(pg);
+    if (it == _page_regions.end()) return;
+    for (Region* const r : it->second) {
+        r->verified_gen = 0;
+        const Key k{r->base + r->rip, r->base, r->shape};
+        CacheEntry& e = _cache[cache_index(k)];
+        if (e.region == r) e.gen = 0, e.region = nullptr;
+        JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
+        if (d.code == r->code) d = JitState::Dispatch{};
+    }
+}
+
+void Jit::mark_code_range(Region& r, uint64_t gpa, uint32_t bytes) {
+    if (!bytes) return;
+    mark_code_page(gpa >= 3u ? gpa - 3u : 0u);
+    mark_code_page(gpa + bytes - 1u);
+    if (!_code_map.empty()) {
+        const uint64_t first = (gpa >= 3u ? gpa - 3u : 0u) >> kCodeGranuleShift;
+        const uint64_t last = (gpa + bytes - 1u) >> kCodeGranuleShift;
+        if (first < _code_map.size()) {
+            const uint64_t end = std::min<uint64_t>(last, _code_map.size() - 1u);
+            for (uint64_t s = first; s <= end; ++s) _code_map[static_cast<size_t>(s)] = 1;
+        }
+    }
+    for (uint32_t done = 0; done < bytes;) {
+        const uint64_t cur = gpa + done;
+        const uint32_t pg = static_cast<uint32_t>(cur >> JitState::kPageShift);
+        const uint32_t off = static_cast<uint32_t>(cur & (kPage - 1u));
+        const uint32_t chunk = std::min<uint32_t>(bytes - done, kPage - off);
+        auto& bits = _page_bits[pg];
+        for (uint32_t i = 0; i < chunk; ++i) {
+            const uint32_t b = off + i;
+            bits[b >> 3] = static_cast<uint8_t>(bits[b >> 3] | (1u << (b & 7u)));
+        }
+        auto& list = _page_regions[pg];
+        if (std::find(list.begin(), list.end(), &r) == list.end()) list.push_back(&r);
+        done += chunk;
+    }
+}
+
+void Jit::rebuild_page_bits(uint32_t pg) {
+    const auto it = _page_regions.find(pg);
+    if (it == _page_regions.end()) return;
+    auto& bits = _page_bits[pg];
+    bits.fill(0);
+    auto set_bits = [&](uint64_t gpa, uint32_t bytes) {
+        if ((gpa >> JitState::kPageShift) != pg) return;
+        const uint32_t off = static_cast<uint32_t>(gpa & (kPage - 1u));
+        const uint32_t end = std::min<uint32_t>(kPage, off + bytes);
+        for (uint32_t b = off; b < end; ++b) bits[b >> 3] = static_cast<uint8_t>(bits[b >> 3] | (1u << (b & 7u)));
+    };
+    for (const Region* const r : it->second) {
+        if (!r->code || !r->verified_gen) continue;
+        for (const Region::Chunk& c : r->chunks)
+            if (c.host) set_bits(c.gpa, c.bytes);
+    }
 }
 
 // Finds what the program patches, and gives up the translation.
@@ -227,8 +342,19 @@ void Jit::changed(Region& r) {
         const size_t bytes = _i.code(r.base + n.rip, code, joined);
         if (bytes && decode(code, bytes, r.shape.mode, now) && now.same_form(n.in) && (now.imm != n.in.imm || now.disp != n.in.disp)) patched(r.base + n.rip);
     }
+    const Key k{r.base + r.rip, r.base, r.shape};
+    CacheEntry& e = _cache[cache_index(k)];
+    if (e.region == &r) e.gen = 0, e.region = nullptr;
+    JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
+    if (d.code == r.code) d = JitState::Dispatch{};
+    std::vector<uint32_t> pages;
+    for (const Region::Chunk& c : r.chunks)
+        if (c.host) {
+            const uint32_t pg = static_cast<uint32_t>(c.gpa >> JitState::kPageShift);
+            if (std::find(pages.begin(), pages.end(), pg) == pages.end()) pages.push_back(pg);
+        }
     r.drop();
-    invalidate_code();
+    for (const uint32_t pg : pages) rebuild_page_bits(pg);
     constexpr uint32_t kMost = 16;
     r.changed = std::min(r.changed + 1u, kMost);
     r.wait = (1u << r.changed) - 1u;
@@ -236,19 +362,35 @@ void Jit::changed(Region& r) {
 
 bool Jit::enter(Region& r) {
     if (!r.code || r.last > _i._g.cs.limit) return false;
+    if (r.tier == 1 && ++r.entries >= kTier2Hot) {
+        r.tier = 2;
+        if (explore(r, kRegionInsns)) {
+            keep_code(r);
+            if (compile(r, 2)) {
+                ++_counts.translated;
+                r.verified_gen = 0;
+                if (r.last > _i._g.cs.limit) return false;
+            } else {
+                r.drop();
+                return false;
+            }
+        }
+    }
     if (r.verified_gen != _code_gen) {
         for (Region::Chunk& c : r.chunks) {
             const Interpreter::Page* const p = _i.page(c.va, false);
             if (!p || !p->host) return _i._ok = true, false;
             c.host = p->host + c.va % kPage;
+            c.gpa = p->gpa + c.va % kPage;
             if (memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
-            mark_code_range(p->gpa + c.va % kPage, c.bytes);
+            mark_code_range(r, c.gpa, c.bytes);
         }
         for (Region::Field& f : r.fields) {
+            if (direct_field(r.shape, f.va)) continue; // loaded directly from guest RAM in JIT
             const Interpreter::Page* const p = _i.page(f.va, false);
             if (!p || !p->host) return _i._ok = true, false;
             f.host = p->host + f.va % kPage;
-            mark_code_range(p->gpa + f.va % kPage, f.bytes);
+            mark_code_range(r, p->gpa + f.va % kPage, f.bytes);
             uint64_t v = 0;
             memcpy(&v, f.host, f.bytes);
             *f.value = extend(v, f.bytes);
@@ -258,12 +400,15 @@ bool Jit::enter(Region& r) {
     _i._state.region = &r;
     _i._state.budget = budget();
     _i._state.retry = 0;
+    const Key k = {r.base + r.rip, r.base, r.shape};
+    _cache[cache_index(k)] = {k, &r, _code_gen};
+    register_dispatch(r, _i._g.cs.limit);
     ++_counts.entered;
     return true;
 }
 
 bool Jit::overlaps(const Region& r, const uint8_t* host, uint32_t bytes) {
-    auto in = [&](const auto& c) { return host < c.host + c.bytes && c.host < host + bytes; };
+    auto in = [&](const auto& c) { return c.host && host < c.host + c.bytes && c.host < host + bytes; };
     return std::any_of(r.chunks.begin(), r.chunks.end(), in) || std::any_of(r.fields.begin(), r.fields.end(), in);
 }
 

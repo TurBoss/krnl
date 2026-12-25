@@ -8,11 +8,19 @@
 
 namespace vrtl {
 
-static constexpr uint8_t kAx = 0, kDx = 2, kSp = 4, kBp = 5;
+static constexpr uint8_t kAx = 0, kCx = 1, kDx = 2, kSp = 4, kBp = 5;
 
 // Zero extended from the operand's size
 Value Lowering::immediate(const JitInsn& n, uint32_t bytes) {
-    if (n.patched && n.in.imm_bytes) return _b.zext(_b.load(4, _b.word(reinterpret_cast<intptr_t>(&n.in.imm))), bytes);
+    if (n.patched && n.in.imm_bytes) {
+        const uint32_t va = _region.base + n.rip + n.in.len - n.in.imm_bytes;
+        if (Jit::direct_field(_shape, va)) {
+            Value v = _b.load(n.in.imm_bytes, _b.op(::Op::Add, _direct_ram, _b.c(va)));
+            if (n.in.imm_bytes < bytes) v = _b.sext(v, n.in.imm_bytes);
+            return _b.zext(v, bytes);
+        }
+        return _b.zext(_b.load(4, _b.word(reinterpret_cast<intptr_t>(&n.in.imm))), bytes);
+    }
     return _b.c(static_cast<uint32_t>(n.in.imm) & (bytes == 4 ? ~0u : (1u << bytes * 8u) - 1u));
 }
 
@@ -33,23 +41,23 @@ Value Lowering::arithmetic(uint32_t which, Value a, Value b, uint32_t bytes, Fla
 }
 
 // INC and DEC, which keep the carry
-Value Lowering::count(Value a, uint32_t bytes, bool down, Flags& flags) {
-    const Value c = carry(), r = _b.zext(_b.op(down ? ::Op::Sub : ::Op::Add, a, _b.c(1)), bytes);
+Value Lowering::count(Value a, uint32_t bytes, bool down, Flags& flags, bool live_cf) {
+    const Value c = live_cf ? carry() : _b.c(0), r = _b.zext(_b.op(down ? ::Op::Sub : ::Op::Add, a, _b.c(1)), bytes);
     flags = {down ? FlagOp::kDec : FlagOp::kInc, static_cast<uint8_t>(bytes), a, c, nullptr, r};
     return r;
 }
 
 // SHL, SHR and SAR by less than the operand's width
-void Lowering::shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n) {
+void Lowering::shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n, uint8_t live_flags) {
     const Value a = get(p, bytes), by = _b.c(n);
     const bool left = which == 4 || which == 6;
     const Value r = left ? _b.zext(_b.op(::Op::Shl, a, by), bytes) : which == 5 ? _b.op(::Op::ShrL, a, by) : _b.zext(_b.op(::Op::ShrA, _b.sext(a, bytes), by), bytes);
     put(p, bytes, r);
-    set_flags({left ? FlagOp::kShl : which == 5 ? FlagOp::kShr : FlagOp::kSar, static_cast<uint8_t>(bytes), a, by, nullptr, r});
+    if (live_flags) set_flags({left ? FlagOp::kShl : which == 5 ? FlagOp::kShr : FlagOp::kSar, static_cast<uint8_t>(bytes), a, by, nullptr, r});
 }
 
 // SHLD and SHRD of 32 bits by less
-void Lowering::shift_double(const Insn& in) {
+void Lowering::shift_double(const Insn& in, uint8_t live_flags) {
     constexpr uint32_t kBytes = 4;
     const uint32_t n = static_cast<uint32_t>(in.imm) & 31u, rest = 32u - n;
     const bool right = in.op & 8u;
@@ -58,7 +66,7 @@ void Lowering::shift_double(const Insn& in) {
     const Value kept = _b.op(right ? ::Op::ShrL : ::Op::Shl, a, _b.c(n)), moved = _b.op(right ? ::Op::Shl : ::Op::ShrL, b, _b.c(rest));
     const Value r = _b.zext(_b.op(::Op::Or, kept, moved), kBytes);
     put(p, kBytes, r);
-    set_flags({right ? FlagOp::kShrd : FlagOp::kShld, kBytes, a, b, _b.c(n), r});
+    if (live_flags) set_flags({right ? FlagOp::kShrd : FlagOp::kShld, kBytes, a, b, _b.c(n), r});
 }
 
 // Two words of 32 bits
@@ -72,27 +80,28 @@ void Lowering::multiply(Value a, Value b, bool sign, Value& low, Value& high) {
 }
 
 // IMUL with the result in a register
-void Lowering::multiply_low(const Insn& in, Value a, Value b) {
+void Lowering::multiply_low(const Insn& in, Value a, Value b, uint8_t live_flags) {
     const uint32_t bytes = in.size;
     Value low = nullptr, more = nullptr;
     if (bytes == 4) {
         Value high = nullptr;
         multiply(a, b, true, low, high);
-        more = is(::Op::Ne, high, _b.zext(_b.op(::Op::ShrA, _b.sext(low, 4), _b.c(31)), 4));
+        if (live_flags) more = is(::Op::Ne, high, _b.zext(_b.op(::Op::ShrA, _b.sext(low, 4), _b.c(31)), 4));
     } else {
         const Value r = _b.op(::Op::Mul, _b.sext(a, bytes), _b.sext(b, bytes));
         low = _b.zext(r, bytes);
-        more = is(::Op::Ne, r, _b.sext(r, bytes));
+        if (live_flags) more = is(::Op::Ne, r, _b.sext(r, bytes));
     }
     set_reg(in.reg, bytes, low);
-    set_flags({FlagOp::kProduct, static_cast<uint8_t>(bytes), more, nullptr, nullptr, nullptr});
+    if (live_flags) set_flags({FlagOp::kProduct, static_cast<uint8_t>(bytes), more, nullptr, nullptr, nullptr});
 }
 
-bool Lowering::plain(const JitInsn& n, bool flags_dead) {
+bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     const Insn& in = n.in;
     const uint32_t op = in.op, bytes = in.size, which = in.reg & 7u;
+    const bool flags_dead = live_flags == 0;
     Flags flags{};
-    if (op < 0x40) {
+    if (op < 0x40 && (op & 7u) < 6) {
         const uint32_t kind = op >> 3;
         const bool to_reg = op & 2u, keeps = kind == 7;
         if (op & 4u) {
@@ -103,14 +112,14 @@ bool Lowering::plain(const JitInsn& n, bool flags_dead) {
             const Value m = get(p, bytes), v = reg(in.reg, bytes), r = to_reg ? arithmetic(kind, v, m, bytes, flags) : arithmetic(kind, m, v, bytes, flags);
             if (!keeps) to_reg ? set_reg(in.reg, bytes, r) : put(p, bytes, r);
         }
-        set_flags(flags);
+        if (live_flags) set_flags(flags);
         return true;
     }
     switch (op) {
     case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
     case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:
-        set_reg(in.rm, bytes, count(reg(in.rm, bytes), bytes, op & 8u, flags));
-        set_flags(flags);
+        set_reg(in.rm, bytes, count(reg(in.rm, bytes), bytes, op & 8u, flags, (live_flags & kCf) != 0));
+        if (live_flags) set_flags(flags);
         return true;
     case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: push(bytes, reg(in.rm, bytes)); return true;
     case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F: {
@@ -119,18 +128,31 @@ bool Lowering::plain(const JitInsn& n, bool flags_dead) {
         set_reg(in.rm, bytes, v);
         return true;
     }
+    case 0x60: { // PUSHA / PUSHAD
+        const Value orig_sp = reg(kSp, bytes);
+        for (uint32_t i = 0; i < 8; ++i) push(bytes, i == kSp ? orig_sp : reg(i, bytes));
+        return true;
+    }
+    case 0x61: { // POPA / POPAD
+        for (uint32_t i = 8; i-- > 0;) {
+            const Value sp = stack(0), v = load(kSs, sp, bytes);
+            set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)));
+            if (i != kSp) set_reg(i, bytes, v);
+        }
+        return true;
+    }
     case 0x68: case 0x6A: push(bytes, immediate(n, bytes)); return true;
-    case 0x69: case 0x6B: multiply_low(in, get(place(in), bytes), immediate(n, bytes)); return true;
+    case 0x69: case 0x6B: multiply_low(in, get(place(in), bytes), immediate(n, bytes), live_flags); return true;
     case 0x80: case 0x81: case 0x83: {
         const Place p = place(in);
         const Value r = arithmetic(which, get(p, bytes), immediate(n, bytes), bytes, flags);
         if (which != 7) put(p, bytes, r);
-        set_flags(flags);
+        if (live_flags) set_flags(flags);
         return true;
     }
     case 0x84: case 0x85:
         arithmetic(4, get(place(in), bytes), reg(in.reg, bytes), bytes, flags);
-        set_flags(flags);
+        if (live_flags) set_flags(flags);
         return true;
     case 0x86: case 0x87: {
         const Place p = place(in);
@@ -161,7 +183,7 @@ bool Lowering::plain(const JitInsn& n, bool flags_dead) {
     }
     case 0xA8: case 0xA9:
         arithmetic(4, reg(kAx, bytes), immediate(n, bytes), bytes, flags);
-        set_flags(flags);
+        if (live_flags) set_flags(flags);
         return true;
     case 0xB0: case 0xB1: case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7:
     case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF: set_reg(in.rm, bytes, immediate(n, bytes)); return true;
@@ -180,7 +202,17 @@ bool Lowering::plain(const JitInsn& n, bool flags_dead) {
             return true;
         }
         if (which < 4 || by == 0 || by >= bytes * 8u) return false;
-        shift(which, place(in), bytes, by);
+        shift(which, place(in), bytes, by, live_flags);
+        return true;
+    }
+    case 0xD2: case 0xD3: {
+        if (!flags_dead || which < 4 || bytes != 4) return false;
+        const Place p = place(in);
+        const Value a = get(p, 4), by = _b.op(::Op::And, reg(kCx, 1), _b.c(31));
+        const bool left = which == 4 || which == 6;
+        const Value r = left ? _b.zext(_b.op(::Op::Shl, a, by), 4)
+                             : which == 5 ? _b.op(::Op::ShrL, a, by) : _b.zext(_b.op(::Op::ShrA, _b.sext(a, 4), by), 4);
+        put(p, 4, r);
         return true;
     }
     case 0xC6: case 0xC7:
@@ -196,7 +228,7 @@ bool Lowering::plain(const JitInsn& n, bool flags_dead) {
     case 0xF6: case 0xF7: {
         if (which < 2) {
             arithmetic(4, get(place(in), bytes), immediate(n, bytes), bytes, flags);
-            set_flags(flags);
+            if (live_flags) set_flags(flags);
             return true;
         }
         if (which < 4) {
@@ -207,22 +239,51 @@ bool Lowering::plain(const JitInsn& n, bool flags_dead) {
                 return true;
             }
             put(p, bytes, arithmetic(5, _b.c(0), v, bytes, flags));
-            set_flags(flags);
+            if (live_flags) set_flags(flags);
             return true;
         }
-        if (which > 5 || bytes != 4) return false;
-        Value low = nullptr, high = nullptr;
-        multiply(reg(kAx, 4), get(place(in), 4), which == 5, low, high);
-        const Value expected = which == 4 ? _b.c(0) : _b.zext(_b.op(::Op::ShrA, _b.sext(low, 4), _b.c(31)), 4);
-        set_reg(kAx, 4, low), set_reg(kDx, 4, high);
-        set_flags({FlagOp::kProduct, 4, is(::Op::Ne, high, expected), nullptr, nullptr, nullptr});
+        if (bytes != 4) return false;
+        if (which <= 5) {
+            Value low = nullptr, high = nullptr;
+            multiply(reg(kAx, 4), get(place(in), 4), which == 5, low, high);
+            set_reg(kAx, 4, low), set_reg(kDx, 4, high);
+            if (live_flags) {
+                const Value expected = which == 4 ? _b.c(0) : _b.zext(_b.op(::Op::ShrA, _b.sext(low, 4), _b.c(31)), 4);
+                set_flags({FlagOp::kProduct, 4, is(::Op::Ne, high, expected), nullptr, nullptr, nullptr});
+            }
+            return true;
+        }
+        if (!_b.wide) return false;
+        // 32-bit DIV/IDIV on 64-bit host: EDX:EAX / divisor -> EAX = q, EDX = r; retry on div-by-zero or overflow.
+        const Value div_raw = get(place(in), 4);
+        Block* const nz = _b.block();
+        _b.br(is(::Op::Eq, div_raw, _b.c(0)), retry(), nz, 1);
+        _b.bb = nz;
+        const Value num = _b.op(::Op::Or, reg(kAx, 4), _b.op(::Op::Shl, reg(kDx, 4), _b.c(32)));
+        const bool sign = which == 7;
+        const Value den = sign ? _b.sext(div_raw, 4) : div_raw;
+        if (sign) {
+            // Avoid host INT64_MIN / -1 trap (cannot fit in 32-bit quotient anyway).
+            Block* const safe = _b.block();
+            const Value min_neg = _b.op(::Op::And, is(::Op::Eq, num, _b.word(static_cast<intptr_t>(1ull << 63))), is(::Op::Eq, den, _b.word(-1)));
+            _b.br(min_neg, retry(), safe, 1);
+            _b.bb = safe;
+        }
+        const Value q = _b.op(sign ? ::Op::DivS : ::Op::DivU, num, den);
+        const Value fits = sign ? is(::Op::Eq, _b.sext(q, 4), q) : is(::Op::Eq, _b.zext(q, 4), q);
+        Block* const ok = _b.block();
+        _b.br(fits, ok, retry(), RirBuilder::kLikely);
+        _b.bb = ok;
+        const Value r = _b.op(::Op::Sub, num, _b.op(::Op::Mul, q, den));
+        set_reg(kAx, 4, _b.zext(q, 4));
+        set_reg(kDx, 4, _b.zext(r, 4));
         return true;
     }
     case 0xFE: case 0xFF: {
         const Place p = place(in);
         if (which < 2) {
-            put(p, bytes, count(get(p, bytes), bytes, which == 1, flags));
-            set_flags(flags);
+            put(p, bytes, count(get(p, bytes), bytes, which == 1, flags, (live_flags & kCf) != 0));
+            if (live_flags) set_flags(flags);
             return true;
         }
         if (which != 6 || op == 0xFE) return false;
@@ -233,7 +294,7 @@ bool Lowering::plain(const JitInsn& n, bool flags_dead) {
     }
 }
 
-bool Lowering::plain_0f(const JitInsn& n) {
+bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
     const Insn& in = n.in;
     const uint32_t op = in.op & 0xFFu, bytes = in.size;
     if ((op & 0xF0u) == 0x90) {
@@ -253,11 +314,40 @@ bool Lowering::plain_0f(const JitInsn& n) {
     switch (op) {
     case 0xA4: case 0xAC:
         if (n.patched || bytes != 4 || !(in.imm & 31)) return false;
-        shift_double(in);
+        shift_double(in, live_flags);
         return true;
+    case 0xA5: case 0xAD: {
+        if (live_flags || bytes != 4) return false;
+        const Place p = place(in);
+        const Value a = get(p, 4), b = reg(in.reg, 4), cnt = _b.op(::Op::And, reg(kCx, 1), _b.c(31));
+        const bool right = op & 8u;
+        const Value kept = _b.op(right ? ::Op::ShrL : ::Op::Shl, a, cnt);
+        const Value inv = _b.op(::Op::Sub, _b.c(32), cnt);
+        const Value moved = _b.select(is(::Op::Eq, cnt, _b.c(0)), _b.c(0), _b.op(right ? ::Op::Shl : ::Op::ShrL, b, inv));
+        put(p, 4, _b.zext(_b.op(::Op::Or, kept, moved), 4));
+        return true;
+    }
+    case 0xA3: case 0xAB: case 0xB3: case 0xBB: case 0xBA: {
+        // BT / BTS / BTR / BTC for register operands (or imm8 on memory) when flags are dead or only CF needed
+        if (in.mod != 3 || bytes != 4) return false;
+        const uint32_t kind = op == 0xBA ? (in.reg & 7u) : ((op - 0xA3u) >> 3) + 4u;
+        if (kind < 4 || kind > 7) return false;
+        if (live_flags & ~kCf) return false;
+        const Value a = reg(in.rm, 4);
+        const Value bit = op == 0xBA ? _b.c(static_cast<uint32_t>(in.imm) & 31u) : _b.op(::Op::And, reg(in.reg, 4), _b.c(31));
+        const Value mask = _b.op(::Op::Shl, _b.c(1), bit);
+        if (kind == 5) set_reg(in.rm, 4, _b.op(::Op::Or, a, mask));
+        else if (kind == 6) set_reg(in.rm, 4, _b.op(::Op::And, a, _b.zext(_b.op(::Op::Not, mask), 4)));
+        else if (kind == 7) set_reg(in.rm, 4, _b.op(::Op::Xor, a, mask));
+        if (live_flags) {
+            const Value cf = _b.op(::Op::And, _b.op(::Op::ShrL, a, bit), _b.c(1));
+            set_flags({FlagOp::kProduct, 4, cf, nullptr, nullptr, nullptr});
+        }
+        return true;
+    }
     case 0xAF: {
         const Value m = get(place(in), bytes);
-        multiply_low(in, reg(in.reg, bytes), m);
+        multiply_low(in, reg(in.reg, bytes), m, live_flags);
         return true;
     }
     case 0xB6: case 0xB7: case 0xBE: case 0xBF: {

@@ -17,6 +17,21 @@ Vga::View Vga::view() const {
     return _seq[kVgaSeqMemory] & kVgaSeqChain4 ? View::kChained : View::kPlanes;
 }
 
+void Vga::update_direct() {
+    const uint8_t map = _seq[kVgaSeqMap] & 15u;
+    if (view() == View::kPlanes && (_gc[kVgaGcMode] & 3u) == 0 && _gc[kVgaGcRotate] == 0 &&
+        _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0 && map && (map & (map - 1u)) == 0 &&
+        (_bank + 1u) * kPlane <= _cells.size()) {
+        _direct.base = reinterpret_cast<uint8_t*>(&_cells[_bank * kPlane]) + __builtin_ctz(map);
+        _direct.limit[0] = kPlane;
+        _direct.limit[1] = kPlane - 1u;
+        _direct.limit[2] = kPlane - 3u;
+    } else {
+        _direct.base = nullptr;
+        _direct.limit[0] = _direct.limit[1] = _direct.limit[2] = 0;
+    }
+}
+
 uint8_t Vga::load(uint32_t at) {
     _latch = _cells[cells(at + _bank * kPlane)];
     if (!(_gc[kVgaGcMode] & kVgaGcReadCompare)) return static_cast<uint8_t>(_latch >> (_gc[kVgaGcReadMap] & 3u) * 8u);
@@ -26,6 +41,13 @@ uint8_t Vga::load(uint32_t at) {
 }
 
 void Vga::store(uint32_t at, uint8_t v) {
+    const uint32_t written = planes(_seq[kVgaSeqMap]);
+    if ((_gc[kVgaGcMode] & 3u) == 0 && _gc[kVgaGcRotate] == 0 && _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0) {
+        uint32_t& cell = _cells[cells(at + _bank * kPlane)];
+        const uint32_t next = (cell & ~written) | (repeat(v) & written);
+        if (next != cell) cell = next, ++_dirty_gen;
+        return;
+    }
     const uint32_t mode = _gc[kVgaGcMode] & 3u, rotate = _gc[kVgaGcRotate] & 7u;
     const uint8_t rotated = static_cast<uint8_t>(v >> rotate | v << (8u - rotate));
     uint32_t mask = repeat(_gc[kVgaGcMask]), data = _latch;
@@ -48,9 +70,24 @@ void Vga::store(uint32_t at, uint8_t v) {
         data = (data & mask) | (_latch & ~mask);
     }
     uint32_t& cell = _cells[cells(at + _bank * kPlane)];
-    const uint32_t written = planes(_seq[kVgaSeqMap]);
     const uint32_t next = (cell & ~written) | (data & written);
     if (next != cell) cell = next, ++_dirty_gen;
+}
+
+void Vga::store_bytes(uint32_t at, uint32_t n, uint64_t v) {
+    if ((_gc[kVgaGcMode] & 3u) == 0 && _gc[kVgaGcRotate] == 0 && _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0) {
+        const uint32_t written = planes(_seq[kVgaSeqMap]);
+        const uint32_t keep = ~written, base = at + _bank * kPlane, mask = static_cast<uint32_t>(_cells.size()) - 1u;
+        bool dirty = false;
+        for (uint32_t b = 0; b < n; ++b) {
+            uint32_t& cell = _cells[(base + b) & mask];
+            const uint32_t next = (cell & keep) | (repeat(static_cast<uint8_t>(v >> (b * 8u))) & written);
+            if (next != cell) cell = next, dirty = true;
+        }
+        if (dirty) ++_dirty_gen;
+        return;
+    }
+    for (uint32_t b = 0; b < n; ++b) store(at + b, static_cast<uint8_t>(v >> (b * 8u)));
 }
 
 // With chain 4 the low bits of an address select the plane and are 0 in the plane's address.

@@ -33,7 +33,7 @@ for t in jit_test video_test dos_bench; do
     OUT=objs/host/bin/vrtl_${t}$BITS
     rm -f $OUT
     $CXX $FLAGS -std=c++20 -O2 -g -Wall -Wextra -I$INC -Iinclude -Iuser -isystem rivr -isystem rivr/comp tests/host/vrtl-test/${t}.cc \
-        tests/host/vrtl-test/host_vm.cc tests/host/shader-test/host_usr.cc $SRC -Wl,--gc-sections -ffunction-sections -no-pie $LIB -lpthread -lm -o $OUT &
+        tests/host/vrtl-test/host_vm.cc tests/host/shader-test/host_usr.cc $SRC -Wl,--gc-sections -ffunction-sections -rdynamic -no-pie $LIB -lpthread -lm -ldl -o $OUT &
     PIDS="$PIDS $!"
 done
 for job in $PIDS; do wait "$job" || exit 1; done

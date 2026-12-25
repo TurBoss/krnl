@@ -9,12 +9,18 @@
 #include "host_vm.h"
 #include "vrtl/dos.h"
 
+#include <dlfcn.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
+#include <ucontext.h>
 #include <unistd.h>
+#include <algorithm>
+#include <unordered_map>
+#include <vector>
 
 using namespace vrtl;
 
@@ -137,7 +143,56 @@ int run_benchmarks(uint32_t scale) {
     return rc;
 }
 
-int run_program(int argc, char** argv, bool jit, bool stats, uint64_t mib, uint32_t ems) {
+static constexpr size_t kMaxSamples = 131072;
+static uintptr_t g_samples[kMaxSamples];
+static volatile sig_atomic_t g_sample_count = 0;
+
+static void prof_handler(int, siginfo_t*, void* uctx) {
+    const int idx = g_sample_count;
+    if (idx < static_cast<int>(kMaxSamples)) {
+        const auto* uc = static_cast<const ucontext_t*>(uctx);
+#if defined(__aarch64__)
+        g_samples[idx] = static_cast<uintptr_t>(uc->uc_mcontext.pc);
+#elif defined(__x86_64__)
+        g_samples[idx] = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+#else
+        (void)uc;
+        g_samples[idx] = 0;
+#endif
+        g_sample_count = idx + 1;
+    }
+}
+
+static void prof_start() {
+    g_sample_count = 0;
+    struct sigaction sa{};
+    sa.sa_sigaction = prof_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGPROF, &sa, nullptr);
+    itimerval it{{0, 1000}, {0, 1000}};
+    setitimer(ITIMER_PROF, &it, nullptr);
+}
+
+static void prof_stop_and_dump() {
+    itimerval it{};
+    setitimer(ITIMER_PROF, &it, nullptr);
+    const int n = g_sample_count;
+    if (!n) return;
+    std::unordered_map<const char*, uint32_t> counts;
+    for (int i = 0; i < n; ++i) {
+        Dl_info info{};
+        const char* name = (dladdr(reinterpret_cast<void*>(g_samples[i]), &info) && info.dli_sname) ? info.dli_sname : "<jit_or_unknown>";
+        ++counts[name];
+    }
+    std::vector<std::pair<uint32_t, const char*>> top;
+    for (const auto& [k, v] : counts) top.push_back({v, k});
+    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    fprintf(stderr, "=== SIGPROF (%d samples) ===\n", n);
+    for (size_t i = 0; i < top.size() && i < 25; ++i)
+        fprintf(stderr, "  %5.1f%% (%5u) %s\n", 100.0 * top[i].first / n, top[i].first, top[i].second);
+}
+
+int run_program(int argc, char** argv, bool jit, bool stats, bool prof, uint64_t mib, uint32_t ems) {
     Vm vm;
     Console console;
     PciBus pci;
@@ -148,14 +203,16 @@ int run_program(int argc, char** argv, bool jit, bool stats, uint64_t mib, uint3
     dos.set_ems(ems);
     console.open();
     if (!dos.start(machine, argv[0], argc - 1, argv + 1)) return 1;
+    if (prof) prof_start();
     const uint64_t t0 = now_ns();
     const Stop stop = machine.run();
     const uint64_t us = (now_ns() - t0) / 1000u;
+    if (prof) prof_stop_and_dump();
     if (stats) {
         const Jit::Counts c = machine.cpu(0).interpreter().jit().counts();
-        fprintf(stderr, "\r\nvrtl_dos_bench: jit=%s translated=%u failed=%u entered=%llu elapsed_us=%llu\r\n",
+        fprintf(stderr, "\r\nvrtl_dos_bench: jit=%s translated=%u failed=%u entered=%llu inv=%llu elapsed_us=%llu\r\n",
                 jit ? "on" : "off", c.translated, c.failed,
-                static_cast<unsigned long long>(c.entered), static_cast<unsigned long long>(us));
+                static_cast<unsigned long long>(c.entered), static_cast<unsigned long long>(c.invalidations), static_cast<unsigned long long>(us));
     }
     if (stop == Stop::kPowerOff) return dos.exit_code();
     console.flush();
@@ -167,7 +224,7 @@ int run_program(int argc, char** argv, bool jit, bool stats, uint64_t mib, uint3
 
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
-    bool jit = true, stats = false;
+    bool jit = true, stats = false, prof = false;
     uint32_t scale = 1, ems = 8;
     uint64_t mib = 16;
     int i = 1;
@@ -175,15 +232,16 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--no-jit")) jit = false;
         else if (!strcmp(argv[i], "--jit")) jit = true;
         else if (!strcmp(argv[i], "--jit-stats")) stats = true;
+        else if (!strcmp(argv[i], "--prof")) prof = true;
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = static_cast<uint32_t>(atoi(argv[++i]));
         else if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "--memory")) && i + 1 < argc) mib = static_cast<uint64_t>(atoi(argv[++i]));
         else if (!strcmp(argv[i], "--ems") && i + 1 < argc) ems = static_cast<uint32_t>(atoi(argv[++i]));
         else if (!strcmp(argv[i], "--")) { ++i; break; }
         else {
-            fprintf(stderr, "usage: %s [--scale N] | [--no-jit] [--jit-stats] [-m MIB] [--ems MIB] PROGRAM [ARGS...]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--scale N] | [--no-jit] [--jit-stats] [--prof] [-m MIB] [--ems MIB] PROGRAM [ARGS...]\n", argv[0]);
             return 2;
         }
     }
-    if (i < argc) return run_program(argc - i, argv + i, jit, stats, mib, ems);
+    if (i < argc) return run_program(argc - i, argv + i, jit, stats, prof, mib, ems);
     return run_benchmarks(scale ? scale : 1);
 }

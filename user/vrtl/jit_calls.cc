@@ -58,7 +58,7 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
     const uint32_t n = static_cast<uint32_t>(bytes);
     const uint64_t va = i.linear(static_cast<Seg>(seg), offset, n, true);
     if (const Interpreter::Page* const p = i.planes(va, n, true)) {
-        for (uint32_t b = 0; b < n; ++b) p->planes->store(static_cast<uint32_t>(p->gpa + va % kPage - Vga::kWindow) + b, static_cast<uint8_t>(v >> b * 8u));
+        p->planes->store_bytes(static_cast<uint32_t>(p->gpa + va % kPage - Vga::kWindow), n, v);
         return;
     }
     // The CPU would run the changed code from the next jump on.
@@ -67,7 +67,12 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
         if (!p) break;
         const uint64_t at = (va + done) % kPage;
         const uint32_t chunk = kPage - at < n - done ? static_cast<uint32_t>(kPage - at) : n - done;
-        if (p->host && Jit::overlaps(*s->region, p->host + at, chunk)) i._ok = false;
+        if (p->host) {
+            const uint8_t* const src = reinterpret_cast<const uint8_t*>(&v) + done;
+            if (memcmp(p->host + at, src, chunk) != 0 && i._jit.has_code_bytes(p->gpa + at, chunk) &&
+                Jit::overlaps(*s->region, p->host + at, chunk))
+                i._ok = false;
+        }
         done += chunk;
     }
     if (i._ok) i.store(va, n, v);

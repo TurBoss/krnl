@@ -79,10 +79,11 @@ uint8_t form(uint16_t op, bool code64) {
     if (op >= (kOp0F | 0x90) && op < (kOp0F | 0xA0)) return kKnown | kModrm | kByte;
     if (op >= (kOp0F | 0xC8) && op < (kOp0F | 0xD0)) return kKnown;
     switch (op & 0xFFu) {
+    case 0x01: case 0x02: case 0x03: return op & kOp0F ? kKnown | kModrm : 0;
     case 0x31: return op & kOp0F ? kKnown : 0;
     case 0xA0: case 0xA1: case 0xA8: case 0xA9: return op & kOp0F ? kKnown | kStack : 0;
     case 0xA4: case 0xAC: case 0xBA: return op & kOp0F ? kKnown | kModrm | kImm8 : 0;
-    case 0xA3: case 0xA5: case 0xAB: case 0xAD: case 0xAF: case 0xB3: case 0xB6: case 0xB7: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF: return op & kOp0F ? kKnown | kModrm : 0;
+    case 0xA3: case 0xA5: case 0xAB: case 0xAD: case 0xAF: case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF: return op & kOp0F ? kKnown | kModrm : 0;
     default: return 0;
     }
 }

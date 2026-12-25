@@ -115,14 +115,12 @@ public:
     void give_back(abi::IoRing& ring, uint8_t* p, uint64_t bytes);
 
     bool set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors);
+    bool decode_ldt(uint16_t sel, abi::x86::VmSeg& out) const;
     bool get_regs(abi::x86::VmRegs& r) {
         if (_software) return r = _soft_regs, true;
         return op(abi::kVmGetRegs, &r) == 0;
     } // of the first vCPU
-    bool set_regs(const abi::x86::VmRegs& r) {
-        if (_software) return _soft_regs = r, true;
-        return op(abi::kVmSetRegs, const_cast<abi::x86::VmRegs*>(&r)) == 0;
-    }
+    bool set_regs(const abi::x86::VmRegs& r);
 
     // From any thread, each with its own ring
     int32_t call(abi::IoRing& ring, abi::VmOp op, void* arg, uint64_t aux0, uint64_t aux1 = 0, uint64_t aux2 = 0);
@@ -154,6 +152,7 @@ private:
     uint32_t _map_gen = 0;
     bool _software = false;
     abi::x86::VmRegs _soft_regs{};
+    std::vector<uint64_t> _ldt{};
 };
 
 } // namespace vrtl

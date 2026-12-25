@@ -72,9 +72,14 @@ void Interpreter::jump(uint64_t to, uint32_t bytes) {
 }
 
 bool Interpreter::load_seg(Seg seg, uint16_t sel) {
-    if (_g.cr0 & kCr0Pe) return false;
     abi::x86::VmSeg* const s[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
-    *s[seg] = {sel, static_cast<uint16_t>(seg == kCs ? kSegCode16 : kSegData16), 0xFFFF, static_cast<uint64_t>(sel) << 4};
+    if (_g.cr0 & kCr0Pe) {
+        if (!_machine.vm().software() || !_machine.vm().decode_ldt(sel, *s[seg])) return false;
+        if (seg == kCs) _mode = (_g.cs.attrib & kSegDefault32) ? 4 : 2;
+        if (seg == kSs) _stack = (_g.ss.attrib & kSegDefault32) ? 4 : 2;
+    } else {
+        *s[seg] = {sel, static_cast<uint16_t>(seg == kCs ? kSegCode16 : kSegData16), 0xFFFF, static_cast<uint64_t>(sel) << 4};
+    }
     set_shape();
     return true;
 }
@@ -82,7 +87,7 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
 void Interpreter::translate(bool on) { _hot = on ? (_machine.vm().software() ? kSoftHot : kHot) : 0; }
 
 bool Interpreter::ports_allowed() const {
-    if (!(_g.cr0 & kCr0Pe)) return true;
+    if (!(_g.cr0 & kCr0Pe) || _machine.vm().software()) return true;
     return !(_g.rflags & kEflagsVm) && (_g.ss.attrib >> 5 & 3u) <= (_g.rflags >> 12 & 3u);
 }
 
@@ -134,17 +139,68 @@ uint32_t Interpreter::plane_run(const Insn& in, bool from, uint32_t most) {
     return static_cast<uint32_t>(n);
 }
 
+uint32_t Interpreter::ram_run(const Insn& in, bool from, uint32_t most) {
+    const uint64_t si = _g.rsi & low(in.address), di = _g.rdi & low(in.address), target = linear(kEs, di, in.size, true);
+    const Page* const t = _ok ? page(target, true) : nullptr;
+    if (!t || !t->host) return _ok = true, 0u;
+    const uint32_t to_at = static_cast<uint32_t>(target % kPage);
+    uint8_t* const dst = t->host + to_at;
+    const uint64_t dst_gpa = t->gpa + to_at;
+    uint64_t n = std::min<uint64_t>({_g.rcx & low(in.address), (kPage - to_at) / in.size, most});
+    const uint8_t* src = nullptr;
+    if (from) {
+        const uint64_t source = linear(in.seg, si, in.size, false);
+        const Page* const s = _ok ? page(source, false) : nullptr;
+        if (!s || !s->host) return _ok = true, 0u;
+        const uint32_t from_at = static_cast<uint32_t>(source % kPage);
+        src = s->host + from_at;
+        n = std::min<uint64_t>(n, (kPage - from_at) / in.size);
+    }
+    if (n <= 1) return _ok = true, 0u;
+    (void)linear(kEs, di + (n - 1u) * in.size, in.size, true);
+    if (from) (void)linear(in.seg, si + (n - 1u) * in.size, in.size, false);
+    if (!_ok) return _ok = true, 0u;
+    const uint32_t bytes = static_cast<uint32_t>(n * in.size);
+    if (_jit.has_code_bytes(dst_gpa, bytes)) return 0u;
+    if (from) {
+        if (dst > src && dst < src + bytes) return 0u; // forward overlapping copy repeats pattern
+        memmove(dst, src, bytes);
+    } else {
+        const uint64_t val = reg(kAx, in.size, true);
+        if (in.size == 1) {
+            memset(dst, static_cast<int>(val & 0xFFu), bytes);
+        } else if (in.size == 2) {
+            const uint16_t v16 = static_cast<uint16_t>(val);
+            for (uint32_t i = 0; i < n; ++i) memcpy(dst + i * 2u, &v16, 2);
+        } else if (in.size == 4) {
+            const uint32_t v32 = static_cast<uint32_t>(val);
+            for (uint32_t i = 0; i < n; ++i) memcpy(dst + i * 4u, &v32, 4);
+        } else {
+            for (uint32_t i = 0; i < n; ++i) memcpy(dst + i * 8u, &val, 8);
+        }
+    }
+    if (from) set_reg(kSi, in.address, true, si + bytes);
+    set_reg(kDi, in.address, true, di + bytes);
+    set_reg(kCx, in.address, true, _g.rcx - n);
+    return static_cast<uint32_t>(n);
+}
+
 // MOVS, CMPS, STOS, LODS and SCAS. Each round is complete: what stops one leaves the others done.
 bool Interpreter::string(const Insn& in) {
     constexpr uint32_t kRounds = 4096;
+    const uint32_t max_rounds = (_g.rflags & kEflagsTf) ? 1u : kRounds;
     const uint32_t kind = in.op & 0xFEu;
     const bool from = kind == 0xA4 || kind == 0xA6 || kind == 0xAC, to = kind != 0xAC, compares = kind == 0xA6 || kind == 0xAE;
     const uint64_t next = _g.rip + in.len, step = _g.rflags & kEflagsDf ? 0 - uint64_t{in.size} : in.size;
     Alu alu{_g.rflags, in.size};
     for (uint32_t round = 0;; ++round) {
         if (in.rep && (_g.rcx & low(in.address)) == 0) break;
-        if (round >= kRounds) return true;
-        if (in.rep && to && !compares && !(_g.rflags & kEflagsDf)) {
+        if (round >= max_rounds) return true;
+        if (in.rep && to && !compares && !(_g.rflags & kEflagsDf) && max_rounds > 1u) {
+            if (const uint32_t done = ram_run(in, from, kRounds)) {
+                round += done - 1u;
+                continue;
+            }
             if (const uint32_t done = plane_run(in, from, kRounds)) {
                 round += done - 1u;
                 continue;
@@ -260,10 +316,48 @@ bool Interpreter::step_0f(const Insn& in) {
         set_reg(in.rm, n, true, n == 8 ? __builtin_bswap64(v) : __builtin_bswap32(static_cast<uint32_t>(v)));
     } else {
         switch (op) {
+        case 0x01: {
+            const uint32_t sub = in.reg & 7u;
+            if (sub == 0 || sub == 1) { // SGDT / SIDT
+                if (in.mod == 3) return false;
+                const abi::x86::VmSeg& dt = sub == 0 ? _g.gdtr : _g.idtr;
+                const uint64_t va = linear(in.seg, offset(in), 6, true);
+                store(va, 2, dt.limit & 0xFFFFu);
+                store(va + 2, 4, n == 2 ? (dt.base & 0x00FFFFFFu) : (dt.base & 0xFFFFFFFFu));
+                break;
+            }
+            if (sub == 4) { // SMSW
+                const uint32_t bytes = in.mod == 3 ? n : 2;
+                put(operand(in, bytes, true), bytes, in.rex, _g.cr0 & 0xFFFFu);
+                break;
+            }
+            return false;
+        }
+        case 0x02: case 0x03: { // LAR / LSL
+            if (!(_g.cr0 & kCr0Pe) || !_machine.vm().software()) return false;
+            const uint32_t bytes = in.mod == 3 ? n : 2;
+            const uint16_t sel = static_cast<uint16_t>(get(operand(in, bytes, false), bytes, in.rex));
+            if (!_ok) return false;
+            abi::x86::VmSeg d{};
+            const bool ok = (sel & 0xFFFCu) != 0 && _machine.vm().decode_ldt(sel, d);
+            alu.set(kEflagsZf, ok ? kEflagsZf : 0);
+            if (ok) set_reg(in.reg, n, in.rex, op == 0x02 ? (static_cast<uint32_t>(d.attrib & 0xFFu) << 8 | static_cast<uint32_t>(d.attrib & 0xF00u) << 12) : d.limit);
+            break;
+        }
         case 0x31: {
             const uint64_t tsc = rdtsc();
             set_reg(kAx, 4, true, tsc & 0xFFFFFFFFu);
             set_reg(kDx, 4, true, tsc >> 32);
+            break;
+        }
+        case 0xB2: case 0xB4: case 0xB5: { // LSS / LFS / LGS
+            if (in.mod == 3) return false;
+            const uint64_t va = linear(in.seg, offset(in), n + 2u, false);
+            const uint64_t off = load(va, n);
+            const uint16_t sel = static_cast<uint16_t>(load(va + n, 2));
+            const Seg s = op == 0xB2 ? kSs : op == 0xB4 ? kFs : kGs;
+            if (!_ok || !load_seg(s, sel)) return false;
+            set_reg(in.reg, n, in.rex, off);
             break;
         }
         case 0xA0: case 0xA8: push(n, op == 0xA0 ? _g.fs.selector : _g.gs.selector); break;
@@ -464,7 +558,7 @@ bool Interpreter::step(const Insn& in) {
     case 0x9B:
     case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF: return step_x87(in);
     case 0x9A: case 0xEA: {
-        if (_g.cr0 & kCr0Pe) return false;
+        if ((_g.cr0 & kCr0Pe) && !_machine.vm().software()) return false;
         const uint64_t to_ip = static_cast<uint64_t>(in.disp) & low(n);
         const uint16_t to_cs = static_cast<uint16_t>(in.imm);
         if (op == 0x9A) {
@@ -520,7 +614,7 @@ bool Interpreter::step(const Insn& in) {
         return _ok;
     }
     case 0xC4: case 0xC5: {
-        if (in.mod == 3 || (_g.cr0 & kCr0Pe)) return false;
+        if (in.mod == 3 || ((_g.cr0 & kCr0Pe) && !_machine.vm().software())) return false;
         const uint64_t va = linear(in.seg, offset(in), n + 2u, false);
         const uint64_t off = load(va, n);
         const uint16_t sel = static_cast<uint16_t>(load(va + n, 2));
@@ -552,7 +646,7 @@ bool Interpreter::step(const Insn& in) {
         set_reg(kBp, n, true, pop(n));
         break;
     case 0xCA: case 0xCB: {
-        if (_g.cr0 & kCr0Pe) return false;
+        if ((_g.cr0 & kCr0Pe) && !_machine.vm().software()) return false;
         const uint64_t to_ip = pop(n);
         const uint16_t to_cs = static_cast<uint16_t>(pop(n));
         if (!_ok) return false;
@@ -577,12 +671,12 @@ bool Interpreter::step(const Insn& in) {
         return true;
     }
     case 0xCF: {
-        if ((_g.cr0 & kCr0Pe) || !_machine.vm().software()) return false;
+        if (!_machine.vm().software()) return false;
         const uint64_t to_ip = pop(n);
         const uint16_t to_cs = static_cast<uint16_t>(pop(n));
         const uint64_t f = pop(n);
         if (!_ok || !load_seg(kCs, to_cs)) return false;
-        const uint64_t mask = Alu::kAll | kEflagsTf | kEflagsIf | kEflagsDf | kEflagsIopl | kEflagsNt;
+        const uint64_t mask = Alu::kAll | kEflagsTf | kEflagsIf | kEflagsDf | kEflagsNt | ((_g.cr0 & kCr0Pe) ? 0u : kEflagsIopl);
         _g.rflags = ((_g.rflags & ~mask) | (f & mask) | kEflagsFixed) & ~kEflagsVm;
         _g.rip = to_ip & low(n);
         _last = true;
@@ -641,7 +735,7 @@ bool Interpreter::step(const Insn& in) {
         const uint32_t which = in.reg & 7u;
         if (which == 7 || (op == 0xFE && which > 1)) return false;
         if (which == 3 || which == 5) {
-            if ((_g.cr0 & kCr0Pe) || in.mod == 3) return false;
+            if (((_g.cr0 & kCr0Pe) && !_machine.vm().software()) || in.mod == 3) return false;
             const uint64_t va = linear(in.seg, offset(in), n + 2u, false);
             const uint64_t to_ip = load(va, n);
             const uint16_t to_cs = static_cast<uint16_t>(load(va + n, 2));
@@ -709,29 +803,54 @@ void Interpreter::set_shape() {
     }
     _state.direct_ram = nullptr;
     _state.direct_end = 0;
+    _state.high_end = 0;
     _state.code_map = nullptr;
+    _state.page_map = nullptr;
+    _state.vga_direct = nullptr;
     if (!(_g.cr0 & kCr0Pg) && _machine.vm().ram_base() == 0) {
-        const uint64_t limit = std::min<uint64_t>(_machine.vm().ram_size(), Vga::kWindow);
+        const uint64_t ram_size = _machine.vm().ram_size();
+        const uint64_t limit = std::min<uint64_t>(ram_size, Vga::kWindow);
         uint8_t* const ram = limit >= 4 ? _machine.vm().ram_at(0, limit) : nullptr;
         if (ram && _machine.vm().at(0, limit) == ram) {
             _state.direct_ram = ram;
             _state.direct_end = static_cast<uint32_t>(limit - 3u);
-            _state.code_map = _jit.code_map();
-            shape.direct = 1;
+            _state.code_map = _jit.code_map(ram_size);
+            shape.direct |= 1u;
+        }
+        constexpr uint64_t kHighBase = 0x100000;
+        if (ram_size > kHighBase + 4u && ram_size <= 0xFFFFFFFFull) {
+            const uint64_t high_bytes = ram_size - kHighBase;
+            uint8_t* const high = _machine.vm().ram_at(kHighBase, high_bytes);
+            if (high && _machine.vm().at(kHighBase, high_bytes) == high) {
+                if (!_state.direct_ram) _state.direct_ram = high - kHighBase;
+                _state.high_end = static_cast<uint32_t>(ram_size - 3u);
+                _state.page_map = _jit.code_map(ram_size);
+                shape.direct |= 2u;
+            }
+        }
+        if (_machine.cpus() == 1) {
+            _state.vga_direct = _machine.vga().direct();
+            shape.direct |= 4u;
         }
     }
-    if (shape == _shape) return;
+    _state.dispatch = _jit.dispatch_table();
+    _state.dispatch_tag = _jit.dispatch_tag_for(static_cast<uint32_t>(_g.cs.base), _g.cs.limit, shape);
     _shape = shape;
-    for (Cached& c : _insns) c.region = nullptr;
 }
 
 // The translated region at a decoded instruction, or nullptr
 Region* Interpreter::region(Cached& c) {
     if (_mode == 8 || !_hot || (_g.rflags & kEflagsTf)) return nullptr;
     const uint32_t va = static_cast<uint32_t>(c.va);
-    if (c.hits++ == 0) c.region = _jit.find(va);
-    if (!c.region && c.hits % _hot == 0) c.region = _jit.translate(va);
-    if (c.region && c.region->base != static_cast<uint32_t>(_g.cs.base)) c.region = _jit.find(va);
+    if (c.region && (!(c.shape == _shape) || c.region->base != static_cast<uint32_t>(_g.cs.base))) c.region = nullptr;
+    if (c.hits++ == 0 || !c.region) {
+        c.region = _jit.find(va);
+        if (c.region) c.shape = _shape;
+    }
+    if (!c.region && c.hits % _hot == 0) {
+        c.region = _jit.translate(va);
+        if (c.region) c.shape = _shape;
+    }
     return c.region && _jit.enter(*c.region) ? c.region : (c.region = nullptr);
 }
 
@@ -755,7 +874,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
     if (_pages.empty() || (_g.cr0 & kCr0Pg) || _g.cr0 != _tlb_cr0 || _g.cr3 != _tlb_cr3 || _g.cr4 != _tlb_cr4 || _g.efer != _tlb_efer || map_gen != _tlb_map_gen) {
         _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4, _tlb_efer = _g.efer;
         flush();
-    } else {
+    } else if (!_machine.vm().software()) {
         _jit.invalidate_code();
     }
     _mode = (_g.efer & kEferLma) && (_g.cs.attrib & kSegLong) ? 8 : _g.cs.attrib & kSegDefault32 ? 4 : 2;
@@ -765,38 +884,53 @@ bool Interpreter::run(uint64_t until, bool masked) {
 
     bool any = false, alone = false; // alone: the next instruction is one that its region could not carry out
     const bool shared = _machine.cpus() > 1, continuous = _machine.vm().software();
+    const int32_t jit_budget = _jit.budget();
+    const uint32_t clock_limit = continuous ? kSoftClock : kClock;
     for (uint32_t left = kLinger, clock = 0; (continuous || left) && !_last && !_machine.stopped();) {
-        Cached* const c = fetch();
-        if (!c) break;
         uint32_t n = 1;
         _device = false;
-        Region* const r = alone ? nullptr : region(*c);
-        alone = false;
+        Region* r = nullptr;
+        if (!alone && _mode != 8 && _hot && !(_g.rflags & kEflagsTf) && _g.rip <= _g.cs.limit) {
+            const uint32_t cs_base = static_cast<uint32_t>(_g.cs.base);
+            r = _jit.enter_fast(static_cast<uint32_t>(cs_base + _g.rip), cs_base, _shape, _g.cs.limit, jit_budget, _state);
+        }
         if (r) {
             any |= run_region(*r, n);
             alone = _state.retry;
         } else {
-            if (_state.flags) _state.settle();
-            const bool trap = continuous && !(_g.cr0 & kCr0Pe) && (_g.rflags & kEflagsTf);
-            if (!attempt(c->insn)) break;
-            any = true;
-            if (trap) {
-                const uint16_t to_ip = static_cast<uint16_t>(load(4u, 2));
-                const uint16_t to_cs = static_cast<uint16_t>(load(6u, 2));
-                push(2, _g.rflags & 0xFFFFu);
-                push(2, _g.cs.selector);
-                push(2, _g.rip & 0xFFFFu);
-                if (_ok && load_seg(kCs, to_cs)) {
-                    _g.rflags &= ~(kEflagsIf | kEflagsTf);
-                    _g.rip = to_ip;
-                    _last = true;
+            Cached* const c = fetch();
+            if (!c) break;
+            r = alone ? nullptr : region(*c);
+            alone = false;
+            if (r) {
+                any |= run_region(*r, n);
+                alone = _state.retry;
+            } else {
+                if (_state.flags) _state.settle();
+                const Insn& ci = c->insn;
+                const bool no_trap = ci.op == 0xCC || ci.op == 0xCD || ci.op == 0xCE || ci.op == 0x17 ||
+                                     (ci.op == 0x8E && (ci.reg & 7u) == 2) || ci.op == (kOp0F | 0xB2);
+                const bool trap = continuous && !(_g.cr0 & kCr0Pe) && (_g.rflags & kEflagsTf) && !no_trap;
+                if (!attempt(ci)) break;
+                any = true;
+                if (trap) {
+                    const uint16_t to_ip = static_cast<uint16_t>(load(4u, 2));
+                    const uint16_t to_cs = static_cast<uint16_t>(load(6u, 2));
+                    push(2, _g.rflags & 0xFFFFu);
+                    push(2, _g.cs.selector);
+                    push(2, _g.rip & 0xFFFFu);
+                    if (_ok && load_seg(kCs, to_cs)) {
+                        _g.rflags &= ~(kEflagsIf | kEflagsTf);
+                        _g.rip = to_ip;
+                        _last = true;
+                    }
                 }
             }
         }
         if (!continuous) left = _device || (ring3 && !(_g.rflags & kEflagsIf)) ? kLinger : left - std::min(left, n);
         clock += n;
         if (shared || (_g.rflags & kEflagsTf)) break;
-        if (clock >= kClock) {
+        if (clock >= clock_limit) {
             if (now_ns() >= until) break;
             clock = 0;
         }

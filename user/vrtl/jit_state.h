@@ -18,7 +18,7 @@ struct Region;
 enum class FlagOp : uint8_t { kNone, kAdd, kSub, kLogic, kInc, kDec, kShl, kShr, kSar, kShld, kShrd, kProduct };
 
 struct JitState {
-    static constexpr uint32_t kPageShift = 12, kLines = 64, kNoPage = 1;
+    static constexpr uint32_t kPageShift = 12, kLines = 64, kNoPage = 1, kDispatchSize = 8192;
 
     // Offsets below the ends need no more checks for accesses of up to 4 bytes.
     struct Segment {
@@ -29,6 +29,12 @@ struct JitState {
         uint32_t load = kNoPage, store = kNoPage;
         uintptr_t host = 0;
     };
+    // Direct-mapped in-JIT region chaining table (keyed by (shape_id<<32)|rip on 64-bit, rip on 32-bit)
+    struct Dispatch {
+        uintptr_t tag = ~uintptr_t{0};
+        void (*code)(JitState*) = nullptr;
+    };
+    static_assert(sizeof(Dispatch) == 2 * sizeof(uintptr_t));
 
     abi::x86::VmRegs g{};
     uint32_t flags = 0; // FlagOp, and the bytes of its operands from bit 8 on
@@ -39,8 +45,13 @@ struct JitState {
     Segment segments[6]{};
     Line lines[kLines]{};
     uint8_t* direct_ram = nullptr;
-    const uint8_t* code_map = nullptr; // 1 byte per 16 bytes of [0, direct_end), non-zero if code overlaps [va, va+3]
+    const uint8_t* code_map = nullptr; // 1 byte per 64 bytes of [0, ram_size), non-zero if code overlaps [va, va+3]
+    const uint8_t* page_map = nullptr; // 1 byte per 64 bytes of [0, ram_size) for high RAM stores
+    const void* vga_direct = nullptr;  // points to Vga::Direct when single-CPU Mode X inline writes allowed
+    Dispatch* dispatch = nullptr;      // kDispatchSize entries for direct/indirect Op::CallInd tail-call chaining
+    uintptr_t dispatch_tag = 0;        // high 32 bits = active (cs.base, cs.limit, shape) ID on 64-bit hosts
     uint32_t direct_end = 0;           // va < direct_end is contiguous RAM with no VGA/shown windows
+    uint32_t high_end = 0;             // va < high_end is contiguous RAM (0..0xA0000 and 0x100000..ram_size)
     Interpreter* interpreter = nullptr;
     const Region* region = nullptr; // that runs
 

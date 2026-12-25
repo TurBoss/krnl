@@ -62,7 +62,10 @@ void Bios::service(Machine& machine, abi::x86::VmRegs& regs) {
     if (regs.cs.selector != kRom) return;
     _machine = &machine, _g = &regs;
     const uint32_t at = static_cast<uint16_t>(regs.rip);
-    if (at >= kRomEms) return rom_call(at);
+    auto dirty = [&] {
+        if (_vm.software()) machine.cpu(0).interpreter().jit().invalidate_code();
+    };
+    if (at >= kRomEms) return rom_call(at), dirty();
     if (at >= kDpmiStubs) return dpmi((at - kDpmiStubs) / kDpmiStub);
     if (at >= kHandlers) {
         if ((at - kHandlers) / kHandler == kKeyboard) return keyboard_irq();
@@ -76,10 +79,15 @@ void Bios::service(Machine& machine, abi::x86::VmRegs& regs) {
     case 0x10: return video();
     case 0x11: return set16(regs.rax, bda<uint16_t>(kEquipment));
     case 0x12: return set16(regs.rax, bda<uint16_t>(kMemory));
-    case 0x13: return disk();
+    case 0x13: return disk(), dirty();
     case Mouse::kVector: return _mouse.call(machine, regs);
     case 0x14: return set_high(regs.rax, 0x80); // timeout
-    case 0x15: return system();
+    case 0x15: {
+        const bool move = ah() == 0x87;
+        system();
+        if (move) dirty();
+        return;
+    }
     case 0x16: {
         uint16_t code = 0;
         switch (ah() & 0xEFu) {
@@ -97,7 +105,12 @@ void Bios::service(Machine& machine, abi::x86::VmRegs& regs) {
     case 0x17: return set_high(regs.rax, 0x01); // no printer
     case 0x19: return machine.stop(Machine::Stop::kReset);
     case 0x1A: return clock();
-    default: return dos(vector);
+    default: {
+        const uint8_t fn = ah();
+        dos(vector);
+        if (vector == 0x21 && (fn == 0x3F || fn == 0x4B || fn == 0x14 || fn == 0x21 || fn == 0x27)) dirty();
+        return;
+    }
     }
 }
 

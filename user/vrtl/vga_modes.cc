@@ -141,12 +141,15 @@ bool Vga::set_mode(uint8_t mode, uint32_t text_lines) {
     _attr_index = kVgaAttrOn, _attr_data = false;
     _dac_mask = 0xFF, _dac_part = 0, _dac_bits = 6;
     set_palette(_dac, m->dac);
+    update_direct();
+    update_beam();
     if (graphics()) return true;
 
     if (text_lines == 350) set_vertical(350);
     const uint32_t height = text_lines == 200 ? 8 : text_lines == 350 ? 14 : 16;
     set_scans(height, text_lines == 200);
     set_font(height);
+    update_beam();
     return true;
 }
 
@@ -156,6 +159,8 @@ bool Vga::set_mode(Vm& vm, const VbeMode& mode) {
         set_mode(0x13); // for its palette
         set_vertical(480);
         _vbe.enter(mode);
+        update_direct();
+        update_beam();
         return true;
     }
     const bool text = mode.bits == VbeMode::kText;

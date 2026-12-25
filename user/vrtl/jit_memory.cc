@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "jit_lower.h"
+#include "vga.h"
 
 #include <stddef.h>
 
@@ -18,7 +19,23 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
         _b.bb = inside;
         va = _b.sum(offset, _seg_base[seg]);
     }
-    if (_shape.direct) {
+    if (_shape.mode == 4 && (_shape.direct & 3u) == 3u) {
+        // 32-bit flat/DPMI code: direct RAM for BOTH [0, 0xA0000) AND [0x100000, ram_size); only VGA/ROM hole [0x9FFFD, 0x100000) goes to slow.
+        Block *const in_ram = _b.block(), *const not_hole = _b.block();
+        _b.br(is(::Op::LtU, va, _high_end), in_ram, slow, RirBuilder::kLikely);
+        _b.bb = in_ram;
+        const Value hole = _b.zext(_b.op(::Op::Sub, va, _b.c(0x9FFFDu)), 4);
+        _b.br(is(::Op::LtU, hole, _b.c(0x60003u)), slow, not_hole, 1);
+        _b.bb = not_hole;
+        if (write) {
+            Block* const clean = _b.block();
+            const Value mark = _b.load(1, _b.op(::Op::Add, _page_map, _b.op(::Op::ShrL, va, _b.c(Jit::kCodeGranuleShift))));
+            _b.br(is(::Op::Eq, mark, _b.c(0)), clean, slow, RirBuilder::kLikely);
+            _b.bb = clean;
+        }
+        return _b.op(::Op::Add, _direct_ram, va);
+    }
+    if (_shape.direct & 1u) {
         Block* const in_ram = _b.block();
         _b.br(is(::Op::LtU, va, _direct_end), in_ram, slow, RirBuilder::kLikely);
         _b.bb = in_ram;
@@ -59,6 +76,21 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
     _b.store(bytes, access(seg, offset, bytes, true, slow), v);
     _b.br(join);
     _b.bb = slow;
+    if ((_shape.direct & 4u) && (_shape.flat >> seg & 1u) && (bytes == 1 || bytes == 2 || bytes == 4)) {
+        const uint32_t lim_idx = bytes == 1 ? 0 : bytes == 2 ? 1 : 2;
+        const Value ofs = _b.zext(_b.op(::Op::Sub, offset, _b.c(Vga::kWindow)), 4);
+        const Value lim = _b.load(4, _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, limit) + lim_idx * 4u)));
+        Block *const vga_fast = _b.block(), *const call_slow = _b.block();
+        _b.br(is(::Op::LtU, ofs, lim), vga_fast, call_slow, RirBuilder::kLikely);
+        _b.bb = vga_fast;
+        const Value base = _b.load(sizeof(uintptr_t), _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, base))));
+        const Value dst = _b.op(::Op::Add, base, _b.op(::Op::Shl, ofs, _b.c(2)));
+        for (uint32_t b = 0; b < bytes; ++b)
+            _b.store(1, _b.at(dst, b * 4u), b ? _b.op(::Op::ShrL, v, _b.c(b * 8u)) : v);
+        _b.store(4, _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, dirty))), _b.c(1));
+        _b.br(join);
+        _b.bb = call_slow;
+    }
     _b.call(_calls.store, {_state, _b.c(seg), offset, _b.c(bytes), v}, false);
     _b.br(kept(4, offsetof(JitState, failed)), retry(), join, 1);
     _b.bb = join;
@@ -69,8 +101,15 @@ Value Lowering::offset(const Insn& in) {
     auto add = [&](Value v) { a = a ? _b.op(::Op::Add, a, v) : v; };
     if (in.base != kNoReg) add(gpr(in.base));
     if (in.index != kNoReg) add(in.scale ? _b.op(::Op::Shl, gpr(in.index), _b.c(in.scale)) : gpr(in.index));
-    if (_insn->patched && in.disp_bytes) add(_b.load(4, _b.word(reinterpret_cast<intptr_t>(&in.disp))));
-    else if (in.disp || !a) add(_b.c(static_cast<uint32_t>(in.disp)));
+    if (_insn->patched && in.disp_bytes) {
+        const uint32_t va = _region.base + _insn->rip + in.len - in.imm_bytes - in.disp_bytes;
+        if (Jit::direct_field(_shape, va)) {
+            Value v = _b.load(in.disp_bytes, _b.op(::Op::Add, _direct_ram, _b.c(va)));
+            add(in.disp_bytes < 4 ? _b.sext(v, in.disp_bytes) : v);
+        } else {
+            add(_b.load(4, _b.word(reinterpret_cast<intptr_t>(&in.disp))));
+        }
+    } else if (in.disp || !a) add(_b.c(static_cast<uint32_t>(in.disp)));
     return _b.zext(a, in.address);
 }
 

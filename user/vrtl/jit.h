@@ -7,6 +7,7 @@
 #include "jit_state.h"
 #include "x86_decode.h"
 
+#include <array>
 #include <memory>
 #include <stdint.h>
 #include <unordered_map>
@@ -37,7 +38,7 @@ struct JitBlock {
 struct JitShape {
     uint8_t mode = 0, stack = 0; // bytes of addresses in the code and stack segments
     uint8_t flat = 0;            // the segments with all of the address space
-    uint8_t direct = 0;          // non-paged direct_ram fast path available
+    uint8_t direct = 0;          // bit 0: low RAM (<0xA0000) direct, bit 1: high RAM (>=1 MiB) direct
     bool operator==(const JitShape&) const = default;
 };
 
@@ -49,6 +50,7 @@ struct Region {
 
     struct Chunk { // code that must not have changed, within a page
         uint32_t va, at, bytes;
+        uint64_t gpa;
         const uint8_t* host;
     };
     struct Field { // of patched instructions
@@ -67,7 +69,8 @@ struct Region {
     std::vector<Field> fields{};
     std::unique_ptr<JitImage> image;
     void (*code)(JitState*) = nullptr;
-    uint32_t changed = 0, wait = 0; // how often its code has, and the requests until it is translated again
+    uint32_t changed = 0, wait = 0, entries = 0; // how often its code has, requests until retranslate, and tier-1 entries
+    uint8_t tier = 0;
     uint64_t verified_gen = 0;
 };
 
@@ -76,7 +79,7 @@ Flow flow(const Insn& in); // kStop: not for translated code
 uint32_t branch_target(const Insn& in, uint32_t rip);
 
 // Sets the region's code; false if it cannot be compiled.
-bool compile(Region& r);
+bool compile(Region& r, uint32_t opt_level = 2);
 
 class Jit {
 public:
@@ -86,10 +89,31 @@ public:
     explicit Jit(Interpreter& interpreter) : _i(interpreter) {}
 
     int32_t budget() const;
-    const uint8_t* code_map();
+    const uint8_t* code_map(uint64_t ram_size);
+    const uint8_t* page_map(uint64_t ram_size);
+    JitState::Dispatch* dispatch_table() { return _dispatch; }
+    static uint32_t dispatch_index(uint32_t rip) { return (rip ^ (rip >> 13)) & (JitState::kDispatchSize - 1u); }
+    void clear_dispatch();
+    uintptr_t dispatch_tag_for(uint32_t base, uint32_t limit, const JitShape& shape);
+    void register_dispatch(const Region& r, uint32_t cs_limit);
 
     // The region at RIP, if there is one that is translated for the present shape
     Region* find(uint32_t va);
+    inline Region* enter_fast(uint32_t va, uint32_t base, const JitShape& shape, uint32_t cs_limit, int32_t budget_val, JitState& state) {
+        const Key k{va, base, shape};
+        const CacheEntry& e = _cache[cache_index(k)];
+        Region* const r = e.region;
+        if (e.gen != _code_gen || !r || !(e.key == k) || r->verified_gen != _code_gen || r->last > cs_limit) return nullptr;
+        if (r->tier == 1 && ++r->entries == kTier2Hot) return nullptr; // promote to Tier 2 via enter()
+        JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
+        d.tag = state.dispatch_tag | r->rip;
+        d.code = r->code;
+        state.region = r;
+        state.budget = budget_val;
+        state.retry = 0;
+        ++_counts.entered;
+        return r;
+    }
     Region* translate(uint32_t va);
     // Checks its code and prepares the state.
     bool enter(Region& r);
@@ -97,20 +121,25 @@ public:
     void patched(uint32_t va) {
         if (_patched.size() < kMaxPatched) _patched.insert(va);
     }
-    void invalidate_code() { ++_code_gen; }
+    void invalidate_code() { ++_code_gen, ++_counts.invalidations, clear_dispatch(); }
+    void invalidate_page(uint64_t gpa);
     void clear();
     bool code_page(uint64_t gpa) const { return gpa / kPage < _code_pages.size() && _code_pages[gpa / kPage]; }
+    bool has_code_bytes(uint64_t gpa, uint32_t bytes) const;
     struct Counts {
         uint32_t translated = 0, failed = 0;
-        uint64_t entered = 0;
+        uint64_t entered = 0, invalidations = 0;
     };
     const Counts& counts() const { return _counts; }
     // Whether the running region has code there
     static bool overlaps(const Region& r, const uint8_t* host, uint32_t bytes);
+    static bool direct_field(const JitShape& shape, uint32_t va) {
+        return ((shape.direct & 1u) && va < 0xA0000u - 4u) || ((shape.direct & 2u) && va >= 0x100000u);
+    }
 
 private:
-    static constexpr uint32_t kPage = 1u << JitState::kPageShift, kRegionInsns = 256, kCacheSize = 256;
-    static constexpr size_t kMaxRegions = 1024, kMaxPatched = 2048;
+    static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 96, kRegionInsns = 256, kTier2Hot = 256, kCacheSize = 8192;
+    static constexpr size_t kMaxRegions = 16384, kMaxPatched = 2048;
 
     struct Key {
         uint32_t va, base;
@@ -126,23 +155,33 @@ private:
         uint64_t gen = 0;
     };
 
-    static uint32_t cache_index(const Key& k) { return ((k.va - k.base) ^ (k.base >> 4)) & (kCacheSize - 1u); }
+    static uint32_t cache_index(const Key& k) { return (k.va ^ (k.va >> 14) ^ (k.base >> 4)) & (kCacheSize - 1u); }
     Key key(uint32_t va) const;
-    bool explore(Region& r);
+    bool explore(Region& r, uint32_t max_insns = kRegionInsns);
     void connect(Region& r, const std::unordered_map<uint32_t, uint32_t>& at);
     void keep_code(Region& r);
     void mark_code_page(uint64_t gpa);
-    void mark_code_range(uint64_t gpa, uint32_t bytes);
+    void mark_code_range(Region& r, uint64_t gpa, uint32_t bytes);
+    void rebuild_page_bits(uint32_t pg);
     void changed(Region& r);
 
     Interpreter& _i;
     Counts _counts{};
     uint64_t _code_gen = 1;
     CacheEntry _cache[kCacheSize]{};
+    struct DispatchCtx {
+        uint32_t base, limit, id;
+        JitShape shape;
+    };
+    JitState::Dispatch _dispatch[JitState::kDispatchSize]{};
+    std::vector<DispatchCtx> _dispatch_ctxs{};
+    uint32_t _next_dispatch_id = 1;
     std::unordered_map<Key, std::unique_ptr<Region>, Hash> _regions{};
     std::unordered_set<uint32_t> _patched{}; // addresses of such instructions
     std::vector<uint8_t> _code_pages{};      // by guest physical page
-    std::vector<uint8_t> _code_map{};        // 16-byte code map for [0, Vga::kWindow)
+    std::vector<uint8_t> _code_map{};        // 64-byte code map for direct RAM
+    std::unordered_map<uint32_t, std::array<uint8_t, kPage / 8u>> _page_bits{}; // exact 1-bit-per-byte immutable code map
+    std::unordered_map<uint32_t, std::vector<Region*>> _page_regions{};         // regions touching each physical page
 };
 
 } // namespace vrtl

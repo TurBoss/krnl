@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "host_vm.h"
+#include "hw/x86_regs.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,7 @@ bool Vm::create_software(uint64_t bytes) {
     _software = true;
     _caps = {};
     _caps.backend = abi::kVmBackendNone;
+    _caps.caps = abi::kVmCapRealMode | abi::kVmCapUser32 | abi::kVmCapIrqInject;
     _caps.max_vcpus = 1;
     _caps.max_gpa = 1ull << 32;
     _ram = static_cast<uint8_t*>(calloc(1, bytes));
@@ -52,7 +54,37 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
     ++_map_gen;
     return true;
 }
-bool Vm::set_ldt(uint32_t, uint32_t, const uint64_t*) { return true; }
+bool Vm::set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors) {
+    if (first + count > _ldt.size()) _ldt.resize(first + count, 0);
+    for (uint32_t i = 0; i < count; ++i) _ldt[first + i] = descriptors ? descriptors[i] : 0;
+    return true;
+}
+bool Vm::decode_ldt(uint16_t sel, abi::x86::VmSeg& out) const {
+    if ((sel & 0xFFFCu) == 0) return out = {sel, 0, 0, 0}, true;
+    const uint32_t i = sel >> 3;
+    if (!(sel & 4u) || i >= _ldt.size()) return false;
+    const uint64_t d = _ldt[i];
+    if (!(d & (1ull << 47))) return false;
+    const uint32_t base = static_cast<uint32_t>((d >> 16 & 0xFFFFFFu) | (d >> 32 & 0xFF000000u));
+    uint32_t limit = static_cast<uint32_t>((d & 0xFFFFu) | ((d >> 32) & 0xF0000u));
+    if (d & (1ull << 55)) limit = (limit << 12) | 0xFFFu;
+    const uint16_t attrib = static_cast<uint16_t>((d >> 40 & 0xFFu) | (d >> 44 & 0xF00u));
+    out = {sel, attrib, limit, base};
+    return true;
+}
+bool Vm::set_regs(const abi::x86::VmRegs& r) {
+    if (!_software) return memcpy(&g_regs, &r, sizeof(r)), true;
+    _soft_regs = r;
+    abi::x86::VmSeg* const segs[] = {&_soft_regs.cs, &_soft_regs.ds, &_soft_regs.es, &_soft_regs.ss, &_soft_regs.fs, &_soft_regs.gs};
+    if (_soft_regs.cr0 & hw::kCr0Pe) {
+        for (abi::x86::VmSeg* s : segs)
+            if (!decode_ldt(s->selector, *s)) *s = {s->selector, 0, 0, 0};
+    } else {
+        for (abi::x86::VmSeg* s : segs)
+            *s = {s->selector, static_cast<uint16_t>(s == &_soft_regs.cs ? hw::kSegCode16 : hw::kSegData16), 0xFFFF, static_cast<uint64_t>(s->selector) << 4};
+    }
+    return true;
+}
 int32_t Vm::call(abi::IoRing&, abi::VmOp op, void* arg, uint64_t, uint64_t, uint64_t) {
     op == abi::kVmGetRegs ? memcpy(arg, &g_regs, sizeof(g_regs)) : memcpy(&g_regs, arg, sizeof(g_regs));
     return 0;

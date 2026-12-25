@@ -104,9 +104,13 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
         const uint64_t at = (va + done) % kPageBytes;
         const uint32_t n = kPageBytes - at < bytes - done ? static_cast<uint32_t>(kPageBytes - at) : bytes - done;
         if (p->host) {
-            if (_state.region && Jit::overlaps(*_state.region, p->host + at, n)) _region_changed = true;
-            if (_jit.code_page(p->gpa)) _jit.invalidate_code();
-            memcpy(p->host + at, reinterpret_cast<const uint8_t*>(&v) + done, n);
+            const uint8_t* const src = reinterpret_cast<const uint8_t*>(&v) + done;
+            if (memcmp(p->host + at, src, n) != 0) {
+                const bool hits = _jit.has_code_bytes(p->gpa + at, n);
+                if (hits && _state.region && Jit::overlaps(*_state.region, p->host + at, n)) _region_changed = true;
+                memcpy(p->host + at, src, n);
+                if (hits) _jit.invalidate_page(p->gpa + at);
+            }
         } else if (p->planes) {
             _device = true;
             for (uint32_t i = 0; i < n; ++i) p->planes->store(static_cast<uint32_t>(p->gpa + at - Vga::kWindow) + i, static_cast<uint8_t>(v >> (done + i) * 8u));

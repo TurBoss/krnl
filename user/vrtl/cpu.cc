@@ -59,7 +59,30 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
     const uint64_t va = (g.cs.base + g.rip) & 0xFFFFFFFFu;
     const uint8_t* const p = _vm.at(va, 2);
     if (p) {
-        if (p[0] == 0xF4) { // HLT
+        if (g.cr0 & kCr0Pe) {
+            // Ring-3 DPMI protected mode: HLT and INT n fault as #GP(0) / #GP(vec*8+2), INT 3 as #BP.
+            if (p[0] == 0xF4) {
+                r.exit.reason = abi::kVmExitFault;
+                r.exit.mmio_gpa = kVecGp;
+                r.exit.vendor_info1 = 0;
+                return true;
+            }
+            if (p[0] == 0xCD) {
+                r.exit.reason = abi::kVmExitFault;
+                r.exit.mmio_gpa = kVecGp;
+                r.exit.vendor_info1 = (static_cast<uint64_t>(p[1]) << 3) | 2u;
+                return true;
+            }
+            if (p[0] == 0xCC) {
+                g.rip = (g.rip + 1u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
+                set_regs(g);
+                r.rip = g.rip;
+                r.exit.reason = abi::kVmExitFault;
+                r.exit.mmio_gpa = 3;
+                r.exit.vendor_info1 = 0;
+                return true;
+            }
+        } else if (p[0] == 0xF4) { // Real-mode HLT
             g.rip = (g.rip + 1u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
             set_regs(g);
             r.rip = g.rip;

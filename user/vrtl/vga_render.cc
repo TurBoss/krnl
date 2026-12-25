@@ -161,6 +161,7 @@ uint64_t Vga::fingerprint(Vm& vm, uint64_t now, uint64_t reg_h) const {
 }
 
 bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const {
+    if (_direct.dirty) _direct.dirty = 0, ++_dirty_gen;
     const uint32_t gen = _dirty_gen + _vbe.dirty_gen();
     const bool planar = !_vbe.mode() && graphics() && view() == View::kPlanes && ((_gc[kVgaGcMode] & kVgaGcShift256) || (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga));
     const uint64_t reg_h = reg_fingerprint();

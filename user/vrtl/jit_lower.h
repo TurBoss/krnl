@@ -14,13 +14,14 @@ namespace vrtl {
 class Lowering {
 public:
     struct Calls { // functions of the module
-        uint32_t load, store, condition, step;
+        uint32_t load, store, condition, step, chain_sig;
     };
     Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls) : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _calls(calls) {}
     void run();
 
 private:
     static constexpr uint32_t kGprs = 8;
+    static constexpr uint8_t kCf = 1, kOther = 2, kAllFlags = 3;
 
     struct Flags {
         FlagOp op = FlagOp::kNone; // none: they are as the state has them
@@ -53,7 +54,7 @@ private:
     void flush_flags();
     void sync_flags(); // flush_flags + copy flag slots to JitState (for vrtl_condition / exit / step)
     void sync_state(); // flush + copy GPR, budget, and flag slots to JitState (for exit / step)
-    Block* leaving(Value rip, bool retry); // a block that returns from here
+    Block* leaving(Value rip, bool retry, uint32_t chain_cost = 0); // a block that returns or chains from here
     Block* retry() { return leaving(_b.c(_insn->rip), true); }
     Value gpr(uint32_t n);
     Value reg(uint32_t n, uint32_t bytes);
@@ -81,24 +82,24 @@ private:
     // Instructions
     Value immediate(const JitInsn& n, uint32_t bytes);
     Value arithmetic(uint32_t which, Value a, Value b, uint32_t bytes, Flags& flags);
-    Value count(Value a, uint32_t bytes, bool down, Flags& flags);
-    void shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n);
-    void shift_double(const Insn& in);
+    Value count(Value a, uint32_t bytes, bool down, Flags& flags, bool live_cf);
+    void shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n, uint8_t live_flags);
+    void shift_double(const Insn& in, uint8_t live_flags);
     void multiply(Value a, Value b, bool sign, Value& low, Value& high);
-    void multiply_low(const Insn& in, Value a, Value b);
-    bool flags_dead_after(const JitBlock& b, uint32_t k) const;
-    bool plain(const JitInsn& n, bool flags_dead); // false if the interpreter has to do it
-    bool plain_0f(const JitInsn& n);
+    void multiply_low(const Insn& in, Value a, Value b, uint8_t live_flags);
+    void analyze();
+    bool plain(const JitInsn& n, uint8_t live_flags); // false if the interpreter has to do it
+    bool plain_0f(const JitInsn& n, uint8_t live_flags);
     void step(const JitInsn& n);
 
     // Control flow
     void block(uint32_t i);
     void end(const JitBlock& b, const JitInsn& n);
     bool joins(int32_t block) const { return block >= 0 && _region.blocks[static_cast<uint32_t>(block)].edges > 1; }
-    Block* target(int32_t block, uint32_t rip);
-    void leave(Value rip);
+    void leave(Value rip, uint32_t chain_cost);
     void leave_to(Value rip); // that is checked against the limit
     Value checked(Value rip, uint32_t bytes);
+    Block* target(int32_t block, uint32_t rip, uint32_t chain_cost);
 
     RirBuilder _b;
     const Region& _region;
@@ -109,8 +110,11 @@ private:
     Value _gpr_slot[kGprs]{};
     Value _budget_slot = nullptr;
     Value _flag_slot[4]{};
-    Value _direct_ram = nullptr, _direct_end = nullptr, _code_map = nullptr;
+    Value _direct_ram = nullptr, _direct_end = nullptr, _high_end = nullptr, _code_map = nullptr, _page_map = nullptr, _vga_direct = nullptr;
     Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
+    uint8_t _used_gprs = 0xFF, _written_gprs = 0xFF;
+    bool _uses_mem = true, _uses_flags = true, _writes_flags = true;
+    std::vector<uint8_t> _live_flags{};
     Env _env{};
     std::vector<Block*> _blocks{};
     std::vector<Todo> _todo{};

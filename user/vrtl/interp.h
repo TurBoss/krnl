@@ -21,7 +21,7 @@ class Machine;
 
 class Interpreter {
 public:
-    static constexpr uint32_t kHot = 2048, kSoftHot = 64; // times until an instruction's region is translated
+    static constexpr uint32_t kHot = 2048, kSoftHot = 256; // times until an instruction's region is translated
 
     Interpreter(Machine& machine, Cpu& cpu, uint32_t hot = kHot) : _machine(machine), _cpu(cpu), _hot(hot) { _state.interpreter = this; } // hot 0: never
 
@@ -33,14 +33,15 @@ public:
     bool run(uint64_t until, bool masked = false);
     void translate(bool on);
     const Jit& jit() const { return _jit; }
+    Jit& jit() { return _jit; }
 
 private:
     friend class Jit;
     friend struct JitCalls;
 
     // About as many instructions as an exit costs time
-    static constexpr uint32_t kLinger = 256, kClock = 1024;
-    static constexpr size_t kPages = 64, kInsns = 1024;
+    static constexpr uint32_t kLinger = 256, kClock = 1024, kSoftClock = 65536;
+    static constexpr size_t kPages = 64, kInsns = 4096;
 
     struct Page {
         uint64_t va = ~0ull, gpa = 0;
@@ -54,6 +55,7 @@ private:
         uint8_t bytes[kMaxInsn]{};
         Insn insn{};
         uint32_t hits = 0;
+        JitShape shape{};
         Region* region = nullptr;
     };
     struct Operand {
@@ -84,6 +86,7 @@ private:
     bool step_x87(const Insn& in);
     bool string(const Insn& in);
     uint32_t plane_run(const Insn& in, bool from, uint32_t most);
+    uint32_t ram_run(const Insn& in, bool from, uint32_t most);
     bool string_io(const Insn& in);
     bool multiply(const Insn& in, const Operand& o);
     bool ports_allowed() const;

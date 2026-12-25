@@ -64,6 +64,13 @@ struct RirBuilder {
         for (const Value a : args) addArg(i, a);
         return add(i);
     }
+    void tail_call_ind(uint32_t sig, Value fn, Value arg) {
+        const Value i = f->newInst(::Op::CallInd, IT_VOID, bb);
+        i->imm = sig;
+        addArg(i, fn), addArg(i, arg);
+        add(i);
+        ret();
+    }
 
     Block* block() { return f->newBlock(nullptr); }
     void link(Block* to) {
