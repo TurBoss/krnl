@@ -37,6 +37,7 @@ struct JitBlock {
 struct JitShape {
     uint8_t mode = 0, stack = 0; // bytes of addresses in the code and stack segments
     uint8_t flat = 0;            // the segments with all of the address space
+    uint8_t direct = 0;          // non-paged direct_ram fast path available
     bool operator==(const JitShape&) const = default;
 };
 
@@ -79,9 +80,13 @@ bool compile(Region& r);
 
 class Jit {
 public:
-    static constexpr int32_t kBudget = 1024;
+    static constexpr int32_t kBudget = 1024, kSoftBudget = 65536;
+    static constexpr uint32_t kCodeGranuleShift = 4; // 16-byte granularity in code_map
 
     explicit Jit(Interpreter& interpreter) : _i(interpreter) {}
+
+    int32_t budget() const;
+    const uint8_t* code_map();
 
     // The region at RIP, if there is one that is translated for the present shape
     Region* find(uint32_t va);
@@ -127,6 +132,7 @@ private:
     void connect(Region& r, const std::unordered_map<uint32_t, uint32_t>& at);
     void keep_code(Region& r);
     void mark_code_page(uint64_t gpa);
+    void mark_code_range(uint64_t gpa, uint32_t bytes);
     void changed(Region& r);
 
     Interpreter& _i;
@@ -136,6 +142,7 @@ private:
     std::unordered_map<Key, std::unique_ptr<Region>, Hash> _regions{};
     std::unordered_set<uint32_t> _patched{}; // addresses of such instructions
     std::vector<uint8_t> _code_pages{};      // by guest physical page
+    std::vector<uint8_t> _code_map{};        // 16-byte code map for [0, Vga::kWindow)
 };
 
 } // namespace vrtl

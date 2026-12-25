@@ -40,6 +40,14 @@ size_t Jit::Hash::operator()(const Key& k) const {
 
 Jit::Key Jit::key(uint32_t va) const { return {va, static_cast<uint32_t>(_i._g.cs.base), _i._shape}; }
 
+int32_t Jit::budget() const { return _i._machine.vm().software() ? kSoftBudget : kBudget; }
+
+const uint8_t* Jit::code_map() {
+    constexpr size_t kSlots = Vga::kWindow >> kCodeGranuleShift;
+    if (_code_map.empty()) _code_map.assign(kSlots, 0);
+    return _code_map.data();
+}
+
 void Jit::clear() {
     ++_code_gen;
     for (CacheEntry& e : _cache) e = CacheEntry{};
@@ -47,6 +55,7 @@ void Jit::clear() {
     _regions.clear();
     _patched.clear();
     _code_pages.clear();
+    if (!_code_map.empty()) memset(_code_map.data(), 0, _code_map.size());
     _i._state.flush();
 }
 
@@ -199,6 +208,16 @@ void Jit::mark_code_page(uint64_t gpa) {
     _i._state.flush();
 }
 
+void Jit::mark_code_range(uint64_t gpa, uint32_t bytes) {
+    mark_code_page(gpa);
+    if (!bytes || gpa >= Vga::kWindow) return;
+    (void)code_map();
+    // Any <=4-byte store starting at va overlaps [gpa, gpa+bytes) only if va in [gpa-3, gpa+bytes-1].
+    const uint64_t first = (gpa >= 3u ? gpa - 3u : 0u) >> kCodeGranuleShift;
+    const uint64_t last = std::min<uint64_t>(gpa + bytes - 1u, Vga::kWindow - 1u) >> kCodeGranuleShift;
+    for (uint64_t s = first; s <= last; ++s) _code_map[static_cast<size_t>(s)] = 1;
+}
+
 // Finds what the program patches, and gives up the translation.
 void Jit::changed(Region& r) {
     for (const JitInsn& n : r.insns) {
@@ -223,13 +242,13 @@ bool Jit::enter(Region& r) {
             if (!p || !p->host) return _i._ok = true, false;
             c.host = p->host + c.va % kPage;
             if (memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
-            mark_code_page(p->gpa);
+            mark_code_range(p->gpa + c.va % kPage, c.bytes);
         }
         for (Region::Field& f : r.fields) {
             const Interpreter::Page* const p = _i.page(f.va, false);
             if (!p || !p->host) return _i._ok = true, false;
             f.host = p->host + f.va % kPage;
-            mark_code_page(p->gpa);
+            mark_code_range(p->gpa + f.va % kPage, f.bytes);
             uint64_t v = 0;
             memcpy(&v, f.host, f.bytes);
             *f.value = extend(v, f.bytes);
@@ -237,7 +256,7 @@ bool Jit::enter(Region& r) {
         r.verified_gen = _code_gen;
     }
     _i._state.region = &r;
-    _i._state.budget = kBudget;
+    _i._state.budget = budget();
     _i._state.retry = 0;
     ++_counts.entered;
     return true;

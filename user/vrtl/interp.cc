@@ -691,7 +691,7 @@ bool Interpreter::attempt(const Insn& in) {
 
 // The segments as translated code uses them, which does not change them
 void Interpreter::set_shape() {
-    JitShape shape{_mode, _stack, 0};
+    JitShape shape{_mode, _stack, 0, 0};
     const abi::x86::VmSeg* const segments[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
     constexpr uint32_t kMost = 4;
     for (uint32_t i = 0; i < 6; ++i) {
@@ -706,6 +706,19 @@ void Interpreter::set_shape() {
         JitState::Segment& s = _state.segments[i];
         s = {static_cast<uint32_t>(segments[i]->base), end(false), end(true)};
         if (s.base == 0 && limit == 0xFFFFFFFFu && s.load_end && s.store_end) shape.flat = static_cast<uint8_t>(shape.flat | 1u << i);
+    }
+    _state.direct_ram = nullptr;
+    _state.direct_end = 0;
+    _state.code_map = nullptr;
+    if (!(_g.cr0 & kCr0Pg) && _machine.vm().ram_base() == 0) {
+        const uint64_t limit = std::min<uint64_t>(_machine.vm().ram_size(), Vga::kWindow);
+        uint8_t* const ram = limit >= 4 ? _machine.vm().ram_at(0, limit) : nullptr;
+        if (ram && _machine.vm().at(0, limit) == ram) {
+            _state.direct_ram = ram;
+            _state.direct_end = static_cast<uint32_t>(limit - 3u);
+            _state.code_map = _jit.code_map();
+            shape.direct = 1;
+        }
     }
     if (shape == _shape) return;
     _shape = shape;
@@ -725,9 +738,10 @@ Region* Interpreter::region(Cached& c) {
 // False if it did nothing
 bool Interpreter::run_region(Region& r, uint32_t& instructions) {
     const uint64_t rip = _g.rip;
+    const int32_t start = _jit.budget();
     r.code(&_state);
     _state.region = nullptr;
-    const uint32_t looped = static_cast<uint32_t>(Jit::kBudget - _state.budget);
+    const uint32_t looped = static_cast<uint32_t>(start - _state.budget);
     instructions = looped + r.blocks[0].count;
     return _g.rip != rip || looped > r.blocks[0].loop;
 }

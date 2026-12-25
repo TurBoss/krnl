@@ -20,18 +20,33 @@ static constexpr size_t kRegs = offsetof(JitState, g);
 void Lowering::flush_flags() {
     const Flags& f = _env.flags;
     if (!_env.flags_dirty) return;
-    keep(4, offsetof(JitState, flags), _b.c(static_cast<uint32_t>(f.op) | static_cast<uint32_t>(f.size) << 8));
-    if (f.a) keep(4, offsetof(JitState, a), f.a);
-    if (f.b) keep(4, offsetof(JitState, b), f.b);
-    if (f.op == FlagOp::kAdd || f.op == FlagOp::kSub || f.c) keep(4, offsetof(JitState, c), f.c ? f.c : _b.c(0));
+    _b.store(4, _flag_slot[0], _b.c(static_cast<uint32_t>(f.op) | static_cast<uint32_t>(f.size) << 8));
+    if (f.a) _b.store(4, _flag_slot[1], f.a);
+    if (f.b) _b.store(4, _flag_slot[2], f.b);
+    if (f.op == FlagOp::kAdd || f.op == FlagOp::kSub || f.c) _b.store(4, _flag_slot[3], f.c ? f.c : _b.c(0));
     _env.flags_dirty = false;
 }
 
 void Lowering::flush() {
     for (uint32_t i = 0; i < kGprs; ++i)
-        if (_env.dirty >> i & 1u) keep(4, kRegs + kGprOffset[i], _env.gpr[i]);
+        if (_env.dirty >> i & 1u) _b.store(4, _gpr_slot[i], _env.gpr[i]);
     _env.dirty = 0;
     flush_flags();
+}
+
+void Lowering::sync_flags() {
+    flush_flags();
+    keep(4, offsetof(JitState, flags), _b.load(4, _flag_slot[0]));
+    keep(4, offsetof(JitState, a), _b.load(4, _flag_slot[1]));
+    keep(4, offsetof(JitState, b), _b.load(4, _flag_slot[2]));
+    keep(4, offsetof(JitState, c), _b.load(4, _flag_slot[3]));
+}
+
+void Lowering::sync_state() {
+    flush();
+    for (uint32_t i = 0; i < kGprs; ++i) keep(4, kRegs + kGprOffset[i], _b.load(4, _gpr_slot[i]));
+    keep(4, offsetof(JitState, budget), _b.load(4, _budget_slot));
+    sync_flags();
 }
 
 Block* Lowering::leaving(Value rip, bool retry) {
@@ -39,7 +54,7 @@ Block* Lowering::leaving(Value rip, bool retry) {
     const Env env = _env;
     _b.bb = leave;
     if (rip->op == ::Op::Const) rip = _b.word(static_cast<intptr_t>(rip->imm));
-    flush();
+    sync_state();
     keep(4, kRegs + offsetof(abi::x86::VmRegs, rip), rip);
     if (retry) keep(4, offsetof(JitState, retry), _b.c(1));
     _b.ret();
@@ -49,13 +64,13 @@ Block* Lowering::leaving(Value rip, bool retry) {
 }
 
 void Lowering::leave(Value rip) {
-    flush();
+    sync_state();
     keep(4, kRegs + offsetof(abi::x86::VmRegs, rip), rip);
     _b.ret();
 }
 
 Value Lowering::gpr(uint32_t n) {
-    if (!_env.gpr[n]) _env.gpr[n] = kept(4, kRegs + kGprOffset[n]);
+    if (!_env.gpr[n]) _env.gpr[n] = _b.load(4, _gpr_slot[n]);
     return _env.gpr[n];
 }
 
@@ -77,7 +92,7 @@ void Lowering::set_reg(uint32_t n, uint32_t bytes, Value v) {
 }
 
 void Lowering::step(const JitInsn& n) {
-    flush();
+    sync_state();
     keep(4, kRegs + offsetof(abi::x86::VmRegs, rip), _b.c(n.rip));
     const Value ok = _b.call(_calls.step, {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
     Block *const next = _b.block(), *const leave = _b.block();
@@ -85,6 +100,11 @@ void Lowering::step(const JitInsn& n) {
     _b.bb = leave;
     _b.ret();
     _b.bb = next;
+    for (uint32_t i = 0; i < kGprs; ++i) _b.store(4, _gpr_slot[i], kept(4, kRegs + kGprOffset[i]));
+    _b.store(4, _flag_slot[0], kept(4, offsetof(JitState, flags)));
+    _b.store(4, _flag_slot[1], kept(4, offsetof(JitState, a)));
+    _b.store(4, _flag_slot[2], kept(4, offsetof(JitState, b)));
+    _b.store(4, _flag_slot[3], kept(4, offsetof(JitState, c)));
     _env = Env{};
 }
 
@@ -162,11 +182,39 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
     flip ? _b.br(k, next, taken) : _b.br(k, taken, next);
 }
 
+bool Lowering::flags_dead_after(const JitBlock& b, uint32_t k) const {
+    for (uint32_t j = k + 1u; j < b.first + b.count; ++j) {
+        const Insn& in = _region.insns[j].in;
+        if (flow(in) != Flow::kPlain) return false;
+        const uint32_t op = in.op;
+        if (op & kOp0F) return false;
+        // Stop before any memory operand (could fault/retry) or flag reader.
+        if (in.mod != 3) return false;
+        if (op < 0x40) {
+            const uint32_t kind = op >> 3;
+            if (kind == 2 || kind == 3) return false; // ADC / SBB read CF
+            return true;                              // ADD/OR/AND/SUB/XOR/CMP overwrite all 6 flags
+        }
+        if (op == 0x80 || op == 0x81 || op == 0x83) {
+            const uint32_t kind = in.reg & 7u;
+            if (kind == 2 || kind == 3) return false;
+            return true;
+        }
+        if (op == 0x84 || op == 0x85 || op == 0xA8 || op == 0xA9) return true; // TEST
+        // Safe reg-only non-flag-reading ops we can look past: MOV/XCHG/B0..BF/NOP
+        if (op == 0x86 || op == 0x87 || op == 0x88 || op == 0x89 || op == 0x8A || op == 0x8B ||
+            (op >= 0x90 && op <= 0x99) || (op >= 0xB0 && op <= 0xBF))
+            continue;
+        return false;
+    }
+    return false;
+}
+
 void Lowering::block(uint32_t i) {
     const JitBlock& b = _region.blocks[i];
     if (b.loop) {
-        const Value budget = _b.op(::Op::Sub, _b.sext(kept(4, offsetof(JitState, budget)), 4), _b.c(b.loop));
-        keep(4, offsetof(JitState, budget), budget);
+        const Value budget = _b.op(::Op::Sub, _b.sext(_b.load(4, _budget_slot), 4), _b.c(b.loop));
+        _b.store(4, _budget_slot, budget);
         Block* const on = _b.block();
         _b.br(is(::Op::LtS, budget, _b.c(0)), leaving(_b.c(_region.insns[b.first].rip), false), on, 1);
         _b.bb = on;
@@ -175,7 +223,7 @@ void Lowering::block(uint32_t i) {
         const JitInsn& n = _region.insns[k];
         _insn = &n;
         const bool last = k + 1u == b.first + b.count;
-        if (flow(n.in) == Flow::kPlain && !(n.in.op & kOp0F ? plain_0f(n) : plain(n))) step(n);
+        if (flow(n.in) == Flow::kPlain && !(n.in.op & kOp0F ? plain_0f(n) : plain(n, flags_dead_after(b, k)))) step(n);
         if (last) end(b, n);
     }
 }
@@ -185,6 +233,32 @@ void Lowering::run() {
     _b.bb = _b.block();
     _state = _b.add(_b.f->newInst(::Op::Arg, IT_W, _b.bb));
     _state->imm = 0;
+    for (uint32_t i = 0; i < kGprs; ++i) {
+        _gpr_slot[i] = _b.slot(4, 4);
+        _b.store(4, _gpr_slot[i], kept(4, kRegs + kGprOffset[i]));
+    }
+    _budget_slot = _b.slot(4, 4);
+    _b.store(4, _budget_slot, kept(4, offsetof(JitState, budget)));
+    _flag_slot[0] = _b.slot(4, 4);
+    _b.store(4, _flag_slot[0], kept(4, offsetof(JitState, flags)));
+    _flag_slot[1] = _b.slot(4, 4);
+    _b.store(4, _flag_slot[1], kept(4, offsetof(JitState, a)));
+    _flag_slot[2] = _b.slot(4, 4);
+    _b.store(4, _flag_slot[2], kept(4, offsetof(JitState, b)));
+    _flag_slot[3] = _b.slot(4, 4);
+    _b.store(4, _flag_slot[3], kept(4, offsetof(JitState, c)));
+    for (uint32_t s = 0; s < 6; ++s) {
+        if (_shape.flat >> s & 1u) continue;
+        const size_t off = offsetof(JitState, segments) + s * sizeof(JitState::Segment);
+        _seg_base[s] = kept(4, off + offsetof(JitState::Segment, base));
+        _seg_load_end[s] = kept(4, off + offsetof(JitState::Segment, load_end));
+        _seg_store_end[s] = kept(4, off + offsetof(JitState::Segment, store_end));
+    }
+    if (_shape.direct) {
+        _direct_ram = kept(sizeof(uintptr_t), offsetof(JitState, direct_ram));
+        _direct_end = kept(4, offsetof(JitState, direct_end));
+        _code_map = kept(sizeof(uintptr_t), offsetof(JitState, code_map));
+    }
     _b.br(target(0, _region.rip));
     while (!_todo.empty()) {
         const Todo t = _todo.back();

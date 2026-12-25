@@ -38,6 +38,9 @@ struct JitState {
     uint32_t retry = 0;  // the code returned before an instruction that the interpreter has to carry out
     Segment segments[6]{};
     Line lines[kLines]{};
+    uint8_t* direct_ram = nullptr;
+    const uint8_t* code_map = nullptr; // 1 byte per 16 bytes of [0, direct_end), non-zero if code overlaps [va, va+3]
+    uint32_t direct_end = 0;           // va < direct_end is contiguous RAM with no VGA/shown windows
     Interpreter* interpreter = nullptr;
     const Region* region = nullptr; // that runs
 

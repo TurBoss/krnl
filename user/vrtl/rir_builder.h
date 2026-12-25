@@ -41,6 +41,13 @@ struct RirBuilder {
     Value flip(Value k) { return op(::Op::Xor, k, c(1)); }
 
     Value at(Value base, uint32_t offset) { return offset ? op(::Op::Add, base, word(static_cast<intptr_t>(offset))) : base; }
+    Value slot(uint32_t bytes, uint32_t align) {
+        const u32 idx = f->slots.n;
+        f->slots.push(Slot{bytes, align});
+        const Value i = f->newInst(::Op::Slot, IT_W, bb);
+        i->imm = idx;
+        return add(i);
+    }
     Value load(uint32_t bytes, Value address) {
         const Value i = f->newInst(::Op::Load, IT_W, bb, IRFunc::zeroLoc, address);
         i->size = static_cast<u8>(bytes);

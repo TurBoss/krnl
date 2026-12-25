@@ -19,8 +19,10 @@ Value Lowering::carry() {
     default: break;
     }
     constexpr uint32_t kBelow = 2;
-    flush_flags();
-    return _b.call(_calls.condition, {_state, _b.c(kBelow)}, true);
+    sync_flags();
+    const Value r = _b.call(_calls.condition, {_state, _b.c(kBelow)}, true);
+    _b.store(4, _flag_slot[0], _b.c(0));
+    return r;
 }
 
 // As 0 or 1, or nullptr if that takes a call
@@ -65,8 +67,10 @@ Value Lowering::condition(uint32_t cc) {
         default: break;
         }
     }
-    flush_flags();
-    return _b.call(_calls.condition, {_state, _b.c(cc)}, true);
+    sync_flags();
+    const Value r = _b.call(_calls.condition, {_state, _b.c(cc)}, true);
+    _b.store(4, _flag_slot[0], _b.c(0));
+    return r;
 }
 
 } // namespace vrtl

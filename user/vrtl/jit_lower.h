@@ -51,6 +51,8 @@ private:
     Value kept(uint32_t bytes, size_t offset) { return _b.load(bytes, _b.at(_state, static_cast<uint32_t>(offset))); }
     void flush();
     void flush_flags();
+    void sync_flags(); // flush_flags + copy flag slots to JitState (for vrtl_condition / exit / step)
+    void sync_state(); // flush + copy GPR, budget, and flag slots to JitState (for exit / step)
     Block* leaving(Value rip, bool retry); // a block that returns from here
     Block* retry() { return leaving(_b.c(_insn->rip), true); }
     Value gpr(uint32_t n);
@@ -84,7 +86,8 @@ private:
     void shift_double(const Insn& in);
     void multiply(Value a, Value b, bool sign, Value& low, Value& high);
     void multiply_low(const Insn& in, Value a, Value b);
-    bool plain(const JitInsn& n); // false if the interpreter has to do it
+    bool flags_dead_after(const JitBlock& b, uint32_t k) const;
+    bool plain(const JitInsn& n, bool flags_dead); // false if the interpreter has to do it
     bool plain_0f(const JitInsn& n);
     void step(const JitInsn& n);
 
@@ -103,6 +106,11 @@ private:
     const Calls _calls;
     const JitInsn* _insn = nullptr;
     Value _state = nullptr;
+    Value _gpr_slot[kGprs]{};
+    Value _budget_slot = nullptr;
+    Value _flag_slot[4]{};
+    Value _direct_ram = nullptr, _direct_end = nullptr, _code_map = nullptr;
+    Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
     Env _env{};
     std::vector<Block*> _blocks{};
     std::vector<Todo> _todo{};

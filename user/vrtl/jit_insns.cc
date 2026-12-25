@@ -88,7 +88,7 @@ void Lowering::multiply_low(const Insn& in, Value a, Value b) {
     set_flags({FlagOp::kProduct, static_cast<uint8_t>(bytes), more, nullptr, nullptr, nullptr});
 }
 
-bool Lowering::plain(const JitInsn& n) {
+bool Lowering::plain(const JitInsn& n, bool flags_dead) {
     const Insn& in = n.in;
     const uint32_t op = in.op, bytes = in.size, which = in.reg & 7u;
     Flags flags{};
@@ -167,7 +167,19 @@ bool Lowering::plain(const JitInsn& n) {
     case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF: set_reg(in.rm, bytes, immediate(n, bytes)); return true;
     case 0xC0: case 0xC1: case 0xD0: case 0xD1: {
         const uint32_t by = op < 0xD0 ? static_cast<uint32_t>(in.imm) & 31u : 1u;
-        if (n.patched || which < 4 || by == 0 || by >= bytes * 8u) return false;
+        if (n.patched) return false;
+        if ((which == 0 || which == 1) && flags_dead) {
+            const uint32_t w = bytes * 8u, rot = by % w;
+            if (rot) {
+                const uint32_t left = which == 0 ? rot : w - rot;
+                const Place p = place(in);
+                const Value a = get(p, bytes);
+                const Value r = _b.zext(_b.op(::Op::Or, _b.op(::Op::Shl, a, _b.c(left)), _b.op(::Op::ShrL, a, _b.c(w - left))), bytes);
+                put(p, bytes, r);
+            }
+            return true;
+        }
+        if (which < 4 || by == 0 || by >= bytes * 8u) return false;
         shift(which, place(in), bytes, by);
         return true;
     }

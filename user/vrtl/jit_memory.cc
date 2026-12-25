@@ -8,16 +8,27 @@
 
 namespace vrtl {
 
-// Goes to slow unless it is RAM within one page that JitState::lines has.
+// Goes to slow unless it is direct RAM (non-paged, SMC-safe) or RAM within one page that JitState::lines has.
 Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block* slow) {
     Value va = offset;
     if (!(_shape.flat >> seg & 1u)) {
-        const size_t s = offsetof(JitState, segments) + seg * sizeof(JitState::Segment);
         Block* const inside = _b.block();
-        const Value end = kept(4, s + (write ? offsetof(JitState::Segment, store_end) : offsetof(JitState::Segment, load_end)));
+        const Value end = write ? _seg_store_end[seg] : _seg_load_end[seg];
         _b.br(is(::Op::LtU, offset, end), inside, slow, RirBuilder::kLikely);
         _b.bb = inside;
-        va = _b.sum(offset, kept(4, s + offsetof(JitState::Segment, base)));
+        va = _b.sum(offset, _seg_base[seg]);
+    }
+    if (_shape.direct) {
+        Block* const in_ram = _b.block();
+        _b.br(is(::Op::LtU, va, _direct_end), in_ram, slow, RirBuilder::kLikely);
+        _b.bb = in_ram;
+        if (write) {
+            Block* const clean = _b.block();
+            const Value mark = _b.load(1, _b.op(::Op::Add, _code_map, _b.op(::Op::ShrL, va, _b.c(Jit::kCodeGranuleShift))));
+            _b.br(is(::Op::Eq, mark, _b.c(0)), clean, slow, RirBuilder::kLikely);
+            _b.bb = clean;
+        }
+        return _b.op(::Op::Add, _direct_ram, va);
     }
     static_assert(sizeof(JitState::Line) == 16);
     const Value index = _b.op(::Op::And, _b.op(::Op::ShrL, va, _b.c(JitState::kPageShift - 4u)), _b.c((JitState::kLines - 1u) << 4));
