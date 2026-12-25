@@ -1637,7 +1637,7 @@ $(USER_DIR)/parport-drv.elf: srv/parport-drv/main.cc srv/parport-drv/parport.h i
 USB_CLIENT_OBJS := $(USER_DIR)/usb_client.o $(USER_DIR)/usb_desc.o $(USER_DIR)/usb_pipe.o
 USB_SRV_OBJS := $(USER_DIR)/usb_srv.o $(USER_DIR)/usb_bus.o $(USER_DIR)/usb_pipe.o \
 	$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o $(USER_DIR)/usb_dwc2.o $(USER_DIR)/usb_dwc3.o
-USB_HDRS := user/common/klog.h usb/core/usb.h usb/core/usb_client.h usb/usb-srv/bus.h $(ABI_HDRS) \
+USB_HDRS := user/common/klog.h user/common/usb_boards.h usb/core/usb.h usb/core/usb_client.h usb/usb-srv/bus.h $(ABI_HDRS) \
 	user/common/vec.h user/common/mem.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
 PCI_CLIENT_H := user/common/pci_client.h user/common/klog.h user/common/ring_client.h
 BLK_DRV_H := blk/drivers/blk_drv.h $(PCI_CLIENT_H)
@@ -2041,7 +2041,7 @@ $(USER_DIR)/vmtest.elf: tests/vmtest/main.cc $(wildcard tests/vmtest/*.h include
 	$(CXX) $(USER_CXXFLAGS) -c tests/vmtest/main.cc -o $(USER_DIR)/vmtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vmtest.o $(LIBC_LIB)
 
-$(USER_DIR)/init.elf: user/init/main.cc user/common/accounts.h user/common/klog.h user/common/pci_client.h user/common/volume.h user/common/read_all.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
+$(USER_DIR)/init.elf: user/init/main.cc user/common/accounts.h user/common/klog.h user/common/pci_client.h user/common/volume.h user/common/read_all.h user/common/usb_boards.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) $(RIVR_SHELL_FLAGS) -DKRNL_USER_ARCH=\"$(ARCH)\" -c user/init/main.cc -o $(USER_DIR)/init.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/init.o $(USER_LIB)

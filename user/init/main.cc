@@ -6,6 +6,7 @@
 #include "../common/klog.h"
 #include "../common/pci_client.h"
 #include "../common/read_all.h"
+#include "../common/usb_boards.h"
 #include "../common/volume.h"
 #include "../common/ring_client.h"
 #include "gpu_plan.h"
@@ -898,10 +899,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     // blk-srv and the other class drivers are waiting for it.
     ManagedSvc& usb = daemons[11];
-    const bool board_usb = file_contains(ring, "/dev/dt", "compat=allwinner,sun50i-a64-ohci") ||
-                           file_contains(ring, "/dev/dt", "compat=brcm,bcm2835-usb") ||
-                           file_contains(ring, "/dev/dt", "compat=generic-ohci") ||
-                           file_contains(ring, "/dev/dt", "compat=generic-ehci");
+    const bool board_usb = usr::board_has_usb(ring);
     if (board_usb || file_contains(ring, "/dev/pci", "cls=0c:03"))
         usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
     if (board_usb && usb.pid >= 0) {
