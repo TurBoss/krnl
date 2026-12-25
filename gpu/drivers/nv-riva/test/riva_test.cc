@@ -55,6 +55,7 @@ using fb::riva::g_riva;
 namespace R = fb::riva;
 
 uint32_t g_chipset = 0x05;
+uint64_t g_base_seed = 1;
 bool kelvin() { return g_chipset >= 0x20; }
 uint32_t vram_size() { return (kelvin() ? 64u : 16u) << 20; } // the hierarchical depth buffer of NV25 below the cursor
 
@@ -344,27 +345,59 @@ void test_zcomp() {
 
 } // namespace
 
+// Each case draws from a stream of its own, so that new cases leave the others' scenes alone; the cases that do not
+// open the card themselves get a new one. RIVA_TEST="<case>" runs that case alone; a failed case prints
+// RIVA_CASE="<card>, <case>=<seed>" (';' separated list): those alone replay
+void run(const char* name, const std::function<void()>& f, bool open = true) {
+    const char* only = getenv("RIVA_TEST");
+    if (only && strcmp(only, name)) return;
+    const std::string key = std::string(card_name()) + ", " + name;
+    uint64_t h = 0xcbf29ce484222325ull ^ g_base_seed; // FNV-1a of card and case, then the murmur3 finaliser
+    for (const char* q = key.c_str(); *q; ++q) h = (h ^ static_cast<uint8_t>(*q)) * 0x100000001b3ull;
+    h ^= h >> 33, h *= 0xff51afd7ed558ccdull, h ^= h >> 33;
+    uint64_t cs = h;
+    if (const char* replay = getenv("RIVA_CASE")) {
+        bool hit = false;
+        for (std::string_view l = replay; !l.empty();) {
+            const size_t end = std::min(l.find(';'), l.size()), eq = l.substr(0, end).rfind('=');
+            if (eq != std::string_view::npos && l.substr(0, eq) == key)
+                hit = true, cs = strtoull(std::string(l.substr(eq + 1, end - eq - 1)).c_str(), nullptr, 0);
+            l.remove_prefix(std::min(end + 1, l.size()));
+        }
+        if (!hit) return;
+    }
+    if (open) open_card();
+    g_where = key;
+    const int failed = g_fail;
+    g_seed = cs;
+    f();
+    if (g_fail != failed) printf("%s: RIVA_CASE=\"%s=%#llx\"\n", key.c_str(), key.c_str(), static_cast<unsigned long long>(cs));
+}
+
 int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
-    g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
+    g_base_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
-    const char* only = getenv("RIVA_ONLY"); // chipset of the pictures alone
-    test_pll(), test_pll_nv3();
+    const char* only = getenv("RIVA_ONLY"); // chipset of the cards alone
+    g_chipset = 0x05;
+    run("PLL", test_pll, false), run("NV03 PLL", test_pll_nv3, false);
     for (const uint32_t chipset : {0x03u, 0x05u, 0x11u, 0x20u, 0x25u}) {
         g_chipset = chipset;
-        if (only) {
-            if (strtoul(only, nullptr, 16) == chipset) open_card(), test_pictures(rounds);
-            continue;
-        }
+        if (only && strtoul(only, nullptr, 16) != chipset) continue;
+        auto pictures = [rounds] { test_pictures(rounds); };
+        auto twod = [rounds] { test_2d(rounds); };
         if (chipset == 0x03) {
-            test_display_nv3(), test_notes_nv3(), test_wrap(), test_probe_nv3(), test_dma_nv3();
-            test_upload_nv3(), test_levels_nv3(), test_2d(rounds), test_pictures(rounds), test_max_lod_nv3();
+            run("display", test_display_nv3, false), run("notes", test_notes_nv3, false), run("push buffer wrap", test_wrap, false);
+            run("probe", test_probe_nv3), run("DMA", test_dma_nv3), run("upload", test_upload_nv3), run("levels", test_levels_nv3);
+            run("2D", twod), run("pictures", pictures), run("largest level", test_max_lod_nv3);
             continue;
         }
-        test_display(), test_notes(), test_wrap(), test_tiles(), test_zcomp();
-        open_card();
-        test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
-        if (kelvin()) test_dot3_alpha();
+        run("display", test_display, false), run("notes", test_notes, false), run("push buffer wrap", test_wrap, false);
+        run("tile regions", [] { test_tiles(); }, false), run("Z compression", test_zcomp, false);
+        run("upload", test_upload), run("levels", test_levels), run("2D", twod);
+        run("render to texture", [rounds] { test_render_to_texture(rounds); }), run("pictures", pictures);
+        run("largest level", test_max_lod);
+        if (kelvin()) run("DOT3_RGBA alpha", test_dot3_alpha);
     }
     printf("RIVA TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
