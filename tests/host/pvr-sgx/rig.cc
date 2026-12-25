@@ -89,14 +89,17 @@ P::State Rig::state(const Image& color, const Image* zs) {
     return st;
 }
 
-void Rig::clear(const P::State& st, uint32_t mask, uint32_t argb, float depth, uint8_t stencil) {
+void clear_on(fb::FbDev& fb, const P::State& st, uint32_t mask, uint32_t argb, float depth, uint8_t stencil) {
     P::Clear c;
     c.mask = mask | abi::kPipeClearNoMasks, c.depth = depth, c.stencil = stencil;
     for (int i = 0; i < 4; ++i) c.color[i] = static_cast<float>(argb >> (i == 3 ? 24 : 16 - 8 * i) & 255) / 255.0f;
-    check(fb->pipe_raster_clear(fb.get(), st, c) == fb::FbDev::RasterResult::kSubmitted, "clear %x declined", mask);
+    check(fb.pipe_raster_clear(&fb, st, c) == fb::FbDev::RasterResult::kSubmitted, "clear %x declined", mask);
 }
 
-void Rig::draw(P::State& st, const Program& p, const std::vector<Vtx>& v, abi::PipePrim prim, const float* mvp, const std::vector<float>* fc) {
+void Rig::clear(const P::State& st, uint32_t mask, uint32_t argb, float depth, uint8_t stencil) { clear_on(*fb, st, mask, argb, depth, stencil); }
+
+fb::FbDev::RasterResult draw_on(fb::FbDev& fb, P::State& st, const Program& p, const std::vector<Vtx>& v, abi::PipePrim prim, const float* mvp,
+                                const std::vector<float>* fc) {
     static const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     st.vs_ir = &p.vs, st.fs_ir = &p.fs;
     st.vb[0].mem = {reinterpret_cast<uintptr_t>(v.data()), v.size() * sizeof(Vtx)}, st.vb[0].stride = sizeof(Vtx);
@@ -108,7 +111,11 @@ void Rig::draw(P::State& st, const Program& p, const std::vector<Vtx>& v, abi::P
     if (fc) st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(fc->data()), st.cb[1][0].bytes = static_cast<uint32_t>(fc->size() * 4);
     P::Draw d;
     d.prim = prim, d.count = static_cast<uint32_t>(v.size());
-    const auto r = fb->pipe_raster(fb.get(), st, d);
+    return fb.pipe_raster(&fb, st, d);
+}
+
+void Rig::draw(P::State& st, const Program& p, const std::vector<Vtx>& v, abi::PipePrim prim, const float* mvp, const std::vector<float>* fc) {
+    const auto r = draw_on(*fb, st, p, v, prim, mvp, fc);
     check(r == fb::FbDev::RasterResult::kSubmitted, "draw declined: mask %x detail %x", pipe->decline_mask(), pipe->decline_detail());
 }
 

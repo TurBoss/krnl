@@ -5,6 +5,7 @@
 #include "cores.h"
 #include "display.h"
 #include "ethernet.h"
+#include "gpu.h"
 #include "nand.h"
 #include "sd_slot.h"
 #include "wifi.h"
@@ -294,6 +295,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
     add_sd_slot();
     add_ethernet();
     add_display(g_cmdline);
+    add_gpu();
     add_nand();
     add_wifi();
     const uint32_t cpus = cores_init();

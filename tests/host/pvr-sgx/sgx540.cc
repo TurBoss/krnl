@@ -133,6 +133,23 @@ void copies() {
     r.finish("copies");
 }
 
+// A page flip shows the buffer that was drawn, rendered in place or not (a height that is no multiple of a tile)
+void flips(uint32_t gen, uint32_t rev, uint32_t w, uint32_t h, bool clear_only) {
+    Rig r(gen, rev, w, h);
+    Image im(w, h);
+    const auto* back = r.fb->pixels + w * h;
+    im.s.mem = {reinterpret_cast<uintptr_t>(back), uint64_t{w} * h * 4};
+    for (uint32_t i = 1; i < 3; ++i) {
+        auto st = r.state(im);
+        r.clear(st, abi::kPipeClearColor, 0xff000000u + i);
+        if (!clear_only) r.draw(st, program(kVs, kFs), quad(-1, -1, 0, 0, 0, 0xff0000ffu));
+        check(r.pipe->flush_for_flip(w * h * 4), "flip");
+        const uint32_t got = r.scanout()[w * h + w - 1];
+        check(got == 0xff000000u + i, "SGX%u %ux%u%s: flip %u shows %08x", gen, w, h, clear_only ? " clear" : "", i, got);
+    }
+    r.finish("flips");
+}
+
 void unmapped_scanout() {
     Rig r(540, kRev, 320, 240, false);
     check(!r.fb->pipe_raster_present, "present to a scanout the core does not see");
@@ -166,6 +183,8 @@ void checks540() {
     in_place();
     copies();
     unmapped_scanout();
+    for (const bool clear : {false, true})
+        for (const uint32_t h : {256u, 120u}) flips(540, kRev, 512, h, clear), flips(535, 0x00010201, 512, h, clear);
     regions();
 }
 

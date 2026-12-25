@@ -13,5 +13,6 @@ const std::vector<Scene>& scenes();
 
 void words540();  // words.cc
 void checks540(); // sgx540.cc
+void attach540(); // attach.cc
 
 } // namespace rig

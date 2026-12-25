@@ -164,7 +164,7 @@ bool psb_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, u
     for (uint32_t i = 0; i < 64u * 64u; ++i) {
         dst[i] = abi::cpu_to_le32(argb64x64[i]);
     }
-    psb_sgx_cache_flush(d, reinterpret_cast<const void*>(d->cursor_va), kPsbCursorBytes);
+    pvr::sgx::cpu_cache_flush(d->ring, reinterpret_cast<const void*>(d->cursor_va), kPsbCursorBytes);
 
     d->cursor_hot_x = hot_x < 64u ? hot_x : 0u;
     d->cursor_hot_y = hot_y < 64u ? hot_y : 0u;

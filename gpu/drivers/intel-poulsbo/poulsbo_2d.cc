@@ -39,150 +39,22 @@ bool psb_hw_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w,
 }
 
 // --- Diagnostics Status Hook (/dev/fb0/ctl) ---
-void append_str(gpu::Vec<char>& out, const char* s) {
-    while (*s) (void)out.push(*s++);
-}
-
-void append_u32(gpu::Vec<char>& out, uint32_t v) {
-    char buf[16];
-    uint32_t n = 0;
-    if (v == 0u) {
-        buf[n++] = '0';
-    } else {
-        while (v > 0u) {
-            buf[n++] = static_cast<char>('0' + (v % 10u));
-            v /= 10u;
-        }
-    }
-    while (n > 0u) (void)out.push(buf[--n]);
-}
-
-void append_hex32(gpu::Vec<char>& out, uint32_t v) {
-    append_str(out, "0x");
-    for (int shift = 28; shift >= 0; shift -= 4) {
-        (void)out.push("0123456789abcdef"[(v >> shift) & 0xFu]);
-    }
-}
-
 void psb_hw_status(FbDev* self, gpu::Vec<char>& out) {
     const auto* d = reinterpret_cast<const PoulsboDev*>(self);
-    append_str(out, " pipe=");
-    append_str(out, d->active_pipe == Pipe::kB ? "B" : "A");
-    append_str(out, " gtt_pages=");
-    append_u32(out, d->gtt_valid_pages);
-    if (d->sgx.ready()) {
-        append_str(out, " sgx=");
-        append_str(out, d->sgx.core_name());
-        append_str(out, " rev=");
-        append_hex32(out, d->sgx.core_rev());
-        append_str(out, " twod=");
-        append_u32(out, d->sgx.twod_ready() ? 1u : 0u);
-        append_str(out, " threed=");
-        append_u32(out, d->sgx.threed_ready() ? 1u : 0u);
-        append_str(out, " jobs=");
-        append_u32(out, d->sgx.twod_jobs());
-        append_str(out, " frames=");
-        append_u32(out, d->sgx.threed_frames());
-        append_str(out, " oom=");
-        append_u32(out, d->sgx.threed_ooms());
-        if (d->sgx.last_3d_err()) {
-            append_str(out, " err3d=");
-            append_u32(out, d->sgx.last_3d_err());
-        }
-        append_str(out, " faults=");
-        append_u32(out, d->sgx.fault_count());
-        if (d->sgx_pipe.decline_mask()) {
-            append_str(out, " dec=");
-            append_hex32(out, d->sgx_pipe.decline_mask());
-            append_str(out, "/");
-            append_hex32(out, d->sgx_pipe.decline_detail());
-        }
-        if (d->sgx_pipe.prof_frames()) {
-            append_str(out, " prof=");
-            append_u32(out, d->sgx_pipe.prof_geom_avg_us());
-            append_str(out, "(");
-            append_u32(out, d->sgx_pipe.prof_vs_avg_us());
-            append_str(out, ")/");
-            append_u32(out, d->sgx_pipe.prof_tex_avg_us());
-            append_str(out, "/");
-            append_u32(out, d->sgx_pipe.prof_submit_avg_us());
-            append_str(out, "/");
-            append_u32(out, d->sgx_pipe.prof_present_avg_us());
-            append_str(out, "/");
-            append_u32(out, d->sgx_pipe.prof_zup_avg_us());
-            append_str(out, " sgx=");
-            append_u32(out, d->sgx.prof_ta_avg_us());
-            append_str(out, "/");
-            append_u32(out, d->sgx.prof_ras_avg_us());
-            append_str(out, "/");
-            append_u32(out, d->sgx.prof_max_ntemps());
-            append_str(out, " wait3d=");
-            append_u32(out, d->sgx_pipe.prof_wait3d_avg_us());
-            append_str(out, "/");
-            append_hex32(out, d->sgx_pipe.prof_wait3d_who());
-            append_str(out, " fs=");
-            append_u32(out, d->sgx.prof_fast_draws());
-            append_str(out, "/");
-            append_u32(out, d->sgx.prof_slow_draws());
-            append_str(out, "/");
-            append_u32(out, d->sgx.prof_rmw_draws());
-            append_str(out, " zls=");
-            append_u32(out, d->sgx.prof_load_col());
-            append_str(out, "/");
-            append_u32(out, d->sgx.prof_load_z());
-            append_str(out, "/");
-            append_u32(out, d->sgx.prof_store_z());
-            append_str(out, " rb=");
-            append_u32(out, d->sgx.prof_rb_w());
-            append_str(out, "x");
-            append_u32(out, d->sgx.prof_rb_h());
-            append_str(out, " tcl=");
-            append_u32(out, d->sgx_pipe.prof_tcl_hw());
-            append_str(out, "/");
-            append_u32(out, d->sgx_pipe.prof_tcl_sw());
-            if (d->sgx.prof_max_vs_insns()) {
-                append_str(out, " vs=");
-                append_u32(out, d->sgx.prof_max_vs_insns());
-                append_str(out, "/");
-                append_u32(out, d->sgx.prof_max_vs_ntemps());
-                append_str(out, " mvp=");
-                append_u32(out, d->sgx_pipe.prof_mvp_hits());
-                append_str(out, "/");
-                append_u32(out, d->sgx_pipe.prof_mvp_misses());
-            }
-            if (d->sgx_pipe.prof_tcl_bail()) {
-                append_str(out, " tb=");
-                append_hex32(out, d->sgx_pipe.prof_tcl_bail());
-            }
-            append_str(out, " fvs=");
-            append_u32(out, d->sgx_pipe.prof_fvs_hits());
-            append_str(out, "/");
-            append_u32(out, d->sgx_pipe.prof_fvs_misses());
-            if (d->sgx_pipe.prof_slow_bail()) {
-                append_str(out, " bail=");
-                append_hex32(out, d->sgx_pipe.prof_slow_bail());
-            }
-        }
-    }
+    (void)out.fmt(" pipe=%s gtt_pages=%u", d->active_pipe == Pipe::kB ? "B" : "A", d->gtt_valid_pages);
+    pvr::sgx::append_status(out, d->sgx, d->sgx_pipe);
 }
 
 void psb_init_sgx(PoulsboDev& d) {
-    if (d.mmio_size <= kPsbSgxOffset + 0x5000u) return;
+    if (!d.ring || d.mmio_size <= kPsbSgxOffset + 0x5000u) return;
 
     pvr::sgx::PlatformOps ops{};
     ops.mmio_base        = d.mmio + kPsbSgxOffset;
     ops.mmio_size        = (d.mmio_size - kPsbSgxOffset < kPsbSgxMaxSize)
                          ? (d.mmio_size - kPsbSgxOffset)
                          : kPsbSgxMaxSize;
-    ops.ctx              = &d;
-    ops.now_us           = psb_sgx_now_us;
+    pvr::sgx::ring_host_ops(ops, *d.ring, true);
     ops.delay_us         = psb_sgx_delay_us;
-    ops.dma_alloc_page   = psb_sgx_dma_alloc_page;
-    ops.dma_free_page    = psb_sgx_dma_free_page;
-    ops.dma_alloc_buf    = psb_sgx_dma_alloc_buf;
-    ops.dma_free_buf     = psb_sgx_dma_free_buf;
-    ops.cache_clean      = psb_sgx_cache_flush;
-    ops.cache_invalidate = psb_sgx_cache_flush;
 
     if (!d.sgx.init(ops)) {
         if (d.ring) usr::KlogLine(*d.ring).s("[poulsbo] PowerVR SGX init failed; falling back to display-only");

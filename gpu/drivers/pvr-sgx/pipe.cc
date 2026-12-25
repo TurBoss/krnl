@@ -456,7 +456,33 @@ bool Pipe::flush_for_flip(uint32_t vram_off) {
         const bool same_target = try_direct_vram_off(pass_color_, pass_vram) && pass_vram == vram_off;
         if (!execute_pass(false, same_target, false)) return false;
     }
-    return complete_pending_3d(true, 1u << 1);
+    if (!complete_pending_3d(true, 1u << 1)) return false;
+    // What could not be rendered in place is still in the render target
+    if (!resident_valid_ || resident_color_.mem.vram != fb_cpu_base_ + vram_off) return true;
+    return copy_target_to_display() || copy_target_to_host();
+}
+
+void Pipe::evict_textures(uint64_t start, uint64_t bytes) {
+    for (uint32_t i = 0u; i < tex_cache_count_; ) {
+        const auto& e = tex_cache_[i];
+        if (e.mem_start < start + bytes && start < e.mem_start + e.mem_size) {
+            tex_cache_[i] = tex_cache_[--tex_cache_count_];
+        } else {
+            ++i;
+        }
+    }
+}
+
+// By the GPU, for a surface in the display's memory; false leaves the target resident
+bool Pipe::copy_target_to_display() {
+    const P::Surface& s = resident_color_;
+    if (!scanout_at_surf0_ || s.samples > 1u || s.mem.vram < fb_cpu_base_ || s.mem.vram - fb_cpu_base_ >= dev_->surface_mapped_bytes()) return false;
+    const CopyConfig rect = { .dx = 0u, .dy = 0u, .sx = 0u, .sy = 0u, .w = s.width, .h = s.height };
+    if (!dev_->copy_surface(static_cast<uint32_t>(s.mem.vram - fb_cpu_base_), s.pitch, dev_->target_surface_off(),
+                            resident_stride_px_ * 4u, rect, true)) return false;
+    evict_textures(s.mem.vram, s.mem.size);
+    resident_valid_ = false;
+    return true;
 }
 
 bool Pipe::copy_target_to_host() {
@@ -486,14 +512,7 @@ bool Pipe::copy_target_to_host() {
         }
     }
     // Host memory for resident_color_ was just updated (e.g. FBO RTT): evict any stale tex_cache_ copies!
-    for (uint32_t i = 0u; i < tex_cache_count_; ) {
-        const auto& e = tex_cache_[i];
-        if (e.mem_start < s.mem.vram + s.mem.size && s.mem.vram < e.mem_start + e.mem_size) {
-            tex_cache_[i] = tex_cache_[--tex_cache_count_];
-        } else {
-            ++i;
-        }
-    }
+    evict_textures(s.mem.vram, s.mem.size);
     resident_valid_ = false;
     return true;
 }

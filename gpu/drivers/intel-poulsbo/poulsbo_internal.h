@@ -10,8 +10,7 @@
 #include "drivers/common/gpu_util.h"
 #include "drivers/fb_drv.h"
 #include "drivers/intel-common/display_i915.h"
-#include "drivers/pvr-sgx/pipe.h"
-#include "drivers/pvr-sgx/sgx.h"
+#include "drivers/pvr-sgx/ring_host.h"
 
 
 #pragma once
@@ -72,14 +71,7 @@ struct PoulsboDev {
 
 extern PoulsboDev g_psb;
 
-uint64_t psb_sgx_now_us(void* ctx);
 void psb_sgx_delay_us(void* ctx, uint32_t us);
-bool psb_sgx_dma_alloc_page(void* ctx, uint32_t& out_pa, uintptr_t& out_va);
-void psb_sgx_dma_free_page(void* ctx, uintptr_t va);
-bool psb_sgx_dma_alloc_buf(void* ctx, uint32_t pages, uint32_t* out_pas,
-                           uintptr_t& out_va, uint32_t& out_handle, bool want_wc);
-void psb_sgx_dma_free_buf(void* ctx, uint32_t handle, uintptr_t /*va*/, uint32_t /*pages*/);
-void psb_sgx_cache_flush(void*, const void* addr, size_t bytes);
 void psb_wait_idle(FbDev* self);
 void psb_flush(FbDev* self);
 void psb_stop(FbDev* self);
@@ -93,9 +85,6 @@ bool psb_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
                     uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
 bool psb_hw_fill_area(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel);
 bool psb_hw_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes);
-void append_str(gpu::Vec<char>& out, const char* s);
-void append_u32(gpu::Vec<char>& out, uint32_t v);
-void append_hex32(gpu::Vec<char>& out, uint32_t v);
 void psb_hw_status(FbDev* self, gpu::Vec<char>& out);
 void psb_init_sgx(PoulsboDev& d);
 

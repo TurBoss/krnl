@@ -798,7 +798,8 @@ bool Pipe::resolve(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
         if (!complete_pending_3d(true, 1u << 2)) return false;
     }
     if (resident_valid_ && overlaps_mem(resident_color_.mem, start, bytes)) {
-        if (!copy_target_to_host()) return false;
+        const bool copied = dev_->core().transfer_copy && complete_pending_3d(true, 1u << 5) && copy_target_to_display();
+        if (!copied && !copy_target_to_host()) return false;
         if (last_presented_valid_ && overlaps_mem(last_presented_color_.mem, start, bytes)) {
             last_presented_valid_ = false;
         }

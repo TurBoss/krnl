@@ -54,6 +54,8 @@ public:
     void free_buf(uint32_t handle);
     void cache_sync(const void* addr, size_t bytes); // write back and invalidate, by 32-byte lines
 
+    void drain() { write_through(false); } // the CPU's write buffers
+
     // Memory that is not the driver's own, as the scanout: contiguous, both views the same
     uint32_t add_contiguous(uint32_t pages, uintptr_t& va);
 

@@ -32,6 +32,11 @@ struct Image {
     Image(uint32_t w, uint32_t h, F fmt = F::kB8G8R8A8Unorm, uint32_t samples = 1);
 };
 
+void clear_on(fb::FbDev& fb, const P::State& st, uint32_t mask, uint32_t argb, float depth = 1.0f, uint8_t stencil = 0);
+fb::FbDev::RasterResult draw_on(fb::FbDev& fb, P::State& st, const Program& p, const std::vector<Vtx>& v,
+                                abi::PipePrim prim = abi::PipePrim::kTriangles, const float* mvp = nullptr,
+                                const std::vector<float>* fs_consts = nullptr);
+
 struct Rig {
     model::Sgx m;
     pvr::sgx::Device dev;

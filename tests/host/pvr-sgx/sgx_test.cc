@@ -58,7 +58,7 @@ int main(int argc, char** argv) {
         check(want && want->hash == h, "SGX535 trace of %s: %016llx of %zu lines", s.name, static_cast<unsigned long long>(h), t.size());
         sgx540(s);
     }
-    if (dir.empty()) words540(), checks540();
+    if (dir.empty()) words540(), checks540(), attach540();
     std::printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

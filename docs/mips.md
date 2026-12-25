@@ -159,6 +159,19 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
     frames every 250 ms and after two silent periods restarts it with a quick stop.
   - Row pitches are multiples of 128 bytes. Where that is more than the row, the descriptor has the
     gap in words in `OFFSIZE` and the row in words in `PAGEWIDTH`, as the vendor kernel sets them.
+- **GPU**: the PowerVR SGX540 (core revision 1.3.0) with the driver `ingenic-sgx` (`gpu/drivers/ingenic-sgx`) on the
+  core code `gpu/drivers/pvr-sgx`, which it shares with the SGX535 of `intel-poulsbo`; `core.h` describes what differs.
+  - `hal/mips/ci20/gpu.h` sets the clock to MPLL / 3 before it opens the gate: it comes up gated and
+    undivided, at three times the rate the core is run at. Nothing is accessed past the 16 KiB register window.
+  - It attaches to `ingenic-lcdc` as a render engine and wraps its flip and mode hooks, because the frame
+    has to leave the core first. Frames are rendered in place where the height is a multiple of 16
+    pixels; else (1080 lines) the core copies them from its own target.
+  - The core does not see the CPU caches. Its page tables, command and vertex memory are mapped write
+    combined, which the CPU only writes. What the CPU reads back (render targets, depth, display memory, the region
+    table of a parameter memory recovery) is written back and invalidated first with `kAdvCacheFlush`,
+    also in write-combined mappings: they are cached for reads on the XBurst.
+  - Page table entries and base registers hold 32-bit physical addresses, so high memory is used too.
+  - The core is polled; its interrupt (63) is not used.
 - **NAND flash**: chip select 1 of the NEMC with the `ingenic-nand` driver
   (`blk/drivers/ingenic-nand`) under the vendor-neutral raw NAND layer (`blk/nand`). Nothing is
   programmed or erased unless a request of uid 0 asks for it ([device-model.md](device-model.md),
@@ -200,7 +213,7 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
   `/lib/firmware/brcm`. linux-firmware has the first file only; the second, the board data (NVRAM),
   is on the system of the vendor.
 
-Not there yet: USB, sound over HDMI and the PowerVR SGX540.
+Not there yet: USB and sound over HDMI.
 
 ## Byte order
 

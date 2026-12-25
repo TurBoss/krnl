@@ -3134,7 +3134,7 @@ FB_PLATFORM_ppc := nubus-fb
 FB_PLATFORM_ppc64 := sony-rsx
 FB_PLATFORM_sparc64 := sun-ffb
 FB_PLATFORM_m68k := next-fb x68k-fb
-FB_PLATFORM_mipsel := ingenic-lcdc
+FB_PLATFORM_mipsel := ingenic-lcdc ingenic-sgx
 FB_PLATFORM_mips64 := sgi-vpro sgi-impact sgi-crime
 FB_PLATFORM_i860 := samsung-magic2-fb
 
@@ -3149,6 +3149,8 @@ FB_OBJS_nvidia-tegra := $(NVIDIA_TEGRA_OBJS)
 FB_PROBE_nvidia-tegra := X(kPlatformTegra,probe_nvidia_tegra)
 FB_OBJS_ingenic-lcdc := $(patsubst %,$(USER_DIR)/fb_ingenic_lcdc_%.o,driver display lcdc) $(USER_DIR)/fb_common_dw_hdmi.o
 FB_PROBE_ingenic-lcdc := X(kPlatformIngenicLcdc,probe_ingenic_lcdc)
+FB_OBJS_ingenic-sgx := $(USER_DIR)/fb_ingenic_sgx.o
+FB_RENDER_ingenic-sgx := X(attach_ingenic_sgx,kOnPlatformFb)
 FB_OBJS_sunxi-de2 := $(USER_DIR)/fb_sunxi_de2.o $(USER_DIR)/fb_common_dw_hdmi.o
 FB_PROBE_sunxi-de2 := X(kPlatformSunxiDe2,probe_sunxi_de2)
 FB_OBJS_rk-vop := $(USER_DIR)/fb_rk_vop.o
@@ -3400,6 +3402,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_pvr_sgx_pipe.o \
 	$(USER_DIR)/fb_pvr_sgx_pipe_geom.o \
 	$(USER_DIR)/fb_pvr_sgx_pipe_ops.o \
+	$(USER_DIR)/fb_pvr_sgx_ring_host.o \
 	$(USER_DIR)/fb_poulsbo.o \
 	$(USER_DIR)/fb_poulsbo_poulsbo_display.o \
 	$(USER_DIR)/fb_poulsbo_poulsbo_2d.o \
@@ -4051,7 +4054,16 @@ $(USER_DIR)/fb_pvr_sgx_pipe.o $(USER_DIR)/fb_pvr_sgx_pipe_geom.o $(USER_DIR)/fb_
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-POULSBO_HDRS := $(wildcard gpu/drivers/intel-poulsbo/*.h) gpu/drivers/intel-common/display_i915.h $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h
+PVR_SGX_HOST_HDRS := gpu/drivers/pvr-sgx/ring_host.h $(PVR_SGX_HDRS) $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h user/common/vec.h $(ABI_HDRS)
+$(USER_DIR)/fb_pvr_sgx_ring_host.o: gpu/drivers/pvr-sgx/ring_host.cc $(PVR_SGX_HOST_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_ingenic_sgx.o: gpu/drivers/ingenic-sgx/driver.cc $(PVR_SGX_HOST_HDRS) user/common/klog.h user/common/pci_client.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+POULSBO_HDRS := gpu/drivers/pvr-sgx/ring_host.h $(wildcard gpu/drivers/intel-poulsbo/*.h) gpu/drivers/intel-common/display_i915.h $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_poulsbo.o: gpu/drivers/intel-poulsbo/driver.cc $(POULSBO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@

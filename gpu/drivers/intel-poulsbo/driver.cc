@@ -9,112 +9,10 @@ namespace fb::poulsbo {
 
 PoulsboDev g_psb{};
 
-// --- Platform Callbacks for Reusable pvr::sgx::Device ---
-uint64_t psb_sgx_now_us(void* ctx) {
-    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
-    return (d && d->ring) ? usr::clock_us(*d->ring) : 0ULL;
-}
-
+// Short delays stay a spin: the polls of the core repeat them until its events come
 void psb_sgx_delay_us(void* ctx, uint32_t us) {
-    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
-    if (d && d->ring && us >= 1000u) {
-        usr::sleep_ms(*d->ring, us / 1000u);
-        return;
-    }
+    if (us >= 1000u) return usr::sleep_ms(*static_cast<abi::IoRing*>(ctx), us / 1000u);
     spin_delay(us * 64u);
-}
-
-bool psb_sgx_dma_alloc_page(void* ctx, uint32_t& out_pa, uintptr_t& out_va) {
-    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
-    if (!d || !d->ring) return false;
-    uint64_t pa = 0;
-    uint64_t va = 0;
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, pvr::sgx::kMmuPageBytes, 0, 141);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    sqe.aux[1] = reinterpret_cast<uintptr_t>(&va);
-    sqe.aux[2] = uint64_t{1} << 32; // < 4 GiB physical address for 32-bit SGX MMU
-    if (usr::ring_call(*d->ring, sqe) != 0 || pa == 0 || va == 0 ||
-        pa + pvr::sgx::kMmuPageBytes > 0x100000000ULL) {
-        return false;
-    }
-    out_pa = static_cast<uint32_t>(pa);
-    out_va = static_cast<uintptr_t>(va);
-    return true;
-}
-
-void psb_sgx_dma_free_page(void* ctx, uintptr_t va) {
-    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
-    if (!d || !d->ring || va == 0) return;
-    (void)usr::ring_call(*d->ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, pvr::sgx::kMmuPageBytes, 0, 142));
-}
-
-bool psb_sgx_dma_alloc_buf(void* ctx, uint32_t pages, uint32_t* out_pas,
-                           uintptr_t& out_va, uint32_t& out_handle, bool want_wc) {
-    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
-    if (!d || !d->ring || pages == 0u || !out_pas) return false;
-    abi::IoRing& ring = *d->ring;
-    const uint64_t bytes = uint64_t{pages} * pvr::sgx::kMmuPageBytes;
-    if (bytes > 0xFFFFFFFFULL) return false;
-
-    abi::Sqe create = usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes), abi::kShmDmaPages, 143);
-    create.aux[2] = uint64_t{1} << 32; // every page < 4 GiB for 32-bit SGX MMU
-    const int32_t id = usr::ring_call(ring, create);
-    if (id <= 0) return false;
-
-    const uint32_t map_flags = want_wc ? abi::kMapWc : 0u;
-    const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(id), static_cast<uint32_t>(bytes), map_flags);
-    if (va == 0) {
-        usr::shm_unmap(ring, static_cast<uint32_t>(id));
-        return false;
-    }
-
-    uint64_t pas[abi::kDmaAllocMaxPages]{};
-    uint32_t done = 0u;
-    while (done < pages) {
-        uint32_t batch = pages - done;
-        if (batch > abi::kDmaAllocMaxPages) batch = abi::kDmaAllocMaxPages;
-        abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, static_cast<uint32_t>(id), 0,
-                                     batch * pvr::sgx::kMmuPageBytes, abi::kDmaShmPages, 144);
-        pin.offset = uint64_t{done} * pvr::sgx::kMmuPageBytes;
-        pin.aux[0] = reinterpret_cast<uintptr_t>(pas);
-        pin.aux[2] = uint64_t{1} << 32;
-        if (usr::ring_call(ring, pin) != 0) {
-            usr::shm_unmap(ring, static_cast<uint32_t>(id));
-            return false;
-        }
-        for (uint32_t i = 0; i < batch; ++i) {
-            if (pas[i] == 0 || pas[i] + pvr::sgx::kMmuPageBytes > 0x100000000ULL) {
-                usr::shm_unmap(ring, static_cast<uint32_t>(id));
-                return false;
-            }
-            out_pas[done + i] = static_cast<uint32_t>(pas[i]);
-        }
-        done += batch;
-    }
-
-    out_va = va;
-    out_handle = static_cast<uint32_t>(id);
-    return true;
-}
-
-void psb_sgx_dma_free_buf(void* ctx, uint32_t handle, uintptr_t /*va*/, uint32_t /*pages*/) {
-    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
-    if (!d || !d->ring || handle == 0) return;
-    usr::shm_unmap(*d->ring, handle);
-}
-
-void psb_sgx_cache_flush(void*, const void* addr, size_t bytes) {
-    if (!addr || bytes == 0u) return;
-#if defined(__i386__) || defined(__x86_64__)
-    const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~static_cast<uintptr_t>(63u);
-    const uintptr_t end = reinterpret_cast<uintptr_t>(addr) + bytes;
-    for (uintptr_t p = start; p < end; p += 64u) {
-        asm volatile("clflush (%0)" :: "r"(p) : "memory");
-    }
-    asm volatile("mfence" ::: "memory");
-#else
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
 }
 
 // --- Display / KMS Hooks ---
@@ -171,7 +69,7 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
             if (want > chunk_max) want = chunk_max;
             uintptr_t va = 0u;
             uint32_t handle = 0u;
-            if (!psb_sgx_dma_alloc_buf(&d, want, pas, va, handle, true)) {
+            if (!pvr::sgx::ring_dma_alloc_buf(&ring, want, pas, va, handle, true)) {
                 chunk_max >>= 1;
                 continue;
             }
