@@ -105,6 +105,8 @@ the UART of the 3-pin connector between the HDMI ports, 115200 baud, unless the 
   clocks for Ethernet. Without an answer the kernel prints `raspi5: no answer from the RP1` and goes on without USB and
   Ethernet.
 - Bus masters in the RP1 find the RAM 0x1000000000 higher than the CPU. Drivers add `dma_offset` of the platform device.
+- The bus masters do not see the CPU caches. The 64-bit kernel takes all DMA memory from 32 MiB behind its image that are
+  mapped uncached everywhere (`dma_limit`), so drivers need no cache maintenance there. On 32 bit they do (`kAdvCacheFlush`).
 - Interrupt n of the RP1 is a message that the BCM2712 turns into an edge of shared interrupt 128 + n. The RP1 sends one per
   change, so the kernel makes it send a level that is still active again each time it unmasks the interrupt.
 - The slot of the SD card has a switched supply. The kernel turns it off and on again, as the boot loader may have changed the
