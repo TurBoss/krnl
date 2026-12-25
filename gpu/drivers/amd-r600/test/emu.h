@@ -1032,7 +1032,10 @@ private:
         for (int i = 0; i < 3; ++i) {
             const SVtx &a = s[i], &b = s[(i + 1) % 3];
             e[i] = {a.x, a.y, b.x - a.x, b.y - a.y, false};
-            e[i].tl = e[i].dy < 0 || (e[i].dy == 0 && e[i].dx > 0);
+            // lines: ties in where the edge's inward normal points along the major direction, so a centre on the
+            // start is in and one on the end out (the diamond exit rule of PA_SC_LINE_CNTL LAST_PIXEL; UNVERIFIED rule)
+            const int64_t d = e[i].dx * line_dir_[1] - e[i].dy * line_dir_[0];
+            e[i].tl = d ? d > 0 : e[i].dy < 0 || (e[i].dy == 0 && e[i].dx > 0);
         }
         // PA_SC_AA_MASK: ULC 7:0, URC 15:8, LLC 23:16, LRC 31:24, sample 0 in the LSB
         const uint32_t aa = R(mm::kPaScAaMask), all = (1u << ms_.n) - 1;
@@ -2601,6 +2604,8 @@ private:
     }
 
     // Two triangles (0, 1, 2), (0, 2, 3) of a point square or line parallelogram, in the fill rule of triangles
+    int64_t line_dir_[2] = {0, 0}; // major direction of the line being drawn
+
     void quad_raster(const SVtx* q, bool front, const Vtx* provoking) {
         static const int kTri[2][3] = {{0, 1, 2}, {0, 2, 3}};
         for (const auto& t : kTri) {
@@ -2671,7 +2676,10 @@ private:
             q[k] = {cx[k], cy[k], (end ? z1 : z0) + off, end ? rw1 : rw0, end ? b : a};
         }
         prim_ = PrimCtx{PrimCtx::kLine};
+        const bool xmajor = std::llabs(dx) >= std::llabs(dy);
+        line_dir_[0] = xmajor ? (dx > 0 ? 1 : -1) : 0, line_dir_[1] = xmajor ? 0 : (dy > 0 ? 1 : -1);
         quad_raster(q, front, provoking);
+        line_dir_[0] = line_dir_[1] = 0;
     }
 
     // A point: dropped when its vertex is outside a plane (no clipping). Square of PA_SU_POINT_SIZE HEIGHT 15:0,
