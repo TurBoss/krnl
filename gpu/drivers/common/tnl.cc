@@ -1277,7 +1277,7 @@ uint32_t Engine::index(uint32_t i, bool& restart) const {
         const auto* p = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ib.mem.vram + off));
         raw = ib.index_bytes == 1 ? *p : ib.index_bytes == 2 ? gpu::sw::ld16(p) : gpu::sw::ld32(p);
     }
-    restart = ib.restart && raw == (ib.restart_index & (0xffffffffu >> (32u - 8u * ib.index_bytes)));
+    restart = ib.restart && raw == ib.restart_index; // none of a narrower type equals a larger one (GL 4.6 section 10.3.6)
     return raw + static_cast<uint32_t>(d->base_vertex);
 }
 

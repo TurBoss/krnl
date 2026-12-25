@@ -1212,6 +1212,40 @@ static void test_slices(const Objects& o, uint32_t rounds) {
     g_raster = true;
 }
 
+// A restart index the index type cannot hold never restarts (GL 4.6 section 10.3.6): 0xff and 0xffff are vertices then
+static void test_restart() {
+    Scene s;
+    plain_env(s.ff);
+    s.ff.modelview = translate(0, 0, -3), s.ff.projection = frustum(0.5f, 0.4f, 0.7f, 20);
+    std::vector<Vtx> v(65536);
+    for (size_t i = 0; i < v.size(); ++i) {
+        const float x = i == 1 ? 0.5f : -0.5f, y = i == 0 || i == 1 ? -0.5f : 0.5f;
+        v[i].pos[0] = i == 2 ? 0 : x, v[i].pos[1] = y, v[i].pos[3] = 1, v[i].col[3] = 1;
+    }
+    P::State st;
+    st.ff = &s.ff, st.rs = s.rs, st.vp = s.vp, st.nattrib = 1;
+    st.vb[0] = {{reinterpret_cast<uintptr_t>(v.data()), v.size() * sizeof(Vtx)}, sizeof(Vtx), 0};
+    st.attrib[0] = {0, 0, PipeFmt::kR32G32B32A32Float, 0};
+    g_raster = false, g_record = true;
+    for (uint32_t bytes : {1u, 2u})
+        for (uint32_t ri : {0xffffffffu, bytes == 1 ? 0xffu : 0xffffu}) {
+            const uint32_t last = bytes == 1 ? 0xffu : 0xffffu, idx[6] = {0, 1, 2, last, 1, 2};
+            std::vector<uint8_t> ib(6 * bytes);
+            for (size_t i = 0; i < 6; ++i) memcpy(&ib[i * bytes], &idx[i], bytes);
+            st.ib.mem = {reinterpret_cast<uintptr_t>(ib.data()), ib.size()}, st.ib.index_bytes = bytes, st.ib.restart = true;
+            st.ib.restart_index = ri;
+            P::Draw d;
+            d.prim = PipePrim::kTriangles, d.indexed = true, d.count = 6;
+            fb::tnl::Cursor at;
+            uint32_t budget = ~0u;
+            g_verts.clear();
+            const fb::tnl::Result res = fb::tnl::draw(&g_card, st, d, at, budget);
+            const size_t n = g_stride ? g_verts.size() / g_stride : 0, want = ri == last ? 3 : 6;
+            check(res == fb::tnl::Result::kDone && n == want, "restart index %#x of %u-byte indices: %zu vertices, not %zu", ri, bytes, n, want);
+        }
+    g_raster = true, g_record = false;
+}
+
 // --- 4: validation ---
 
 static void test_validation(const Objects& o, uint32_t rounds) {
@@ -1745,7 +1779,7 @@ int main(int argc, char** argv) {
         test_vertices(fo, rounds * 2);
         test_images(fo, ro, rounds, out);
         test_stipple(fo, rounds), test_offset(fo, rounds), test_range(fo, std::max(rounds * 20, 4000u));
-        test_slices(fo, rounds);
+        test_slices(fo, rounds), test_restart();
         test_copies(fo), test_kept(fo);
         const uint64_t seed = g_seed; // the same scenes with views within a tile; the tests after keep their own
         test_tiles(fo, std::max(rounds / 10, 3u));
