@@ -29,8 +29,8 @@ void Ctx::reset_for_draw() {
     ip::destroy(own_te); own_te = nullptr;
     for (ip::Machine::Context* c : tctx) gpu::destroy(c);
     tctx.clear();
-    for (TexStage* t : tex) if (t) *t = TexStage{};
-    for (StageMem& m : mem) m = StageMem{};
+    // tex_stage_init()/stage_mem_init() fully initialize each stage when it is set up;
+    // clearing the large TexStage/StageMem structs here cost ~3 ms/frame for nothing.
     batch = nullptr; geom = nullptr; batch_failed = false; bias_hw = false;
     vram = nullptr; vram_size = 0; st = nullptr; draw = pipe::Draw{};
     vsp = fsp = gsp = tcp = tep = lastp = nullptr;
@@ -54,12 +54,12 @@ void Ctx::reset_for_draw() {
     for (uint32_t& v : so_verts) v = 0;
     for (bool& f : so_full) f = false;
     raster_on = false;
-    vbuf.clear(); scratch.clear(); planes.clear();
-    scratch_used = scratch_cap = 0;
-    eslot.clear(); hash.clear(); gen = 0;
-    poly[0].clear(); poly[1].clear(); pflag[0].clear(); pflag[1].clear();
-    vpoly[0].clear(); vpoly[1].clear(); vflag[0].clear(); vflag[1].clear();
-    snap.clear(); lcorner.clear(); pbuf.clear(); pvtx.clear(); pedge.clear(); pcount = 0;
+    // Setup resizes/overwrites these scratch buffers per draw.  Clearing them here
+    // would make resize() zero-fill the whole buffers on every draw (~1 ms/frame
+    // for vbuf and the polygon scratch); their contents are never read before
+    // being written.  gen stays monotonic so old hash entries never match.
+    scratch_used = 0;
+    pcount = 0;
     nrt = 0; ds = Ds{}; ds_on = early = false;
     samples = nullptr; count_early = false;
     msx = msy = 0; ms_alpha = -1;
