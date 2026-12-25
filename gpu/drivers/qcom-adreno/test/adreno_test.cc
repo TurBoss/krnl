@@ -2050,6 +2050,18 @@ static void test_gfx() {
     Regs r3;
     CHECK(r3.parse(v3));
     CHECK_EQ(r3.at(kGrasSuCntl) & (kSuCullBack | kSuPolyOffset), 0u);
+    // Primitive restart only with a restart index the index type holds
+    st.ib.index_bytes = 2, st.ib.restart = true;
+    for (const uint32_t index : {0xffffffffu, 0xffffu}) {
+        st.ib.restart_index = index;
+        usr::Vec<uint32_t> v;
+        pm4::Writer w{v};
+        CHECK(gfx::emit(w, st, t, false));
+        Regs q;
+        CHECK(q.parse(v));
+        CHECK_EQ(q.at(kPcCntl) & kPcPrimitiveRestart, index == 0xffffu ? kPcPrimitiveRestart : 0u);
+    }
+    st.ib = gpu::pipe::IndexBuffer{};
     st.rs.cull = abi::PipeCull::kNone, st.rs.poly_front = abi::PipePolyMode::kLine;
     usr::Vec<uint32_t> v4;
     pm4::Writer w4{v4};
@@ -3267,6 +3279,15 @@ static void test_render() {
         dr.indexed = false, dr.prim = abi::PipePrim::kLineLoop, dr.count = 4;
         CHECK(drv.geometry(st, dr, in));
         CHECK(in.draw.type == prim::hw_type(abi::PipePrim::kLineStrip, 0) && in.restart && in.restart_index == ~0u);
+        // 16-bit vertex 0xffff restarts only with restart index 0xffff, not 0xffffffff (GL 4.6 section 10.3.6)
+        const uint16_t ri[6] = {1, 2, 0xffff, 3, 4, 5};
+        std::memcpy(vram.cpu + 0x50000, ri, sizeof ri);
+        st.ib.mem = {0x50000, sizeof ri}, st.ib.restart = true, st.ib.restart_index = 0xffffffffu;
+        dr.indexed = true, dr.first = 0, dr.count = 6, dr.base_vertex = 0, dr.prim = abi::PipePrim::kLineStrip;
+        CHECK(drv.geometry(st, dr, in) && !in.restart);
+        st.ib.restart_index = 0xffff;
+        CHECK(drv.geometry(st, dr, in) && in.restart && in.restart_index == 0xffffu);
+        st.ib.mem = {0x50000, sizeof qi}, st.ib.restart = false;
         dr.indexed = true, dr.prim = abi::PipePrim::kQuads, dr.count = 12; // past the index buffer
         CHECK(!drv.geometry(st, dr, in));
 

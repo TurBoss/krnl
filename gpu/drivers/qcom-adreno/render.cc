@@ -170,7 +170,8 @@ bool Driver::geometry(const gpu::pipe::State& st, const gpu::pipe::Draw& d, draw
 
     const gpu::pipe::IndexBuffer& ib = st.ib;
     if (d.indexed && ib.index_bytes != 1 && ib.index_bytes != 2 && ib.index_bytes != 4) return fail("index buffer");
-    const bool restart = d.indexed && ib.restart;
+    // PC_RESTART_INDEX compare of narrower indices with a wider value is undocumented (UNVERIFIED): no restart
+    const bool restart = d.indexed && ib.restart_fits();
     in.restart = restart, in.restart_index = ib.restart_index;
     in.index_offset = d.indexed ? uint32_t(d.base_vertex) : d.first;
     in.draw.type = prim::hw_type(d.prim, st.patch_vertices);

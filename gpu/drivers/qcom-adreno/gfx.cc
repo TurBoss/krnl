@@ -110,7 +110,7 @@ bool emit_raster(pm4::Writer& o, const gpu::pipe::State& st, bool polygons) {
     o.put(pm4::type4(kGrasSuPolyOffsetScale, 3));
     o.put(f32(rs.offset_factor)), o.put(f32(rs.offset_units)), o.put(f32(rs.offset_clamp));
 
-    const uint32_t pc = (st.ib.index_bytes && st.ib.restart ? kPcPrimitiveRestart : 0) |
+    const uint32_t pc = (st.ib.index_bytes && st.ib.restart_fits() ? kPcPrimitiveRestart : 0) |
                         (rs.flags & abi::kPipeRsFlatFirst ? 0 : kPcProvokingVtxLast);
     o.reg(kPcCntl, pc), o.reg(kVpcPcCntl, pc);
     const uint32_t pm = poly(mode);
