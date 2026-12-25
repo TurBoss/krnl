@@ -601,6 +601,8 @@ enum IpcMsgFlags : uint32_t {
     kIpcFlagPassFd  = 1u << 21, // kWrite carried a kernel cap fd; msg.file_offset holds the server's new local fd
 };
 
+// data starts at a multiple of 8: servers read 64-bit fields of inline payloads, and strict-alignment CPUs
+// (sparc64, mips, older ARM) trap on misaligned loads.
 struct IpcMsg {
     uint32_t req_id;
     uint32_t client_id;
@@ -613,8 +615,10 @@ struct IpcMsg {
     uint32_t fid;        // Server-assigned file handle for prefix-mounted VFS
     uint16_t client_uid; // Caller UID credential
     uint16_t client_gid; // Caller GID credential
-    char     data[100];  // Inline fallback payload / subpath for kOpen & kUnlink
+    uint32_t pad;        // zero
+    alignas(8) char data[104]; // Inline fallback payload / subpath for kOpen & kUnlink
 };
+static_assert(offsetof(IpcMsg, data) % 8 == 0 && sizeof(IpcMsg) == 152, "IpcMsg layout");
 
 struct alignas(64) Sqe {
     uint8_t  opcode;

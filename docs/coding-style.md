@@ -30,6 +30,11 @@ Every component (kernel, HAL, servers, libraries and all drivers, including GPU 
 - **Process-local data and IPC between tasks on the same machine use native order**; anything that leaves the machine or persists should have a fixed order.
 - **Verification**: all eight architectures should build with zero warnings, checked in turn and not for each change (see Git Workflow); host tests and tools should avoid byte-order assumptions so they can also run on a big-endian host or emulator.
 
+## Alignment of Messages and Shared Memory
+`sparc64`, `mips` and older ARM cores trap on misaligned loads that x86 and AArch64 accept. `IpcMsg::data` starts at a
+multiple of 8, but a payload at a client-chosen offset (`shm_offset`, `cs_shm_off`, a field after a variable-length part)
+may sit anywhere: copy wider fields out with `memcpy`, or refuse misaligned offsets, instead of casting the pointer.
+
 ## Declarations & Formatting
 - **Group consecutive identical-type variable initializations on one line** when clear and readable (scalar types; avoid mixing pointer declarators like `T* a, b;` where `*` binds to the declarator):
   ```cpp
