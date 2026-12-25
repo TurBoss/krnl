@@ -532,6 +532,12 @@ void Ctx::raster(Tri& t) {
         const int a = k, b = (k + 1) % 3;
         const int32_t dx = t.X[b] - t.X[a], dy = t.Y[b] - t.Y[a];
         thr[k] = (dy < 0 || (dy == 0 && dx > 0)) ? 0.0 : 1.0;
+        // aliased lines: a sample on an edge is in when the edge's inward normal points along the major direction
+        // (the limit of the ends moved back along it: the first column in, the last out), else top-left decides
+        if (t.kind == kPrimLine && !t.aa && !t.lback) {
+            const int64_t d = t.ymajor ? int64_t{dx} * (t.ldy > 0.0f ? 1 : -1) : -int64_t{dy} * (t.ldx > 0.0f ? 1 : -1);
+            if (d) thr[k] = d > 0 ? 0.0 : 1.0;
+        }
         sxs[k] = -double(dy) * kSub, sys[k] = double(dx) * kSub, isx[k] = dy ? 1.0 / sxs[k] : 0.0;
         e0[k] = double(dx) * ((oy << kSubBits) + kHalf - t.Y[a]) - double(dy) * ((ox << kSubBits) + kHalf - t.X[a]);
         step[k] = VD{0.0, sxs[k], sys[k], sxs[k] + sys[k]};

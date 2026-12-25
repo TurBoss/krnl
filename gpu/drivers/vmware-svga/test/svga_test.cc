@@ -1654,10 +1654,17 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         // Samples of both passes, primitives and stream output of the first only
         uint64_t samples = 0, samples2 = 0;
         P::PrimCount prims, prims2;
+        // lines of the driver's GS: triangles of D3D's top-left rule with the ends a subpixel back
+        auto gs_lines = [&](abi::PipePolyMode mode) {
+            const SH::Module& vir = reinterpret_cast<const S::Shader*>(st.gs ? st.gs : st.vs)->ir;
+            const uint8_t xk = S::expansion(S::px(d), st, S::raster_prim(st, dr.prim), mode, vir, reinterpret_cast<const S::Shader*>(st.fs)->ir);
+            return uint32_t{xk == S::kExpandLines || xk == S::kExpandTriLines};
+        };
+        rs.rs.line_back = gs_lines(rs.rs.poly_front);
         if (faces) {
             rs.rs.cull = abi::PipeCull::kBack;
             check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr, &samples, &prims), "reference draw of the front faces");
-            rs.rs.cull = abi::PipeCull::kFront;
+            rs.rs.cull = abi::PipeCull::kFront, rs.rs.line_back = gs_lines(rs.rs.poly_back);
             const uint32_t nso = rs.so.nbuf;
             rs.so.nbuf = 0;
             check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr, &samples2, &prims2), "reference draw of the back faces");

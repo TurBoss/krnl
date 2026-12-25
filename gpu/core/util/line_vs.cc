@@ -536,9 +536,9 @@ uint32_t line_cov(S::Module& o, const void* ctx) {
         o.emit(Op::kSel, S::rdst(a, 0x7), rs(d, 2), S::swizzled(sg, S::swz(1, 3, 1, 1)), S::swizzled(sg, S::swz(0, 2, 0, 0)));
         o.emit(Op::kSel, S::rdst(a, 0x4), rs(d, 2), rep(fc, 1), rep(fc, 0));
         o.emit(Op::kAdd, S::rdst(a, 0x4), rs(a, 2), S::msrc(kh, S::swz_rep(1)));
-        // step > 0: first = ceil(a - 129 / 256); else floor(a - 1 / 2)
+        // step > 0: first = ceil(a - 1 / 2); else floor(a - 1 / 2)
         o.emit(Op::kSlt, S::rdst(s, 0x1), rs(a, 0), rs(a, 1));
-        o.emit(Op::kAdd, S::rdst(p, 0x1), rs(a, 0), S::msrc(o.imm_f(-129.0f / 256.0f, 0.0f, 0.0f, 0.0f), S::swz_rep(0)));
+        o.emit(Op::kAdd, S::rdst(p, 0x1), rs(a, 0), S::msrc(kh, S::swz_rep(1)));
         o.emit(Op::kCeil, S::rdst(p, 0x1), rs(p, 0));
         o.emit(Op::kAdd, S::rdst(p, 0x2), rs(a, 0), S::msrc(kh, S::swz_rep(1)));
         o.emit(Op::kFloor, S::rdst(p, 0x2), rs(p, 1));

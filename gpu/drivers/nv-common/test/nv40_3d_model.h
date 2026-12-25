@@ -127,6 +127,7 @@ private:
     uint32_t stip_ = 0, lcount_ = 0;
     int32_t lfirst_ = 0, lstep_ = 1;
     bool lymajor_ = false;
+    float line_bx_ = 0, line_by_ = 0; // major direction of the line being drawn, for its tie rule
     float pt_x_ = 0, pt_y_ = 0, pt_size_ = 1;     // point centre and size, for the sprite coordinates
     bool face_front_ = true;                      // facing of the edges and points of an unfilled polygon
     float offset_ = 0;                            // polygon offset of the primitive being rastered
@@ -704,7 +705,7 @@ private:
         return true;
     }
 
-    // Vertices and point corners snap to 1/256 pixel, to nearest, halves away from 0 (UNVERIFIED: the
+    // Vertices, line ends and point corners snap to 1/256 pixel, to nearest, halves away from 0 (UNVERIFIED: the
     // software pipe's grid; the hardware's is the checklist's corner sweep)
     static float grid(float v) { return std::round(v * 256.0f) / 256.0f; }
 
@@ -762,8 +763,9 @@ private:
         return ok;
     }
 
-    // Aliased lines: the segment clipped, then the parallelogram of the width along the minor axis, both ends one
-    // 1/256 pixel back along the major axis: the first pixel column in, the last out (GL diamond exit, UNVERIFIED)
+    // Aliased lines: the segment clipped, then the parallelogram of the width along the minor axis; ties in where the
+    // edge's inward normal points along the major direction: the first pixel column in, the last out (GL diamond exit,
+    // UNVERIFIED, the software pipe's rule)
     bool segment(const Vtx& a0, const Vtx& b0, const Vtx& provoke) {
         float t0 = 0, t1 = 1;
         uint32_t en;
@@ -786,7 +788,8 @@ private:
                 for (int k = 0; k < 4; ++k) r.out[e][k] = a0.out[e][k] + t * (b0.out[e][k] - a0.out[e][k]);
             return r;
         };
-        const Win a = window(t0 > 0 ? lerp(t0) : a0, provoke), b = window(t1 < 1 ? lerp(t1) : b0, provoke);
+        Win a = window(t0 > 0 ? lerp(t0) : a0, provoke), b = window(t1 < 1 ? lerp(t1) : b0, provoke);
+        a.x = grid(a.x), a.y = grid(a.y), b.x = grid(b.x), b.y = grid(b.y);
         const float dx = b.x - a.x, dy = b.y - a.y;
         if (dx == 0 && dy == 0) return true;
         const float h = float(st_[n::kLineWidth / 4] & 0xff) / 16.0f;
@@ -794,10 +797,10 @@ private:
         const float ox = xmajor ? 0 : h, oy = xmajor ? h : 0;
         const gpu::geom_rules::LineSpan sp = xmajor ? gpu::geom_rules::line_span(a.x, b.x) : gpu::geom_rules::line_span(a.y, b.y);
         lfirst_ = sp.first, lstep_ = sp.step, lcount_ = stip_, lymajor_ = !xmajor, stip_ += sp.count;
-        const float bx = xmajor ? (dx > 0 ? 1.0f / 256 : -1.0f / 256) : 0, by = xmajor ? 0 : (dy > 0 ? 1.0f / 256 : -1.0f / 256);
+        line_bx_ = xmajor ? (dx > 0 ? 1.0f : -1.0f) : 0.0f, line_by_ = xmajor ? 0.0f : (dy > 0 ? 1.0f : -1.0f);
         Win q[4] = {a, b, b, a};
         const float sgn[4] = {-1, -1, 1, 1};
-        for (int k = 0; k < 4; ++k) q[k].x += sgn[k] * ox - bx, q[k].y += sgn[k] * oy - by;
+        for (int k = 0; k < 4; ++k) q[k].x += sgn[k] * ox, q[k].y += sgn[k] * oy;
         // each corner has the values at its t = (p - pa).(pb - pa) / |pb - pa|^2 (GL 4.6 equation 14.5, UNVERIFIED as
         // the software pipe's); z, 1 / w and the varyings over w are linear in window space
         for (Win& c : q) {
@@ -934,8 +937,9 @@ private:
 
     bool raster(const Win& a, const Win& b, const Win& c) {
         ++tris;
-        const float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-        if (area == 0.0f) return true;
+        // in double: exact for coordinates on the 1/256 grid, as the reference's integer edge functions
+        const double area = (double(b.x) - a.x) * (double(c.y) - a.y) - (double(b.y) - a.y) * (double(c.x) - a.x);
+        if (area == 0.0) return true;
         // the surface's rows go down: a counter-clockwise triangle on screen has a negative area here
         const bool ccw = area < 0;
         const bool front = kind_ != kTri ? face_front_ : ((st_[n::kFrontFace / 4] == n::kGlCw) ? !ccw : ccw);
@@ -950,10 +954,16 @@ private:
         const int bx0 = std::max(int(x0), int(minx) - 1) & ~1, by0 = std::max(int(y0), int(miny) - 1) & ~1;
         const int bx1 = std::min(int(x1), int(maxx) + 1), by1 = std::min(int(y1), int(maxy) + 1);
         // edge functions with the top-left rule
-        auto edge = [](const Win& p, const Win& q, float x, float y) { return (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x); };
-        auto inside = [&](float e, const Win& p, const Win& q) {
+        auto edge = [](const Win& p, const Win& q, double x, double y) {
+            return (double(q.x) - p.x) * (y - p.y) - (double(q.y) - p.y) * (x - p.x);
+        };
+        auto inside = [&](double e, const Win& p, const Win& q) {
             if (e != 0) return area > 0 ? e > 0 : e < 0;
-            const float dx = q.x - p.x, dy = q.y - p.y;
+            const double dx = double(q.x) - p.x, dy = double(q.y) - p.y;
+            if (kind_ == kLine) { // the inward normal along the major direction
+                const double d = (area > 0 ? 1.0 : -1.0) * (dx * line_by_ - dy * line_bx_);
+                if (d != 0) return d > 0;
+            }
             const bool top_left = area > 0 ? (dy < 0 || (dy == 0 && dx > 0)) : (dy > 0 || (dy == 0 && dx < 0));
             return top_left;
         };
@@ -973,19 +983,20 @@ private:
                 uint8_t cover[4];
                 bool any = false;
                 for (int l = 0; l < 4; ++l) {
-                    const float px = float(qx + (l & 1)) + 0.5f, py = float(qy + (l >> 1)) + 0.5f;
-                    const float e0 = edge(b, c, px, py), e1 = edge(c, a, px, py), e2 = edge(a, b, px, py);
-                    bary[l][0] = e0 / area, bary[l][1] = e1 / area, bary[l][2] = e2 / area;
+                    const double px = double(qx + (l & 1)) + 0.5, py = double(qy + (l >> 1)) + 0.5;
+                    const double e0 = edge(b, c, px, py), e1 = edge(c, a, px, py), e2 = edge(a, b, px, py);
+                    bary[l][0] = float(e0 / area), bary[l][1] = float(e1 / area), bary[l][2] = float(e2 / area);
                     const int x = qx + (l & 1), y = qy + (l >> 1);
                     cover[l] = 0;
                     if (x < int(x0) || x >= int(x1) || y < int(y0) || y >= int(y1)) continue;
                     for (uint32_t sm = 0; sm < ns; ++sm) {
                         float sx = 0.5f, sy = 0.5f;
                         if (per_sample) sample_pos(ns, sm, sx, sy);
-                        const float fx = float(x) + sx, fy = float(y) + sy;
-                        const float f0 = edge(b, c, fx, fy), f1 = edge(c, a, fx, fy), f2 = edge(a, b, fx, fy);
+                        const double fx = double(x) + sx, fy = double(y) + sy;
+                        const double f0 = edge(b, c, fx, fy), f1 = edge(c, a, fx, fy), f2 = edge(a, b, fx, fy);
                         if (inside(f0, b, c) && inside(f1, c, a) && inside(f2, a, b)) cover[l] = uint8_t(cover[l] | 1u << sm);
-                        zs[l][sm] = f0 / area * a.z + f1 / area * b.z + f2 / area * c.z; // as the centre's z in shade()
+                        // as the centre's z in shade()
+                        zs[l][sm] = float(f0 / area) * a.z + float(f1 / area) * b.z + float(f2 / area) * c.z;
                     }
                     cover[l] = uint8_t(cover[l] & smask);
                     if (kind_ == kTri && st_[n::kPolygonStippleEnable / 4]) {

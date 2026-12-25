@@ -95,6 +95,12 @@ Choices the specifications leave open:
 - Points whose centre lies outside the view volume are discarded (GL 4.6 13.7 allows it).
 - Aliased lines are parallelograms with one fragment per pixel along the major axis, half-open at the end: Bresenham
   lines within the alternative rules of GL 4.6 14.5.1. Wide aliased lines take each fragment's own t (14.5.2.2).
+  A pixel centre on an edge of the parallelogram is in when the edge's inward normal points along the major direction
+  (the start in, the end out, sides by their slope), else the top-left rule decides: the limit of moving both ends
+  back along the major axis, without moving any centre off an edge it does not lie on.
+- Rig knob `pipe::Raster::line_back` (1: both ends 1/256 pixel back along the major axis and the top-left rule on every
+  edge): the lines of a driver that draws them as triangles of a top-left rasterizer on the same grid (vmware-svga's
+  GS). libGL, libvk and gpu-srv never set it.
 - Polygon offset takes m = max(|∂z/∂x|, |∂z/∂y|) (equation 14.12) and r = 2·2⁻ⁿ for an n-bit fixed-point depth
   buffer, the largest value Vulkan allows; float depth takes 2^(e − 23) of the largest exponent of the primitive.
 - Smooth line coverage is the box filter of the pixel in the line's frame, smooth point coverage ramps over one pixel by

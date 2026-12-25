@@ -295,6 +295,9 @@ struct Raster {
     // software pipe, 1: aliased line inputs and depth by the major axis coordinate, a card's convention instead of
     // GL 4.6 equation 14.5; a rig-only knob, libGL, libvk and gpu-srv never set it (docs/sw-pipe.md)
     uint32_t line_major = 0;
+    // software pipe, 1: aliased lines with both ends 1/256 pixel back along the major axis and the top-left rule on
+    // every edge, the convention of drivers drawing them as triangles of a top-left rasterizer; a rig-only knob
+    uint32_t line_back = 0;
     uint32_t poly_stipple[32] = {};
 };
 

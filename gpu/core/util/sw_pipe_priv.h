@@ -113,6 +113,7 @@ struct Tri {
     int32_t lfirst, lstep; // aliased lines: the major axis pixel of counter lcount, the direction
     bool ymajor;
     bool lmajor = false; // line_t by the major axis coordinate (Raster::line_major)
+    bool lback = false;  // ends a subpixel back, ties by the top-left rule (Raster::line_back)
     bool aa = false;    // antialiased line or point: coverage from the line rectangle or the point circle
     bool round = false; // multisampled round point: the samples inside its circle
     float ux, uy, len, lh, lstip; // unit direction, length, half width, stipple distance at the start
