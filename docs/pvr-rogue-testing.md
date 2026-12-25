@@ -24,7 +24,10 @@ Useful board shell commands: `ls`, `cat`, `cp`, `rm`, `stat`, `exec`, `echo`,
 `sync`, `ps`, `reboot`, `poweroff`.  `rm` takes one path; there is no `mv` or
 wildcard expansion.  `/fat` is FAT32 and case-insensitive.
 
-`/proc/svc` is the live service control interface:
+`/proc/svc` is the live service control interface. Since 4850ad7e7 a write to it needs kCapSuper, which ssh
+sessions do not have yet (sshd forks a worker per connection, and a fork drops kCapSuper): init refuses the
+`load` and `stop` lines below with "[init] /proc/svc: ... refused, it has no kCapSuper" in the log. Run them from
+the serial console or an rshd session until sshd starts sessions with kCapSuper; the other ssh commands stay.
 
 ```sh
 "${SSH[@]}" 'echo load gpu-srv /fat/gpu-srv-test.elf > /proc/svc'
