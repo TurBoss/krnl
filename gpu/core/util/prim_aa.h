@@ -52,8 +52,8 @@ bool coverage_variant(const gpu::shader::Module& in, gpu::shader::Module& out, c
 
 // Smooth points the rasterizer draws as squares of their size with PointCoord across them: the copy of fragment
 // module in that multiplies the alpha of its colour outputs by clamp(size / 2 - distance from the centre, 0, 1),
-// Mesa's approximation of the covered area; the size comes from the PointCoord derivative. False when it
-// addresses colour outputs relatively.
+// Mesa's approximation of the covered area, and discards pixels of coverage 0; the size comes from the PointCoord
+// derivative. False when it addresses colour outputs relatively or with forced early tests (as poly_stipple_fs).
 bool point_aa_fs(const gpu::shader::Module& in, gpu::shader::Module& out);
 
 // Polygon stipple (GL 2.1 section 3.5.6) for drivers that draw it with the fragment program: the copy of fragment module

@@ -272,11 +272,25 @@ bool line_aa_fs(const S::Module& in, S::Module& out, uint16_t* b) {
     }, &bind);
 }
 
+// early_depth of a shader that has nothing to run late was derived (glsl lower.cc early_tests), else forced: a discard
+// added there would not hold back depth and stencil writes
+static bool forced_early(const S::Module& in) {
+    bool late = false;
+    for (const S::Inst& i : in.code) late |= i.op == S::Op::kKill;
+    for (const S::Io& o : in.outputs) late |= o.sem == S::Sem::kDepth || o.sem == S::Sem::kSampleMask;
+    for (const S::StorageBuf& b : in.sbufs) late |= b.writes;
+    for (const S::Image& i : in.images) late |= i.writes;
+    return in.early_depth && late;
+}
+
 bool point_aa_fs(const S::Module& in, S::Module& out) {
     using S::Op;
     out = S::Module{};
-    if (in.stage != S::Stage::kFragment || !out.copy_header(in)) return false;
-    return coverage_variant(in, out, CovVariant{}, [](S::Module& o, const void*) {
+    if (in.stage != S::Stage::kFragment || forced_early(in) || !out.copy_header(in)) return false;
+    out.early_depth = false;
+    CovVariant cv;
+    cv.kill = true; // no fragment outside the circle (Mesa draw aapoint KIL, the software pipe's coverage)
+    return coverage_variant(in, out, cv, [](S::Module& o, const void*) {
         const uint32_t pc = o.input(S::Sem::kPointCoord, 0, S::Interp::kSmooth, 0x3);
         const uint32_t cov = o.temp(), t = o.temp();
         // size = 1 / |d PointCoord.x / dx|; coverage = clamp(size / 2 - |PointCoord - 0.5| size, 0, 1)
@@ -296,13 +310,7 @@ bool point_aa_fs(const S::Module& in, S::Module& out) {
 bool poly_stipple_fs(const S::Module& in, S::Module& out, uint32_t units, uint8_t* unit) {
     using S::Op;
     out = S::Module{};
-    // early_depth of a shader that has nothing to run late was derived (glsl lower.cc early_tests), else forced
-    bool late = false;
-    for (const S::Inst& i : in.code) late |= i.op == Op::kKill;
-    for (const S::Io& o : in.outputs) late |= o.sem == S::Sem::kDepth || o.sem == S::Sem::kSampleMask;
-    for (const S::StorageBuf& b : in.sbufs) late |= b.writes;
-    for (const S::Image& i : in.images) late |= i.writes;
-    if (in.stage != S::Stage::kFragment || (in.early_depth && late) || !out.copy_header(in)) return false;
+    if (in.stage != S::Stage::kFragment || forced_early(in) || !out.copy_header(in)) return false;
     out.early_depth = false;
     uint32_t u = 0;
     for (; u < units; ++u) {
