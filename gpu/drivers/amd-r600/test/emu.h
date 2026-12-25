@@ -957,6 +957,7 @@ private:
     void triangle(const Vtx* const* in, const Vtx* provoking, uint8_t edges = 7) {
         using namespace mm;
         ++count.triangles;
+        prim_rtai(in, 3, provoking);
         const uint32_t mode = R(kPaSuScModeCntl);
         if ((R(kClipRectRule) & 0xffff) != 0xffff) fail("PA_SC_CLIPRECT_RULE: clip rectangles are not modelled");
         std::list<Vtx> pool;
@@ -1343,8 +1344,27 @@ private:
         Surf surf; // elements of all samples of a pixel
         sqi::Fmt fmt;
         uint32_t info = 0, ebpe = 0; // bytes of a sample
+        uint32_t slice_start = 0, slice_max = 0; // CB_COLOR*_VIEW
         bool ok = false;
     };
+
+    // RenderTargetArrayIndex of the primitive (PA_CL_VS_OUT_CNTL USE_VTX_RENDER_TARGET_INDX: VS_OUT_MISC_VEC z)
+    uint32_t rtai_ = 0;
+    // The slice of a view: SLICE_START plus the index, SLICE_START past SLICE_MAX (R6xx registers CB_COLOR*_VIEW)
+    uint32_t view_slice(uint32_t start, uint32_t max) const { return start + rtai_ > max ? start : start + rtai_; }
+    void prim_rtai(const Vtx* const* v, size_t n, const Vtx* provoking) {
+        using namespace mm;
+        rtai_ = 0;
+        const uint32_t oc = R(kPaClVsOutCntl);
+        if (!(oc >> 18 & 1)) return;
+        if (!(oc >> 21 & 1)) return fail("PA_CL_VS_OUT_CNTL USE_VTX_RENDER_TARGET_INDX without VS_OUT_MISC_VEC_ENA");
+        if ((R(kVgtGsMode) & 3) != 3)
+            return fail("USE_VTX_RENDER_TARGET_INDX is \"only valid for WGF Geometry Shader\" (R6xx registers PA_CL_VS_OUT_CNTL)");
+        rtai_ = sqi::fu(provoking->misc[2]);
+        for (size_t i = 0; i < n; ++i)
+            if (sqi::fu(v[i]->misc[2]) != rtai_)
+                return fail("render target index differs across a primitive: which vertex the PA takes is UNVERIFIED");
+    }
 
     // PA_SC_AA_CONFIG, PA_SC_MODE_CNTL MSAA_ENABLE and the sample locations of the draw
     struct Ms {
@@ -1468,7 +1488,10 @@ private:
         s.bpe = cs.fmt.bytes * ns, cs.ebpe = cs.fmt.bytes;
         s.height = static_cast<uint32_t>(elems / s.pitch);
         if (elems % s.pitch) fail(name + "_SIZE SLICE_TILE_MAX does not give whole rows of PITCH_TILE_MAX");
-        if (mode != kLinearGeneral && view & 0x7ff) fail(name + "_VIEW slices are not modelled");
+        if (mode != kLinearGeneral) {
+            cs.slice_start = view & 0x7ff, cs.slice_max = view >> 13 & 0x7ff, s.slices = cs.slice_max + 1;
+            if (cs.slice_start > cs.slice_max) fail(name + "_VIEW SLICE_START beyond SLICE_MAX");
+        }
         if (mode == kLinearGeneral && s.base % s.bpe) fail(name + " LINEAR_GENERAL start not element aligned (CB_COLOR*_VIEW)");
         std::string why;
         s.t = tiling();
@@ -1611,7 +1634,8 @@ private:
             return fail(name() + ": pixels beyond the surface of " + std::to_string(s.pitch) + "x" + std::to_string(s.height) +
                         " (CB_COLOR*_SIZE PITCH_TILE_MAX, SLICE_TILE_MAX)");
         const uint32_t eb = cs.ebpe;
-        const uint64_t addr = surf_offset(s, static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0) + uint64_t{sample} * eb;
+        const uint64_t addr = surf_offset(s, static_cast<uint32_t>(x), static_cast<uint32_t>(y), view_slice(cs.slice_start, cs.slice_max)) +
+                              uint64_t{sample} * eb;
         uint8_t* p = at(addr, eb);
         if (!p) return fail(name() + ": pixels outside VRAM");
         const sqi::Fmt& f = cs.fmt;
@@ -1710,6 +1734,7 @@ private:
     struct DbSurf {
         Surf surf; // elements of all samples of a pixel
         uint32_t format = 0, ebpe = 0;
+        uint32_t slice_start = 0, slice_max = 0; // DB_DEPTH_VIEW
         bool ok = false, stencil = false;
         bool copy = false; // DB_RENDER_CONTROL DEPTH_COPY: the surface's words go to CB_COLOR0
         bool sref = false; // DB_SHADER_CONTROL STENCIL_REF_EXPORT_ENABLE: the reference from green of the Z export
@@ -1750,9 +1775,11 @@ private:
         if (mode != k1DTiledThin1 && mode != k2DTiledThin1) return fail("DB_DEPTH_INFO ARRAY_MODE " + std::to_string(mode) + " is not modelled");
         if (info >> 25 & 1) return fail("DB_DEPTH_INFO TILE_SURFACE_ENABLE (HTILE) is not modelled");
         if (info >> 26 & 1) return fail("DB_DEPTH_INFO TILE_COMPACT is not modelled");
-        if (R(kDbDepthView)) return fail("DB_DEPTH_VIEW slices are not modelled");
-        const uint32_t size = R(kDbDepthSize);
+        const uint32_t size = R(kDbDepthSize), dv = R(kDbDepthView);
         Surf& s = db_.surf;
+        // UNVERIFIED: past SLICE_MAX the DB takes SLICE_START as the CB does (R6xx registers say it for the CB only)
+        db_.slice_start = dv & 0x7ff, db_.slice_max = dv >> 13 & 0x7ff, s.slices = db_.slice_max + 1;
+        if (db_.slice_start > db_.slice_max) return fail("DB_DEPTH_VIEW SLICE_START beyond SLICE_MAX");
         s.base = uint64_t{R(kDbDepthBase)} << 8, s.array_mode = mode, s.tile_type = 1;
         s.pitch = ((size & 0x3ff) + 1) * 8;
         // SLICE_TILE_MAX may exceed the slice "to be able to rotate the tile pattern" (R6xx registers DB_DEPTH_SIZE)
@@ -1780,8 +1807,8 @@ private:
         if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= s.pitch || static_cast<uint32_t>(y) >= s.height ||
             static_cast<uint32_t>(x) >= cs.surf.pitch || static_cast<uint32_t>(y) >= cs.surf.height)
             return fail("DEPTH_COPY: pixels beyond the surfaces");
-        const uint64_t from = surf_offset(s, static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0);
-        const uint64_t to = surf_offset(cs.surf, static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0);
+        const uint64_t from = surf_offset(s, static_cast<uint32_t>(x), static_cast<uint32_t>(y), view_slice(db_.slice_start, db_.slice_max));
+        const uint64_t to = surf_offset(cs.surf, static_cast<uint32_t>(x), static_cast<uint32_t>(y), view_slice(cs.slice_start, cs.slice_max));
         uint8_t *p = at(from, s.bpe), *q = at(to, s.bpe);
         if (!p || !q) return fail("DEPTH_COPY: pixels outside VRAM");
         cache_read(dbc_, "DB", 1, from, s.bpe);
@@ -1797,7 +1824,8 @@ private:
             return fail("DB: pixels beyond the surface of " + std::to_string(s.pitch) + "x" + std::to_string(s.height) +
                         " (DB_DEPTH_SIZE)"), false;
         const uint32_t eb = db_.ebpe;
-        const uint64_t addr = surf_offset(s, static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0) + uint64_t{sample} * eb;
+        const uint64_t addr = surf_offset(s, static_cast<uint32_t>(x), static_cast<uint32_t>(y), view_slice(db_.slice_start, db_.slice_max)) +
+                              uint64_t{sample} * eb;
         uint8_t* p = at(addr, eb);
         if (!p) return fail("DB: pixels outside VRAM"), false;
         cache_read(dbc_, "DB", 1, addr, eb);
@@ -2380,8 +2408,7 @@ private:
         using namespace mm;
         const uint32_t clip = R(kPaClClipCntl), out = R(kPaClVsOutCntl);
         cl_ = ClipState{};
-        if (out & 0x1e0000u)
-            fail("PA_CL_VS_OUT_CNTL USE_VTX_EDGE_FLAG, _RENDER_TARGET_INDX, _VIEWPORT_INDX and _KILL_FLAG are not modelled");
+        if (out & 0x1a0000u) fail("PA_CL_VS_OUT_CNTL USE_VTX_EDGE_FLAG, _VIEWPORT_INDX and _KILL_FLAG are not modelled");
         if (out >> 16 & 1 && !(out >> 21 & 1)) fail("PA_CL_VS_OUT_CNTL USE_VTX_POINT_SIZE without VS_OUT_MISC_VEC_ENA");
         for (uint32_t i = 0; i < 8; ++i)
             if (out >> i & 0x101 && !(out >> (22 + i / 4) & 1))
@@ -2563,6 +2590,8 @@ private:
     void line(const Vtx* a, const Vtx* b, const Vtx* provoking, bool front = true, const double* dz = nullptr) {
         using namespace mm;
         ++count.lines;
+        const Vtx* const ends[2] = {a, b};
+        prim_rtai(ends, 2, provoking);
         const uint32_t lc = R(kPaScLineCntl);
         if (R(kPaScModeCntl) >> 2 & 1) fail("PA_SC_MODE_CNTL LINE_STIPPLE_ENABLE is not modelled");
         if (lc >> 8 & 1 || lc >> 10 & 1) fail("PA_SC_LINE_CNTL USE_BRES_CNTL and LAST_PIXEL are not modelled");
@@ -2619,6 +2648,7 @@ private:
     // PA_SU_POINT_MINMAX MIN_SIZE 15:0, MAX_SIZE 31:16 (radii, 12.4). UNVERIFIED: the vertex size is the diameter
     // (mesa r600_state.c:566 programs MINMAX as size / 2); round to nearest 1/16; fill rule of triangles.
     void point(const Vtx* v, const Vtx* provoking, bool front = true, const double* dz = nullptr) {
+        prim_rtai(&v, 1, provoking);
         using namespace mm;
         ++count.points;
         if (ms_.on) fail("multisampled points are not modelled");

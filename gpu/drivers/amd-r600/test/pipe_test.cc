@@ -474,7 +474,20 @@ struct Scene {
         if (bits) memcpy(cl.color_bits, bits, 16);
         a.scissor_en = b.scissor_en = false;
         check(dev()->pipe_clear(dev(), a, cl), "clear declined: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
-        check(gpu::sw::sw_pipe_clear(g_ref.data(), g_ref.size(), b, cl), "software clear");
+        // the software clears one layer: each layer of layered targets on its own, as gpu-srv does
+        uint32_t layers = b.zs.valid() ? b.zs.layers : 1;
+        for (uint32_t i = 0; i < b.ncolor; ++i) layers = std::max(layers, b.color[i].layers);
+        for (uint32_t l = 0; l < layers; ++l) {
+            P::State c = b;
+            auto at = [l](P::Surface& sf) {
+                if (!sf.valid() || sf.layers <= 1) return;
+                if (l >= sf.layers) sf = P::Surface{};
+                else sf.mem.vram += l * sf.layer_stride, sf.mem.size = uint64_t{sf.pitch} * sf.height, sf.layers = 1;
+            };
+            for (uint32_t i = 0; i < c.ncolor; ++i) at(c.color[i]);
+            at(c.zs);
+            check(gpu::sw::sw_pipe_clear(g_ref.data(), g_ref.size(), c, cl), "software clear");
+        }
     }
     void draw(PipePrim prim, uint32_t count, uint32_t first = 0, uint32_t instances = 1, bool indexed = false,
               int32_t base_vertex = 0, uint32_t base_instance = 0, P::PrimCount* prims = nullptr, uint64_t* samples = nullptr) {
@@ -2155,6 +2168,112 @@ void same_texels(const Tex& t, const char* what) {
     check(!bad, "%s: %u rows differ", what, bad);
 }
 
+// Layers first to first + n - 1 of a 2D array texture as a layered target: the card's view of its tiles, the
+// reference's linear layers
+P::Surface layered_card(const P::Texture& t, uint32_t first, uint32_t n) {
+    P::Surface s;
+    s.fmt = t.fmt, s.width = s.tex_width = t.width, s.height = s.tex_height = t.height, s.depth = t.depth, s.levels = 1;
+    s.mem = t.mem, s.target = t.target, s.layer = first, s.layers = n;
+    return s;
+}
+P::Surface layered_ref(const P::Texture& t, uint32_t first, uint32_t n) {
+    P::Surface s;
+    s.fmt = t.fmt, s.width = t.width, s.height = t.height, s.pitch = P::linear_pitch(t, 0), s.layers = n;
+    s.layer_stride = P::linear_offset(t, 0, 1);
+    s.mem = {t.mem.vram + first * s.layer_stride, s.layer_stride * n};
+    return s;
+}
+
+// Every layer of level 0 of the card's texture against the reference, within the tolerance of compare()
+void same_layers(const Tex& t, const char* what) {
+    finish();
+    const P::FmtInfo& fi = P::fmt_info(t.card.fmt);
+    const uint32_t w = t.card.width, h = t.card.height;
+    std::vector<uint8_t> rows(size_t{w} * h * fi.bytes);
+    uint32_t bad = 0;
+    for (uint32_t z = 0; z < t.card.depth; ++z) {
+        check(dev()->pipe_tex_read(dev(), t.card, 0, z, 0, 0, w, h, rows.data()), "%s: pipe_tex_read layer %u", what, z);
+        const uint64_t at = t.ref.mem.vram + P::linear_offset(t.ref, 0, z);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint8_t* c = &rows[(size_t{y} * w + x) * fi.bytes];
+                const uint8_t* r = &g_ref[at + uint64_t{y} * P::linear_pitch(t.ref, 0) + uint64_t{x} * fi.bytes];
+                for (uint32_t k = 0; k < fi.comps; ++k) {
+                    double tol;
+                    const double a = component(t.card.fmt, c, k, tol), b = component(t.card.fmt, r, k, tol);
+                    if (std::fabs(a - b) <= tol + 1e-9) continue;
+                    if (!bad++) printf("  %s: layer %u (%u, %u) component %u card %g software %g\n", what, z, x, y, k, a, b);
+                    break;
+                }
+                ++g_pixels;
+            }
+    }
+    check(!bad, "%s: %u pixels differ", what, bad);
+}
+
+// Layered rendering: a geometry shader selects the layer (gl_Layer) of colour and depth array targets, clears reach
+// every layer of the view, and a view from layer 1 adds its first layer (CB_COLOR*_VIEW, DB_DEPTH_VIEW SLICE_START)
+void case_layers() {
+    const std::string base = g_where;
+    const uint32_t w = 48, h = 32, layers = 4;
+    Prog pr;
+    if (!program(pr, kVsGs, kFsGs,
+                 "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 12) out;\n"
+                 "in vec4 vc[]; out vec4 v; uniform int n;\n"
+                 "void main() { for (int l = 0; l < n; ++l) { for (int i = 0; i < 3; ++i) {\n"
+                 "  v = vc[i] * (0.4 + 0.2 * float(l)); gl_Layer = l;\n"
+                 "  gl_Position = gl_in[i].gl_Position + vec4(0.1 * float(l), 0.0, 0.3 * float(l & 1) - 0.15, 0.0); EmitVertex(); }\n"
+                 "  EndPrimitive(); } }\n"))
+        return;
+    Prog pp; // the size and the layer in one exported vector
+    if (!program(pp, kVsGs, kFsGs,
+                 "#version 150\nlayout(triangles) in; layout(points, max_vertices = 3) out;\n"
+                 "in vec4 vc[]; out vec4 v; uniform int n;\n"
+                 "void main() { for (int i = 0; i < 3; ++i) {\n"
+                 "  v = vc[i]; gl_Layer = (gl_PrimitiveIDIn + i) % n; gl_PointSize = 2.0 + 3.0 * float(i);\n"
+                 "  gl_Position = gl_in[i].gl_Position; EmitVertex(); } }\n"))
+        return;
+    const Tex col = texture(PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k2DArray, w, h, layers, 1,
+                            [](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) { memset(o, 0, 4); });
+    P::Texture zc;
+    zc.fmt = PipeFmt::kZ32Float, zc.target = abi::PipeTexTarget::k2DArray, zc.width = w, zc.height = h, zc.depth = layers;
+    zc.driver_layout = true;
+    const uint64_t zbytes = dev()->pipe_tex_size(dev(), zc);
+    if (!check(zbytes != 0, "pipe_tex_size of a depth array")) return;
+    zc.mem = {alloc(zbytes, dev()->pipe_tex_align ? dev()->pipe_tex_align(dev(), zc) : 4096), zbytes};
+    P::Texture zr = zc;
+    zr.driver_layout = false;
+    const uint64_t zrb = P::linear_size(zr.fmt, zr.target, w, h, layers, 1);
+    zr.mem = {alloc(zrb), zrb};
+    std::vector<float> pos;
+    std::vector<uint32_t> cl;
+    for (uint32_t k = 0; k < 3 * 10; ++k) {
+        pos.insert(pos.end(), {frand(-1.1f, 0.9f), frand(-1.1f, 1.1f), frand(-0.6f, 0.6f), 1.0f});
+        cl.push_back(rnd() | 0xff000000u);
+    }
+    for (uint32_t pass = 0; pass < 3; ++pass) { // all layers, layers 1 and 2, then points on layers 1 to 3
+        const uint32_t first = pass ? 1 : 0, n = pass == 1 ? 2 : pass ? 3 : layers;
+        static const char* const kWhat[3] = {"layers", "layers from 1", "layered points"};
+        g_where = base + ", " + kWhat[pass];
+        Scene sc(w, h);
+        Prog& p = pass == 2 ? pp : pr;
+        sc.prog = &p;
+        if (pass == 2) sc.st.rs.flags |= abi::kPipeRsPointSprite | abi::kPipeRsProgPointSize;
+        sc.st.color[0] = layered_card(col.card, first, n), sc.ref_color[0] = layered_ref(col.ref, first, n), sc.st.ncolor = 1;
+        Zs z;
+        z.card = layered_card(zc, first, n), z.ref = layered_ref(zr, first, n);
+        sc.zs = &z;
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(cl), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
+        sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0.1f, 0.2f, 0.3f, 1}, pass ? 0.8f : 1.0f);
+        set_i(p, "n", {static_cast<int32_t>(n)});
+        sc.draw(PipePrim::kTriangles, 3 * 10);
+        same_layers(col, kWhat[pass]);
+    }
+    g_where = base;
+}
+
 // GL_ARB_copy_image and GL_ARB_clear_texture as libGL does them: raw view formats of the texel size, levels and layers of
 // tiled array textures (gl_image.cc copy_texels, glsl_clear_rect)
 void case_images() {
@@ -2645,6 +2764,7 @@ int main(int argc, char** argv) {
             run(case_msaa);
             run(case_tex_ms);
             run(case_geometry);
+            run(case_layers);
 #undef run
             // Scenes of the old single stream kept as cases of their own: the old stream's state at the case. xfail:
             // an expected failure, reported and not counted; passing fails (XPASS), the fix removes the mark

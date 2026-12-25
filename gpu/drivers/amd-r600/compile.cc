@@ -313,6 +313,11 @@ private:
                 case Sem::kPrimitiveId:
                     if (gs_ || o_.copy_shader) break;
                     return "unsupported vertex shader output";
+                // USE_VTX_RENDER_TARGET_INDX "only valid for WGF Geometry Shader" (R6xx registers PA_CL_VS_OUT_CNTL)
+                case Sem::kLayer:
+                    if (o_.copy_shader) info_.layer = true;
+                    if (gs_ || o_.copy_shader) break;
+                    return "layer output of a vertex shader";
                 default: return "unsupported vertex shader output";
                 }
             } else if (io.sem == Sem::kDepth) {
@@ -1288,8 +1293,23 @@ private:
             // The vectors after the position in the order of PA_CL_VS_OUT_CNTL: MISC, CCDIST0, CCDIST1, numbered as
             // exported (UNVERIFIED in AMD documents, Mesa r600_shader.c next_pos_base)
             uint32_t next = 61;
-            for (uint32_t o = 0; o < m_.outputs.size(); ++o)
-                if (m_.outputs[o].sem == Sem::kPointSize) add_export(isa::Export::kPos, next++, out_base_ + o, kX);
+            int32_t psize = -1, layer = -1;
+            for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+                if (m_.outputs[o].sem == Sem::kPointSize) psize = static_cast<int32_t>(o);
+                if (m_.outputs[o].sem == Sem::kLayer) layer = static_cast<int32_t>(o);
+            }
+            if (psize >= 0 && layer >= 0) { // one MISC vector: the size in x, the layer in z
+                const uint32_t g = scratch();
+                p_.mov(g, 0, isa::gpr(out_base_ + static_cast<uint32_t>(psize), 0));
+                p_.mov(g, 2, isa::gpr(out_base_ + static_cast<uint32_t>(layer), 0));
+                static constexpr uint8_t kXz[4] = {0, 7, 2, 7};
+                add_export(isa::Export::kPos, next++, g, kXz);
+            } else if (psize >= 0) {
+                add_export(isa::Export::kPos, next++, out_base_ + static_cast<uint32_t>(psize), kX);
+            } else if (layer >= 0) {
+                static constexpr uint8_t kZ[4] = {7, 7, 0, 7};
+                add_export(isa::Export::kPos, next++, out_base_ + static_cast<uint32_t>(layer), kZ);
+            }
             for (uint32_t k = 0; k < info_.clip_vecs; ++k) {
                 int32_t at = -1;
                 for (uint32_t o = 0; o < m_.outputs.size(); ++o)

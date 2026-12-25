@@ -404,13 +404,40 @@ struct Frame {
     P::Rect clip;
 };
 
+// Layered targets: slice 0 of the level with CB/DB_*_VIEW SLICE_START the first layer ("added to the
+// RenderTargetArrayIndex") and SLICE_MAX the last; the layout's slices must be those of PITCH_TILE_MAX x SLICE_TILE_MAX
+template <class F> bool layered_image(const P::Surface& s, Image& img, F image) {
+    if (s.layers <= 1) return image(s, img);
+    if (s.pitch || s.samples > 1 || s.layer + uint64_t{s.layers} > 2048) return false;
+    P::Surface s0 = s, s1 = s;
+    s0.layer = 0, s1.layer = 1;
+    Image second;
+    if (!image(s0, img) || !image(s1, second) || second.off - img.off != uint64_t{img.pitch} * img.rows * img.bpe) return false;
+    if (img.mode == kLinearGeneral) return false; // SLICE_START is an address there
+    img.view = s.layer | (s.layer + s.layers - 1) << 13, img.slices = s.layer + s.layers;
+    return true;
+}
+
+bool color_target(const R600Dev* d, const P::Surface& s, Image& img) {
+    return layered_image(s, img, [d](const P::Surface& x, Image& m) { return target_image(d, x, m); });
+}
+
+bool depth_target(const R600Dev* d, const P::Surface& s, Depth& z) {
+    return layered_image(s, z.img, [d, &z](const P::Surface& x, Image& m) {
+        Depth t;
+        if (!depth_image(d, x, t)) return false;
+        z.format = t.format, z.stencil = t.stencil, m = t.img;
+        return true;
+    });
+}
+
 bool prepare_frame(R600Dev* d, const P::State& st, Frame& f) {
     uint32_t w = kMaxDim, h = kMaxDim;
     bool any = false;
     for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
         const P::Surface& s = st.color[i];
         if (!s.valid()) continue;
-        if (s.layers > 1 || !target_image(d, s, f.color[i].img)) return pipe_decline(d->base, "draw: colour target", i);
+        if (!color_target(d, s, f.color[i].img)) return pipe_decline(d->base, "draw: colour target", i);
         f.samples = s.samples;
         const Image& m = f.color[i].img;
         if (m.number == kNumFloat && (st.rs.flags & abi::kPipeRsClampFragColor))
@@ -423,7 +450,7 @@ bool prepare_frame(R600Dev* d, const P::State& st, Frame& f) {
     }
     if (st.stencil.valid()) return pipe_decline(d->base, "draw: separate stencil");
     if (st.zs.valid()) {
-        if (!depth_image(d, st.zs, f.z)) return pipe_decline(d->base, "draw: depth buffer");
+        if (!depth_target(d, st.zs, f.z)) return pipe_decline(d->base, "draw: depth buffer");
         f.samples = st.zs.samples;
         f.has_z = any = true;
         w = w < f.z.img.width ? w : f.z.img.width, h = h < f.z.img.height ? h : f.z.img.height;
@@ -749,7 +776,7 @@ void emit_target_prog(Commands& c, const Image& img, uint32_t slot) {
     if (blend_float32(img)) info |= 1u << 23;
     c.set(kCbColor0Base + r, static_cast<uint32_t>(at >> 8));
     c.set(kCbColor0Size + r, (img.pitch / 8 - 1) | (tiles - 1) << 10);
-    c.set(kCbColor0View + r, 0u);
+    c.set(kCbColor0View + r, img.view);
     emit_cb_info(c, img, slot, info);
 }
 
@@ -759,7 +786,7 @@ void emit_depth_prog(Commands& c, const Frame& f) {
     zs_written(&c.d, z.off, z.bytes());
     c.set(kDbDepthBase, static_cast<uint32_t>(mc(&c.d, z.off) >> 8));
     c.set(kDbDepthSize, (z.pitch / 8 - 1) | (z.pitch * z.rows / 64 - 1) << 10);
-    c.set(kDbDepthView, 0u);
+    c.set(kDbDepthView, z.view);
     c.set(kDbDepthInfo, db_format(f.z.format) | db_array_mode(z.mode));
     c.base_update(1u);
 }
@@ -910,7 +937,8 @@ void emit_raster(Commands& c, const P::State& st, const P::Draw& draw, const Fra
     uint32_t out = rs.clip_mask & have;
     if (vs.info.clip_vecs >= 1) out |= 1u << 22;
     if (vs.info.clip_vecs >= 2) out |= 1u << 23;
-    if (vs.info.point_size) out |= 1u << 21; // the vector is exported either way
+    if (vs.info.point_size || vs.info.layer) out |= 1u << 21; // the vector is exported either way
+    if (vs.info.layer) out |= 1u << 18;                       // USE_VTX_RENDER_TARGET_INDX
     if (vs.info.point_size && (rs.flags & abi::kPipeRsProgPointSize)) out |= 1u << 16;
     c.set(kPaClVsOutCntl, out);
     // Lines and triangles stay within the viewport's pixels as in the software pipe (pixel centres inside)
@@ -1521,7 +1549,7 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
         for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
             const P::Surface& s = st.color[i];
             if (!s.valid() || (!all && !(st.blend[i].color_mask & 15u))) continue;
-            if (s.layers > 1 || !target_image(d, s, color[i]) || !ms_prepare(d, color[i])) return pipe_decline(*self, "clear: colour buffer", i);
+            if (!color_target(d, s, color[i]) || !ms_prepare(d, color[i])) return pipe_decline(*self, "clear: colour buffer", i);
             samples = s.samples;
             targets |= 1u << i;
             w = w < color[i].width ? w : color[i].width, h = h < color[i].height ? h : color[i].height;
@@ -1530,7 +1558,7 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
     const bool depth = (clr.mask & abi::kPipeClearDepth) && st.zs.valid() && (all || st.ds.depth_write);
     bool stencil = (clr.mask & abi::kPipeClearStencil) && st.zs.valid();
     if (depth || stencil) {
-        if (!depth_image(d, st.zs, z)) return pipe_decline(*self, "clear: depth buffer");
+        if (!depth_target(d, st.zs, z)) return pipe_decline(*self, "clear: depth buffer");
         stencil = stencil && z.stencil;
         samples = st.zs.samples;
         w = w < z.img.width ? w : z.img.width, h = h < z.img.height ? h : z.img.height;
@@ -1541,9 +1569,15 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
     if (!fixed::clip_rect(st, w, h, clip)) return true;
     retire(d);
     bool zs = depth || planes;
-    for (uint32_t i = 0; i < P::kMaxTargets && (targets || zs); ++i) {
-        const bool col = targets >> i & 1;
-        if (!col && (targets || i + 1 < P::kMaxTargets)) continue;
+    // first slice and count of a target's layers (one unless layered)
+    auto first = [](const Image& m) { return m.view & 0x7ffu; };
+    auto count = [](const Image& m) { return (m.view >> 13 & 0x7ffu) - (m.view & 0x7ffu) + 1; };
+    // with the first colour target the depth buffer of the same layers, else alone after them (i == kMaxTargets)
+    for (uint32_t i = 0; i <= P::kMaxTargets && (targets || zs); ++i) {
+        const bool col = i < P::kMaxTargets && (targets >> i & 1);
+        if (!col && i < P::kMaxTargets) continue;
+        const bool zs_now = zs && (!col || (first(color[i]) == first(z.img) && count(color[i]) == count(z.img)));
+        const Image& lay = col ? color[i] : z.img;
         volatile uint8_t* cpu;
         const uint64_t vb = vertices(d, 512, cpu); // the six corners, the colour as kcache line at 256
         if (!vb) return false;
@@ -1568,14 +1602,14 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
         if (col) emit_target_prog(c, color[i], 0);
         else c.set(kCbColor0Info, 0u);
         Frame f;
-        f.has_z = zs, f.z = z;
+        f.has_z = zs_now, f.z = z;
         emit_depth_prog(c, f);
         c.set(kCbColorControl, 0xccu << 16);
         c.set(kCbBlendControl, 1u | 1u << 16);
         c.set(kCbTargetMask, col ? (all ? 15u : st.blend[i].color_mask & 15u) : 0u);
         uint32_t control = 0;
-        if (zs && depth) control |= 1u << 1 | 1u << 2 | 7u << 4;
-        if (zs && planes) {
+        if (zs_now && depth) control |= 1u << 1 | 1u << 2 | 7u << 4;
+        if (zs_now && planes) {
             control |= 1u | 7u << 8 | 2u << 14 | 2u << 11 | 2u << 17;
             c.set(kDbStencilRefMask, uint32_t{clr.stencil} | 255u << 8 | planes << 16);
         }
@@ -1596,15 +1630,19 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
         c.emit(0);
         c.packet(kPm4NumInstances, 1);
         c.emit(1);
-        c.packet(kPm4DrawIndexAuto, 2);
-        c.emit(6);
-        c.emit(2);
+        for (uint32_t s = first(lay), e = s + count(lay); s < e; ++s) { // each layer by its own SLICE_START
+            if (lay.view && col) c.set(kCbColor0View, s | s << 13);
+            if (lay.view && zs_now) c.set(kDbDepthView, s | s << 13);
+            c.packet(kPm4DrawIndexAuto, 2);
+            c.emit(6);
+            c.emit(2);
+        }
         if (col) c.sync(kCoherCbAction | kCoherCb0DestBase, color[i].off, color[i].bytes());
-        if (zs) c.sync(kCoherDbAction | kCoherDbDestBase, z.img.off, z.img.bytes());
+        if (zs_now) c.sync(kCoherDbAction | kCoherDbDestBase, z.img.off, z.img.bytes());
         emit_msaa(c, 1, false, ~0u, false);
         if (!c.post()) return pipe_decline(*self, "clear: ring");
-        zs = false;
-        targets &= ~(1u << i);
+        if (zs_now) zs = false;
+        if (col) targets &= ~(1u << i);
     }
     return true;
 }

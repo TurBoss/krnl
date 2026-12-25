@@ -90,6 +90,7 @@ struct ShaderInfo {
     // VS
     gpu::Vec<uint8_t> params; // SPI_VS_OUT_ID semantic of each PARAM export, at least one
     bool point_size = false;  // POS 61 .x
+    bool layer = false;       // POS 61 .z: RenderTargetArrayIndx, copy shaders only
     uint8_t clip_vecs = 0;    // POS 62, 63: clip distances 0-3, 4-7
     bool vertex_id = false, instance_id = false; // R0.x, R0.w
     // FS

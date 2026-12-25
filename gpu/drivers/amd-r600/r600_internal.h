@@ -76,7 +76,9 @@ struct Image {
     // multisampled colour: CMASK and FMASK offsets, CB_COLOR*_MASK
     uint32_t samples = 1, mask_word = 0, cmask_bytes = 0;
     uint64_t fmask = 0, cmask = 0;
-    uint64_t bytes() const { return uint64_t{pitch} * rows * bpe * samples; }
+    // layered render targets: CB/DB_*_VIEW, slices from off (slice 0 of the level)
+    uint32_t view = 0, slices = 1;
+    uint64_t bytes() const { return uint64_t{pitch} * rows * bpe * samples * slices; }
 };
 
 // Program-relevant fixed-function state; compared bytewise, so made with its padding zero
