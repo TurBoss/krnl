@@ -1214,9 +1214,10 @@ void Engine::line(TV* a, TV* b, uint32_t face, float offset, TV* flat) {
     if (!(len > 0.0f)) return;
     float end[2][kMaxOut], corner[4][kMaxOut];
     store(end[0], a, face, flat ? flat : a, offset), store(end[1], b, face, flat ? flat : b, offset);
-    // Back by the finest step common to the hardware: with an end on a pixel centre the first pixel is drawn and the
-    // last one is not, in every direction
-    for (float* e : end) e[0] -= dx * 0.0625f / len, e[1] -= dy * 0.0625f / len;
+    // A centre on an end edge is in at the start and out at the end (sw_pipe's tie rule): top-left gives that going
+    // right or down; going left or up both ends move back along the line by the finest step common to the hardware
+    if (major < 0.0f)
+        for (float* e : end) e[0] -= dx * 0.0625f / len, e[1] -= dy * 0.0625f / len;
     auto piece = [&](const float* s, const float* e) {
         for (uint32_t k = 0; k < 4; ++k) {
             __builtin_memcpy(corner[k], k == 0 || k == 3 ? s : e, size_t{ostride} * 4u);
