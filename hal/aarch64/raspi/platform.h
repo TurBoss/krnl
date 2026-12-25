@@ -93,8 +93,14 @@ struct Platform {
         w32(cm + 0x80u, kPass | kMash1 | kEnable | kOscillator);
     }
 
+    // The firmware changes the core clock with the load, so the drivers get the divider for its maximum.
+    uint32_t max_core_khz() const {
+        uint32_t v[2]{hal::bcm::kClockCore, 0};
+        return !is(Soc::kBcm2712) && mbox->tag(direct, hal::bcm::kTagGetMaxClockRate, v, 2) ? v[1] / 1000u : 0u;
+    }
+
     void discover_tree(const FdtView& fdt) {
-        const uint32_t core_khz = is(Soc::kBcm2712) ? 0 : mbox->clock_hz(direct, hal::bcm::kClockCore) / 1000u;
+        const uint32_t core_khz = max_core_khz();
         if (g_board->peripherals) {
             const hal::bcm::Gpio pins = gpio(direct);
             fdt.walk([&](const Node& n) {
@@ -115,14 +121,9 @@ struct Platform {
                 break;
             case abi::kPlatformBcmI2c:
             case abi::kPlatformBcmSpi:      // clock-frequency there is that of the bus
+            case abi::kPlatformBcmSdhost:
                 dev.clock_khz = core_khz;
                 break;
-            case abi::kPlatformBcmSdhost: {
-                // The firmware changes the core clock with the load, so the card gets the divider for its maximum.
-                uint32_t v[2]{hal::bcm::kClockCore, 0};
-                if (mbox->tag(direct, hal::bcm::kTagGetMaxClockRate, v, 2)) dev.clock_khz = v[1] / 1000u;
-                break;
-            }
             case abi::kPlatformSdhci:
                 dev.clock_khz = mbox->clock_hz(direct, n.has_compatible("brcm,bcm2711-emmc2") ? hal::bcm::kClockEmmc2 : hal::bcm::kClockEmmc) / 1000u;
                 // The host of the wireless chip: the firmware's tree does not list the chip itself
@@ -193,7 +194,7 @@ struct Platform {
             devices[i].kind = abi::kPlatformSdhci;
             devices[i].irq = 32u + 126u;
         }
-        const uint32_t core_khz = mbox->clock_hz(direct, hal::bcm::kClockCore) / 1000u;
+        const uint32_t core_khz = max_core_khz();
         const uint32_t i2c_irq = pi4 ? 32u + 117u : 53u;
         if (!fdt) {
             const uint32_t sdhci_irq = pi4 ? 32u + 126u : 62u;

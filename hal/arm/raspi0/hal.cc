@@ -261,14 +261,15 @@ void add_device(const hal::PlatformDevice& dev) {
 }
 
 void find_devices(const hal::fdt::FdtView* fdt) {
-    size_t nodes = 6; // those added below
+    size_t nodes = 8; // those added below
     if (fdt) fdt->walk([&](const hal::fdt::Node& n) { nodes += hal::fdt::match_platform_kind(n, nullptr) != 0u; });
     g_platform_devs = static_cast<hal::PlatformDevice*>(g_mem.alloc(nodes * sizeof(hal::PlatformDevice), ~0u));
     if (!g_platform_devs) return;
-    if (fdt) (void)hal::fdt::discover_platform_devices(*fdt, g_platform_devs, nodes, g_platform_dev_count, [](const hal::fdt::Node&, hal::PlatformDevice& dev) {
-        // The firmware changes the core clock with the load, so the card gets the divider for its maximum.
-        uint32_t clock[2] = {hal::bcm::kClockCore, 0};
-        if (dev.kind == abi::kPlatformBcmSdhost && mbox_tag(hal::bcm::kTagGetMaxClockRate, clock)) dev.clock_khz = clock[1] / 1000u;
+    // The firmware changes the core clock with the load, so the drivers get the divider for its maximum.
+    uint32_t clock[2] = {hal::bcm::kClockCore, 0};
+    const uint32_t core_khz = mbox_tag(hal::bcm::kTagGetMaxClockRate, clock) ? clock[1] / 1000u : 0u;
+    if (fdt) (void)hal::fdt::discover_platform_devices(*fdt, g_platform_devs, nodes, g_platform_dev_count, [core_khz](const hal::fdt::Node&, hal::PlatformDevice& dev) {
+        if (dev.kind == abi::kPlatformBcmSdhost || dev.kind == abi::kPlatformBcmI2c || dev.kind == abi::kPlatformBcmSpi) dev.clock_khz = core_khz;
         return true;
     });
     if (!g_platform_dev_count) {
@@ -277,7 +278,14 @@ void find_devices(const hal::fdt::FdtView* fdt) {
     }
     add_device({.phys = g_chip->peri + kMboxOffset, .size = 0x40u, .irq = 0u, .kind = abi::kPlatformBcmVc4Disp});
     add_device({.phys = g_chip->peri + kMboxOffset, .size = 0x40u, .irq = 0u, .kind = abi::kPlatformBcmThermal});
+    // I2C on pins 3 and 5 of the header, on the first boards the other controller. Then SPI 0.
     const hal::bcm::Gpio gpio{.base = kPeriVirtBase + 0x00200000u};
+    uint32_t revision[2] = {};
+    const bool first = mbox_tag(hal::bcm::kTagGetBoardRevision, revision) && hal::bcm::first_header(revision[0]);
+    const uint8_t pins[] = {uint8_t(first ? 0u : 2u), uint8_t(first ? 1u : 3u), 7, 8, 9, 10, 11};
+    for (const uint32_t pin : pins) gpio.function(pin, hal::bcm::Gpio::kAlt0);
+    add_device({.phys = g_chip->peri + (first ? 0x205000u : 0x804000u), .size = 0x1000u, .irq = 53u, .kind = abi::kPlatformBcmI2c, .clock_khz = core_khz});
+    add_device({.phys = g_chip->peri + 0x204000u, .size = 0x1000u, .irq = 54u, .kind = abi::kPlatformBcmSpi, .clock_khz = core_khz});
     hal::bcm::setup_audio(g_chip->peri, gpio, kPeriVirtBase, kCrystalHz, false, mbox_tag, add_device, mmio_r32, mmio_w32);
 }
 

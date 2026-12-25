@@ -7,6 +7,9 @@
 
 namespace hal::bcm {
 
+// Revision code of the first B boards (0x02 and 0x03, and an overvoltage bit): their header has I2C 0 on GPIO 0 and 1.
+constexpr bool first_header(uint32_t revision) { return (revision & 0x80FFFFu) == 0x02u || (revision & 0x80FFFFu) == 0x03u; }
+
 // Offsets: BCM2835 ARM Peripherals 6.1, BCM2711 ARM Peripherals 5.2, Linux drivers/pinctrl/bcm/pinctrl-bcm2835.c:48-61
 struct Gpio {
     uintptr_t base = 0;

@@ -103,5 +103,8 @@ VideoCore, and at 0xC0000000 on the later ones. Peripherals are at 0x7E000000 on
 **Random numbers** (`hal/common/bcm2835_rng.h`): the generator of the chip seeds the one of the kernel, `bcm2835-rng` up to
 the Pi 3 and `rng200` on the Pi 4 and 5.
 
+**I2C** (`i2c/busses/bcm_bsc.cc`): the controller on pins 3 and 5 of the header, 100 kHz at the highest core clock: I2C 1, on
+the first B boards (revision 2 and 3) I2C 0. SPI 0 is set up as well, but no program uses it yet.
+
 **USB Ethernet**: the LAN9512 and LAN9514 of the Pi 1 to 3 (`usb-smsc95xx`) and the LAN7515 of the 3B+ (`usb-lan78xx`), see
 [networking](networking.md).

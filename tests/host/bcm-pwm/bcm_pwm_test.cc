@@ -216,6 +216,8 @@ void test_jacks() {
         CHECK(j.left == c.left && j.right == c.right && j.pwm1 == c.pwm1 && j.present() == (c.left != 0));
         if (j.present()) CHECK((std::string(j.compat()) == abi::kBcmAudioLeftRight) == (c.left == 40));
     }
+    CHECK(hal::bcm::first_header(0x02) && hal::bcm::first_header(0x1000003) && !hal::bcm::first_header(0x04) && !hal::bcm::first_header(0x0E));
+    CHECK(!hal::bcm::first_header(0x900002) && !hal::bcm::first_header(0xA02082) && !hal::bcm::first_header(0));
     CHECK(hal::bcm::audio_dma_channel(0x7F35) == 10u && hal::bcm::audio_dma_channel(0x71F5) == 8u && hal::bcm::audio_dma_channel(0x3C) == 5u);
     CHECK(hal::bcm::audio_dma_channel(0) == 32u && hal::bcm::audio_dma_channel(0x7800) == 32u);
     CHECK(hal::bcm::vc_ram_alias(0x20980000u) == 0x40000000u && hal::bcm::vc_ram_alias(0x3F980000u) == 0xC0000000u && hal::bcm::vc_ram_alias(0xFE980000u) == 0xC0000000u);

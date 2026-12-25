@@ -32,7 +32,7 @@ constexpr uint32_t kStsTa     = 1u << 0;
 constexpr uint32_t kStsClear  = kStsClkt | kStsErr | kStsDone;
 
 constexpr uint32_t kFifoDepth = 16u;
-constexpr uint32_t kDefaultClkHz = 150000000u;
+constexpr uint32_t kDefaultClkHz = 500000000u; // the fastest core clock of a BCM2711
 constexpr uint32_t kBusClkHz     = 100000u;
 
 struct BcmBsc {
@@ -203,7 +203,7 @@ size_t probe_bcm_bsc(abi::IoRing& /*ring*/, const abi::PlatformDevInfo& dev, Vec
     auto* const b = new (mem) BcmBsc{};
     b->base = va;
     b->clock_hz = dev.clock_hz ? dev.clock_hz : kDefaultClkHz;
-    uint32_t div = (b->clock_hz / kBusClkHz) & ~1u;
+    uint32_t div = (b->clock_hz / kBusClkHz + (b->clock_hz % kBusClkHz != 0u) + 1u) & ~1u; // the chip drops bit 0
     if (div < 2u) div = 2u;
     if (div > 0xFFFEu) div = 0xFFFEu;
     b->div = div;
@@ -214,7 +214,7 @@ size_t probe_bcm_bsc(abi::IoRing& /*ring*/, const abi::PlatformDevInfo& dev, Vec
     b->host.ad.driver = "bcm-bsc";
     b->host.ad.hw_func = abi::kI2cFuncI2c | abi::kI2cFuncSmbusEmul;
     b->host.ad.timeout_us = 100000u;
-    set_name(b->host.ad, "BCM2711 BSC I2C", nullptr, static_cast<uint32_t>(out.size()));
+    set_name(b->host.ad, "BCM2835 BSC I2C", nullptr, static_cast<uint32_t>(out.size()));
 
     b->reset_hw();
     if (!out.push(&b->host)) {
