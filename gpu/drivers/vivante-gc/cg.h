@@ -39,8 +39,9 @@ struct Shader {
     // (1D arrays: layers), depth or layers, and the level count as integers (TXS at LOD 0); kDrvTexScale 1 / width,
     // 1 / height of the base level as floats
     // kDrvTexDims the base level's width, height and depth as floats and the last mipmap level from the base;
-    // kDrvBorder the border colour as a texel; kDrvTexLod the sampler's LOD bias, minimum and maximum LOD
-    enum : uint8_t { kDrvTexSize, kDrvTexScale, kDrvTexDims, kDrvBorder, kDrvDepth, kDrvDepthOffset, kDrvTexLod };
+    // kDrvBorder the border colour as a texel; kDrvTexLod the sampler's LOD bias, minimum and maximum LOD;
+    // kDrvSbufAddr the GPU address of storage buffer `unit` in .x (LdG, HALTI2)
+    enum : uint8_t { kDrvTexSize, kDrvTexScale, kDrvTexDims, kDrvBorder, kDrvDepth, kDrvDepthOffset, kDrvTexLod, kDrvSbufAddr };
     struct Drv {
         uint8_t kind, unit;
     };

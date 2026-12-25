@@ -866,6 +866,70 @@ void texture_cases() {
 
 } // namespace
 
+// LdG: LOAD from the storage buffer's address uniform plus the byte offset, the dwords the mask takes at +4 per
+// component, masks with holes through a scratch register; declined before HALTI2 and for stores
+void load_cases() {
+    constexpr uint32_t kBase = 0x10000;
+    std::vector<uint32_t> buf(64);
+    for (uint32_t i = 0; i < buf.size(); ++i) buf[i] = 0x01000000u * (i + 1) + i * 0x1357u;
+    const uint8_t masks[] = {0x1, 0x3, 0x7, 0xf, 0x4, 0xa, 0xc};
+    for (const Core& core : cores()) {
+        for (const bool fs : {false, true}) {
+            sh::Module m;
+            m.stage = fs ? sh::Stage::kFragment : sh::Stage::kVertex;
+            m.sbuf(2, false);
+            const uint32_t t = m.temp(1);
+            for (uint32_t k = 0; k < sizeof(masks); ++k) {
+                const uint32_t o = m.output(fs ? sh::Sem::kColor : sh::Sem::kGeneric, static_cast<uint8_t>(fs ? 0 : k));
+                if (fs && k) break;
+                // the byte offset in a temp, or an immediate
+                const uint32_t off = 4 * (3 * k + 1);
+                sh::Src a = sh::msrc(m.imm_u(off, 0, 0, 0));
+                if (k & 1) m.emit(sh::Op::kMov, sh::rdst(t, 0x2), sh::msrc(m.imm_u(0, off, 0, 0))), a = sh::rsrc(t, sh::swz_rep(1));
+                m.emit(sh::Op::kMov, sh::odst(o), sh::msrc(m.imm_u(7, 7, 7, 7)));
+                sh::Inst& ld = m.emit(sh::Op::kLdG, sh::odst(o, masks[k]), a);
+                ld.unit = 2;
+            }
+            if (!fs) m.emit(sh::Op::kMov, sh::odst(m.output(sh::Sem::kPosition)), sh::msrc(m.imm_f(0.0f, 0.0f, 0.0f, 1.0f)));
+            const std::string name = std::string(core.name) + (fs ? ": fs" : ": vs") + " storage buffer loads";
+            Shader s;
+            const char* why = fb::viv::cg_compile(core.lim, m, s);
+            if (!core.lim.ints()) {
+                check(why != nullptr, name + " declined before HALTI2");
+                continue;
+            }
+            if (!check(!why, name + " compile" + (why ? std::string(": ") + why : std::string()))) continue;
+            check(s.drv.size() == 1 && s.drv[0].kind == Shader::kDrvSbufAddr && s.drv[0].unit == 2, name + ": address uniform");
+            gcsim::Machine sim;
+            sim.cfg = sim_config(core.lim);
+            sim.uniforms.assign(size_t{s.uniforms} * 4, 0);
+            sim.uniforms[size_t{s.drv_base} * 4] = kBase;
+            for (uint32_t i = 0; i < s.imm.size(); ++i) sim.uniforms[size_t{s.imm_base} * 4 + i] = s.imm[i];
+            sim.mem = [&](uint32_t addr, uint32_t& v) {
+                if (addr < kBase || addr - kBase >= buf.size() * 4) return false;
+                v = buf[(addr - kBase) / 4];
+                return true;
+            };
+            sim.reset();
+            if (!check(sim.run(s.code.data(), s.instructions(), 0xf), name + " runs" + (sim.errors.empty() ? "" : ": " + sim.errors[0])))
+                continue;
+            for (uint32_t k = 0; k < (fs ? 1u : sizeof(masks)); ++k)
+                for (uint32_t c = 0; c < 4; ++c)
+                    for (uint32_t ln = 0; ln < 4; ++ln) {
+                        const uint32_t want = masks[k] >> c & 1 ? buf[3 * k + 1 + c] : 7;
+                        check(sim.reg(s.out_reg[k], c, ln) == want, name + ": output " + std::to_string(k) + " ." + "xyzw"[c]);
+                    }
+        }
+    }
+    sh::Module st;
+    st.stage = sh::Stage::kVertex;
+    st.sbuf(0, true);
+    st.emit(sh::Op::kStG, sh::Dst{}, sh::msrc(st.imm_u(0, 0, 0, 0)), sh::msrc(st.imm_u(1, 2, 3, 4))).unit = 0;
+    st.emit(sh::Op::kMov, sh::odst(st.output(sh::Sem::kPosition)), sh::msrc(st.imm_f(0.0f, 0.0f, 0.0f, 1.0f)));
+    Shader ss;
+    check(fb::viv::cg_compile(cores().back().lim, st, ss) != nullptr, "storage buffer stores declined");
+}
+
 int main(int argc, char** argv) {
     uint32_t count = 400;
     for (int i = 1; i < argc; ++i) {
@@ -875,6 +939,7 @@ int main(int argc, char** argv) {
     encodings();
     fixed_cases();
     texture_cases();
+    load_cases();
     uint32_t seed = 1;
     Stats total;
     for (const Core& core : cores()) {

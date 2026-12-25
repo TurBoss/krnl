@@ -342,6 +342,7 @@ inline void Gpu::draw_prims(uint32_t prim, uint32_t start, uint32_t n, uint32_t 
     gcsim::Machine vs;
     vs.cfg = core.sh, vs.cfg.temps = vtemps, vs.uniforms = vuni;
     vs.tex = [this](const gcsim::TexReq& q, uint32_t o[4][gcsim::kLanes]) { texture(q, o, false); };
+    vs.mem = [this](uint32_t a, uint32_t& o) { return shader_load(a, o); };
     auto shade = [&](const std::vector<uint32_t>& ids) {
         for (size_t at = 0; at < ids.size(); at += 4) {
             vs.reset();
@@ -704,6 +705,7 @@ inline void Gpu::quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const f
     // Multisampling takes one of the PS temps (Mesa etnaviv_shader.c:313 adds one; which one is not known)
     ps.cfg = core.sh, ps.cfg.temps = ptemps - ms, ps.uniforms = ps_uni;
     ps.tex = [this](const gcsim::TexReq& q, uint32_t o[4][gcsim::kLanes]) { texture(q, o, true); };
+    ps.mem = [this](uint32_t a, uint32_t& o) { return shader_load(a, o); };
     ps.reset();
     for (uint32_t l = 0; l < 4; ++l) {
         const double* b = f[l].bary;

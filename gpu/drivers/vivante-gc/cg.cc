@@ -139,6 +139,7 @@ private:
     bool flow(const sh::Inst& in);
     bool tex(const sh::Inst& in);
     bool txs(const sh::Inst& in, sh::TexTarget bt);
+    bool load(const sh::Inst& in);
     Src drv_src(uint8_t kind, uint8_t unit);
     void prologue();
     void epilogue();
@@ -196,7 +197,9 @@ bool Cg::layout() {
     if (!fs && _o.depth_clamp) _s.zw_reg = static_cast<uint8_t>(regs++);
     _tmp_base = regs;
     _scr_base = _tmp_base + _m.temps;
-    if (!_m.sbufs.empty() || !_m.images.empty()) return fail("storage buffers or images");
+    if (!_m.images.empty()) return fail("images");
+    // Storage buffers are read with LOAD (HALTI2, Mesa's UBO loads), the address a driver uniform
+    if (!_m.sbufs.empty() && !_l.ints()) return fail("storage buffers before HALTI2");
     for (const sh::Sampler& s : _m.samplers) {
         using TT = sh::TexTarget;
         const TT b = base_target(s.target);
@@ -222,6 +225,12 @@ bool Cg::layout() {
     };
     if (fs && ((_o.depth_clamp && !need(Shader::kDrvDepth, 0)) || (_o.depth_offset && !need(Shader::kDrvDepthOffset, 0))))
         return fail("out of memory");
+    for (const sh::Inst& in : _m.code) {
+        if (sh::op_info(in.op).cls != sh::OpClass::kMem) continue;
+        if (in.op != sh::Op::kLdG) return fail("memory operation other than a storage buffer load");
+        if (!_l.ints()) return fail("storage buffers before HALTI2");
+        if (!need(Shader::kDrvSbufAddr, in.unit)) return fail("out of memory");
+    }
     const uint32_t base = fs ? 0 : _l.vs_sampler_base, units = fs ? _l.fs_units : _l.vs_units;
     for (const sh::Inst& in : _m.code) {
         if (sh::op_info(in.op).cls != sh::OpClass::kTex || in.unit >= gpu::pipe::kMaxUnits) continue;
@@ -1017,6 +1026,25 @@ bool Cg::txs(const sh::Inst& in, sh::TexTarget bt) {
     return true;
 }
 
+// LdG: LOAD of dwords x up to the highest one the mask takes, from the buffer's address plus s0.x (Mesa's load_ubo,
+// etnaviv_compiler_nir.c), into the destination where its mask has no holes from x, else through a scratch register
+bool Cg::load(const sh::Inst& in) {
+    if (!in.dst.mask) return true;
+    Dst d;
+    if (!dst(in.dst, d)) return false;
+    uint8_t m = 0;
+    for (uint32_t c = 0; c < 4; ++c)
+        if (in.dst.mask >> c & 1) m = static_cast<uint8_t>((2u << c) - 1);
+    const bool direct = m == in.dst.mask;
+    const uint32_t t = direct ? d.reg : scratch();
+    const Src base = with_swz(drv_src(Shader::kDrvSbufAddr, in.unit), isa::swiz_rep(0));
+    Src a = opnd(in.src[0], false);
+    a = with_swz(a, rep_of(a.swz, 0));
+    emit(alu(Opc::kLoad, Type::kU32, isa::temp_dst(t, m), a, base, {}));
+    if (!direct) emit(alu(Opc::kMov, Type::kU32, d, {}, {}, isa::temp(t)));
+    return !_err;
+}
+
 Src Cg::drv_src(uint8_t kind, uint8_t unit) {
     for (uint32_t i = 0; i < _s.drv.size(); ++i)
         if (_s.drv[i].kind == kind && _s.drv[i].unit == unit) return isa::uniform(_s.drv_base + i);
@@ -1029,6 +1057,7 @@ bool Cg::inst(const sh::Inst& in) {
     const sh::OpClass cls = sh::op_info(in.op).cls;
     if (cls == sh::OpClass::kCtl) return flow(in);
     if (cls == sh::OpClass::kTex) return tex(in);
+    if (in.op == sh::Op::kLdG) return load(in);
     if (cls != sh::OpClass::kF && cls != sh::OpClass::kI && cls != sh::OpClass::kAny) return fail("operation class");
     if (sh::is_interp(in.op) || in.op == sh::Op::kVoteAny) return fail("operation");
     if (!in.dst.mask) return true;

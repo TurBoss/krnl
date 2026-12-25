@@ -49,7 +49,7 @@ enum : uint32_t {
     MOV = 0x09, MOVAR = 0x0a, RCP = 0x0c, RSQ = 0x0d, SELECT = 0x0f, SET = 0x10, EXP = 0x11, LOG = 0x12,
     FRC = 0x13, CALL = 0x14, RET = 0x15, BRANCH = 0x16, TEXKILL = 0x17, TEXLD = 0x18, TEXLDB = 0x19,
     SQRT = 0x21, SIN = 0x22, COS = 0x23, FLOOR = 0x25, CEIL = 0x26, SIGN = 0x27, I2F = 0x2d, F2I = 0x2e,
-    CMP = 0x31, IMULLO0 = 0x3c, TXF = 0x49, MOVAI = 0x56, IABS = 0x57, LEADZERO = 0x58, LSHIFT = 0x59,
+    CMP = 0x31, LOAD = 0x32, IMULLO0 = 0x3c, TXF = 0x49, MOVAI = 0x56, IABS = 0x57, LEADZERO = 0x58, LSHIFT = 0x59,
     RSHIFT = 0x5a, OR = 0x5c, AND = 0x5d, XOR = 0x5e, NOT = 0x5f, POPCOUNT = 0x61, DIV = 0x64,
     BITREV = 0x6d, DP2 = 0x73
 };
@@ -901,6 +901,49 @@ void test_disasm() {
 
 } // namespace
 
+// LOAD: dwords x.. of the write mask from SRC1.x + SRC0.x per lane, u32 only, masks from x without holes, HALTI2;
+// unaligned or unmapped addresses are errors
+void test_load() {
+    Config c;
+    c.halti = 2;
+    Machine m = machine(c);
+    std::vector<uint32_t> mem(64);
+    for (uint32_t i = 0; i < mem.size(); ++i) mem[i] = 0x1000u * i + 7;
+    m.mem = [&](uint32_t a, uint32_t& v) {
+        if (a < 0x400 || a - 0x400 >= mem.size() * 4) return false;
+        v = mem[(a - 0x400) / 4];
+        return true;
+    };
+    m.uniforms[0] = 0x400;
+    for (uint32_t l = 0; l < kLanes; ++l) m.reg(1, 0, l) = 8 * l, m.reg(1, 1, l) = 4;
+    seti(m, 2, 9, 9, 9, 9);
+    seti(m, 3, 9, 9, 9, 9);
+    Prog p;
+    p << alu(LOAD, 2, 0x7, {{0, T(1, XXXX)}, {1, U(0, XXXX)}}, U32) << alu(LOAD, 3, 0x1, {{0, T(1, YYYY)}, {1, U(0, XXXX)}}, U32);
+    expect_ok(m, p, "load runs");
+    bool ok = true;
+    for (uint32_t l = 0; l < kLanes; ++l)
+        for (uint32_t k = 0; k < 4; ++k) ok &= m.reg(2, k, l) == (k < 3 ? mem[2 * l + k] : 9) && m.reg(3, k, l) == (k ? 9 : mem[1]);
+    check(ok, "load dwords per lane, the rest kept");
+    Prog f;
+    f << alu(LOAD, 2, 0x1, {{0, T(1, XXXX)}, {1, U(0, XXXX)}}, F32);
+    expect_error(m, f, "u32", "load of type f32");
+    Prog h;
+    h << alu(LOAD, 2, 0x5, {{0, T(1, XXXX)}, {1, U(0, XXXX)}}, U32);
+    expect_error(m, h, "contiguous", "load mask with a hole");
+    for (uint32_t l = 0; l < kLanes; ++l) m.reg(1, 2, l) = 2, m.reg(1, 3, l) = 0x1000;
+    Prog u;
+    u << alu(LOAD, 2, 0x1, {{0, T(1, ZZZZ)}, {1, U(0, XXXX)}}, U32);
+    expect_error(m, u, "unaligned", "unaligned load");
+    Prog o;
+    o << alu(LOAD, 2, 0x1, {{0, T(1, WWWW)}, {1, U(0, XXXX)}}, U32);
+    expect_error(m, o, "unmapped", "load past the memory");
+    Config c1;
+    c1.halti = 1;
+    Machine m1 = machine(c1);
+    expect_error(m1, p, "HALTI2", "load before HALTI2");
+}
+
 int main(int argc, char** argv) {
     g_verbose = argc > 1 && argv[1][0] == '-' && argv[1][1] == 'v';
     test_float_alu();
@@ -917,6 +960,7 @@ int main(int argc, char** argv) {
     test_strict();
     test_fast_transcendentals();
     test_disasm();
+    test_load();
     std::printf("vivante-gc shader simulator: %u checks, %u failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

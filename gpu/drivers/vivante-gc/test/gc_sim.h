@@ -44,6 +44,8 @@ struct TexReq {                       // one texture instruction for the lanes i
 
 // fills out[component][lane] before TEX_SWIZ, which the simulator applies
 using TexFn = std::function<void(const TexReq&, uint32_t out[4][kLanes])>;
+// LOAD: the dword at a GPU address, false where nothing is mapped
+using MemFn = std::function<bool(uint32_t addr, uint32_t& out)>;
 
 namespace detail {
 
@@ -90,7 +92,7 @@ enum class Form : uint8_t {
 enum Cls : uint8_t {
     NOP, ADD, MAD, MUL, DP2, DP3, DP4, DSX, DSY, MOV, MOVAR, RCP, RSQ, SELECT, SET, EXP, LOG, FRC,
     CALL, RET, BRANCH, KILL, TEX, SQRT, SIN, COS, FLOOR, CEIL, SIGN, I2F, F2I, CMP, IMULLO0, MOVAI,
-    IABS, LEADZERO, LSHIFT, RSHIFT, OR, AND, XOR, NOT, POPCOUNT, DIV, BITREV, UNSIM
+    IABS, LEADZERO, LSHIFT, RSHIFT, OR, AND, XOR, NOT, POPCOUNT, DIV, BITREV, LOAD, UNSIM
 };
 
 enum : uint16_t {
@@ -154,6 +156,7 @@ inline const OpInfo* op_table() {
         d(0x2d, "i2f", Form::Src0, I2F, F_INT | F_DST);
         d(0x2e, "f2i", Form::Src0, F2I, F_INT | F_F2I | F_DST);
         d(0x31, "cmp", Form::CondSrc0Src1Src2, CMP, F_ANY | F_DST);
+        d(0x32, "load", Form::Src0Src1, LOAD, F_INT | F_DST);
         d(0x3c, "imullo0", Form::Src0Src1, IMULLO0, F_INT | F_SCALAR | F_DST);
         d(0x49, "txf", Form::TexAll, TEX, F_ANY | F_DST);
         d(0x56, "movai", Form::Src2, MOVAI, F_INT);
@@ -173,7 +176,7 @@ inline const OpInfo* op_table() {
         d(0x73, "dp2", Form::Src0Src1, DP2, F_FLT | F_HALTI2 | F_DST);
         // in etnaviv.xml, not simulated
         const std::pair<uint32_t, const char*> unsim[] = {
-            {0x24, "branch_any"}, {0x2b, "swizzle"}, {0x2c, "i2i"}, {0x2f, "f2irnd"}, {0x32, "load"},
+            {0x24, "branch_any"}, {0x2b, "swizzle"}, {0x2c, "i2i"}, {0x2f, "f2irnd"},
             {0x33, "store"}, {0x34, "img_load_3d"}, {0x35, "img_store_3d"}, {0x36, "clamp0_max"},
             {0x37, "img_addr"}, {0x38, "img_addr_3d"}, {0x3b, "iaddsat"}, {0x40, "imulhi0"},
             {0x44, "idiv0"}, {0x48, "imod"}, {0x4c, "imadlo0"}, {0x4e, "imadlosat0"},
@@ -421,6 +424,12 @@ struct Decoder {
         if ((oi.flags & F_SQRTTRIG) && !cfg.sqrt_trig) fail(std::string(oi.name) + " needs the SQRT_TRIG feature");
         if ((oi.flags & F_FAST) && !cfg.fast_transcendentals) fail(std::string(oi.name) + " needs fast transcendentals");
         if (in.sat && in.type != T_F32 && (oi.flags & F_DST)) fail("SAT on a non-f32 type");
+        if (oi.cls == LOAD) {
+            // Mesa loads with type u32 and a write mask without holes from x (etnaviv_compiler_nir_ra.c:169-177)
+            if (in.type != T_U32) fail("load with a type other than u32");
+            if (in.mask != 1 && in.mask != 3 && in.mask != 7 && in.mask != 15) fail("load write mask not contiguous from x");
+            need0("SKPHP, LOCAL, DENORM", 39, 42);
+        }
 
         if (has_cond) {
             if (!cond_name(in.cond)) {
@@ -672,6 +681,7 @@ struct Machine {
     Config cfg;
     std::vector<uint32_t> uniforms;   // 4 words per vec4
     TexFn tex;
+    MemFn mem;
     uint32_t internal[4][kLanes] = {}; // register group 1 (internal), reg 0, e.g. the front face
     uint32_t killed = 0;              // lanes killed by TEXKILL
     uint64_t executed = 0;            // instructions executed, summed over lanes
@@ -878,6 +888,26 @@ private:
             return true;
         }
         case TEX: return step_tex(in, pc, ex, lpc);
+        case LOAD: {
+            // UNVERIFIED: address SRC1.x + SRC0.x, dword c at address + 4c, aligned to 4 bytes
+            uint32_t res[kLanes][4] = {};
+            bool ok = lanes_of([&](uint32_t l) {
+                uint32_t off, base;
+                if (!fetch(in, 0, l, 0, false, pc, off) || !fetch(in, 1, l, 0, false, pc, base)) return false;
+                const uint32_t a = base + off;
+                if (a & 3) return error(pc, "unaligned load address " + std::to_string(a)), false;
+                if (!mem) return error(pc, "load without a MemFn"), false;
+                for (uint32_t c = 0; c < 4; ++c)
+                    if ((in.mask >> c & 1) && !mem(a + 4 * c, res[l][c]))
+                        return error(pc, "load from unmapped address " + std::to_string(a + 4 * c)), false;
+                return true;
+            });
+            if (!ok) return false;
+            ok = lanes_of([&](uint32_t l) { return write(in, l, res[l], pc); });
+            if (!ok) return false;
+            advance();
+            return true;
+        }
         default: break;
         }
 

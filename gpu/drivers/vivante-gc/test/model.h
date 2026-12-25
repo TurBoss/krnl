@@ -378,6 +378,13 @@ struct Gpu {
     uint32_t instance = 0; // of the draw, for streams with a divisor
     bool te_regs(uint32_t unit, m3::TeRegs& r) const;
     void texture(const gcsim::TexReq& q, uint32_t out[4][gcsim::kLanes], bool ps);
+    // LOAD of the shaders: a dword through the MMU
+    bool shader_load(uint32_t va, uint32_t& out) {
+        uint64_t b;
+        if (!translate(va, b, false)) return false;
+        out = mem.rd32(b);
+        return true;
+    }
     // Texture caches flushed since the last draw (flushed), and so before this one (ok)
     bool tex_flushed_ps = false, tex_flushed_vs = false, tex_ok_ps = false, tex_ok_vs = false;
     uint64_t texels = 0;
