@@ -1268,7 +1268,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
 
     std::deque<SH::Module> gs_mods; // the draws' GS
     std::vector<P::Shader*> gs_sh;
-    const uint32_t draws = 1 + rng() % 4;
+    const bool want_append = xfb && !ds.so_appends; // until the pass has one with primitives, which short passes miss
+    const uint32_t draws = std::max(1 + static_cast<uint32_t>(rng() % 4), want_append ? 3u : 1u);
     bool offset_slope = false; // polygon offset factor of unfilled triangles (the GS's m, see below)
     double offset_r = 0;       // float depth: units of unfilled triangles times a step of r (the GS's r, see below)
     double offset_m = 0;       // the largest polygon offset factor of unfilled triangles
@@ -1412,7 +1413,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
             dr.first = rng() % 3, dr.count = std::min(nv - dr.first, 1 + static_cast<uint32_t>(rng() % nv));
         }
         if (rng() % 4 == 0) dr.instances = 1 + rng() % 3;
-        const uint32_t som = xfb ? xs() % 4 : 0; // 0 off, 1 appended to the last draw's, else from the start
+        uint32_t som = xfb ? xs() % 4 : 0; // 0 off, 1 appended to the last draw's, else from the start
+        if (want_append) som = so_last ? 1 : 2;
         const bool so_on = som != 0, append = som == 1 && so_last;
         for (P::State* q : {&st, &rs}) {
             q->so = P::StreamOut{};
@@ -1572,7 +1574,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         } else check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr, &samples, &prims), "reference draw");
         if (so_on) {
             so_verts = (append ? so_verts : 0) + prims.stream[0].vertices, so_last = true;
-            ds.so_draws++, ds.so_appends += append, ds.so_full += prims.stream[0].written < prims.stream[0].generated;
+            ds.so_draws++, ds.so_appends += append && prims.stream[0].generated, ds.so_full += prims.stream[0].written < prims.stream[0].generated;
         }
         want_q[0] += samples + samples2, want_q[1] += prims.stream[0].generated, want_q[2] += prims.stream[0].written;
         st.rs.flags &= ~abi::kPipeRsDiscard, rs.rs.flags &= ~abi::kPipeRsDiscard;
