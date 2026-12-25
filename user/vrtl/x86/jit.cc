@@ -482,6 +482,18 @@ void Jit::changed(Region& r) {
 
 bool Jit::enter(Region& r) {
     if (!r.code || r.last > _i._g.cs.limit) return false;
+    if (!r.no_bail && (r.shape.direct & 3u) == 3u && r.retries >= 256u) {
+        r.no_bail = true;
+        const uint32_t level = r.tier == 2 ? 2u : 0u;
+        if (compile(r, level, level == 2u ? &_hot_arena : &_cold_arena, this)) {
+            ++_counts.translated;
+            unlink_rip(r.rip);
+            r.verified_gen = 0;
+        } else {
+            r.drop();
+            return false;
+        }
+    }
     if (r.tier == 1 && r.executed >= kTier2Insns) {
         r.tier = 2;
         if (explore(r, kRegionInsns)) {

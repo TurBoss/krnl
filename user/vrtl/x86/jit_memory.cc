@@ -74,7 +74,7 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
 }
 
 Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
-    if (!(_shape.direct & 3u) || (_shape.direct & 3u) == 3u) return _b.load(bytes, access(seg, offset, bytes, false, retry()));
+    if (!(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail)) return _b.load(bytes, access(seg, offset, bytes, false, retry()));
     Block *const slow = _b.block(), *const join = _b.block();
     const Value fast = _b.load(bytes, access(seg, offset, bytes, false, slow));
     _b.br(join);
@@ -88,7 +88,7 @@ Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
 }
 
 void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
-    const bool bail = !(_shape.direct & 3u) || (_shape.direct & 3u) == 3u;
+    const bool bail = !(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail);
     const bool vga = (_shape.direct & 4u) && (_shape.flat >> seg & 1u) && (bytes == 1 || bytes == 2 || bytes == 4);
     if (bail && !vga) return _b.store(bytes, access(seg, offset, bytes, true, retry()), v);
     Block *const slow = _b.block(), *const join = _b.block();
@@ -120,7 +120,7 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
 }
 
 Value Lowering::load_f64(Seg seg, Value offset) {
-    if (!(_shape.direct & 3u) || (_shape.direct & 3u) == 3u) return _b.fload(8, access(seg, offset, 8, false, retry()));
+    if (!(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail)) return _b.fload(8, access(seg, offset, 8, false, retry()));
     Block *const slow = _b.block(), *const join = _b.block();
     const Value fast = _b.fload(8, access(seg, offset, 8, false, slow));
     _b.br(join);
@@ -144,7 +144,7 @@ Value Lowering::load_f64(Seg seg, Value offset) {
 }
 
 void Lowering::store_f64(Seg seg, Value offset, Value v) {
-    if (!(_shape.direct & 3u) || (_shape.direct & 3u) == 3u) return _b.fstore(8, access(seg, offset, 8, true, retry()), v);
+    if (!(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail)) return _b.fstore(8, access(seg, offset, 8, true, retry()), v);
     Block *const slow = _b.block(), *const join = _b.block();
     _b.fstore(8, access(seg, offset, 8, true, slow), v);
     _b.br(join);

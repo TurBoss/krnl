@@ -1218,7 +1218,12 @@ bool Interpreter::run_region(Region& r, uint32_t& instructions) {
     const int32_t start = _jit.budget();
     _pf_fault = false;
     r.code(&_state);
+    const Region* const last_region = _state.region;
     _state.region = nullptr;
+    if (_state.retry && !_pf_fault) {
+        Region* const fail_r = last_region ? const_cast<Region*>(last_region) : &r;
+        if (!fail_r->no_bail && (fail_r->shape.direct & 3u) == 3u && ++fail_r->retries == 256u) _jit.evict_dispatch(*fail_r);
+    }
     const uint32_t looped = static_cast<uint32_t>(start - _state.budget);
     instructions = looped + r.blocks[0].count;
     r.executed += instructions;

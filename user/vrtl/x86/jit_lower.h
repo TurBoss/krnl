@@ -14,7 +14,7 @@ namespace vrtl {
 class Lowering {
 public:
     struct Calls { // functions of the module
-        uint32_t load, store, condition, step, rep_string, sys_flow, invlpg, chain_sig;
+        uint32_t load, store, condition, step, rep_string, sys_flow, invlpg, port_out, chain_sig;
     };
     Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr)
         : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _calls(calls), _jit(jit), _fast_tier(fast_tier) {}

@@ -70,9 +70,10 @@ struct Region {
     std::vector<Field> fields{};
     std::unique_ptr<JitImage> image;
     void (*code)(JitState*) = nullptr;
-    uint32_t changed = 0, wait = 0, entries = 0; // how often its code has, requests until retranslate, and tier-1 entries
+    uint32_t changed = 0, wait = 0, entries = 0, retries = 0; // how often its code has, requests until retranslate, tier-1 entries, and direct-RAM bailouts
     uint64_t executed = 0;
     uint8_t tier = 0;
+    bool no_bail = false;
     uint64_t verified_gen = 0;
 };
 
@@ -113,6 +114,11 @@ public:
     void clear_dispatch();
     void (**alloc_link(uint32_t target_rip))(JitState*);
     void unlink_rip(uint32_t rip);
+    void evict_dispatch(const Region& r) {
+        JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
+        if (d.code == r.code) d = JitState::Dispatch{};
+        unlink_rip(r.rip);
+    }
     uintptr_t dispatch_tag_for(uint32_t base, uint32_t limit, const JitShape& shape);
     void register_dispatch(const Region& r, uint32_t cs_limit);
 
@@ -127,6 +133,7 @@ public:
         Region* const r = e.region;
         if (e.gen != _code_gen || e.cr3 != cr3 || !r || e.key.va != va || e.key.base != base || !(e.key.shape == shape) || r->verified_gen != _code_gen || r->last > cs_limit) return nullptr;
         if (r->tier == 1 && r->executed >= kTier2Insns) return nullptr; // promote to Tier 2 via enter()
+        if (!r->no_bail && (r->shape.direct & 3u) == 3u && r->retries >= 256u) return nullptr; // recompile with inline slow calls via enter()
         JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
         d.tag = state.dispatch_tag | r->rip;
         d.code = r->code;

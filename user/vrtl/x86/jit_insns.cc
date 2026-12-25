@@ -143,6 +143,15 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         _b.bb = same;
         return true;
     }
+    case 0xEE: case 0xEF: {
+        const Value ok = _b.call(_calls.port_out, {_state, reg(kDx, 2), reg(kAx, bytes), _b.c(bytes)}, true);
+        Block *const next = _b.block(), *const fail = _b.block();
+        _b.br(ok, next, fail, RirBuilder::kLikely);
+        _b.bb = fail;
+        _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(_b.c(n.rip + in.len), false), RirBuilder::kLikely);
+        _b.bb = next;
+        return true;
+    }
     case 0xFA: case 0xFB: {
         const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
         Block* const ring0 = _b.block();

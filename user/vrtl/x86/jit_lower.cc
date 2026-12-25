@@ -524,6 +524,9 @@ void Lowering::analyze() {
             if (in.mod == 3) used |= gpr_bit(in.rm, 2);
             inf.retry = true;
             break;
+        case 0xEE: case 0xEF:
+            used |= (1u << 0) | (1u << 2), inf.retry = true;
+            break;
         case 0xFA: case 0xFB:
             inf.retry = true;
             break;
@@ -727,7 +730,7 @@ void Lowering::analyze() {
     if (_pure_leaf) {
         for (size_t k = 0; k < ninsns; ++k) {
             const uint32_t op = _region.insns[k].in.op;
-            if (op == 0xA4 || op == 0xA5 || op == 0xAA || op == 0xAB || op == (kOp0F | 0x01) || (info[k].conditional_step && _live_flags[k] != 0)) {
+            if (op == 0xA4 || op == 0xA5 || op == 0xAA || op == 0xAB || op == 0xEE || op == 0xEF || op == (kOp0F | 0x01) || (info[k].conditional_step && _live_flags[k] != 0)) {
                 _pure_leaf = false;
                 break;
             }
@@ -1028,7 +1031,8 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
                                 call("vrtl_condition", IT_W, 2, reinterpret_cast<void*>(&JitCalls::condition)), call("vrtl_step", IT_W, 2, reinterpret_cast<void*>(&JitCalls::step)),
                                 call("vrtl_rep_string", IT_W, 2, reinterpret_cast<void*>(&JitCalls::rep_string)),
                                 call("vrtl_sys_flow", IT_W, 2, reinterpret_cast<void*>(&JitCalls::sys_flow)),
-                                call("vrtl_invlpg", IT_W, 3, reinterpret_cast<void*>(&JitCalls::invlpg)), chain_sig};
+                                call("vrtl_invlpg", IT_W, 3, reinterpret_cast<void*>(&JitCalls::invlpg)),
+                                call("vrtl_port_out", IT_W, 4, reinterpret_cast<void*>(&JitCalls::port_out)), chain_sig};
     constexpr const char* kEntry = "vrtl_region";
     IRFunc* const f = function(m, kEntry, IT_VOID, 1);
     f->exported = true;

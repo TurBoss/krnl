@@ -75,6 +75,7 @@ struct JitCalls {
     static uintptr_t rep_string(JitState* s, const void* insn);
     static uintptr_t sys_flow(JitState* s, const void* insn);
     static uintptr_t invlpg(JitState* s, uintptr_t seg, uintptr_t off);
+    static uintptr_t port_out(JitState* s, uintptr_t port, uintptr_t val, uintptr_t bytes);
 };
 
 } // namespace vrtl
