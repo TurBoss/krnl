@@ -22,6 +22,7 @@ void check(bool ok, const char* fmt, ...) {
 
 pvr::sgx::PlatformOps ops_for(model::Sgx& m) {
     pvr::sgx::PlatformOps o{};
+    if (m.gen() == 540) o.core = &pvr::sgx::kSgx540, o.page_wc = o.stale_reads = true;
     o.mmio_base = m.mmio();
     o.mmio_size = m.mmio_size();
     o.ctx = &m;

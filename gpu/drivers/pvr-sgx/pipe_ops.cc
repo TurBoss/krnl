@@ -128,7 +128,7 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
             return Result::kDeclined;
         }
         if (samples == kMsaa4x &&
-            static_cast<uint64_t>((c.width + 15u) & ~15u) * ((c.height + 15u) & ~15u) * 16u > 16u * 1024u * 1024u) {
+            dev_->depth_bytes_for(c.width, c.height, samples) > 16u * 1024u * 1024u) {
             return Result::kDeclined;
         }
         if (clear_dep && !(op.mask & abi::kPipeClearNoMasks) && !st.ds.depth_write) return Result::kDeclined;
@@ -234,7 +234,7 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
     reset_pass_buffers();
     pass_active_           = true;
     pass_color_            = c;
-    pass_stride_px_        = (c.width + 31u) & ~31u;
+    pass_stride_px_        = dev_->color_stride_px(c.width);
     pass_samples_          = samples;
     pass_clear_color_en_   = clear_col;
     pass_clear_color_      = clear_col ? pack_clear_color(op.color, dst_rgba) : pass_clear_color_;
@@ -317,7 +317,7 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
             return dec(13u, static_cast<uint32_t>(st.zs.fmt));
         }
         if (samples == kMsaa4x &&
-            static_cast<uint64_t>((c.width + 15u) & ~15u) * ((c.height + 15u) & ~15u) * 16u > 16u * 1024u * 1024u) {
+            dev_->depth_bytes_for(c.width, c.height, samples) > 16u * 1024u * 1024u) {
             return dec(13u, 0x400u);
         }
     }
@@ -457,7 +457,7 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         pass_active_           = true;
         pass_color_            = c;
         pass_zs_               = zs_en ? st.zs : P::Surface{};
-        pass_stride_px_        = (c.width + 31u) & ~31u;
+        pass_stride_px_        = dev_->color_stride_px(c.width);
         pass_samples_          = samples;
         pass_clear_color_en_   = false;
         pass_clear_depth_en_   = false;
@@ -721,7 +721,7 @@ bool Pipe::flush(fb::FbDev* display, bool slice_end) {
 
 Result Pipe::present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const P::Rect& r) {
     (void)pitch;
-    if (!dev_ || !display || !scanout_at_surf0_ || !dev_->twod_ready()) return Result::kDeclined;
+    if (!dev_ || !display || !scanout_at_surf0_ || !dev_->copy_ready()) return Result::kDeclined;
     if (pass_active_ && pass_color_.mem.vram == start &&
         pass_color_.fmt == abi::PipeFmt::kB8G8R8A8Unorm) {
         uint32_t dv_off = 0u;
@@ -733,7 +733,7 @@ Result Pipe::present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const 
             pending_present_           = true;
             pending_present_display_   = display;
             pending_present_rect_      = r;
-            pending_present_src_off_   = is_dv ? dv_off : (kTargetBaseVa - kSurfaceBaseVa);
+            pending_present_src_off_   = is_dv ? dv_off : dev_->target_surface_off();
             pending_present_stride_px_ = pstr;
             if (!is_dv) {
                 resident_presented_    = true;
@@ -759,15 +759,15 @@ Result Pipe::present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const 
         from_direct = true;
     } else if (resident_valid_ && resident_color_.mem.vram == start &&
                resident_color_.fmt == abi::PipeFmt::kB8G8R8A8Unorm) {
-        src_off    = kTargetBaseVa - kSurfaceBaseVa;
+        src_off    = dev_->target_surface_off();
         src_stride = resident_stride_px_ * 4u;
     } else {
         return Result::kDeclined;
     }
 
     const uint64_t t_pres0 = dev_->time_us();
-    if (!dev_->twod_copy(0u, display->pitch, src_off, src_stride,
-                         r.x, r.y, r.x, r.y, r.w, r.h, 4u, false)) {
+    const CopyConfig rect = { .dx = r.x, .dy = r.y, .sx = r.x, .sy = r.y, .w = r.w, .h = r.h };
+    if (!dev_->copy_surface(0u, display->pitch, src_off, src_stride, rect, false)) {
         prof_present_us_ += dev_->time_us() - t_pres0;
         return Result::kDeclined;
     }

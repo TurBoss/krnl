@@ -3393,6 +3393,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_i915_i915_2d.o \
 	$(USER_DIR)/fb_i915_i915_3d.o \
 	$(USER_DIR)/fb_pvr_sgx.o \
+	$(USER_DIR)/fb_pvr_sgx_core.o \
 	$(USER_DIR)/fb_pvr_sgx_usse.o \
 	$(USER_DIR)/fb_pvr_sgx_usse_frag.o \
 	$(USER_DIR)/fb_pvr_sgx_frame.o \
@@ -4029,7 +4030,7 @@ $(USER_DIR)/fb_i915_%.o: gpu/drivers/intel-i915/%.cc $(I915_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-PVR_SGX_HDRS := gpu/drivers/pvr-sgx/regs.h gpu/drivers/pvr-sgx/mmu.h gpu/drivers/pvr-sgx/hw.h \
+PVR_SGX_HDRS := gpu/drivers/pvr-sgx/regs.h gpu/drivers/pvr-sgx/core.h gpu/drivers/pvr-sgx/mmu.h gpu/drivers/pvr-sgx/hw.h \
 	gpu/drivers/pvr-sgx/state.h gpu/drivers/pvr-sgx/usse.h gpu/drivers/pvr-sgx/usse_internal.h \
 	gpu/drivers/pvr-sgx/frame.h gpu/drivers/pvr-sgx/sgx.h gpu/drivers/pvr-sgx/pipe.h \
 	gpu/drivers/pvr-sgx/pipe_internal.h include/abi/endian.h
@@ -4042,7 +4043,7 @@ $(USER_DIR)/fb_pvr_sgx_usse.o $(USER_DIR)/fb_pvr_sgx_usse_frag.o: $(USER_DIR)/fb
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_pvr_sgx_frame.o: gpu/drivers/pvr-sgx/frame.cc $(PVR_SGX_HDRS)
+$(USER_DIR)/fb_pvr_sgx_core.o $(USER_DIR)/fb_pvr_sgx_frame.o: $(USER_DIR)/fb_pvr_sgx_%.o: gpu/drivers/pvr-sgx/%.cc $(PVR_SGX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

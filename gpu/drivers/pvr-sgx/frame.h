@@ -1,5 +1,5 @@
-// PowerVR SGX535 3D Frame Builder (Parameter Heap, Rastgeom, USSE Slots, Draw Records, Register Streams)
-// Ported 1:1 from xpsb_heap.c, xpsb_frame.c, and sgx_context.c of the open-source SGX535 driver.
+// PowerVR SGX535 / SGX540 3D Frame Builder (Parameter Heap, Rastgeom, USSE Slots, Draw Records, Register Streams)
+// Ported 1:1 from xpsb_heap.c, xpsb_frame.c, and sgx_context.c of the open-source SGX driver.
 // Completely bus-, display-, and OS-agnostic (freestanding C++20).
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
@@ -14,10 +14,10 @@
 
 namespace pvr::sgx {
 
-constexpr uint32_t kHeapBytes          = 512u * 1024u;        // 512 KiB at kHeapBaseVa
-constexpr uint32_t kUsseBytes          = 256u * 1024u;        // 256 KiB at kUsseBaseVa
-constexpr uint32_t kRastgeomBytes      = 16u * 1024u;         // 16 KiB at kRastgeomBaseVa
-constexpr uint32_t kVtxBytes           = 4u * 1024u * 1024u;  // 4 MiB at kVtxBaseVa
+constexpr uint32_t kHeapBytes          = 512u * 1024u;        // 512 KiB at Layout::heap
+constexpr uint32_t kUsseBytes          = 256u * 1024u;        // 256 KiB at Layout::usse
+constexpr uint32_t kRastgeomBytes      = 16u * 1024u;         // 16 KiB at Layout::rastgeom
+constexpr uint32_t kVtxBytes           = 4u * 1024u * 1024u;  // 4 MiB at Layout::vtx
 
 constexpr uint32_t kVtxDataOff         = 0x45800u;
 constexpr uint32_t kVtxIdxOff          = 0x300000u;
@@ -26,6 +26,13 @@ constexpr uint32_t kVtxMaxIdx          = (kVtxBytes - kVtxIdxOff) / sizeof(uint1
 constexpr uint32_t kHeapDrawBaseOff    = 0x48000u;            // Per-draw 1 KiB slots
 constexpr uint32_t kHeapDrawSlotBytes  = 0x400u;
 constexpr uint32_t kMaxFrameDraws      = 192u;                // 192 * 1 KiB = 192 KiB (< 512 KiB)
+
+constexpr uint32_t kHeapCopyOff        = 0x10000u;            // A copy's pixel event and load-back programs
+constexpr uint32_t kHeapCopyBytes      = 0x180u;
+constexpr uint32_t kHeapSecKickOff     = 0x20000u;            // Secondary program that only starts a USE task
+constexpr uint32_t kRastgeomCopyOff    = 0x800u;              // A copy's background object
+constexpr uint32_t kRastgeomRecBytes   = 0x50u;
+constexpr uint32_t kUsseNopOff         = 0x01C0u;             // nop.end started by secondary programs
 
 constexpr uint32_t kUsseStateCopyOff   = 0x2060u;
 constexpr uint32_t kUsseStateCopySlot  = 0x20u;
@@ -48,9 +55,9 @@ struct DrawTexUnit {
 };
 
 struct FrameDrawDesc {
-    uint32_t     vtx_byte_off = 0u;   // Relative to kVtxBaseVa (at/after kVtxDataOff)
+    uint32_t     vtx_byte_off = 0u;   // Relative to Layout::vtx (at/after kVtxDataOff)
     uint32_t     vtx_floats = 11u;    // Floats per vertex (e.g. 11 for 1 tex, 14 for 2 tex)
-    uint32_t     idx_byte_off = 0u;   // Relative to kVtxBaseVa (at/after kVtxIdxOff)
+    uint32_t     idx_byte_off = 0u;   // Relative to Layout::vtx (at/after kVtxIdxOff)
     uint32_t     idx_count = 0u;      // Number of 16-bit indices
     uint32_t     prim_type = 0u;      // 0 = TRIS, 1 = LINES, 2 = POINTS
 
@@ -65,13 +72,13 @@ struct FrameDrawDesc {
     DrawTexUnit  tex[kMaxFragTexUnits]{};
 
     // Compiled fragment shader + optional constants (uploaded to USSE + secondary PDS)
-    uint32_t     frag_usse_off = 0u;  // Byte offset inside kUsseBaseVa
+    uint32_t     frag_usse_off = 0u;  // Byte offset inside Layout::usse
     uint32_t     frag_usse_size = 0u; // Byte size of fragment program
     uint32_t     frag_ntemps = 4u;
     const uint32_t* sa_consts = nullptr;
     uint32_t     sa_dwords = 0u;
 
-    // Optional SGX535 HW T&L vertex shader + MTE viewport
+    // Optional HW T&L vertex shader + MTE viewport
     bool         hw_tcl = false;
     uint32_t     vtx_in_floats = 11u;
     uint32_t     vtx_usse_off = 0u;
@@ -82,13 +89,14 @@ struct FrameDrawDesc {
 };
 
 struct FrameConfig {
+    const CoreDesc* core = &kSgx535;
     uint32_t width = 0u;
     uint32_t height = 0u;
-    uint32_t stride_px = 0u;       // Target row stride in pixels (multiple of 32)
+    uint32_t stride_px = 0u;       // Target row stride in pixels (multiple of CoreDesc::tex_align)
     uint32_t target_fmt = kFmt8888;
-    uint32_t target_va = kTargetBaseVa;
-    uint32_t depth_va = kDepthBaseVa;
-    uint32_t dummy_tex_va = kTexBaseVa;
+    uint32_t target_va = 0u;
+    uint32_t depth_va = 0u;
+    uint32_t dummy_tex_va = 0u;
 
     bool     clear_color_en = true;
     uint32_t clear_color = 0xFF000000u; // ARGB8888
@@ -120,7 +128,7 @@ struct FrameStreams {
 };
 
 // Initialize the static USSE image (16 system slots + state-copy 1..24 + vertex-copy 1..48).
-void frame_init_usse(uint32_t* usse_buf, uint32_t clear_argb);
+void frame_init_usse(const CoreDesc& core, uint32_t* usse_buf, uint32_t clear_argb);
 
 // Upload a compiled fragment shader into the USSE buffer at `cursor_off` (32-byte aligned).
 // Advances `cursor_off` and returns the shader's byte offset (0 on overflow).
@@ -131,12 +139,24 @@ uint32_t frame_upload_frag(uint32_t* usse_buf, uint32_t& cursor_off,
 uint32_t frame_upload_vert(uint32_t* usse_buf, uint32_t& cursor_off,
                            const uint64_t* insns, uint32_t ninsns, uint32_t& out_size);
 
-// Build the complete SGX535 frame (heap, rastgeom, VDM draw records, register streams, USE regs)
+// Build the complete frame (heap, rastgeom, VDM draw records, register streams, USE regs)
 // for `ndraws` draws. All GPU virtual addresses are patched directly (relocation-free).
 bool frame_build(const FrameConfig& cfg,
                  const FrameDrawDesc* draws, uint32_t ndraws,
                  uint32_t* heap_buf, uint32_t* rastgeom_buf,
                  uint32_t* usse_buf, uint32_t* vtx_buf,
                  UseRegs& use_regs, FrameStreams& out_streams);
+
+// A rectangle copied from one linear 32-bit surface to another by a render of the background object alone
+struct CopyConfig {
+    const CoreDesc* core = nullptr;
+    uint32_t dst_va = 0u, dst_stride_px = 0u;
+    uint32_t src_va = 0u, src_stride_px = 0u, src_h = 0u;
+    uint32_t dx = 0u, dy = 0u, sx = 0u, sy = 0u, w = 0u, h = 0u;
+};
+
+// Builds the copy at kHeapCopyOff and kRastgeomCopyOff, beside a frame's own state.
+bool frame_build_copy(const CopyConfig& cfg, uint32_t* heap_buf, uint32_t* rastgeom_buf,
+                      UseRegs& use_regs, uint32_t (&raster)[kRasterStreamDwords]);
 
 } // namespace pvr::sgx

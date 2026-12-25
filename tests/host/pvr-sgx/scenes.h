@@ -11,4 +11,7 @@ namespace rig {
 struct Scene { const char* name; void (*run)(Rig&); };
 const std::vector<Scene>& scenes();
 
+void words540();  // words.cc
+void checks540(); // sgx540.cc
+
 } // namespace rig

@@ -66,7 +66,7 @@ Sgx::Sgx(uint32_t gen, uint32_t revision)
     close(fd);
     regs_[(gen == 540 ? 0x20 : 0x10) / 4] = gen == 540 ? 0x01140000 : 0x01130000;
     regs_[(gen == 540 ? 0x24 : 0x14) / 4] = revision;
-    if (gen == 540) regs_[0x1c / 4] = 1; // the USE pipes come up disabled
+    if (gen == 540) regs_[0x1c / 4] = 1, regs_[0x0720 / 4] = 0x10; // USE pipes disabled; a full parameter buffer is of all regions
     regs_[0xc00 / 4] = 0x0001ff00;       // no requestor translated
     g_sgx = this;
     struct sigaction sa {};
@@ -99,8 +99,10 @@ Sgx::Alloc& Sgx::make(uint32_t pages, bool wc, uint32_t* pas) {
     const size_t bytes = size_t{pages} * kPage;
     auto map = [&] { return static_cast<uint8_t*>(mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)); };
     Alloc a{map(), nullptr, nullptr, pages, 0, wc, false};
-    a.ram = wc ? a.cpu : map();
-    a.snap = wc ? nullptr : map();
+    // The JZ4780's write-combined mappings are cached for reads: writes go out at once, a line read before stays
+    const bool one = wc && gen_ != 540;
+    a.ram = one ? a.cpu : map();
+    a.snap = one ? nullptr : map();
     for (uint32_t i = 0; i < pages; ++i) {
         pas[i] = next_pa_;
         pages_[next_pa_ / kPage] = a.ram + size_t{i} * kPage;
@@ -121,7 +123,7 @@ void Sgx::drop(std::map<uintptr_t, Alloc>::iterator it) {
 }
 
 bool Sgx::alloc_page(uint32_t& pa, uintptr_t& va) {
-    Alloc& a = make(1, false, &pa);
+    Alloc& a = make(1, gen_ == 540, &pa);
     a.page = true;
     va = reinterpret_cast<uintptr_t>(a.cpu);
     return true;
@@ -169,11 +171,25 @@ void Sgx::cache_sync(const void* addr, size_t bytes) {
     char line[80];
     std::snprintf(line, sizeof line, "C %zx+%zx of %x", off, bytes, a.pages);
     trace.emplace_back(line);
-    if (a.wc) return;
+    if (!a.snap) return;
     for (size_t l = off & ~size_t{kLine - 1}; l < off + bytes; l += kLine) {
-        if (std::memcmp(a.cpu + l, a.snap + l, kLine)) std::memcpy(a.ram + l, a.cpu + l, kLine);
+        if (a.wc) {
+            for (size_t b = l; b < l + kLine; ++b) if (a.cpu[b] != a.snap[b]) a.ram[b] = a.cpu[b];
+        } else if (std::memcmp(a.cpu + l, a.snap + l, kLine)) std::memcpy(a.ram + l, a.cpu + l, kLine);
         if (std::memcmp(a.cpu + l, a.ram + l, kLine)) std::memcpy(a.cpu + l, a.ram + l, kLine);
         if (std::memcmp(a.snap + l, a.ram + l, kLine)) std::memcpy(a.snap + l, a.ram + l, kLine);
+    }
+}
+
+// What the CPU wrote through write-combined mappings reaches memory; its cached copies stay as they are
+void Sgx::write_through(bool pages_only) {
+    for (auto& [va, a] : allocs_) {
+        if (!a.wc || !a.snap || (pages_only && !a.page)) continue;
+        for (size_t l = 0; l < size_t{a.pages} * kPage; l += kPage) {
+            if (!std::memcmp(a.cpu + l, a.snap + l, kPage)) continue;
+            for (size_t b = l; b < l + kPage; ++b)
+                if (a.cpu[b] != a.snap[b]) a.ram[b] = a.snap[b] = a.cpu[b];
+        }
     }
 }
 
@@ -416,6 +432,12 @@ void Sgx::render() {
     if (pbe.size() != (gen_ == 540 ? 5u : 4u)) return error("%zu PBE words", pbe.size());
     const uint32_t stride = gen_ == 540 ? (pbe[4] & 0x3fff) * 2 + 2 : (pbe[0] >> 15 & 0x1fff) + 1;
     if (gen_ == 540 && (pbe[0] & 0x1ff00) != 64u << 8) error("PBE count of %08x", pbe[0]);
+    if (gen_ == 540) {
+        const uint32_t emit = gpu_read32(use_address(evd[interleave(0, 4)], 1) + 8), aa = regs_[0x42c / 4] & 1;
+        if (emit != (0xa1200084u | aa << 22)) error("end-of-tile emit %08x", emit);
+        const uint32_t part = regs_[0xa74 / 4] >> 22 & 7;
+        if (regs_[0x404 / 4] != 3 && part != (aa ? 2u : 6u)) error("%u pixel partitions", part);
+    }
     const uint32_t rec = base3d + ((regs_[0x4c4 / 4] & 0xffffff) << 4);
     uint32_t r[17];
     if (!gpu_read(rec, r, sizeof r)) return;
@@ -514,6 +536,26 @@ void Sgx::twod(uint32_t word) {
     event(1u << 27);
 }
 
+// The recovery's region table: every state request rewrites it, and the host has to give the second one the upper halves
+// of the first
+void Sgx::dpm_regions(uint32_t request) {
+    const uint32_t table = regs_[0x62c / 4];
+    if (table != 0x02700000u) return; // the scene's own page table, which the host leaves alone
+    if (request == 4) {
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t v = gpu_read32(table + i * 8 + 4), want = (region_request_ - 1) << 16 | (region_request_ + i);
+            if (v != want) error("region %u is %08x, not %08x", i, v, want);
+        }
+        ++region_checks;
+    } else {
+        ++region_request_;
+        for (uint32_t i = 0; i < 16; ++i) {
+            const uint32_t v = region_request_ << 16 | (region_request_ + i);
+            gpu_write(table + i * 8 + 4, &v, 4);
+        }
+    }
+}
+
 // --- Registers ---
 
 uint32_t Sgx::peek(uint32_t off) const { return regs_[off / 4]; }
@@ -531,12 +573,13 @@ void Sgx::store(uint32_t off, uint32_t v) {
     if (off >= mmio_size()) return error("write past the register window at %x", off);
     if (gen_ == 540) {
         // regmap-535-540.txt: the SGX535's that the SGX540 does not have
-        static const uint16_t gone[] = {0x608, 0x60c, 0x610, 0x614, 0x650, 0x654, 0x688, 0x690, 0xaac, 0xc38, 0xc3c, 0xc78, 0xc7c, 0xc88, 0xca0, 0xcb4};
+        static const uint16_t gone[] = {0x608, 0x60c, 0x610, 0x650, 0x654, 0x688, 0x690, 0xaac, 0xc38, 0xc3c, 0xc78, 0xc7c, 0xc88, 0xca0, 0xcb4};
         for (uint16_t g : gone) if (g == off) return error("write to %x, which the SGX540 does not have", off);
         if (off >= 0xe00) return error("write to %x, a 2D register", off);
     } else if (off >= 0x4000) return twod(v);
     const uint32_t old = regs_[off / 4];
     regs_[off / 4] = v;
+    if (gen_ == 540) write_through(off != 0x200 && off != 0x428 && off != 0x684 && off != 0x680 && (off & ~0xfu) != 0x690);
     switch (off) {
     case 0x80:
         if (v & 0x20) isp_unclean_ = false;
@@ -569,7 +612,9 @@ void Sgx::store(uint32_t off, uint32_t v) {
         break;
     case 0x688: case 0x690: regs_[0x118 / 4] |= 4; break;
     case 0x6a8: event(0x400000); break;
-    case 0x694: event(v == 1 ? 0x10 : v == 2 ? 0x40 : v == 4 ? 0x20 : 0); break;
+    case 0x694:
+        if (gen_ == 540 && (v == 1 || v == 4)) dpm_regions(v);
+        event(v == 1 ? 0x10 : v == 2 ? 0x40 : v == 4 ? 0x20 : 0); break;
     case 0x698: event(v == 2 ? 0x200 : v == 4 ? 0x100 : 0); break;
     case 0x69c:
         if (v == 2 || v == 4) event(1u << 12);
@@ -578,7 +623,11 @@ void Sgx::store(uint32_t off, uint32_t v) {
             else resume_ = false, event(1u << 13);
         }
         break;
-    case 0x6a4: if (held_free_) held_free_ = false, event(1); break;
+    case 0x6a4:
+        if (!held_free_) error("a forced free with nothing held: it does not answer");
+        else if (regs_[0x12c / 4] & 1) error("a forced free before the render's own is acknowledged");
+        if (held_free_) held_free_ = false, event(1);
+        break;
     case 0x224: if (v & 0x80000000) event(0x800 | (regs_[0x24c / 4] == 2 ? 0x200000 : 0x100000)); break;
     case 0x494: for (uint32_t i = 0; i < 8; ++i) if (v & 1u << i) regs_[(0x498 + i * 4) / 4] = 0; break;
     case 0x200:
@@ -600,8 +649,8 @@ void Sgx::store(uint32_t off, uint32_t v) {
         if (hang_render) { hang_render = false; break; }
         event(1u << 18);
         if (regs_[0x63c / 4]) {
-            if (gen_ == 540 && revision_ == 0x10300) held_free_ = true;
-            else event(1);
+            event(1);
+            held_free_ = gen_ == 540 && revision_ == 0x10300 && !resume_; // BRN_31076, not after a partial render
         }
         isp_unclean_ = gen_ == 540;
         break;

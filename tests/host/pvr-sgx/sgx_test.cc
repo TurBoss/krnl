@@ -24,6 +24,11 @@ uint64_t hash(const std::vector<std::string>& t) {
     return h;
 }
 
+void sgx540(const Scene& s) {
+    Rig r(540, 0x00010300);
+    s.run(r);
+}
+
 std::vector<std::string> trace(const Scene& s) {
     Rig r(535, 0x00010201);
     s.run(r);
@@ -51,7 +56,9 @@ int main(int argc, char** argv) {
         for (const auto& k : kSgx535)
             if (!std::strcmp(k.name, s.name)) want = &k;
         check(want && want->hash == h, "SGX535 trace of %s: %016llx of %zu lines", s.name, static_cast<unsigned long long>(h), t.size());
+        sgx540(s);
     }
+    if (dir.empty()) words540(), checks540();
     std::printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

@@ -1,4 +1,4 @@
-// Reusable PowerVR SGX5xx / SGX535 2D/3D GPU core interface
+// Reusable PowerVR SGX535 / SGX540 2D/3D GPU core interface
 // Completely bus- and display-agnostic (zero PCI or Intel display dependencies).
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
@@ -14,6 +14,7 @@
 namespace pvr::sgx {
 
 struct PlatformOps {
+    const CoreDesc* core = &kSgx535; // the generation of the platform's core, confirmed by its id
     uintptr_t mmio_base = 0;
     size_t    mmio_size = 0;
     void*     ctx = nullptr;
@@ -29,6 +30,8 @@ struct PlatformOps {
     void     (*dma_free_buf)(void* ctx, uint32_t handle, uintptr_t va, uint32_t pages) = nullptr;
     void     (*cache_clean)(void* ctx, const void* addr, size_t bytes) = nullptr;
     void     (*cache_invalidate)(void* ctx, const void* addr, size_t bytes) = nullptr;
+    bool     page_wc = false;     // dma_alloc_page maps write-combined: a fence publishes a write
+    bool     stale_reads = false; // any mapping, write-combined ones too, needs cache_invalidate before a read of GPU output
 };
 
 struct DmaBuf {
@@ -50,14 +53,14 @@ public:
     bool init_3d();
     void stop();
 
-    // Map physical 4 KiB pages into the SGX linear surface window (kSurfaceBaseVa + offset).
+    // Map physical 4 KiB pages into the SGX linear surface window (Layout::surface + offset).
     // Call commit_mmu() after mapping a batch of pages to invalidate the BIF TLB.
     bool map_surface_page(uint32_t surface_off, uint32_t phys_addr, bool cached = false);
     bool map_surface_range(uint32_t surface_off, uint32_t phys_base, uint32_t bytes, bool cached = false);
     void commit_mmu();
     uint32_t surface_mapped_bytes() const { return surface_mapped_bytes_; }
 
-    // Hardware 2D blitter operations (offsets are relative to kSurfaceBaseVa).
+    // Hardware 2D blitter operations (offsets are relative to Layout::surface).
     bool twod_fill(uint32_t dst_off, uint32_t stride_bytes,
                    uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                    uint32_t bpp_bytes, uint32_t pixel);
@@ -66,6 +69,26 @@ public:
                    uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
                    uint32_t w, uint32_t h, uint32_t bpp_bytes, bool wait = true);
     bool twod_wait_idle();
+
+    // Copies between 32-bit linear surfaces (offsets as above, the render target included): the 2D block, or a transfer
+    // render on a core without one.
+    bool copy_ready() const { return twod_ready_ || (core().transfer_copy && threed_ready_); }
+    bool copy_surface(uint32_t dst_off, uint32_t dst_stride, uint32_t src_off, uint32_t src_stride,
+                      const CopyConfig& rect, bool wait);
+    bool copy_wait_idle();
+    uint32_t target_surface_off() const { return core().layout->target - core().layout->surface; }
+    // Bytes of a linear 32-bit target. A copy reads whole tiles of it.
+    uint32_t target_bytes_for(uint32_t stride_px, uint32_t height) const {
+        return stride_px * (core().transfer_copy ? (height + 15u) & ~15u : height) * 4u;
+    }
+    // Row and buffer sizes of targets the passes allocate
+    uint32_t color_stride_px(uint32_t w) const { return align_px(w, 32u); }
+    uint32_t depth_stride_px(uint32_t w) const { return align_px(w, core().depth_align); }
+    uint64_t depth_bytes_for(uint32_t w, uint32_t h, uint32_t samples) const {
+        return uint64_t{depth_stride_px(w)} * align_px(h, 16u) * 4u * samples;
+    }
+    // Where the CPU sees the surface window, for the cache maintenance of what the GPU renders into it.
+    void set_surface_cpu(const volatile void* va) { surface_cpu_ = const_cast<const void*>(va); }
 
     // Hardware 3D scene submission and buffer accessors.
     bool ensure_target_buf(uint32_t min_bytes);
@@ -96,7 +119,8 @@ public:
     bool        threed_ready() const { return threed_ready_; }
     uint32_t    core_id() const { return core_id_; }
     uint32_t    core_rev() const { return core_rev_; }
-    const char* core_name() const;
+    const CoreDesc& core() const { return *ops_.core; }
+    const char* core_name() const { return core().name; }
     uint32_t    twod_jobs() const { return twod_jobs_; }
     uint32_t    threed_frames() const { return threed_frames_; }
     uint32_t    threed_ooms() const { return threed_ooms_; }
@@ -122,12 +146,17 @@ public:
     uint32_t    prof_rb_h() const { return prof_rb_h_; }
 
 private:
+    static uint32_t align_px(uint32_t v, uint32_t a) { return (v + a - 1u) & ~(a - 1u); }
     bool alloc_dma_buf(DmaBuf& buf, uint32_t gpu_va, uint32_t bytes, bool cached = false, bool want_wc = false);
     void clean_buf(const DmaBuf& buf, size_t off, size_t bytes) const;
     void free_dma_buf(DmaBuf& buf);
     bool oom_cycle(const FrameStreams& streams, uint32_t& fire_flags);
     void recover_3d();
     bool threed_self_test();
+    bool dpm_load();
+    bool transfer_copy(const CopyConfig& cfg, uint32_t dst_off);
+    bool transfer_retire();
+    void inval_surface(uint32_t off, uint32_t bytes) const;
 
     bool twod_push(const uint32_t* words, uint32_t count);
     bool twod_is_idle() const;
@@ -146,7 +175,6 @@ private:
     bool        threed_ready_ = false;
     uint32_t    core_id_ = 0;
     uint32_t    core_rev_ = 0;
-    uint8_t     vopt_[kVoptCount]{};
 
     uintptr_t   fence_va_ = 0;
     uint32_t    fence_pa_ = 0;
@@ -157,6 +185,13 @@ private:
     uint64_t    threed_ras_t0_ = 0;
     bool        threed_inval_cpu_ = false;
     uint32_t    threed_rt_bytes_ = 0;
+    bool        threed_to_surface_ = false;
+    uint32_t    threed_surface_off_ = 0;
+    const void* surface_cpu_ = nullptr;
+    bool        copy_pending_ = false;
+    uint32_t    copy_off_ = 0, copy_bytes_ = 0; // surface rows the pending copy writes
+    uint32_t    copy_saved_[kRasterStreamDwords / 2u]{}; // the registers of its stream before it
+    uint32_t    copy_stream_[kRasterStreamDwords]{};
     uint64_t    vistest_accum_[kIspVistestRegs]{};
     uint32_t    twod_jobs_ = 0;
     uint32_t    threed_frames_ = 0;
@@ -197,6 +232,7 @@ private:
 
     SceneEnv    scene_env_{};
     bool        dpm_loaded_ = false;
+    bool        dpm_free_late_ = false; // a forced free has not answered yet
     uint32_t    dpm_cookie_[16]{};
     uint32_t    scene_w_ = 0u;
     uint32_t    scene_h_ = 0u;

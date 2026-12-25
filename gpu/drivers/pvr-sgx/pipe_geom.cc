@@ -872,7 +872,7 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
             const float adx = dzdx < 0.0f ? -dzdx : dzdx;
             const float ady = dzdy < 0.0f ? -dzdy : dzdy;
             const float m = adx > ady ? adx : ady;
-            float bias = m * st.rs.offset_factor + st.rs.offset_units * (1.0f / 16777215.0f);
+            float bias = m * st.rs.offset_factor + st.rs.offset_units * dev_->core().depth_unit;
             if (st.rs.offset_clamp > 0.0f && bias > st.rs.offset_clamp) bias = st.rs.offset_clamp;
             if (st.rs.offset_clamp < 0.0f && bias < st.rs.offset_clamp) bias = st.rs.offset_clamp;
             for (uint32_t j = 0; j < 3u; ++j) {

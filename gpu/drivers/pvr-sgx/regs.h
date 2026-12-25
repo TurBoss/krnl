@@ -1,4 +1,4 @@
-// PowerVR SGX5xx / SGX535 hardware register and 2D/3D command definitions
+// PowerVR SGX535 / SGX540 hardware register and 2D/3D command definitions
 // Bus- and display-agnostic; shared across Intel Poulsbo, ARM (OMAP/AM335x/Allwinner), and MIPS SoCs.
 // Ported from the open-source GMA500 / SGX535 driver.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
@@ -12,19 +12,9 @@ namespace pvr::sgx {
 
 // --- Clock Gating, Core ID, Soft Reset ---
 constexpr uint32_t kRegClkGateCtl          = 0x0000u;
-constexpr uint32_t kRegClkGateStatus       = 0x0004u;
-constexpr uint32_t kRegCoreId              = 0x0010u;
-constexpr uint32_t kRegCoreRevision        = 0x0014u;
-constexpr uint32_t kRegDesignerRevField1   = 0x0018u;
-constexpr uint32_t kRegDesignerRevField2   = 0x001Cu;
+constexpr uint32_t kRegClkGateCtl2         = 0x0004u; // SGX540
+constexpr uint32_t kRegPower               = 0x001Cu; // SGX540: USE pipe disables
 constexpr uint32_t kRegSoftReset           = 0x0080u;
-
-constexpr uint32_t kClkGateAllOn           = 0x01111111u;
-constexpr uint32_t kClkGateIsp             = 0x00000010u;
-constexpr uint32_t kClkGateTsp             = 0x00000100u;
-constexpr uint32_t kClkGateTa              = 0x00001000u;
-constexpr uint32_t kClkGateDpm             = 0x00010000u;
-constexpr uint32_t kClkGateUse             = 0x00100000u;
 
 constexpr uint32_t kResetBif               = 1u << 0;
 constexpr uint32_t kResetTwod              = 1u << 1;
@@ -33,8 +23,6 @@ constexpr uint32_t kResetTa                = 1u << 3;
 constexpr uint32_t kResetUse               = 1u << 4;
 constexpr uint32_t kResetIsp               = 1u << 5;
 constexpr uint32_t kResetTsp               = 1u << 6;
-constexpr uint32_t kResetAll               = kResetBif | kResetTwod | kResetDpm | kResetTa |
-                                             kResetUse | kResetIsp | kResetTsp;
 
 // --- Event Status / Host Enable / Host Clear ---
 constexpr uint32_t kRegEventHostEnable2    = 0x0110u;
@@ -92,6 +80,7 @@ constexpr uint32_t kRegIspCtrl             = 0x0414u;
 constexpr uint32_t kReg3dKick              = 0x0428u;
 constexpr uint32_t kReg3dCtrl              = 0x043Cu;
 constexpr uint32_t kRegIspZlsCtl           = 0x0480u;
+constexpr uint32_t kRegIspDepthSort        = 0x04E8u; // SGX540
 constexpr uint32_t kRegIspVistestCtrl      = 0x0494u; // EUR_CR_ISP_VISTEST_CTRL (CLEAR0..CLEAR7)
 constexpr uint32_t kRegIspVistestVisible0  = 0x0498u; // EUR_CR_ISP_VISTEST_VISIBLE0..7 (4 bytes apart)
 constexpr uint32_t kIspVistestRegs         = 8u;
@@ -117,7 +106,6 @@ constexpr uint32_t kRegDpmHostaTail        = 0x0654u;
 constexpr uint32_t kRegDpmPartial          = 0x0658u;
 constexpr uint32_t kRegDpmZlsEnable        = 0x065Cu;
 constexpr uint32_t kRegDpmRasterGlobal     = 0x0660u;
-constexpr uint32_t kRegDpmTaTail           = 0x0668u;
 constexpr uint32_t kRegDpmLoadRaster       = 0x0680u;
 constexpr uint32_t kRegDpmLoadTa           = 0x0684u;
 constexpr uint32_t kRegDpmLoadHosta        = 0x0688u;
@@ -125,6 +113,7 @@ constexpr uint32_t kRegDpmLoadHostd        = 0x0690u;
 constexpr uint32_t kRegDpmRequest          = 0x0694u;
 constexpr uint32_t kRegDpmRequest2         = 0x0698u;
 constexpr uint32_t kRegDpmMode             = 0x069Cu;
+constexpr uint32_t kRegDpm3dTimeout        = 0x06A4u;
 constexpr uint32_t kRegDpmLoadKick         = 0x06A8u;
 constexpr uint32_t kRegDpmStatus           = 0x0720u;
 constexpr uint32_t kRegDpmFree             = 0x0724u;
@@ -137,9 +126,10 @@ constexpr uint32_t kRegUseCodeBase0        = 0x0A0Cu;
 constexpr uint32_t kUseCodeBaseCount       = 16u;
 constexpr uint32_t kUseDmVertex            = 0u;
 constexpr uint32_t kUseDmPixel             = 1u;
-constexpr uint32_t kUseBaseDmShift         = 25u;
 constexpr uint32_t kRegEventPdsEnable      = 0x0A58u;
 constexpr uint32_t kRegDmsCtrl             = 0x0A74u;
+constexpr uint32_t kDmsPixShift            = 22u;
+constexpr uint32_t kDmsPixMask             = 7u << kDmsPixShift;
 constexpr uint32_t kRegDmsAge              = 0x0A78u;
 constexpr uint32_t kRegUseG0               = 0x0A7Cu;
 constexpr uint32_t kRegUseG1               = 0x0A80u;
@@ -149,9 +139,11 @@ constexpr uint32_t kRegPds                 = 0x0ABCu;
 constexpr uint32_t kPdsDoutTimeoutDisable  = 0x40u;
 constexpr uint32_t kRegEventKicker         = 0x0AC4u;
 constexpr uint32_t kRegEventKick           = 0x0AC8u;
+constexpr uint32_t kRegPdsInv0             = 0x0AD0u;
 constexpr uint32_t kRegPdsInv1             = 0x0AD4u;
 constexpr uint32_t kRegPdsInvCsc           = 0x0AE0u;
 constexpr uint32_t kRegPdsPcBase           = 0x0B2Cu;
+constexpr uint32_t kRegUseMoe              = 0x0B30u; // SGX540
 
 // --- BIF (Bus Interface / MMU) Registers ---
 constexpr uint32_t kRegBifCtrl             = 0x0C00u;
@@ -175,6 +167,14 @@ constexpr uint32_t kBifCtrlInvalDc         = 1u << 3;
 constexpr uint32_t kBifCtrlClearFault      = 1u << 4;
 constexpr uint32_t kBifMmuErMask           = 0x0001FF00u; // Inverted: clear to enable MMU per requestor
 constexpr uint32_t kBifMemReqReadsMask     = 0x000000FFu;
+
+// --- System Level Cache (SGX540, EUR_CR_MNE_*) ---
+constexpr uint32_t kRegSlcCtrl             = 0x0D00u;
+constexpr uint32_t kRegSlcEventStatus      = 0x0D14u;
+constexpr uint32_t kRegSlcEventClear       = 0x0D18u;
+constexpr uint32_t kRegSlcInval            = 0x0D20u;
+constexpr uint32_t kSlcBypassCc            = 0x00008000u;
+constexpr uint32_t kSlcBypassUsec          = 8u << 5;
 
 // --- 2D Blitter Registers & Block Headers ---
 constexpr uint32_t kReg2dBlitStatus        = 0x0E04u;
@@ -229,22 +229,10 @@ constexpr uint32_t twod_surf_word(uint32_t bh, uint32_t fmt, uint32_t stride) {
     return bh | (fmt & k2dSurfFormatMask) | (stride & k2dSurfStrideMask);
 }
 
-// --- SGX Virtual Address Windows ---
-constexpr uint32_t kPdsExecVa              = 0x20000000u;
-constexpr uint32_t kHeapBaseVa             = 0x20010000u; // PDS/state/control heap
-constexpr uint32_t kUsseBaseVa             = 0x20800000u; // USSE shader programs
-constexpr uint32_t kRastgeomBaseVa         = 0x30000000u; // Background clear/loadback geometry
-constexpr uint32_t kParamBaseVa            = 0x31000000u; // DPM parameter buffer
-constexpr uint32_t kVtxBaseVa              = 0x40000000u; // VDM draw records + vertices + indices
-constexpr uint32_t kOomPtBaseVa            = 0x40700000u; // Private DPM OOM region table (1 page)
-constexpr uint32_t kSceneBaseVa            = 0x40800000u; // Scene macrotile / region headers
-constexpr uint32_t kDpmPtBaseVa            = 0x41000000u; // DPM page table
-constexpr uint32_t kTwodBaseVa             = 0x7FF00000u; // 1 MiB below surface window; fence page at offset 0
-constexpr uint32_t kSurfaceBaseVa          = 0x80000000u; // Linear scanout / GTT VRAM (64 MiB: 0x80000000..0x83FFFFFF)
-constexpr uint32_t kTargetBaseVa           = 0x84000000u; // 3D DMA render target (16 MiB slot)
-constexpr uint32_t kDepthBaseVa            = 0x85000000u; // 3D DMA depth/stencil buffer (16 MiB slot)
-constexpr uint32_t kTexBaseVa              = 0x86000000u; // 3D DMA texture pool (16 MiB slot)
 constexpr uint32_t kTwodFencePixelOff      = 0x800u;      // Offset inside fence page (away from 0x000)
+
+// Render type of kReg3dStatus: the background object over the render box, without the tiler's objects
+constexpr uint32_t kRenderFastScale        = 3u;
 
 // --- ISP ZLS Control (EUR_CR_ISP_ZLSCTL, 0x0480) ---
 constexpr uint32_t kZlsSloadEn             = 0x00000002u;
@@ -283,6 +271,5 @@ constexpr uint32_t kUseRegFirst            = 3u;
 constexpr uint32_t kUseRegNum              = 13u;
 constexpr uint32_t kUseOffsetMask          = 0x0007FFFFu;
 constexpr uint32_t kUseOffsetSize          = kUseOffsetMask + 1u;
-constexpr uint32_t kUseBaseAddrAlignShift  = 7u;
 
 } // namespace pvr::sgx

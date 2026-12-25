@@ -1,4 +1,4 @@
-// Reusable PowerVR SGX5xx / SGX535 2D/3D GPU core implementation
+// Reusable PowerVR SGX535 / SGX540 2D/3D GPU core implementation
 // Bus- and display-agnostic; zero PCI or Intel display dependencies.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
@@ -9,7 +9,7 @@ namespace pvr::sgx {
 
 namespace {
 
-constexpr uint32_t kTwodSurfaceBias   = kSurfaceBaseVa - kTwodBaseVa; // 0x00100000 (1 MiB)
+constexpr uint32_t kTwodSurfaceBias   = 0x00100000u; // the surface window lies 1 MiB past the 2D requestor's base
 constexpr uint32_t kTwodTimeoutUs     = 200000u;   // 200 ms
 constexpr uint32_t kFireTimeoutUs     = 1000000u;  // 1000 ms
 constexpr uint32_t kParamDefaultBytes = 32u * 1024u * 1024u; // 32 MiB (8192 pages; DPM gets 2048 pages = 1:4 ratio)
@@ -21,20 +21,6 @@ constexpr uint32_t kDepthMaxBytes     = 16u * 1024u * 1024u; // 16 MiB depth slo
 constexpr uint32_t kMaxOomRecoveries  = 8u;
 
 } // namespace
-
-const char* Device::core_name() const {
-    const uint32_t id = (core_id_ >> 16) & 0xFFFFu;
-    switch (id) {
-        case 0x0110u: return "SGX520";
-        case 0x0111u: return "SGX530";
-        case 0x0112u: return "SGX531";
-        case 0x0113u: return "SGX535";
-        case 0x0114u: return "SGX540";
-        case 0x0115u: return "SGX545";
-        case 0x011Cu: return "SGX544";
-        default:      return "SGX5xx";
-    }
-}
 
 void Device::clean_cache(const void* addr, size_t bytes) const {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -71,18 +57,18 @@ void Device::clean_tex(size_t off, size_t bytes) const {
 bool Device::alloc_dma_buf(DmaBuf& buf, uint32_t gpu_va, uint32_t bytes, bool cached, bool want_wc) {
     if (!ops_.dma_alloc_buf || !mmu_.valid() || bytes == 0u) return false;
     const uint32_t pages = (bytes + kMmuPageBytes - 1u) >> kMmuPteShift;
-    if (pages == 0u || pages > 16384u) return false;
+    if (pages == 0u) return false;
 
-    // Static page-address scratch (max 64 MiB = 16384 pages = 64 KiB, reused per alloc).
-    static uint32_t s_pas[16384];
+    gpu::Vec<uint32_t> pas;
+    if (!pas.resize(pages)) return false;
     uintptr_t cpu_va = 0u;
     uint32_t handle = 0u;
-    if (!ops_.dma_alloc_buf(ops_.ctx, pages, s_pas, cpu_va, handle, want_wc) || cpu_va == 0u) {
+    if (!ops_.dma_alloc_buf(ops_.ctx, pages, pas.data(), cpu_va, handle, want_wc) || cpu_va == 0u) {
         return false;
     }
 
     for (uint32_t i = 0; i < pages; ++i) {
-        if (!mmu_.map_page(gpu_va + i * kMmuPageBytes, s_pas[i], cached)) {
+        if (!mmu_.map_page(gpu_va + i * kMmuPageBytes, pas[i], cached)) {
             for (uint32_t j = 0; j < i; ++j) {
                 mmu_.unmap_page(gpu_va + j * kMmuPageBytes);
             }
@@ -97,7 +83,7 @@ bool Device::alloc_dma_buf(DmaBuf& buf, uint32_t gpu_va, uint32_t bytes, bool ca
     buf.handle = handle;
     buf.wc     = want_wc;
     // Flush dirty WB cache lines left by kernel zero-fill so later CPU L2 evictions
-    // cannot overwrite non-coherent SGX535 DMA writes in RAM or alias WC writes.
+    // cannot overwrite non-coherent DMA writes in RAM or alias WC writes.
     clean_cache(buf.ptr(), static_cast<size_t>(pages) * kMmuPageBytes);
     return true;
 }
@@ -130,7 +116,7 @@ bool Device::init(const PlatformOps& ops) {
     scene_w_ = 0u;
     scene_h_ = 0u;
 
-    if (!ops_.mmio_base || ops_.mmio_size < 0x5000u || !ops_.dma_alloc_page) {
+    if (!ops_.mmio_base || ops_.mmio_size < core().mmio_bytes || !ops_.dma_alloc_page) {
         return false;
     }
 
@@ -139,79 +125,84 @@ bool Device::init(const PlatformOps& ops) {
     env_.now_us   = ops_.now_us;
     env_.delay_us = ops_.delay_us;
     env_.use_ctrl = 0xFFFFu;
+    env_.core     = ops_.core;
+    env_.errata   = 0u;
+    copy_pending_ = false;
+    dpm_free_late_ = false;
 
     // 1. Probe silicon ID and revision before touching reset/MMU registers.
-    core_id_  = env_.rd(kRegCoreId);
-    core_rev_ = env_.rd(kRegCoreRevision);
-    if (core_id_ == 0u || core_id_ == 0xFFFFFFFFu) {
-        return false;
-    }
+    core_id_  = env_.rd(core().reg_core_id);
+    core_rev_ = env_.rd(core().reg_core_rev);
+    if (core_id_ >> 16 != core().id) return false;
+    env_.errata = core().errata(core_rev_);
 
-    // 2. Initialize SGX two-level MMU and allocate 2D fence page.
+    // 2. Initialize SGX two-level MMU and allocate the 2D block's fence page.
     MmuAllocOps mmu_ops{};
     mmu_ops.ctx         = ops_.ctx;
     mmu_ops.alloc_page  = ops_.dma_alloc_page;
     mmu_ops.free_page   = ops_.dma_free_page;
-    mmu_ops.cache_clean = ops_.cache_clean;
+    mmu_ops.cache_clean = ops_.page_wc ? nullptr : ops_.cache_clean;
     if (!mmu_.init(mmu_ops)) {
         return false;
     }
 
-    if (!ops_.dma_alloc_page(ops_.ctx, fence_pa_, fence_va_)) {
-        mmu_.teardown();
-        return false;
-    }
-    auto* fz = reinterpret_cast<volatile uint32_t*>(fence_va_);
-    for (uint32_t i = 0; i < kMmuPageBytes / 4u; ++i) fz[i] = 0u;
-    clean_cache(reinterpret_cast<const void*>(fence_va_), kMmuPageBytes);
+    if (core().twod) {
+        if (!ops_.dma_alloc_page(ops_.ctx, fence_pa_, fence_va_)) {
+            mmu_.teardown();
+            return false;
+        }
+        auto* fz = reinterpret_cast<volatile uint32_t*>(fence_va_);
+        for (uint32_t i = 0; i < kMmuPageBytes / 4u; ++i) fz[i] = 0u;
+        clean_cache(reinterpret_cast<const void*>(fence_va_), kMmuPageBytes);
 
-    if (!mmu_.map_page(kTwodBaseVa, fence_pa_, false)) {
-        stop();
-        return false;
+        if (!mmu_.map_page(core().layout->twod, fence_pa_, false)) {
+            stop();
+            return false;
+        }
     }
 
     // 3. Bring up SGX core: cold reset, requestor bases, MMU enable, vopt/USE init, arm directory.
-    cold_init(env_);
+    cold_init(env_, mmu_.pd_phys());
     mmu_enable_requestors(env_);
-    set_vopt(env_, vopt_);
-    env_.use_ctrl = hw_init(env_, vopt_);
+    env_.use_ctrl = core().hw_init(env_, env_.rd(core().reg_core_rev));
     mmu_point(env_, mmu_.pd_phys());
 
     ready_ = true;
 
     // 4. Verify 2D blitter path end-to-end (MMU translation + slave port + fence writeback).
-    twod_ready_ = twod_self_test();
+    twod_ready_ = core().twod && twod_self_test();
     return true;
 }
 
 bool Device::init_3d() {
     if (!ready_ || !ops_.dma_alloc_buf) return false;
     if (threed_ready_) return true;
+    const Layout& va = *core().layout;
 
     // Allocate fixed SGX 3D DMA buffers and map into their dedicated hardware requestor windows.
     // Write-only GPU-read buffers use PAT write-combining (WC) to eliminate per-frame clflush overhead.
-    if (!alloc_dma_buf(param_buf_, kParamBaseVa, kParamDefaultBytes, false, false)) {
-        if (!alloc_dma_buf(param_buf_, kParamBaseVa, kParamMinBytes, false, false)) return false;
+    if (!alloc_dma_buf(param_buf_, va.param, kParamDefaultBytes, false, false)) {
+        if (!alloc_dma_buf(param_buf_, va.param, kParamMinBytes, false, false)) return false;
     }
-    const uint32_t pt_bytes = dpm_pt_bytes(kParamBaseVa, param_buf_.pages);
-    if (!alloc_dma_buf(dpm_pt_buf_, kDpmPtBaseVa, pt_bytes, false, true) ||
-        !alloc_dma_buf(oom_pt_buf_, kOomPtBaseVa, kMmuPageBytes, false, false) ||
-        !alloc_dma_buf(scene_buf_, kSceneBaseVa, kSceneMaxBytes, false, true) ||
-        !alloc_dma_buf(heap_buf_, kHeapBaseVa, kHeapBytes, false, true) ||
-        !alloc_dma_buf(usse_buf_, kUsseBaseVa, kUsseBytes, false, true) ||
-        !alloc_dma_buf(rastgeom_buf_, kRastgeomBaseVa, kRastgeomBytes, false, true) ||
-        !alloc_dma_buf(vtx_buf_, kVtxBaseVa, kVtxBytes, false, true) ||
-        !alloc_dma_buf(tex_buf_, kTexBaseVa, kTexPoolBytes, false, true)) {
+    const uint32_t pt_bytes = dpm_pt_bytes(core(), param_buf_.pages);
+    if (!alloc_dma_buf(dpm_pt_buf_, va.dpm_pt, pt_bytes, false, true) ||
+        !alloc_dma_buf(oom_pt_buf_, va.oom_pt, kMmuPageBytes, false, false) ||
+        !alloc_dma_buf(scene_buf_, va.scene, kSceneMaxBytes, false, true) ||
+        !alloc_dma_buf(heap_buf_, va.heap, kHeapBytes, false, true) ||
+        !alloc_dma_buf(usse_buf_, va.usse, kUsseBytes, false, true) ||
+        !alloc_dma_buf(rastgeom_buf_, va.rastgeom, kRastgeomBytes, false, true) ||
+        !alloc_dma_buf(vtx_buf_, va.vtx, kVtxBytes, false, true) ||
+        !alloc_dma_buf(tex_buf_, va.tex, kTexPoolBytes, false, true)) {
         return false;
     }
 
-    // Populate dummy 32x32 white texture at kTexBaseVa + 0 (first 4 KiB).
+    // Populate dummy 32x32 white texture at Layout::tex + 0 (first 4 KiB).
     auto* tex0 = tex_buf_.u32();
     for (uint32_t i = 0; i < 1024u; ++i) tex0[i] = 0xFFFFFFFFu;
     clean_buf(tex_buf_, 0u, 4096u);
 
     // Initialize static USSE system slots + state/vertex copy programs.
-    frame_init_usse(usse_buf_.u32(), 0xFF000000u);
+    frame_init_usse(core(), usse_buf_.u32(), 0xFF000000u);
     clean_buf(usse_buf_, 0u, kUsseFragPoolOff);
 
     // Commit all new MMU mappings to the BIF.
@@ -221,8 +212,9 @@ bool Device::init_3d() {
     scene_env_.alloc_mode     = 0u;
     scene_env_.isp_reset      = true;
     scene_env_.zls            = false;
-    scene_env_.oom_page_table = kOomPtBaseVa;
+    scene_env_.oom_page_table = va.oom_pt;
     scene_env_.regions        = reinterpret_cast<volatile uint32_t (*)[2]>(oom_pt_buf_.cpu_va);
+    scene_env_.sync           = ops_.stale_reads ? ops_.cache_invalidate : nullptr;
 
     // Run end-to-end 3D self-test (DPM heap load + clear + colored triangle + pixel readback).
     threed_ready_ = threed_self_test();
@@ -232,10 +224,10 @@ bool Device::init_3d() {
 void Device::stop() {
     if (ready_) {
         (void)threed_wait_idle();
-        (void)twod_wait_idle();
+        (void)copy_wait_idle();
         env_.wrb(kRegEventHostEnable, 0u);
         env_.wrb(kRegEventHostEnable2, 0u);
-        env_.wrb(kRegSoftReset, kResetAll);
+        env_.wrb(kRegSoftReset, core().reset_all);
         env_.sleep_us(1000u);
         env_.wrb(kRegSoftReset, 0u);
     }
@@ -243,6 +235,7 @@ void Device::stop() {
     twod_ready_ = false;
     threed_ready_ = false;
     twod_pending_ = false;
+    copy_pending_ = false;
     threed_pending_ = false;
     dpm_loaded_ = false;
 
@@ -269,10 +262,11 @@ void Device::stop() {
 bool Device::ensure_target_buf(uint32_t min_bytes) {
     if (min_bytes == 0u || min_bytes > kTargetMaxBytes) return false;
     if (target_buf_.valid() && target_buf_.bytes() >= min_bytes) return true;
+    if (!transfer_retire()) return false; // it may read the old one
     free_dma_buf(target_buf_);
     const uint32_t alloc_bytes = (min_bytes + 0xFFFFFu) & ~0xFFFFFu; // 1 MiB granularity
     const uint32_t clamped = (alloc_bytes > kTargetMaxBytes) ? kTargetMaxBytes : alloc_bytes;
-    if (!alloc_dma_buf(target_buf_, kTargetBaseVa, clamped, false)) return false;
+    if (!alloc_dma_buf(target_buf_, core().layout->target, clamped, false)) return false;
     commit_mmu();
     return true;
 }
@@ -283,14 +277,14 @@ bool Device::ensure_depth_buf(uint32_t min_bytes) {
     free_dma_buf(depth_buf_);
     const uint32_t alloc_bytes = (min_bytes + 0xFFFFFu) & ~0xFFFFFu;
     const uint32_t clamped = (alloc_bytes > kDepthMaxBytes) ? kDepthMaxBytes : alloc_bytes;
-    if (!alloc_dma_buf(depth_buf_, kDepthBaseVa, clamped, false)) return false;
+    if (!alloc_dma_buf(depth_buf_, core().layout->depth, clamped, false)) return false;
     commit_mmu();
     return true;
 }
 
 bool Device::oom_cycle(const FrameStreams& streams, uint32_t& fire_flags) {
     uint32_t bca = 0u, rca = 0u, oflags = 0u;
-    env_.wr(kRegTaZlsBase, kSceneBaseVa + scene_cookie_[9]);
+    env_.wr(kRegTaZlsBase, core().layout->scene + scene_cookie_[9]);
     oom_abort(scene_env_, scene_cookie_, bca, rca, oflags);
     fire_flags |= oflags;
     if (bca != kActionRasterBlock || rca != kActionTa) return false;
@@ -299,22 +293,58 @@ bool Device::oom_cycle(const FrameStreams& streams, uint32_t& fire_flags) {
 
     for (uint32_t pass = 0; pass < 2u; ++pass) {
         fire_raster(scene_env_, 0u, streams.raster, kRasterStreamDwords,
-                    scene_cookie_, kSceneBaseVa, streams.oom, kOomStreamDwords,
+                    scene_cookie_, core().layout->scene, streams.oom, kOomStreamDwords,
                     fire_flags, rca);
         if (!wait_event_no_oom(env_, kEvEndRender, kFireTimeoutUs)) return false;
         if (threed_vistest_) harvest_vistest();
         if (rca != kActionRaster && !wait_event_no_oom(env_, kEvDpm3dMemFree, kFireTimeoutUs)) {
             return false;
         }
+        isp_reset_after(env_);
         if (rca == kActionTa) break;
         if (rca != kActionRaster) return false;
     }
     if (rca != kActionTa) return false;
 
-    scene_switch_fire(scene_env_, fire_flags, 0u, scene_cookie_, kSceneBaseVa,
+    scene_switch_fire(scene_env_, fire_flags, 0u, scene_cookie_, core().layout->scene,
                       kSceneEngineTa,
                       kSceneFlagSetup | kSceneFlagSetupOnly | kSceneFlagDirty | kSceneFlagComplete,
                       nullptr, 0u, rca);
+    return true;
+}
+
+// 1:2 ratio: 10 MiB active TA + 16 MiB overrun headroom
+bool Device::dpm_load() {
+    const CoreDesc& c = core();
+    uint32_t dp = param_buf_.pages / 2u;
+    if (dp <= 0x61Fu) dp = 0x680u;
+    if (dp > param_buf_.pages) {
+        last_3d_err_ = 7u;
+        return false;
+    }
+    uint32_t dummy_sz = 0u;
+    if (!ta_mem_info(dp, dpm_cookie_, dummy_sz)) {
+        last_3d_err_ = 8u;
+        return false;
+    }
+    if (c.host_dpm_pt) {
+        // Pages of the last scene must be back before its list is replaced
+        if (dpm_free_late_) (void)wait_event(env_, kEvDpm3dMemFree, kKickTimeoutUs);
+        else env_.wr(kRegEventHostClear, kEvDpm3dMemFree);
+        dpm_free_late_ = false;
+        dpm_pt_build(c, dpm_pt_buf_.u32(), dpm_cookie_[2]);
+        clean_buf(dpm_pt_buf_, 0u, dpm_pt_buf_.bytes());
+    } else {
+        clean_cache(dpm_pt_buf_.ptr(), dpm_pt_buf_.bytes());
+    }
+    if (!ta_mem_load(env_, c.layout->dpm_pt, c.layout->param,
+                     kDpmMemFlagTa | kDpmMemFlagRaster | kDpmMemFlagHosta |
+                     kDpmMemFlagHostd | kDpmMemFlagInit, dpm_cookie_)) {
+        check_and_clear_faults();
+        last_3d_err_ = 9u;
+        return false;
+    }
+    dpm_loaded_ = true;
     return true;
 }
 
@@ -323,7 +353,7 @@ bool Device::submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws,
         last_3d_err_ = 1u;
         return false;
     }
-    if (!threed_wait_idle()) return false;
+    if (!threed_wait_idle() || !transfer_retire()) return false;
 
     // 1. Update scene cookie when render target dimensions or MSAA sample count change.
     const uint32_t samples = (cfg.samples == kMsaa4x) ? kMsaa4x : kMsaa1x;
@@ -373,6 +403,8 @@ bool Device::submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws,
         clean_buf(heap_buf_, kHeapDrawBaseOff, ndraws * kHeapDrawSlotBytes);
     }
     clean_buf(rastgeom_buf_, 0u, 0x120u);
+    if (core().sec_kick) clean_buf(heap_buf_, kHeapSecKickOff, (kSecKickData + 2u) * 4u);
+    if (core().pbe_line_stride) clean_buf(usse_buf_, 0u, 16u); // scale of the end-of-tile emit
     clean_buf(usse_buf_, 0x0040u, 64u); // Patched clear color instruction
     if (cfg.usse_dirty_bytes > 0u) {
         clean_buf(usse_buf_, kUsseFragPoolOff, cfg.usse_dirty_bytes);
@@ -396,29 +428,8 @@ bool Device::submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws,
     // 5. Arm USE code base registers.
     use_regs.arm(env_);
 
-    // 6. Once-per-boot DPM parameter heap load (1:2 ratio: 10 MiB active TA + 16 MiB overrun headroom).
-    if (!dpm_loaded_) {
-        uint32_t dp = param_buf_.pages / 2u;
-        if (dp <= 0x61Fu) dp = 0x680u;
-        if (dp > param_buf_.pages) {
-            last_3d_err_ = 7u;
-            return false;
-        }
-        uint32_t dummy_sz = 0u;
-        if (!ta_mem_info(dp, dpm_cookie_, dummy_sz)) {
-            last_3d_err_ = 8u;
-            return false;
-        }
-        clean_cache(dpm_pt_buf_.ptr(), dpm_pt_buf_.bytes());
-        if (!ta_mem_load(env_, kDpmPtBaseVa, kParamBaseVa,
-                         kDpmMemFlagTa | kDpmMemFlagRaster | kDpmMemFlagHosta |
-                         kDpmMemFlagHostd | kDpmMemFlagInit, dpm_cookie_)) {
-            check_and_clear_faults();
-            last_3d_err_ = 9u;
-            return false;
-        }
-        dpm_loaded_ = true;
-    }
+    // 6. DPM parameter heap: once per boot, or before every scene where the host builds its free list.
+    if ((!dpm_loaded_ || core().host_dpm_pt) && !dpm_load()) return false;
 
     // Track fragment temp count, RMW draws, ZLS/loadback counts, and RENDBOX size for telemetry.
     if (!cfg.clear_color_en) ++prof_load_col_;
@@ -442,10 +453,11 @@ bool Device::submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws,
     threed_vistest_ = cfg.vistest;
     const uint64_t t_ta0 = env_.time_us();
     scene_env_.k = env_;
+    scene_env_.dms_pix = (samples == kMsaa4x) ? core().dms_pix_msaa : core().dms_pix;
     uint32_t fire_flags = kFireFlagRasterDealloc;
     uint32_t rca = 0u;
     fire_ta(scene_env_, 0u, streams.ta, kTaStreamDwords,
-            scene_cookie_, kSceneBaseVa, streams.oom, kOomStreamDwords,
+            scene_cookie_, core().layout->scene, streams.oom, kOomStreamDwords,
             fire_flags, rca);
 
     uint32_t ooms = 0u;
@@ -483,8 +495,10 @@ bool Device::submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws,
     threed_ras_t0_    = env_.time_us();
     threed_inval_cpu_ = cfg.inval_target_cpu;
     threed_rt_bytes_  = cfg.stride_px * cfg.height * 4u;
+    threed_surface_off_ = cfg.target_va - core().layout->surface;
+    threed_to_surface_  = threed_surface_off_ < target_surface_off();
     fire_raster(scene_env_, 0u, streams.raster, kRasterStreamDwords,
-                scene_cookie_, kSceneBaseVa, streams.oom, kOomStreamDwords,
+                scene_cookie_, core().layout->scene, streams.oom, kOomStreamDwords,
                 fire_flags, rca);
     threed_pending_ = true;
     return true;
@@ -505,12 +519,14 @@ bool Device::threed_wait_idle() {
     }
     if (vistest) harvest_vistest();
     (void)wait_event(env_, kEvDpm3dMemFree, kFireTimeoutUs);
+    dpm_free_late_ = !render_done(env_);
     prof_ras_us_ += env_.time_us() - threed_ras_t0_;
 
     // Invalidate CPU cache on rendered surface(s) only when CPU readback will read target_buf_.
     if (threed_inval_cpu_) {
         inval_cache(target_buf_.ptr(), threed_rt_bytes_);
     }
+    if (threed_to_surface_) inval_surface(threed_surface_off_, threed_rt_bytes_);
 
     check_and_clear_faults();
     ++threed_frames_;
@@ -544,10 +560,13 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
 
 void Device::recover_3d() {
     if (!ready_) return;
-    cold_init(env_);
+    cold_init(env_, mmu_.pd_phys());
     mmu_point(env_, mmu_.pd_phys());
     mmu_enable_requestors(env_);
-    env_.wrb(kRegBifTwodReqBase, kTwodBaseVa);
+    if (core().recovery_init) env_.use_ctrl = core().hw_init(env_, core_rev_);
+    if (core().twod) env_.wrb(kRegBifTwodReqBase, core().layout->twod);
+    copy_pending_ = false;
+    dpm_free_late_ = false;
     dpm_loaded_ = false;
     scene_w_ = 0u;
     scene_h_ = 0u;
@@ -599,14 +618,15 @@ bool Device::threed_self_test() {
     draw.frag_ntemps    = cf.ntemps;
 
     FrameConfig cfg{};
+    cfg.core             = &core();
     cfg.width            = kW;
     cfg.height           = kH;
     cfg.usse_dirty_bytes = frag_cursor - kUsseFragPoolOff;
     cfg.stride_px      = kStride;
     cfg.target_fmt     = kFmt8888;
-    cfg.target_va      = kTargetBaseVa;
-    cfg.depth_va       = kDepthBaseVa;
-    cfg.dummy_tex_va   = kTexBaseVa;
+    cfg.target_va      = core().layout->target;
+    cfg.depth_va       = core().layout->depth;
+    cfg.dummy_tex_va   = core().layout->tex;
     cfg.clear_color_en = true;
     cfg.clear_color    = kClear;
     cfg.clear_depth_en   = true;
@@ -631,8 +651,8 @@ bool Device::threed_self_test() {
 bool Device::map_surface_page(uint32_t surface_off, uint32_t phys_addr, bool cached) {
     if (!mmu_.valid()) return false;
     const uint32_t aligned = surface_off & ~0xFFFu;
-    if (aligned >= (kTargetBaseVa - kSurfaceBaseVa)) return false;
-    if (!mmu_.map_page(kSurfaceBaseVa + aligned, phys_addr, cached)) return false;
+    if (aligned >= target_surface_off()) return false;
+    if (!mmu_.map_page(core().layout->surface + aligned, phys_addr, cached)) return false;
     if (aligned + kMmuPageBytes > surface_mapped_bytes_) {
         surface_mapped_bytes_ = aligned + kMmuPageBytes;
     }
@@ -643,8 +663,8 @@ bool Device::map_surface_range(uint32_t surface_off, uint32_t phys_base, uint32_
     if (!mmu_.valid()) return false;
     const uint32_t aligned = surface_off & ~0xFFFu;
     const uint32_t end = aligned + ((bytes + 0xFFFu) & ~0xFFFu);
-    if (end > (kTargetBaseVa - kSurfaceBaseVa)) return false;
-    if (!mmu_.map_range(kSurfaceBaseVa + aligned, phys_base, bytes, cached)) return false;
+    if (end > target_surface_off()) return false;
+    if (!mmu_.map_range(core().layout->surface + aligned, phys_base, bytes, cached)) return false;
     if (end > surface_mapped_bytes_) surface_mapped_bytes_ = end;
     return true;
 }
@@ -705,8 +725,8 @@ bool Device::twod_submit_with_fence(const uint32_t* words, uint32_t count) {
     if ((env_.rd(kRegBifCtrl) & kBifMmuErMask) != 0u) {
         mmu_enable_requestors(env_);
     }
-    if (env_.rd(kRegBifTwodReqBase) != kTwodBaseVa) {
-        env_.wrb(kRegBifTwodReqBase, kTwodBaseVa);
+    if (env_.rd(kRegBifTwodReqBase) != core().layout->twod) {
+        env_.wrb(kRegBifTwodReqBase, core().layout->twod);
     }
 
     uint32_t seq = ++twod_seq_;
@@ -850,6 +870,81 @@ bool Device::twod_copy(uint32_t dst_off, uint32_t dst_stride,
 
     if (!twod_submit_with_fence(cmd, 9u)) return false;
     return wait ? twod_wait_idle() : true;
+}
+
+void Device::inval_surface(uint32_t off, uint32_t bytes) const {
+    if (!ops_.stale_reads || !surface_cpu_ || !bytes) return;
+    inval_cache(static_cast<const uint8_t*>(surface_cpu_) + off, bytes);
+}
+
+bool Device::copy_surface(uint32_t dst_off, uint32_t dst_stride, uint32_t src_off, uint32_t src_stride,
+                          const CopyConfig& rect, bool wait) {
+    if (core().twod) {
+        return twod_copy(dst_off, dst_stride, src_off, src_stride, rect.dx, rect.dy, rect.sx, rect.sy, rect.w, rect.h, 4u, wait);
+    }
+    if (!copy_ready() || (dst_stride & 3u) || (src_stride & 3u) || dst_off >= target_surface_off()) return false;
+    CopyConfig cfg = rect;
+    cfg.core = &core();
+    cfg.dst_va = core().layout->surface + dst_off, cfg.dst_stride_px = dst_stride / 4u;
+    cfg.src_va = core().layout->surface + src_off, cfg.src_stride_px = src_stride / 4u;
+    // Whole tiles are sampled and written before the clip, so both surfaces have to reach that far
+    const uint32_t x0 = cfg.dx & ~15u, y0 = cfg.dy & ~15u;
+    const uint32_t x1 = (cfg.dx + cfg.w + 15u) & ~15u, y1 = (cfg.dy + cfg.h + 15u) & ~15u;
+    if (cfg.sx < cfg.dx - x0 || cfg.sy < cfg.dy - y0) return false;
+    const uint32_t src_x1 = cfg.sx + (x1 - cfg.dx), src_y1 = cfg.sy + (y1 - cfg.dy);
+    if (x1 > cfg.dst_stride_px || src_x1 > cfg.src_stride_px) return false;
+    const uint64_t src_end = uint64_t{src_off} + uint64_t{src_y1} * src_stride;
+    const bool from_target = src_off >= target_surface_off();
+    if (src_end > (from_target ? uint64_t{target_surface_off()} + target_buf_.bytes() : surface_mapped_bytes_)) return false;
+    if (uint64_t{dst_off} + uint64_t{y1} * dst_stride > surface_mapped_bytes_) return false;
+    cfg.src_h = src_y1;
+    return transfer_copy(cfg, dst_off) && (!wait || transfer_retire());
+}
+
+bool Device::transfer_copy(const CopyConfig& cfg, uint32_t dst_off) {
+    if (!threed_wait_idle() || !transfer_retire()) return false;
+    UseRegs use{};
+    if (!frame_build_copy(cfg, heap_buf_.u32(), rastgeom_buf_.u32(), use, copy_stream_)) return false;
+    clean_buf(heap_buf_, kHeapCopyOff, kHeapCopyBytes);
+    clean_buf(heap_buf_, kHeapSecKickOff, (kSecKickData + 2u) * 4u);
+    clean_buf(rastgeom_buf_, kRastgeomCopyOff, kRastgeomRecBytes);
+    use.arm(env_);
+    // The end-of-tile emit is the frame's own program, back at one sample
+    usse_buf_.u32()[2] &= ~(3u << 22);
+    clean_buf(usse_buf_, 0u, 16u);
+
+    for (uint32_t i = 0; i < kRasterStreamDwords / 2u; ++i) copy_saved_[i] = env_.rd(copy_stream_[2u * i]);
+    bif_clear_fault(env_);
+    env_.wr(kRegEventHostClear, kEvEndRender);
+    env_.wr(kRegDpmContext, 0u); // no pages to free
+    apply_stream(env_, copy_stream_, kRasterStreamDwords);
+    kick_render(env_);
+    copy_pending_ = true;
+    copy_off_ = dst_off + cfg.dy * cfg.dst_stride_px * 4u;
+    copy_bytes_ = cfg.h * cfg.dst_stride_px * 4u;
+    threed_ras_t0_ = env_.time_us();
+    return true;
+}
+
+bool Device::transfer_retire() {
+    if (!copy_pending_) return true;
+    copy_pending_ = false;
+    if (!wait_event(env_, kEvEndRender, kFireTimeoutUs)) {
+        check_and_clear_faults();
+        last_3d_err_ = 14u;
+        recover_3d();
+        return false;
+    }
+    (void)render_done(env_);
+    env_.wr(kRegEventHostClear, kEvDpm3dMemFree);
+    for (uint32_t i = kRasterStreamDwords / 2u; i-- > 0u;) env_.wr(copy_stream_[2u * i], copy_saved_[i]);
+    inval_surface(copy_off_, copy_bytes_);
+    check_and_clear_faults();
+    return true;
+}
+
+bool Device::copy_wait_idle() {
+    return core().twod ? twod_wait_idle() : transfer_retire();
 }
 
 } // namespace pvr::sgx

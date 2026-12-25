@@ -1,21 +1,19 @@
-// PowerVR SGX5xx / SGX535 hardware programming sequences
+// PowerVR SGX535 / SGX540 hardware programming sequences
 // Ported from sgx_init.h, sgx_kick.h, sgx_cookie.h, sgx_heap.h, sgx_scene.h,
-// sgx_fire.h, and sgx_state.c of the open-source GMA500 / SGX535 driver.
+// sgx_fire.h, and sgx_state.c of the open-source GMA500 / SGX driver.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
 #include "abi/endian.h"
+#include "drivers/pvr-sgx/core.h"
 #include "drivers/pvr-sgx/regs.h"
 #include <stddef.h>
 #include <stdint.h>
 
 namespace pvr::sgx {
 
-constexpr uint32_t kVoptCount          = 42u;
-constexpr uint32_t kVoptDmsCtrl        = 8u;
-constexpr uint32_t kVoptClkGate        = 38u;
 constexpr uint32_t kCookieDwords       = 16u;
 constexpr uint32_t kKickTimeoutUs      = 100000u;
 constexpr uint32_t kPollSpinMax        = 4096u;
@@ -29,6 +27,8 @@ struct HwEnv {
     uint64_t (*now_us)(void* ctx) = nullptr;
     void     (*delay_us)(void* ctx, uint32_t us) = nullptr;
     uint32_t  use_ctrl = 0xFFFFu;
+    const CoreDesc* core = &kSgx535;
+    uint32_t  errata = 0u;
 
     uint32_t rd(uint32_t off) const {
         return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + off));
@@ -83,46 +83,6 @@ inline bool kick_wait_clear(const HwEnv& e, bool do_kick,
     return ok;
 }
 
-// --- Core Revision Errata Workaround Table (sgx_init.h) ---
-inline void set_vopt(const HwEnv& e, uint8_t vopt[kVoptCount]) {
-    const uint32_t rev = e.rd(kRegCoreRevision);
-    const uint32_t key = 100u + ((rev >> 8) & 0xFFu) * 10u + (rev & 0xFFu);
-    for (uint32_t i = 0; i < kVoptCount; ++i) vopt[i] = 0u;
-    int from = -1;
-    switch (key) {
-        case 107u: from = 2;  break;
-        case 108u: from = 1;  break;
-        case 109u: from = 0;  break;
-        case 111u:
-        case 113u: from = 13; break;
-        default:   from = -1; break;
-    }
-    if (from >= 0) {
-        for (uint32_t i = static_cast<uint32_t>(from); i < kVoptCount; ++i) vopt[i] = 1u;
-    }
-    if (key == 111u || key == 113u) vopt[31] = 1u;
-}
-
-// --- SGX535 Core Register Initialization (sgx_init.h) ---
-inline uint32_t hw_init(const HwEnv& e, const uint8_t vopt[kVoptCount]) {
-    uint32_t use_ctrl = 0xFFFFu;
-    e.wrb(kRegBifMemArbConfig, 0xC07Cu);
-    e.wr(kRegPdsCacheHostEnable, 0u);
-    e.wr(kRegUseG0, 0u);
-    e.wrb(kRegUseG1, 0u);
-    e.wr(kRegDmsCtrl, vopt[kVoptDmsCtrl] ? 0x05021900u : 0x05188200u);
-    e.wrb(kRegDmsAge, 0u);
-    // 384 temporary registers, attributes from chunk 12, DOUT timeout disabled.
-    e.wr(kRegUseTmpreg, 0x44u);
-    e.wr(kRegPds, 0x0Cu | kPdsDoutTimeoutDisable);
-    if (vopt[kVoptClkGate]) use_ctrl = 0x0100FFFFu;
-    e.wrb(kRegCacheCtrl, use_ctrl);
-    e.wrb(kRegUseCtrl, 0x7C000u);
-    e.wr(kRegDpmAllocMode, 0u);
-    e.wr(kRegEventPdsEnable, 0u);
-    return use_ctrl;
-}
-
 // --- BIF Fault Clear, Drain, Invalidate & MMU Directory Arming ---
 inline void bif_clear_fault(const HwEnv& e) {
     const uint32_t ctrl = e.rd(kRegBifCtrl);
@@ -147,18 +107,26 @@ inline void mmu_invalidate(const HwEnv& e) {
     e.wrb(kRegBifCtrl, paused);
     (void)bif_drain(e);
 
-    const uint32_t bits = kBifCtrlInvalDc | kBifCtrlFlush;
-    e.wr(kRegBifCtrl, paused | bits);
-    e.wrb(kRegBifCtrl, paused & ~bits);
+    if (e.core->split_bif_inv) {
+        constexpr uint32_t kPulses[] = { kBifCtrlInvalDc, kBifCtrlFlush };
+        for (const uint32_t bit : kPulses) {
+            e.wrb(kRegBifCtrl, paused | bit);
+            e.wrb(kRegBifCtrl, paused & ~bit);
+        }
+    } else {
+        const uint32_t bits = kBifCtrlInvalDc | kBifCtrlFlush;
+        e.wr(kRegBifCtrl, paused | bits);
+        e.wrb(kRegBifCtrl, paused & ~bits);
+    }
 
     e.wrb(kRegBifCtrl, ctrl & ~kBifCtrlPause);
 }
 
 inline void mmu_point(const HwEnv& e, uint32_t pd_phys) {
     e.wr(kRegBifDirListBase0, pd_phys);
-    e.wr(kRegBifDirListBase1 + 4u, pd_phys);
+    if (e.core->banks) e.wr(kRegBifDirListBase1 + 4u, pd_phys);
     (void)e.rd(kRegBifDirListBase0);
-    (void)e.rd(kRegBifDirListBase1 + 4u);
+    if (e.core->banks) (void)e.rd(kRegBifDirListBase1 + 4u);
     mmu_invalidate(e);
 }
 
@@ -168,39 +136,46 @@ inline void mmu_enable_requestors(const HwEnv& e) {
 }
 
 // --- Cold Reset & Base Programming (psb_sgx_render.c::sgx_cold_init) ---
-inline void cold_init(const HwEnv& e) {
-    if (e.rd(kRegClkGateCtl) != kClkGateAllOn) {
-        e.wrb(kRegClkGateCtl, kClkGateAllOn);
-    }
+inline void cold_init(const HwEnv& e, uint32_t pd_phys) {
+    const CoreDesc& c = *e.core;
+    if (e.rd(kRegClkGateCtl) != c.clk_gate) e.wrb(kRegClkGateCtl, c.clk_gate);
+    if (c.clk_gate2) e.wrb(kRegClkGateCtl2, c.clk_gate2);
 
     // Reset managed USE code base registers to DM_PIXEL, offset 0.
     for (uint32_t i = 0; i < kUseCodeBaseCount; ++i) {
-        e.wr(kRegUseCodeBase0 + i * 4u, kUseDmPixel << kUseBaseDmShift);
+        e.wr(kRegUseCodeBase0 + i * 4u, kUseDmPixel << c.use_dm_shift);
     }
 
     // Hold all blocks in soft reset, clear BIF banks & directory bases while BIF is held.
-    e.wrb(kRegSoftReset, kResetAll);
+    e.wrb(kRegSoftReset, c.reset_all);
     e.sleep_us(1500u);
 
-    e.wr(kRegBifBank0, 0u);
-    e.wr(kRegBifBank1, 0u);
-    e.wr(kRegBifDirListBase0, 0u);
-    e.wr(kRegBifDirListBase1 + 4u, 0u);
-    (void)e.rd(kRegBifBank1);
+    if (c.banks) {
+        e.wr(kRegBifBank0, 0u);
+        e.wr(kRegBifBank1, 0u);
+        e.wr(kRegBifDirListBase0, 0u);
+        e.wr(kRegBifDirListBase1 + 4u, 0u);
+        (void)e.rd(kRegBifBank1);
+    } else {
+        e.wrb(kRegBifDirListBase0, pd_phys); // physical 0 is RAM on SoCs
+    }
 
     // Release BIF first so requestor bases latch cleanly.
-    e.wrb(kRegSoftReset, kResetAll & ~kResetBif);
+    e.wrb(kRegSoftReset, c.reset_all & ~kResetBif);
     e.sleep_us(200u);
 
-    e.wr(kRegBifTwodReqBase, kTwodBaseVa);
-    e.wr(kRegPdsExecBase, kPdsExecVa);
-    e.wrb(kRegBif3dReqBase, kRastgeomBaseVa);
+    if (c.twod) e.wr(kRegBifTwodReqBase, c.layout->twod);
+    e.wr(kRegPdsExecBase, c.layout->pds_exec);
+    e.wrb(kRegBif3dReqBase, c.layout->rastgeom);
 
     // Release remaining blocks and clear latched faults/events.
     e.wrb(kRegSoftReset, 0u);
     bif_clear_fault(e);
 
     e.wrb(kRegIspVistestCtrl, kIspVistestClearAll);
+    if (c.slc) {
+        e.wrb(kRegSlcCtrl, ((e.errata & kBrn26620) ? 0u : kSlcBypassCc) | ((e.errata & kBrn34028) ? kSlcBypassUsec : 0u));
+    }
     e.wr(kRegEventHostEnable, 0u);
     e.wr(kRegEventHostEnable2, 0u);
     e.wr(kRegEventHostClear, e.rd(kRegEventStatus));
@@ -209,10 +184,18 @@ inline void cold_init(const HwEnv& e) {
 }
 
 // --- Kick Preamble, TA Kick & Render Kick (sgx_kick.h) ---
+inline void slc_invalidate(const HwEnv& e) {
+    if (!e.core->slc) return;
+    e.wrb(kRegSlcInval, 1u);
+    (void)poll_reg(e, kRegSlcEventStatus, 1u, 1u, kKickTimeoutUs);
+    e.wrb(kRegSlcEventClear, 1u);
+}
+
 inline void kick_preamble(const HwEnv& e) {
+    const uint32_t inv1 = e.core->pds_inv1;
     (void)kick_wait_clear(e, true, kRegPdsInv1, 1u,
-                          kRegEventStatus3, 0x44u, 0x44u,
-                          kRegEventHostClear3, 0x44u);
+                          kRegEventStatus3, inv1, inv1,
+                          kRegEventHostClear3, inv1);
     (void)kick_wait_clear(e, true, kRegPdsInvCsc, 1u,
                           kRegEventStatus3, 1u, 1u,
                           kRegEventHostClear3, 1u);
@@ -222,13 +205,20 @@ inline void kick_preamble(const HwEnv& e) {
 }
 
 inline void kick_ta(const HwEnv& e) {
-    e.wr(kRegBifTaReqBase, kRastgeomBaseVa);
+    e.wr(kRegBifTaReqBase, e.core->layout->rastgeom);
+    if (const uint32_t inv0 = e.core->pds_inv0) {
+        (void)kick_wait_clear(e, true, kRegPdsInv0, 1u,
+                              kRegEventStatus3, inv0, inv0,
+                              kRegEventHostClear3, inv0);
+    }
+    slc_invalidate(e);
     kick_preamble(e);
     e.wr(kRegPdsCtrl, 1u);
     e.wrb(kRegTaKick, 1u);
 }
 
 inline void kick_render(const HwEnv& e) {
+    slc_invalidate(e);
     kick_preamble(e);
     e.wr(kReg3dCtrl, 1u);
     e.wr(kRegPdsCtrl, 1u);
@@ -304,9 +294,17 @@ inline bool scene_info(uint32_t w, uint32_t h, uint32_t cookie[kCookieDwords],
     return scene_info_ms(w, h, 1u, 1u, cookie, out_size, out_clear_start, out_clear_pages);
 }
 
-inline uint32_t dpm_pt_bytes(uint32_t param_va, uint32_t mapped_pages) {
-    const uint32_t first = (param_va & 0x0FFFFFFFu) >> 12;
-    return (((first + mapped_pages) * 32u) + 0xFFFu) & ~0xFFFu;
+inline uint32_t dpm_pt_bytes(const CoreDesc& c, uint32_t mapped_pages) {
+    const uint32_t first = (c.layout->param & c.dpm_region_mask) >> 12;
+    return (((first + mapped_pages) * c.dpm_pt_entry) + 0xFFFu) & ~0xFFFu;
+}
+
+// The free list of a core whose host builds it: each page names the one before and the one after it, the mask ends it
+inline void dpm_pt_build(const CoreDesc& c, uint32_t* pt, uint32_t pages) {
+    const uint32_t first = (c.layout->param & c.dpm_region_mask) >> 12, end = c.dpm_page_mask;
+    for (uint32_t i = 0; i < pages; ++i) {
+        pt[first + i] = abi::cpu_to_le32((i ? first + i - 1u : end) << 16 | (i + 1u < pages ? first + i + 1u : end));
+    }
 }
 
 inline bool ta_mem_info(uint32_t pages, uint32_t cookie[16], uint32_t& out_size) {
@@ -325,12 +323,15 @@ inline bool ta_mem_info(uint32_t pages, uint32_t cookie[16], uint32_t& out_size)
 // --- DPM Parameter Heap Load (sgx_heap.h::sgx_ta_mem_load) ---
 inline bool ta_mem_load(const HwEnv& e, uint32_t pt_offset, uint32_t param_offset,
                         uint32_t flags, uint32_t cookie[16]) {
+    const CoreDesc& c = *e.core;
+    const uint32_t mask = c.dpm_page_mask;
     uint32_t kick = 0u;
+    if (c.host_dpm_pt) flags &= ~(kDpmMemFlagHosta | kDpmMemFlagHostd);
     if (flags & (kDpmMemFlagInit | kDpmMemFlagNewPtOffset)) {
         cookie[0] = pt_offset;
     }
     if (flags & kDpmMemFlagInit) {
-        const uint32_t a = param_offset & 0x0FFFFFFFu;
+        const uint32_t a = param_offset & c.dpm_region_mask;
         cookie[1]  = a;
         cookie[10] = a >> 12;
         cookie[11] = cookie[2] + (a >> 12) - 1u;
@@ -344,11 +345,11 @@ inline bool ta_mem_load(const HwEnv& e, uint32_t pt_offset, uint32_t param_offse
         e.wr(kRegDpmTaBase, cookie[0]);
         e.wr(kRegDpmTaBase + 4u, span);
         e.wr(kRegDpmTaTail2, tail);
-        e.wr(kRegDpmTaGlobal, (cookie[8] | cookie[7]) & 0xFFFFu);
-        e.wr(kRegDpmTaLocalA, cookie[4] & 0xFFFFu);
-        e.wr(kRegDpmTaLocalB, cookie[5] & 0xFFFFu);
-        e.wr(kRegDpmTaLocalC, cookie[3] & 0xFFFFu);
-        e.wr(kRegDpmTaTail, cookie[6] & 0xFFFFu);
+        e.wr(kRegDpmTaGlobal, (cookie[8] | cookie[7]) & mask);
+        e.wr(kRegDpmTaLocalA, cookie[4] & mask);
+        e.wr(kRegDpmTaLocalB, cookie[5] & mask);
+        e.wr(kRegDpmTaLocalC, cookie[3] & mask);
+        e.wr(c.reg_dpm_pds_thresh, cookie[6] & mask);
         e.wr(kRegDpmLoadTa, 1u);
     }
     if (flags & kDpmMemFlagRaster) {
@@ -356,7 +357,7 @@ inline bool ta_mem_load(const HwEnv& e, uint32_t pt_offset, uint32_t param_offse
         e.wr(kRegDpmRasterBase, cookie[0]);
         e.wr(kRegDpmRasterBase + 4u, span);
         e.wr(kRegDpmRasterTail, tail);
-        e.wr(kRegDpmRasterGlobal, (cookie[8] | cookie[7]) & 0xFFFFu);
+        e.wr(kRegDpmRasterGlobal, (cookie[8] | cookie[7]) & mask);
         e.wr(kRegDpmLoadRaster, 1u);
     }
     if (flags & kDpmMemFlagHosta) {
@@ -378,7 +379,7 @@ inline bool ta_mem_load(const HwEnv& e, uint32_t pt_offset, uint32_t param_offse
                          kRegEventHostClear2, kick)) {
         return false;
     }
-    if (!(flags & kDpmMemFlagInit)) return true;
+    if (!(flags & kDpmMemFlagInit) || c.host_dpm_pt) return true;
 
     return kick_wait_clear(e, true, kRegDpmLoadKick, 1u,
                            kRegEventStatus, kEvTaLoad, kEvTaLoad,
@@ -433,8 +434,8 @@ struct UseRegs {
         for (uint32_t i = 0; i < kUseRegNum; ++i) {
             if (!used[i]) continue;
             e.wr(kRegUseCodeBase0 + (kUseRegFirst + i) * 4u,
-                 (base[i] >> kUseBaseAddrAlignShift) |
-                 (static_cast<uint32_t>(dm[i]) << kUseBaseDmShift));
+                 (base[i] >> e.core->use_addr_shift) |
+                 (static_cast<uint32_t>(dm[i]) << e.core->use_dm_shift));
         }
     }
 };
@@ -445,8 +446,12 @@ struct SceneEnv {
     uint32_t alloc_mode = 0u;
     bool     isp_reset = true;
     bool     zls = false;
+    uint32_t dms_pix = 0u; // DMS_CTRL pixel partitions of this render, 0: as they are
     uint32_t oom_page_table = 0u;
     volatile uint32_t (*regions)[2] = nullptr;
+    // Cache maintenance of `regions`, which the DPM and the CPU both write, where the CPU's view needs it
+    void (*sync)(void* ctx, const void* addr, size_t bytes) = nullptr;
+    void sync_regions() const { if (sync && regions) sync(k.ctx, const_cast<const uint32_t (*)[2]>(regions), 16u * 8u); }
 };
 
 inline void set_alloc_mode(SceneEnv& s, uint32_t v) {
@@ -541,7 +546,7 @@ inline bool scene_fire_common(SceneEnv& s, uint32_t* cookie, int is_raster,
     cookie[13] |= 0x80000000u;
     dpm_state = e.rd(kRegIspZlsCtl);
     if ((dpm_state & 0x30000u) == 0x30000u) {
-        e.wr(kRegBifZlsReqBase, kRastgeomBaseVa);
+        e.wr(kRegBifZlsReqBase, e.core->layout->rastgeom);
     }
     e.wr(kRegIspCtrl, e.rd(kRegIspCtrl) & ~0x100u);
 
@@ -658,6 +663,7 @@ inline void oom_partial(SceneEnv& s, uint32_t* cookie) {
 
     const uint32_t slot = cookie[15] & 0xFu;
     const uint32_t n = save_all ? ((cookie[0] == 0u) ? 4u : 16u) : 0u;
+    s.sync_regions();
     if (s.regions) {
         if (save_all) {
             for (uint32_t i = 0; i < n; ++i) save[i] = abi::le32_to_cpu(s.regions[i][1]) & 0xFFFF0000u;
@@ -674,6 +680,7 @@ inline void oom_partial(SceneEnv& s, uint32_t* cookie) {
         return;
     }
 
+    s.sync_regions();
     if (s.regions) {
         if (save_all) {
             for (uint32_t i = 0; i < n; ++i) {
@@ -685,6 +692,7 @@ inline void oom_partial(SceneEnv& s, uint32_t* cookie) {
             s.regions[slot][1] = abi::cpu_to_le32((cur & 0xFFFFu) | save[slot]);
         }
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        s.sync_regions();
     }
 
     e.wr(kRegDpmRequest, 4u);
@@ -701,7 +709,7 @@ inline void oom_partial(SceneEnv& s, uint32_t* cookie) {
     }
 
     e.wr(kRegDpmZlsEnable, 0u);
-    if (((e.rd(kRegDpmTaLocalB) & 0xFFFFu) - (e.rd(kRegDpmFree) >> 16)) <= 0x1Fu) {
+    if (((e.rd(kRegDpmTaLocalB) & e.core->dpm_page_mask) - (e.rd(kRegDpmFree) >> 16)) <= 0x1Fu) {
         cookie[13] |= 0x40000000u;
     } else {
         cookie[13] &= ~0x40000000u;
@@ -788,6 +796,9 @@ inline void fire_raster(SceneEnv& sc, uint32_t hw_context,
         sc.k.wr(kRegSoftReset, 0u);
     }
     apply_stream(sc.k, ras, ras_dwords);
+    if (sc.dms_pix) {
+        sc.k.wr(kRegDmsCtrl, (sc.k.rd(kRegDmsCtrl) & ~kDmsPixMask) | (sc.dms_pix << kDmsPixShift));
+    }
     rca = kActionReturn;
     scene_switch_fire(sc, fire_flags, hw_context, cookie, offset,
                       kSceneEngineRaster,
@@ -839,6 +850,24 @@ inline bool wait_event(const HwEnv& e, uint32_t ev, uint32_t timeout_us) {
     const uint32_t st = e.rd(kRegEventStatus);
     e.wr(kRegEventHostClear, ev | (st & kEvOomMask));
     return true;
+}
+
+inline void isp_reset_after(const HwEnv& e) {
+    if (!(e.errata & kBrn31938)) return;
+    e.wr(kRegSoftReset, kResetIsp);
+    e.wr(kRegSoftReset, 0u);
+}
+
+// After END_RENDER and the 3D side's free of a whole scene. A partial render has the ISP reset only: its pages are free
+// already and a forced free would not answer. False if the forced free did not arrive.
+inline bool render_done(const HwEnv& e) {
+    bool ok = true;
+    if ((e.errata & kBrn31076) && e.rd(kRegDpmContext) != 0u) {
+        e.wr(kRegDpm3dTimeout, 1u);
+        ok = wait_event(e, kEvDpm3dMemFree, kKickTimeoutUs);
+    }
+    isp_reset_after(e);
+    return ok;
 }
 
 // --- 2D Blitter Helpers (sgx_twod.h) ---

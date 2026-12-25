@@ -213,8 +213,8 @@ void hook_discard(fb::FbDev* d, uintptr_t start, uint64_t bytes) {
     if (g_active_pipe) g_active_pipe->discard(d, start, bytes);
 }
 void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
-    // Report PowerVR SGX535's actual hardware capabilities (OpenGL 2.1 / GLSL 1.20),
-    // without advertising GL 3.x/4.x features SGX535 silicon cannot execute.
+    // Report the PowerVR SGX's actual hardware capabilities (OpenGL 2.1 / GLSL 1.20),
+    // without advertising GL 3.x/4.x features the silicon cannot execute.
     c.level          = static_cast<uint32_t>(abi::PipeLevel::kSm3);
     c.hw_level       = static_cast<uint32_t>(abi::PipeLevel::kSm3);
     c.features       = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFallback |
@@ -235,7 +235,7 @@ void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
     c.samples_bits   = 32u; // Hardware ISP VISTEST_VISIBLE0..7 (32-bit counters)
     c.sample_counts  = 1u | 4u; // 1x1 and 2x2 (4x MSAA)
     c.max_aniso      = 16u; // Hardware TAG anisotropic filtering up to 16x
-    // SGX535 2x2 rotated-grid sample positions (in 1/16 pixel, x | y << 4):
+    // 2x2 rotated-grid sample positions (in 1/16 pixel, x | y << 4):
     // sample_pos[1] is the 4-sample entry (index 0=2x, 1=4x, 2=8x, 3=16x).
     c.sample_pos[1][0] = static_cast<uint8_t>(6u  | (2u  << 4));
     c.sample_pos[1][1] = static_cast<uint8_t>(14u | (6u  << 4));
@@ -319,6 +319,7 @@ void Pipe::attach(fb::FbDev& fb) {
     g_active_pipe          = this;
     fb_cpu_base_           = reinterpret_cast<uintptr_t>(fb.pixels);
     fb_vram_bytes_         = fb.vram_bytes;
+    if (scanout_at_surf0_) dev_->set_surface_cpu(fb.pixels);
     fb.pipe_raster         = hook_raster;
     fb.pipe_raster_clear   = hook_clear;
     fb.pipe_raster_flush   = hook_flush;
@@ -340,10 +341,10 @@ void Pipe::attach(fb::FbDev& fb) {
 bool Pipe::try_direct_vram_off(const P::Surface& s, uint32_t& out_vram_off) const {
     if (!dev_ || !scanout_at_surf0_ || fb_cpu_base_ == 0u) return false;
     if (s.fmt != abi::PipeFmt::kB8G8R8A8Unorm || s.samples > 1u) return false;
-    // SGX535 PBE emits 16x16 tiles and requires 32-pixel (128-byte for 32bpp) row stride alignment.
+    // The PBE emits 16x16 tiles and requires rows of whole CoreDesc::tex_align pixels.
     // Restrict direct-VRAM rendering to whole, tile-aligned surfaces so tile overhang never clobbers
     // pixels outside a single-buffered sub-window on surf0.
-    if (s.mem.vram < fb_cpu_base_ || s.pitch == 0u || (s.pitch & 127u) != 0u) return false;
+    if (s.mem.vram < fb_cpu_base_ || s.pitch == 0u || (s.pitch & (dev_->core().tex_align * 4u - 1u)) != 0u) return false;
     if (s.width * 4u != s.pitch || (s.width & 15u) != 0u || (s.height & 15u) != 0u) return false;
     const uint64_t off = s.mem.vram - fb_cpu_base_;
     if ((off & 0xFFFu) != 0u) return false;
@@ -408,13 +409,13 @@ bool Pipe::complete_pending_3d(bool wait_2d, uint32_t who) {
             const uint32_t src_stride = pending_present_stride_px_ * 4u;
             const auto& r = pending_present_rect_;
             const uint64_t t_p0 = dev_->time_us();
-            (void)dev_->twod_copy(0u, pending_present_display_->pitch, src_off, src_stride,
-                                  r.x, r.y, r.x, r.y, r.w, r.h, 4u, wait_2d);
+            const CopyConfig rect = { .dx = r.x, .dy = r.y, .sx = r.x, .sy = r.y, .w = r.w, .h = r.h };
+            (void)dev_->copy_surface(0u, pending_present_display_->pitch, src_off, src_stride, rect, wait_2d);
             prof_present_us_ += dev_->time_us() - t_p0;
             resident_presented_ = true;
         }
     } else if (wait_2d) {
-        (void)dev_->twod_wait_idle();
+        (void)dev_->copy_wait_idle();
     }
     return ok;
 }
@@ -435,8 +436,8 @@ bool Pipe::poll_pending_3d(bool& out_ok) {
             const uint32_t src_stride = pending_present_stride_px_ * 4u;
             const auto& r = pending_present_rect_;
             const uint64_t t_p0 = dev_->time_us();
-            (void)dev_->twod_copy(0u, pending_present_display_->pitch, src_off, src_stride,
-                                  r.x, r.y, r.x, r.y, r.w, r.h, 4u, false);
+            const CopyConfig rect = { .dx = r.x, .dy = r.y, .sx = r.x, .sy = r.y, .w = r.w, .h = r.h };
+            (void)dev_->copy_surface(0u, pending_present_display_->pitch, src_off, src_stride, rect, false);
             prof_present_us_ += dev_->time_us() - t_p0;
             resident_presented_ = true;
         }
@@ -505,7 +506,7 @@ bool Pipe::copy_depth_to_host() {
         resident_depth_valid_ = false;
         return true;
     }
-    const uint32_t z_stride_px = (s.width + 15u) & ~15u;
+    const uint32_t z_stride_px = dev_->depth_stride_px(s.width);
     const uint32_t src_pitch = z_stride_px * 4u;
     const uint8_t* src = dev_->depth_buf();
     if (!resident_zs_cpu_inval_) {
@@ -530,9 +531,9 @@ bool Pipe::copy_depth_to_host() {
 
 bool Pipe::copy_host_to_target(const P::Surface& surf) {
     if (!dev_ || !fb::raster32::valid_surface(surf)) return false;
-    (void)dev_->twod_wait_idle();
-    const uint32_t sp = (surf.width + 31u) & ~31u;
-    const uint32_t bytes = sp * surf.height * 4u;
+    (void)dev_->copy_wait_idle();
+    const uint32_t sp = dev_->color_stride_px(surf.width);
+    const uint32_t bytes = dev_->target_bytes_for(sp, surf.height);
     if (!dev_->ensure_target_buf(bytes)) return false;
     uint8_t* dst = dev_->target_buf();
     const uint32_t dst_pitch = sp * 4u;
@@ -547,7 +548,7 @@ bool Pipe::copy_host_to_target(const P::Surface& surf) {
 
 bool Pipe::copy_host_to_depth(const P::Surface& zs) {
     if (!dev_ || !fb::raster32::valid_surface(zs) || zs.fmt != abi::PipeFmt::kZ24UnormS8Uint) return false;
-    const uint32_t z_stride_px = (zs.width + 15u) & ~15u;
+    const uint32_t z_stride_px = dev_->depth_stride_px(zs.width);
     const uint32_t z_h = (zs.height + 15u) & ~15u;
     const uint32_t bytes = z_stride_px * z_h * 4u;
     if (!dev_->ensure_depth_buf(bytes)) return false;
@@ -575,13 +576,12 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
     uint32_t direct_vram_off = 0u;
     const bool direct_vram = try_direct_vram_off(pass_color_, direct_vram_off);
     const uint32_t sp = direct_vram ? (pass_color_.pitch / 4u) : pass_stride_px_;
-    if (!direct_vram && !dev_->ensure_target_buf(sp * h * 4u)) {
+    if (!direct_vram && !dev_->ensure_target_buf(dev_->target_bytes_for(sp, h))) {
         pass_active_ = false;
         reset_pass_buffers();
         return false;
     }
-    const uint32_t z_mul = (pass_samples_ == kMsaa4x) ? 4u : 1u;
-    const uint32_t z_bytes = ((w + 15u) & ~15u) * ((h + 15u) & ~15u) * 4u * z_mul;
+    const uint32_t z_bytes = static_cast<uint32_t>(dev_->depth_bytes_for(w, h, pass_samples_));
     const bool need_z_buf = (pass_samples_ == kMsaa1x) || pass_zs_.valid();
     if (need_z_buf && !dev_->ensure_depth_buf(z_bytes)) {
         pass_active_ = false;
@@ -625,14 +625,16 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
         tex_dirty_end_ = 0u;
     }
 
+    const Layout& va = *dev_->core().layout;
     FrameConfig cfg{};
+    cfg.core           = &dev_->core();
     cfg.width          = w;
     cfg.height         = h;
     cfg.stride_px      = sp;
     cfg.target_fmt     = (pass_color_.fmt == abi::PipeFmt::kR8G8B8A8Unorm) ? kFmtBgr8888 : kFmt8888;
-    cfg.target_va      = direct_vram ? (kSurfaceBaseVa + direct_vram_off) : kTargetBaseVa;
-    cfg.depth_va       = kDepthBaseVa;
-    cfg.dummy_tex_va   = kTexBaseVa;
+    cfg.target_va      = direct_vram ? (va.surface + direct_vram_off) : va.target;
+    cfg.depth_va       = va.depth;
+    cfg.dummy_tex_va   = va.tex;
     cfg.clear_color_en = pass_clear_color_en_;
     cfg.clear_color    = pass_clear_color_;
     const bool store_z = !discard_zs && pass_zs_.valid() &&
@@ -804,7 +806,7 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
     }
     const uint32_t nfaces = is_cube ? 6u : 1u;
 
-    const uint32_t hw_stride = use_twiddled ? 0u : linear_stride(hw_fmt, base_w);
+    const uint32_t hw_stride = use_twiddled ? 0u : linear_stride(dev_->core(), hw_fmt, base_w);
     const uint32_t src_pitch0 = P::linear_pitch(t, t.base_level);
     const uint64_t src_off0 = P::linear_offset(t, t.base_level, t.first_layer);
     const auto* src_base0 = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(t.mem.vram + src_off0));
@@ -952,7 +954,7 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
             }
         }
 
-        gpu_va = kTexBaseVa + aligned_off;
+        gpu_va = dev_->core().layout->tex + aligned_off;
         tex_cursor_ = aligned_off + hw_bytes;
         if (tex_dirty_end_ == 0u || aligned_off < tex_dirty_start_) tex_dirty_start_ = aligned_off;
         if (tex_cursor_ > tex_dirty_end_) tex_dirty_end_ = tex_cursor_;
@@ -1012,7 +1014,7 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
     }
 
     uint32_t w0 = 0u, w1 = 0u;
-    if (!tex_state_mode(w0, w1, sd, kTexCtlCapture)) {
+    if (!tex_state_mode(dev_->core(), w0, w1, sd, kTexCtlCapture)) {
         decline_mask_ |= 1u << 25;
         return false;
     }

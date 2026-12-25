@@ -41,6 +41,7 @@ public:
     ~Sgx();
     Sgx(const Sgx&) = delete;
 
+    uint32_t gen() const { return gen_; }
     uintptr_t mmio() const { return reinterpret_cast<uintptr_t>(view_); }
     size_t mmio_size() const { return gen_ == 540 ? 0x4000 : 0x10000; }
 
@@ -71,6 +72,7 @@ public:
     std::vector<std::string> errors;
     std::vector<DrawInfo> draws;    // of the last tiler run
     uint32_t last_clear = 0;
+    uint32_t region_checks = 0;      // region tables of a recovery that the host merged
     std::vector<uint32_t> dpm_loads; // pages of every free list the tiler side loaded
 
     // Called by the signal handlers
@@ -88,6 +90,8 @@ private:
     void error(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
     void event(uint32_t bits) { regs_[0x12c / 4] |= bits; }
     Alloc& make(uint32_t pages, bool wc, uint32_t* pas);
+    void write_through(bool pages_only);
+    void dpm_regions(uint32_t request);
     void drop(std::map<uintptr_t, Alloc>::iterator it);
     uint8_t* translate(uint32_t va, bool probe = false);
     uint8_t* phys(uint32_t pa) const;
@@ -113,7 +117,7 @@ private:
     std::vector<uint32_t> twod_;
     uint32_t frames_ = 0;
     bool tiled_ = false, isp_unclean_ = false, held_free_ = false, slc_clean_ = false, resume_ = false;
-    uint32_t bif_pulse_ = 0;
+    uint32_t bif_pulse_ = 0, region_request_ = 0;
     bool dpm_ta_ = false, dpm_3d_ = false;
 };
 

@@ -1,4 +1,4 @@
-// PowerVR SGX535 ISP, MTE, Blend, Sampler, and PDS State Builders
+// PowerVR SGX535 / SGX540 ISP, MTE, Blend, Sampler, and PDS State Builders
 // Ported 1:1 from sgx_state.c, xpsb_pds.c, and xpsb_frame.c of the open-source SGX535 driver.
 // Completely bus-, display-, and OS-agnostic (freestanding C++20).
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "drivers/pvr-sgx/core.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -68,10 +69,11 @@ inline uint32_t format_bpp(uint32_t fmt) {
     }
 }
 
-inline uint32_t linear_stride(uint32_t fmt, uint32_t width) {
+inline uint32_t linear_stride(const CoreDesc& c, uint32_t fmt, uint32_t width) {
     const uint32_t bpp = format_bpp(fmt);
     if (!bpp || !width) return 0u;
-    return bpp * ((width + 31u) & ~31u);
+    const uint32_t a = c.tex_align;
+    return bpp * ((width + a - 1u) & ~(a - 1u));
 }
 
 inline int exact_log2_u32(uint32_t v) {
@@ -146,14 +148,14 @@ inline uint32_t lod_bias_code(float bias) {
     return static_cast<uint32_t>(v);
 }
 
-inline bool tex_state_mode(uint32_t& w0, uint32_t& w1, const SurfaceDesc& s, uint32_t mode = kTexCtlCapture) {
+inline bool tex_state_mode(const CoreDesc& c, uint32_t& w0, uint32_t& w1, const SurfaceDesc& s, uint32_t mode = kTexCtlCapture) {
     static constexpr uint32_t kAddrCode[4] = { 0u, 2u, 7u, 1u };
     const uint32_t bpp = format_bpp(s.format);
     if (!bpp || !s.w || !s.h || s.w > 4096u || s.h > 4096u) return false;
     if (s.umode > 3u || s.vmode > 3u || s.minfilter > 1u || s.magfilter > 1u) return false;
     if (s.twiddled) {
         if (exact_log2_u32(s.w) < 0 || exact_log2_u32(s.h) < 0) return false;
-    } else if (s.stride != linear_stride(s.format, s.w)) {
+    } else if (s.stride != linear_stride(c, s.format, s.w)) {
         return false;
     }
 
@@ -707,13 +709,9 @@ constexpr uint32_t pds_movs(uint32_t src1, uint32_t src2,
     return pds_enc(0u, kPdsTypeMovs, kPdsCcAlways, src1, src2, s0, s1, s2, s3, dest);
 }
 
-constexpr uint32_t pds_ds_dword(uint32_t bank, uint32_t idx) {
-    return (idx / 8u) * 16u + bank * 8u + (idx % 8u);
-}
-constexpr uint32_t pds_ctl_dw(uint32_t issue)   { return pds_ds_dword(0u, 2u + 2u * issue); }
-constexpr uint32_t pds_fmt_dw(uint32_t issue)   { return pds_ds_dword(0u, 3u + 2u * issue); }
-constexpr uint32_t pds_addr_dw(uint32_t issue)  { return pds_ds_dword(1u, 2u + 2u * issue); }
-constexpr uint32_t pds_douti_dw(uint32_t issue) { return pds_ds_dword(1u, 1u + 2u * issue); }
+constexpr uint32_t pds_fmt_dw(const CoreDesc& c, uint32_t issue)   { return pds_ds_dword(c, 0u, 3u + 2u * issue); }
+constexpr uint32_t pds_addr_dw(const CoreDesc& c, uint32_t issue)  { return pds_ds_dword(c, 1u, 2u + 2u * issue); }
+constexpr uint32_t pds_douti_dw(const CoreDesc& c, uint32_t issue) { return pds_ds_dword(c, 1u, 1u + 2u * issue); }
 
 constexpr uint32_t kDoutiNone       = 15u;
 constexpr uint32_t kDoutiColour0    = 10u;
@@ -740,12 +738,13 @@ inline uint32_t pds_douti_word(uint32_t texissue, uint32_t texdim,
     return w;
 }
 
-inline uint32_t pds_desc_word(uint32_t gpu_addr, uint32_t data_dwords) {
-    return (data_dwords << 24) | (((gpu_addr - 0x20000000u) >> 4) & 0x00FFFFFFu);
+inline uint32_t pds_desc_word(const CoreDesc& c, uint32_t gpu_addr, uint32_t data_dwords) {
+    return (data_dwords << 24) | (((gpu_addr - c.layout->pds_exec) >> 4) & 0x00FFFFFFu);
 }
 
-inline uint32_t pds_dms_word(uint32_t cur, uint32_t pixel_regs, uint32_t temps, uint32_t sa_dwords) {
-    // Ported 1:1 from xpsb_pds_dms_word() (CalculatePixelDMSInfo for SGX535).
+// 0 if the pixel's registers do not fit the size field.
+inline uint32_t pds_dms_word(const CoreDesc& c, uint32_t cur, uint32_t pixel_regs, uint32_t temps, uint32_t sa_dwords) {
+    // Ported 1:1 from xpsb_pds_dms_word() (CalculatePixelDMSInfo).
     // EURASIA_PDS_PIXELSIZE [6:0], USETASKSIZE [17:16], SECATTRSIZE [24:18], PDSTASKSIZE [29:25]
     constexpr uint32_t kDmsChunk       = 32u;
     constexpr uint32_t kDmsBlockPixels = 4u;
@@ -753,8 +752,6 @@ inline uint32_t pds_dms_word(uint32_t cur, uint32_t pixel_regs, uint32_t temps, 
     constexpr uint32_t kDmsDmSubdiv    = 4u;
     constexpr uint32_t kDmsMaxVsSec    = 300u;
     constexpr uint32_t kDmsUseTaskMax  = 4u;
-    constexpr uint32_t kDmsPdsTaskMax  = 32u;
-    constexpr uint32_t kDmsUsePdsRatio = 8u;
     constexpr uint32_t kDmsUnifiedRegs = 2048u;
     constexpr uint32_t kDmsTempTotal   = 384u;
     constexpr uint32_t kDmsTempRegs    = kDmsTempTotal / 2u; // 192
@@ -764,6 +761,11 @@ inline uint32_t pds_dms_word(uint32_t cur, uint32_t pixel_regs, uint32_t temps, 
         return a ? ((v + a - 1u) / a) * a : v;
     };
 
+    if (c.unified_temps) { // a task's temporaries follow its attributes in one allocation
+        pixel_regs += temps;
+        temps = 0u;
+        if (pixel_regs > 0x7Fu) return 0u;
+    }
     const uint32_t pa_px = align_up(pixel_regs, 4u);
     if (!pa_px) return cur;
 
@@ -796,8 +798,8 @@ inline uint32_t pds_dms_word(uint32_t cur, uint32_t pixel_regs, uint32_t temps, 
     if (pds_blocks * kDmsBlockPixels * pa_px > quarter) {
         pds_blocks = (quarter > kDmsBlockPixels * pa_px) ? (quarter / (kDmsBlockPixels * pa_px)) : 1u;
     }
-    if (pds_blocks > kDmsPdsTaskMax) pds_blocks = kDmsPdsTaskMax;
-    if (pds_blocks > kDmsUsePdsRatio * use_task) pds_blocks = kDmsUsePdsRatio * use_task;
+    if (pds_blocks > c.pds_task_max) pds_blocks = c.pds_task_max;
+    if (pds_blocks > c.use_pds_ratio * use_task) pds_blocks = c.use_pds_ratio * use_task;
     if (pds_blocks > use_task) pds_blocks = use_task; // 1 USE task per PDS task (xpsb_frame.c:1647)
     if (!pds_blocks) pds_blocks = 1u;
 
@@ -857,7 +859,7 @@ inline uint32_t pds_issue_regs(uint32_t nissue, const PdsIssue* issue) {
     return n;
 }
 
-inline bool pds_gen_primary_issues(uint32_t nissue, const PdsIssue* issue,
+inline bool pds_gen_primary_issues(const CoreDesc& core, uint32_t nissue, const PdsIssue* issue,
                                    const uint32_t use[3],
                                    uint32_t* data, uint32_t& ndata,
                                    uint32_t* code, uint32_t& ncode,
@@ -872,10 +874,10 @@ inline bool pds_gen_primary_issues(uint32_t nissue, const PdsIssue* issue,
             ++ntex;
         }
     }
-    uint32_t hi = pds_douti_dw(nissue - 1u);
+    uint32_t hi = pds_douti_dw(core, nissue - 1u);
     if (lasttex >= 0) {
-        const uint32_t ta = pds_addr_dw(static_cast<uint32_t>(lasttex));
-        const uint32_t tf = pds_fmt_dw(static_cast<uint32_t>(lasttex));
+        const uint32_t ta = pds_addr_dw(core, static_cast<uint32_t>(lasttex));
+        const uint32_t tf = pds_fmt_dw(core, static_cast<uint32_t>(lasttex));
         if (ta > hi) hi = ta;
         if (tf > hi) hi = tf;
     }
@@ -884,7 +886,7 @@ inline bool pds_gen_primary_issues(uint32_t nissue, const PdsIssue* issue,
     for (uint32_t i = 0; i < max_data; ++i) data[i] = 0u;
     uint32_t n = 0u;
     auto put = [&](uint32_t bank, uint32_t idx, uint32_t v) {
-        const uint32_t d = pds_ds_dword(bank, idx);
+        const uint32_t d = pds_ds_dword(core, bank, idx);
         data[d] = v;
         if (d + 1u > n) n = d + 1u;
     };
@@ -924,8 +926,22 @@ inline bool pds_gen_primary_issues(uint32_t nissue, const PdsIssue* issue,
     return true;
 }
 
-// Secondary PDS program that DMAs `count` dwords from `const_gpu_va` into `sa0..sa[count-1]`.
-inline uint32_t pds_gen_sec_const(uint32_t* out, uint32_t const_gpu_va, uint32_t count, uint32_t& out_data_dwords) {
+constexpr uint32_t kSecKickData    = 4u;          // data dwords of a secondary that starts a USE task
+constexpr uint32_t kPdsMovsDoutuA  = pds_movs(0u, 0u, kPdsS1L, kPdsS1H, kPdsS2L, kPdsS1L, kPdsPortDoutu); // from ds0[0]
+constexpr uint32_t kPdsMovsDoutuB  = pds_movs(0u, 0u, kPdsS2L, kPdsS2H, kPdsS2H, kPdsS2H, kPdsPortDoutu); // from ds1[0]
+static_assert(kPdsMovsDoutuA == 0x07000305u && kPdsMovsDoutuB == 0x070017E5u);
+
+// The secondary of a shader without constants, for a core that needs the USE task: doutu names a nop.end
+inline void pds_gen_sec_kick(uint32_t* out, uint32_t doutu) {
+    out[0] = doutu;
+    out[1] = out[2] = out[3] = 0u;
+    out[kSecKickData] = kPdsMovsDoutuA;
+    out[kSecKickData + 1u] = kPdsHalt;
+}
+
+// Secondary PDS program that DMAs `count` dwords from `const_gpu_va` into `sa0..sa[count-1]`; doutu as above.
+inline uint32_t pds_gen_sec_const(const CoreDesc& c, uint32_t* out, uint32_t const_gpu_va, uint32_t count,
+                                  uint32_t doutu, uint32_t& out_data_dwords) {
     const uint32_t ctl = dma_ctl(count, 0u);
     if (!out || !ctl) return 0u;
     // Data segment: 4 dwords aligned (ds0[0]=addr, ds0[1]=ctl)
@@ -934,10 +950,15 @@ inline uint32_t pds_gen_sec_const(uint32_t* out, uint32_t const_gpu_va, uint32_t
     out[2] = 0u;
     out[3] = 0u;
     // Code segment at +16 bytes: movs doutd, ds0[0], ds0[1], ds0[0], ds0[1]; halt
-    out[4] = pds_movs(0u, 24u, kPdsS1L, kPdsS1H, kPdsS1L, kPdsS1H, kPdsPortDoutd);
-    out[5] = kPdsHalt;
+    uint32_t n = 4u;
+    out[n++] = pds_movs(0u, 24u, kPdsS1L, kPdsS1H, kPdsS1L, kPdsS1H, kPdsPortDoutd);
+    if (c.sec_kick) {
+        out[pds_ds_dword(c, 1u, 0u)] = doutu;
+        out[n++] = kPdsMovsDoutuB;
+    }
+    out[n++] = kPdsHalt;
     out_data_dwords = 4u;
-    return 6u;
+    return n;
 }
 
 } // namespace pvr::sgx
