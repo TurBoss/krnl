@@ -560,6 +560,58 @@ void case_triangles(PipeFmt fmt) {
     compare(sc, fmt == PipeFmt::kB5G6R5Unorm ? "triangles 565" : "triangles", 1);
 }
 
+// User clip planes: gl_ClipVertex against gl_ClipPlane, eight distances, on triangles, lines and points: six enabled,
+// three, and three with 6 and 7 (packed into the hardware's six slots by a program variant); a distance enabled but
+// not written is declined. Allowance: the line end shift of case_points_lines (none without the lines), at most 4 over
+// 10 seeds x 8 rounds, plus one
+void case_clip_distances() {
+    Prog pr, none;
+    if (!program(pr, "attribute vec4 pos; attribute vec4 col; varying vec4 v;\n"
+                     "void main() { v = col; gl_Position = pos; gl_ClipVertex = pos; }\n", kFsColor) ||
+        !program(none, kVsColor, kFsColor))
+        return;
+    std::vector<uint32_t> plw;
+    for (uint32_t i = 0; i < 8; ++i) {
+        const float a = frand(0, 6.28f);
+        for (const float f : {std::cos(a), std::sin(a), frand(-0.3f, 0.3f), frand(0.2f, 0.7f)}) plw.push_back(fbits(f));
+    }
+    set_uniform(pr, "gl_ClipPlane", plw);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 3 * 24 + 2 * 16 + 24; ++i) {
+        const float w = frand(0.5f, 2.0f);
+        pos.insert(pos.end(), {frand(-1.2f, 1.2f) * w, frand(-1.2f, 1.2f) * w, frand(-0.9f, 0.9f) * w, w});
+        col.push_back(rnd());
+    }
+    for (const uint32_t mask : {0x3fu, 0x2du, 0xc1u}) {
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.st.rs.clip_mask = mask;
+        sc.st.rs.point_size = 3.0f;
+        sc.clear(abi::kPipeClearColor, {0.1f, 0.2f, 0.3f, 1.0f});
+        sc.draw(PipePrim::kTriangles, 3 * 24);
+        sc.draw(PipePrim::kLines, 2 * 16, 3 * 24);
+        sc.draw(PipePrim::kPoints, 24, 3 * 24 + 2 * 16);
+        char what[48];
+        std::snprintf(what, sizeof(what), "clip planes 0x%02x", mask);
+        compare(sc, what, 5);
+    }
+    Scene sc;
+    sc.prog = &none;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.st.rs.clip_mask = 1;
+    P::State a, b;
+    sc.states(a, b);
+    P::Draw dr;
+    dr.prim = PipePrim::kTriangles, dr.count = 3;
+    check(!dev()->pipe_draw_supported(dev(), a, dr), "clip distance enabled, not written: declined");
+}
+
 // Strips, fans, quads and polygons, then indexed draws of 16 and 32 bits with a base vertex
 void case_primitives() {
     Prog pr;
@@ -2037,6 +2089,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("triangles", [] { case_triangles(PipeFmt::kB8G8R8A8Unorm); });
     run("triangles 565", [] { case_triangles(PipeFmt::kB5G6R5Unorm); });
     run("primitives", case_primitives);
+    run("clip distances", case_clip_distances);
     run("depth", [] { case_depth_stencil(PipeFmt::kZ24UnormS8Uint); });
     run("depth Z16", [] { case_depth_stencil(PipeFmt::kZ16Unorm); });
     run("blend", case_blend);

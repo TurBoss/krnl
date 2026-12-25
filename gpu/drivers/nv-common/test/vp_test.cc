@@ -247,6 +247,7 @@ struct Built {
 
 int version_of(const std::string& vs) { return vs.find("#version 130") != std::string::npos ? 130 : 120; }
 
+uint8_t g_clip_keep = 0x3f; // the clip distances in hardware slots
 bool build(const std::string& vs, Built& b) {
     const S::glsl::Options opt = glsl_options();
     auto v = std::make_unique<S::glsl::Shader>(), fr = std::make_unique<S::glsl::Shader>();
@@ -257,7 +258,7 @@ bool build(const std::string& vs, Built& b) {
         return b.err = std::string("fs: ") + (fr->log.data() ? fr->log.data() : "?") + "\n" + fs, false;
     if (!S::glsl::link(*v, *fr, nullptr, 0, *b.prog))
         return b.err = std::string("link: ") + (b.prog->log.data() ? b.prog->log.data() : "?"), false;
-    b.ok = vp::compile(b.prog->vs, *tgt, b.vp, &b.why);
+    b.ok = vp::compile(b.prog->vs, *tgt, b.vp, &b.why, g_clip_keep);
     return true;
 }
 
@@ -391,7 +392,9 @@ bool out_comp(const vp::Program& p, const vpsim::Machine& s, S::Sem sem, uint8_t
     int x = -1;
     uint32_t k = c;
     if (sem == S::Sem::kClipDist && tgt->outputs != vp::Outputs::kList) {
-        const uint32_t d = 4u * index + c;
+        const uint32_t src = 4u * index + c; // its hardware slot: packed in clip_keep
+        if (!(p.clip_keep >> src & 1)) return false;
+        const uint32_t d = static_cast<uint32_t>(__builtin_popcount(p.clip_keep & ((1u << src) - 1)));
         for (uint32_t r = 0; r < p.exports.size() && x < 0; ++r) {
             const vp::Export& e = p.exports[r];
             if (e.clip != 0xff && d >= e.clip && d < uint32_t(e.clip + e.clip_n)) x = int(r), k = d - e.clip + e.clip_comp;
@@ -1175,9 +1178,19 @@ void test_cases() {
           "  gl_ClipDistance[3] = dot(p, pl[3]); gl_ClipDistance[1] = dot(p, pl[1]);\n"
           "  if (p.y > 0.5) { gl_ClipDistance[0] = -1.0; return; }\n  gl_ClipDistance[0] = dot(p, pl[0]); }\n"});
     if (!tegra()) {
-        refuse("seven clip distances",
-               "#version 130\nin vec4 p;\nvoid main() { gl_Position = p; gl_ClipDistance[0] = p.x; gl_ClipDistance[6] = p.y; }\n",
-               "clip distances");
+        // distances beyond the six slots: dropped, or packed into the slots by clip_keep, at most six of them
+        std::string eight = "#version 130\nuniform vec4 pl[8];\nin vec4 p;\nvoid main() { gl_Position = p;\n";
+        for (int i = 0; i < 8; ++i) eight += "  gl_ClipDistance[" + std::to_string(i) + "] = dot(p, pl[" + std::to_string(i) + "]);\n";
+        eight += "}\n";
+        diff({"eight clip distances, six kept", eight});
+        g_clip_keep = 0xe5;
+        diff({"eight clip distances, 0, 2, 5-7 kept", eight});
+        g_clip_keep = 0xc0;
+        diff({"clip distances 6 and 7 kept", "#version 130\nin vec4 p;\nvoid main() { gl_Position = p; gl_ClipDistance[0] = p.x;\n"
+                                              "  gl_ClipDistance[6] = p.y; gl_ClipDistance[7] = p.z; }\n"});
+        g_clip_keep = 0x7f;
+        refuse("seven clip distances kept", eight, "clip distances");
+        g_clip_keep = 0x3f;
     }
     if (tgt == &vp::kNv40) {
         std::string vs = "#version 120\nuniform int n;\nattribute vec4 p;\nvarying vec4 g;\nvoid main() { vec4 a = p;\n";

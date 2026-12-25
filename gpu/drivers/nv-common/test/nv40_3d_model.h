@@ -691,12 +691,33 @@ private:
         return w;
     }
 
+    // User clip planes: the slots VP_CLIP_PLANES_ENABLE enables (mode 2 per nibble, the only one known, Mesa
+    // nv30_state_validate.c), NV4x with their VP_RESULT_EN bits; slot j's distance NV4x in .yzw of results 5 and 6, NV3x
+    // in .x of 17 + j (nouveau nv40_vertprog.h, nv30_vertprog.h)
+    bool user_planes(uint32_t& en) {
+        const uint32_t r = st_[n::kVpClipPlanesEnable / 4];
+        en = 0;
+        for (uint32_t j = 0; j < 8; ++j) {
+            const uint32_t m = r >> (4 * j) & 15;
+            if (m && (m != 2 || j >= 6)) return fail("VP_CLIP_PLANES_ENABLE " + std::to_string(r));
+            if (!m) continue;
+            if (cfg.curie && !(st_[n::kVpResultEn / 4] >> (6 + j) & 1)) return fail("clip plane " + std::to_string(j) + " without its VP_RESULT_EN bit");
+            en |= 1u << j;
+        }
+        return true;
+    }
+    float user_dist(const Vtx& v, uint32_t j) const { return cfg.curie ? v.out[j < 3 ? 5 : 6][j % 3 + 1] : v.out[17 + j][0]; }
+
     // Aliased points: a square of the point size around the centre, dropped when the centre is clipped (GL); the size
     // from the vertex program with RESULT_EN bit 5, else POINT_SIZE (UNVERIFIED)
     bool point(const Vtx& v, const Vtx* provoke = nullptr) {
         const float w = v.clip[3];
         for (int k = 0; k < 3; ++k)
             if (!(v.clip[k] >= -w && v.clip[k] <= w)) return true;
+        uint32_t en;
+        if (!user_planes(en)) return false;
+        for (uint32_t j = 0; j < 6; ++j)
+            if (en >> j & 1 && !(user_dist(v, j) >= 0)) return true;
         const bool vp_size = (st_[n::kVpResultEn / 4] & n::kResultEnPointSize) && (!cfg.psize_params || st_[n::kPointParametersEnable / 4]);
         const float size = vp_size ? v.out[6][0] : fl(st_[n::kPointSize / 4]);
         if (!(size > 0)) return true;
@@ -715,10 +736,13 @@ private:
     // 1/256 pixel back along the major axis: the first pixel column in, the last out (GL diamond exit, UNVERIFIED)
     bool segment(const Vtx& a0, const Vtx& b0, const Vtx& provoke) {
         float t0 = 0, t1 = 1;
-        for (int plane = 0; plane < 6; ++plane) {
+        uint32_t en;
+        if (!user_planes(en)) return false;
+        for (int plane = 0; plane < 12; ++plane) {
+            if (plane >= 6 && !(en >> (plane - 6) & 1)) continue;
             const int ax = plane / 2;
-            const float da = plane & 1 ? a0.clip[3] - a0.clip[ax] : a0.clip[3] + a0.clip[ax];
-            const float db = plane & 1 ? b0.clip[3] - b0.clip[ax] : b0.clip[3] + b0.clip[ax];
+            const float da = plane >= 6 ? user_dist(a0, plane - 6) : plane & 1 ? a0.clip[3] - a0.clip[ax] : a0.clip[3] + a0.clip[ax];
+            const float db = plane >= 6 ? user_dist(b0, plane - 6) : plane & 1 ? b0.clip[3] - b0.clip[ax] : b0.clip[3] + b0.clip[ax];
             if (da < 0 && db < 0) return true;
             if (da < 0) t0 = std::fmax(t0, da / (da - db));
             else if (db < 0) t1 = std::fmin(t1, da / (da - db));
@@ -768,9 +792,13 @@ private:
         }
         std::vector<Vtx> poly{a, b, c}, next;
         std::vector<bool> edge{(edges & 1) != 0, (edges & 2) != 0, (edges & 4) != 0}, next_edge; // a new edge on a plane is none
-        for (int plane = 0; plane < 6; ++plane) {
+        uint32_t user;
+        if (!user_planes(user)) return false;
+        for (int plane = 0; plane < 12; ++plane) {
+            if (plane >= 6 && !(user >> (plane - 6) & 1)) continue;
             next.clear(), next_edge.clear();
             auto dist = [&](const Vtx& v) {
+                if (plane >= 6) return user_dist(v, uint32_t(plane - 6));
                 const int ax = plane / 2;
                 if (ax < 2) return plane & 1 ? guard[plane] * v.clip[3] - v.clip[ax] : v.clip[ax] - guard[plane] * v.clip[3];
                 return plane & 1 ? v.clip[3] - v.clip[ax] : v.clip[3] + v.clip[ax];

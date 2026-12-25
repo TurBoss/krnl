@@ -1085,51 +1085,61 @@ bool exports(const ir::Module& m, const Target& t, Program& out, Vec<uint8_t>& e
     return true;
 }
 
-// Clip distances to the result layout: NV4x 0-2 to .yzw of kClipDist 0 and 3-5 to .yzw of kClipDist 1 (the fog and
-// point size registers), NV3x distance d to .x of kClipDist d. Writes go to temps, copied before each return and at the end.
-bool lower_clip(const ir::Module& in, const Target& t, ir::Module& out, const char** why) {
+// Clip distances to the result layout: those of keep (at most 6) packed into hardware slots 0-5 in their order, NV4x
+// slots 0-2 to .yzw of kClipDist 0 and 3-5 to .yzw of kClipDist 1 (the fog and point size registers), NV3x slot j to
+// .x of kClipDist j; the others dropped. Writes go to temps, copied before each return and at the end.
+bool lower_clip(const ir::Module& in, const Target& t, uint8_t keep, ir::Module& out, uint8_t& written, const char** why) {
     const bool nv30 = t.outputs == Outputs::kNv30;
-    uint32_t o[8];
-    for (uint32_t& x : o) x = kNone;
-    uint8_t d = 0; // distances written
+    if (__builtin_popcount(keep) > 6) return *why = "more than 6 clip distances", false;
+    uint32_t from[2] = {kNone, kNone}; // the module's clip distance outputs
+    written = 0;
     for (uint32_t k = 0; k < in.outputs.size(); ++k) {
         const ir::Io& io = in.outputs[k];
         if (io.sem != ir::Sem::kClipDist) continue;
-        if (io.index > 1 || (io.index == 1 && (io.mask & 0xc))) return *why = "more than 6 clip distances", false;
-        o[io.index] = k;
-        d |= static_cast<uint8_t>(io.mask << (4 * io.index));
+        if (io.index > 1) return *why = "more than 8 clip distances", false;
+        from[io.index] = k;
+        written |= static_cast<uint8_t>(io.mask << (4 * io.index));
     }
     if (!out.copy_header(in)) return *why = "out of memory", false;
-    const uint32_t src[2] = {o[0], o[1]}, tmp[2] = {out.temp(), out.temp()};
-    uint32_t dst[6]; // output of each distance
+    const uint32_t tmp[2] = {out.temp(), out.temp()};
+    uint8_t d = 0, slot[8]; // hardware slots written, the slot of each distance
+    for (uint32_t i = 0; i < 8; ++i) {
+        slot[i] = static_cast<uint8_t>(__builtin_popcount(keep & ((1u << i) - 1)));
+        if ((keep & written) >> i & 1) d |= static_cast<uint8_t>(1u << slot[i]);
+    }
+    uint32_t src[2] = {from[0], from[1]};
+    for (uint32_t k = 0; k < 2; ++k)
+        if (src[k] != kNone) out.outputs[src[k]].mask = 0; // left without writes unless taken below
+    uint32_t dst[6]; // output of each slot
     if (nv30) {
-        for (uint32_t k = 0; k < 2; ++k)
-            if (src[k] != kNone) out.outputs[src[k]].mask = 0; // left without writes
-        for (uint32_t k = 0; k < 6; ++k)
-            dst[k] = d >> k & 1 ? (k < 2 && src[k] != kNone ? src[k] : out.output(ir::Sem::kClipDist, static_cast<uint8_t>(k), 1)) : kNone;
-        for (uint32_t k = 0; k < 2; ++k)
-            if (dst[k] != kNone) out.outputs[dst[k]].index = static_cast<uint8_t>(k), out.outputs[dst[k]].mask = 1;
+        for (uint32_t j = 0; j < 6; ++j) {
+            dst[j] = kNone;
+            if (!(d >> j & 1)) continue;
+            if (j < 2 && src[j] != kNone) dst[j] = src[j], out.outputs[dst[j]].index = static_cast<uint8_t>(j), out.outputs[dst[j]].mask = 1;
+            else dst[j] = out.output(ir::Sem::kClipDist, static_cast<uint8_t>(j), 1);
+        }
     } else {
-        if ((d & 0x38) && o[1] == kNone) o[1] = out.output(ir::Sem::kClipDist, 1, 0);
-        if (o[0] != kNone) out.outputs[o[0]].mask = static_cast<uint8_t>((d & 7) << 1);
-        if (o[1] != kNone) out.outputs[o[1]].mask = static_cast<uint8_t>((d & 0x38) >> 2);
+        for (uint32_t r = 0; r < 2; ++r) {
+            const uint8_t m = static_cast<uint8_t>((d >> (3 * r) & 7) << 1);
+            if (m && src[r] == kNone) src[r] = out.output(ir::Sem::kClipDist, static_cast<uint8_t>(r), 0);
+            if (src[r] != kNone) out.outputs[src[r]].mask = m;
+        }
+        for (uint32_t j = 0; j < 6; ++j) dst[j] = src[j / 3];
     }
     auto copy = [&] {
-        if (nv30) {
-            for (uint32_t k = 0; k < 6; ++k)
-                if (dst[k] != kNone) out.emit(ir::Op::kMov, ir::odst(dst[k], 1), ir::rsrc(tmp[k / 4], ir::swz_rep(static_cast<uint8_t>(k % 4))));
-            return;
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (!((keep & written) >> i & 1)) continue;
+            const uint32_t j = slot[i];
+            const uint8_t comp = nv30 ? 1u : static_cast<uint8_t>(2u << (j % 3));
+            out.emit(ir::Op::kMov, ir::odst(dst[j], comp), ir::rsrc(tmp[i / 4], ir::swz_rep(static_cast<uint8_t>(i % 4))));
         }
-        if (d & 7) out.emit(ir::Op::kMov, ir::odst(o[0], static_cast<uint8_t>((d & 7) << 1)), ir::rsrc(tmp[0], ir::swz(0, 0, 1, 2)));
-        if (d & 8) out.emit(ir::Op::kMov, ir::odst(o[1], 2), ir::rsrc(tmp[0], ir::swz_rep(3)));
-        if (d & 0x30) out.emit(ir::Op::kMov, ir::odst(o[1], static_cast<uint8_t>((d & 0x30) >> 2)), ir::rsrc(tmp[1], ir::swz(0, 0, 0, 1)));
     };
     for (const ir::Inst& x : in.code) {
         if (x.op == ir::Op::kRet) copy();
         ir::Inst y = x;
-        if (y.dst.file == ir::File::kOutput && (y.dst.index == src[0] || y.dst.index == src[1])) {
+        if (y.dst.file == ir::File::kOutput && (y.dst.index == from[0] || y.dst.index == from[1])) {
             if (y.dst.rel != ir::kNoRel) return *why = "relatively addressed clip distances", false;
-            y.dst.file = ir::File::kTemp, y.dst.index = tmp[y.dst.index == src[0] ? 0 : 1];
+            y.dst.file = ir::File::kTemp, y.dst.index = tmp[y.dst.index == from[0] ? 0 : 1];
         }
         out.code.push(y);
     }
@@ -1139,7 +1149,7 @@ bool lower_clip(const ir::Module& in, const Target& t, ir::Module& out, const ch
 
 } // namespace
 
-bool compile(const ir::Module& vs, const Target& t, Program& out, const char** why) {
+bool compile(const ir::Module& vs, const Target& t, Program& out, const char** why, uint8_t clip_keep) {
     const char* dummy = nullptr;
     if (!why) why = &dummy;
     *why = nullptr;
@@ -1157,7 +1167,8 @@ bool compile(const ir::Module& vs, const Target& t, Program& out, const char** w
     for (const ir::Io& io : vs.outputs) clip = clip || io.sem == ir::Sem::kClipDist;
     ir::Module lowered;
     const bool lower = clip && t.outputs != Outputs::kList;
-    if (lower && !lower_clip(vs, t, lowered, why)) return false;
+    uint8_t clip_src = 0;
+    if (lower && !lower_clip(vs, t, clip_keep, lowered, clip_src, why)) return false;
     const ir::Module& m = lower ? lowered : vs;
     Vec<uint8_t> exp_of;
     if (!exports(m, t, out, exp_of, why)) return false;
@@ -1172,6 +1183,7 @@ bool compile(const ir::Module& vs, const Target& t, Program& out, const char** w
     for (uint32_t x = 0; x < out.exports.size(); ++x) out.exports[x].clamped = out.exports[x].mask && !sel.unsat[x];
     if (!out.consts.copy_from(sel.slots.list)) return *why = "out of memory", false;
     if (!lir::allocate(code, t.temps, why) || !lir::emit(code, t, out, why)) return false;
+    out.clip_src = clip_src, out.clip_keep = clip_keep;
     return true;
 }
 

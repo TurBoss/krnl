@@ -92,12 +92,15 @@ struct Program {
     gpu::Vec<Export> exports; // index = export register, entries 0 .. exports.size() - 1
     uint32_t exports_written = 0;
     uint32_t result_en = 0; // kNv40: result registers the program writes, as NV40_3D_VP_RESULT_EN
-    uint8_t clip_dists = 0; // clip distances written
+    uint8_t clip_dists = 0; // clip distances written, in hardware slots
+    uint8_t clip_src = 0;   // clip distances the module writes (kNv40, kNv30)
+    uint8_t clip_keep = 0;  // of them those in hardware slots, packed in order
     bool writes_psize = false;
     uint32_t insns() const { return static_cast<uint32_t>(words.size() / 4); }
 };
 
 // Fails with a reason in *why for what the hardware cannot run exactly; out is undefined then.
-bool compile(const gpu::shader::Module& vs, const Target& t, Program& out, const char** why);
+// clip_keep: the module's clip distances (at most 6) that take hardware slots 0-5 in their order, the others are dropped
+bool compile(const gpu::shader::Module& vs, const Target& t, Program& out, const char** why, uint8_t clip_keep = 0x3f);
 
 } // namespace fb::nv::vp

@@ -214,13 +214,22 @@ struct FpVariant {
     bool ok = false;
     const char* why = nullptr;
 };
+// A vertex program with other clip distances in the six hardware slots than the first six
+struct VpVariant {
+    uint8_t keep = 0;
+    uint32_t id = 0;
+    vp::Program vp;
+    bool ok = false;
+    const char* why = nullptr;
+};
 struct ShaderObj {
     S::Stage stage = S::Stage::kVertex;
     uint32_t id = 0;
     bool ok = false;
     const char* why = nullptr;
-    vp::Program vp;
+    vp::Program vp; // clip distances 0-5 in their slots
     gpu::Vec<FpVariant*> variants;
+    gpu::Vec<VpVariant*> vps;
 };
 inline ShaderObj* obj(P::Shader* s) { return reinterpret_cast<ShaderObj*>(s); }
 
@@ -316,6 +325,9 @@ struct DrawPlan {
     Targets t;
     uint32_t rt_w = 0, rt_h = 0;
     const ShaderObj* vs = nullptr;
+    const vp::Program* vp = nullptr; // the vertex program variant, and its id
+    uint32_t vp_id = 0;
+    uint32_t clip_planes = 0; // VP_CLIP_PLANES_ENABLE
     FpVariant* fv = nullptr;
     uint32_t prim = 0;
     uint32_t color_mask = 0, mrt_mask = 0;
@@ -578,6 +590,20 @@ template <typename D> FpVariant* fp_variant(const D* d, ShaderObj* o, const S::M
     return v->ok ? v : (why = v->why, nullptr);
 }
 
+// The vertex program with the clip distances of keep in the hardware slots, compiled on first use; its id from the
+// shader's and keep (ids stay below 2^24)
+template <typename D> VpVariant* vp_variant(const D* d, ShaderObj* o, const S::Module& ir, uint8_t keep, const char*& why) {
+    for (size_t i = 0; i < o->vps.size(); ++i)
+        if (o->vps[i]->keep == keep) return o->vps[i]->ok ? o->vps[i] : (why = o->vps[i]->why, nullptr);
+    VpVariant* v = usr::make<VpVariant>();
+    if (!v) return refuse(why, "draw: out of memory"), nullptr;
+    v->keep = keep, v->id = uint32_t{keep} << 24 | o->id;
+    v->ok = vp::compile(ir, curie(d) ? vp::kNv40 : vp::kNv30, v->vp, &v->why, keep);
+    if (!v->ok && !v->why) v->why = "vertex program";
+    if (!o->vps.push(v)) return usr::destroy(v), refuse(why, "draw: out of memory"), nullptr;
+    return v->ok ? v : (why = v->why, nullptr);
+}
+
 // The layout of the depth buffer z for targets of layout swizzled (colours bound), w x h: RT_FORMAT has one type and
 // size for colour and zeta, so z follows the colours, converted first; alone it keeps its layout
 template <typename D> bool zs_layout(const D* d, const P::Surface& z, bool colours, bool& swizzled, uint32_t w, uint32_t h,
@@ -634,7 +660,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     p.points = dr.prim == abi::PipePrim::kPoints || front_pts || back_pts;
     // NV3x has no VP_RESULT_EN: how it picks the program's point size is not known (Mesa NV30 sets none)
     if (!c40 && p.points && (rs.flags & abi::kPipeRsProgPointSize)) return refuse(why, "draw: program point size (NV30)");
-    if (rs.clip_mask) return refuse(why, "draw: clip distances");
+    if (rs.clip_mask >> 8) return refuse(why, "draw: clip distances");
     if (rs.poly_front > abi::PipePolyMode::kPoint || rs.poly_back > abi::PipePolyMode::kPoint) return refuse(why, "draw: polygon mode");
     if (rs.offset_clamp != 0.0f && (rs.flags & (abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint)))
         return refuse(why, "draw: polygon offset clamp");
@@ -691,7 +717,19 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     ShaderObj* fs = obj(st.fs);
     if (!vs->ok || vs->stage != S::Stage::kVertex || !fs->ok || fs->stage != S::Stage::kFragment) return refuse(why, "draw: shaders");
     if (vs->vp.int_attribs) return refuse(why, "draw: integer attributes");
-    p.vs = vs;
+    p.vs = vs, p.vp = &vs->vp, p.vp_id = vs->id;
+    // clip distances: six hardware slots (VP_CLIP_PLANES_ENABLE), the enabled ones packed in when beyond 0-5
+    const uint8_t cm = static_cast<uint8_t>(rs.clip_mask);
+    if (cm & ~vs->vp.clip_src) return refuse(why, "draw: clip distance the shader does not write");
+    if (__builtin_popcount(cm) > 6) return refuse(why, "draw: more than 6 clip distances");
+    uint8_t keep = vs->vp.clip_keep;
+    if (cm & ~keep) {
+        const VpVariant* v = vp_variant(d, obj(st.vs), *st.vs_ir, cm, why);
+        if (!v) return false;
+        p.vp = &v->vp, p.vp_id = v->id, keep = cm;
+    }
+    for (uint32_t i = 0; i < 8; ++i)
+        if (cm >> i & 1) p.clip_planes |= 2u << (4 * __builtin_popcount(keep & ((1u << i) - 1))); // Mesa nv30_state_validate.c
     fp::Key key;
     bool pcoord = false;
     for (size_t i = 0; i < st.fs_ir->inputs.size(); ++i) pcoord = pcoord || st.fs_ir->inputs[i].sem == S::Sem::kPointCoord;
@@ -917,12 +955,11 @@ template <typename D> uint32_t cbuf_word(D* d, const P::CBuf& cb, uint32_t word)
     return trait_gpu_big_endian(d) ? abi::be32_to_cpu(*p) : abi::le32_to_cpu(*p);
 }
 
-template <typename D> bool send_vp(D* d, const P::State& st, const ShaderObj* vs, uint32_t fp_texcoords) {
+template <typename D> bool send_vp(D* d, const P::State& st, const vp::Program& v, uint32_t id, uint32_t fp_texcoords) {
     PipeCtx& c = d->p3d;
-    const vp::Program& v = vs->vp;
-    if (c.vp_id != vs->id) {
+    if (c.vp_id != id) {
         load_vp(d, v.words.data(), v.insns(), 0);
-        c.vp_id = vs->id;
+        c.vp_id = id;
     }
     const uint32_t n = static_cast<uint32_t>(v.consts.size());
     if ((c.vp_consts.size() < 4ull * n && !c.vp_consts.resize(4ull * n)) || !c.floats.resize(4ull * n)) return false;
@@ -1042,7 +1079,7 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
     add(d, kDepthFunc, z && !ds.depth_test ? kGlNever + 7 : gl_compare(ds.depth_func));
     add(d, kDepthWriteEnable, z && ds.depth_write ? 1u : 0u);
     add(d, kDepthTestEnable, z && (ds.depth_test || ds.depth_write) ? 1u : 0u);
-    add(d, kVpClipPlanesEnable, 0);
+    add(d, kVpClipPlanesEnable, p.clip_planes);
     add(d, kPolygonModeFront, kGlFill - static_cast<uint32_t>(rs.poly_front)), add(d, kPolygonModeBack, kGlFill - static_cast<uint32_t>(rs.poly_back));
     add(d, kCullFace, rs.cull == abi::PipeCull::kFront ? kGlFront : rs.cull == abi::PipeCull::kBack ? kGlBack : kGlFrontAndBack);
     add(d, kFrontFace, rs.flags & abi::kPipeRsFrontCcw ? kGlCcw : kGlCw);
@@ -1473,7 +1510,7 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
     set_viewport(d, sc, tr, vp.znear, vp.zfar, 0, 0, p.rt_w, p.rt_h);
     send_scissor(d, st, p.rt_w, p.rt_h);
     send_raster(d, st, p);
-    if (!send_vp(d, st, p.vs, p.fv->prog.texcoords) || !send_fp(d, st, p.fv, p.rt_h, p.point_sprite)) return refuse(why, "draw: program memory");
+    if (!send_vp(d, st, *p.vp, p.vp_id, p.fv->prog.texcoords) || !send_fp(d, st, p.fv, p.rt_h, p.point_sprite)) return refuse(why, "draw: program memory");
     for (uint32_t i = 0; i < p.nunits; ++i) set_texture(d, p.units[i].unit, p.units[i].t);
     for (uint32_t u = 0; u < 16; ++u)
         if ((c.tex_on & ~p.units_mask) >> u & 1) disable_texture(d, u);
@@ -1798,6 +1835,7 @@ template <typename D> struct PipeHooks {
     }
     static void destroy_obj(ShaderObj* o) {
         for (size_t i = 0; i < o->variants.size(); ++i) usr::destroy(o->variants[i]);
+        for (size_t i = 0; i < o->vps.size(); ++i) usr::destroy(o->vps[i]);
         usr::destroy(o);
     }
     static P::Shader* shader_create(FbDev* b, const S::Module& ir) {
