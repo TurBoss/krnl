@@ -1018,6 +1018,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
         c.max_fs_insts = l.alu, c.max_temps = l.temps, c.max_vs_insts = 4096;
         c.max_point_size = c.max_line_width = fm::bits(64.0f);
         c.samples_bits = 32;
+        c.sample_counts = 1u | 2u | 4u; // NUM_AA_SUBSAMPLES 3 and 6 are no powers of two
         return;
     }
     c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
@@ -1052,8 +1053,8 @@ bool hw_set(FbDev* self, const char* key, size_t len, uint32_t value) {
 uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
     if (sampled_fmt(f)) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
-    if (cb_format(f)) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
-    return depth_fmt(f) ? c | abi::kFmtCapRender : c;
+    if (cb_format(f)) c |= abi::kFmtCapRender | abi::kFmtCapBlend | (pipe::fmt_info(f).bytes == 4u ? abi::kFmtCapMultisample : 0u);
+    return depth_fmt(f) ? c | abi::kFmtCapRender | abi::kFmtCapMultisample : c;
 }
 
 } // namespace

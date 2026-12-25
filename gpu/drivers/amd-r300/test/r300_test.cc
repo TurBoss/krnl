@@ -1086,6 +1086,13 @@ void test_queries(CardKind kind) {
 void test_msaa(CardKind kind) {
     open_card(kind);
     fb::r300::r300_init_programmable(&g_r300);
+    abi::PipeCaps caps{};
+    dev()->pipe_caps(dev(), caps);
+    check(caps.sample_counts == (1u | 2u | 4u), "%s: sample counts %x", kCard[kind].name, caps.sample_counts);
+    // 32-bit colour and depth only (r5xx 10.8.1)
+    for (const PipeFmt f : {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kZ24UnormS8Uint, PipeFmt::kZ16Unorm})
+        check(!(dev()->pipe_fmt_caps(dev(), f) & abi::kFmtCapMultisample) == (f == PipeFmt::kB5G6R5Unorm), "%s: multisampling of format %u",
+              kCard[kind].name, static_cast<uint32_t>(f));
     constexpr uint32_t kMsAt = 6u << 20, kMsZAt = 8u << 20, kVbAt = 10u << 20, kF = 16, kTris = 24;
     const std::unique_ptr<soft::Prog> pr = soft::build(kProgVs, "void main() { gl_FragColor = gl_Color; }");
     // workaround until early_depth is split into explicit and inferred early tests: the software pipe takes the linker's
