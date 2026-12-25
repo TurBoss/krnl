@@ -1798,7 +1798,8 @@ NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 INTEL_WIFI_SRCS := driver chips fw trans_pcie ipw2x00 legacy_dvm mvm_mld
 INTEL_WIFI_OBJS := $(INTEL_WIFI_SRCS:%=$(USER_DIR)/net_intel_wifi_%.o)
-NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(INTEL_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
+BRCM_SDIO_OBJS := $(patsubst %,$(USER_DIR)/net_brcmfmac_%.o,sdio sdio_chip sdio_bus fullmac)
+NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(INTEL_WIFI_OBJS) $(BRCM_SDIO_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
 NET_HDRS := user/common/random.h net/drivers/nic.h net/drivers/usb-net.h $(NET_WIFI_HDRS) $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
 	user/common/klog.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS) $(wildcard include/crypto/*.h)
@@ -1824,6 +1825,12 @@ $(USER_DIR)/net_ath9k.o: net/drivers/ath9k/regs.h net/drivers/ath9k/initvals.h
 $(USER_DIR)/net_orinoco.o: net/drivers/orinoco/hermes.h include/pcmcia/cis.h user/common/yenta.h
 
 $(INTEL_WIFI_OBJS): $(USER_DIR)/net_intel_wifi_%.o: net/drivers/intel-wifi/%.cc net/drivers/intel-wifi/common.h $(NET_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
+
+$(USER_DIR)/net_brcmfmac.o $(BRCM_SDIO_OBJS): $(wildcard net/drivers/brcmfmac/*.h) user/common/read_all.h user/common/hwio.h
+$(BRCM_SDIO_OBJS): $(USER_DIR)/net_brcmfmac_%.o: net/drivers/brcmfmac/%.cc user/common/sdio.h user/common/sdio_msc.h user/common/sdio_sdhci.h \
+		user/common/sdhci.h user/common/ingenic_msc.h $(NET_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 

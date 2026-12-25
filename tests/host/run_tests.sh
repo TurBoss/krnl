@@ -153,6 +153,8 @@ built init_gpu_plan tests/host/init-gpu-plan/build.sh && check init_gpu_plan obj
 # SMBus: the SB800/FCH PM registers a driver may use through the kernel
 built fch_pm tests/host/fch-pm/build.sh && check fch_pm objs/host/fch-pm/fch_pm_test
 built nand tests/host/nand-test/build.sh && check nand objs/host/nand-test/nand_test
+# SDIO Wi-Fi: BCM4330 on the Ingenic MSC and BCM43455 on SDHCI, card and firmware models
+built brcm_sdio tests/host/brcm-sdio-test/build.sh && check brcm_sdio objs/host/brcm-sdio-test/brcm_sdio_test
 # AGP: the GART chipset entries of the kernel against register models
 built agp_gart tests/host/agp-gart/build.sh && check agp_gart objs/host/agp-gart/agp_gart_test
 # Open Firmware: the device tree flattener against synthetic trees
