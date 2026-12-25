@@ -831,6 +831,7 @@ void case_textures() {
         {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k1D, 32, 1, 1, 1, false},
         {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k3D, 8, 8, 4, 1, false},
         {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::kCube, 8, 8, 6, 1, false},
+        {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::kCube, 16, 16, 6, 3, false}, // levels sampled without mipmaps too
         {PipeFmt::kR16G16B16A16Float, abi::PipeTexTarget::k2D, 8, 8, 1, 1, true},
         {PipeFmt::kR32G32B32A32Float, abi::PipeTexTarget::k2D, 8, 4, 1, 1, true},
         {PipeFmt::kR16G16Float, abi::PipeTexTarget::k2D, 16, 8, 1, 3, true},

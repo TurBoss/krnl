@@ -171,6 +171,13 @@ inline bool pot(uint32_t v) { return v && !(v & (v - 1)); }
 inline uint32_t tex_depth(const P::Texture& t) { return P::stored_target(t) == abi::PipeTexTarget::k3D ? t.depth : 1u; }
 inline uint32_t tex_layers(const P::Texture& t) { return P::stored_target(t) == abi::PipeTexTarget::kCube ? 6u : 1u; }
 inline uint32_t mip(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1u; }
+// Levels a layer of the layout spans: NV3x cube maps with mipmaps take a full chain apart (the mipmap bit), the levels
+// beyond the texture's own unused
+inline uint32_t chain_levels(const P::Texture& t, bool curie) {
+    if (curie || t.target != abi::PipeTexTarget::kCube || t.levels < 2) return t.levels;
+    const uint32_t m = t.width > t.height ? t.width : t.height;
+    return 32u - static_cast<uint32_t>(__builtin_clz(m ? m : 1u));
+}
 
 inline bool tex_layout(const P::Texture& t, bool curie, TexLayout& l) {
     TexFmt f;
@@ -209,8 +216,8 @@ inline bool tex_layout(const P::Texture& t, bool curie, TexLayout& l) {
             l.pitch = t.pitch;
         }
         uint64_t at = 0;
-        for (uint32_t lv = 0; lv < t.levels; ++lv) {
-            l.level_off[lv] = at;
+        for (uint32_t lv = 0; lv < chain_levels(t, curie); ++lv) {
+            if (lv < t.levels) l.level_off[lv] = at;
             at += uint64_t{p2 ? (mip(t.width, lv) + 3) / 4 * f.bpp : l.pitch} * ((mip(t.height, lv) + 3) / 4);
         }
         l.layer = tg == abi::PipeTexTarget::kCube ? (at + 127) & ~uint64_t{127} : at;
@@ -231,8 +238,8 @@ inline bool tex_layout(const P::Texture& t, bool curie, TexLayout& l) {
         l.pitch = t.pitch;
     }
     uint64_t at = 0;
-    for (uint32_t lv = 0; lv < t.levels; ++lv) {
-        l.level_off[lv] = at;
+    for (uint32_t lv = 0; lv < chain_levels(t, curie); ++lv) {
+        if (lv < t.levels) l.level_off[lv] = at;
         at += uint64_t{l.swizzled ? mip(t.width, lv) * f.bpp : l.pitch} * mip(t.height, lv) * mip(d, lv);
     }
     l.layer = tg == abi::PipeTexTarget::kCube ? (at + 127) & ~uint64_t{127} : at;
@@ -653,8 +660,12 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
     const uint32_t w = mip(t.width, base), h = mip(t.height, base), dd = mip(tex_depth(t), base);
     u.offset = static_cast<uint32_t>(t.mem.vram + l.level_off[base]);
     const bool c40 = curie(d);
+    // cube faces lie apart by all stored levels, which the unit derives from the count (NV3x the mipmap bit: a full
+    // chain, chain_levels); the min filter and LOD clamp keep sampling within the levels in use (nv30_texture.c
+    // last_level + 1)
+    const uint32_t fmt_levels = cube ? t.levels : levels;
     if (c40) {
-        u.format = kTexDma0 | (cube ? kTexCubic : 0u) | kTexNoBorder | dims | f.code << 8 | levels << 16 | (l.swizzled ? 0u : kTexLinear) |
+        u.format = kTexDma0 | (cube ? kTexCubic : 0u) | kTexNoBorder | dims | f.code << 8 | fmt_levels << 16 | (l.swizzled ? 0u : kTexLinear) |
                    (rect ? kTexRect : 0u) | kTexNv40Bit15;
     } else {
         // NV3x: the rectangle codes take unnormalized coordinates; log2 sizes and the mipmap bit in place of a count
@@ -665,7 +676,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
         if (rect != !l.swizzled) return refuse(why, "draw: unnormalized coordinates (NV30)");
         if (nv30_tex_code(code_fmt, rect) == ~0u) return refuse(why, "draw: texture format of the rectangle codes (NV30)");
         u.format = kTexDma0 | (cube ? kTexCubic : 0u) | kTexNoBorder | dims | nv30_tex_code(code_fmt, rect) << 8 | 0x10000u |
-                   (levels > 1 ? 0x80000u : 0u) | ilog2(w) << 20 | ilog2(h) << 24 | ilog2(dd) << 28;
+                   (fmt_levels > 1 ? 0x80000u : 0u) | ilog2(w) << 20 | ilog2(h) << 24 | ilog2(dd) << 28;
     }
     u.wrap = wrap[0] | wrap[1] << 8 | wrap[2] << 16 | (f.srgb ? kTexWrapSrgb : 0u);
     // TEX_WRAP RCOMP (nv30_texture.c compare_mode); never / always as remap constants: RCOMP 0 is no comparison on
