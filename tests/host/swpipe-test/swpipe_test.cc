@@ -2878,6 +2878,66 @@ static void bench() {
         printf("bench small tris (8 px, indexed, Z16):   %7.2f Mtris/s, %6.1f Mpix/s\n", n * 2.0 * G * G / s / 1e6, n * 1024.0 * 1024 / s / 1e6);
         ppm("bench_grid", sc.st.color[0]);
     }
+    // Lightmapped and fogged world as in Quake: transformed grid, base texture times lightmap, linear fog by multiply-add
+    {
+        Scene sc(1024, 1024, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kZ16Unorm);
+        sc.st.ds.depth_test = sc.st.ds.depth_write = true;
+        auto base = mktex(PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k2D, 64, 64, 1, 7, [](uint32_t l, uint32_t, uint32_t x, uint32_t y, uint8_t* p) {
+            p[0] = uint8_t(x * 4 + l), p[1] = uint8_t(y * 4), p[2] = uint8_t((x ^ y) * 4), p[3] = 255;
+        });
+        auto light = mktex(PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k2D, 16, 16, 1, 1, [](uint32_t, uint32_t, uint32_t x, uint32_t y, uint8_t* p) {
+            p[0] = p[1] = p[2] = uint8_t(64 + x * 8 + y * 4), p[3] = 255;
+        });
+        sc.st.tex[1][0].tex = base, sc.st.tex[1][1].tex = light;
+        sc.st.tex[1][0].samp.min = sc.st.tex[1][0].samp.mag = sc.st.tex[1][1].samp.min = sc.st.tex[1][1].samp.mag = abi::PipeFilter::kLinear;
+        sc.st.tex[1][0].samp.mip = abi::PipeMipFilter::kNearest;
+        auto vs = vs_custom([](Module& m) {
+            const uint32_t p = m.input(Sem::kGeneric, 0), t = m.input(Sem::kGeneric, 1);
+            const uint32_t op = m.output(Sem::kPosition), ot = m.output(Sem::kGeneric, 0), of = m.output(Sem::kGeneric, 1);
+            m.cbuf(0, 4);
+            for (uint32_t r = 0; r < 4; ++r) m.emit(Op::kDp4, odst(op, uint8_t(1u << r)), csrc(0, r), isrc(p));
+            m.emit(Op::kMov, odst(ot), isrc(t));
+            m.emit(Op::kMad, odst(of), isrc(p, swz_rep(2)), msrc(m.imm_f(-0.8f, -0.8f, -0.8f, -0.8f)), msrc(m.imm_f(1, 1, 1, 1)));
+        });
+        auto fs = fs_custom([](Module& m) {
+            m.sampler(0, TexTarget::k2D), m.sampler(1, TexTarget::k2D);
+            const uint32_t tc = m.input(Sem::kGeneric, 0), f = m.input(Sem::kGeneric, 1), o = m.output(Sem::kColor, 0);
+            const uint32_t a = m.temp(), b = m.temp(), fog = m.imm_f(0.3f, 0.25f, 0.2f, 1);
+            m.emit(Op::kTex, rdst(a), isrc(tc)).unit = 0;
+            Inst& lt = m.emit(Op::kTex, rdst(b), isrc(tc, swz(2, 3, 2, 3)));
+            lt.unit = 1;
+            m.emit(Op::kMul, rdst(a), rsrc(a), rsrc(b));
+            m.emit(Op::kMad, rdst(a), rsrc(a), msrc(m.imm_f(2, 2, 2, 1)), neg(msrc(fog)));
+            m.emit(Op::kMad, odst(o), rsrc(a), isrc(f), msrc(fog));
+        });
+        sc.shaders(vs, fs);
+        const float mvp[16] = {0.9f, 0.1f, 0, 0, -0.1f, 0.9f, 0, 0, 0, 0, 0.5f, 0.25f, 0, 0, 0, 1};
+        sc.st.cb[0][0].cpu = reinterpret_cast<const uint8_t*>(mvp), sc.st.cb[0][0].bytes = 64;
+        const int G = 128; // 2 * 128^2 triangles of 32 pixels
+        std::vector<float> grid;
+        for (int j = 0; j <= G; ++j)
+            for (int i = 0; i <= G; ++i)
+                grid.insert(grid.end(), {i * 2.2f / G - 1.1f, j * 2.2f / G - 1.1f, float((i * 7 + j * 3) % 16) / 16, 1, i / 8.0f, j / 8.0f, i / 64.0f, j / 64.0f});
+        sc.verts(grid, 2);
+        std::vector<uint32_t> ind;
+        for (int j = 0; j < G; ++j)
+            for (int i = 0; i < G; ++i) {
+                const uint32_t a = j * (G + 1) + i;
+                ind.insert(ind.end(), {a, a + 1, a + G + 1, a + 1, a + G + 2, a + G + 1});
+            }
+        sc.st.ib.mem = buf(ind.data(), ind.size() * 4), sc.st.ib.index_bytes = 4;
+        pipe::Draw d;
+        d.prim = abi::PipePrim::kTriangles, d.indexed = true, d.count = uint32_t(ind.size());
+        const int n = 10;
+        const double t0 = now();
+        for (int i = 0; i < n; ++i) {
+            sc.clear(0, 0, 0, 0, 1.0f, 0, 3);
+            sw::sw_pipe_draw(vram.data(), vram.size(), sc.st, d);
+        }
+        const double s = now() - t0;
+        printf("bench lightmap+fog (32 px, 2 tex, Z16):  %7.2f Mtris/s, %6.1f Mpix/s\n", n * 2.0 * G * G / s / 1e6, n * 1024.0 * 1024 / s / 1e6);
+        ppm("bench_lightmap", sc.st.color[0]);
+    }
 }
 
 // Blit: exact copy, nearest 2x upscale, linear downscale with conversion, CPU-address mode (null base)
@@ -2966,6 +3026,11 @@ static void test_stream_out() {
 
 int main(int argc, char** argv) {
     const bool perf = !(argc > 1 && !strcmp(argv[1], "noperf"));
+    if (argc > 1 && !strcmp(argv[1], "bench")) { // the benchmarks alone
+        bench();
+        shaders.clear();
+        return 0;
+    }
     test_tri_interp();
     test_fill_rule();
     test_perspective();
