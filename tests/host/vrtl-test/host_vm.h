@@ -4,6 +4,6 @@
 
 #pragma once
 
-#include "vrtl/machine.h"
+#include "vrtl/x86/machine.h"
 
 extern abi::x86::VmRegs g_regs; // of its CPU

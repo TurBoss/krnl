@@ -5,9 +5,9 @@
 #include "devices.h"
 #include "machine.h"
 #include "options.h"
-#include "../dos.h"
-#include "../term_screen.h"
-#include "../vga_screen.h"
+#include "../x86/dos.h"
+#include "../x86/term_screen.h"
+#include "../x86/vga_screen.h"
 
 #include "libc/signal.h"
 #include "libc/stdio.h"

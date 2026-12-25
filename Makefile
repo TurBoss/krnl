@@ -2567,20 +2567,18 @@ $(USER_DIR)/ext2_wg.elf $(USER_DIR)/ext2_luks.elf: $(wildcard include/crypto/*.h
 $(USER_DIR)/ext2_wg.elf $(USER_DIR)/ext2_luks.elf: private USER_CXXFLAGS += -Iinclude/libc
 $(USER_DIR)/ext2_luks.elf: user/common/luks.h user/common/json.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 
-# Other architectures have their machine in a directory of their own and share what is no PC.
+# Each architecture has its machine in a directory of its own; top-level files are shared.
 # On AArch64 we also include the x86 PC/DOS/interpreter/RIR JIT stack so DOS programs run via RIR.
 VRTL_MACHINE := $(if $(filter riscv64,$(ARCH)),riscv)$(if $(filter aarch64,$(ARCH)),arm64)
 ifeq ($(VRTL_MACHINE),arm64)
-VRTL_SRCS := $(filter-out user/vrtl/main.cc user/vrtl/load.cc user/vrtl/container.cc,$(wildcard user/vrtl/*.cc)) $(wildcard user/vrtl/arm64/*.cc)
+VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(filter-out user/vrtl/x86/main.cc user/vrtl/x86/load.cc user/vrtl/x86/container.cc,$(wildcard user/vrtl/x86/*.cc)) $(wildcard user/vrtl/arm64/*.cc)
 else ifneq ($(VRTL_MACHINE),)
-VRTL_SHARED := board bridge clock console devices image nat nat_tcp nat_udp options pci publish session share sound_in sound_out sync uart \
-	virtio virtio_9p virtio_balloon virtio_blk virtio_fs virtio_net virtio_rng virtio_snd virtio_vsock virtio_workers vm vsock
-VRTL_SRCS := $(addprefix user/vrtl/,$(addsuffix .cc,$(VRTL_SHARED))) $(wildcard user/vrtl/$(VRTL_MACHINE)/*.cc)
+VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(wildcard user/vrtl/$(VRTL_MACHINE)/*.cc)
 else
-VRTL_SRCS := $(wildcard user/vrtl/*.cc)
+VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(wildcard user/vrtl/x86/*.cc)
 endif
 VRTL_OBJS := $(patsubst user/vrtl/%.cc,$(USER_DIR)/vrtl/%.o,$(VRTL_SRCS))
-$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h user/vrtl/riscv/*.h user/vrtl/arm64/*.h) assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/pcm_convert.h user/common/pcm_position.h user/common/pcm_stream.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
+$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h user/vrtl/x86/*.h user/vrtl/riscv/*.h user/vrtl/arm64/*.h) assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/pcm_convert.h user/common/pcm_position.h user/common/pcm_stream.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) $(GPU_JIT_FLAGS) -Iuser/vrtl -c $< -o $@
 

@@ -7,7 +7,7 @@
 //   vrtl_dos_bench [--no-jit] [--jit-stats] [-m M] PROGRAM [ARGS...]   run any DOS .COM/.EXE on Linux
 
 #include "host_vm.h"
-#include "vrtl/dos.h"
+#include "vrtl/x86/dos.h"
 
 #include <dlfcn.h>
 #include <signal.h>

@@ -21,18 +21,21 @@ fi
 # The C library's headers are the host's here.
 INC=objs/host/vrtl-include
 mkdir -p $INC/libc/sys
-for h in $(sed -n 's,^#include "libc/\(.*\)"$,\1,p' user/vrtl/*.cc user/vrtl/*.h | sort -u); do echo "#include <$h>" > $INC/libc/$h; done
-for f in interp interp_memory interp_x87 jit jit_calls jit_flags jit_insns jit_lower jit_memory x86_decode load machine machine_run acpi cpu cpuid lapic ioapic kvm_clock sync clock tsc console pci pic pit ps2 rtc uart \
-         dma sb16 opl midi sound_out sound_in mouse image \
+for h in $(sed -n 's,^#include "libc/\(.*\)"$,\1,p' user/vrtl/*.cc user/vrtl/*.h user/vrtl/x86/*.cc user/vrtl/x86/*.h | sort -u); do echo "#include <$h>" > $INC/libc/$h; done
+for f in sync clock console pci uart sound_out sound_in image; do
+    SRC="$SRC user/vrtl/$f.cc"
+done
+for f in interp interp_memory interp_x87 jit jit_calls jit_flags jit_insns jit_lower jit_memory x86_decode load machine machine_run acpi cpu cpuid lapic ioapic kvm_clock tsc pic pit ps2 rtc \
+         dma sb16 opl midi mouse \
          vbe vga vga_modes vga_planes vga_render vga_text bios bios_disk bios_fonts bios_graphics bios_keyboard bios_vbe bios_video \
          dos dos_console dos_country dos_dir dos_fcb dos_files dos_long dos_memory dos_process dpmi dpmi_calls dpmi_descriptors dpmi_int31 dpmi_memory ems high_memory xms; do
-    SRC="$SRC user/vrtl/$f.cc"
+    SRC="$SRC user/vrtl/x86/$f.cc"
 done
 PIDS=
 for t in jit_test video_test dos_bench; do
     OUT=objs/host/bin/vrtl_${t}$BITS
     rm -f $OUT
-    $CXX $FLAGS -std=c++20 -O2 -g -Wall -Wextra -I$INC -Iinclude -Iuser -isystem rivr -isystem rivr/comp tests/host/vrtl-test/${t}.cc \
+    $CXX $FLAGS -std=c++20 -O2 -g -Wall -Wextra -I$INC -Iinclude -Iuser -Iuser/vrtl -isystem rivr -isystem rivr/comp tests/host/vrtl-test/${t}.cc \
         tests/host/vrtl-test/host_vm.cc tests/host/shader-test/host_usr.cc $SRC -Wl,--gc-sections -ffunction-sections -rdynamic -no-pie $LIB -lpthread -lm -ldl -o $OUT &
     PIDS="$PIDS $!"
 done

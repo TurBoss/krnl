@@ -6,8 +6,8 @@
 
 #include "host_vm.h"
 #include "hw/vbe.h"
-#include "vrtl/bios_data.h"
-#include "vrtl/dos.h"
+#include "vrtl/x86/bios_data.h"
+#include "vrtl/x86/dos.h"
 
 #include <random>
 #include <stdarg.h>
