@@ -27,6 +27,7 @@ struct RirBuilder {
     Value word(intptr_t v) { return add(f->newConst(v, IT_W, bb)); }
     Value c(uint32_t v) { return word(wide ? static_cast<intptr_t>(uint64_t{v}) : static_cast<intptr_t>(static_cast<int32_t>(v))); }
     Value c64(uint64_t v) { return word(static_cast<intptr_t>(v)); }
+    Value f32(int32_t bits) { return add(f->newConst(bits, IT_F32, bb)); }
     Value f64(int64_t bits) { return add(f->newConst(bits, IT_F64, bb)); }
     Value op(::Op o, Value a, int64_t imm = 0) {
         const Value i = f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a);
@@ -40,6 +41,12 @@ struct RirBuilder {
     Value itof(Value a, u8 ty = IT_F64) {
         const Value i = f->newInst(::Op::IToF, ty, bb, IRFunc::zeroLoc, a);
         i->sign = true;
+        return add(i);
+    }
+    Value ftoi(Value a, uint32_t bytes) {
+        const Value i = f->newInst(::Op::FToI, IT_W, bb, IRFunc::zeroLoc, a);
+        i->sign = true;
+        i->size = static_cast<u8>(bytes);
         return add(i);
     }
     Value fconv(u8 ty, Value a) { return add(f->newInst(::Op::FConv, ty, bb, IRFunc::zeroLoc, a)); }

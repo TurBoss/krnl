@@ -645,6 +645,167 @@ Program long_mode_directed() {
     return p;
 }
 
+// Directed 64-bit SSE2 test exercising all JITted packed/scalar ops and corner cases
+// (SWAR PCMPEQB/W/D, PMOVMSKB, PSHUFD, PADD/PSUB B/W/D/Q, PMINUB/PMAXUB,
+// AND/ANDN/OR/XOR PS/PD, MOVQ F3 7E / 66 D6, MIN/MAX SD/SS, CVTTSD2SI/CVTTSS2SI,
+// and a glibc-style strlen loop), storing all results to RAM for bit-exact checking.
+Program sse2_directed() {
+    Program p = Generator(77).make(4);
+    p.code.clear();
+    auto put64 = [&](size_t off, uint64_t v) { memcpy(p.data.data() + off, &v, 8); };
+    auto put32 = [&](size_t off, uint32_t v) { memcpy(p.data.data() + off, &v, 4); };
+    // Input vectors at kData + 0x00..0x9F (all corner byte/word/dword/qword patterns)
+    // v0 @ 0x00: 00 01 7F 80 FF 00 7F 80 | 00 01 7F 80 FF 55 AA FE
+    put64(0x00, 0x807F00FF807F0100ull);
+    put64(0x08, 0xFEAA55FF807F0100ull);
+    // v1 @ 0x10: 00 00 80 7F FF 01 80 7F | 01 00 7F 80 00 55 AA FF
+    put64(0x10, 0x7F8001FF7F800000ull);
+    put64(0x18, 0xFFAA5500807F0001ull);
+    // v2 @ 0x20: word/dword boundary cases
+    put64(0x20, 0xFFFF80007FFF0000ull);
+    put64(0x28, 0x800000007FFFFFFFull);
+    // v3 @ 0x30: partner for v2
+    put64(0x30, 0x000180000001FFFFull);
+    put64(0x38, 0x8000000000000001ull);
+    // Scalar doubles @ 0x40..0x7F: -42.75, 137.9, -0.0, +0.0, NaN, +2^31, -2^31, +2^63
+    put64(0x40, 0xC045600000000000ull); // -42.75
+    put64(0x48, 0x40613CCCCCCCCCCDull); // 137.9
+    put64(0x50, 0x8000000000000000ull); // -0.0
+    put64(0x58, 0x0000000000000000ull); // +0.0
+    put64(0x60, 0x7FF8000000000000ull); // qNaN
+    put64(0x68, 0x41E0000000000000ull); // +2^31 (overflow for i32, valid for i64)
+    put64(0x70, 0xC1E0000000000000ull); // -2^31 (exact INT32_MIN)
+    put64(0x78, 0x43E0000000000000ull); // +2^63 (overflow for i64)
+    // Scalar floats @ 0x80..0x97: -19.75f, 250.25f, qNaNf, +2^31f, -2^31f, -Inf
+    put32(0x80, 0xC19E0000u); // -19.75f
+    put32(0x84, 0x437A4000u); // 250.25f
+    put32(0x88, 0x7FC00000u); // qNaNf
+    put32(0x8C, 0x4F000000u); // +2^31f
+    put32(0x90, 0xCF000000u); // -2^31f
+    put32(0x94, 0xFF800000u); // -Inf
+    // Null-terminated 37-byte string at kData + 0xA0 for glibc-style strlen
+    for (uint32_t i = 0; i < 37; ++i) p.data[0xA0 + i] = static_cast<uint8_t>('A' + (i % 26));
+    p.data[0xA0 + 37] = 0;
+
+    auto emit = [&](std::initializer_list<uint32_t> bs) {
+        for (const uint32_t b : bs) p.code.push_back(static_cast<uint8_t>(b));
+    };
+    auto imm32 = [&](uint32_t v) {
+        for (uint32_t i = 0; i < 4; ++i) p.code.push_back(static_cast<uint8_t>(v >> i * 8u));
+    };
+    auto imm64 = [&](uint64_t v) {
+        for (uint32_t i = 0; i < 8; ++i) p.code.push_back(static_cast<uint8_t>(v >> i * 8u));
+    };
+    // Helper: movdqu [rdi + disp], xmm0 (F3 0F 7F 87 disp32)
+    uint32_t out_off = 0x200;
+    auto save_xmm0 = [&] {
+        emit({0xF3, 0x0F, 0x7F, 0x87}); imm32(out_off);
+        out_off += 16;
+    };
+    auto save_rax = [&] {
+        emit({0x48, 0x89, 0x87}); imm32(out_off);
+        out_off += 8;
+    };
+
+    // rdi = high canonical kData, ecx = 16 loop iterations so JIT runs in Tier 2
+    emit({0x48, 0xBF}); imm64(kHighBase + kData);
+    emit({0xB9}); imm32(16);
+    const size_t loop_start = p.code.size();
+
+    // Load xmm1=[rdi+0x00], xmm2=[rdi+0x10], xmm3=[rdi+0x20], xmm4=[rdi+0x30]
+    emit({0xF3, 0x0F, 0x6F, 0x0F});             // movdqu xmm1, [rdi]
+    emit({0xF3, 0x0F, 0x6F, 0x57, 0x10});       // movdqu xmm2, [rdi+0x10]
+    emit({0xF3, 0x0F, 0x6F, 0x5F, 0x20});       // movdqu xmm3, [rdi+0x20]
+    emit({0xF3, 0x0F, 0x6F, 0x67, 0x30});       // movdqu xmm4, [rdi+0x30]
+
+    // PCMPEQB/W/D (general + self)
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x66, 0x0F, 0x74, 0xC2}); save_xmm0(); // pcmpeqb xmm0, xmm2
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0x75, 0xC4}); save_xmm0(); // pcmpeqw xmm0, xmm4
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0x76, 0xC4}); save_xmm0(); // pcmpeqd xmm0, xmm4
+    emit({0x66, 0x0F, 0x74, 0xC0}); save_xmm0();                         // pcmpeqb xmm0, xmm0
+
+    // PMOVMSKB into eax and r11d
+    emit({0x66, 0x0F, 0xD7, 0xC1}); save_rax();             // pmovmskb eax, xmm1
+    emit({0x66, 0x44, 0x0F, 0xD7, 0xDA});                   // pmovmskb r11d, xmm2
+    emit({0x4C, 0x89, 0x9F}); imm32(out_off); out_off += 8; // mov [rdi+out], r11
+
+    // PSHUFD (reverse 0x1B, broadcast 0x55, in-place xmm0)
+    emit({0x66, 0x0F, 0x70, 0xC1, 0x1B}); save_xmm0();
+    emit({0x66, 0x0F, 0x70, 0xC0, 0x55}); save_xmm0();
+
+    // PADD/PSUB B/W/D/Q
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x66, 0x0F, 0xFC, 0xC2}); save_xmm0(); // paddb
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x66, 0x0F, 0xF8, 0xC2}); save_xmm0(); // psubb
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0xFD, 0xC4}); save_xmm0(); // paddw
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0xF9, 0xC4}); save_xmm0(); // psubw
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0xFE, 0xC4}); save_xmm0(); // paddd
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0xFA, 0xC4}); save_xmm0(); // psubd
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0xD4, 0xC4}); save_xmm0(); // paddq
+    emit({0x66, 0x0F, 0x6F, 0xC3, 0x66, 0x0F, 0xFB, 0xC4}); save_xmm0(); // psubq
+
+    // PMINUB / PMAXUB
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x66, 0x0F, 0xDA, 0xC2}); save_xmm0(); // pminub
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x66, 0x0F, 0xDE, 0xC2}); save_xmm0(); // pmaxub
+
+    // ANDPS / ANDNPS / ORPS / XORPS / ANDPD / XORPD (general r != rm and mem)
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x0F, 0x54, 0xC2}); save_xmm0();       // andps xmm0, xmm2
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x0F, 0x55, 0xC2}); save_xmm0();       // andnps xmm0, xmm2
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x0F, 0x56, 0xC2}); save_xmm0();       // orps xmm0, xmm2
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x0F, 0x57, 0x47, 0x10}); save_xmm0(); // xorps xmm0, [rdi+0x10]
+    emit({0x66, 0x0F, 0x6F, 0xC1, 0x66, 0x0F, 0x57, 0xC2}); save_xmm0(); // xorpd xmm0, xmm2
+
+    // MOVQ F3 0F 7E (load reg & mem -> clears high 64) and 66 0F D6 (store reg & mem)
+    emit({0x66, 0x0F, 0x76, 0xC0, 0xF3, 0x0F, 0x7E, 0xC1}); save_xmm0();       // movq xmm0, xmm1
+    emit({0x66, 0x0F, 0x76, 0xC0, 0xF3, 0x0F, 0x7E, 0x47, 0x18}); save_xmm0(); // movq xmm0, [rdi+0x18]
+    emit({0x66, 0x0F, 0x76, 0xC0, 0x66, 0x0F, 0xD6, 0xC8}); save_xmm0();       // movq xmm0, xmm1 (66 D6)
+    emit({0x66, 0x0F, 0xD6, 0x8F}); imm32(out_off); out_off += 8;              // movq [rdi+out], xmm1
+
+    // Scalar MINSD / MAXSD / MINSS / MAXSS (normal, -0/+0, NaN in arg1 & arg2)
+    emit({0xF2, 0x0F, 0x10, 0x47, 0x40, 0xF2, 0x0F, 0x5D, 0x47, 0x48}); save_xmm0(); // minsd(-42.75, 137.9)
+    emit({0xF2, 0x0F, 0x10, 0x47, 0x40, 0xF2, 0x0F, 0x5F, 0x47, 0x48}); save_xmm0(); // maxsd(-42.75, 137.9)
+    emit({0xF2, 0x0F, 0x10, 0x47, 0x50, 0xF2, 0x0F, 0x5D, 0x47, 0x58}); save_xmm0(); // minsd(-0.0, +0.0)
+    emit({0xF2, 0x0F, 0x10, 0x47, 0x60, 0xF2, 0x0F, 0x5D, 0x47, 0x48}); save_xmm0(); // minsd(NaN, 137.9)
+    emit({0xF2, 0x0F, 0x10, 0x47, 0x48, 0xF2, 0x0F, 0x5F, 0x47, 0x60}); save_xmm0(); // maxsd(137.9, NaN)
+    emit({0xF3, 0x0F, 0x10, 0x87}); imm32(0x80);
+    emit({0xF3, 0x0F, 0x5D, 0x87}); imm32(0x84); save_xmm0(); // minss(-19.75f, 250.25f)
+    emit({0xF3, 0x0F, 0x10, 0x87}); imm32(0x80);
+    emit({0xF3, 0x0F, 0x5F, 0x87}); imm32(0x88); save_xmm0(); // maxss(-19.75f, NaNf)
+
+    // CVTTSD2SI & CVTTSS2SI (32-bit & 64-bit, normal + boundary + NaN + overflow)
+    emit({0xF2, 0x0F, 0x2C, 0x47, 0x40}); save_rax();             // cvttsd2si eax, -42.75
+    emit({0xF2, 0x48, 0x0F, 0x2C, 0x47, 0x48}); save_rax();       // cvttsd2si rax, 137.9
+    emit({0xF2, 0x0F, 0x2C, 0x47, 0x60}); save_rax();             // cvttsd2si eax, NaN -> 0x80000000
+    emit({0xF2, 0x0F, 0x2C, 0x47, 0x68}); save_rax();             // cvttsd2si eax, +2^31 -> 0x80000000
+    emit({0xF2, 0x48, 0x0F, 0x2C, 0x47, 0x68}); save_rax();       // cvttsd2si rax, +2^31 -> 0x80000000
+    emit({0xF2, 0x0F, 0x2C, 0x47, 0x70}); save_rax();             // cvttsd2si eax, -2^31 -> 0x80000000
+    emit({0xF2, 0x48, 0x0F, 0x2C, 0x47, 0x78}); save_rax();       // cvttsd2si rax, +2^63 -> INT64_MIN
+    emit({0xF3, 0x0F, 0x2C, 0x87}); imm32(0x80); save_rax();      // cvttss2si eax, -19.75f
+    emit({0xF3, 0x48, 0x0F, 0x2C, 0x87}); imm32(0x8C); save_rax();// cvttss2si rax, +2^31f
+    emit({0xF3, 0x0F, 0x2C, 0x87}); imm32(0x94); save_rax();      // cvttss2si eax, -Inf
+
+    // Mini glibc-style strlen on kData + 0xA0 -> result in r12
+    emit({0x48, 0x8D, 0xB7}); imm32(0xA0);  // lea rsi, [rdi+0xA0]
+    emit({0x4C, 0x8D, 0x66, 0x00});         // lea r12, [rsi] (base)
+    emit({0x66, 0x0F, 0xEF, 0xED});         // pxor xmm5, xmm5
+    const size_t sl_loop = p.code.size();
+    emit({0xF3, 0x0F, 0x6F, 0x06});         // movdqu xmm0, [rsi]
+    emit({0x66, 0x0F, 0x74, 0xC5});         // pcmpeqb xmm0, xmm5
+    emit({0x66, 0x0F, 0xD7, 0xC0});         // pmovmskb eax, xmm0
+    emit({0x85, 0xC0, 0x75, 0x06});         // test eax, eax; jnz +6
+    emit({0x48, 0x83, 0xC6, 0x10});         // add rsi, 16
+    emit({0xEB, static_cast<uint8_t>(sl_loop - (p.code.size() + 2u))}); // jmp sl_loop
+    emit({0x0F, 0xBC, 0xC0});               // bsf eax, eax
+    emit({0x48, 0x01, 0xC6});               // add rsi, rax
+    emit({0x4C, 0x29, 0xE6});               // sub rsi, r12
+    emit({0x48, 0x89, 0xB7}); imm32(out_off); out_off += 8; // mov [rdi+out], rsi
+
+    // dec ecx; jnz loop_start; hlt
+    emit({0xFF, 0xC9, 0x0F, 0x85});
+    imm32(0u - static_cast<uint32_t>(p.code.size() + 4u - loop_start));
+    emit({0xF4});
+    return p;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -668,6 +829,18 @@ int main(int argc, char** argv) {
         translated += c.jit.translated, refused += c.jit.failed, entered += c.jit.entered;
         if (!c.ended || !same(p, a, c) || (sizeof(uintptr_t) == 8 && (!c.jit.translated || !c.jit.entered)))
             printf("long mode directed (tier-1): FAILED (ended=%d translated=%u entered=%llu)\n", c.ended, c.jit.translated, static_cast<unsigned long long>(c.jit.entered)), ++failed;
+    }
+    {
+        const Program p = sse2_directed();
+        const Result a = bench.run(p, 0), b = bench.run(p, 4);
+        translated += b.jit.translated, refused += b.jit.failed, entered += b.jit.entered;
+        if (!a.ended || !b.ended || !same(p, a, b) || (sizeof(uintptr_t) == 8 && (!b.jit.translated || !b.jit.entered)))
+            printf("sse2 directed (tier-2): FAILED (ended=%d/%d translated=%u entered=%llu)\n", a.ended, b.ended, b.jit.translated, static_cast<unsigned long long>(b.jit.entered)), ++failed;
+        SoftBench soft;
+        const Result c = soft.run(p, 4);
+        translated += c.jit.translated, refused += c.jit.failed, entered += c.jit.entered;
+        if (!c.ended || !same(p, a, c) || (sizeof(uintptr_t) == 8 && (!c.jit.translated || !c.jit.entered)))
+            printf("sse2 directed (tier-1): FAILED (ended=%d translated=%u entered=%llu)\n", c.ended, c.jit.translated, static_cast<unsigned long long>(c.jit.entered)), ++failed;
     }
     const uint32_t kinds = sizeof(uintptr_t) == 8 ? 5u : 3u;
     constexpr const char* kKindNames[] = {"flat", "segments", "16 bits", "64 bits", "64 bits paged"};

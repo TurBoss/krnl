@@ -527,23 +527,26 @@ void Lowering::analyze() {
             } else if (op2 == 0x01 && ((in.mod != 3 && (in.reg & 7u) == 7) || (_mode64 && in.mod == 3 && (in.reg & 7u) == 7 && (in.rm & 7u) == 0))) { // INVLPG / SWAPGS
                 uses_mem = true, inf.retry = true;
             } else if ((_shape.direct & 8u) && supports_sse(in)) {
+                const bool f2 = in.rep == 0xF2, f3 = in.rep == 0xF3, p66 = in.p66 && !f2 && !f3;
                 if ((op2 == 0x2A || op2 == 0x6E) && in.mod == 3) used |= gpr_bit(in.rm, in.size == 8 ? 8u : 4u, in.rex);
-                if (op2 == 0x7E && in.mod == 3) written |= gpr_bit(in.rm, in.size == 8 ? 8u : 4u, in.rex);
+                if (op2 == 0x7E && !f3 && in.mod == 3) written |= gpr_bit(in.rm, in.size == 8 ? 8u : 4u, in.rex);
+                if (op2 == 0x2C) written |= gpr_bit(in.reg, in.size == 8 ? 8u : 4u, in.rex);
+                if (op2 == 0xD7) written |= gpr_bit(in.reg, 4, in.rex);
                 if (op2 == 0x2E || op2 == 0x2F) inf.writes = kAllFlags, writes_flags = true;
                 const uint16_t rb = static_cast<uint16_t>(1u << (in.reg & 15u)), rmb = static_cast<uint16_t>(1u << (in.rm & 15u));
-                const bool f2 = in.rep == 0xF2, f3 = in.rep == 0xF3, p66 = in.p66 && !f2 && !f3;
-                const bool sd_arith = f2 && (op2 == 0x10 || op2 == 0x11 || op2 == 0x2A || op2 == 0x51 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5C || op2 == 0x5E);
+                const bool reg_is_gpr = op2 == 0x2C || op2 == 0xD7;
+                const bool sd_arith = f2 && (op2 == 0x10 || op2 == 0x11 || op2 == 0x2A || op2 == 0x2C || op2 == 0x51 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5C || op2 == 0x5D || op2 == 0x5E || op2 == 0x5F);
                 const bool sd_cmp = p66 && (op2 == 0x2E || op2 == 0x2F);
                 const bool sd_zero = ((op2 == 0x57 && !f2 && !f3) || (op2 == 0xEF && p66)) && in.mod == 3 && rb == rmb;
                 const bool sd_mov = (op2 == 0x28 || op2 == 0x29) && !f2 && !f3 && in.mod == 3;
                 if (sd_arith || sd_cmp || sd_zero || sd_mov) {
-                    xmm_sd_used |= rb;
+                    if (!reg_is_gpr) xmm_sd_used |= rb;
                     if (in.mod == 3 && op2 != 0x2A) xmm_sd_used |= rmb;
-                    if (sd_zero || (sd_arith && op2 != 0x11) || (sd_mov && op2 == 0x28)) xmm_sd_written |= rb;
+                    if (sd_zero || (sd_arith && op2 != 0x11 && !reg_is_gpr) || (sd_mov && op2 == 0x28)) xmm_sd_written |= rb;
                     else if (((f2 && op2 == 0x11) || (sd_mov && op2 == 0x29)) && in.mod == 3) xmm_sd_written |= rmb;
                 } else {
-                    xmm_other |= rb;
-                    if (in.mod == 3 && op2 != 0x6E && op2 != 0x7E) xmm_other |= rmb;
+                    if (!reg_is_gpr) xmm_other |= rb;
+                    if (in.mod == 3 && op2 != 0x6E && (op2 != 0x7E || f3)) xmm_other |= rmb;
                 }
             } else if (op2 == 0xA0 || op2 == 0xA8) { // PUSH FS / GS
                 used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
