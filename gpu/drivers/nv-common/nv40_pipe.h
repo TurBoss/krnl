@@ -245,6 +245,8 @@ struct ShaderObj {
     S::Module* stipple_ir = nullptr; // the program discarding by the polygon stipple texture at stipple_unit
     uint8_t stipple_unit = 0;
     bool stipple_tried = false;
+    S::Module* point_ir = nullptr; // the program weighting alpha by the smooth point's circle
+    bool point_tried = false;
 };
 // A polygon stipple pattern as a 32 x 32 R8 texture (prim_aa.h stipple_texels) in video memory, reused by LRU
 struct StippleTex {
@@ -270,7 +272,7 @@ struct Meta {
 
 inline bool same_key(const fp::Key& a, const fp::Key& b) {
     if (a.targets != b.targets || a.pcoord_flip != b.pcoord_flip || a.fp32_out != b.fp32_out || a.unnorm != b.unnorm ||
-        a.ddy_neg != b.ddy_neg || a.stipple != b.stipple)
+        a.ddy_neg != b.ddy_neg || a.stipple != b.stipple || a.point_aa != b.point_aa)
         return false;
     for (int i = 0; i < 4; ++i)
         if (a.remap[i] != b.remap[i]) return false;
@@ -386,6 +388,7 @@ struct DrawPlan {
     uint32_t idx_bytes = 0;
     bool idx_cpu = false; // the driver reads the indices: 8-bit ones inline, restart on NV3x by splitting
     bool fp_stipple = false, hw_stipple = false; // polygon stipple: the program's discard, POLYGON_STIPPLE_PATTERN
+    bool line_smooth = false;                    // LINE_SMOOTH_ENABLE
     bool zs_convert = false;    // the depth buffer goes into the layout of t.swizzled first
     uint32_t zs_swz = 0;        // units sampling a swizzled depth buffer
     uint32_t zs_linearize = 0;  // units whose swizzled depth buffer goes linear first (NV3x rectangle reads)
@@ -710,6 +713,17 @@ inline bool stipple_program(ShaderObj* o, const S::Module& ir) {
     return o->stipple_ir != nullptr;
 }
 
+// The smooth point variant of fragment shader o (prim_aa.h point_aa_fs)
+inline bool point_program(ShaderObj* o, const S::Module& ir) {
+    if (!o->point_tried) {
+        o->point_tried = true;
+        S::Module* m = usr::make<S::Module>();
+        if (m && gpu::core::util::point_aa_fs(ir, *m)) o->point_ir = m;
+        else usr::destroy(m);
+    }
+    return o->point_ir != nullptr;
+}
+
 // stb: the stipple texture of st's pattern, when the program's discard may draw it
 template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Draw& dr, DrawPlan& p, const char*& why,
                                      const P::TexBinding* stb = nullptr) {
@@ -727,8 +741,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     if (dr.prim > abi::PipePrim::kPolygon) return refuse(why, "draw: primitive");
     p.prim = static_cast<uint32_t>(dr.prim) + 1; // BEGIN_END: GL order from 1
     const P::Raster& rs = st.rs;
-    constexpr uint32_t kRsRefused = abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp |
-                                    abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth;
+    constexpr uint32_t kRsRefused = abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp;
     if (rs.flags & kRsRefused) return refuse(why, "draw: raster mode");
     if ((rs.flags & abi::kPipeRsTwoSide) && !c40) return refuse(why, "draw: two-sided colours");
     const bool polys = dr.prim >= abi::PipePrim::kTriangles;
@@ -869,7 +882,18 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
             p.hw_stipple = true;
         }
     }
-    if (!(p.fv = fp_variant(d, fs, key.stipple ? *fs->stipple_ir : *st.fs_ir, key, why))) return false;
+    // smooth points (GL 2.1 section 3.3.2): squares of their size, the program weighting alpha by the circle; multisample
+    // rasterization makes them round without changing alpha (3.3.3), not done; LINE_SMOOTH off then (GL 4.6 14.5.4)
+    const bool ms_rast = ns > 1 && (rs.flags & abi::kPipeRsMultisample);
+    if ((rs.flags & abi::kPipeRsPointSmooth) && p.points) {
+        if (ms_rast) return refuse(why, "draw: smooth points with multisample rasterization");
+        if (polys && !(front_pts && back_pts)) return refuse(why, "draw: smooth points with faces not drawn as points");
+        if (!point_program(fs, *st.fs_ir)) return refuse(why, "draw: smooth point fragment program");
+        key.point_aa = true;
+    }
+    p.line_smooth = (rs.flags & abi::kPipeRsLineSmooth) && !ms_rast;
+    const S::Module& fir = key.stipple ? *fs->stipple_ir : key.point_aa ? *fs->point_ir : *st.fs_ir;
+    if (!(p.fv = fp_variant(d, fs, fir, key, why))) return false;
     const fp::Program& fpr = p.fv->prog;
     t.broadcast = all && key.targets == 1;
     // sprites: the point coordinate replaces its texcoord across each point (nv30_state_validate.c point coord)
@@ -1214,7 +1238,7 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
     add(d, kPointSize, fbits(ps));
     // the RSX takes the program's point size only with POINT_PARAMETERS_ENABLE (mesa 545f6881ea8, ps3 rsx tree)
     if (trait_vp_psize_params(d)) add(d, kPointParametersEnable, (rs.flags & abi::kPipeRsProgPointSize) != 0);
-    add(d, kLineWidth, static_cast<uint32_t>(lw * 8.0f)), add(d, kLineSmoothEnable, 0);
+    add(d, kLineWidth, static_cast<uint32_t>(lw * 8.0f)), add(d, kLineSmoothEnable, p.line_smooth);
     // pattern 31:16 from bit 0, factor 15:0, the counter GL's (Mesa nv30_state.c, UNVERIFIED)
     const bool ls = rs.flags & abi::kPipeRsLineStipple;
     add(d, kLineStippleEnable, ls);
@@ -2257,6 +2281,7 @@ template <typename D> struct PipeHooks {
         for (size_t i = 0; i < o->variants.size(); ++i) usr::destroy(o->variants[i]);
         for (size_t i = 0; i < o->vps.size(); ++i) usr::destroy(o->vps[i]);
         usr::destroy(o->stipple_ir);
+        usr::destroy(o->point_ir);
         usr::destroy(o);
     }
     static P::Shader* shader_create(FbDev* b, const S::Module& ir) {

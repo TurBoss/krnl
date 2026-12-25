@@ -91,6 +91,8 @@ public:
     }
 
     uint32_t state(uint32_t mthd) const { return st_[mthd / 4]; }
+    bool smooth_line_state = false;
+    uint32_t smooth_line_draws = 0;
     uint32_t rd32(const std::vector<uint8_t>& m, uint64_t off, bool be) const {
         if (off + 4 > m.size()) return 0;
         const uint8_t* p = &m[off];
@@ -613,7 +615,12 @@ private:
         ++draws, drawn_ = true;
         fp_off_ = ~0u;
         const uint32_t p = prim_;
-        if (st_[n::kLineSmoothEnable / 4]) return fail("smooth lines are not modelled");
+        // smooth lines are not modelled: with smooth_line_state the draw is counted and left out (state-only tests)
+        const bool lines = (p >= 2 && p <= 4) || (p >= 5 && (st_[n::kPolygonModeFront / 4] == n::kGlLine || st_[n::kPolygonModeBack / 4] == n::kGlLine));
+        if (st_[n::kLineSmoothEnable / 4] && lines) {
+            if (!smooth_line_state) return fail("smooth lines are not modelled");
+            return ++smooth_line_draws, true;
+        }
         for (const uint32_t m : {st_[n::kPolygonModeFront / 4], st_[n::kPolygonModeBack / 4]})
             if (m && (m < n::kGlPoint || m > n::kGlFill)) return fail("polygon mode");
         // primitive restart (NV4x): runs between restart indices are primitives of their own; the index compared as

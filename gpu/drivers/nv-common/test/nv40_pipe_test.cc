@@ -1313,6 +1313,62 @@ void case_poly_stipple() {
     b->hw_set(b, "polystipple_hw", 14, 0);
 }
 
+// Smooth points: the program's coverage variant (prim_aa point_aa_fs), alone and blended, polygons drawn as points;
+// smooth lines: LINE_SMOOTH_ENABLE checked as state only (the model has no smooth lines)
+void case_smooth() {
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    for (uint32_t k = 0; k < 3; ++k) {
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        std::vector<float> pos;
+        for (uint32_t i = 0; i < 18; ++i) { // on the software pipe's grid (see case_query)
+            const float x = std::round((frand(-1, 1) + 1) * 128 * sc.w) / (128 * sc.w) - 1, y = std::round((frand(-1, 1) + 1) * 128 * sc.h) / (128 * sc.h) - 1;
+            pos.insert(pos.end(), {x, y, frand(-0.9f, 0.9f), 1.0f, frand(0, 1), frand(0, 1), frand(0, 1), frand(0.3f, 1)});
+        }
+        sc.vbuf(0, buf(pos, 4), 32);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 0, PipeFmt::kR32G32B32A32Float, 16);
+        sc.clear(abi::kPipeClearColor, {0.2f, 0.1f, 0.4f, 1});
+        sc.st.rs.flags |= abi::kPipeRsPointSmooth;
+        sc.st.rs.point_size = frand(1.0f, 12.0f);
+        P::Blend& b = sc.st.blend[0];
+        b.enable = k > 0;
+        b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha, b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+        if (k == 2) {
+            sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kPoint;
+            sc.draw(PipePrim::kTriangles, 18);
+        } else {
+            sc.draw(PipePrim::kPoints, 18);
+        }
+        char what[96];
+        std::snprintf(what, sizeof(what), "smooth points %g%s%s", double(sc.st.rs.point_size), k ? ", blended" : "", k == 2 ? ", polygons" : "");
+        compare(sc, what, 0);
+    }
+    // smooth lines: the state, the draw left out by the model
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    const std::vector<float> pos = {-0.5f, -0.5f, 0, 1, 1, 1, 1, 1, 0.5f, 0.7f, 0, 1, 1, 1, 1, 1};
+    sc.vbuf(0, buf(pos, 4), 32);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 0, PipeFmt::kR32G32B32A32Float, 16);
+    sc.st.rs.flags |= abi::kPipeRsLineSmooth;
+    sc.st.rs.line_width = 2.5f;
+    g_m->smooth_line_state = true;
+    const uint32_t before = g_m->smooth_line_draws;
+    sc.draw(PipePrim::kLines, 2, 0, false);
+    fb::nv04::push_kick(g_dev);
+    check(g_m->smooth_line_draws == before + 1 && g_m->state(n::kLineSmoothEnable) == 1 && g_m->state(n::kLineWidth) == 20,
+          "smooth lines: %u draws, LINE_SMOOTH_ENABLE %u, LINE_WIDTH %u", g_m->smooth_line_draws - before, g_m->state(n::kLineSmoothEnable), g_m->state(n::kLineWidth));
+    g_m->smooth_line_state = false;
+    // smooth points with filled back faces are declined
+    sc.st.rs.flags = abi::kPipeRsPointSmooth, sc.st.rs.poly_front = abi::PipePolyMode::kPoint;
+    P::Draw dr;
+    dr.prim = PipePrim::kTriangles, dr.count = 3;
+    fb::FbDev* fbd = dev();
+    check(!fbd->pipe_draw_supported(fbd, sc.st, dr), "smooth points with filled faces declined");
+}
+
 void case_line_stipple() {
     std::vector<float> pos;
     for (uint32_t i = 0; i < 40; ++i) {
@@ -2659,6 +2715,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("masked clears", case_masked_clears);
     run("line stipple", case_line_stipple);
     run("polygon stipple", case_poly_stipple);
+    run("smooth points and lines", case_smooth);
     run("wrap modes", case_wrap_modes);
     run("uniform index", case_uniform_index);
     run("derivatives", case_derivatives);

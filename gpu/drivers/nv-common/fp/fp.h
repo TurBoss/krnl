@@ -72,6 +72,7 @@ struct Key {
     TexSwz tswz[16] = {};     // view swizzles the texture unit cannot apply, per unit
     bool ddy_neg = false;     // NV4x ORIGIN_INVERTED: DDY runs against the inverted window y, its source negated
     bool stipple = false;     // the driver's polygon stipple variant of the program (compiled from that module)
+    bool point_aa = false;    // the smooth point variant (prim_aa point_aa_fs)
 };
 
 // Uniform component patched into the program: words[word] takes component comp of vec4 index of buffer buf
