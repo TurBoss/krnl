@@ -58,7 +58,7 @@ enum : uint32_t {
     kPolygonOffsetPointEnable = 0x0a60, kPolygonOffsetLineEnable = 0x0a64, kPolygonOffsetFillEnable = 0x0a68,
     kDepthFunc = 0x0a6c, kDepthWriteEnable = 0x0a70, kDepthTestEnable = 0x0a74, kPolygonOffsetFactor = 0x0a78,
     kPolygonOffsetUnits = 0x0a7c, kUnk0b40 = 0x0b40, kVpUploadInst = 0x0b80,
-    kFpRegControl = 0x1450, kFlatshadeFirst = 0x1454, kVpClipPlanesEnable = 0x1478, kPolygonStippleEnable = 0x147c, kPolygonStipplePattern = 0x1480,
+    kVertexTwoSideEnable = 0x142c, kFpRegControl = 0x1450, kFlatshadeFirst = 0x1454, kVpClipPlanesEnable = 0x1478, kPolygonStippleEnable = 0x147c, kPolygonStipplePattern = 0x1480,
     kVtxBuf = 0x1680, kVtxCacheInvalidate1710 = 0x1710, kVtxCacheInvalidate = 0x1714, kR1718 = 0x1718,
     kVbElementBase = 0x173c, kVtxFmt = 0x1740, kQueryReset = 0x17c8, kQueryEnable = 0x17cc, kQueryGet = 0x1800,
     kBeginEnd = 0x1808, kVbElementU16 = 0x180c, kVbElementU32 = 0x1810, kVbVertexBatch = 0x1814,

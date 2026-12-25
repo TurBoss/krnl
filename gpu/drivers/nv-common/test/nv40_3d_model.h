@@ -1011,7 +1011,7 @@ private:
             q.in[0][l][1] = conv & 0x1000 ? float(conv & 0xfff) - py - (integer ? 0.0f : 0.5f) : py + (integer ? 0.0f : 0.5f);
             q.in[0][l][2] = z[l], q.in[0][l][3] = iw;
             for (uint32_t in = 1; in < 14; ++in) {
-                const int r = result_of_input(in, cfg.curie && !front && st_[0x142c / 4]);
+                const int r = result_of_input(in, !front && st_[n::kVertexTwoSideEnable / 4]);
                 if (r < 0) continue;
                 for (int k = 0; k < 4; ++k) {
                     float v;

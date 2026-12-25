@@ -1388,6 +1388,33 @@ void case_smooth() {
     check(!fbd->pipe_draw_supported(fbd, sc.st, dr), "smooth points with filled faces declined");
 }
 
+// Two-sided colours: back faces take gl_BackColor / gl_BackSecondaryColor with VERTEX_TWO_SIDE_ENABLE, front ones and
+// all without it the front colours; both windings, culling off
+void case_two_side() {
+    Prog pr;
+    if (!program(pr, "attribute vec4 pos; attribute vec4 col; void main() { gl_FrontColor = col; gl_BackColor = col.bgra * 0.5;\n"
+                     "  gl_FrontSecondaryColor = col.gbra; gl_BackSecondaryColor = vec4(1.0) - col; gl_Position = pos; }\n",
+                 "void main() { gl_FragColor = gl_Color * 0.75 + gl_SecondaryColor * 0.25; }\n"))
+        return;
+    for (uint32_t k = 0; k < 4; ++k) {
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        std::vector<float> pos;
+        for (uint32_t i = 0; i < 24; ++i) { // inside the view on the software pipe's grid (see case_query)
+            const float x = std::round((frand(-1, 1) + 1) * 128 * sc.w) / (128 * sc.w) - 1, y = std::round((frand(-1, 1) + 1) * 128 * sc.h) / (128 * sc.h) - 1;
+            pos.insert(pos.end(), {x, y, frand(-0.9f, 0.9f), 1.0f, frand(0, 1), frand(0, 1), frand(0, 1), frand(0, 1)});
+        }
+        sc.vbuf(0, buf(pos, 4), 32);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 0, PipeFmt::kR32G32B32A32Float, 16);
+        if (k & 1) sc.st.rs.flags |= abi::kPipeRsTwoSide;
+        if (k & 2) sc.st.rs.flags |= abi::kPipeRsFrontCcw;
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.draw(PipePrim::kTriangles, 24);
+        compare(sc, k & 1 ? "two-sided colours" : "one-sided colours", 0);
+    }
+}
+
 void case_line_stipple() {
     std::vector<float> pos;
     for (uint32_t i = 0; i < 40; ++i) {
@@ -2107,6 +2134,10 @@ void case_masked_clears() {
         if (round >= 2) compare(sc, what, 0); // colour untouched by stencil alone
         compare_zs(z, what);
     }
+    // NV3x has one COLOR_MASK: per-target masks (EXT_draw_buffers2) are not in its caps
+    abi::PipeCaps pc{};
+    dev()->pipe_caps(dev(), pc);
+    check(!(pc.features & (abi::kPipeFeatIndepEnable | abi::kPipeFeatIndepBlend)) == !g_cfg->curie, "per-target masks in the caps");
 }
 
 // The copy program alone on the fragment program model, its real words: every R5G6B5 word, A8R8G8B8 words of all
@@ -2735,6 +2766,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("line stipple", case_line_stipple);
     run("polygon stipple", case_poly_stipple);
     run("smooth points and lines", case_smooth);
+    run("two-sided colours", case_two_side);
     run("wrap modes", case_wrap_modes);
     run("uniform index", case_uniform_index);
     run("derivatives", case_derivatives);

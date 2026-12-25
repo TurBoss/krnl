@@ -778,7 +778,6 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     const P::Raster& rs = st.rs;
     constexpr uint32_t kRsRefused = abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp;
     if (rs.flags & kRsRefused) return refuse(why, "draw: raster mode");
-    if ((rs.flags & abi::kPipeRsTwoSide) && !c40) return refuse(why, "draw: two-sided colours");
     const bool polys = dr.prim >= abi::PipePrim::kTriangles;
     const bool front_pts = polys && rs.poly_front == abi::PipePolyMode::kPoint, back_pts = polys && rs.poly_back == abi::PipePolyMode::kPoint;
     p.points = dr.prim == abi::PipePrim::kPoints || front_pts || back_pts;
@@ -1265,7 +1264,8 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
     add(d, kFrontFace, rs.flags & abi::kPipeRsFrontCcw ? kGlCcw : kGlCw);
     add(d, kCullFaceEnable, rs.cull != abi::PipeCull::kNone ? 1u : 0u);
     add(d, kFlatshadeFirst, rs.flags & abi::kPipeRsFlatFirst ? 1u : 0u);
-    if (c40) add(d, 0x142c, rs.flags & abi::kPipeRsTwoSide ? 1u : 0u); // VERTEX_TWO_SIDE_ENABLE
+    // VERTEX_TWO_SIDE_ENABLE, on NV3x too as Mesa sends it (nv30_state.c:181, UNVERIFIED there)
+    add(d, kVertexTwoSideEnable, rs.flags & abi::kPipeRsTwoSide ? 1u : 0u);
     add(d, kDepthControl, 0);
     // aliased points and lines: sizes in the hardware's limits (nv30_screen.c), the width in 1/8 pixel (nv30_state.c)
     const float ps = rs.point_size < 1.0f ? 1.0f : rs.point_size > kMaxPointSize ? kMaxPointSize : rs.point_size;
