@@ -238,6 +238,7 @@ template <typename D> void init_3d(D* d) {
         m1(d, 0x1d64, 0x01d30000);
         m1(d, kMipmapRounding, 0x00100000); // MODE_DOWN
     }
+    m1(d, kDepthControl, 1); // near/far clipping (Mesa's rasterizer state, nv30_state.c:191)
 }
 
 // Back-end semaphore release: value lands at offset of the dma_sem object once the draws before it are written

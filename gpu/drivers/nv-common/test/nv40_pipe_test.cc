@@ -808,6 +808,46 @@ void case_depth_bounds(PipeFmt zfmt) {
     compare(sc, zfmt == PipeFmt::kZ16Unorm ? "depth bounds Z16" : "depth bounds", 0);
 }
 
+// Triangles through the near and far planes: clipped, then with depth clamp to a depth range, also reversed; points
+// and lines beyond the planes kept with the clamp. Allowance (lines only): the line end shift of case_points_lines, at
+// most 3 over seeds 5-12, 100, 11, 2026, 7920 x 8 rounds, plus one
+void case_depth_clip() {
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    abi::PipeCaps pc{};
+    dev()->pipe_caps(dev(), pc);
+    check(pc.features & abi::kPipeFeatDepthClamp, "depth clamp cap");
+    static const float kRange[3][2] = {{0.0f, 1.0f}, {0.2f, 0.7f}, {0.8f, 0.3f}};
+    for (uint32_t round = 0; round < 4; ++round) {
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        Zs z = depth_target(PipeFmt::kZ24UnormS8Uint, sc.w, sc.h);
+        sc.zs = &z;
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        for (uint32_t i = 0; i < 3 * 24 + 16 + 16; ++i) {
+            const float w = frand(0.5f, 2.0f);
+            pos.insert(pos.end(), {frand(-w, w), frand(-w, w), frand(-2.2f, 2.2f) * w, w});
+            col.push_back(rnd() | 0xff000000u);
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0.2f, 0.2f, 0.2f, 1}, 1.0f, 0);
+        const float* r = kRange[round % 3];
+        sc.st.vp.znear = r[0], sc.st.vp.zfar = r[1];
+        if (round) sc.st.rs.flags |= abi::kPipeRsDepthClamp;
+        sc.st.rs.cull = abi::PipeCull::kNone;
+        P::DepthStencil& ds = sc.st.ds;
+        ds.depth_test = ds.depth_write = true, ds.depth_func = round == 3 ? abi::PipeCompare::kLessEqual : abi::PipeCompare::kLess;
+        sc.draw(PipePrim::kTriangles, 72);
+        if (round == 3) sc.st.rs.point_size = 3.0f, sc.draw(PipePrim::kPoints, 16, 72), sc.draw(PipePrim::kLines, 16, 88);
+        char what[64];
+        std::snprintf(what, sizeof(what), "depth %s, range %.1f %.1f%s", round ? "clamp" : "clip", r[0], r[1], round == 3 ? ", points and lines" : "");
+        compare(sc, what, round == 3 ? 4 : 0);
+    }
+}
+
 // Blend factors and equations with colour masks
 void case_blend() {
     Prog pr;
@@ -2962,6 +3002,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("depth Z16", [] { case_depth_stencil(PipeFmt::kZ16Unorm); });
     run("depth bounds", [] { case_depth_bounds(PipeFmt::kZ24UnormS8Uint); });
     run("depth bounds Z16", [] { case_depth_bounds(PipeFmt::kZ16Unorm); });
+    run("depth clip and clamp", case_depth_clip);
     run("blend", case_blend);
     run("logic op", [] { case_logic_op(PipeFmt::kB8G8R8A8Unorm); case_logic_op(PipeFmt::kB5G6R5Unorm); });
     run("textures", case_textures);

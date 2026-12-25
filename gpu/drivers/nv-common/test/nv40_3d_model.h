@@ -616,8 +616,13 @@ private:
         return rd32(mem, uint64_t(off) + 4ull * i, cfg.vertex_fetch_be);
     }
 
+    // DEPTH_CONTROL (RSX ZMIN_MAX_CONTROL, rpcs3 rsx_decode.h:634): bit 0 clips to the near and far planes, bits 4-7
+    // clamp the depth to DEPTH_RANGE instead (Mesa nv30_state.c:191 sends one of both; UNVERIFIED: 0, the clamp on NV4x)
+    bool zclip() const { return st_[n::kDepthControl / 4] & 1; }
+    bool zclamp() const { return st_[n::kDepthControl / 4] & 0xf0; }
     bool flush_prim() {
         if (batch_.empty()) return true;
+        if (st_[n::kDepthControl / 4] != 1 && st_[n::kDepthControl / 4] != 0x10) return fail("DEPTH_CONTROL " + hex(st_[n::kDepthControl / 4]));
         ++draws, drawn_ = true;
         fp_off_ = ~0u;
         const uint32_t p = prim_;
@@ -735,7 +740,7 @@ private:
     // from the vertex program with RESULT_EN bit 5, else POINT_SIZE (UNVERIFIED)
     bool point(const Vtx& v, const Vtx* provoke = nullptr) {
         const float w = v.clip[3];
-        for (int k = 0; k < 3; ++k)
+        for (int k = 0; k < (zclip() ? 3 : 2); ++k)
             if (!(v.clip[k] >= -w && v.clip[k] <= w)) return true;
         uint32_t en;
         if (!user_planes(en)) return false;
@@ -765,6 +770,7 @@ private:
         if (!user_planes(en)) return false;
         for (int plane = 0; plane < 12; ++plane) {
             if (plane >= 6 && !(en >> (plane - 6) & 1)) continue;
+            if ((plane == 4 || plane == 5) && !zclip()) continue;
             const int ax = plane / 2;
             const float da = plane >= 6 ? user_dist(a0, plane - 6) : plane & 1 ? a0.clip[3] - a0.clip[ax] : a0.clip[3] + a0.clip[ax];
             const float db = plane >= 6 ? user_dist(b0, plane - 6) : plane & 1 ? b0.clip[3] - b0.clip[ax] : b0.clip[3] + b0.clip[ax];
@@ -806,8 +812,7 @@ private:
         return ok;
     }
 
-    // Sutherland-Hodgman against the guard band in x, y and -w <= z <= w (z from 0 with DEPTH_CONTROL's clamp bits
-    // off: D3D range)
+    // Sutherland-Hodgman against the guard band in x, y and -w <= z <= w (DEPTH_CONTROL bit 0)
     bool triangle(const Vtx& a, const Vtx& b, const Vtx& c, const Vtx& provoke, uint32_t edges) {
         // x and y against a guard band of +-65536 pixels, z against the view volume (UNVERIFIED: the software pipe's
         // band; edges of polygon mode line clip to the view volume in segment())
@@ -823,6 +828,7 @@ private:
         if (!user_planes(user)) return false;
         for (int plane = 0; plane < 12; ++plane) {
             if (plane >= 6 && !(user >> (plane - 6) & 1)) continue;
+            if ((plane == 4 || plane == 5) && !zclip()) continue;
             next.clear(), next_edge.clear();
             auto dist = [&](const Vtx& v) {
                 if (plane >= 6) return user_dist(v, uint32_t(plane - 6));
@@ -1074,6 +1080,10 @@ private:
                 if (!(cov >> sm & 1)) continue;
                 float depth = zs[l][sm] + offset_;
                 if ((st_[n::kFpControl / 4] & 0xe) == 0xe) depth = m.depth[l];
+                if (zclamp()) { // for the test and the buffer, as the reference (GL 4.6 section 17.3.6)
+                    const float zn = fl(st_[n::kDepthRangeNear / 4]), zf = fl(st_[n::kDepthRangeFar / 4]);
+                    depth = std::fmin(std::fmax(depth, std::fmin(zn, zf)), std::fmax(zn, zf));
+                }
                 if (!fragment(qx + (l & 1), qy + (l >> 1), sm, depth, front, m, l)) return false;
             }
         }

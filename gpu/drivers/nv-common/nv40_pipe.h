@@ -845,8 +845,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     if (dr.prim > abi::PipePrim::kPolygon) return refuse(why, "draw: primitive");
     p.prim = static_cast<uint32_t>(dr.prim) + 1; // BEGIN_END: GL order from 1
     const P::Raster& rs = st.rs;
-    constexpr uint32_t kRsRefused = abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp;
-    if (rs.flags & kRsRefused) return refuse(why, "draw: raster mode");
+    if (rs.flags & abi::kPipeRsClipHalfZ) return refuse(why, "draw: raster mode");
     const bool polys = dr.prim >= abi::PipePrim::kTriangles;
     const bool front_pts = polys && rs.poly_front == abi::PipePolyMode::kPoint, back_pts = polys && rs.poly_back == abi::PipePolyMode::kPoint;
     p.points = dr.prim == abi::PipePrim::kPoints || front_pts || back_pts;
@@ -1367,7 +1366,8 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
     add(d, kFlatshadeFirst, rs.flags & abi::kPipeRsFlatFirst ? 1u : 0u);
     // VERTEX_TWO_SIDE_ENABLE, on NV3x too as Mesa sends it (nv30_state.c:181, UNVERIFIED there)
     add(d, kVertexTwoSideEnable, rs.flags & abi::kPipeRsTwoSide ? 1u : 0u);
-    add(d, kDepthControl, 0);
+    // near/far clipping, or the depth clamped to the range without it (nv30_state.c:191, rpcs3 rsx_decode.h:634)
+    add(d, kDepthControl, rs.flags & abi::kPipeRsDepthClamp ? 0x10u : 1u);
     // aliased points and lines: sizes in the hardware's limits (nv30_screen.c), the width in 1/8 pixel (nv30_state.c)
     const float ps = rs.point_size < 1.0f ? 1.0f : rs.point_size > kMaxPointSize ? kMaxPointSize : rs.point_size;
     const float lw = rs.line_width < 1.0f ? 1.0f : rs.line_width > kMaxLineWidth ? kMaxLineWidth : rs.line_width;
@@ -1531,7 +1531,7 @@ template <typename D> bool rect_draw(D* d, const uint32_t* fw, uint32_t n, uint3
     add(d, kStencil, 0), add(d, kStencil + 0x20, 0), add(d, kDepthTestEnable, 0), add(d, kVpClipPlanesEnable, 0);
     add(d, kPolygonOffsetPointEnable, 0), add(d, kPolygonOffsetLineEnable, 0), add(d, kPolygonOffsetFillEnable, 0);
     add(d, kPolygonModeFront, kGlFill), add(d, kPolygonModeBack, kGlFill), add(d, kCullFaceEnable, 0);
-    add(d, kDepthControl, 0), add(d, kMultisampleControl, 0xffff0000u);
+    add(d, kDepthControl, 1), add(d, kMultisampleControl, 0xffff0000u);
     nv40::send_state(d, c.state.data(), static_cast<uint32_t>(c.state.size()));
     bind_fp(d, off, control, 0);
     set_coords(d, 0, 0, 0);
@@ -1873,7 +1873,7 @@ template <typename D> bool clear_draw(D* d, const Targets& t, const float* rgba,
     add(d, kPolygonOffsetPointEnable, 0), add(d, kPolygonOffsetLineEnable, 0), add(d, kPolygonOffsetFillEnable, 0);
     add(d, kDepthWriteEnable, 0), add(d, kDepthTestEnable, 0), add(d, kVpClipPlanesEnable, 0);
     add(d, kPolygonModeFront, kGlFill), add(d, kPolygonModeBack, kGlFill), add(d, kCullFaceEnable, 0);
-    add(d, kDepthControl, 0);
+    add(d, kDepthControl, 1);
     nv40::send_state(d, c.state.data(), static_cast<uint32_t>(c.state.size()));
     bind_fp(d, off, (fp32 ? 0x40u : 0u) | 5u << 24, 0); // 5 registers: R0-R4
     set_coords(d, 0, 0, 0);
@@ -2390,7 +2390,7 @@ template <typename D> struct PipeHooks {
     static void caps(FbDev* b, abi::PipeCaps& c) {
         const bool c40 = curie(dev3d<D>(b));
         c.level = c.hw_level = static_cast<uint32_t>(c40 ? abi::PipeLevel::kSm3 : abi::PipeLevel::kSm2);
-        c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatTexCube | abi::kPipeFeatTex3d | abi::kPipeFeatCubeFaces |
+        c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatTexCube | abi::kPipeFeatTex3d | abi::kPipeFeatCubeFaces | abi::kPipeFeatDepthClamp |
                      abi::kPipeFeatSrgb |  // decoded when sampled (TEX_WRAP), no sRGB targets
                      abi::kPipeFeatShadow |  // TEX_WRAP RCOMP (pipe case_shadow)
                      abi::kPipeFeatTexCompressed; // DXT1/3/5 2D and cube (no 3D: libGL makes none)
