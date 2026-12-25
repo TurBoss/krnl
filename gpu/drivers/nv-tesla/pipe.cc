@@ -542,7 +542,7 @@ bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr) {
             pb.mthd(k3d, mVbInstanceBase, dr.base_instance);
             c.instance_base = dr.base_instance;
         }
-        const uint32_t restart = dr.indexed && st.ib.restart ? 1u : 0u;
+        const uint32_t restart = dr.indexed && st.ib.restart_fits() ? 1u : 0u; // a wider restart index never matches
         if (!c.valid || restart != c.restart || (restart && st.ib.restart_index != c.restart_index)) {
             pb.mthd(k3d, mPrimRestart, restart, st.ib.restart_index);
             c.restart = restart, c.restart_index = st.ib.restart_index;
@@ -561,7 +561,7 @@ bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr) {
             if (!draw_edges(self, st, dr, p)) return false;
             continue;
         }
-        if (strip_adj && dr.indexed && st.ib.restart) {
+        if (strip_adj && dr.indexed && st.ib.restart_fits()) {
             if (!draw_strip_adj(self, st, dr, p)) return false;
             continue;
         }

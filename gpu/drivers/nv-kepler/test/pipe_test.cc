@@ -222,6 +222,22 @@ void check_pipe(sim::Gpu& g, fb::FbDev* fb, const char* name) {
     CHECK(fb->pipe_draw(fb, st, dr), "%s draw, new sampler", name);
     fb->hw_wait_idle(fb);
     CHECK(g.mthd_count[p3 + "INVALIDATE_TEXTURE_HEADER_CACHE"] == inv0 + 1, "%s new entry invalidated", name);
+    // primitive restart only with a restart index the index type can hold (GL 4.6 section 10.3.6)
+    {
+        const uint8_t zero[12] = {};
+        CHECK(fb->pipe_write(fb, kBuf + 0x58000, zero, sizeof(zero)), "%s index write", name);
+        P::State si = st;
+        P::Draw di = dr;
+        di.indexed = true, si.ib.mem = {kBuf + 0x58000, sizeof(zero)}, si.ib.restart = true;
+        const struct { uint32_t bytes, index, on; } rs[] = {{2, 0x10007, 0}, {2, 0xffff, 1}, {1, 0x107, 0}, {4, 0x10007, 1}};
+        for (const auto& r : rs) {
+            si.ib.index_bytes = r.bytes, si.ib.restart_index = r.index;
+            CHECK(fb->pipe_draw(fb, si, di), "%s indexed draw: %s", name, d.status);
+            fb->hw_wait_idle(fb);
+            CHECK(sub(0, 0x1644) == r.on && (!r.on || sub(0, 0x1648) == r.index), "%s restart %u-byte indices, index 0x%x: %u",
+                  name, r.bytes, r.index, sub(0, 0x1644));
+        }
+    }
     const uint32_t h2 = g.rd32(c.aux.vram + fb::kep::kAuxBytes + fb::kep::kKepTexHandles + 5 * 4);
     const std::vector<uint32_t> sw2 = words(g, c.txc.vram + 0x10000 + (h2 >> 20) * 32, 8);
     CHECK(h2 != h && th.tsc.get(sw2, "FLOAT_COORD_NORMALIZATION") == th.v("TEXSAMP1_FLOAT_COORD_NORMALIZATION_FORCE_UNNORMALIZED_COORDS"),

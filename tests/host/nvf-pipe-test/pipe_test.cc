@@ -315,6 +315,22 @@ int main() {
         CHECK(pipe_tex_size(nullptr, tz) != 0);
     }
 
+    // Primitive restart only with a restart index the index type can hold (GL 4.6 section 10.3.6)
+    {
+        P::State si = st;
+        P::Draw di = dr;
+        di.indexed = true, si.ib.mem = {0x300000, 4096}, si.ib.restart = true;
+        const struct { uint32_t bytes, index, on; } rs[] = {{2, 0x10007, 0}, {2, 0xffff, 1}, {1, 0x107, 0}, {4, 0x10007, 1}};
+        for (const auto& r : rs) {
+            si.ib.index_bytes = r.bytes, si.ib.restart_index = r.index;
+            const uint32_t put = d.chan.push_put;
+            CHECK(pipe_draw(&d.base, si, di));
+            std::map<uint32_t, uint32_t> mi;
+            CHECK(decode(reinterpret_cast<const uint32_t*>(const_cast<uint8_t*>(d.bar1) + d.chan.push.vram) + put, d.chan.push_put - put, mi, writes));
+            CHECK(mi.count(0x1644) && mi[0x1644] == r.on && (!r.on || mi[0x1648] == r.index));
+        }
+    }
+
     // A pipe sampler unit from 16 up sampled through the hardware unit the program maps it to
     {
         P::State su = st;

@@ -1833,6 +1833,20 @@ static void test_pipe(const Case& c) {
     const std::vector<uint32_t> want32 = {1, 2, 0};
     CHECK(ok16 && ok8 && ok && s.last_idx == want32 && s.indexed_draws == idraws + 3 && s.bad == 0,
           "indexed draws from buffer memory (u16 odd start, u8, u32): %s", s.why);
+    // Primitive restart only with a restart index the index type can hold (GL 4.6 section 10.3.6)
+    {
+        const struct { uint32_t off, bytes, index, on; } rs[] = {
+            {0, 2, 0x10002, 0}, {0, 2, 0xffff, 1}, {0x100, 1, 0x102, 0}, {0x202, 4, 0x10002, 1}};
+        bool okr = true;
+        for (const auto& r : rs) {
+            st.ib = {{kIb + r.off, 12}, r.bytes, true, r.index};
+            okr = b->pipe_draw(b, st, dr) && okr;
+            (void)fence_wait(d, fence_emit(d));
+            okr = okr && s.st3[0x1644] == r.on && (!r.on || s.st3[0x1648] == r.index);
+        }
+        CHECK(okr && s.bad == 0, "primitive restart only with a restart index of the index type: %s", s.why);
+        st.ib.restart = false;
+    }
     // Per-vertex edge flags: runs of one flag as VB_FIRST ranges or inline indices, EDGEFLAG between them
     {
         constexpr uint32_t kEf = 41u << 20;

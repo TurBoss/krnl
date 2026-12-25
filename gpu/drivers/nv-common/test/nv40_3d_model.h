@@ -615,6 +615,9 @@ private:
         const bool restart = st_[n::kPrimitiveRestartEnable / 4] != 0;
         if (restart && !cfg.curie) return fail("primitive restart on NV3x");
         if (restart && indexed_ == 0) return fail("primitive restart with a vertex batch");
+        // the width the hardware compares is not known: a restart index wider than the 16-bit indices (UNVERIFIED)
+        if (restart && indexed_ == 1 && (st_[n::kIdxBufFormat / 4] & 0xf0) == n::kIdxU16 && st_[n::kPrimitiveRestartIndex / 4] > 0xffff)
+            return fail("restart index wider than the indices");
         std::vector<uint32_t> ids(batch_.size());
         for (size_t i = 0; i < batch_.size(); ++i) ids[i] = index_of(batch_[i]);
         for (size_t s = 0; s <= ids.size();) {

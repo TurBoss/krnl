@@ -2083,6 +2083,20 @@ void case_indices() {
         }
         compare(sc, k == 0 ? "restart, 8-bit" : k == 1 ? "restart, 16-bit" : "restart, 32-bit", 9);
     }
+    // a restart index wider than the indices never matches (GL 4.6 section 10.3.6): 0x10007 and 0x107 with 16 and
+    // 8-bit indices holding 7, the restart index's low bits and a vertex in the buffer, draw every primitive
+    for (uint32_t k = 0; k < 2; ++k) {
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.st.ib.index_bytes = sizes[k], sc.st.ib.restart_index = k ? 0x10007 : 0x107;
+        std::vector<uint8_t> raw;
+        for (uint32_t i = 0; i < 21; ++i) {
+            const uint32_t v = i % 4 == 3 ? 7u : rnd() % 40;
+            for (uint32_t b = 0; b < sizes[k]; ++b) raw.push_back(uint8_t(v >> (8 * b)));
+        }
+        sc.st.ib.mem = buf(raw, sizes[k]);
+        sc.draw(PipePrim::kTriangleStrip, 21, 0, true);
+        compare(sc, k ? "restart index wider than 16-bit indices" : "restart index wider than 8-bit indices", 0);
+    }
     sc.st.ib.restart = false;
     // indices the engine wrote: a cleared target as the 8-bit index buffer of the next draw, read while the clear may
     // still be queued (the RSX's target words are big-endian, the reference's not: little-endian devices only)

@@ -425,7 +425,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             c.index_bias = bias;
         }
         pb.sq(k3d, 0x1438, dr.base_instance);
-        const uint32_t restart = dr.indexed && st.ib.restart ? 1u : 0u;
+        const uint32_t restart = dr.indexed && st.ib.restart_fits() ? 1u : 0u; // a wider restart index never matches
         if (!c.valid || restart != c.restart || (restart && st.ib.restart_index != c.restart_index)) {
             pb.sq(k3d, 0x1644, restart, st.ib.restart_index);
             c.restart = restart, c.restart_index = st.ib.restart_index;

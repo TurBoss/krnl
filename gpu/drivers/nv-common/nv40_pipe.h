@@ -903,8 +903,9 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     if (dr.indexed) {
         const uint32_t ib = st.ib.index_bytes;
         if (ib != 1 && ib != 2 && ib != 4) return refuse(why, "draw: index size");
-        // NV4x restarts in hardware (nv30_vbo.c); no 8-bit index format: those go inline as VB_ELEMENT_U16
-        p.idx_bytes = ib, p.idx_cpu = ib == 1 || (st.ib.restart && !c40);
+        // NV4x restarts in hardware (nv30_vbo.c); no 8-bit index format: those go inline as VB_ELEMENT_U16. A restart
+        // index wider than the indices never matches (GL 4.6 section 10.3.6): no restart
+        p.idx_bytes = ib, p.idx_cpu = ib == 1 || (st.ib.restart_fits() && !c40);
         const uint64_t end = st.ib.mem.vram + (uint64_t{dr.first} + dr.count) * ib;
         if (end > 0xffffffffu || (st.ib.mem.size && (uint64_t{dr.first} + dr.count) * ib > st.ib.mem.size) || (st.ib.mem.vram & (ib - 1)))
             return refuse(why, "draw: index buffer");
@@ -983,7 +984,7 @@ template <typename D> void draw_split(D* d, const P::State& st, const DrawPlan& 
     if (ib != 1) m1(d, kIdxBufOffset, p.idx_off), m1(d, kIdxBufFormat, p.idx_fmt);
     for (uint32_t s = dr.first; s < end && !d->dead;) {
         uint32_t e = s;
-        while (e < end && !(st.ib.restart && index_at(d, base + uint64_t{e} * ib, ib) == st.ib.restart_index)) ++e;
+        while (e < end && !(st.ib.restart_fits() && index_at(d, base + uint64_t{e} * ib, ib) == st.ib.restart_index)) ++e;
         if (e > s) {
             m1(d, kBeginEnd, p.prim);
             if (ib != 1) batches(d, kVbIndexBatch, s, e - s);
@@ -1582,11 +1583,11 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
     set_arrays(d, p.arrays, 16);
     for (uint32_t i = 0; i < 16; ++i)
         if (p.const_attrs >> i & 1) mn(d, 0x1c00 + 16 * i, st.attrib_value[i], 4);
-    if (c40) m1(d, kPrimitiveRestartEnable, dr.indexed && st.ib.restart && !p.idx_cpu ? 1u : 0u);
+    if (c40) m1(d, kPrimitiveRestartEnable, dr.indexed && st.ib.restart_fits() && !p.idx_cpu ? 1u : 0u);
     count_samples(d, c.query_open && st.count_samples);
     if (!dr.indexed) draw_arrays(d, p.prim, dr.first, dr.count);
     else if (!p.idx_cpu) {
-        if (c40 && st.ib.restart) m1(d, kPrimitiveRestartIndex, st.ib.restart_index);
+        if (c40 && st.ib.restart_fits()) m1(d, kPrimitiveRestartIndex, st.ib.restart_index);
         draw_indexed(d, p.prim, p.idx_off, p.idx_fmt, dr.first, dr.count);
     } else draw_split(d, st, p, dr);
     drew(d);
