@@ -38,8 +38,8 @@ class RivrConsole:
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"test disk {device} did not appear")
             time.sleep(0.1)
-        self.command("/boot/sh -c 'echo stop ext2-srv > /proc/svc'")
-        self.command(f"/boot/sh -c 'echo mount {device} /ext2 rw > /proc/svc'")
+        self.command("echo stop ext2-srv > /proc/svc")
+        self.command(f"echo mount {device} /ext2 rw > /proc/svc")
         while True:
             self.command("test -d /ext2/bin")
             if self.status() == 0:

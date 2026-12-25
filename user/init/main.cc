@@ -229,6 +229,14 @@ bool writer_has_super(abi::IoRing& ring, uint32_t pid) {
     return (v & abi::kCapSuper) != 0;
 }
 
+// Commands that end, replace or spawn servers or the kernel, as only kCapSuper may
+bool needs_super(const char* cmd) {
+    static constexpr const char* kCmds[] = {"kexec ", "restart ", "stop ", "kill ", "mount ", "umount ", "load "};
+    for (const char* c : kCmds)
+        if (starts_with(cmd, c)) return true;
+    return false;
+}
+
 bool file_contains(abi::IoRing& ring, const char* path, const char* tag) {
     usr::Vec<char> text;
     if (!usr::read_all(ring, path, text)) return false;
@@ -1093,10 +1101,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             cmd[clen] = '\0';
 
             bool failed = false;
-            if (starts_with(cmd, "kexec ")) {
+            if (needs_super(cmd) && !writer_has_super(ring, msg.client_id)) {
+                usr::KlogLine(ring).s("[init] /proc/svc: \"").s(cmd).s("\" of #").u(msg.client_id).s(" refused, it has no kCapSuper");
+                error = abi::kErrPerm;
+                failed = true;
+            } else if (starts_with(cmd, "kexec ")) {
 #if defined(__x86_64__) || defined(__aarch64__)
-                if (msg.len == clen && msg.req_id && usr::cstr_len(cmd) == clen)
-                    error = kexec(ring, cmd + 6, svcs, daemons, gpus, volumes);
+                // Also a posted write, as of echo: its failure goes to the log only
+                if (msg.len < sizeof(cmd) && usr::cstr_len(cmd) == clen) error = kexec(ring, cmd + 6, svcs, daemons, gpus, volumes);
+                usr::KlogLine(ring).s("[init] ").s(cmd).s(" failed (").s(error < 0 ? "-" : "").u(static_cast<uint32_t>(error < 0 ? -error : error)).s(")");
 #else
                 error = abi::kErrNotImpl;
 #endif
@@ -1135,10 +1148,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     d->gave_up = false;
                 }
             } else if (starts_with(cmd, "kill ")) {
-                // Ends a core service as a crash would, for tests of its supervision and of its clients; kKill needs kCapSuper
+                // Ends a core service as a crash would, for tests of its supervision and of its clients
                 failed = true;
-                if (!writer_has_super(ring, msg.client_id)) error = abi::kErrPerm;
-                else for (size_t i = 0; i < kCoreSvcs; ++i) {
+                for (size_t i = 0; i < kCoreSvcs; ++i) {
                     const int32_t live = str_eq(svcs[i].name, cmd + 5) ? find_live_pid(ring, svcs[i].name, svcs[i].pid) : -1;
                     if (live > 0) failed = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(live), 0, 0, 0, 24)) != abi::kErrOk;
                 }

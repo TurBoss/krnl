@@ -138,7 +138,7 @@ def scrub(guest, at):
 def scrub_damaged(guest, disk):
     """Repairs copies while the volume is in use"""
     at = f"/{disk.name}"
-    guest.run(f"(echo mount {disk.device} {at} rw > /proc/svc)")
+    guest.run(f"echo mount {disk.device} {at} rw > /proc/svc")
     guest.run(f"cp /ext2/new {at}/before")
     work = f"for i in {' '.join(map(str, range(20)))}; do cp /ext2/new {at}/new && cmp /ext2/new {at}/new || break; done; cmp /ext2/new {at}/new"
     times = []
@@ -155,7 +155,7 @@ def scrub_damaged(guest, disk):
     if not re.search(rf"Status: +finished.*Corrected: +{disk.bad}\s+Correctable: +0\s+Uncorrectable: +0", out, re.S):
         raise RuntimeError(f"scrub of {disk.bad} damaged copies: {out}")
     guest.run(f"btrfs scrub start -B {at}", "no errors found")
-    guest.run(f"(echo umount {at} > /proc/svc)")
+    guest.run(f"echo umount {at} > /proc/svc")
     fat.passed(f"{disk.name}: {disk.bad} copies repaired by scrub, 20 files copied in {times[0]:.1f} s meanwhile, {times[1]:.1f} s later")
 
 
@@ -164,7 +164,7 @@ def make_and_use(guest, disk, device, mkfs, force, fsck):
     guest.run(f"{mkfs} {device}", timeout=60)
     guest.run(f"{mkfs} {device}", f"use {force} to overwrite", status=1)
     guest.run(f"{mkfs} {force} {device}", timeout=60)
-    guest.run(f"(echo mount {device} {at} rw > /proc/svc)")
+    guest.run(f"echo mount {device} {at} rw > /proc/svc")
     guest.run(f"cp /ext2/new {at}/new.bin") # waits for the server to have the device
     guest.run(f"{mkfs} {force} {device}", "in use", status=1)
     guest.run(f"mkdir {at}/made")
@@ -178,19 +178,19 @@ def make_and_use(guest, disk, device, mkfs, force, fsck):
         guest.run(f"cp /ext2/new {at}/new.bin")
     if fsck:
         guest.run(f"{fsck} {device}", "in use", status=1)
-    guest.run(f"(echo umount {at} > /proc/svc)")
+    guest.run(f"echo umount {at} > /proc/svc")
     if fsck:
         guest.run(f"{fsck} {device}")
     if fsck == "fsck.btrfs":
         guest.run(f"{fsck} -d {device}", "3 subvolumes")
-    guest.run(f"(echo mount {device} {at} > /proc/svc)")
+    guest.run(f"echo mount {device} {at} > /proc/svc")
     guest.run(f"cmp /ext2/new {at}/new.bin")
     guest.run(f"cat '{at}/made/Entry number 29'", "29")
     if fsck == "fsck.btrfs":
         guest.run(f"cat {at}/snap/made/moved && stat -c %h {at}/links/b", "47")
         guest.run(f"for i in sub/text plain later; do cmp /ext2/text {at}/packed/$i || break; done && cmp /ext2/new {at}/packed/sub/new")
         guest.run(f"btrfs property get {at}/packed/plain", "compression=none")
-    guest.run(f"(echo umount {at} > /proc/svc)")
+    guest.run(f"echo umount {at} > /proc/svc")
     fat.passed(f"{disk.name}: {mkfs}, used{', ' + fsck if fsck else ''}")
 
 

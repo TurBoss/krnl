@@ -36,7 +36,7 @@ The order of the disks may change between boots, so prefer an ID to `/dev/blkN`.
     mount /dev/blk1p1 /usb rw
     umount /usb
 
-- Only uid 0 can do this. A volume is read only unless `rw` is given.
+- Only a writer with kCapSuper can do this: the shell of root, not the programs it starts. A volume is read only unless `rw` is given.
 - init starts a server for the volume: `ext2-srv`, `fat-srv`, `iso9660-srv` or `hfs-srv`, the first one that knows the format. ISO 9660 and HFS+
   are always read only. ext2, ext3 and ext4 stay read only if writing is not safe; the kernel log has the reason
   (see [device-model.md](device-model.md)). The journal of ext3 and ext4 is replayed after a power cut, no `fsck` is needed.

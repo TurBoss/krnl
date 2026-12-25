@@ -107,7 +107,7 @@ Build both kernels with kexec support and use an interactive shell as root.
 For example, after publishing the new build on an already mounted NFS export:
 
 ```sh
-kexec /nfs/x86_64/krnl.bzImage
+echo kexec /nfs/x86_64/krnl.bzImage > /proc/svc
 ```
 
 Use an absolute path visible to init. It reads the entire image before stopping
@@ -166,7 +166,7 @@ a guest runs after each handoff, see [vm.md](vm.md#aarch64).
 For a PINE A64+ already running a kexec-capable krnl, build with
 `ARCH=aarch64 PLATFORM=pine-a64-plus INTERACTIVE=1` and target
 `build/aarch64-pine-a64-plus/krnl.bin`. Publish that file on the NFS export
-and run `kexec /nfs/aarch64/krnl.bin` as root. Use a trusted image
+and run `echo kexec /nfs/aarch64/krnl.bin > /proc/svc` in the shell of root. Use a trusted image
 built for the current board. The manifest checks the board and detects
 transfer errors. The initial U-Boot boot still uses the FIT.
 

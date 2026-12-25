@@ -177,7 +177,7 @@ def read(guest, v, at):
 def change(guest, v, new, small):
     """The same steps on every type. Returns the free space in KiB that df shows at the end."""
     at = f"/{v.name}"
-    guest.run(f"(echo mount {v.device} {at} rw > /proc/svc)")
+    guest.run(f"echo mount {v.device} {at} rw > /proc/svc")
     if "hello.txt" in v.files:
         read(guest, v, at)
         guest.run(f"mv {at}/hello.txt '{at}/{LONG_DIR}/Hello moved.txt'")
@@ -206,18 +206,18 @@ def change(guest, v, new, small):
     guest.run(f"ls {at}", "new.bin", "renamed.txt", "grow.bin", "Made in krnl")
     v.files.update({"new.bin": new, "renamed.txt": small, "Made in krnl/Second.TXT": small, "grow.bin": new[:1500] + small})
     free = int(guest.run(f"df {at}", v.device).split()[-3])
-    guest.run(f"(echo umount {at} > /proc/svc)", timeout=120)
-    guest.run(f"(echo mount {v.device} {at} > /proc/svc)")
+    guest.run(f"echo umount {at} > /proc/svc", timeout=120)
+    guest.run(f"echo mount {v.device} {at} > /proc/svc")
     guest.run(f"shasum -a 256 {at}/new.bin /ext2/back", sha(new), sha(new[:5000] + bytes(65000)), timeout=120)
     guest.run(f"(echo -n > {at}/denied)", status=1)
-    guest.run(f"(echo umount {at} > /proc/svc)")
+    guest.run(f"echo umount {at} > /proc/svc")
     return free
 
 
 def fill_root(guest, v):
     """A root of 16 entries cannot grow: a name that does not fit fails, and fits after others are gone."""
     at = f"/{v.name}"
-    guest.run(f"(echo mount {v.device} {at} rw > /proc/svc)")
+    guest.run(f"echo mount {v.device} {at} rw > /proc/svc")
     made = 0
     while made < 16 and guest.works(f"(echo -n > {at}/F{made})"): # one entry each
         made += 1
@@ -232,7 +232,7 @@ def fill_root(guest, v):
     guest.run(f"mkdir '{at}/{LONG_DIR}/Grows in a chain'")
     v.files.update({"Two entries are needed": v.files["renamed.txt"], "F1": b""})
     free = int(guest.run(f"df {at}", v.device).split()[-3])
-    guest.run(f"(echo umount {at} > /proc/svc)")
+    guest.run(f"echo umount {at} > /proc/svc")
     return free
 
 

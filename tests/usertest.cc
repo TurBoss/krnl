@@ -90,6 +90,16 @@ extern "C" int main(int argc, char** argv) {
         const int32_t n = page.read(fd, 0);
         return printf("%.*s\n", n > 0 ? n : 0, page.data()), n <= 0;
     }
+    if (argc == 3 && !strcmp(argv[1], "svc")) { // <command>: what init answers, as a kErr code
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        const int32_t fd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
+        abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(argv[2]),
+                                    static_cast<uint32_t>(strlen(argv[2])), 0, 1);
+        wr.flags = abi::kSqeFlagWaitReply;
+        const int32_t r = fd < 0 ? fd : usr::ring_call(ring, wr);
+        return printf("svc: %d\n", r), r < 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "family")) { // the parent sees the wait fields of its blocked child, a sibling not
         const pid_t a = fork();
         if (a == 0) _exit(sleep(5) != 0);

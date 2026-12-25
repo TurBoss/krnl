@@ -272,6 +272,9 @@ def test_files(g):
     g.failed += not good
     if not good:
         print(f"FAIL: kill by uid 0 without kCapSuper: tmpfs-srv {before and before.group(1)} -> {after and after.group(1)}")
+    for command in ("kexec /none", "restart nosuch", "stop nosuch", "kill nosuch", "mount /dev/none /none", "umount /none", "load nosuch /none"):
+        g.check(f"usertest svc '{command}'", False, f"svc: {-4}")  # kErrPerm before the command
+    g.check("echo kexec /none | cat > /proc/svc; dmesg | grep -F '\"kexec /none\" of'", True, "refused, it has no kCapSuper")
     g.user("ann", "passwd ann", False)
 
 

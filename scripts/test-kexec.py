@@ -127,14 +127,18 @@ def test(build, ovmf, directory, q35, arm, linux, el2=False):
                 raise RuntimeError("Lost command line from Linux")
             if linux and smp not in console.boot:
                 raise RuntimeError("Missing CPU after Linux")
+            # The tool, started by the shell, has no kCapSuper; the shell of init has it and init logs the failures.
+            if b"needs kCapSuper" not in console.run("kexec /next"):
+                raise RuntimeError("kexec by a process without kCapSuper not refused")
             for name, error in failures:
-                if f"kexec failed ({error})".encode() not in console.run(f"kexec /{name}"):
+                console.run(f"echo kexec /{name} > /proc/svc")
+                if f"[init] kexec /{name} failed ({error})".encode() not in console.run(f"dmesg | grep 'kexec /{name} '"):
                     raise RuntimeError(f"Unexpected result loading {name}")
             for cycle in range(2):
                 marker = f"saved-{cycle}"
                 console.run(f"echo {marker} > /marker")
                 start = time.monotonic()
-                console.send(b"kexec /next\r")
+                console.send(b"echo kexec /next > /proc/svc\r")
                 console = Console(vm)
                 print(f"Command to shell prompt: {time.monotonic() - start:.2f} s")
                 if smp not in console.boot or (not arm and b"paging ready (bzimage" not in console.boot):
