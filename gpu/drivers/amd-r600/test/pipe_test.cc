@@ -469,6 +469,7 @@ struct Scene {
         d.base_vertex = base_vertex, d.base_instance = base_instance;
         P::State a, b;
         states(a, b);
+        b.rs.line_major = 1; // the PA's line parameters as the model has them (UNVERIFIED, emu.h line())
         dev()->pipe_reason = nullptr;
         const bool ok = dev()->pipe_draw_supported(dev(), a, d);
         if (!check(ok, "draw declined: %s %u", dev()->pipe_reason ? dev()->pipe_reason : "-", dev()->pipe_reason_val)) return;
@@ -715,6 +716,35 @@ void case_indices() {
             sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
             sc.draw(restart ? PipePrim::kTriangleStrip : PipePrim::kTriangles, n, 2, 1, true, restart ? 0 : 7);
             compare(sc, "indices", 8);
+        }
+    g_where = base;
+}
+
+// Hardware checklist: a long gradient line, 1 and 3 pixels wide, ends on pixel centres and off the grid. With the
+// PA's major-axis parameters (UNVERIFIED, emu.h line()) the pixels across the minor axis of a column match; with
+// GL 4.6 equation 14.5 they step by the slope
+void case_line_params() {
+    const std::string base = g_where;
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    const float ends[2][4] = {{4.5f, 10.5f, 59.5f, 30.5f}, {3.3f, 40.8f, 60.7f, 17.1f}};
+    for (uint32_t e = 0; e < 2; ++e)
+        for (float w : {1.0f, 3.0f}) {
+            char name[80];
+            snprintf(name, sizeof(name), ", line parameters %s, width %g", e ? "off the grid" : "on pixel centres", w);
+            g_where = base + name;
+            Scene sc;
+            sc.prog = &pr;
+            sc.color(0, PipeFmt::kR8G8B8A8Unorm);
+            float x0, y0, x1, y1;
+            ndc(ends[e][0], ends[e][1], 64, 48, x0, y0), ndc(ends[e][2], ends[e][3], 64, 48, x1, y1);
+            sc.vbuf(0, buf(std::vector<float>{x0, y0, 0.0f, 1.0f, x1, y1, 0.5f, 1.0f}), 16);
+            sc.vbuf(1, buf(std::vector<uint32_t>{0xff00ff00u, 0xff0000ffu}), 4); // green to red
+            sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+            sc.st.rs.line_width = w;
+            sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+            sc.draw(PipePrim::kLines, 2);
+            compare(sc, "line parameters", 0);
         }
     g_where = base;
 }
@@ -2424,6 +2454,7 @@ int main(int argc, char** argv) {
             run(case_attrib_value);
             run(case_indices);
             run(case_primitives);
+            run(case_line_params);
             run(case_instancing);
             run(case_uniforms);
             run(case_textures);

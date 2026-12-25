@@ -2540,7 +2540,8 @@ private:
     // fixed" (UNVERIFIED: a subpixel is 1/16 pixel, mesa r600_state.c:569 writes 12.4). PA_SC_LINE_CNTL
     // EXPAND_LINE_WIDTH 9 "expanded by the 1/cos(a)": a rectangle of the width; without it the width along the minor
     // axis. UNVERIFIED: no extension at the ends; the quad's corners carry the parameters of their end vertex, so
-    // parameters follow the major axis (parallelogram, as Vulkan non-strict lines) instead of GL's projection.
+    // parameters follow the major axis (parallelogram, as Vulkan non-strict lines) instead of GL's projection; the
+    // pipe test's reference draws them so too (pipe::Raster::line_major), case_line_params is the hardware check.
     void line(const Vtx* a, const Vtx* b, const Vtx* provoking, bool front = true, const double* dz = nullptr) {
         using namespace mm;
         ++count.lines;
