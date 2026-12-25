@@ -130,6 +130,7 @@ bool open_card(CardKind k, bool pipe = false) {
     g_rig.units = abi::kPipeFixedUnits, g_rig.fragment = fragment;
     g_rig.subpixel = 256; // PA_SU_VTX_CNTL QUANT_MODE 1/256 of emit_defaults
     g_rig.stipple4 = false; // the driver notes polygon stipple as missing
+    g_rig.outline_back = true; // emit_ds_state takes Batch::back
     // SX compares IEEE floats (R6xx_3D_Registers SX_ALPHA_REF): the software's threshold half a 16-bit step from the reference, clear of float rounding
     g_rig.alpha_bits = 16;
     // CB_COLOR*_INFO BLEND_FLOAT32 0, which 8-bit components require: source colours truncated to a 12-bit mantissa (R6xx_3D_Registers)

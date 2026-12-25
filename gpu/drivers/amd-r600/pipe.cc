@@ -334,15 +334,16 @@ void emit_colour_state(Commands& c, const P::State& st, const Draw& dr) {
 }
 
 // Late Z when the alpha test may drop pixels (the DB cannot know of the SX test)
-// Points and lines have no back face: BACKFACE_ENABLE only for polygons (GL 4.6 17.3.3)
-void emit_ds_state(Commands& c, const P::State& st, const Draw& dr, bool late, bool fill) {
+// Points and lines have no back face: BACKFACE_ENABLE only for polygons (GL 4.6 17.3.3); those of unfilled back
+// faces take the back state as the front one (GL 2.1 4.1.5, tnl::Batch::back)
+void emit_ds_state(Commands& c, const P::State& st, const Draw& dr, bool late, bool fill, bool back) {
     uint32_t control = 0;
     if (dr.has_z && st.ds.depth_test) {
         control |= 1u << 1 | static_cast<uint32_t>(st.ds.depth_func) << 4;
         if (st.ds.depth_write) control |= 1u << 2;
     }
     if (dr.has_z && dr.z.stencil && st.ds.stencil) {
-        const P::Stencil &f = st.ds.front, &k = fill ? st.ds.back : st.ds.front;
+        const P::Stencil &f = !fill && back ? st.ds.back : st.ds.front, &k = fill || back ? st.ds.back : st.ds.front;
         control |= 1u | (fill ? 1u << 7 : 0u);
         control |= static_cast<uint32_t>(f.func) << 8 | stencil_op(f.fail) << 11 | stencil_op(f.zpass) << 14 |
                    stencil_op(f.zfail) << 17;
@@ -471,7 +472,7 @@ bool pipe_draw_tris(FbDev* self, const P::State& st, const tnl::Batch& b) {
     emit_targets(c, dr);
     emit_colour_state(c, st, dr);
     const bool alpha_test = f.alpha_func != abi::PipeCompare::kAlways;
-    emit_ds_state(c, st, dr, alpha_test, b.fill);
+    emit_ds_state(c, st, dr, alpha_test, b.fill, b.back);
     emit_raster(c, st, dr);
     const uint32_t n = static_cast<uint32_t>(__builtin_popcount(units));
     emit_shaders(c, vs, vs_gprs, ps, ps_gprs, 2 + n, 3u);

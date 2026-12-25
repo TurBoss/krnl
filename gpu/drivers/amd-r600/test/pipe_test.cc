@@ -1912,6 +1912,46 @@ void case_geometry() {
 }
 
 // Culling, front faces, two-sided colours, flat and linear interpolation, provoking vertex, gl_FragCoord with both
+// Stencil writes of the outlines and vertices of unfilled polygons with the state of their face (GL 2.1 4.1.5),
+// then where each value landed
+void case_unfilled_stencil() {
+    g_where += ", unfilled stencil";
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    const Zs z = depth_target(PipeFmt::kZ24UnormS8Uint, sc.w, sc.h);
+    sc.zs = &z;
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t k = 0; k < 3 * 16; ++k) {
+        pos.insert(pos.end(), {frand(-1.0f, 1.0f), frand(-1.0f, 1.0f), 0.0f, 1.0f});
+        col.push_back(rnd() | 0xff000000u);
+    }
+    for (uint32_t k = 0; k < 2; ++k) { // a triangle over the target for each stencil value
+        pos.insert(pos.end(), {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1});
+        col.insert(col.end(), 3, k ? 0xff20e040u : 0xff4020e0u);
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.clear(abi::kPipeClearColor | abi::kPipeClearStencil, {0, 0, 0, 1}, 1.0f, 0);
+    sc.st.rs.flags = abi::kPipeRsFrontCcw | abi::kPipeRsPointSprite, sc.st.rs.point_size = 3;
+    sc.st.rs.poly_front = abi::PipePolyMode::kLine, sc.st.rs.poly_back = abi::PipePolyMode::kPoint;
+    P::DepthStencil& ds = sc.st.ds;
+    ds.stencil = true;
+    ds.front.func = ds.back.func = abi::PipeCompare::kAlways, ds.front.zpass = ds.back.zpass = abi::PipeStencilOp::kReplace;
+    ds.front.ref = 1, ds.back.ref = 2;
+    sc.draw(PipePrim::kTriangles, 3 * 16);
+    sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kFill;
+    ds.front.func = ds.back.func = abi::PipeCompare::kEqual, ds.front.zpass = ds.back.zpass = abi::PipeStencilOp::kKeep;
+    for (uint32_t k = 0; k < 2; ++k) {
+        ds.front.ref = ds.back.ref = static_cast<uint8_t>(k + 1);
+        sc.draw(PipePrim::kTriangles, 3, 3 * 16 + 3 * k);
+    }
+    compare(sc, "unfilled stencil", 10); // the end columns of lines (case_primitives)
+}
+
 // origins, point sprites, viewport and scissor
 void case_raster() {
     const std::string base = g_where;
@@ -2557,6 +2597,7 @@ int main(int argc, char** argv) {
             run(case_formats);
             run(case_images);
             run(case_depth_stencil);
+            run(case_unfilled_stencil);
             run(case_shadow);
             run(case_clipping);
             run(case_stream_out);
