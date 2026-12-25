@@ -78,7 +78,7 @@ struct Stats {
     uint32_t tex_kinds[8] = {};
     uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_border_lod = 0, tex_mirror = 0, level_targets = 0, focused = 0, split_levels = 0, split_sampled = 0, msaa[2] = {};
     uint32_t smooth_lines = 0, stippled_lines = 0, line_declined = 0, line_reuse = 0, few_lines = 0, vid_lines = 0, inst_lines = 0, idx_lines = 0;
-    uint32_t vid_idx_lines = 0, rel_drawn = 0, rel_pixels = 0, clip_drawn = 0, clip_pixels = 0;
+    uint32_t vid_idx_lines = 0, wide_restart = 0, rel_drawn = 0, rel_pixels = 0, clip_drawn = 0, clip_pixels = 0;
 };
 
 // Textured scenes: both filter in float, the 8-bit rounding of a result differs by 1 at most. Coordinates are
@@ -384,10 +384,12 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     // Lines of few vertices rarely draw no segment twice: those few tries stay non-indexed
     std::vector<uint16_t> idx(nv + rnd(8));
     const bool restart = chip.halti >= 0 && rnd(2);
+    // some restart indices past 16 bits, whose low half is a vertex of the draw: they match no index, so no restart
+    const bool wide = restart && idx.size() % 3 == 0;
     // expanded lines decline indexed draws before HALTI2: few of them there
     bool indexed = few ? false : lk ? rnd(chip.halti >= 2 ? 2 : 4) == 0 : rnd(2);
     for (uint32_t tries = 0; indexed; ++tries) {
-        for (uint16_t& i : idx) i = restart && rnd(8) == 0 ? 0xfffe : static_cast<uint16_t>(rnd(nv));
+        for (uint16_t& i : idx) i = restart && rnd(8) == 0 ? static_cast<uint16_t>(wide ? nv - 1 : 0xfffe) : static_cast<uint16_t>(rnd(nv));
         if (!repeats(idx, dr.prim, 0xfffe)) break;
         indexed = tri || tries < 64;
     }
@@ -396,7 +398,8 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         const uint32_t skip = rnd(3) == 0 ? 1 + rnd(6) : 0;
         std::vector<uint16_t> buf(skip, static_cast<uint16_t>(nv + 100));
         buf.insert(buf.end(), idx.begin(), idx.end());
-        st.ib.index_bytes = 2, st.ib.restart = restart, st.ib.restart_index = 0xfffe;
+        st.ib.index_bytes = 2, st.ib.restart = restart, st.ib.restart_index = wide ? 0x10000u | (nv - 1) : 0xfffe;
+        stats.wide_restart += wide;
         // expanded lines read the indices from their dwords: some buffers start in the middle of one
         const uint64_t ib = kIb + (lk && chip.halti >= 2 ? 2 * rnd(2) : 0);
         std::memcpy(r.display.data() + ib, buf.data(), buf.size() * 2);
@@ -479,7 +482,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     // streams per vertex buffer and the corner's
     // indexed: the corner and the positions of both ends, the VS reads the per-vertex attributes (HALTI2)
     const uint32_t lstreams = 3 + (second && !constant ? (st.vb[1].divisor ? 1 : dr.indexed ? 0 : 2) : 0);
-    const bool lidx = dr.indexed && (chip.halti < 2 || (st.ib.restart && prim != abi::PipePrim::kLineStrip));
+    const bool lidx = dr.indexed && (chip.halti < 2 || (st.ib.restart_fits() && prim != abi::PipePrim::kLineStrip));
     const bool ldecl = lk && (lidx || (lstipple && prim != abi::PipePrim::kLines) || chip.streams < lstreams);
     stats.smooth_lines += lsmooth && !ldecl, stats.stippled_lines += lstipple && !ldecl, stats.line_declined += ldecl;
     stats.inst_lines += lk && !ldecl && dr.instances > 1, stats.idx_lines += lk && !ldecl && dr.indexed;
@@ -493,7 +496,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         check(!r.fb.pipe_draw_supported(&r.fb, st, bdr) && r.fb.pipe_reason, "indices past the buffer declined");
         // and a strip's shaders for and without restarts are not the same
         bst = st, bst.ib.restart = !st.ib.restart;
-        check(r.fb.pipe_draw_supported(&r.fb, bst, dr) == (prim == abi::PipePrim::kLineStrip || !bst.ib.restart), "restarted lists and loops declined");
+        check(r.fb.pipe_draw_supported(&r.fb, bst, dr) == (prim == abi::PipePrim::kLineStrip || !bst.ib.restart_fits()), "restarted lists and loops declined");
         r.fb.pipe_reason = nullptr;
     }
     if (unsup == 2) ust.rs.flags |= abi::kPipeRsDiscard;
@@ -503,7 +506,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     // Restarted lists whose last primitive is partial: the primitive count of the draw commands misses the indices
     // that restarts shift into whole primitives
     const uint32_t per = dr.prim == abi::PipePrim::kLines ? 2 : dr.prim == abi::PipePrim::kTriangles ? 3 : 1;
-    const bool partial = dr.indexed && st.ib.restart && dr.count % per && chip.halti < 2;
+    const bool partial = dr.indexed && st.ib.restart_fits() && dr.count % per && chip.halti < 2;
     if ((unsup >= 1 && unsup <= 4) || emu || ldecl || partial) {
         check(!r.fb.pipe_draw_supported(&r.fb, ust, udr) && r.fb.pipe_reason, "unsupported draw declined", unsup);
         check(!r.fb.pipe_draw(&r.fb, ust, udr), "declined draw not drawn", unsup);
@@ -1920,7 +1923,7 @@ int main(int argc, char** argv) {
     std::printf("vivante-gc lines: %u smooth, %u stippled drawn, %u declined as predicted, %u after checks with other options, %u of 0 to 2"
                 " vertices, %u by the vertex id, %u instanced, %u indexed (%u by the vertex id)\n", st.smooth_lines, st.stippled_lines, st.line_declined, st.line_reuse,
                 st.few_lines, st.vid_lines, st.inst_lines, st.idx_lines, st.vid_idx_lines);
-    std::printf("vivante-gc relative addressing: %u scenes drawn on %u pixels; clip distances: %u scenes drawn on %u pixels\n",
-                st.rel_drawn, st.rel_pixels, st.clip_drawn, st.clip_pixels);
+    std::printf("vivante-gc relative addressing: %u scenes drawn on %u pixels; clip distances: %u scenes drawn on %u pixels; %u restart indices"
+                " past 16 bits\n", st.rel_drawn, st.rel_pixels, st.clip_drawn, st.clip_pixels, st.wide_restart);
     return g_fails ? 1 : 0;
 }

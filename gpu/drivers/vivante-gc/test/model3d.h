@@ -379,7 +379,10 @@ inline void Gpu::draw_prims(uint32_t prim, uint32_t start, uint32_t n, uint32_t 
         uint8_t b[4] = {};
         vrd(uint64_t{st(0x0644)} + uint64_t{start + i} * isz, b, isz);
         const uint32_t v = b[0] | b[1] << 8 | b[2] << 16 | static_cast<uint32_t>(b[3]) << 24;
-        idx[i] = restart && v == restart_index ? ~0u : v + offset;
+        // UNVERIFIED: FE_PRIMITIVE_RESTART_INDEX compared in the index width (Mesa never sets a wider one); the model
+        // takes the narrow compare, under which a wider index would restart
+        const uint32_t rmask = isz >= 4 ? ~0u : (1u << 8 * isz) - 1u;
+        idx[i] = restart && v == (restart_index & rmask) ? ~0u : v + offset;
     }
     std::vector<uint32_t> todo;
     for (uint32_t v : idx)

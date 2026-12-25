@@ -120,7 +120,10 @@ same plan. A draw:
 - counts primitives in DRAW_PRIMITIVES and DRAW_INDEXED_PRIMITIVES (Mesa etnaviv_context.c:404 and 652); draws of no
   whole primitive, or of polygons with both faces culled, emit nothing (GL culls polygons only). The FE is taken to
   read the indices of those primitives, restarts included (UNVERIFIED): restarted line or triangle lists whose index
-  count leaves a partial primitive are declined, as restarts may shift those indices into a whole one;
+  count leaves a partial primitive are declined, as restarts may shift those indices into a whole one. A restart
+  index past the index type's range matches no index (GL 4.6 section 10.3.6): restart is off then
+  (`IndexBuffer::restart_fits()`), since FE_PRIMITIVE_RESTART_INDEX may compare in the index width only (UNVERIFIED,
+  Mesa never sets a wider one; the model compares narrow);
 - picks the shader variants by `CgOptions`: GL's clip range unless kPipeRsClipHalfZ, R/B swapped colour for R8G8B8A8
   targets, and attribute locations without a bound attribute read as uniforms (their `attrib_value`), so constant
   attributes need neither a stream nor an upload;

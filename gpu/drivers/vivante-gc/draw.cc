@@ -652,7 +652,7 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p, bool line
     // The FE takes the indices of whole primitives (UNVERIFIED): restarts may shift the last partial one into a whole;
     // DRAW_INSTANCED (HALTI2) counts the indices
     const uint32_t per = p.prim == r3::kPrimLines ? 2 : p.prim == r3::kPrimTriangles ? 3 : 1;
-    if (dr.indexed && st.ib.restart && dr.count % per && !d.id.has(Feat::kHalti2))
+    if (dr.indexed && st.ib.restart_fits() && dr.count % per && !d.id.has(Feat::kHalti2))
         return decline(self, "restarted list ending in a partial primitive", dr.count);
     if (tris && (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill))
         return decline(self, "polygon mode");
@@ -685,7 +685,7 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p, bool line
         const uint32_t ib = st.ib.index_bytes;
         if (ib != 1 && ib != 2 && ib != 4) return decline(self, "index size", ib);
         if (ib == 4 && !d.id.has(Feat::kIndices32)) return decline(self, "32-bit indices");
-        if (st.ib.restart && !d.id.has(Feat::kHalti0)) return decline(self, "primitive restart");
+        if (st.ib.restart_fits() && !d.id.has(Feat::kHalti0)) return decline(self, "primitive restart");
     }
     p.width = p.height = ~0u;
     const bool split = multi(target_tiling(d));
@@ -959,8 +959,10 @@ void emit_vertex(Cmds& c, const Device& d, const P::State& st, const P::Draw& dr
         const uint32_t type = st.ib.index_bytes == 1 ? 0u : st.ib.index_bytes == 2 ? 1u : 2u;
         // DRAW_INSTANCED starts at the first index of the buffer (Mesa etnaviv_context.c:501)
         c.state(r3::kIndexBase, gpu_addr(st.ib.mem.vram) + (p.instanced_cmd ? dr.first * st.ib.index_bytes : 0u));
-        c.state(r3::kIndexControl, type | (st.ib.restart ? 0x100u : 0u));
-        if (st.ib.restart) c.state(r3::kRestartIndex, st.ib.restart_index);
+        // a restart index past the index type's range matches no index (GL 4.6 section 10.3.6): restart off, whatever
+        // width FE_PRIMITIVE_RESTART_INDEX compares in
+        c.state(r3::kIndexControl, type | (st.ib.restart_fits() ? 0x100u : 0u));
+        if (st.ib.restart_fits()) c.state(r3::kRestartIndex, st.ib.restart_index);
     }
 }
 
@@ -1205,7 +1207,7 @@ bool line_setup(FbDev* self, const P::State& st, const P::Draw& dr, LineDraw& L)
     // no CPU pass over the indices: the VS reads them and the per-vertex attributes with LOAD (HALTI2); restarts
     // re-pair the vertices of lists and close the loops of each part
     if (dr.indexed && !g_lim.ints()) return decline(self, "indexed smooth or stippled lines before HALTI2 (LOAD)");
-    if (dr.indexed && st.ib.restart && dr.prim != abi::PipePrim::kLineStrip) return decline(self, "restarted line lists and loops");
+    if (dr.indexed && st.ib.restart_fits() && dr.prim != abi::PipePrim::kLineStrip) return decline(self, "restarted line lists and loops");
     const uint32_t ib_bytes = st.ib.index_bytes;
     if (dr.indexed && ib_bytes != 1 && ib_bytes != 2 && ib_bytes != 4) return decline(self, "index size", ib_bytes);
     if (dr.indexed && (uint64_t{dr.first} + dr.count) * ib_bytes > st.ib.mem.size) return decline(self, "indices beyond the index buffer");
@@ -1264,7 +1266,7 @@ bool line_setup(FbDev* self, const P::State& st, const P::Draw& dr, LineDraw& L)
         pull_off[loc] = static_cast<uint32_t>(off), pull_stride[loc] = vb.stride;
         pull_last[loc] = last < 0xffffffffu ? static_cast<uint32_t>(last) : 0xffffffffu;
     }
-    if (dr.indexed) o.pull.index_bytes = static_cast<uint8_t>(ib_bytes), o.pull.index_unit = 0, o.pull.restart = st.ib.restart;
+    if (dr.indexed) o.pull.index_bytes = static_cast<uint8_t>(ib_bytes), o.pull.index_unit = 0, o.pull.restart = st.ib.restart_fits();
     LineShader* lv = line_shader(*obj(st.vs), vs, &o, false, false);
     LineShader* lf = lv ? line_shader(*obj(st.fs), fs, nullptr, smooth, stipple) : nullptr;
     if (!lv || !lf) return decline(self, "out of memory");
