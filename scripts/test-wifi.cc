@@ -578,6 +578,20 @@ void test_wpa2_psk_ccmp() {
     sta.rx_80211_frame(group.data(), group.size(), -42, 256);
     CHECK(sta.rx_eth_pop(&eth_rx, &eth_len, &tok) && eth_len == 214 && sta.rx_group_ok == 2);
 
+    // A repeated M3 is answered, but keeps the keys and their packet numbers: old frames stay old, no nonce comes twice.
+    const size_t answers = mr.tx_log.size();
+    auto again_llc = make_eapol_key_llc(m3_info, 16, 3, anonce, kde_wrapped, sizeof(kde_wrapped), ap_ptk);
+    auto again = make_ap_data_plain(bssid, sta_mac, bssid, again_llc.data(), again_llc.size(), true, 0);
+    sta.rx_80211_frame(again.data(), again.size(), -42, 257);
+    CHECK(mr.tx_log.size() == answers + 1 && sta.state == WifiState::kConnected);
+    sta.rx_80211_frame(group.data(), group.size(), -42, 258);
+    sta.rx_80211_frame(rx_tid0.data(), rx_tid0.size(), -42, 259);
+    CHECK(!sta.rx_eth_has_pending());
+    CHECK(sta.tx_eth(eth_tx, 60));
+    const auto& next_tx = mr.tx_log.back().data;
+    dlen = ccmp_decrypt_frame(ap_ptk + 32, next_tx.data(), 24, next_tx.data() + 24, next_tx.size() - 24, ap_dec, &tx_pn, nullptr);
+    CHECK(dlen == 54 && tx_pn == 2);
+
     // Reconnect while connected to an uncached AP2 -> must deauth & scan!
     CHECK(sta.connect_open(reinterpret_cast<const uint8_t*>("OtherAP"), 7, 300) == 0);
     CHECK(sta.state == WifiState::kScanning);

@@ -62,7 +62,6 @@ constexpr uint32_t kWifiCap2Ghz     = 1u << 0;
 constexpr uint32_t kWifiCap5Ghz     = 1u << 1;
 constexpr uint32_t kWifiCap6Ghz     = 1u << 2;
 constexpr uint32_t kWifiCapHwCrypto = 1u << 3; // hardware crypto offload (reserved)
-constexpr uint32_t kWifiCapFullmac  = 1u << 4; // firmware-managed MLME (reserved)
 
 // Minimal, orthogonal hardware driver interface.
 // Drivers only implement radio primitives (freq, BSSID/filter, raw 802.11 TX/RX);
@@ -92,6 +91,41 @@ struct BlockAck {
     uint8_t token = 0;
     uint32_t deadline = 0;
     uint32_t tx_batches = 0, rx_frames = 0, notifications = 0;
+};
+
+struct WifiSta;
+
+struct FullmacJoin {
+    const uint8_t *bssid, *ssid;
+    size_t ssid_len;
+    uint16_t freq_mhz;
+    WifiSec sec;
+    WifiCipher pairwise, group;
+    const uint8_t* ie; // RSN or WPA element of the association request
+    size_t ie_len;
+    const uint8_t* wep_key;
+    size_t wep_key_len;
+};
+
+struct FullmacKey {
+    WifiCipher cipher;
+    uint8_t index;
+    const uint8_t* peer; // null: the group key
+    const uint8_t* key;  // TKIP: followed by the MIC keys of the AP and of the station
+    size_t len;
+    uint64_t rx_pn;      // of the last frame the AP has sent with it
+};
+
+// Radio whose firmware scans, associates and encrypts by itself. The key handshake and the choice of the AP stay in WifiSta.
+struct FullmacOps {
+    bool (*scan)(void* ctx, const uint8_t* ssid, size_t ssid_len) = nullptr; // no SSID: every network
+    bool (*join)(void* ctx, const FullmacJoin& join) = nullptr;
+    void (*leave)(void* ctx, const uint8_t bssid[6], uint16_t reason) = nullptr;
+    bool (*set_key)(void* ctx, const FullmacKey& key) = nullptr; // after the frames sent before it
+    bool (*tx_eth)(void* ctx, const uint8_t* frame, size_t len) = nullptr;
+    // Hands events and frames to the fullmac_ functions of `sta`; ms until it has to be called again, 0 without a timer
+    uint32_t (*poll)(void* ctx, WifiSta& sta, uint32_t now_ms) = nullptr;
+    int16_t (*rssi)(void* ctx) = nullptr;
 };
 
 struct WifiRadio {
@@ -126,6 +160,7 @@ struct WifiRadio {
     void (*kick_ba)(void* ctx) = nullptr;
     bool prefer_5ghz = false;
     bool passive_scan = false; // only join recently observed, on-channel beacons
+    const FullmacOps* fullmac = nullptr; // instead of the functions for 802.11 frames and channels
 };
 
 constexpr size_t kMaxBss      = 32;
@@ -167,6 +202,7 @@ struct WifiSta {
     size_t   bss_count = 0;
     size_t   scan_idx = 0;
     uint32_t scan_next_ms = 0;
+    bool     scan_done = false; // fullmac
     uint16_t cur_freq_mhz = 2412;
 
     // Pending / active target credentials
@@ -208,6 +244,7 @@ struct WifiSta {
     uint8_t    anonce[32]{};
     uint8_t    ptk[64]{}; // KCK[16], KEK[16], TK[16], RX_MIC[8], TX_MIC[8]
     bool       ptk_valid = false;
+    bool       ptk_fresh = false; // derived, but not installed yet
     uint8_t    gtk[32]{}; // TK[16], RX_MIC[8], TX_MIC[8]
     uint8_t    gtk_id = 1;
     bool       gtk_valid = false;
@@ -250,6 +287,8 @@ struct WifiSta {
 
     // Drives scan channel hopping and auth/assoc/handshake timers. Returns next wake delta in ms (0 = idle).
     uint32_t tick(uint32_t now_ms);
+    uint32_t tick_fullmac(uint32_t now_ms);
+    uint32_t end_scan(uint32_t now_ms);
     // Drains pending 802.11 frames from the radio.
     void poll_rx(uint32_t now_ms);
     // Feeds a single received 802.11 frame directly (useful for radio poll & host tests).
@@ -261,6 +300,14 @@ struct WifiSta {
     bool rx_eth_has_pending() const { return eth_rx_head != eth_rx_tail; }
     bool rx_eth_pop(const volatile uint8_t** frame_out, uint32_t* len_out, uint32_t* token_out);
     void rx_eth_repost(uint32_t token);
+
+    // From FullmacOps::poll
+    void fullmac_bss(const uint8_t bssid[6], uint16_t capability, uint16_t freq_mhz, const uint8_t* ies, size_t len, int16_t rssi_dbm);
+    void fullmac_scan_done() { scan_done = true; }
+    void fullmac_joined();
+    void fullmac_link_lost(const char* why);
+    bool fullmac_rx_room() const { return ((eth_rx_tail + 1u) & (kEthRxSlots - 1u)) != eth_rx_head; }
+    void fullmac_rx_eth(const uint8_t* frame, size_t len);
 
     bool link_up() const { return state == WifiState::kConnected; }
     bool get_bss(uint32_t index, WifiBss* out) const;
