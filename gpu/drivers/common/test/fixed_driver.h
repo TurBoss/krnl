@@ -883,6 +883,85 @@ LodCheck lod_check(P::State& st, uint32_t units, const fb::tnl::Batch& b, const 
     return c;
 }
 
+// The triangles tnl makes of a draw, kept for the reference and passed on to the card
+std::vector<float> g_tnl_tris;
+fb::tnl::Batch g_tnl_last;
+bool keep_tris(fb::FbDev* d, const P::State& st, const fb::tnl::Batch& b) {
+    g_tnl_tris.insert(g_tnl_tris.end(), b.data, b.data + size_t{b.verts} * b.stride), g_tnl_last = b;
+    return d->draw_tris(d, st, b);
+}
+
+// Smooth lines and points of a card that blends: tnl's alpha ramps (closest modes, noted), drawn as the software draws
+// the same triangles; their error against the box filter is fixed_test's (gpu-srv/test). Cards without source alpha
+// blending keep the noted aliased primitives.
+void test_smooth(uint32_t rounds) {
+    using F = abi::PipeBlendFactor;
+    const abi::PipeCaps& caps = g_rig.caps;
+    if (jumping() || !(caps.blend_src >> static_cast<uint32_t>(F::kSrcAlpha) & 1) || !(caps.blend_dst >> static_cast<uint32_t>(F::kOneMinusSrcAlpha) & 1)) return;
+    g_rig.open();
+    uint32_t worst = 0, compared = 0;
+    std::set<std::string> others;
+    for (uint32_t r = 0; r < rounds; ++r) {
+        const bool points = r & 1;
+        g_where = g_rig.name + (points ? ", smooth points " : ", smooth lines ") + std::to_string(r);
+        auto f = std::make_unique<P::Fixed>();
+        std::unique_ptr<P::State> st(new_state(*f));
+        const PipeFmt cf = g_rig.color_fmts[0], zf = g_rig.depth_for ? g_rig.depth_for(cf) : PipeFmt::kNone; // as the pictures draw
+        if (g_rig.color_target) g_rig.color_target(cf);
+        st->ncolor = 1, st->color[0] = window(cf, kColorAt), st->vp = {0, 0, kW, kH, 0, 1};
+        if (zf != PipeFmt::kNone) st->zs = window(zf, g_rig.depth_at);
+        plain_env(f->unit[0].env);
+        P::Blend& b = st->blend[0];
+        b.enable = true, b.src_rgb = b.src_a = F::kSrcAlpha, b.dst_rgb = b.dst_a = F::kOneMinusSrcAlpha;
+        if (r >> 1 & 1) b.src_a = F::kZero, b.dst_a = F::kOne; // the destination alpha kept, for cards that do not blend it
+        st->rs.flags |= points ? abi::kPipeRsPointSmooth : abi::kPipeRsLineSmooth;
+        st->rs.line_width = frnd(0.5f, 6), st->rs.point_size = frnd(0.5f, 12);
+        float color[4];
+        rand_reg(color), color[3] = 1;
+        for (int k = 0; k < 4; ++k) memcpy(&st->attrib_value[abi::kFixedColor][k], &color[k], 4);
+        std::vector<float> pos;
+        for (uint32_t i = 0; i < 8; ++i) pos.insert(pos.end(), {frnd(-0.9f, 0.9f), frnd(-0.9f, 0.9f), 0.0f, 1.0f});
+        st->nattrib = 1, st->attrib[0] = {static_cast<uint8_t>(abi::kFixedPosition), 0, PipeFmt::kR32G32B32A32Float, 0};
+        st->vb[0] = {{reinterpret_cast<uintptr_t>(pos.data()), pos.size() * 4}, 16, 0};
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = 1, rand4(c.color, 0, 1);
+        bool ok = clear_both(*st, c);
+        P::Draw d;
+        d.prim = points ? abi::PipePrim::kPoints : static_cast<abi::PipePrim>(1 + rnd(3)), d.count = 8;
+        g_notes.clear(), g_tnl_tris.clear();
+        fb::tnl::Cursor at;
+        fb::tnl::Result res;
+        do {
+            uint32_t budget = 1u << 16;
+            res = fb::tnl::draw(dev(), *st, d, at, budget, keep_tris);
+        } while (res == fb::tnl::Result::kMore);
+        g_rig.finish();
+        ok &= res == fb::tnl::Result::kDone;
+        check(ok && g_notes.erase(points ? "smooth points" : "smooth lines"), "%s: draw", g_where.c_str());
+        if (!g_notes.empty()) { // the card draws the ramps in a closest mode of its own (as flat alpha)
+            for (const std::string& n : g_notes) others.insert(n);
+            continue;
+        }
+        ++compared;
+        fb::tnl::Batch all = g_tnl_last;
+        all.data = g_tnl_tris.data(), all.verts = static_cast<uint32_t>(g_tnl_tris.size() / std::max(all.stride, 1u));
+        if (all.verts) on_reference(*st, nullptr, &all);
+        const std::vector<uint32_t> hw = pixels(st->color[0], true), ref = pixels(st->color[0], false);
+        // the ramps rise by 255 a pixel: the card's grid of subpixel steps moves them by up to 255 / subpixel
+        const uint32_t grid = static_cast<uint32_t>(std::ceil(255.0f / std::max(g_rig.subpixel, 1.0f)));
+        const uint32_t tol = (P::fmt_info(st->color[0].fmt).bytes == 2 ? 9 : 2) + grid; // a step of 5 bits
+        uint32_t differ = 0, cover = 0;
+        for (uint32_t i = 0; i < hw.size(); ++i) {
+            const uint32_t dist = distance(st->color[0].fmt, hw[i], ref[i]);
+            cover += ref[i] != ref[0], differ += dist > tol, worst = std::max(worst, dist);
+        }
+        check(differ <= 4 + cover / 100, "%s: %u of %u pixels differ", g_where.c_str(), differ, cover);
+    }
+    std::string modes;
+    for (const std::string& n : others) modes += (modes.empty() ? ", not compared where the card noted: " : ", ") + n;
+    printf("%-18s %u scenes of smooth lines and points, %u compared, largest difference %u%s\n", g_rig.name.c_str(), rounds, compared, worst, modes.c_str());
+}
+
 void test_pictures(uint32_t rounds) {
     const SceneSel& sel = scene_sel();
     static uint32_t passes;
@@ -1282,6 +1361,8 @@ void test_pictures(uint32_t rounds) {
     printf("%-18s %lu scenes (%lu in software, %lu closest%s), %lu pixels drawn, %lu differ; %s\n", g_rig.name.c_str(), static_cast<unsigned long>(t.scenes),
            static_cast<unsigned long>(t.software), static_cast<unsigned long>(t.closest), sat, static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),
            g_rig.counts().c_str());
+    const uint64_t seed = g_seed; // the tests after keep their scenes
+    test_smooth(rounds / 4 + 4), g_seed = seed;
 }
 
 // Two triangles from (x0, 0) to (x1, h), the corners with the coordinates tc for unit 0
