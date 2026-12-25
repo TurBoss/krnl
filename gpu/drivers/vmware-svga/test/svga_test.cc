@@ -1597,10 +1597,14 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         }
         if (so_on && xs() % 5 == 0) st.rs.flags |= abi::kPipeRsDiscard, rs.rs.flags |= abi::kPipeRsDiscard, ++ds.so_discards;
         // A segment drawn again the other way is another primitive, which GL's invariance rule leaves free (GL 4.6 appendix
-        // A): Equal and NotEqual against the depth the first one wrote would compare its last bits
+        // A): Equal and NotEqual against the depth the first one wrote would compare its last bits, as would every test
+        // but Always and Never against the depth it writes
         const bool lprim = dr.prim == Q::kLines || dr.prim == Q::kLineStrip || dr.prim == Q::kLineLoop ||
                            dr.prim == Q::kLinesAdj || dr.prim == Q::kLineStripAdj;
-        if (lprim && st.ds.depth_test && (st.ds.depth_func == abi::PipeCompare::kEqual || st.ds.depth_func == abi::PipeCompare::kNotEqual)) {
+        const abi::PipeCompare zfn = st.ds.depth_func;
+        const bool ztie = zfn == abi::PipeCompare::kEqual || zfn == abi::PipeCompare::kNotEqual ||
+                          (st.ds.depth_write && zfn != abi::PipeCompare::kAlways && zfn != abi::PipeCompare::kNever);
+        if (lprim && st.ds.depth_test && ztie) {
             std::vector<uint32_t> id;
             for (uint32_t i = 0; i < dr.count; ++i) {
                 uint32_t v = dr.first + i;
