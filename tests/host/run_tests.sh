@@ -5,7 +5,7 @@
 cd "$(dirname "$0")/../.." || exit 1
 B=objs/host/bin
 mkdir -p $B objs/host/spirv-test/work objs/host/swpipe-test/out
-F="-std=c++20 -O1 -g -Wall -Wextra -Iinclude -Iuser -Igpu -isystem rivr -isystem rivr/comp"
+F="-std=c++20 -ffp-contract=off -O1 -g -Wall -Wextra -Iinclude -Iuser -Igpu -isystem rivr -isystem rivr/comp"
 LIBS="-no-pie rivr/build/librivr.a -lpthread" # the JIT of the software pipe
 (. scripts/host-rivr.sh) > $B/librivr.build.log 2>&1 || echo "librivr: BUILD FAILED" # up to date with the rivr pin
 UB="-fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all" # JIT code has no function type signature

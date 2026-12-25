@@ -19,6 +19,7 @@
 #include "codegen/target.h"
 #include "comp/compile.h"
 #include "comp/ir.h"
+#include "core/util/jit_target.h"
 #include "core/util/jit_vlen.h"
 
 #include <atomic>
@@ -499,17 +500,8 @@ struct Builder {
         for (uint32_t l = 0; l < nslots(); ++l) r.v[l] = op1(op, fty(), a.v[l]);
         return r;
     }
-    Lane4 fFma(const Lane4& a, const Lane4& b, const Lane4& c, bool has_fma) {
-        if (has_fma) {
-            Lane4 r;
-            for (uint32_t l = 0; l < nslots(); ++l) {
-                ::Inst* i = f->newInst(::Op::FMA, fty(), bb, IRFunc::zeroLoc, a.v[l], b.v[l], c.v[l]);
-                r.v[l] = add(i);
-            }
-            return r;
-        }
-        return fOp2(::Op::FAdd, fOp2(::Op::FMul, a, b), c);
-    }
+    // Product rounded before the sum on every ISA (GLSL 4.60 section 4.7.1 allows a fused one)
+    Lane4 fMad(const Lane4& a, const Lane4& b, const Lane4& c) { return fOp2(::Op::FAdd, fOp2(::Op::FMul, a, b), c); }
     Lane4 fOp2(::Op op, const Lane4& a, const Lane4& b) {
         Lane4 r;
         for (uint32_t l = 0; l < nslots(); ++l) r.v[l] = op2(op, fty(), a.v[l], b.v[l]);
@@ -667,7 +659,7 @@ static CfShape cf_shape(const Module& m) {
     return s;
 }
 
-static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround, bool has_fma, bool has_fminmax, bool is64, const Module& m,
+static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround, bool has_fminmax, bool is64, const Module& m,
                         const uint32_t* cb_bases, const uint16_t* cb_bindings, const uint32_t* cb_vec4s,
                         uint32_t cb_count, uint32_t vertices, const HelperIds& H) {
     if (m.code.size() > kMaxCode) return false;
@@ -1280,7 +1272,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
                     if (dm >> c & 1)
-                        resF[c] = B.fFma(fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods), fetchF(in.src[2], c, mods), has_fma);
+                        resF[c] = B.fMad(fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods), fetchF(in.src[2], c, mods));
                 break;
 
             case gpu::shader::Op::kDiv:
@@ -1296,7 +1288,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 const uint32_t nc = in.op == gpu::shader::Op::kDp2 ? 2 : in.op == gpu::shader::Op::kDp3 ? 3 : 4;
                 Lane4 acc = B.fOp2(::Op::FMul, fetchF(in.src[0], 0, mods), fetchF(in.src[1], 0, mods));
                 for (uint32_t k = 1; k < nc; ++k)
-                    acc = B.fFma(fetchF(in.src[0], k, mods), fetchF(in.src[1], k, mods), acc, has_fma);
+                    acc = B.fMad(fetchF(in.src[0], k, mods), fetchF(in.src[1], k, mods), acc);
                 for (uint32_t c = 0; c < 4; ++c)
                     if (dm >> c & 1) resF[c] = acc;
                 break;
@@ -2088,16 +2080,12 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
         if (hit && hit->hash == h) return hit;
     }
 
-    const char* targetName = hostTarget();
-    if (!targetName) return nullptr;
-    const std::unique_ptr<Target> owned(targetByName(targetName)); // keeps state: one for each compilation
+    const std::unique_ptr<Target> owned = gpu::jit_host_target();
     Target* const T = owned.get();
     if (!T) return nullptr;
-    enableHostExts(*T, false);
 
     const bool use_vec = (T->features & FT_VEC) && T->vec.width(IT_VF32) == 16;
     const bool has_fround = (T->features & FT_FROUND) != 0;
-    const bool has_fma = (T->features & FT_FMA) != 0;
 
     IRModule M;
     M.wordBits = T->wordBits();
@@ -2136,7 +2124,7 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
 
     const bool is64 = T->wordBits() == 64;
     const bool has_fminmax = (T->features & FT_FMINMAX) != 0;
-    if (!emit_shader(M, use_vec, T->vec.partial, has_fround, has_fma, has_fminmax, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
+    if (!emit_shader(M, use_vec, T->vec.partial, has_fround, has_fminmax, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
 
     ::Vec<JitSym> hostSyms;
     auto regSym = [&](const char* name, void* addr) { hostSyms.push(JitSym{name, addr}); };
@@ -2175,6 +2163,7 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
 
     CompileOptions opt;
     opt.optLevel = 2;
+    opt.contract = false; // the same results on every ISA
     StrBuf err;
     if (!jitCompileIR(M, *T, opt, c->img, c->obj, &err, &hostSyms)) {
         gpu::destroy(c);

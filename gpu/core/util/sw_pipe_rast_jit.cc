@@ -664,7 +664,8 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
     return true;
 }
 
-static JitCache gRtCache, gRtGroupCache, gDsCache, gInterpCache, gTex2dCache, gVFetchCache;
+static JitCache gRtCache, gRtGroupCache, gDsCache, gInterpCache, gVFetchCache;
+static JitCache gTex2dCache{true}; // bilinear taps with fused multiply-adds: docs/sw-pipe.md "Conformance"
 
 static bool emit_vfetch_ir(IRModule& M, const Target& T, PipeFmt fmt) {
     uint32_t bytes = 0, comps = 0;

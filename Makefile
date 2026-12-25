@@ -3112,6 +3112,11 @@ GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_webs.o $(U
 	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_pipe_geom.o $(USER_DIR)/gpu_sw_pipe_rast.o $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/gpu_sw_pipe_rast_jit.o) $(USER_DIR)/gpu_sw_pipe_blit.o \
 	$(USER_DIR)/gpu_sw_pipe_fixed.o $(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/gpu_sw_2d_jit.o,$(USER_DIR)/gpu_sw_nojit.o) $(USER_DIR)/gpu_sw_compute.o
 GPU_SRV_OBJS := $(USER_DIR)/gpu_srv_pipe.o $(USER_DIR)/gpu_srv_sw.o $(USER_DIR)/gpu_srv_draw2d.o $(USER_DIR)/gpu_srv_draw2d_fs.o $(USER_DIR)/gpu_srv_drm_cs.o $(USER_DIR)/gpu_srv_drm_ctl.o
+# The GPU core computes as written: the same results on ISAs with and without fused multiply-add (docs/sw-pipe.md)
+$(USER_DIR)/gpu_%.o: private USER_CXXFLAGS += -ffp-contract=off
+$(PIC_DIR)/gpu_%.o: private USER_PIC_CXXFLAGS += -ffp-contract=off
+$(USER_DIR)/gl_shader_interp.o: private USER_CXXFLAGS += -ffp-contract=off
+$(PIC_DIR)/gl_shader_interp.o: private USER_PIC_CXXFLAGS += -ffp-contract=off
 
 $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_glsl_spirv.o: $(wildcard gpu/core/shader/spirv/*)
 $(USER_DIR)/gpu_shader_%.o: gpu/core/shader/%.cc $(GPU_CORE_HDRS)

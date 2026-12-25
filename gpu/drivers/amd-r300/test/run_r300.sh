@@ -7,7 +7,7 @@ cd "$(dirname "$0")/../../../.." || exit 1
 out=objs/r300-test
 mkdir -p $out
 . scripts/host-rivr.sh
-flags="-std=c++20 -O2 -g -Wall -Wextra -fno-rtti -Igpu/drivers/amd-r300/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -isystem rivr -isystem rivr/comp -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+flags="-std=c++20 -ffp-contract=off -O2 -g -Wall -Wextra -fno-rtti -Igpu/drivers/amd-r300/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -isystem rivr -isystem rivr/comp -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
 # an object is current when it is newer than every file of its dependency list
 stale() {
     [ -f "$1" ] && [ -f "$1.d" ] || return 0

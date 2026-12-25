@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../../../.." || exit 1
 mkdir -p objs/svga-test
 . scripts/host-objs.sh
 . scripts/host-rivr.sh || exit 1 # the JIT of the software pipe
-flags="-std=c++20 -O2 -g -Wall -Wextra -fno-rtti -Igpu/drivers/vmware-svga/test/shadow -Iinclude -Iuser -Igpu -I.
+flags="-std=c++20 -ffp-contract=off -O2 -g -Wall -Wextra -fno-rtti -Igpu/drivers/vmware-svga/test/shadow -Iinclude -Iuser -Igpu -I.
        -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
 # The shader IR, its interpreter and the software pipe: the reference of the draws and what the model runs them on
 lib="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc tests/host/shader-test/host_usr.cc
@@ -17,7 +17,7 @@ objs=""
 for src in $lib; do
     o=objs/svga-test/lib_$(basename "${src%.cc}").o
     if host_stale "$o"; then
-        ${CXX:-g++} -std=c++20 -O2 -g -Iinclude -Iuser -Igpu -I. -isystem rivr -isystem rivr/comp -MD -c "$src" -o "$o" || exit 1
+        ${CXX:-g++} -std=c++20 -ffp-contract=off -O2 -g -Iinclude -Iuser -Igpu -I. -isystem rivr -isystem rivr/comp -MD -c "$src" -o "$o" || exit 1
     fi
     objs="$objs $o"
 done

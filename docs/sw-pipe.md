@@ -36,12 +36,21 @@ conversions exactly as the interpreter, in float arithmetic without doubles; tes
 compares both bit for bit. The alpha test compares in the fixed point of the draw buffer (compatibility section
 17.3.2) with m = max(alpha bits, 8) bits: m has only the lower bound 2, and 8 bits are what common hardware compares
 in, also for targets without alpha such as 565.
+Results are the same on every ISA: the GPU core objects (gpu_*, also in the host test builds) compile with
+-ffp-contract=off and the JIT compiles shaders, ROP and 2D code without contraction, so a * b + c rounds the product on
+ISAs with fused multiply-add (AArch64, POWER, RISC-V) as on x86-64, whose JIT uses no FMA. Shader kMad and kDp* are a
+multiply and an add, which GLSL 4.60 section 4.7.1 allows. Measured with the x86-64 JIT and FMA3 enabled as stand-in
+(Zen 5, swpipe_test bench): contraction off costs within noise, at most 4 %, outside the case below.
 
 Kept deviations:
 
 - **Anisotropic filtering**: TEXTURE_MAX_ANISOTROPY is accepted, the footprint stays isotropic. Section 8.14 says the
   GL "should" account for anisotropy and leaves the scheme to the implementation. Fix cost: up to 16 bilinear or
   trilinear taps per lane on the hottest path of the renderer.
+- **Fused bilinear taps**: the native 2D sampler of RGBA8 and BGRA8 (sw_pipe_rast_jit lookup_tex2d) keeps
+  contraction: on ISAs with FMA its weighted taps sum in fused multiply-adds, and bilinear results differ from x86-64
+  in the last float bit. Its weights also differ from the lerps of the interpreter's sample_quad. Fix cost: 9 to 12 %
+  on the bilinear, trilinear and lightmap benchmarks with the stand-in above.
 - **Dithering**: GL_DITHER has no effect; section 17.3.8 leaves the algorithm open, including none.
 - **Scaled NEAREST blits of 8888 and 565 colour**: sw_2d steps in 16.16 fixed point with a 1/1024 bias, so a texel
   can be the neighbour of the exact one for scale factors that are not exact in 16 bits. Section 18.3.1 names only the
