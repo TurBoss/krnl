@@ -14,6 +14,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/shader/glsl.h"
@@ -2553,11 +2554,35 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     g_rng = seed;
     const std::string base = g_where;
     const char* only = std::getenv("NV3D_CASE");
+    // each case draws from a stream of its own, so that new cases leave the others' scenes alone; the outer stream
+    // goes on unchanged. A failed case prints NV40_CASE="<device>, <case>=<seed>" (';' separated list): those alone
+    // replay, in the first round
+    const char* replay = std::getenv("NV40_CASE");
     auto run = [&](const char* name, const std::function<void()>& f) {
         if (only && std::strcmp(only, name)) return;
+        const std::string key = std::string(c.name) + ", " + name;
+        uint64_t h = 0xcbf29ce484222325ull ^ seed; // FNV-1a of the name, then the murmur3 finaliser
+        for (const char* q = name; *q; ++q) h = (h ^ static_cast<uint8_t>(*q)) * 0x100000001b3ull;
+        h ^= h >> 33, h *= 0xff51afd7ed558ccdull, h ^= h >> 33;
+        uint32_t cs = static_cast<uint32_t>(h ^ h >> 32);
+        if (replay) {
+            bool hit = false;
+            for (std::string_view l = replay; !l.empty();) {
+                const size_t end = std::min(l.find(';'), l.size()), eq = l.substr(0, end).rfind('=');
+                if (eq != std::string_view::npos && l.substr(0, eq) == key)
+                    hit = true, cs = uint32_t(std::strtoul(std::string(l.substr(eq + 1, end - eq - 1)).c_str(), nullptr, 0));
+                l.remove_prefix(std::min(end + 1, l.size()));
+            }
+            if (!hit || !first) return;
+        }
         open_dev(c);
         g_where = base + ", " + name;
+        const uint32_t outer = g_rng;
+        const int failed = g_failed;
+        g_rng = cs;
         f();
+        if (g_failed != failed) std::printf("%s: NV40_CASE=\"%s=%#x\"\n", g_where.c_str(), key.c_str(), cs);
+        g_rng = outer;
         g_where = base;
     };
     run("triangles", [] { case_triangles(PipeFmt::kB8G8R8A8Unorm); });
