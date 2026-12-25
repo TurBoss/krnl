@@ -87,9 +87,14 @@ constexpr uint32_t kGouraudPs3 = kGouraud; // GA_COLOR_CONTROL_PS3 textures 0-7,
 constexpr uint32_t kTexFlatFunc = 3u;      // VAP_TEX_TO_COLOR_CNTL RGB and ALPHA shade functions of a texture, 4 bits each
 // SC_EDGERULE for triangles: left and top edges in (L-in, R-out, HT-in, HB-out)
 constexpr uint32_t kEdgeTopLeft = 5u;
-// SC_EDGERULE: top-left for triangles and points; lines half-open at the end, sides vertical or horizontal top-left:
-// LR 5, RL 26 (T-in B-out VL-out VR-in), TB 5, BT 6 (HT-out HB-in)
-constexpr uint32_t kEdgeRules = 0x0c5d14a5u, kEdgePointShift = 5u;
+// SC_EDGERULE: top-left for triangles and points; lines take a tie where the edge's inward normal points along their
+// direction, else top-left (the software pipe's rule): LR 5, RL 9 (L-out R-in HT-in HB-out), TB 25 (T-in B-out VL-in
+// VR-out), BT 21 (T-out B-in VL-in VR-out). UNVERIFIED: values 16-31 by the POSSIBLE VALUES table, whose T and B
+// bits the field text swaps
+constexpr uint32_t kEdgeRules = 0x2b9494a5u, kEdgePointShift = 5u;
+// ER_TRI of the triangles of a CPU line, which classify edges as left or right: the same rule as the GA's by the
+// line's direction, x major +x, -x; y major +y, -y, each with dx > 0, else
+constexpr uint32_t kEdgeLineTris[6] = {5u, 9u, 9u, 5u, 10u /* L-out R-in HT-out HB-in */, 6u /* L-in R-out HT-out HB-in */};
 // ER_POINT of points on GL's pixel grid (GL 2.1 3.4.1): ties on the right in, and on the side of larger GL y, the top
 // row when GL's y runs against the rows (UNVERIFIED: the manual's top and bottom of a point)
 constexpr uint32_t kEdgePointGrid = 10u /* L-out R-in HT-out HB-in */, kEdgePointGridLower = 9u /* L-out R-in HT-in HB-out */;

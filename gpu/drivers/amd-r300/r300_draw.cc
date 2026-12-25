@@ -414,30 +414,23 @@ bool put(R300Pipe& g, const Plan& pl, const uint32_t* v, const Win& p, const flo
     return true;
 }
 
-// Aliased lines (GL 2.1 3.4.1, 3.4.2) as parallelograms of their width along the minor axis, as the software pipe. An
-// end on a pixel centre after snapping moves a subpixel back along the major axis, so that the first column is drawn
-// and the last one is not; its outputs are those of the line at that point, perspective correct
-bool line(R300Pipe& g, const pipe::State& st, const Plan& pl, const uint32_t* a, const uint32_t* b, uint32_t stride) {
-    Win e[2] = {window(pl, a), window(pl, b)};
+// A run of vertices from here on with this facing (R300Pipe::faces) and ER_TRI
+bool mark(R300Pipe& g, const Plan& pl, uint32_t face, uint32_t er) {
+    const uint32_t run = er << 2 | face;
+    return (!g.faces.empty() && (g.faces.back() & 63u) == run) || g.faces.push(g.verts.size() / pl.vsize << 6 | run);
+}
+
+// Aliased lines (GL 2.1 3.4.1, 3.4.2) as parallelograms of their width along the minor axis, as the software pipe,
+// with its tie rule by the edge rules of the line's direction
+bool line(R300Pipe& g, const pipe::State& st, const Plan& pl, const uint32_t* a, const uint32_t* b, uint32_t face) {
+    const Win e[2] = {window(pl, a), window(pl, b)};
     const float dx = e[1].x - e[0].x, dy = e[1].y - e[0].y;
     const bool xmajor = fm::fabs(dx) >= fm::fabs(dy);
-    const float d = xmajor ? dx : dy, len = fm::fabs(d), half = fm::max(fm::round_even(st.rs.line_width), 1.0f) * 0.5f;
-    if (!(len > 0.0f)) return true;
-    const float back = (d > 0.0f ? 1.0f : -1.0f) / static_cast<float>(kSubpixels);
-    if (!g.line_ends.resize(2u * stride)) return false;
+    const float d = xmajor ? dx : dy, half = fm::max(fm::round_even(st.rs.line_width), 1.0f) * 0.5f;
+    if (!(fm::fabs(d) > 0.0f)) return true;
+    const uint32_t dir = xmajor ? (dx > 0.0f ? 0u : 1u) : (dy > 0.0f ? 2u : 4u) + (dx > 0.0f ? 0u : 1u);
+    if (!mark(g, pl, face, kEdgeLineTris[dir])) return false;
     const uint32_t* src[2] = {a, b};
-    for (uint32_t n = 0; n < 2; ++n) {
-        float& m = xmajor ? e[n].x : e[n].y;
-        const int32_t s = fm::iround(m * static_cast<float>(kSubpixels)) & static_cast<int32_t>(kSubpixels - 1u);
-        if (s != static_cast<int32_t>(kSubpixels / 2u)) continue;
-        // clip space weight of the point at window parameter t
-        const float t = static_cast<float>(n) - back / d, wa = fw(a[3]), wb = fw(b[3]);
-        const float k = t * wa / (t * wa + (1.0f - t) * wb);
-        uint32_t* o = g.line_ends.data() + n * stride;
-        for (uint32_t i = 0; i < stride; ++i) o[i] = fm::bits(fw(a[i]) + k * (fw(b[i]) - fw(a[i])));
-        const Win w = window(pl, o);
-        m -= back, e[n].z = w.z, e[n].w = w.w, src[n] = o;
-    }
     constexpr uint8_t kOrder[6] = {0, 1, 2, 0, 2, 3};
     for (uint8_t k : kOrder) {
         const uint32_t n = k == 0 || k == 3 ? 0u : 1u;
@@ -483,7 +476,7 @@ bool expand(R300Pipe& g, const pipe::State& st, const Plan& pl, const fallback::
     for (const fallback::Run& r : o.runs) {
         const uint32_t* v = o.words.data() + size_t{r.first} * o.stride;
         const uint32_t face = r.kind == fallback::Kind::kTriangles ? 0u : r.back ? 2u : 1u;
-        if ((g.faces.empty() || (g.faces.back() & 3u) != face) && !g.faces.push(g.verts.size() / pl.vsize << 2 | face)) return false;
+        if (r.kind != fallback::Kind::kLines && !mark(g, pl, face, kEdgeTopLeft)) return false;
         switch (r.kind) {
         case fallback::Kind::kTriangles:
             for (uint32_t i = 0; i + 2u < r.count; i += 3) {
@@ -500,7 +493,7 @@ bool expand(R300Pipe& g, const pipe::State& st, const Plan& pl, const fallback::
             break;
         case fallback::Kind::kLines:
             for (uint32_t i = 0; i + 1u < r.count; i += 2)
-                if (!line(g, st, pl, v + i * o.stride, v + (i + 1u) * o.stride, o.stride)) return false;
+                if (!line(g, st, pl, v + i * o.stride, v + (i + 1u) * o.stride, face)) return false;
             break;
         case fallback::Kind::kPoints:
             for (uint32_t i = 0; i < r.count; ++i)
@@ -601,14 +594,18 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
                   });
     };
     const uint32_t n = g.verts.size() / pl.vsize;
-    if (!(pl.regs[kZbCntl] & kZbStencilFrontBack)) return send(0, n), true;
-    // the CPU's outlines and vertices of unfilled polygons have no facing for the SU: the stencil state of their polygon's face
-    const uint32_t zb = pl.regs[kZbCntl], zs = pl.regs[kZsCntl], ref = pl.regs[kStencilRef];
-    for (uint32_t k = 0; k < g.faces.size(); ++k) {
-        const uint32_t at = g.faces[k] >> 2, end = k + 1u < g.faces.size() ? g.faces[k + 1u] >> 2 : n;
-        if (g.faces[k] & 3u) face_stencil(st, pl.regs, (g.faces[k] & 3u) == 2u);
-        else pl.regs[kZbCntl] = zb, pl.regs[kZsCntl] = zs, pl.regs[kStencilRef] = ref;
+    // the CPU's outlines and vertices of unfilled polygons have no facing for the SU: the stencil state of their polygon's
+    // face; lines the edge rule of their direction
+    const bool faces = pl.regs[kZbCntl] & kZbStencilFrontBack;
+    const uint32_t zb = pl.regs[kZbCntl], zs = pl.regs[kZsCntl], ref = pl.regs[kStencilRef], er = pl.regs[kScEdgeRule] & ~31u;
+    for (uint32_t k = 0, at = 0; k < g.faces.size(); ++k) {
+        const uint32_t run = g.faces[k] & 63u, end = k + 1u < g.faces.size() ? g.faces[k + 1u] >> 6 : n;
+        if (k + 1u < g.faces.size() && !faces && ((g.faces[k + 1u] ^ run) & 60u) == 0) continue; // same rule, facing unused
+        if (faces && (run & 3u)) face_stencil(st, pl.regs, (run & 3u) == 2u);
+        else if (faces) pl.regs[kZbCntl] = zb, pl.regs[kZsCntl] = zs, pl.regs[kStencilRef] = ref;
+        pl.regs[kScEdgeRule] = er | run >> 2;
         if (end > at) send(at, end - at);
+        at = end;
     }
     return true;
 }

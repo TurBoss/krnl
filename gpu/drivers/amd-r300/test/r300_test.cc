@@ -370,7 +370,7 @@ struct ProgCase {
 // draws through tnl and draw_tris with identity transforms, the program is the reference; kDrawNpot: t0 an NPOT 2D
 // texture, with or without levels, clamped
 constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2, kDrawStencil = 4, kDrawVolume = 8, kDrawShadow = 16, kDrawDepthPass = 32,
-                   kDrawFixed = 64, kDrawNpot = 128, kDrawTies = 256; // kDrawTies: points centred on pixel corners or centres, every edge a tie
+                   kDrawFixed = 64, kDrawNpot = 128, kDrawTies = 256; // kDrawTies: vertices on pixel corners or centres, ties on every edge
 const char* const kProgVs =
     "#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1; uniform vec4 vk[2]; varying vec4 v0, v1;\n"
     "void main() { gl_Position = a_pos; gl_FrontColor = a_col; gl_TexCoord[0] = a_tc0; gl_TexCoord[1] = a_tc1;\n"
@@ -423,6 +423,9 @@ const ProgCase kProgCases[] = {
     {"lines", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kLines, 0},
     {"points", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kPoints, 0},
     {"points on ties", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kPoints, 0, false, 0, kDrawTies},
+    {"lines on ties", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kLines, 0, false, 0, kDrawTies},
+    {"wide lines on ties", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kLines, 0, false, 0, kDrawTies,
+     abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 2.0f},
     {"sprites", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = vec4(gl_PointCoord, v1.z, 1.0); }", PipePrim::kPoints, 0, false,
      abi::kPipeRsPointSprite},
     {"sprites ll", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = vec4(gl_PointCoord, v1.z, 1.0); }", PipePrim::kPoints, 0, false,
@@ -560,10 +563,11 @@ uint64_t g_run_seed = 1;
 struct CaseStream {
     uint64_t outer = g_seed, seed;
     int failed = g_fail;
-    explicit CaseStream(const std::string& where) {
+    explicit CaseStream(const std::string& where, const uint64_t* pinned = nullptr) {
         seed = g_run_seed ^ 0xcbf29ce484222325ull; // FNV-1a of the name, then the murmur3 finaliser
         for (const char c : where) seed = (seed ^ static_cast<uint8_t>(c)) * 0x100000001b3ull;
         seed ^= seed >> 33, seed *= 0xff51afd7ed558ccdull, seed ^= seed >> 33;
+        if (pinned) seed = *pinned;
         if (const char* e = getenv("R300_CASE"))
             for (std::string_view l = e; !l.empty();) {
                 const size_t end = std::min(l.find(';'), l.size()), eq = l.substr(0, end).rfind('=');
@@ -578,7 +582,27 @@ struct CaseStream {
     }
 };
 
-void test_programs(CardKind kind, uint32_t rounds) {
+// Cases that failed once, replayed by every run with the seed and the rounds of test_programs that showed it
+struct Pinned {
+    CardKind kind;
+    const char* name;
+    uint32_t rounds;
+    uint64_t seed;
+};
+constexpr Pinned kPinned[] = {
+    {kRv515, "stippled lines", 3, 0x7a1ffc4c82cefae4ull},
+    {kRv515, "line stipple", 3, 0x5562e7e73986d888ull},
+    {kRs480, "two-sided stencil unfilled", 3, 0xed2479ecd0651d9aull},
+    {kRv515, "stippled edges", 3, 0xa395aefa900b7a6cull},
+    {kR420, "two-sided stencil lines", 27, 0x9254de5ae92a811ull},
+    {kRv515, "wide lines", 27, 0x9d73c2663c8da1f9ull},
+    {kRv515, "stippled edges", 27, 0xede033f7927a0199ull},
+    {kR300, "two-sided stencil unfilled", 27, 0xdc256b18ccea2b2ull},
+    {kRv515, "two-sided stencil unfilled", 27, 0x1a99c79bb7843ce1ull},
+    {kRs480, "two-sided stencil lines", 27, 0xeadb61c9f370de82ull},
+};
+
+void test_programs(CardKind kind, uint32_t rounds, const Pinned* pin = nullptr) {
     open_card(kind);
     fb::r300::r300_init_programmable(&g_r300);
     namespace S = gpu::shader;
@@ -615,8 +639,9 @@ void test_programs(CardKind kind, uint32_t rounds) {
     };
     for (const ProgCase& pc : kProgCases) {
         if (pc.r500 && kind != kRv515 && kind != kR520) continue;
-        g_where = std::string(kCard[kind].name) + ", program " + pc.name;
-        const CaseStream stream(g_where);
+        if (pin && strcmp(pc.name, pin->name)) continue;
+        g_where = std::string(kCard[kind].name) + ", program " + pc.name + (pin ? ", pinned" : "");
+        const CaseStream stream(g_where, pin ? &pin->seed : nullptr);
         const std::unique_ptr<soft::Prog> pr = soft::build(pc.vs, pc.fs);
         P::Shader* hw[2] = {dev()->pipe_shader_create(dev(), pr->p.vs), dev()->pipe_shader_create(dev(), pr->p.fs)};
         void* sw[2] = {gpusrv::g_sw_backend.shader_create(pr->p.vs), gpusrv::g_sw_backend.shader_create(pr->p.fs)};
@@ -967,13 +992,17 @@ void test_programs(CardKind kind, uint32_t rounds) {
         // fb::fallback cuts stippled lines into dashes whose ends land off the line on the card's 1/16 subpixels: 8%
         const bool dashes = (pc.rs & abi::kPipeRsLineStipple) && !tcl;
         check(moved * (dashes ? 12u : thin ? 25u : 50u) <= drawn, "%s: %u of %u pixels on moved edges", g_where.c_str(), moved, drawn);
+        // points, lines and unfilled polygons without stipple follow the reference's tie rules exactly
+        if (thin && !(pc.rs & abi::kPipeRsLineStipple)) check(moved == 0, "%s: %u of %u pixels of points or lines moved", g_where.c_str(), moved, drawn);
         // the edge rule of GL's grid decides every tie: none may move (UNVERIFIED: the card's ER_POINT top and bottom)
         if (pc.draw & kDrawTies) check(moved == 0 && drawn > 0, "%s: %u of %u pixels on ties moved", g_where.c_str(), moved, drawn);
         for (P::Shader* h : hw) dev()->pipe_shader_destroy(dev(), h);
         for (void* p : sw) gpusrv::g_sw_backend.shader_destroy(p);
     }
-    printf("%-10s program textures: %u, %u of them sRGB\n", kCard[kind].name, textures, srgb_tex);
-    check(srgb_tex > 0, "%s: no sRGB textures", kCard[kind].name);
+    if (!pin) {
+        printf("%-10s program textures: %u, %u of them sRGB\n", kCard[kind].name, textures, srgb_tex);
+        check(srgb_tex > 0, "%s: no sRGB textures", kCard[kind].name);
+    }
     for (P::Shader* h : plain_hw) dev()->pipe_shader_destroy(dev(), h);
 }
 
@@ -1410,6 +1439,7 @@ int main(int argc, char** argv) {
     for (const CardKind k : {kR300, kR420, kR520}) open_card(k), test_env(argc > 3 ? static_cast<uint32_t>(atoi(argv[3])) : 4);
     test_notes(), test_fixed_units(rounds * 250);
     for (const CardKind k : {kR300, kR420, kRv515, kRs480}) test_programs(k, rounds / 8 + 2); // RS480: the CPU's vertex stage
+    for (const Pinned& p : kPinned) test_programs(p.kind, p.rounds, &p);
     for (const CardKind k : {kR300, kR420, kRv515})
         for (const PipeFmt zf : {PipeFmt::kZ24UnormS8Uint, PipeFmt::kZ16Unorm}) test_sw_derivatives(k, zf);
     for (const CardKind k : {kR300, kRv350, kR420}) test_sw_feedback(k, true), test_sw_feedback(k, false);
