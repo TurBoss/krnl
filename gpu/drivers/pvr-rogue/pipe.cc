@@ -1589,6 +1589,9 @@ void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
     c.max_aniso      = 16u;
     c.max_point_size = 0x42800000u; // 64.0f
     c.max_line_width = 0x41800000u; // 16.0f
+    // the frontend clips against all eight; the hardware has eight user planes too (PPP OUTPUT_SEL
+    // cullplane0..7, Mesa PVR_MAX_USER_PLANES)
+    c.max_clip_distances = 8u;
     c.samples_bits   = 32u;
     c.sample_counts  = 1u;
 }

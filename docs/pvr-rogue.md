@@ -462,7 +462,12 @@ and submits TA/3D jobs from host-addressed linear BOs:
   `0x08` for neg, verified against the vendor disassembler).
 - `sw_pipe` prepares host vertices, triangles, clipping and up to four
   varying inputs (or one zero dummy varying when the fragment shader has no
-  inputs).  `Sem::kFragCoord` inputs are synthesized as a non-perspective
+  inputs).  User clip distances are clipped there too, all eight
+  (`PipeCaps::max_clip_distances` 8, set explicitly); the hardware has
+  eight user planes as well (PPP `OUTPUT_SEL` `cullplane0..7`, Mesa
+  `PVR_MAX_USER_PLANES`), for the future hardware vertex stage.
+  prim_test "clip distances" draws with up to eight enabled.
+  `Sem::kFragCoord` inputs are synthesized as a non-perspective
   varying from the interpolated window coordinates (`win.x`, `fc`-mapped
   `win.y`, `win.z`, `inv_w`); hardware batch vertices are shifted by (-0.5,
   -0.5) because the coefficient interpolator evaluates at integer pixel

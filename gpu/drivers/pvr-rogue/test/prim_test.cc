@@ -127,15 +127,22 @@ Sh* finish(Sh* s) {
 }
 
 // VS: position from attribute 0, colour from 1, generic 0 from 2 and with psize the point size from attribute 2 .w
-Sh* vs_shader(bool psize) {
+// with clip: eight clip distances, generic 0 minus 0.5 and the colour minus 0.25
+Sh* vs_shader(bool psize, bool clip = false) {
     Sh* s = new Sh;
     S::Module& m = s->m;
     m.stage = S::Stage::kVertex;
     m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kPosition)), S::isrc(m.input(S::Sem::kGeneric, 0)));
-    m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kColor, 0)), S::isrc(m.input(S::Sem::kGeneric, 1)));
+    const uint32_t a1 = m.input(S::Sem::kGeneric, 1);
+    m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kColor, 0)), S::isrc(a1));
     const uint32_t a2 = m.input(S::Sem::kGeneric, 2);
     m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kGeneric, 0)), S::isrc(a2));
     if (psize) m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kPointSize, 0, 0x1)), S::isrc(a2, S::swz_rep(3)));
+    if (clip) {
+        const uint32_t h = m.imm_f(-0.5f, -0.5f, -0.5f, -0.5f), q = m.imm_f(-0.25f, -0.25f, -0.25f, -0.25f);
+        m.emit(S::Op::kAdd, S::odst(m.output(S::Sem::kClipDist, 0)), S::isrc(a2), S::msrc(h));
+        m.emit(S::Op::kAdd, S::odst(m.output(S::Sem::kClipDist, 1)), S::isrc(a1), S::msrc(q));
+    }
     return finish(s);
 }
 
@@ -240,6 +247,7 @@ struct Case {
     abi::PipeFmt fmts[4] = {abi::PipeFmt::kNone, abi::PipeFmt::kNone, abi::PipeFmt::kNone, abi::PipeFmt::kNone}; // kNone: fmt
     float blend_color[4] = {};
     Sh* fs_sh = nullptr; // the fragment shader of an earlier case (program cache)
+    bool clip = false;   // eight clip distances of the vertex shader (vs_shader)
 };
 
 // Blending of a colour target of kind k (Case::kinds)
@@ -480,7 +488,7 @@ bool run_case(const Case& c, const std::vector<float>& verts) {
     st.vp = {0, 0, float(kW), float(kH), 0, 1};
     st.rs = c.rs;
     st.rs.subpixel_bits = 4; // the reference on the card's grid
-    Sh* vs = vs_shader(c.psize);
+    Sh* vs = vs_shader(c.psize, c.clip);
     Sh* fs = c.fs_sh ? c.fs_sh : fs_shader(c.fs, c.gen, c.early, nt);
     if (c.fs == Fs::kTex2)
         for (uint32_t u = 0; u < 2; ++u) st.tex[1][u] = user_texture(u);
@@ -978,6 +986,15 @@ void blit_targets() {
     }
 }
 
+// User clip distances: some of the eight enabled, clipped by the frontend
+void clip_distances() {
+    for (int i = 0; i < 12; ++i) {
+        Case c("clip distances");
+        c.clip = true, c.count = 3 * (1 + rnd(6)), c.rs.clip_mask = i ? 1u + rnd(255) : 0xffu;
+        run_case(c, random_verts(c.count, true, 1.0f, 1, 1));
+    }
+}
+
 // Capabilities: every colour format with the Render cap draws (rt_fmt_of), the target formats render, blend and filter,
 // sRGB rendering, BPTC and ETC2 advertised
 void caps_consistent() {
@@ -996,6 +1013,8 @@ void caps_consistent() {
     hook_caps(nullptr, caps);
     constexpr uint32_t kF2 = abi::kPipeFeat2SrgbRender | abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2;
     if (++g_checks, (caps.features2 & kF2) != kF2) std::printf("FAIL features2 %x\n", caps.features2), failed_check();
+    // eight user clip distances, set explicitly (0 would mean the default of 8)
+    if (++g_checks, caps.max_clip_distances != 8u) std::printf("FAIL max_clip_distances %u\n", caps.max_clip_distances), failed_check();
 }
 
 // Target words of every draw: the target count clamped to 1..4, the captured load-op for one U8 target
@@ -1037,6 +1056,7 @@ int main(int argc, char** argv) {
     blit_targets();
     target_words();
     caps_consistent();
+    clip_distances();
     if (std::memcmp(R::raster::kBackgroundSampler, R::cap::kCapUsc + 0x540, sizeof R::raster::kBackgroundSampler))
         std::printf("FAIL load-op sampler words against the capture\n"), failed_check();
     for (Sh* s : g_shaders) gpu::sw::sw_shader_destroy(s->h), delete s;
