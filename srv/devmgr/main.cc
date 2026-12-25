@@ -777,7 +777,22 @@ void scan_and_bind(abi::IoRing& ring, Registry& reg, Report& report, const Repor
     if (report.empty()) report << "none\n";
 }
 
-int32_t autospawn_by_role(abi::IoRing& ring, Registry& reg, const char* want_role) {
+// Whether a writer may start a driver of manifest m: kCapSuper starts anything, root administration a driver whose
+// privilege caps it holds itself; role caps come from the manifest
+bool may_start(const ModInfo* m, uint32_t writer_caps, bool root) {
+    if (writer_caps & abi::kCapSuper) return true;
+    return root && m && (m->caps & abi::kPrivilegeCaps & ~writer_caps) == 0;
+}
+
+// A module name of a request names a file in the driver directories, never a path
+bool plain_name(const char* mod) {
+    if (mod[0] == '\0' || mod[0] == '.') return false;
+    for (const char* c = mod; *c; ++c)
+        if (*c == '/') return false;
+    return true;
+}
+
+int32_t autospawn_by_role(abi::IoRing& ring, Registry& reg, const char* want_role, uint32_t writer_caps) {
     reg.ensure_loaded(ring);
     char role[16]{};
     size_t rlen = 0;
@@ -789,7 +804,7 @@ int32_t autospawn_by_role(abi::IoRing& ring, Registry& reg, const char* want_rol
 
     int32_t result = -1;
     each_dir_entry(ring, "/dev/bus/pci", [&](const char* bdf, size_t bdf_len) {
-        if (result > 0 || bdf_len != 7) return;
+        if (result > 0 || result == abi::kErrPerm || bdf_len != 7) return;
         char sv[12]{}, sd[12]{}, sc[12]{}, ss[12]{}, sdrv[32]{};
         if (!read_attr(ring, "/dev/bus/pci", bdf, "vendor", sv, sizeof(sv)) ||
             !read_attr(ring, "/dev/bus/pci", bdf, "device", sd, sizeof(sd))) return;
@@ -809,6 +824,10 @@ int32_t autospawn_by_role(abi::IoRing& ring, Registry& reg, const char* want_rol
 
         ModInfo* m = reg.match_pci(vend, dev, static_cast<uint8_t>(cls16), static_cast<uint8_t>(sub16), true, role);
         if (!m) return;
+        if (!may_start(m, writer_caps, true)) {
+            result = abi::kErrPerm;
+            return;
+        }
         const int32_t pid = spawn_driver_proc(ring, bdf, m->name, true, 0, m->caps);
         if (pid > 0) result = bind_or_reap(ring, bdf, m->name, pid);
     });
@@ -893,13 +912,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
             int32_t reply_rc = static_cast<int32_t>(msg.len);
             bool spawn_request = true;
-            if (usr::str_eq(cmd, clen, "acpi")) {
+            const bool root = abi::client_root(msg);
+            if (!root) {
+                spawn_request = false;
+                reply_rc = abi::kErrPerm;
+            } else if (usr::str_eq(cmd, clen, "acpi")) {
                 spawn_request = false;
                 spawn_acpi_drivers(ring, reg, acpi);
             } else if (usr::starts_with(cmd, clen, "spawn usb ")) {
                 char mod[24]{};
                 for (size_t k = 0; k + 1 < sizeof(mod) && cmd[10 + k] > ' '; ++k) mod[k] = cmd[10 + k];
-                reply_rc = spawn_driver_proc(ring, nullptr, mod, true, 0);
+                reg.ensure_loaded(ring);
+                const ModInfo* m = reg.find_by_name(mod);
+                reply_rc = !plain_name(mod) || !may_start(m, msg.client_caps, root) ? abi::kErrPerm
+                           : spawn_driver_proc(ring, nullptr, mod, true, 0, m ? m->caps : abi::kCapServer);
                 if (reply_rc > 0 && resume_driver(ring, reply_rc) != abi::kErrOk) {
                     kill_and_reap(ring, reply_rc);
                     reply_rc = abi::kErrPerm;
@@ -927,10 +953,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         ++modep;
                     }
                 }
-                reply_rc = spawn_driver_proc(ring, bdf_str, mod, as_srv, smode);
-                if (reply_rc > 0) reply_rc = bind_or_reap(ring, bdf_str, mod, reply_rc);
+                reg.ensure_loaded(ring);
+                const ModInfo* m = reg.find_by_name(mod);
+                if (!plain_name(mod) || !may_start(m, msg.client_caps, root)) {
+                    reply_rc = abi::kErrPerm;
+                } else {
+                    reply_rc = spawn_driver_proc(ring, bdf_str, mod, as_srv, smode, m ? m->caps : abi::kCapServer);
+                    if (reply_rc > 0) reply_rc = bind_or_reap(ring, bdf_str, mod, reply_rc);
+                }
             } else if (usr::starts_with(cmd, clen, "autospawn ")) {
-                reply_rc = autospawn_by_role(ring, reg, cmd + 10);
+                reply_rc = autospawn_by_role(ring, reg, cmd + 10, msg.client_caps);
             } else {
                 spawn_request = false;
                 scanned = true;

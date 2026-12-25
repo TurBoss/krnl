@@ -18,6 +18,23 @@ thread into each request (`IpcMsg::client_caps`); a server that asks another one
 
 Root administration in a server (`abi::client_root()`) is uid 0, or `kCapSuper` of a server of another uid.
 
+The capabilities fall into two classes (`abi::kRoleCaps`, `abi::kPrivilegeCaps`; a static_assert keeps every bit in exactly one):
+
+- Role: `kCapServer`, `kCapBind`. They only let a server do its own job.
+- Privilege: `kCapConsole`, `kCapBlk`, `kCapNet` (map, IRQs and DMA of every unowned device of their class, port I/O; `kCapNet`
+  also any physical range outside RAM), `kCapSpawn` (with `kCapServer` every PCI device), `kCapSuper`, `kCapHwmon`, `kCapHwCtl`.
+
+devmgr starts a driver for a `/dev/drivers` writer only by its manifest, and the names in a request are file names, never paths.
+A writer with `kCapSuper` may start any driver; root administration (`client_root()`) a driver whose privilege caps it holds
+itself, and it may rescan. Other writers get `kErrPerm`.
+A module without manifest runs with `kCapServer` at most (no caps without `srv`), never with those of devmgr or of the writer.
+
+The rule trusts that the binary next to a manifest is the one it describes. devmgr reads manifests from the boot modules first,
+then from `/ext2/drv` or `/drv`, but loads the binary from `/ext2/drv/<name>` or `/drv/<name>` before the boot module of the
+same name. A uid-0 writer without `kCapSuper` who puts a binary there gets it run with the caps of the privileged manifest at
+the next start. Modules with privilege caps should therefore come from the read-only boot modules, or their directory has to
+need `kCapSuper` for writes; that is not enforced yet.
+
 ## Files
 
 All file servers use the same check. A server only tells what it knows about a file; it contains no rules of its own.

@@ -334,7 +334,15 @@ enum CapBits : uint32_t {
     kCapHwmon   = 1u << 7, // Read-only hardware monitoring: allow-listed CPU/sideband registers, host bridge config
     kCapHwCtl   = 1u << 8, // Hardware control writes in servers: I2C writes and scans, CPU speed and power controllers.
                            // Spawn and fork keep it, setuid to root by a server that holds it adds it, another uid drops it
+    kCapsEnd,              // after the last bit: a new bit goes above and into one class below
 };
+
+// Role caps only let a server do its own job; privilege caps reach beyond the process: devices of a whole class,
+// port I/O and DMA (Console, Blk, Net), other processes (Spawn, Super), hardware registers (Hwmon, HwCtl).
+inline constexpr uint32_t kRoleCaps = kCapServer | kCapBind;
+inline constexpr uint32_t kPrivilegeCaps = kCapConsole | kCapBlk | kCapNet | kCapSpawn | kCapSuper | kCapHwmon | kCapHwCtl;
+static_assert((kRoleCaps & kPrivilegeCaps) == 0 && (kRoleCaps | kPrivilegeCaps) == ((kCapsEnd - 1u) << 1) - 1u,
+              "every capability bit is in exactly one class");
 
 inline constexpr uint32_t kAffinityGet = 0u; // kSetAffinity op_flags with a mask buffer
 inline constexpr uint32_t kAffinitySet = 1u;

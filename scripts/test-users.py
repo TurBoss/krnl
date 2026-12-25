@@ -277,6 +277,12 @@ def test_files(g):
         g.check(f"usertest svc '{command}'", False, f"svc: {-4}")  # kErrPerm before the command
     g.check("echo kexec /none | cat > /proc/svc; dmesg | grep -F '\"kexec /none\" of'", True, "refused, it has no kCapSuper")
     # Even for kCapSuper init starts only what its tables list, with their caps
+    # devmgr starts a driver of a privilege cap (parport-drv: kCapSuper) only for a writer that holds it, none for another user
+    g.check("usertest mask 0x1b0 write /dev/drivers 'spawn usb parport-drv'", False, f"write: {-4}")
+    g.check("usertest write /dev/drivers 'spawn usb ../bin/sh'", False, f"write: {-4}")
+    g.check("su ann -c 'usertest write /dev/drivers acpi'", False, f"write: {-4}")
+    g.check("su ann -c 'usertest write /dev/drivers \"spawn usb acpi-battery-drv\"'", False, f"write: {-4}")
+    g.check("usertest write /dev/drivers 'spawn usb acpi-battery-drv'", True, "write: 26")  # role caps only
     # kCapHwCtl (0x100): the root session and its programs, not a program started with fewer caps, nor another user
     for line, want in (("usertest caps", True), ("usertest mask 0x90 caps", False), ("su ann -c 'usertest caps'", False)):
         found = re.search(r"caps=0x([0-9a-f]+)", g.run(line)[0])
