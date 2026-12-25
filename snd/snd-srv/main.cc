@@ -20,6 +20,7 @@ KRNL_MATCH_DT("bcm-pwm-audio");
 KRNL_MATCH_DT("bcm-pwm-audio-swapped");
 KRNL_MATCH_DT("bcm-hdmi-audio");
 KRNL_MATCH_DT("rk817-audio");
+KRNL_MATCH_DT("ingenic-aic");
 
 namespace {
 

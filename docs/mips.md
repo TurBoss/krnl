@@ -213,7 +213,30 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
   `/lib/firmware/brcm`. linux-firmware has the first file only; the second, the board data (NVRAM),
   is on the system of the vendor.
 
-Not there yet: USB and sound over HDMI.
+- **Sound**: AIC with the codec of the JZ4780 and the headphone jack, or with the HDMI transmitter,
+  driver `ingenic-aic` of `snd-srv` (`snd/drivers/ingenic-aic`). 16-bit stereo; volume in software.
+  - Clock: `audio_clock.h` makes SYS_CLK from the EPLL, which nothing else uses. 48 MHz / 25 is a
+    divisor of all audio clocks, so every rate is as exact as the crystal: 12 MHz for the codec
+    (1152 MHz / 96), 12.288 MHz (983.04 / 80) and 11.2896 MHz (1128.96 / 100) for HDMI.
+    MPLL and VPLL stay as they are. The clock changes only while the AIC stands still and the codec
+    sleeps.
+  - Jack: 8 to 96 kHz. The codec is the master of the bit clock. It starts at boot and
+    takes 650 ms until its outputs may be switched on. The output stage ramps with the DAC muted and
+    the board's mute (port D 13) on; a stream fades in and out over 5 ms. Ten seconds after the last
+    sound the output goes off. The plug is port E 7.
+  - HDMI: 32, 44.1, 48, 88.2 and 96 kHz as the EDID allows, with the AIC as master, and N and
+    the infoframe in `gpu/drivers/common/dw_hdmi`. `gpu-srv` serves `/dev/fb0/audio` for it
+    (`include/abi/hdmi_audio.h`): a page of shared memory with the rates of the monitor and a write
+    that sets the rate of the stream. So it needs a running `gpu-srv`.
+  - One output at a time: the jack with a plug in it, else HDMI, else the jack.
+    `echo output jack > /dev/snd/controlC0` (or `hdmi`, `auto`) chooses; `cat /dev/snd/controlC0`
+    shows the choice, the plug and the rates of the monitor as a mask.
+  - Capture: 48 kHz from the microphone input AIP2, not while HDMI plays. `boost` sets its gain in dB.
+  - DMA: `user/common/ingenic_pdma.h` has the channel table of the PDMA controller for all drivers.
+    Sound takes channels 4 and 5; the HAL switches the controller on.
+  - `tests/host/ingenic-aic` runs HAL and driver on a register model that passes samples in time.
+
+Not there yet: USB.
 
 ## Byte order
 

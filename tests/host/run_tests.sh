@@ -141,6 +141,8 @@ run ulp_test -O2 tests/host/fmath-test/ulp_test.cc
 for t in nvdisp nvt rsx; do built ${t}_test tests/host/$t-test/build.sh && check ${t}_test objs/host/$t-test/${t}_test; done
 # Ingenic JZ4780: display driver, DesignWare HDMI and the pixel clock of the CI20 HAL against a register model
 built ingenic_lcdc tests/host/ingenic-lcdc/build.sh && check ingenic_lcdc objs/host/ingenic-lcdc/lcdc_test
+# and its sound: audio PLL and pins of the CI20 HAL, AIC, codec, DMA and the choice between jack and HDMI
+built ingenic_aic tests/host/ingenic-aic/build.sh && check ingenic_aic objs/host/ingenic-aic/aic_test
 # JIT barriers in loops and branches, run per group and in sw_compute; a hang shows as HANG
 built jit_barrier_test tests/host/jit-barrier-test/build.sh && check jit_barrier_test $B/jit_barrier_test
 built vote_jit_test tests/host/vote-jit-test/build.sh && check vote_jit_test $B/vote_jit_test

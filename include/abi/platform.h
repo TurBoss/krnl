@@ -121,6 +121,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformPvrSgx = 100,      // PowerVR SGX5xx core outside of a PCI function: compat names the SoC, clock_hz: core clock
     kPlatformIngenicNand = 101, // Ingenic JZ4780 NAND chip select; region 1: NEMC registers, region 2: BCH engine
     kPlatformBcmSdhost = 102,   // Broadcom BCM2835 to BCM2837 SDHOST SD card controller; clock_hz: the fastest its core clock gets
+    kPlatformIngenicAic = 103,  // Ingenic JZ4780 audio controller and codec; region 1: PDMA, region 2: uncached memory for DMA
     kPlatformBcmAudioDma = 105, // DMA channel of the BCM2835 to BCM2711 for the headphone jack
     kPlatformBcmHdmiAudio = 106, // Sound of the HDMI transmitter of the BCM2835 to BCM2711; clock_hz: of its FIFO, region 1: the FIFO, region 2: DMA channel
     kPlatformCadenceGem = 107,  // Cadence GEM Gigabit Ethernet, as in the RP1 of the Raspberry Pi 5; clock_hz: of its registers

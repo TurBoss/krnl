@@ -2839,6 +2839,7 @@ $(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc hid/hid-srv/display_idle.h user/com
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/hid-srv/main.cc -o $(USER_DIR)/hid-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hid-srv.o $(HID_DRV_OBJS) $(USER_LIB)
 
+SND_INGENIC_OBJS := $(patsubst %,$(USER_DIR)/snd_ingenic_%.o,driver player codec aic)
 SND_DRV_OBJS := \
 	$(USER_DIR)/snd_probe.o \
 	$(USER_DIR)/snd_a64_audio.o \
@@ -2848,6 +2849,7 @@ SND_DRV_OBJS := \
 	$(USER_DIR)/snd_bcm_hdmi_player.o \
 	$(USER_DIR)/snd_rk817.o \
 	$(USER_DIR)/snd_apple_mca.o \
+	$(SND_INGENIC_OBJS) \
 	$(USER_DIR)/snd_hda.o \
 	$(USER_DIR)/snd_ac97.o \
 	$(USER_DIR)/snd_virtio.o \
@@ -2883,6 +2885,10 @@ $(USER_DIR)/snd_bcm_hdmi_player.o: snd/drivers/bcm-hdmi/player.cc snd/drivers/bc
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
 $(USER_DIR)/snd_rk817.o: snd/drivers/rk817/driver.cc $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_ingenic_%.o: snd/drivers/ingenic-aic/%.cc $(wildcard snd/drivers/ingenic-aic/*.h) user/common/ingenic_pdma.h user/common/hwio.h user/common/shm_map.h user/common/klog.h $(SND_DRV_H) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 

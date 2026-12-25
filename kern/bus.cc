@@ -785,6 +785,7 @@ void enumerate_device_tree() {
                            : p.kind == abi::kPlatformIngenicLcdc ? "ingenic-lcdc"
                            : p.kind == abi::kPlatformPvrSgx ? "pvr-sgx"
                            : p.kind == abi::kPlatformIngenicNand ? "ingenic-nand"
+                           : p.kind == abi::kPlatformIngenicAic ? "ingenic-aic"
                                                                  : "platform";
         const char* bname = compat;
         for (const char* q = compat; *q; ++q) {

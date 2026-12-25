@@ -56,6 +56,9 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
     if (found < max_cards) {
         if (SndDev* apple = probe_apple_mca(ring)) out[found++] = apple;
     }
+    if (found < max_cards) {
+        if (SndDev* aic = probe_ingenic_aic(ring)) out[found++] = aic;
+    }
     for (int pass = 0; has_pci && pass < 2 && found < max_cards; ++pass) {
         const char* want_cls = pass == 0 ? "cls=04:03" : "cls=04:01";
         const char* p = pbuf.data();

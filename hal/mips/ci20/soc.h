@@ -137,6 +137,13 @@ inline void delay_us(uint32_t us) {
     while (ost_now() < end) {}
 }
 
+// For the clock sequences, which host tests run on a model
+struct SocIo {
+    static uint32_t read(uint32_t addr) { return reg_r(addr); }
+    static void write(uint32_t addr, uint32_t v) { reg_w(addr, v); }
+    static void delay_us(uint32_t us) { ci20::delay_us(us); }
+};
+
 // EXCLK * (m + 1) / ((n + 1) * (od + 1)), drivers/clk/ingenic/cgu.c:80-127
 inline uint32_t pll_hz(uint32_t reg) {
     const uint32_t ctl = reg_r(kCguBase + reg);
