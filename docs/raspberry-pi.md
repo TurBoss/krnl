@@ -120,6 +120,37 @@ the UART of the 3-pin connector between the HDMI ports, 115200 baud, unless the 
 - Display: the frame buffer of the firmware (`bcm-vc4`), 3D by `bcm-v3d` for the V3D 7.1.
 - Not supported: SPI, PWM and the UARTs of the RP1, sound over HDMI, camera and DSI.
 
+## 3D of the Raspberry Pi 0 to 3
+
+`bcm-vc4` drives the V3D 2.1 of the VideoCore IV next to the frame buffer of the firmware. It has not run on a board yet: QEMU
+has no V3D, the tests use models. The manual is Broadcom's "VideoCore IV 3D Architecture Reference Guide" (VideoCoreIV-AG100-R).
+
+| | |
+|---|---|
+| Registers | 0xC00000 into the peripherals, device `brcm,bcm2835-v3d` |
+| Interrupt | 10 of the BCM2835 controller |
+| Power and clock | the firmware, through the mailbox: domain (or the older power state) of the V3D, then the highest clock rate |
+
+- The driver switches the V3D on, reads its identification registers and renders one tile as a self test. Without the right
+  identification it says nothing and only the frame buffer works, as in QEMU. A failed self test is in the log, and the V3D is
+  switched off again.
+- The V3D has no MMU. Each buffer is one run of pages, uncached for the CPU, at the bus alias of the RAM below 1 GiB. The binner
+  takes its memory from one window of 256 MiB; it gets more by interrupt when a frame needs it.
+- Textures and render targets are in the T and LT layouts of the hardware. The display shows only linear rows, so a frame is
+  stored linear when it goes to the screen. Textures in linear rows are read by address, as the texture unit takes such rows
+  only for widths that are a power of two.
+- A frame collects its draws until something reads the result. Full clears are clears of the tile buffer.
+- Blending, logic operations and colour masks are part of the fragment program; the hardware has no units for them.
+- OpenGL 2.1 with the limits of the hardware: no textures in vertex programs, no 3D textures, 2048 x 2048 texels, 8 vertex
+  attributes, no occlusion counts (0 bits), no multisampling yet.
+- Limits from the errata of the manual: mipmapped textures that are 2048 wide or high may be wrong (HW-2753). Faces with
+  different stencil settings may share the settings at their common edges (HW-2924); shadow volumes do not, as their faces are
+  drawn one after the other.
+
+The tests are in `gpu/drivers/bcm-vc4/test`: `run_qpu.sh` and `run_cl.sh` compare instructions, packets and layouts with those of
+Mesa if its source is there, `run_cg.sh` runs compiled shaders on a simulator of the QPU, `run_job.sh` has the queue with hangs and
+lack of memory, and `run_draw.sh` compares pictures of a V3D model with those of the software renderer.
+
 ## Sound, sensors, random numbers and USB Ethernet
 
 **Headphone jack** (`snd/drivers/bcm-pwm`, Pi 1 to 4): two channels of a PWM block, fed by a DMA channel from a ring of
