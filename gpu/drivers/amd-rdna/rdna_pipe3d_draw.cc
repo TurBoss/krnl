@@ -589,7 +589,7 @@ bool indices(Frame& f, const P::State& st, const P::Draw& draw, DrawState& s, in
     if (!draw.indexed) return true;
     const uint64_t first = uint64_t{draw.first} * n;
     if ((n != 1 && n != 2 && n != 4) || first > ib.mem.size || uint64_t{draw.count} * n > ib.mem.size - first) return false;
-    s.restart = ib.restart;
+    s.restart = ib.restart_fits(); // none of a narrower type equals a larger restart index
     if (n != 1 && !((ib.mem.vram + first) & (n - 1)) &&
         (draw.base_vertex >= 0 || f.d.isa == Isa::kGfx103)) {
         // A negative base cannot move a V# before its buffer. Apply it in
@@ -602,7 +602,7 @@ bool indices(Frame& f, const P::State& st, const P::Draw& draw, DrawState& s, in
         }
         s.index_mc = vram_mc(f.d, ib.mem.vram) + first;
         s.index_bytes = n;
-        s.restart_index = n == 2 ? ib.restart_index & 0xffffu : ib.restart_index;
+        s.restart_index = ib.restart_index;
         return true;
     }
     // Rewriting indices reads VRAM on the CPU, including any queued uploads.

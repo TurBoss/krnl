@@ -407,6 +407,8 @@ struct IndexBuffer {
     bool restart = false;
     uint32_t restart_index = 0xffffffffu; // equal to the fetched index, not reduced to index_bytes: one larger never restarts
     uint64_t version = 0; // as for VertexBuffer
+    // Restart on and an index of index_bytes can equal restart_index: hardware comparing in the index width is off otherwise
+    bool restart_fits() const { return restart && (index_bytes >= 4 || restart_index >> (8 * index_bytes) == 0); }
 };
 
 // Driver-compiled shader, created by FbDev::pipe_shader_create from a validated module.

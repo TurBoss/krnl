@@ -1034,7 +1034,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         auto* dst = reinterpret_cast<volatile uint16_t*>(cpu);
         for (uint32_t i = 0u; i < dr.count; ++i) {
             const uint8_t v = src[i];
-            dst[i] = abi::cpu_to_le16(st.ib.restart && v == (st.ib.restart_index & 0xFFu) ? 0xFFFFu : v);
+            dst[i] = abi::cpu_to_le16(st.ib.restart && v == st.ib.restart_index ? 0xFFFFu : v);
         }
         idx_size = 2u, ib_bytes = uint64_t{dr.count} * 2u, ib_mc -= dr.first * 2u; // dr.first indexes the copy at 0
     }
@@ -1763,8 +1763,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         const uint64_t first_mc = ib_mc + (static_cast<uint64_t>(dr.first) << idx_shift);
         const uint32_t max_idx = static_cast<uint32_t>(ib_bytes >> idx_shift);
         pm4_set_context_reg(emit, kCtxVgtIndxOffset, static_cast<uint32_t>(dr.base_vertex));
-        pm4_set_context_reg(emit, kCtxVgtMultiPrimIbResetEn, st.ib.restart ? 1u : 0u);
-        if (st.ib.restart) {
+        pm4_set_context_reg(emit, kCtxVgtMultiPrimIbResetEn, st.ib.restart_fits() ? 1u : 0u);
+        if (st.ib.restart_fits()) {
             const uint32_t ri = idx_size == st.ib.index_bytes ? st.ib.restart_index : 0xFFFFu; // widened: 0xFFFF
             pm4_set_context_reg(emit, kCtxVgtMultiPrimIbResetIndx, ri);
         }

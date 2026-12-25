@@ -2234,6 +2234,41 @@ int main() {
                 }
                 d->gen = g0;
             }
+            // A restart index the index type cannot hold never restarts (GL 4.6 section 10.3.6): RESET_EN off
+            for (const uint32_t bytes : {1u, 2u})
+                for (const uint32_t ri : {0xFFFFFFFFu, bytes == 1 ? 0xFFu : 0xFFFFu}) {
+                    const GcnGen g0 = d->gen;
+                    d->gen = GcnGen::kCik;
+                    const uint16_t idx16[8] = {7, 6, 5, 0xFFFF, 4, 3, 2, 1};
+                    const uint8_t idx8[8] = {7, 6, 5, 0xFF, 4, 3, 2, 1};
+                    std::memcpy(&g_vram[0x530000], bytes == 1 ? static_cast<const void*>(idx8) : idx16, 8 * bytes);
+                    us.ib.mem = {0x530000, 8 * bytes}, us.ib.index_bytes = bytes, us.ib.restart = true, us.ib.restart_index = ri;
+                    P::Draw id;
+                    id.count = 6, id.first = 2, id.prim = abi::PipePrim::kTriangles, id.indexed = true;
+                    reset();
+                    CHECK(pipe_draw_supported_hook(fb, us, id) && pipe_draw_hook(fb, us, id));
+                    uint32_t reset_en = ~0u, reset_idx = ~0u, base_lo = 0u;
+                    for (size_t i = 0; i < g_ring.size();) {
+                        const uint32_t h = g_ring[i];
+                        if ((h & 0xFFFF0000u) == 0xDEAD0000u) { ++i; continue; }
+                        const uint32_t op = (h >> 8) & 0xFFu, n = ((h >> 16) & 0x3FFFu) + 1u;
+                        const uint32_t reg = kPm4ContextRegBase + g_ring[i + 1] * 4u;
+                        if (op == kPm4SetContextReg && reg == kCtxVgtMultiPrimIbResetEn) reset_en = g_ring[i + 2];
+                        if (op == kPm4SetContextReg && reg == kCtxVgtMultiPrimIbResetIndx) reset_idx = g_ring[i + 2];
+                        if (op == kPm4DrawIndex2) base_lo = g_ring[i + 2];
+                        i += 1u + n;
+                    }
+                    const bool fits = ri != 0xFFFFFFFFu;
+                    CHECK(reset_en == (fits ? 1u : 0u));
+                    if (fits) CHECK(reset_idx == 0xFFFFu);
+                    if (bytes == 1) { // widened copy: 0xFF stays a vertex unless it is the restart index
+                        const uint64_t src = base_lo - static_cast<uint32_t>(d->vram_mc_base);
+                        uint16_t w[6] = {};
+                        if (src + 12u <= g_vram.size()) std::memcpy(w, &g_vram[src], 12);
+                        CHECK(w[0] == 5u && w[1] == (fits ? 0xFFFFu : 0xFFu) && w[2] == 4u);
+                    }
+                    d->gen = g0;
+                }
             us.ib = {};
             // gl_FragColor into RGBA8 and R32UI: a variant exporting FP16 and 32_AR, the integer target unblended
             fm.color0_all = true;

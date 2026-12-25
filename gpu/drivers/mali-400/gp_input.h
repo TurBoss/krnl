@@ -48,7 +48,6 @@ struct Inputs {
         const uint32_t width = ib.index_bytes;
         if (draw.indexed && ((width != 1 && width != 2 && width != 4) || !mapped(ib.mem) ||
             (uint64_t{draw.first} + draw.count) * width > ib.mem.size)) return false;
-        const uint32_t restart = draw.indexed ? ib.restart_index & (UINT32_MAX >> (32 - 8 * width)) : 0;
         const bool first = st.rs.flags & abi::kPipeRsFlatFirst;
 
         // Only host addresses are available here. Stage each referenced input
@@ -116,7 +115,7 @@ struct Inputs {
                 const uint64_t off = (uint64_t{draw.first} + i) * width;
                 const auto* p = reinterpret_cast<const uint8_t*>(uintptr_t(ib.mem.vram + off));
                 const uint32_t raw = width == 1 ? *p : width == 2 ? abi::rd_le16(p) : abi::rd_le32(p);
-                if (ib.restart && raw == restart) {
+                if (ib.restart && raw == ib.restart_index) {
                     n = 0;
                     continue;
                 }

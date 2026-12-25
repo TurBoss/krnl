@@ -624,7 +624,6 @@ bool stream_draw(Device& d, const P::State& st, const P::Draw& draw, uint32_t* w
     gpu::Vec<uint32_t> run, ids;
     if (!run.reserve(draw.count) || !ids.reserve(draw.count * 6)) return false;
     const auto* src = draw.indexed ? reinterpret_cast<const uint8_t*>(host_address(d, ib.mem.vram)) : nullptr;
-    const uint32_t cut = ib.restart_index & (step == 1 ? 255u : step == 2 ? 65535u : ~0u);
     auto flush = [&] {
         const bool ok = stream::assemble(ids, run.data(), run.size(), draw.prim, st.rs.flags & abi::kPipeRsFlatFirst);
         run.clear();
@@ -636,7 +635,7 @@ bool stream_draw(Device& d, const P::State& st, const P::Draw& draw, uint32_t* w
         if (src) {
             const auto* p = src + uint64_t{v} * step;
             v = step == 1 ? *p : step == 2 ? abi::rd_le16(p) : abi::rd_le32(p);
-            if (ib.restart && v == cut) {
+            if (ib.restart && v == ib.restart_index) {
                 if (!flush()) return false;
                 continue;
             }

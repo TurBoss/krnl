@@ -204,13 +204,12 @@ struct VertexRange {
             return true;
         }
         if (!ids.resize(draw.count)) return false;
-        const uint32_t restart = ib.restart_index & (n == 1 ? 255u : n == 2 ? 65535u : ~0u);
         first = UINT32_MAX;
         uint32_t last = 0;
         for (auto& index : ids) {
             const auto raw = n == 1 ? *src : n == 2 ? abi::rd_le16(src) : abi::rd_le32(src);
             const int64_t id = int64_t{raw} + draw.base_vertex;
-            if ((ib.restart && raw == restart) || id < 0 || id > UINT32_MAX) return false;
+            if ((ib.restart && raw == ib.restart_index) || id < 0 || id > UINT32_MAX) return false;
             index = static_cast<uint32_t>(id);
             if (index < first) first = index;
             if (index > last) last = index;

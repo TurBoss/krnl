@@ -8,6 +8,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 
 namespace fb::rdna {
 
@@ -16,6 +17,9 @@ bool queue_dispatch(Device&, Queue&, const QueueDispatch&) {
     ++submissions;
     return false;
 }
+// The graphics backend (rdna_pipe3d.cc) is not under test
+P::Shader* graphics_create(Device&, const S::Module&) { return nullptr; }
+void graphics_destroy(P::Shader*) {}
 
 static void graphics_timeout() {
     Device d{};
@@ -93,6 +97,42 @@ static void feedback() {
     ComputeShader cs;
     assert(stream::lower(st, serial, emits, true) && serial.local_size[0] == 1);
     assert(compile_compute(Isa::kGfx103, serial, cs));
+}
+
+// Feedback of indexed points: a restart index the index type cannot hold never restarts (GL 4.6 section 10.3.6)
+static void feedback_restart() {
+    using namespace gpu::shader;
+    alignas(16) static uint8_t vram[4096];
+    Device d{};
+    d.queue.ready = true;
+    d.regs.hdp_invalidate = 0; // no MMIO
+    d.base.pixels = reinterpret_cast<volatile uint32_t*>(vram);
+    d.base.vram_bytes = sizeof(vram);
+    Module vs;
+    vs.stage = Stage::kVertex;
+    vs.emit(Op::kMov, odst(vs.output(Sem::kGeneric)), isrc(vs.input(Sem::kVertexId), swz_rep(0)));
+    P::StreamDecl decl{Sem::kGeneric, 0, 0, 1, 0, 0};
+    P::State st{};
+    st.vs_ir = &vs;
+    st.rs.flags = abi::kPipeRsDiscard;
+    st.so.decl = &decl;
+    st.so.nbuf = st.so.ndecl = 1;
+    st.so.buf[0].stride = 4, st.so.buf[0].mem = {0, 64};
+    st.so.append = true, st.so.vertices[0] = 16; // full: counted, nothing written
+    P::Draw dr;
+    dr.prim = abi::PipePrim::kPoints, dr.indexed = true, dr.count = 3;
+    for (uint32_t bytes : {1u, 2u})
+        for (uint32_t ri : {0xffffffffu, bytes == 1 ? 0xffu : 0xffffu}) {
+            const uint16_t idx16[3] = {0, 0xffff, 1};
+            const uint8_t idx8[3] = {0, 0xff, 1};
+            __builtin_memcpy(vram + 1024, bytes == 1 ? static_cast<const void*>(idx8) : idx16, 3 * bytes);
+            st.ib.mem = {reinterpret_cast<uintptr_t>(vram + 1024), 3 * bytes};
+            st.ib.index_bytes = bytes, st.ib.restart = true, st.ib.restart_index = ri;
+            d.prims_generated[0] = 0;
+            uint32_t written[S::kMaxVertexStreams]{1};
+            assert(stream_draw(d, st, dr, written) && !written[0]);
+            assert(d.prims_generated[0] == (ri == 0xffffffffu ? 3u : 2u));
+        }
 }
 
 static void capture_registers() {
@@ -343,6 +383,7 @@ static void readback() {
 int main() {
     fb::rdna::graphics_timeout();
     fb::rdna::feedback();
+    fb::rdna::feedback_restart();
     fb::rdna::capture_registers();
     fb::rdna::staging();
     fb::rdna::images();

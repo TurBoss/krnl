@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace usr {
 void* malloc(size_t n) { return std::malloc(n); }
@@ -96,6 +97,21 @@ int main() {
     assert(!in.prepare(st, d));
     st.vb[0].mem.size++;
     assert(in.prepare(st, d));
+    // A restart index the index type cannot hold never restarts (GL 4.6 section 10.3.6): 0xffff is a vertex then
+    {
+        const auto saved_ib = st.ib;
+        const auto saved_vb = st.vb[0];
+        std::vector<uint8_t> many(65536 * 16);
+        const uint16_t idx16[] = {0, 1, 2, 3, 0xffff, 3, 2, 1};
+        st.vb[0] = {{uintptr_t(many.data()), many.size()}, 16};
+        for (uint32_t ri : {0xffffffffu, 0xffffu}) {
+            st.ib = {{uintptr_t(idx16), sizeof(idx16)}, 2, true, ri};
+            fb::mali::Inputs in16;
+            gpu::pipe::Draw d16{abi::PipePrim::kTriangleStrip, true, 0, 8};
+            assert(in16.prepare(st, d16) && in16.indices.size() == (ri == 0xffffu ? 9u : 18u));
+        }
+        st.ib = saved_ib, st.vb[0] = saved_vb;
+    }
     static fb::gp::Compiler compiler;
     fb::gp::AttributeBounds bounds;
     assert(bounds.measure(in, false));

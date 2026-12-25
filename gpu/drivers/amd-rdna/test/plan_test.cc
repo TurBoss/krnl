@@ -2,12 +2,51 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "host_alloc.h"
 #include "drivers/amd-rdna/rdna_pipe3d.cc"
-#include "drivers/amd-rdna/rdna_pipe3d_draw.cc" // Plan, PendingPlan, linear_ms_plane
+#include "drivers/amd-rdna/rdna_pipe3d_draw.cc" // Plan, PendingPlan, linear_ms_plane, indices
 
 #include <cassert>
+#include <initializer_list>
+
+namespace fb::rdna { // the ring is idle
+void Device::delay(uint32_t) const {}
+bool Device::wait(uint32_t, uint32_t, uint32_t, uint32_t) const { return true; }
+} // namespace fb::rdna
+
+// A restart index the index type cannot hold never restarts (GL 4.6 section 10.3.6): the hardware reading the
+// indices has its restart off then
+static void restart_index() {
+    using namespace fb::rdna;
+    Device dev{};
+    dev.render_bytes = 1u << 20;
+    pipe3d::Frame f(dev);
+    alignas(256) static uint8_t vram[1u << 20];
+    dev.vram = reinterpret_cast<uintptr_t>(vram);
+    alignas(4) static uint8_t buf[16];
+    P::State st;
+    P::Draw dr;
+    dr.indexed = true, dr.count = 3;
+    for (uint32_t bytes : {1u, 2u})
+        for (uint32_t ri : {0xffffffffu, bytes == 1 ? 0xffu : 0xffffu}) {
+            const uint16_t idx16[3] = {0, 0xffff, 1};
+            const uint8_t idx8[3] = {0, 0xff, 1};
+            __builtin_memcpy(buf, bytes == 1 ? static_cast<const void*>(idx8) : idx16, 3 * bytes);
+            st.ib.mem = {reinterpret_cast<uintptr_t>(buf), 3 * bytes};
+            st.ib.index_bytes = bytes, st.ib.restart = true, st.ib.restart_index = ri;
+            const bool fits = ri != 0xffffffffu;
+            DrawState s;
+            int64_t base = 0;
+            assert(indices(f, st, dr, s, base) && s.restart == fits);
+            if (bytes == 2) assert(s.index_bytes == 2 && (!fits || s.restart_index == 0xffff));
+            else { // widened copy: restarts as ~0
+                assert(s.index_bytes == 4 && s.index_mc < sizeof(vram));
+                assert(abi::rd_le32(vram + s.index_mc + 4) == (fits ? ~0u : 0xffu));
+            }
+        }
+}
 
 int main() {
     using namespace fb::rdna;
+    restart_index();
     Device dev{};
     P::Texture t{};
     t.target = abi::PipeTexTarget::k2D;
