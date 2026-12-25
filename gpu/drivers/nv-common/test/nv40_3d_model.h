@@ -320,11 +320,14 @@ private:
         if (!t.bpp) return fail("RT_FORMAT colour code " + hex(t.fmt));
         if (t.swz && (t.fmt == n::kRtB8 || t.fmt == n::kRtG8B8 || t.fmt == n::kRtR32F) && cfg.gpu_be)
             return fail("swizzled B8 / G8B8 / X32 target (RSX: STATE_INVALID)");
+        if (t.swz && t.fmt == n::kRtB8 && cfg.curie) return fail("swizzled B8 target (G70: renders nothing, g70-validation.md)");
         if (t.swz && float_rt(t.fmt)) return fail("swizzled float target (rsx-3d-features.md: kept linear)");
         if (float_rt(t.fmt) && !cfg.curie) return fail("float target on NV3x");
         if (t.off & 63) return fail("colour target offset not 64-byte aligned");
         if (t.swz && (1u << (fmt >> 16 & 0xff)) != width()) return fail("swizzled target log2 width");
         if (t.swz && (1u << (fmt >> 24)) != height()) return fail("swizzled target log2 height");
+        // RSX and G70: DATA_ERROR RT_FORMAT (g70-validation.md, ps3 Mesa f787071cc6c: 1x2, 1x4, 1x16 fail, 1x1 and Nx1 not)
+        if (t.swz && cfg.curie && !(fmt >> 16 & 0xff) && (fmt >> 24)) return fail("swizzled target 1 pixel wide and taller");
         if (!t.swz && (t.pitch < (width() << t.msx) * t.bpp || t.pitch & 63)) return fail("colour pitch");
         return true;
     }

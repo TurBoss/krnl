@@ -841,6 +841,38 @@ void case_target_switch() {
     compare(b, "target switch, second", 0);
 }
 
+void compare_tex(const Scene& sc, uint32_t i, const Tex& t, uint32_t level, uint32_t layer, const char* what, uint32_t allowed);
+// Levels of a swizzled 4x16 texture as targets: 2x8 draws, 1x4 is declined (RSX, G70: DATA_ERROR RT_FORMAT; the
+// model fails such a target on NV4x)
+void case_tall_levels() {
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Tex t = texture(PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k2D, 4, 16, 1, 3,
+                    [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) { for (uint32_t k = 0; k < 4; ++k) o[k] = uint8_t(rnd()); });
+    std::vector<float> pos = {-1, -1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1, -1, -1, 0, 1, 1, 1, 0, 1, -1, 1, 0, 1};
+    std::vector<uint32_t> col;
+    for (uint32_t k = 0; k < 6; ++k) col.push_back(rnd());
+    for (uint32_t level = 1; level < 3; ++level) {
+        Scene sc(4 >> level, 16 >> level);
+        sc.prog = &pr;
+        sc.color_tex(0, t, level, 0);
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        if (level == 1) {
+            sc.draw(PipePrim::kTriangles, 6);
+            compare_tex(sc, 0, t, 1, 0, "level 1 of a tall texture", 0);
+            continue;
+        }
+        P::State a, b;
+        sc.states(a, b);
+        P::Draw dr;
+        dr.prim = PipePrim::kTriangles, dr.count = 6;
+        const bool ok = dev()->pipe_draw_supported(dev(), a, dr);
+        check(!ok, "swizzled target 1 pixel wide declined");
+        if (ok) sc.draw(PipePrim::kTriangles, 6), finish(); // the model's check then
+    }
+}
+
 // Two targets with their own colours, and gl_FragColor to both (hardware broadcast or a program copy)
 void case_mrt() {
     Prog pr, all;
@@ -1997,6 +2029,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("uniform index", case_uniform_index);
     run("derivatives", case_derivatives);
     run("target switch", case_target_switch);
+    run("tall levels", case_tall_levels);
     run("uniforms", case_uniforms);
     run("mrt", case_mrt);
     run("misc", case_misc);
