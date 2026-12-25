@@ -47,6 +47,7 @@ struct Rig {
     bool cube_levels = false; // cube maps have levels
     bool cube_border = true;  // and a border
     bool any_level = false;   // the smallest levels can be drawn to
+    bool slice_targets = true; // slices of 3D textures can be drawn to (else the card declines them)
     float bias_below = 16, bias_above = 16; // steps of the level of detail bias, of negative and other ones
     std::string level_note; // for levels of a texture that the card has no place for
     bool lod_clamps = true;  // base and largest level, smallest and largest level of detail
@@ -1601,6 +1602,14 @@ void test_render_to_texture(uint32_t rounds) {
         const bool cube = t.target == PipeTexTarget::kCube, volume = t.target == PipeTexTarget::k3D, rect = t.target == PipeTexTarget::kRect;
         const uint32_t level = t.levels > 1 ? rnd(g_rig.any_level ? t.levels : 2) : 0, slices = std::max(t.depth >> level, 1u), face = cube ? rnd(6) : volume ? rnd(slices) : 0;
         st->ncolor = 1, st->color[0] = level_of(t, level, face);
+        if (volume && !g_rig.slice_targets) {
+            std::vector<float> one;
+            quad(one, 0, 0, static_cast<float>(st->color[0].width), static_cast<float>(st->color[0].height), 0.5f, ~0u, nullptr);
+            fb::tnl::Batch q;
+            q.data = one.data(), q.verts = 6, q.stride = 6;
+            check(!dev()->draw_tris(dev(), *st, q), "%s: a 3D texture slice as target", g_where.c_str());
+            continue;
+        }
         P::Texture z;
         z.fmt = rnd(2) ? PipeFmt::kZ16Unorm : PipeFmt::kZ24UnormS8Uint;
         if (g_rig.depth_for) z.fmt = g_rig.depth_for(t.fmt);
