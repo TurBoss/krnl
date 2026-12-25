@@ -388,13 +388,16 @@ inline uint32_t gl_stencil_op(abi::PipeStencilOp o) {
     return kGl[static_cast<uint32_t>(o)];
 }
 inline uint32_t gl_compare(abi::PipeCompare c) { return kGlNever + static_cast<uint32_t>(c); }
-// TEX_WRAP of rnndb nv30-40_3d.xml: 1 repeat, 2 mirrored repeat, 3 clamp to edge, 4 clamp to border
-inline uint32_t hw_wrap(abi::PipeWrap w) {
+// TEX_WRAP (rnndb nv_3ddefs.xml nv4_tex_wrap): 1 repeat, 2 mirrored repeat, 3 clamp to edge, 4 clamp to border,
+// 5 GL_CLAMP (NV10 on), 6 mirror clamp to edge (NV40 on)
+inline uint32_t hw_wrap(abi::PipeWrap w, bool c40) {
     switch (w) {
     case abi::PipeWrap::kRepeat: return 1;
     case abi::PipeWrap::kMirroredRepeat: return 2;
     case abi::PipeWrap::kClampToEdge: return 3;
     case abi::PipeWrap::kClampToBorder: return 4;
+    case abi::PipeWrap::kClamp: return 5;
+    case abi::PipeWrap::kMirrorClampToEdge: return c40 ? 6 : 0;
     default: return 0;
     }
 }
@@ -519,14 +522,18 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
     if (t.base_level && cube) return refuse(why, "draw: cube base level");
     // the base level starts the chain: the levels after it are laid out as those of a texture of its size
     const uint32_t base = t.base_level, levels = s.mip == abi::PipeMipFilter::kNone || rect ? 1 : last - base + 1;
+    // GL_CLAMP reads the border only where texels are filtered (program filtered depth reads included)
+    const bool filtered = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
     uint32_t wrap[3];
-    for (int k = 0; k < 3; ++k)
-        if (!(wrap[k] = hw_wrap(s.wrap[k]))) return refuse(why, "draw: wrap mode");
+    for (int k = 0; k < 3; ++k) {
+        if (!(wrap[k] = hw_wrap(s.wrap[k], curie(d)))) return refuse(why, "draw: wrap mode");
+        if (wrap[k] == 5 && !filtered) wrap[k] = 3;
+    }
+    auto border = [&](int k) { return (wrap[k] == 4 || wrap[k] == 5) && (k == 0 || t.target != abi::PipeTexTarget::k1D) && (k < 2 || t.target == abi::PipeTexTarget::k3D); };
     // the border of a depth texture: what the hardware compares against is unknown (RSX piglit texwrap bordercolor)
-    if (t.driver_zs && (wrap[0] == 4 || (t.target != abi::PipeTexTarget::k1D && wrap[1] == 4))) return refuse(why, "draw: border of a depth texture");
+    if (t.driver_zs && (border(0) || border(1))) return refuse(why, "draw: border of a depth texture");
     // the border of an sRGB texture: whether the hardware decodes it is unknown
-    if (f.srgb && (wrap[0] == 4 || (t.target != abi::PipeTexTarget::k1D && wrap[1] == 4) || (t.target == abi::PipeTexTarget::k3D && wrap[2] == 4)))
-        return refuse(why, "draw: border of an sRGB texture");
+    if (f.srgb && (border(0) || border(1) || border(2))) return refuse(why, "draw: border of an sRGB texture");
     if (t.target == abi::PipeTexTarget::k1D) wrap[1] = 1; // nv30_texture.c: t ignored for 1D (piglit tex1d-2dborder)
     const uint32_t dims = t.target == abi::PipeTexTarget::k1D ? kTex1D : t.target == abi::PipeTexTarget::k3D ? kTex3D : kTex2D;
     if (t.mem.vram + l.level_off[base] > 0xffffffffu) return refuse(why, "draw: texture offset");
@@ -575,6 +582,17 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
     u.swizzle = tex_swizzle(src, comp) | (c40 ? 0u : l.pitch << 16); // NV3x: TEX_SWIZZLE RECT_PITCH
     u.npot = w << 16 | h;
     u.border = unorm8(s.border[3]) << 24 | unorm8(s.border[0]) << 16 | unorm8(s.border[1]) << 8 | unorm8(s.border[2]);
+    if (c40 && !t.driver_zs) {
+        // NV4x remaps the border as texels: each channel into the component it is read from, float formats with
+        // red and blue exchanged (ps3 Mesa c138003aa75 nv30_fragtex_border, NV40-wide 007f388e13a)
+        uint32_t bw = 0, set = 0;
+        for (int ch = 0; ch < 4; ++ch) {
+            const uint32_t k = f.comp[ch];
+            if (k < 4 && !(set >> k & 1)) set |= 1u << k, bw |= unorm8(s.border[ch]) << 8 * k;
+        }
+        if (f.code == kTexRgba16F || f.code == kTexRgba32F) bw = (bw & 0xff00ff00u) | (bw >> 16 & 0xffu) | (bw & 0xffu) << 16;
+        u.border = bw;
+    }
     u.size1 = dd << 20 | l.pitch;
     return true;
 }
@@ -1826,6 +1844,7 @@ template <typename D> struct PipeHooks {
         c.max_temps = c40 ? vp::kNv40.temps : vp::kNv30.temps;
         c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
         c.max_clip_distances = 6; // VP_CLIP_PLANES_ENABLE slots
+        if (c40) c.features2 |= abi::kPipeFeat2MirrorClamp; // TEX_WRAP 6
         // 2x and 4x (nv30_screen.c), resolved by drawing: 2x diagonal (UNVERIFIED which one), 4x the square grid
         // measured in g70-validation.md; x | y << 4 in 1/16 pixel, sample s at the s-th texel of its pixel's block
         c.sample_counts = 1 | 2 | 4;

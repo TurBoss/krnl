@@ -846,6 +846,96 @@ void case_textures() {
     }
 }
 
+// Wrap modes with coordinates beyond [0, 1]: repeats, edge, border colours, GL_CLAMP and the NV4x mirror clamp to
+// edge (TEX_WRAP 5 / 6), nearest and linear; NV3x declines the mirror clamp
+void case_wrap_modes() {
+    using W = abi::PipeWrap;
+    struct T {
+        PipeFmt fmt;
+        abi::PipeTexTarget target;
+        uint32_t w, h, d;
+        bool curie_only;
+    };
+    const T cases[] = {
+        {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k2D, 8, 8, 1, false},
+        {PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k2D, 16, 4, 1, false},
+        {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k1D, 16, 1, 1, false},
+        {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k3D, 4, 4, 4, false},
+        {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k2D, 13, 7, 1, true}, // linear rows
+        {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::kRect, 20, 12, 1, true},
+        {PipeFmt::kR16G16B16A16Float, abi::PipeTexTarget::k2D, 8, 8, 1, true},
+        {PipeFmt::kR8G8Unorm, abi::PipeTexTarget::k2D, 8, 8, 1, false},
+        {PipeFmt::kB5G6R5Unorm, abi::PipeTexTarget::k2D, 8, 8, 1, false},
+    };
+    const bool c40 = g_cfg->curie;
+    for (const T& c : cases) {
+        if (c.curie_only && !c40) continue;
+        const bool rect = c.target == abi::PipeTexTarget::kRect;
+        char fs[256];
+        std::snprintf(fs, sizeof(fs), "%suniform %s t; varying vec4 v;\nvoid main() { gl_FragColor = %s; }\n",
+                      rect ? "#extension GL_ARB_texture_rectangle : enable\n" : "",
+                      c.target == abi::PipeTexTarget::k1D ? "sampler1D" : c.target == abi::PipeTexTarget::k3D ? "sampler3D" : rect ? "sampler2DRect" : "sampler2D",
+                      c.target == abi::PipeTexTarget::k1D ? "texture1D(t, v.x)" : c.target == abi::PipeTexTarget::k3D ? "texture3D(t, v.xyz)"
+                      : rect ? "texture2DRect(t, v.xy * vec2(20.0, 12.0))" : "texture2D(t, v.xy)");
+        Prog pr;
+        if (!program(pr, kVsColor, fs)) continue;
+        const uint32_t bpe = P::fmt_info(c.fmt).bytes;
+        Tex t = texture(c.fmt, c.target, c.w, c.h, c.d, 1, [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
+            for (uint32_t k = 0; k < bpe; ++k) o[k] = uint8_t(rnd() >> 24);
+            if (c.fmt == PipeFmt::kR16G16B16A16Float)
+                for (uint32_t k = 0; k < 4; ++k) o[2 * k + 1] = uint8_t(0x30 + (rnd() >> 29)); // finite, 0.125 .. 1
+        });
+        const W all[] = {W::kRepeat, W::kMirroredRepeat, W::kClampToEdge, W::kClampToBorder, W::kClamp, W::kMirrorClampToEdge};
+        const W clamps[] = {W::kClampToEdge, W::kClampToBorder, W::kClamp};
+        for (uint32_t round = 0; round < 6; ++round) {
+            Scene sc(32, 32);
+            sc.prog = &pr;
+            sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+            P::Sampler s;
+            s.min = s.mag = round & 1 ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+            for (auto& w : s.wrap) w = rect ? clamps[rnd() % 3] : all[rnd() % (c40 ? 6 : 5)];
+            for (float& b : s.border) b = float(rnd() >> 24) / 255.0f; // on the byte grid of the packed border
+            sc.sampler("t", t, s);
+            std::vector<float> pos, col;
+            const float qd[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+            const float tc[4][2] = {{-1.3f, -1.2f}, {2.3f, -1.2f}, {2.3f, 2.2f}, {-1.3f, 2.2f}};
+            for (int k = 0; k < 4; ++k) {
+                pos.insert(pos.end(), {qd[k][0], qd[k][1], 0, 1});
+                col.insert(col.end(), {tc[k][0] + 0.013f, tc[k][1] + 0.007f, frand(-0.6f, 1.6f), 1});
+            }
+            sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 16);
+            sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR32G32B32A32Float);
+            sc.clear(abi::kPipeClearColor, {0, 0, 0, 0});
+            sc.draw(PipePrim::kQuads, 4);
+            char what[96];
+            std::snprintf(what, sizeof(what), "wrap %u %u %u, %s, target %u %ux%ux%u", unsigned(s.wrap[0]), unsigned(s.wrap[1]),
+                          unsigned(s.wrap[2]), round & 1 ? "linear" : "nearest", unsigned(c.target), c.w, c.h, c.d);
+            // nearest texel picks at texel edges may round either way
+            compare(sc, what, 0, 3.0);
+        }
+        if (c40 || c.target != abi::PipeTexTarget::k2D) continue;
+        Scene sc(32, 32);
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        P::Sampler s;
+        s.wrap[0] = W::kMirrorClampToEdge;
+        sc.sampler("t", t, s);
+        const std::vector<float> v(16, 0.5f);
+        sc.vbuf(0, buf(v), 16), sc.vbuf(1, buf(v), 16);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR32G32B32A32Float);
+        P::State a, b;
+        sc.states(a, b);
+        P::Draw dr;
+        dr.prim = PipePrim::kTriangles, dr.count = 3;
+        n::DrawPlan p;
+        const char* why = nullptr;
+        const bool ok = dev()->pipe_draw_supported(dev(), a, dr);
+        n::plan_draw(g_dev, a, dr, p, why);
+        check(!ok && why && !std::strcmp(why, "draw: wrap mode"), "mirror clamp to edge (NV30): declined (%s)", why ? why : "-");
+        break;
+    }
+}
+
 // Uniforms of both stages over many draws: constant uploads that change and the fragment program arena cycling
 void case_uniforms() {
     Prog pr;
@@ -2126,6 +2216,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("blend", case_blend);
     run("logic op", [] { case_logic_op(PipeFmt::kB8G8R8A8Unorm); case_logic_op(PipeFmt::kB5G6R5Unorm); });
     run("textures", case_textures);
+    run("wrap modes", case_wrap_modes);
     run("uniform index", case_uniform_index);
     run("derivatives", case_derivatives);
     run("target switch", case_target_switch);

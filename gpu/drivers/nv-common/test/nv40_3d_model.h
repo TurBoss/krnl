@@ -1320,9 +1320,11 @@ private:
         }
     }
     static float wrap(uint32_t mode, float s, uint32_t size, int* i0, int* i1, float* frac, bool linear) {
-        // returns texel indices for nearest (i0) or the linear pair; modes per rnndb TEX_WRAP: 1 repeat, 2 mirrored
-        // repeat, 3 clamp to edge, 4 clamp to border, 5 clamp
+        // returns texel indices for nearest (i0) or the linear pair, -1 for the border; modes per rnndb TEX_WRAP: 1 repeat,
+        // 2 mirrored repeat, 3 clamp to edge, 4 clamp to border, 5 clamp (s to [0, 1], border beyond), 6 mirror clamp to edge
         const float sz = float(size);
+        if (mode == 5) s = std::fmin(std::fmax(s, 0.0f), 1.0f);
+        if (mode == 6) s = std::fabs(s);
         float u = s * sz;
         if (linear) u -= 0.5f;
         float fl = std::floor(u);
@@ -1338,6 +1340,7 @@ private:
                 return p < n2 ? p : 2 * n2 - 1 - p;
             }
             case 4: return v < 0 || v >= n2 ? -1 : v;
+            case 5: return linear && (v < 0 || v >= n2) ? -1 : v < 0 ? 0 : v >= n2 ? n2 - 1 : v;
             default: return v < 0 ? 0 : v >= n2 ? n2 - 1 : v;
             }
         };
@@ -1411,6 +1414,8 @@ private:
         if (cube && !linear_layout) layer_size = (layer_size + 127) & ~127ull;
         const uint32_t minf = filt >> 16 & 15, magf = filt >> 24 & 15;
         const uint32_t wrap_s = wr & 0xff, wrap_t = wr >> 8 & 15, wrap_r = wr >> 16 & 15, rcomp = wr >> 28, gamma = wr >> 20 & 15;
+        for (const uint32_t m : {wrap_s, wrap_t, wrap_r})
+            if (m < 1 || m > (cfg.curie ? 6u : 5u)) return void(fail("wrap mode"));
         // NV3x: the field as on NV4x (UNVERIFIED: nv30_format.c sets it for both, rnndb only lists NV40-NV44)
         if (gamma & 8) return void(fail("TEX_WRAP gamma of alpha"));
         if (gamma && (code == n::kTexRgba16F || code == n::kTexRgba32F || code == n::kTexZ24 || code == n::kTexZ16))
@@ -1472,8 +1477,11 @@ private:
                     if (depth_fmt && rcomp && (x < 0 || y < 0 || zz < 0)) return void(fail("border of a depth texture compared (UNVERIFIED)"));
                     if (gamma && (x < 0 || y < 0 || zz < 0)) return void(fail("border of an sRGB texture (UNVERIFIED)"));
                     if (x < 0 || y < 0 || zz < 0) {
+                        // the word's bytes as texel components through the remap; NV4x float codes with bytes 0 and 2
+                        // exchanged (RSX piglit texwrap bordercolor, piglit-hw-results.md); NV3x UNVERIFIED
                         const uint32_t bc = tw[7];
-                        for (int k = 0; k < 4; ++k) c[k] = float(bc >> (8 * k) & 255) / 255.0f; // UNVERIFIED: unswizzled ARGB
+                        const bool fx = cfg.curie && (code == n::kTexRgba16F || code == n::kTexRgba32F);
+                        for (int k = 0; k < 4; ++k) c[k] = float(bc >> (8 * (fx && !(k & 1) ? k ^ 2 : k)) & 255) / 255.0f;
                         return;
                     }
                     const uint64_t base = off + layer * layer_size + lvoff[lv];
