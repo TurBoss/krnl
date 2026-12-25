@@ -74,9 +74,16 @@ test_arch() {
         out="$(timeout 60 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
     fi
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp|ld\.so|dltest)" || true
-    # usr/include comes with the native rivr compiler, which not every arch has
+    # usr/include and the rivr tools (cat, test, sort, httpget, ...) come with the native rivr compiler, which not
+    # every arch has: there only the core ext2 checks pass, and `test` is no program.
     local usr_dir='usr/ '
-    [[ -f build/${arch}/user/rivr_native.elf ]] || usr_dir=''
+    local ext2_pat='\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)'
+    local wait1_pat='\[sh\] wait pid=[0-9]+ exit=1'
+    if [[ ! -f build/${arch}/user/rivr_native.elf ]]; then
+        usr_dir=''
+        ext2_pat='\[sh\] ext2_rw FAIL \(h=1 m=1 w=1 u=1 r=1 e=1 p=1 '
+        wait1_pat='\[sh\] bg FAIL: no such program'
+    fi
 
     # De-interleave kernel [kern]/[smp] UART prints that preempt cons-srv mid-line.
     sh_out=$(printf '%s\n' "${out}" | tr -d '\r' | python3 -c "import sys,re; print(re.sub(r'\[(kern|smp)\][^\n]*\n', '', sys.stdin.read()))")
@@ -164,7 +171,7 @@ test_arch() {
         '\[sh\] ns_scale OK \(unshare=OK whiteout=OK shm16k=OK exit=0\)' \
         '\[sh\] net2_rng OK \(backlog=2 dhcp=OK urandom=OK\)' \
         '\[sh\] posix_libc OK \(fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0\)' \
-        '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
+        "${ext2_pat}" \
         '\[sh\] pci_bus OK \(devs=[0-9]+ bound=[0-9]+ blk=[01] net=[01] spawn=OK\)' \
         '\[sh\] hid_input OK \(drv=(ps2-i8042|usb-hid) kbd=A mouse=5,2,L\)' \
         '\[sh\] fb_gfx OK \([0-9]+x[0-9]+x32 pitch=[0-9]+ fmt=xrgb8888 depth=32 depths=[0-9,]+ drv=(boot-fb|bochs-vbe|mem-fb) hw=[01] hw_cursor=[01]( [a-z0-9_]+=[^ ]+)* px=0x112233 term=OK\)' \
@@ -178,7 +185,7 @@ test_arch() {
         '\[sh\] PIPE-TO-FILE' \
         '\[sh\] bg pid=[0-9]+' \
         '\[sh\] wait pid=[0-9]+ exit=0' \
-        '\[sh\] wait pid=[0-9]+ exit=1' \
+        "${wait1_pat}" \
         'PATH=/bin:/ext2/bin:/boot:/nfs/[a-z0-9_]+/bin:/nfs/bin' \
         '\[kern\] killed task #4 \(tmpfs-srv\)' \
         '\[sh\] server_descriptors OK' \

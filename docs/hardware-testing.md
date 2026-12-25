@@ -90,6 +90,11 @@ poll with a limit of seconds, not a fixed sleep. A service that polls with a sho
 `-vga std` and `-vga vmware` (load 35-45): net2_rng, ext2_rw, server_restart, watchdog and svc_mgr failing together.
 The last three waited only 100-150 ms for the restarted tmpfs-srv then; send the full log if the set comes back.
 
+Arches without a rivr target (riscv32) build no rivr tools: no `cat`, `test`, `sort`, `httpget` and no
+`usr/include` on the image. `test.sh` expects there the core ext2 checks of ext2_rw and `bg FAIL: no such program`
+instead. A test that starts a server for a client must stop it when the client did not run: until 2026-12-25 the
+`httpd --once` of ext2test waited forever for the missing httpget on riscv32, with every task blocked and the CPUs idle.
+
 The host-side unit tests (GPU compiler, NVIDIA and Intel display simulators, I2C, CPU temperature)
 live untracked in the primary checkout's `tmp/`; `tmp/run_tests.sh` runs the GPU set.
 

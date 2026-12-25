@@ -1451,6 +1451,8 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                 const int32_t get_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/httpget",
                                                      "/bin/httpget 127.0.0.1 8082 /etc/hello.txt",
                                                      httpcap, sizeof(httpcap));
+                // Without a client (no httpget on arches without rivr tools) httpd --once would wait forever.
+                if (get_rc != 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(hpid), 0, 0, abi::kSigKill, 253));
                 const int32_t hrc = wait_retry(ring, hpid);
                 char rccap[128]{};
                 const int32_t rc_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/cat",
@@ -1490,6 +1492,7 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                 const int32_t frc = exec_file_elf(ring, shm_id, shm_buf, "/bin/fetch",
                                                   "/bin/fetch http://localhost:8083/etc/hello.txt -o /fetched.txt",
                                                   fcap, sizeof(fcap));
+                if (frc != 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(fpid), 0, 0, abi::kSigKill, 254));
                 const int32_t hrc2 = wait_retry(ring, fpid);
                 char fcat[128]{};
                 const int32_t fcat_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/cat",
