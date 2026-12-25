@@ -100,7 +100,8 @@ bool same_frag(const pvr::rogue::usc::FragProgram& a, const pvr::rogue::usc::Fra
 bool pending_compatible(const pvr::rogue::raster::Target& tgt,
                         const pvr::rogue::usc::FragProgram* frag, uint32_t nin,
                         uint32_t nverts) {
-    if (!g_pending.active || g_pending.nin != nin) return false;
+    if (!g_pending.active) return false;
+    if (g_pending.nin != nin) return false;
     if (g_pending.frag != frag && !same_frag(g_pending.frag_copy, *frag)) return false;
     if (g_pending.count + nverts > pvr::rogue::raster::kMaxVertices) return false;
     if (g_pending.target.gpu_va != tgt.gpu_va ||
@@ -1937,11 +1938,29 @@ bool hook_flush(fb::FbDev* self, bool slice_end) {
 }
 
 bool hook_resolve(fb::FbDev* self, uintptr_t start, uint64_t bytes) {
-    if (flush_pending(self) == Result::kFailed) return false;
-    pvr::rogue::rt::wait_idle();
     uint64_t gva = 0;
-    if (bytes && pvr::rogue::rt::host_to_gpu(start, bytes, gva))
-        (void)pvr::rogue::rt::flush_gpu_range(gva, bytes);
+    const bool known = bytes && pvr::rogue::rt::host_to_gpu(start, bytes, gva);
+    if (g_pending.active) {
+        // Only the pending targets need the batch flushed; resolving vertex or
+        // uniform BOs must not break batching between consecutive draws.
+        bool overlaps = !known;
+        if (known) {
+            const auto& t = g_pending.target;
+            const uint64_t end = gva + bytes;
+            for (uint32_t i = 0; i < t.num_targets && i < pvr::rogue::usc::kMaxColorTargets; ++i) {
+                const auto c = pvr::rogue::raster::target_color(t, i);
+                const uint64_t cb = uint64_t{c.pitch} * t.height;
+                if (gva < c.gpu_va + cb && c.gpu_va < end) overlaps = true;
+            }
+            if (t.depth_fmt != pvr::rogue::raster::DepthFormat::kNone) {
+                const uint64_t zb = uint64_t{t.depth_pitch} * t.depth_height;
+                if (gva < t.depth_va + zb && t.depth_va < end) overlaps = true;
+            }
+        }
+        if (overlaps && flush_pending(self) == Result::kFailed) return false;
+    }
+    pvr::rogue::rt::wait_idle();
+    if (known) (void)pvr::rogue::rt::flush_gpu_range(gva, bytes);
     return true;
 }
 

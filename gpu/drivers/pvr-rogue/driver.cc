@@ -170,6 +170,7 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         append_key_uint(out, " pvr_rt_clear_fail=", pvr::rogue::rt::clear_failure_count());
         append_key_uint(out, " pvr_rt_clear_retry=", pvr::rogue::rt::clear_retry_count());
         append_key_uint(out, " pvr_raster_retry=", pvr::rogue::raster::retry_count());
+        append_key_uint(out, " pvr_raster_jobs=", pvr::rogue::raster::draw_count());
         append_key_uint(out, " pvr_raster_draw_calls=", g_raster_draw_calls);
         append_key_uint(out, " pvr_cdm_dispatches=", pvr::rogue::cdm::dispatch_count());
         append_key_uint(out, " pvr_raster_draws=", pvr::rogue::raster::draw_count());

@@ -320,7 +320,7 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
         // Complete the next frame while DE2 is latching its predecessor.
         // Only the copy path can consume tiles that have not been flushed.
         const bool defer_present_flush = op == abi::GpuCmdOp::kPresent && dev->pipe_raster_present && !dev->hw_queue_scanout;
-        if (dev->pipe_raster_flush && !gpusrv::is_pipe_op(op) && !defer_present_flush &&
+        if (dev->pipe_raster_flush && !gpusrv::is_pipe_op(op) && op != abi::GpuCmdOp::kNop && !defer_present_flush &&
             !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
         const bool mailbox = op == abi::GpuCmdOp::kPresent && words >= 7 && mailbox_supported(dev) &&
             (arg(6) & abi::kPageFlipFlagMailbox) && (arg(6) & abi::kPageFlipFlagBuffered) &&
