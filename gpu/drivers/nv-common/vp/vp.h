@@ -99,8 +99,14 @@ struct Program {
     uint32_t insns() const { return static_cast<uint32_t>(words.size() / 4); }
 };
 
+// Attributes the vertex fetch has no type for, fetched as integers and normalized in the program (2 bits per location)
+enum : uint32_t { kFixNone, kFixSnorm8x4, kFixUnorm16x2, kFixUnorm16x4 }; // from U8_USCALED, V16_SSCALED, V16_SSCALED
+constexpr uint32_t attr_fix(uint32_t fix, uint32_t loc) { return fix >> (2 * loc) & 3u; }
+
 // Fails with a reason in *why for what the hardware cannot run exactly; out is undefined then.
 // clip_keep: the module's clip distances (at most 6) that take hardware slots 0-5 in their order, the others are dropped
-bool compile(const gpu::shader::Module& vs, const Target& t, Program& out, const char** why, uint8_t clip_keep = 0x3f);
+// attr_fixes: kFix* of each attribute location
+bool compile(const gpu::shader::Module& vs, const Target& t, Program& out, const char** why, uint8_t clip_keep = 0x3f,
+             uint32_t attr_fixes = 0);
 
 } // namespace fb::nv::vp

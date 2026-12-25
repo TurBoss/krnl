@@ -612,6 +612,65 @@ void case_clip_distances() {
     check(!dev()->pipe_draw_supported(dev(), a, dr), "clip distance enabled, not written: declined");
 }
 
+// Every attribute format of the vertex fetch as a colour, scaled into [0, 1]: missing components as 0, 0, 1; SNORM8
+// and UNORM16, which the fetch has no type for, normalized in the program from U8_USCALED and V16_SSCALED
+void case_attrib_formats() {
+    Prog pr;
+    if (!program(pr, "attribute vec4 pos; attribute vec4 col; uniform vec4 s, o; varying vec4 v;\n"
+                     "void main() { v = col * s + o; gl_Position = pos; }\n", kFsColor))
+        return;
+    enum Kind { kFloat, kHalf, kNorm, kScaled };
+    struct F {
+        PipeFmt fmt;
+        uint32_t comps, bytes;
+        Kind kind;
+        bool sign;
+    };
+    const F fmts[] = {
+        {PipeFmt::kR32Float, 1, 4, kFloat, true}, {PipeFmt::kR32G32Float, 2, 4, kFloat, true},
+        {PipeFmt::kR32G32B32Float, 3, 4, kFloat, true}, {PipeFmt::kR32G32B32A32Float, 4, 4, kFloat, true},
+        {PipeFmt::kR16Float, 1, 2, kHalf, true}, {PipeFmt::kR16G16Float, 2, 2, kHalf, true},
+        {PipeFmt::kR16G16B16A16Float, 4, 2, kHalf, true}, {PipeFmt::kR8Unorm, 1, 1, kNorm, false},
+        {PipeFmt::kR8G8Unorm, 2, 1, kNorm, false}, {PipeFmt::kR8G8B8A8Unorm, 4, 1, kNorm, false},
+        {PipeFmt::kB8G8R8A8Unorm, 4, 1, kNorm, false}, {PipeFmt::kR8G8B8A8Snorm, 4, 1, kNorm, true},
+        {PipeFmt::kR16G16Snorm, 2, 2, kNorm, true}, {PipeFmt::kR16G16B16A16Snorm, 4, 2, kNorm, true},
+        {PipeFmt::kR16G16Unorm, 2, 2, kNorm, false}, {PipeFmt::kR16G16B16A16Unorm, 4, 2, kNorm, false},
+        {PipeFmt::kR16G16Sscaled, 2, 2, kScaled, true}, {PipeFmt::kR16G16B16A16Sscaled, 4, 2, kScaled, true},
+        {PipeFmt::kR8G8B8A8Uscaled, 4, 1, kScaled, false},
+    };
+    const uint32_t tris = 12;
+    std::vector<float> pos;
+    for (uint32_t i = 0; i < 3 * tris; ++i) pos.insert(pos.end(), {frand(-1, 1), frand(-1, 1), 0, 1});
+    for (const F& f : fmts) {
+        const uint32_t stride = (f.comps * f.bytes + 3) & ~3u;
+        std::vector<uint8_t> col(3 * tris * stride);
+        for (uint32_t t = 0; t < tris; ++t) // one colour per triangle
+            for (uint32_t c = 0; c < f.comps; ++c) {
+                uint8_t e[4];
+                if (f.kind == kFloat) {
+                    const float v = frand(-1, 1);
+                    std::memcpy(e, &v, 4);
+                } else {
+                    for (uint32_t k = 0; k < f.bytes; ++k) e[k] = uint8_t(rnd() >> 24);
+                    if (f.kind == kHalf) e[1] = uint8_t((e[1] & 0x80) | (0x30 + (rnd() >> 29))); // finite, 0.125 .. 1 either sign
+                }
+                for (uint32_t k = 0; k < 3; ++k) std::memcpy(&col[(3 * t + k) * stride + c * f.bytes], e, f.bytes);
+            }
+        const float sc = f.kind == kScaled ? (f.sign ? 0.5f / 32768 : 1.0f / 255) : 0.5f, of = f.kind == kScaled && !f.sign ? 0.0f : 0.5f;
+        set_f(pr, "s", {sc, sc, sc, sc}), set_f(pr, "o", {of, of, of, of});
+        Scene sc2;
+        sc2.prog = &pr;
+        sc2.color(0, PipeFmt::kB8G8R8A8Unorm);
+        sc2.vbuf(0, buf(pos), 16), sc2.vbuf(1, buf(col, f.bytes), stride);
+        sc2.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc2.attrib("col", 1, f.fmt);
+        sc2.clear(abi::kPipeClearColor, {0.1f, 0.2f, 0.3f, 1.0f});
+        sc2.draw(PipePrim::kTriangles, 3 * tris);
+        char what[48];
+        std::snprintf(what, sizeof(what), "attribute format %u", unsigned(f.fmt));
+        compare(sc2, what, 0);
+    }
+}
+
 // Strips, fans, quads and polygons, then indexed draws of 16 and 32 bits with a base vertex
 void case_primitives() {
     Prog pr;
@@ -2215,6 +2274,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("triangles", [] { case_triangles(PipeFmt::kB8G8R8A8Unorm); });
     run("triangles 565", [] { case_triangles(PipeFmt::kB5G6R5Unorm); });
     run("primitives", case_primitives);
+    run("attribute formats", case_attrib_formats);
     run("clip distances", case_clip_distances);
     run("depth", [] { case_depth_stencil(PipeFmt::kZ24UnormS8Uint); });
     run("depth Z16", [] { case_depth_stencil(PipeFmt::kZ16Unorm); });

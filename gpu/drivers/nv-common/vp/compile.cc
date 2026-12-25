@@ -1147,9 +1147,51 @@ bool lower_clip(const ir::Module& in, const Target& t, uint8_t keep, ir::Module&
     return !out.failed() || (*why = "out of memory", false);
 }
 
+// Copy of in where the attributes of fixes, fetched as integers, are normalized first as GL does (GL 4.6 section
+// 2.3.5.1): snorm8 from 0..255 as max(s / 127, -1), unorm16 from -32768..32767 as u / 65535
+bool lower_attribs(const ir::Module& in, uint32_t fixes, ir::Module& out, const char** why) {
+    if (!out.copy_header(in)) return *why = "out of memory", false;
+    Vec<uint32_t> tmp;
+    for (uint32_t k = 0; k < in.inputs.size(); ++k) {
+        const ir::Io& io = in.inputs[k];
+        const uint32_t f = io.sem == ir::Sem::kGeneric ? attr_fix(fixes, io.index) : kFixNone;
+        if (!tmp.push(f ? out.temp() : kNone)) return *why = "out of memory", false;
+        if (!f) continue;
+        const uint32_t t = tmp[k];
+        const ir::Src x = ir::isrc(k);
+        const uint8_t m = f == kFixUnorm16x2 ? 0x3 : 0xf; // components the fetch reads, the others are 0, 0, 1
+        out.emit(ir::Op::kMov, ir::rdst(t), x);
+        if (f == kFixSnorm8x4) {
+            // the sign bit as floor(x / 128): x - 256 for 128..255
+            out.emit(ir::Op::kMul, ir::rdst(t, m), x, ir::msrc(out.imm_f(1.0f / 128, 1.0f / 128, 1.0f / 128, 1.0f / 128)));
+            out.emit(ir::Op::kFloor, ir::rdst(t, m), ir::rsrc(t));
+            out.emit(ir::Op::kMad, ir::rdst(t, m), ir::rsrc(t), ir::msrc(out.imm_f(-256, -256, -256, -256)), x);
+            out.emit(ir::Op::kDiv, ir::rdst(t, m), ir::rsrc(t), ir::msrc(out.imm_f(127, 127, 127, 127)));
+            out.emit(ir::Op::kMax, ir::rdst(t, m), ir::rsrc(t), ir::msrc(out.imm_f(-1, -1, -1, -1)));
+        } else {
+            // negative values + 65536: floor(s / 32768) is -1 for them
+            out.emit(ir::Op::kMul, ir::rdst(t, m), x, ir::msrc(out.imm_f(1.0f / 32768, 1.0f / 32768, 1.0f / 32768, 1.0f / 32768)));
+            out.emit(ir::Op::kFloor, ir::rdst(t, m), ir::rsrc(t));
+            out.emit(ir::Op::kMad, ir::rdst(t, m), ir::rsrc(t), ir::msrc(out.imm_f(-65536, -65536, -65536, -65536)), x);
+            out.emit(ir::Op::kDiv, ir::rdst(t, m), ir::rsrc(t), ir::msrc(out.imm_f(65535, 65535, 65535, 65535)));
+        }
+    }
+    for (const ir::Inst& x : in.code) {
+        ir::Inst y = x;
+        for (uint32_t k = 0; k < ir::op_info(y.op).srcs; ++k) {
+            ir::Src& s = y.src[k];
+            if (s.file != ir::File::kInput || tmp[s.index] == kNone) continue;
+            if (s.rel != ir::kNoRel) return *why = "relatively addressed attribute with a conversion", false;
+            s.file = ir::File::kTemp, s.index = tmp[s.index];
+        }
+        out.code.push(y);
+    }
+    return !out.failed() || (*why = "out of memory", false);
+}
+
 } // namespace
 
-bool compile(const ir::Module& vs, const Target& t, Program& out, const char** why, uint8_t clip_keep) {
+bool compile(const ir::Module& vs, const Target& t, Program& out, const char** why, uint8_t clip_keep, uint32_t attr_fixes) {
     const char* dummy = nullptr;
     if (!why) why = &dummy;
     *why = nullptr;
@@ -1165,11 +1207,13 @@ bool compile(const ir::Module& vs, const Target& t, Program& out, const char** w
             if (in.src[k].file == ir::File::kOutput) return *why = "vertex output read back", false;
     bool clip = false;
     for (const ir::Io& io : vs.outputs) clip = clip || io.sem == ir::Sem::kClipDist;
-    ir::Module lowered;
+    ir::Module fixed, lowered;
+    if (attr_fixes && !lower_attribs(vs, attr_fixes, fixed, why)) return false;
+    const ir::Module& in = attr_fixes ? fixed : vs;
     const bool lower = clip && t.outputs != Outputs::kList;
     uint8_t clip_src = 0;
-    if (lower && !lower_clip(vs, t, clip_keep, lowered, clip_src, why)) return false;
-    const ir::Module& m = lower ? lowered : vs;
+    if (lower && !lower_clip(in, t, clip_keep, lowered, clip_src, why)) return false;
+    const ir::Module& m = lower ? lowered : in;
     Vec<uint8_t> exp_of;
     if (!exports(m, t, out, exp_of, why)) return false;
     Front f(m);

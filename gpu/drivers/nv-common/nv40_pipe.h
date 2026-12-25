@@ -101,9 +101,14 @@ inline uint32_t nv30_tex_code(PipeFmt f, bool rect) {
 }
 
 // VTXFMT type, components and bytes per element of the GPU's byte order (nv30_format.c nv30_vtxfmt_table, rnndb)
-inline bool vtx_format(PipeFmt f, uint32_t& type, uint32_t& size, uint32_t& elem) {
+// fix: vp::kFix* when the program normalizes what the fetch reads as integers
+inline bool vtx_format(PipeFmt f, uint32_t& type, uint32_t& size, uint32_t& elem, uint32_t& fix) {
     auto set = [&](uint32_t ty, uint32_t sz, uint32_t el) { return type = ty, size = sz, elem = el, true; };
+    fix = vp::kFixNone;
     switch (f) {
+    case PipeFmt::kR8G8B8A8Snorm: return fix = vp::kFixSnorm8x4, set(kVtxU8, 4, 1);
+    case PipeFmt::kR16G16Unorm: return fix = vp::kFixUnorm16x2, set(kVtxS16, 2, 2);
+    case PipeFmt::kR16G16B16A16Unorm: return fix = vp::kFixUnorm16x4, set(kVtxS16, 4, 2);
     case PipeFmt::kR32Float: return set(kVtxF32, 1, 4);
     case PipeFmt::kR32G32Float: return set(kVtxF32, 2, 4);
     case PipeFmt::kR32G32B32Float: return set(kVtxF32, 3, 4);
@@ -217,6 +222,7 @@ struct FpVariant {
 // A vertex program with other clip distances in the six hardware slots than the first six
 struct VpVariant {
     uint8_t keep = 0;
+    uint32_t fixes = 0; // vp::kFix* per attribute
     uint32_t id = 0;
     vp::Program vp;
     bool ok = false;
@@ -610,15 +616,16 @@ template <typename D> FpVariant* fp_variant(const D* d, ShaderObj* o, const S::M
     return v->ok ? v : (why = v->why, nullptr);
 }
 
-// The vertex program with the clip distances of keep in the hardware slots, compiled on first use; its id from the
-// shader's and keep (ids stay below 2^24)
-template <typename D> VpVariant* vp_variant(const D* d, ShaderObj* o, const S::Module& ir, uint8_t keep, const char*& why) {
+// The vertex program with the clip distances of keep in the hardware slots and the attribute conversions of fixes,
+// compiled on first use; its id from the shader's and the variant's number (shader ids stay below 2^24)
+template <typename D> VpVariant* vp_variant(const D* d, ShaderObj* o, const S::Module& ir, uint8_t keep, uint32_t fixes, const char*& why) {
     for (size_t i = 0; i < o->vps.size(); ++i)
-        if (o->vps[i]->keep == keep) return o->vps[i]->ok ? o->vps[i] : (why = o->vps[i]->why, nullptr);
+        if (o->vps[i]->keep == keep && o->vps[i]->fixes == fixes) return o->vps[i]->ok ? o->vps[i] : (why = o->vps[i]->why, nullptr);
+    if (o->vps.size() >= 255) return refuse(why, "draw: vertex program variants"), nullptr;
     VpVariant* v = usr::make<VpVariant>();
     if (!v) return refuse(why, "draw: out of memory"), nullptr;
-    v->keep = keep, v->id = uint32_t{keep} << 24 | o->id;
-    v->ok = vp::compile(ir, curie(d) ? vp::kNv40 : vp::kNv30, v->vp, &v->why, keep);
+    v->keep = keep, v->fixes = fixes, v->id = static_cast<uint32_t>(o->vps.size() + 1) << 24 | o->id;
+    v->ok = vp::compile(ir, curie(d) ? vp::kNv40 : vp::kNv30, v->vp, &v->why, keep, fixes);
     if (!v->ok && !v->why) v->why = "vertex program";
     if (!o->vps.push(v)) return usr::destroy(v), refuse(why, "draw: out of memory"), nullptr;
     return v->ok ? v : (why = v->why, nullptr);
@@ -742,11 +749,20 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     const uint8_t cm = static_cast<uint8_t>(rs.clip_mask);
     if (cm & ~vs->vp.clip_src) return refuse(why, "draw: clip distance the shader does not write");
     if (__builtin_popcount(cm) > 6) return refuse(why, "draw: more than 6 clip distances");
+    // attribute formats the program normalizes
+    uint32_t fixes = 0, seen = 0;
+    for (uint32_t i = 0; i < st.nattrib; ++i) {
+        const P::Attrib& a = st.attrib[i];
+        uint32_t type, size, elem, fix;
+        if (a.location >= 16 || (seen >> a.location & 1)) continue; // the first of a location is fetched
+        seen |= 1u << a.location;
+        if ((vs->vp.attribs >> a.location & 1) && vtx_format(a.fmt, type, size, elem, fix)) fixes |= fix << (2 * a.location);
+    }
     uint8_t keep = vs->vp.clip_keep;
-    if (cm & ~keep) {
-        const VpVariant* v = vp_variant(d, obj(st.vs), *st.vs_ir, cm, why);
+    if ((cm & ~keep) || fixes) {
+        const VpVariant* v = vp_variant(d, obj(st.vs), *st.vs_ir, cm & ~keep ? cm : keep, fixes, why);
         if (!v) return false;
-        p.vp = &v->vp, p.vp_id = v->id, keep = cm;
+        p.vp = &v->vp, p.vp_id = v->id, keep = v->keep;
     }
     for (uint32_t i = 0; i < 8; ++i)
         if (cm >> i & 1) p.clip_planes |= 2u << (4 * __builtin_popcount(keep & ((1u << i) - 1))); // Mesa nv30_state_validate.c
@@ -854,8 +870,8 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         const P::Attrib& a = st.attrib[i];
         if (a.location >= 16 || !(vs->vp.attribs >> a.location & 1) || (p.array_mask >> a.location & 1)) continue;
         const P::VertexBuffer& vb = st.vb[a.slot];
-        uint32_t type, size, elem;
-        if (!vtx_format(a.fmt, type, size, elem)) return refuse(why, "draw: attribute format");
+        uint32_t type, size, elem, fix;
+        if (!vtx_format(a.fmt, type, size, elem, fix)) return refuse(why, "draw: attribute format");
         if (vb.divisor) return refuse(why, "draw: instanced attribute");
         if (vb.stride > 255) return refuse(why, "draw: attribute stride");
         const int64_t off = static_cast<int64_t>(vb.mem.vram) + a.offset + bias * vb.stride;
@@ -1855,13 +1871,13 @@ template <typename D> struct PipeHooks {
     }
     static uint32_t fmt_caps(FbDev* b, PipeFmt f) {
         const D* d = dev3d<D>(b);
-        uint32_t caps = 0, type, size, elem;
+        uint32_t caps = 0, type, size, elem, fix;
         if (const uint32_t rt = rt_color(f, trait_rt_r8_as_b8(d), curie(d))) caps |= abi::kFmtCapRender | (rt_fp32(rt) ? 0u : abi::kFmtCapBlend);
         if (rt_zeta(f)) caps |= abi::kFmtCapRender;
         if (ms_format(f)) caps |= abi::kFmtCapMultisample;
         TexFmt tf;
         if (tex_format(f, curie(d), tf) && tf.filter) caps |= abi::kFmtCapFilter;
-        if (vtx_format(f, type, size, elem)) caps |= abi::kFmtCapVertex;
+        if (vtx_format(f, type, size, elem, fix)) caps |= abi::kFmtCapVertex;
         return caps;
     }
     static void destroy_obj(ShaderObj* o) {
