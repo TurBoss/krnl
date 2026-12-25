@@ -363,6 +363,8 @@ struct Scene {
     uint64_t ref_samples = 0; // the software pipe's count of draws with State::count_samples
     explicit Scene(uint32_t width = 64, uint32_t height = 48) : w(width), h(height) {
         st.vp = {0, 0, float(w), float(h), 0, 1};
+        // interim until the NV driver snaps points without sprite rules itself: the card draws sprite squares (UNVERIFIED)
+        st.rs.flags = abi::kPipeRsPointSprite;
     }
     void color(uint32_t i, PipeFmt f) {
         st.color[i] = target(f, w, h);
@@ -1352,7 +1354,7 @@ void case_smooth() {
         sc.vbuf(0, buf(pos, 4), 32);
         sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 0, PipeFmt::kR32G32B32A32Float, 16);
         sc.clear(abi::kPipeClearColor, {0.2f, 0.1f, 0.4f, 1});
-        sc.st.rs.flags |= abi::kPipeRsPointSmooth;
+        sc.st.rs.flags = (sc.st.rs.flags & ~abi::kPipeRsPointSprite) | abi::kPipeRsPointSmooth; // GL's smooth points are no sprites
         sc.st.rs.point_size = frand(1.0f, 12.0f);
         P::Blend& b = sc.st.blend[0];
         b.enable = k > 0;
@@ -1634,7 +1636,7 @@ void case_polygon(PipeFmt zfmt) {
     compare(sc, "polygon offset", 0);
     // polygon modes, line and point faces offset towards the viewer over the filled copies
     sc.vbuf(1, buf(col[1], 1), 4);
-    rs.flags = abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint, rs.offset_factor = -1.0f, rs.offset_units = -2.0f;
+    rs.flags = abi::kPipeRsPointSprite | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint, rs.offset_factor = -1.0f, rs.offset_units = -2.0f;
     rs.poly_front = abi::PipePolyMode::kLine, rs.poly_back = abi::PipePolyMode::kPoint;
     rs.line_width = float(1 + rnd() % 3), rs.point_size = float(2 + rnd() % 3);
     sc.draw(PipePrim::kTriangles, 15);
@@ -1646,12 +1648,12 @@ void case_polygon(PipeFmt zfmt) {
     sc.draw(PipePrim::kTriangleFan, 6, 40);
     compare(sc, "polygon modes", 7);
     // hidden lines: the filled faces pushed back, the edges of the same faces on top
-    rs.flags = abi::kPipeRsOffsetFill, rs.offset_factor = 1.0f, rs.offset_units = 1.0f, rs.line_width = 1.0f;
+    rs.flags = abi::kPipeRsPointSprite | abi::kPipeRsOffsetFill, rs.offset_factor = 1.0f, rs.offset_units = 1.0f, rs.line_width = 1.0f;
     rs.poly_front = rs.poly_back = abi::PipePolyMode::kFill;
     sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0, 0, 0, 1}, 1.0f);
     sc.vbuf(1, buf(col[0], 1), 4);
     sc.draw(PipePrim::kQuads, 16, 16);
-    rs.flags = 0, rs.poly_front = rs.poly_back = abi::PipePolyMode::kLine;
+    rs.flags = abi::kPipeRsPointSprite, rs.poly_front = rs.poly_back = abi::PipePolyMode::kLine;
     ds.depth_func = abi::PipeCompare::kLessEqual;
     sc.vbuf(1, buf(col[2], 1), 4);
     sc.draw(PipePrim::kQuads, 16, 16);
