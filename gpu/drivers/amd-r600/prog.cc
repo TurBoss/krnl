@@ -1015,6 +1015,9 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     Program* vs = vs_program(d, vsh, *st.vs_ir, layout, decls, why);
     Program* fs = vs ? fs_program(d, fsh, *st.fs_ir, key, why) : nullptr;
     if (!vs || !fs) return pipe_decline(*self, why ? why : "draw: shader");
+    const uint32_t need_gprs[4] = {fs->gprs, vs->gprs, 0, 0}, need_stack[4] = {fs->stack, vs->stack, 0, 0};
+    SqSplit split;
+    if (!sq_split(d, need_gprs, need_stack, split)) return pipe_decline(*self, "draw: registers or stack of the programs");
     Unit vu[kProgUnits], fu[kProgUnits];
     uint32_t cube = 0;
     gpu::Vec<uint32_t> vdrv, fdrv; // little-endian words of the driver constants
@@ -1099,6 +1102,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         if (f.color[i].on && !ms_prepare(d, f.color[i].img)) return pipe_decline(*self, "draw: multisample state");
     hdp_flush(d);
     Commands c(*d);
+    if (split.change) emit_sq_split(c, split);
     // Kcache reads go through the shader cache, relative ones through the vertex cache (UNVERIFIED in AMD documents;
     // Mesa r600_hw_context.c:150)
     const bool consts = !vs->info.consts.empty() || !fs->info.consts.empty() || vs->info.driver_vec4s || fs->info.driver_vec4s;
@@ -1185,7 +1189,9 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (f.has_z) c.sync(kCoherDbAction | kCoherDbDestBase, f.z.img.off, f.z.img.bytes());
     emit_msaa(c, 1, false, ~0u, false);
     restore_engine(c);
-    return c.post() || pipe_decline(*self, "draw: ring");
+    if (!c.post()) return pipe_decline(*self, "draw: ring");
+    if (split.change) sq_split_done(d, split);
+    return true;
 }
 
 // One pass per colour target with the engine's fill shader, depth and stencil with the first; integer targets take

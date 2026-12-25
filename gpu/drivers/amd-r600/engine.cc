@@ -137,6 +137,7 @@ bool store_program(R600Dev* d, Program& p, uint32_t& off, uint8_t& gprs) {
     for (uint32_t i = 0; i < p.size(); ++i) dst[i] = abi::cpu_to_le32(p.data()[i]);
     d->shader_at += bytes, d->new_code = true;
     gprs = static_cast<uint8_t>(p.gprs() ? p.gprs() : 1);
+    if (gprs > d->engine_gprs) d->engine_gprs = gprs;
     return true;
 }
 

@@ -56,7 +56,8 @@ constexpr uint32_t kVgtPrimitiveType = 0x8958, kVgtIndexType = 0x895c, kVgtNumIn
 constexpr uint32_t kTaCntlAux = 0x9508;
 constexpr uint32_t kSqAluConstBufferSizePs = 0x28140, kSqAluConstBufferSizeVs = 0x28180,
                    kSqAluConstCachePs = 0x28940, kSqAluConstCacheVs = 0x28980;
-constexpr uint32_t kSqConfig = 0x8c00, kSqGprResourceMgmt1 = 0x8c04, kSqStackResourceMgmt1 = 0x8c10;
+constexpr uint32_t kSqConfig = 0x8c00, kSqGprResourceMgmt1 = 0x8c04, kSqGprResourceMgmt2 = 0x8c08,
+                   kSqStackResourceMgmt1 = 0x8c10, kSqStackResourceMgmt2 = 0x8c14, kWaitUntil = 0x8040;
 constexpr uint32_t kTdPsBorder = 0xa400, kTdVsBorder = 0xa600; // 16 bytes per sampler
 
 constexpr uint32_t kDbDepthSize = 0x28000, kDbDepthView = 0x28004, kDbDepthBase = 0x2800c, kDbDepthInfo = 0x28010;
@@ -456,8 +457,16 @@ private:
         for (size_t i = 1; i < b.size(); ++i) reg_write(addr + static_cast<uint32_t>(i - 1) * 4, b[i]);
     }
 
+    bool drawn_ = false; // a draw since the last WAIT_UNTIL WAIT_3D_IDLE
+
     void reg_write(uint32_t addr, uint32_t v) {
         using namespace mm;
+        // "All ES, VS, and GS work (and PS work for R600) must be flushed before writing this register" (R6xx
+        // registers SQ_GPR_RESOURCE_MGMT_1/2, SQ_STACK_RESOURCE_MGMT_1/2)
+        if (drawn_ && (addr == kSqGprResourceMgmt1 || addr == kSqGprResourceMgmt2 || addr == kSqStackResourceMgmt1 ||
+                       addr == kSqStackResourceMgmt2) && regs_[addr / 4] != v)
+            fail(sqi::hex(addr) + " changed after a draw without WAIT_UNTIL WAIT_3D_IDLE (all work flushed first)");
+        if (addr == kWaitUntil && v >> 15 & 1) drawn_ = false;
         regs_[addr / 4] = v;
         const bool so_base = addr >= kVgtStrmoutBufferSize0 && addr < kVgtStrmoutBufferSize0 + 64 && (addr & 15) == 8;
         if (addr == kDbDepthBase || (addr >= kCbColor0Base && addr < kCbColor0Base + 32) || so_base) {
@@ -1847,6 +1856,7 @@ private:
     bool draw_start(uint32_t init, uint32_t source, const char* name) {
         using namespace mm;
         ++count.draws;
+        drawn_ = true;
         check_base_updates("a draw");
         if ((init & 3) != source) return fail(std::string(name) + " SOURCE_SELECT " + std::to_string(init & 3)), false;
         if (init & 0x1c) return fail("DRAW_INITIATOR MAJOR_MODE 1 and SPRITE_EN are not modelled"), false;

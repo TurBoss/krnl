@@ -459,7 +459,8 @@ struct Scene {
         const bool ok = dev()->pipe_draw_supported(dev(), a, d);
         if (!check(ok, "draw declined: %s %u", dev()->pipe_reason ? dev()->pipe_reason : "-", dev()->pipe_reason_val)) return;
         d.supported = true;
-        check(dev()->pipe_draw(dev(), a, d), "draw failed: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+        const bool drawn = dev()->pipe_draw(dev(), a, d);
+        check(drawn, "draw failed: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
         d.supported = false;
         check(gpu::sw::sw_pipe_draw(g_ref.data(), g_ref.size(), b, d, samples, prims), "software draw");
     }
@@ -1594,6 +1595,39 @@ void case_flow() {
     compare(sc, "flow control", 8);
 }
 
+// Programs of more GPRs than gpu_init gives their stage: indexed temporary arrays (GPR arrays) in both stages
+void case_registers() {
+    g_where += ", registers";
+    Prog pr;
+    if (!program(pr,
+                 "#version 130\nin vec4 pos; in vec4 col; out vec4 v; uniform int k;\n"
+                 "void main() { vec4 t[48]; for (int i = 0; i < 48; ++i) t[i] = col * float(i + 1) + pos.xxyy;\n"
+                 "  v = t[k] * 0.02 + t[47 - k] * 0.003; gl_Position = pos; }\n",
+                 "#version 130\nin vec4 v; out vec4 c; uniform int k;\n"
+                 "void main() { vec4 t[52]; for (int i = 0; i < 52; ++i) t[i] = v * float(52 - i);\n"
+                 "  c = t[k] * 0.02 + t[51 - k] * 0.001; }\n"))
+        return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kR32G32B32A32Float);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 3 * 8; ++i) {
+        pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), 0, 1});
+        col.push_back(rnd());
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    set_i(pr, "k", {static_cast<int32_t>(rnd() % 48)});
+    sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+    sc.draw(PipePrim::kTriangles, 3 * 8);
+    compare(sc, "registers", 8);
+    sc.draw(PipePrim::kTriangles, 3 * 4); // the engine's clear and copies between, then the split as before
+    sc.clear(abi::kPipeClearColor, {0.25f, 0, 0, 1});
+    sc.draw(PipePrim::kTriangles, 3 * 8);
+    compare(sc, "registers after clear", 8);
+}
+
 // Culling, front faces, two-sided colours, flat and linear interpolation, provoking vertex, gl_FragCoord with both
 // origins, point sprites, viewport and scissor
 void case_raster() {
@@ -2240,6 +2274,7 @@ int main(int argc, char** argv) {
             run(case_stream_out);
             run(case_occlusion);
             run(case_flow);
+            run(case_registers);
             run(case_raster);
             run(case_targets);
             run(case_msaa);

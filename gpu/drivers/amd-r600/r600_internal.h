@@ -158,6 +158,10 @@ struct R600Dev {
     };
     gpu::Vec<MsReady> ms_ready;
     uint64_t dummy_mask = 0, dummy_mask_bytes = 0; // CMASK and FMASK of R6xx resolve destinations
+    // SQ_GPR_RESOURCE_MGMT and SQ_STACK_RESOURCE_MGMT of PS, VS, GS, ES: as set, and as gpu_init set them first
+    uint16_t sq_gprs[4] = {}, sq_gprs_def[4] = {}, sq_stack[4] = {}, sq_stack_def[4] = {};
+    uint8_t sq_temps = 0;
+    uint8_t engine_gprs = 1; // most GPRs of an engine program (stack 1)
 
     // Shaders of the engine in the shader area, after them those of fixed-function state
     uint32_t shader_at = 0, engine_end = 0;
@@ -207,8 +211,18 @@ struct Commands {
     uint32_t fence(); // EVENT_WRITE_EOP of a new sequence number and post(); 0 on failure
 };
 
+// A split of GPRs and stack entries among PS, VS, GS, ES (SQ_GPR_RESOURCE_MGMT, SQ_STACK_RESOURCE_MGMT)
+struct SqSplit {
+    uint16_t gprs[4] = {}, stack[4] = {};
+    bool change = false;
+};
+
 // cp.cc
 void delay_us(R600Dev* d, uint32_t us);
+// The split for programs of these GPRs and stack entries (PS, VS, GS, ES); false if they do not fit together
+bool sq_split(const R600Dev* d, const uint32_t* gprs, const uint32_t* stack, SqSplit& s);
+void emit_sq_split(Commands& c, const SqSplit& s); // after all work, when s.change
+void sq_split_done(R600Dev* d, const SqSplit& s);  // once the commands of emit_sq_split are posted
 bool gpu_init(R600Dev* d);
 bool cp_start(R600Dev* d, const uint8_t* pfp, size_t pfp_bytes, const uint8_t* me, size_t me_bytes);
 bool fence_passed(R600Dev* d, uint32_t seq);

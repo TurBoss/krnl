@@ -95,6 +95,62 @@ bool family_of(uint16_t dev, Family& f) {
     }
 }
 
+// The GPR and stack split gpu_init starts with, to which sq_split returns
+static void sq_split_init(R600Dev* d, uint32_t gpr1, uint32_t gpr2, uint32_t stack1, uint32_t stack2) {
+    const uint16_t g[4] = {static_cast<uint16_t>(gpr1 & 0xff), static_cast<uint16_t>(gpr1 >> 16 & 0xff),
+                           static_cast<uint16_t>(gpr2 & 0xff), static_cast<uint16_t>(gpr2 >> 16 & 0xff)};
+    const uint16_t s[4] = {static_cast<uint16_t>(stack1 & 0xfff), static_cast<uint16_t>(stack1 >> 16 & 0xfff),
+                           static_cast<uint16_t>(stack2 & 0xfff), static_cast<uint16_t>(stack2 >> 16 & 0xfff)};
+    for (uint32_t i = 0; i < 4; ++i) d->sq_gprs[i] = d->sq_gprs_def[i] = g[i], d->sq_stack[i] = d->sq_stack_def[i] = s[i];
+    d->sq_temps = static_cast<uint8_t>(gpr1 >> 28);
+}
+
+// "SQ_PGM_RESOURCES_*.NUM_GPRS must always be programmed to a value <= SQ_GPR_RESOURCE_MGMT*.NUM_*_GPRS otherwise
+// the GPU will lockup" (UNVERIFIED: Mesa r600_state.c:2102). gpu_init's split when it fits, else VS, GS and ES get
+// theirs and the PS the rest; the engine's VS and PS programs fit either
+bool sq_split(const R600Dev* d, const uint32_t* gprs, const uint32_t* stack, SqSplit& s) {
+    s.change = false;
+    for (uint32_t i = 0; i < 4; ++i) s.gprs[i] = d->sq_gprs[i], s.stack[i] = d->sq_stack[i];
+    auto fit = [](const uint32_t* need, const uint16_t* cur) {
+        for (uint32_t i = 0; i < 4; ++i)
+            if (need[i] > cur[i]) return false;
+        return true;
+    };
+    if (fit(gprs, d->sq_gprs) && fit(stack, d->sq_stack)) return true;
+    s.change = true;
+    auto split = [&](const uint32_t* need, const uint16_t* def, uint32_t total, uint32_t floor, uint16_t* out) {
+        if (fit(need, def)) {
+            for (uint32_t i = 0; i < 4; ++i) out[i] = def[i];
+            return true;
+        }
+        uint32_t rest = total;
+        for (uint32_t i = 1; i < 4; ++i) {
+            out[i] = static_cast<uint16_t>(i == 1 && need[i] < floor ? floor : need[i]);
+            if (out[i] > rest) return false;
+            rest -= out[i];
+        }
+        out[0] = static_cast<uint16_t>(rest);
+        return rest >= need[0] && rest >= floor;
+    };
+    uint32_t gtotal = 0, stotal = 0;
+    for (uint32_t i = 0; i < 4; ++i) gtotal += d->sq_gprs_def[i], stotal += d->sq_stack_def[i];
+    return split(gprs, d->sq_gprs_def, gtotal, d->engine_gprs, s.gprs) && split(stack, d->sq_stack_def, stotal, 1, s.stack);
+}
+
+// "All ES, VS, and GS work (and PS work for R600) must be flushed before writing this register. PS work must also
+// be flushed prior to changing NUM_PS_GPRS" (R6xx registers SQ_GPR_RESOURCE_MGMT_1)
+void emit_sq_split(Commands& c, const SqSplit& s) {
+    c.set(kWaitUntil, kWait3dIdle);
+    c.set(kSqGprResourceMgmt1, s.gprs[0] | uint32_t{s.gprs[1]} << 16 | uint32_t{c.d.sq_temps} << 28);
+    c.set(kSqGprResourceMgmt2, s.gprs[2] | uint32_t{s.gprs[3]} << 16);
+    c.set(kSqStackResourceMgmt1, s.stack[0] | uint32_t{s.stack[1]} << 16);
+    c.set(kSqStackResourceMgmt2, s.stack[2] | uint32_t{s.stack[3]} << 16);
+}
+
+void sq_split_done(R600Dev* d, const SqSplit& s) {
+    for (uint32_t i = 0; i < 4; ++i) d->sq_gprs[i] = s.gprs[i], d->sq_stack[i] = s.stack[i];
+}
+
 // Linux radeon r600.c:1989 r600_gpu_init and rv770.c:1167 rv770_gpu_init, in their order
 bool gpu_init(R600Dev* d) {
     const Config& c = config(d->family);
@@ -175,6 +231,7 @@ bool gpu_init(R600Dev* d) {
         w32(d, kSqGprResourceMgmt1, gpr1), w32(d, kSqGprResourceMgmt2, gpr2);
         w32(d, kSqThreadResourceMgmt, threads);
         w32(d, kSqStackResourceMgmt1, stack1), w32(d, kSqStackResourceMgmt2, stack2);
+        sq_split_init(d, gpr1, gpr2, stack1, stack2);
         w32(d, kVgtCacheInvalidation, small ? 1 : 2); // TC_ONLY, VC_AND_TC
     } else {
         w32(d, kCpMeqThresholds, 0x30); // STQ_SPLIT
@@ -198,14 +255,16 @@ bool gpu_init(R600Dev* d) {
         if (f == Family::kRv710) sq_config &= ~1u;
         w32(d, kSqConfig, sq_config);
         const uint32_t g = c.gprs;
-        w32(d, kSqGprResourceMgmt1, (g * 24 / 64) | (g * 24 / 64) << 16 | (g * 24 / 64 / 2) << 28);
-        w32(d, kSqGprResourceMgmt2, (g * 7 / 64) | (g * 7 / 64) << 16);
+        const uint32_t gpr1 = (g * 24 / 64) | (g * 24 / 64) << 16 | (g * 24 / 64 / 2) << 28, gpr2 = (g * 7 / 64) | (g * 7 / 64) << 16;
+        w32(d, kSqGprResourceMgmt1, gpr1);
+        w32(d, kSqGprResourceMgmt2, gpr2);
         const uint32_t t = c.threads;
         uint32_t threads = (t * 4 / 8) | (t * 2 / 8) << 8 | (t / 8) << 24;
         threads |= (t / 8 > c.gs_threads ? c.gs_threads : c.gs_threads / 8u) << 16;
         w32(d, kSqThreadResourceMgmt, threads);
         const uint32_t s = c.stack / 4u;
         w32(d, kSqStackResourceMgmt1, s | s << 16), w32(d, kSqStackResourceMgmt2, s | s << 16);
+        sq_split_init(d, gpr1, gpr2, s | s << 16, s | s << 16);
         const uint32_t dyn = g * 38 / 64;
         for (uint32_t i = 0; i < 8; ++i) w32(d, kSqDynGprSizeSimdAb0 + i * 4, dyn | dyn << 8 | dyn << 16 | dyn << 24);
         w32(d, kPaScForceEovMaxCnts, 4095 | 255u << 16);
