@@ -871,7 +871,7 @@ bool depth_surface_va(const P::Surface& z, uint64_t& gva, uint64_t& bytes,
     const uint32_t padded_h = (z.height + row_align - 1u) & ~(row_align - 1u);
     if (z.pitch != z.width * bpp) return false;
     bytes = uint64_t{z.pitch} * padded_h;
-    if (z.mem.vram == 0u || z.mem.size < bytes) return false;
+    if (z.mem.vram == 0u || z.mem.size < uint64_t{z.pitch} * z.height) return false;
     if (!pvr::rogue::rt::host_to_gpu(z.mem.vram, bytes, gva)) return false;
     if ((gva & 15u) != 0u || (gva >> 40) != 0u) return false;
     return true;
@@ -1713,7 +1713,8 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
         if (z.width == 0u || z.height == 0u || z.pitch < z.width * bpp || (z.pitch % bpp) != 0u)
             return decline("depth clear layout");
         const uint64_t bytes = uint64_t{z.pitch} * ((z.height + 15u) & ~15u);
-        if (z.mem.vram == 0u || z.mem.size < bytes) return decline("depth clear mapping");
+        const uint64_t logical = uint64_t{z.pitch} * z.height;
+        if (z.mem.vram == 0u || z.mem.size < logical) return decline("depth clear mapping");
         if (z.mem.vram == g_scanout_host_va) {
             zgva = g_scanout_gpu_va;
         } else if (!pvr::rogue::rt::host_to_gpu(z.mem.vram, bytes, zgva)) {

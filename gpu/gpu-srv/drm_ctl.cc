@@ -269,6 +269,16 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         w = tex.width, h = tex.height;
         bpp = gpu::pipe::fmt_info(tex.fmt).bytes * 8u;
         pitch = gpu::pipe::fmt_info(tex.fmt).compressed ? 0u : gpu::pipe::linear_pitch(tex, 0);
+        // Raster depth targets address complete 16-row tile rows.  Vulkan
+        // depth attachments are kGemFlagTexture BOs, so reserve the padded
+        // height here just like legacy kGemFlagDepth allocations.
+        if ((req.x & abi::kTexUseDepth) && tex.levels == 1 && tex.depth == 1 && tex.samples == 1 &&
+            gpu::pipe::fmt_info(tex.fmt).kind == gpu::pipe::kDepth && dev->depth_row_align > 1u && !dev->pipe_zs_size) {
+            const uint64_t row_bytes = gpu::pipe::linear_pitch(tex, 0);
+            const uint64_t mask = dev->depth_row_align - 1u;
+            const uint64_t padded = row_bytes * ((tex.height + mask) & ~mask);
+            if (padded > bytes) bytes = padded;
+        }
     } else if (is_2d) {
         fmt = static_cast<abi::Fmt2d>(req.fmt);
         if (!gpu::fmt2d_valid(fmt) || !req.width || !req.height || w > abi::kMaxTexDim || h > abi::kMaxTexDim) return;
