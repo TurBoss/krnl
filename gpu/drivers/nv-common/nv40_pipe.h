@@ -60,7 +60,8 @@ struct TexFmt {
     uint32_t code = 0, bpp = 0, elem = 0;
     uint8_t comp[4] = {};
     bool filter = true;
-    bool srgb = false; // TEX_WRAP kTexWrapSrgb
+    bool srgb = false;  // TEX_WRAP kTexWrapSrgb
+    bool block = false; // DXT: bpp per 4x4 block, its bytes in memory order on every GPU (rpcs3 copies them unchanged)
 };
 inline bool tex_format(PipeFmt f, bool curie, TexFmt& t) {
     auto set = [&](uint32_t code, uint32_t bpp, uint32_t elem, uint8_t r, uint8_t g, uint8_t b, uint8_t a, bool filter = true) {
@@ -81,6 +82,13 @@ inline bool tex_format(PipeFmt f, bool curie, TexFmt& t) {
     // r, g, b, a in memory are components 2, 1, 0, 3 as in A8R8G8B8 (nv30_format.c:257,259)
     case PipeFmt::kR16G16B16A16Float: return curie && set(kTexRgba16F, 8, 2, 2, 1, 0, 3);
     case PipeFmt::kR32G32B32A32Float: return curie && set(kTexRgba32F, 16, 4, 2, 1, 0, 3, false);
+    // DXT1/3/5 as A8R8G8B8 (nv30_format.c:233-240)
+    case PipeFmt::kBc1Unorm: return t.block = true, set(kTexDxt1, 8, 1, 2, 1, 0, 3);
+    case PipeFmt::kBc2Unorm: return t.block = true, set(kTexDxt3, 16, 1, 2, 1, 0, 3);
+    case PipeFmt::kBc3Unorm: return t.block = true, set(kTexDxt5, 16, 1, 2, 1, 0, 3);
+    case PipeFmt::kBc1Srgb: return t.block = t.srgb = true, set(kTexDxt1, 8, 1, 2, 1, 0, 3);
+    case PipeFmt::kBc2Srgb: return t.block = t.srgb = true, set(kTexDxt3, 16, 1, 2, 1, 0, 3);
+    case PipeFmt::kBc3Srgb: return t.block = t.srgb = true, set(kTexDxt5, 16, 1, 2, 1, 0, 3);
     default: return false;
     }
 }
@@ -97,6 +105,9 @@ inline uint32_t nv30_tex_code(PipeFmt f, bool rect) {
     case PipeFmt::kR8G8Unorm: return rect ? 0x20 : 0x1a;
     case PipeFmt::kZ24UnormS8Uint: return rect ? 0x2b : 0x2a;
     case PipeFmt::kZ16Unorm: return rect ? 0x2d : 0x2c;
+    case PipeFmt::kBc1Unorm: case PipeFmt::kBc1Srgb: return rect ? ~0u : 0x0c;
+    case PipeFmt::kBc2Unorm: case PipeFmt::kBc2Srgb: return rect ? ~0u : 0x0e;
+    case PipeFmt::kBc3Unorm: case PipeFmt::kBc3Srgb: return rect ? ~0u : 0x0f;
     default: return ~0u;
     }
 }
@@ -169,6 +180,29 @@ inline bool tex_layout(const P::Texture& t, bool curie, TexLayout& l) {
     const uint32_t d = tex_depth(t);
     if (t.width > kMaxTexSize || t.height > kMaxTexSize || d > kMaxTex3dSize) return false;
     l = TexLayout{};
+    if (f.block) {
+        // DXT (nv30_miptree.c): rows of 4x4 blocks packed per level, power of two sizes without LINEAR (the levels are
+        // not uniformly sized), others NV4x linear rows of the base level's pitch; 3D ones are NVIDIA's VTC layout
+        // (ps3 Mesa bbf434b42cb), not done; UNVERIFIED but for the RSX's 2D textures (rpcs3 copy_unmodified_block)
+        const bool p2 = tg != abi::PipeTexTarget::kRect && pot(t.width) && pot(t.height);
+        if ((tg != abi::PipeTexTarget::k2D && tg != abi::PipeTexTarget::kCube && tg != abi::PipeTexTarget::kRect) ||
+            (!p2 && (!curie || tg == abi::PipeTexTarget::kCube)))
+            return false;
+        l.swizzled = p2;
+        l.pitch = p2 ? 0 : ((t.width + 3) / 4 * f.bpp + 63) & ~63u;
+        if (!p2 && t.pitch) {
+            if (t.levels != 1 || t.pitch < l.pitch || (t.pitch & 63)) return false;
+            l.pitch = t.pitch;
+        }
+        uint64_t at = 0;
+        for (uint32_t lv = 0; lv < t.levels; ++lv) {
+            l.level_off[lv] = at;
+            at += uint64_t{p2 ? (mip(t.width, lv) + 3) / 4 * f.bpp : l.pitch} * ((mip(t.height, lv) + 3) / 4);
+        }
+        l.layer = tg == abi::PipeTexTarget::kCube ? (at + 127) & ~uint64_t{127} : at;
+        l.bytes = l.layer * tex_layers(t);
+        return true;
+    }
     // NV4x 2D textures made as colour targets: linear, as depth buffers start (RT_FORMAT has one type for both);
     // float ones too: their swizzled layout is not known as target (ps3 Mesa nv30_miptree.c keeps them linear)
     const bool target_hint = curie && tg == abi::PipeTexTarget::k2D && ((t.use & abi::kTexUseTarget) || f.bpp > 4);
@@ -595,6 +629,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
             return refuse(why, "draw: wrap of a linear texture (NV30)"); // repeats of rectangle codes: UNVERIFIED
         if (scaled) rect = true;
         if (rect != !l.swizzled) return refuse(why, "draw: unnormalized coordinates (NV30)");
+        if (nv30_tex_code(code_fmt, rect) == ~0u) return refuse(why, "draw: texture format of the rectangle codes (NV30)");
         u.format = kTexDma0 | (cube ? kTexCubic : 0u) | kTexNoBorder | dims | nv30_tex_code(code_fmt, rect) << 8 | 0x10000u |
                    (levels > 1 ? 0x80000u : 0u) | ilog2(w) << 20 | ilog2(h) << 24 | ilog2(dd) << 28;
     }
@@ -1910,9 +1945,22 @@ template <typename D> bool tex_access(D* d, const P::Texture& t, uint32_t level,
     const bool vol = P::stored_target(t) == abi::PipeTexTarget::k3D;
     const uint32_t z = vol ? layer : 0, face = vol ? 0 : layer;
     if (x + w > lw || y + h > lh || z >= ld || face >= tex_layers(t)) return false;
+    // DXT: whole blocks (gpu-srv tex_write), rows of blocks in rows
+    if (f.block && ((x | y) & 3 || ((w & 3) && x + w != lw) || ((h & 3) && y + h != lh))) return false;
     idle(d);
     const bool be = trait_gpu_big_endian(d);
     const uint64_t base = t.mem.vram + face * l.layer + l.level_off[level];
+    if (f.block) {
+        const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4, row = l.swizzled ? (lw + 3) / 4 * f.bpp : l.pitch;
+        for (uint32_t r = 0; r < bh; ++r)
+            for (uint32_t c = 0; c < bw; ++c) {
+                volatile uint8_t* p = vram_cpu(d, static_cast<uint32_t>(base + uint64_t{y / 4 + r} * row + uint64_t{x / 4 + c} * f.bpp));
+                uint8_t* q = rows + (uint64_t{r} * bw + c) * f.bpp;
+                if (write) texel_store(p, q, f.bpp, 1, false);
+                else texel_load(q, p, f.bpp, 1, false);
+            }
+        return true;
+    }
     for (uint32_t r = 0; r < h; ++r)
         for (uint32_t c = 0; c < w; ++c) {
             volatile uint8_t* p = vram_cpu(d, static_cast<uint32_t>(base + texel_off(l, f, x + c, y + r, z, lw, lh, ld)));
@@ -2243,7 +2291,8 @@ template <typename D> struct PipeHooks {
         c.level = c.hw_level = static_cast<uint32_t>(c40 ? abi::PipeLevel::kSm3 : abi::PipeLevel::kSm2);
         c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatTexCube | abi::kPipeFeatTex3d | abi::kPipeFeatCubeFaces |
                      abi::kPipeFeatSrgb |  // decoded when sampled (TEX_WRAP), no sRGB targets
-                     abi::kPipeFeatShadow; // TEX_WRAP RCOMP (pipe case_shadow)
+                     abi::kPipeFeatShadow |  // TEX_WRAP RCOMP (pipe case_shadow)
+                     abi::kPipeFeatTexCompressed; // DXT1/3/5 2D and cube (no 3D: libGL makes none)
         if (c40) c.features |= abi::kPipeFeatNpot | abi::kPipeFeatFlowControl | abi::kPipeFeatIndepEnable | abi::kPipeFeatTexFloat |
                               abi::kPipeFeatRtFloat; // FP16 targets blend; fmt_caps leaves FP32 without kFmtCapBlend
         c.max_tex_size = c.max_cube_size = kMaxTexSize, c.max_tex3d_size = kMaxTex3dSize, c.max_layers = 1;

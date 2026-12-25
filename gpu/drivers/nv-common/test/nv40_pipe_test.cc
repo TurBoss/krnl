@@ -231,20 +231,21 @@ Tex texture(PipeFmt fmt, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint
     t.ref.driver_layout = false;
     const uint64_t rbytes = P::linear_size(fmt, target, w, h, depth, levels);
     t.ref.mem = {alloc(rbytes), rbytes};
-    const uint32_t bpe = P::fmt_info(fmt).bytes;
+    const uint32_t bpe = P::fmt_info(fmt).bytes, bs = P::fmt_info(fmt).compressed ? 4 : 1; // compressed: fn per 4x4 block
     const bool vol = target == abi::PipeTexTarget::k3D;
     for (uint32_t l = 0; l < levels; ++l) {
         const uint32_t lw = std::max(1u, w >> l), lh = std::max(1u, h >> l), ld = vol ? std::max(1u, depth >> l) : depth;
-        std::vector<uint8_t> rows(size_t{lw} * lh * bpe);
+        const uint32_t bw = (lw + bs - 1) / bs, bh = (lh + bs - 1) / bs;
+        std::vector<uint8_t> rows(size_t{bw} * bh * bpe);
         for (uint32_t z = 0; z < ld; ++z) {
-            for (uint32_t y = 0; y < lh; ++y)
-                for (uint32_t x = 0; x < lw; ++x) fn(l, z, x, y, &rows[(size_t{y} * lw + x) * bpe]);
+            for (uint32_t y = 0; y < bh; ++y)
+                for (uint32_t x = 0; x < bw; ++x) fn(l, z, x, y, &rows[(size_t{y} * bw + x) * bpe]);
             check(dev()->pipe_tex_write(dev(), c, l, z, 0, 0, lw, lh, rows.data()), "pipe_tex_write level %u layer %u", l, z);
             std::vector<uint8_t> back(rows.size());
             check(dev()->pipe_tex_read(dev(), c, l, z, 0, 0, lw, lh, back.data()) && back == rows, "pipe_tex_read level %u", l);
             const uint64_t at = t.ref.mem.vram + P::linear_offset(t.ref, l, z);
             const uint32_t pitch = P::linear_pitch(t.ref, l);
-            for (uint32_t y = 0; y < lh; ++y) std::memcpy(&g_ref[at + uint64_t{y} * pitch], &rows[size_t{y} * lw * bpe], size_t{lw} * bpe);
+            for (uint32_t y = 0; y < bh; ++y) std::memcpy(&g_ref[at + uint64_t{y} * pitch], &rows[size_t{y} * bw * bpe], size_t{bw} * bpe);
         }
     }
     return t;
@@ -834,6 +835,15 @@ void case_textures() {
         {PipeFmt::kB8G8R8A8Srgb, abi::PipeTexTarget::k2D, 16, 8, 1, 4, false},
         {PipeFmt::kR8G8B8A8Srgb, abi::PipeTexTarget::k2D, 16, 16, 1, 1, false},
         {PipeFmt::kB8G8R8A8Srgb, abi::PipeTexTarget::kRect, 20, 12, 1, 1, true},
+        // DXT: random blocks (DXT1 of both modes), levels down to 1x1, linear rows of the NV4x NPOT sizes, cube faces
+        {PipeFmt::kBc1Unorm, abi::PipeTexTarget::k2D, 16, 16, 1, 5, false},
+        {PipeFmt::kBc2Unorm, abi::PipeTexTarget::k2D, 32, 8, 1, 6, false},
+        {PipeFmt::kBc3Unorm, abi::PipeTexTarget::k2D, 8, 32, 1, 3, false},
+        {PipeFmt::kBc1Unorm, abi::PipeTexTarget::k2D, 20, 12, 1, 3, true},
+        {PipeFmt::kBc3Unorm, abi::PipeTexTarget::k2D, 13, 7, 1, 1, true},
+        {PipeFmt::kBc3Unorm, abi::PipeTexTarget::kCube, 8, 8, 6, 1, false},
+        {PipeFmt::kBc1Srgb, abi::PipeTexTarget::k2D, 16, 8, 1, 4, false},
+        {PipeFmt::kBc2Srgb, abi::PipeTexTarget::k2D, 4, 4, 1, 3, false},
     };
     for (const T& c : cases) {
         if (c.curie_only && !g_cfg->curie) continue;
@@ -910,6 +920,15 @@ void case_textures() {
         }
         g_where = base;
     }
+    // DXT: advertised; 3D ones (VTC layout) and NV3x linear ones not made
+    abi::PipeCaps pc{};
+    dev()->pipe_caps(dev(), pc);
+    P::Texture d3;
+    d3.fmt = PipeFmt::kBc1Unorm, d3.target = abi::PipeTexTarget::k3D, d3.width = d3.height = d3.depth = 8, d3.levels = 1, d3.driver_layout = true;
+    P::Texture np = d3;
+    np.target = abi::PipeTexTarget::k2D, np.width = 12, np.depth = 1;
+    check((pc.features & abi::kPipeFeatTexCompressed) && !dev()->pipe_tex_size(dev(), d3) && (g_cfg->curie || !dev()->pipe_tex_size(dev(), np)),
+          "DXT caps and layouts");
 }
 
 // Wrap modes with coordinates beyond [0, 1]: repeats, edge, border colours, GL_CLAMP and the NV4x mirror clamp to

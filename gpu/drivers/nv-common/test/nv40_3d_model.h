@@ -1275,17 +1275,20 @@ private:
         case n::kTexA8R8G8B8: case n::kTexZ24: case n::kTexA16L16: return 4;
         case n::kTexRgba16F: return 8;
         case n::kTexRgba32F: return 16;
+        case n::kTexDxt1: return 8; // per 4x4 block
+        case n::kTexDxt3: case n::kTexDxt5: return 16;
         default: return 0;
         }
     }
+    static bool dxt(uint32_t code) { return code == n::kTexDxt1 || code == n::kTexDxt3 || code == n::kTexDxt5; }
     // Texel components as the swizzle word numbers them (3 - field): component 0 is bits 0.. of the texel (blue of
     // A8R8G8B8), of float formats the first element in memory (nv30_format.c SWZ_SRC_*)
     // Fixed-point texels reach the program at FP16 precision (g70-validation.md: G70 and RSX, depth read through
     // A8R8G8B8 2 LSB off); float and depth formats as stored
     // gamma: TEX_WRAP GAMMA_DECREASE_FILTER, red / green / blue (1 / 2 / 4) decoded from sRGB per texel before
     // filtering (UNVERIFIED: as GL recommends and the software pipe does)
-    bool fetch_texel(uint32_t code, const std::vector<uint8_t>& mem, uint64_t a, float c[4], uint32_t gamma = 0) const {
-        if (!fetch_texel_raw(code, mem, a, c)) return false;
+    bool fetch_texel(uint32_t code, const std::vector<uint8_t>& mem, uint64_t a, float c[4], uint32_t gamma = 0, uint32_t sub = 0) const {
+        if (!(dxt(code) ? fetch_dxt(code, mem, a, sub, c) : fetch_texel_raw(code, mem, a, c))) return false;
         for (uint32_t k = 0; k < 3; ++k) // channels in ARGB order: c[2] red, c[1] green, c[0] blue
             if (gamma >> k & 1) {
                 float& v = c[2 - k];
@@ -1293,6 +1296,41 @@ private:
             }
         if (code != n::kTexRgba16F && code != n::kTexRgba32F && code != n::kTexZ24 && code != n::kTexZ16)
             for (int k = 0; k < 4; ++k) c[k] = fpsim::half_conv(c[k], cfg.round_down);
+        return true;
+    }
+    // Texel sub (y * 4 + x) of the DXT block at a (S3TC: colours as 5:6:5 with thirds and halves between them, DXT3
+    // alpha of 4 bits, DXT5 alpha of 8 interpolated in sevenths or fifths); its bytes in memory order, as rpcs3 copies
+    // them on the RSX (UNVERIFIED: interpolation precision of the hardware)
+    bool fetch_dxt(uint32_t code, const std::vector<uint8_t>& mem, uint64_t a, uint32_t sub, float c[4]) const {
+        if (a + tex_bpp(code) > mem.size()) return false;
+        const uint8_t* b = mem.data() + a;
+        const uint8_t* cb = code == n::kTexDxt1 ? b : b + 8;
+        const uint32_t c0 = cb[0] | cb[1] << 8, c1 = cb[2] | cb[3] << 8;
+        const uint32_t sel = (uint32_t(cb[4]) | uint32_t(cb[5]) << 8 | uint32_t(cb[6]) << 16 | uint32_t(cb[7]) << 24) >> (2 * sub) & 3;
+        float e[2][3]; // blue, green, red: components 0, 1, 2 as in A8R8G8B8
+        for (int k = 0; k < 2; ++k) {
+            const uint32_t v = k ? c1 : c0;
+            e[k][0] = float(v & 31) / 31.0f, e[k][1] = float(v >> 5 & 63) / 63.0f, e[k][2] = float(v >> 11) / 31.0f;
+        }
+        c[3] = 1;
+        if (sel < 2) {
+            for (int k = 0; k < 3; ++k) c[k] = e[sel][k];
+        } else if (code != n::kTexDxt1 || c0 > c1) {
+            for (int k = 0; k < 3; ++k) c[k] = sel == 2 ? (2 * e[0][k] + e[1][k]) / 3 : (e[0][k] + 2 * e[1][k]) / 3;
+        } else if (sel == 2) {
+            for (int k = 0; k < 3; ++k) c[k] = (e[0][k] + e[1][k]) / 2;
+        } else {
+            c[0] = c[1] = c[2] = c[3] = 0;
+        }
+        if (code == n::kTexDxt3) c[3] = float(b[sub / 2] >> (4 * (sub & 1)) & 15) / 15.0f;
+        if (code == n::kTexDxt5) {
+            uint64_t bits = 0;
+            for (int k = 0; k < 6; ++k) bits |= uint64_t(b[2 + k]) << (8 * k);
+            const uint32_t a0 = b[0], a1 = b[1], as = uint32_t(bits >> (3 * sub)) & 7;
+            if (as < 2) c[3] = float(as ? a1 : a0) / 255.0f;
+            else if (a0 > a1) c[3] = float((8 - as) * a0 + (as - 1) * a1) / 7.0f / 255.0f;
+            else c[3] = as == 6 ? 0.0f : as == 7 ? 1.0f : float((6 - as) * a0 + (as - 1) * a1) / 5.0f / 255.0f;
+        }
         return true;
     }
     static constexpr int kArgb[4] = {2, 1, 0, 3};
@@ -1399,7 +1437,8 @@ private:
                                                 {0x02, n::kTexA1R5G5B5, 0}, {0x10, n::kTexA1R5G5B5, 1}, {0x00, n::kTexL8, 0},
                                                 {0x13, n::kTexL8, 1},       {0x1a, n::kTexA8L8, 0},     {0x20, n::kTexA8L8, 1},
                                                 {0x2a, n::kTexZ24, 0},      {0x2b, n::kTexZ24, 1},      {0x2c, n::kTexZ16, 0},
-                                                {0x2d, n::kTexZ16, 1}};
+                                                {0x2d, n::kTexZ16, 1},      {0x0c, n::kTexDxt1, 0},     {0x0e, n::kTexDxt3, 0},
+                                                {0x0f, n::kTexDxt5, 0}};
             const uint32_t c30 = fmt >> 8 & 0xff;
             code = 0;
             for (const auto& k : kCodes)
@@ -1428,6 +1467,7 @@ private:
         const uint32_t dims = fmt >> 4 & 15;
         const bool cube = fmt & n::kTexCubic;
         if (linear_layout && !pitch) return void(fail("linear texture without a pitch"));
+        if (dxt(code) && (fmt >> 4 & 15) == 3) return void(fail("DXT 3D texture (VTC layout, not modelled)"));
         if (!linear_layout && ((w0 & (w0 - 1)) || (h0 & (h0 - 1)))) return void(fail("swizzled texture of non power of two size"));
         // level offsets as nv30_miptree.c lays them out
         auto level_size = [&](uint32_t lv, uint32_t& w, uint32_t& h, uint32_t& dd) {
@@ -1439,7 +1479,9 @@ private:
             uint32_t w, h, dd;
             level_size(lv, w, h, dd);
             lvoff[lv] = layer_size;
-            layer_size += uint64_t(linear_layout ? pitch : w * bpp) * h * dd;
+            // DXT: rows of blocks, packed or of the pitch (nv30_miptree.c)
+            if (dxt(code)) layer_size += uint64_t(linear_layout ? pitch : (w + 3) / 4 * bpp) * ((h + 3) / 4) * dd;
+            else layer_size += uint64_t(linear_layout ? pitch : w * bpp) * h * dd;
         }
         if (cube && !linear_layout) layer_size = (layer_size + 127) & ~127ull;
         const uint32_t minf = filt >> 16 & 15, magf = filt >> 24 & 15;
@@ -1515,6 +1557,12 @@ private:
                         return;
                     }
                     const uint64_t base = off + layer * layer_size + lvoff[lv];
+                    if (dxt(code)) {
+                        const uint64_t row = linear_layout ? pitch : (w + 3) / 4 * bpp;
+                        if (!fetch_texel(code, mem, base + uint64_t(y / 4) * row + uint64_t(x / 4) * bpp, c, gamma, uint32_t(y & 3) * 4 + uint32_t(x & 3)))
+                            fail("texel fetch");
+                        return;
+                    }
                     const uint64_t idx = linear_layout ? uint64_t(zz) * pitch * h + uint64_t(y) * pitch + uint64_t(x) * bpp
                                                        : uint64_t(n::swizzle_index(uint32_t(x), uint32_t(y), uint32_t(zz), w, h, dd)) * bpp;
                     if (!fetch_texel(code, mem, base + idx, c, gamma)) fail("texel fetch");
