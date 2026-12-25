@@ -67,9 +67,9 @@ struct Rig {
     // the card's own precision where its setup is coarser than GL's, each stated by the rig with its reason (0: none)
     float edge_band = 0;   // pixels within this many rows or columns of a triangle's edges may differ
     float texel_slack = 0; // texels (below 1) texture coordinates may be off: a neighbouring texel's colour is accepted
-    float lod_error = 0;   // levels the card's level of detail may be off (an approximated log2): that share of a texel step between
-                           // linear levels; between nearest ones a pixel may lie between the reference and the reference with
-                           // the level of detail biased by it, either way
+    float lod_error = 0;   // levels the card's level of detail may be off (an approximated log2): that share of a texel step of
+                           // the base level between linear levels; with mipmaps a pixel may also lie between the reference and the
+                           // reference with the level of detail biased by it, either way (the coarser levels have larger steps)
     bool color_start = false; // colour starts of whole steps: logic ops (which turn one step into any) on exact colours,
                               // alpha tests undecided within a step of the reference
     uint32_t color_mantissa = 0; // mantissa bits of the colour at the conversion to the target, which may then be a step
@@ -762,7 +762,7 @@ std::vector<bool> undecided_alpha(P::State& st, P::Fixed& f, float half, const s
     return undecided;
 }
 
-// The reference with the level of detail biased by -g_rig.lod_error and +g_rig.lod_error, for units of nearest mipmaps:
+// The reference with the level of detail biased by -g_rig.lod_error and +g_rig.lod_error, for units with mipmaps:
 // colours and depths, empty without such units
 struct LodRefs {
     std::vector<uint32_t> c[2], z[2];
@@ -770,7 +770,7 @@ struct LodRefs {
 LodRefs lod_refs(P::State& st, uint32_t units, const std::function<void()>& reference) {
     LodRefs r;
     bool any = false;
-    for (uint32_t u = 0; u < g_rig.units; ++u) any |= (units >> u & 1) && st.tex[1][u].samp.mip == abi::PipeMipFilter::kNearest;
+    for (uint32_t u = 0; u < g_rig.units; ++u) any |= (units >> u & 1) && st.tex[1][u].samp.mip != abi::PipeMipFilter::kNone;
     if (g_rig.lod_error <= 0 || !any) return r;
     const std::vector<uint8_t> start[2] = {ref_save(st.color[0]), ref_save(st.zs)};
     for (int k = 0; k < 2; ++k) {
@@ -1107,7 +1107,7 @@ void test_pictures(uint32_t rounds) {
             const uint32_t ztol = zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance;
             auto zbad = [&](const std::vector<uint32_t>& z) { return g_rig.depth_readable && !inexact && distance(st->zs.fmt, hz[i], z[i]) > ztol; };
             bool bad = d > tol || zbad(sz);
-            // a nearest level of a level of detail off by up to g_rig.lod_error: between the reference and one of its biased ones
+            // a level or level weight of a level of detail off by up to g_rig.lod_error: between the reference and one of its biased ones
             for (int k = 0; bad && k < 2 && !lod.c[0].empty(); ++k)
                 if (distance(col.fmt, hw[i], sw[i], lod.c[k][i]) <= tol && !zbad(lod.z[k])) bad = false, ++lod_out;
             if (bad) ++differ, worst = std::max(worst, d), at = i;
