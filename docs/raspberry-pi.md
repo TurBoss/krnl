@@ -10,8 +10,8 @@ Boot partition (FAT), next to the files of the Raspberry Pi firmware (`bootcode.
 trees):
 
 - `kernel.img` (Pi 0, 1) and `kernel7.img` (Pi 2, 3), both from `build/arm-raspi0/`, the same file twice.
-- `config.txt` with `enable_uart=1` for the serial console, and on models with Bluetooth `dtoverlay=disable-bt`: the kernel
-  prints to the PL011 on GPIO 14 and 15, 115200 baud.
+- `config.txt` with `enable_uart=1` for the serial console on GPIO 14 and 15, 115200 baud. The kernel takes the UART that the
+  firmware has put on these pins: the PL011, or on models with Bluetooth the mini UART.
 - `cmdline.txt` with the kernel command line, such as `root=/dev/blk0p2`.
 
 What the kernel expects at the start:
