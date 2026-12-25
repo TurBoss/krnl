@@ -780,6 +780,7 @@ struct alignas(64) PerCpu {
     volatile uint32_t idle = 0; // waiting in schedule_next(); g_idle_cpus also drops CPUs already chosen for a task
     volatile uint32_t tlb_req = 0; // flushes asked for, tlb_ack follows it
     volatile uint32_t tlb_ack = 0;
+    volatile uint32_t tlb_global = 0; // set before tlb_req: kernel mappings changed, global entries go as well
     volatile uint32_t cache_req = 0; // cache write-backs asked for (HalOps::cache_wb_cpu), cache_ack follows it
     volatile uint32_t cache_ack = 0;
     volatile uint32_t icache_req = 0; // the same for HalOps::icache_sync_cpu
@@ -1207,6 +1208,9 @@ hal::Word pc_caller(hal::Word fp);
 bool map_filled_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags);
 void tlb_shootdown_broadcast(uint32_t aspace);
 void tlb_shootdown_all();
+#ifdef KRNL_SELFTEST
+void tlb_selftest();
+#endif
 void cache_wb_other_cpus();
 void icache_sync_other_cpus();
 ServiceEndpoint* service_of(const FdEntry& fd);
@@ -1695,6 +1699,10 @@ inline hal::CpuId current_cpu() {
 }
 
 // Answers requests of other CPUs; lock-free like the register read below.
+#ifdef KRNL_SELFTEST
+extern const void* volatile g_tlb_test_va;
+#endif
+
 inline void service_mailbox(hal::CpuId cpu_id) {
     if (g_hal->reboot_poll) g_hal->reboot_poll();
     PerCpu& pc = g_per_cpu[cpu_id];
@@ -1704,6 +1712,11 @@ inline void service_mailbox(hal::CpuId cpu_id) {
             pc.reply_val = msg.payload + 1u;
         } else if (msg.kind == 3) { // kRemoteRead
             pc.reply_val = __atomic_add_fetch(&g_core1_remote_reads, 1u, __ATOMIC_RELAXED);
+#ifdef KRNL_SELFTEST
+        } else if (msg.kind == 4) { // kProbe: 1 if the TLB self-test page can be read here
+            uint64_t v = 0;
+            pc.reply_val = g_tlb_test_va && g_hal->probe_read && g_hal->probe_read(g_tlb_test_va, &v) ? 1u : 0u;
+#endif
         } else {
             continue;
         }
@@ -1746,6 +1759,7 @@ inline void service_pending_tlb_shootdown(hal::CpuId cpu_id) {
     const uint32_t req = __atomic_load_n(&pc.tlb_req, __ATOMIC_ACQUIRE);
     if (req == __atomic_load_n(&pc.tlb_ack, __ATOMIC_RELAXED)) return;
     __atomic_fetch_add(&pc.tlb_flushes, 1u, __ATOMIC_RELAXED);
+    if (__atomic_exchange_n(&pc.tlb_global, 0u, __ATOMIC_ACQ_REL) && g_hal->tlb_flush_global_cpu) g_hal->tlb_flush_global_cpu();
     const size_t cur_idx = __atomic_load_n(&pc.current_idx, __ATOMIC_ACQUIRE);
     g_hal->aspace_switch(0);
     const hal::AspaceId as = cur_idx < kNoTask ? __atomic_load_n(&g_tasks[cur_idx].aspace, __ATOMIC_ACQUIRE) : hal::kInvalidAspace;

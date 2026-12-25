@@ -449,7 +449,7 @@ struct HalOps {
     // or at any time where unmap_mmio is set; unmap_mmio returns once no CPU holds the mapping.
     void* (*map_mmio)(PhysAddr pa, size_t len) = nullptr;
     void (*unmap_mmio)(void* va, size_t len) = nullptr;
-    // This CPU drops its translations of non-global pages; with unmap_mmio for the other CPUs.
+    // This CPU drops its translations of non-global pages (on a TLB shootdown when it runs no address space).
     void (*tlb_flush_cpu)() = nullptr;
     // Wait once, servicing pending interrupts. Enter and return with IRQs masked.
     void (*wait_for_interrupt)();
@@ -524,6 +524,15 @@ struct HalOps {
 
     // 64 bits of the CPU's true random number generator; false when it has none or it fails.
     bool (*random)(uint64_t* out) = nullptr;
+    // This CPU drops all its translations, the kernel's global ones too (tlb_shootdown_all on each CPU).
+    void (*tlb_flush_global_cpu)() = nullptr;
+    // A kernel read that returns false instead of faulting
+    bool (*probe_read)(const void* va, uint64_t* out) = nullptr;
+#ifdef KRNL_SELFTEST
+    // TLB self-test (tlbtest): a global kernel mapping of one page, and its removal on this CPU only
+    void* (*test_map_page)(PhysAddr pa) = nullptr;
+    void (*test_unmap_page)(void* va) = nullptr;
+#endif
 };
 
 using abi::civil_to_unix;

@@ -489,6 +489,7 @@ hal::AspaceRegistry<AspaceRec> g_aspaces;
 bool g_nxe_enabled = false;
 bool g_pat_wc = false;
 bool g_pcid_enabled = false;
+bool g_invpcid = false;
 uint64_t g_bsp_cr4 = 0;
 uint64_t g_xsave_mask = 0; // non-zero when CR4.OSXSAVE + XCR0 are active
 bool g_has_xsaveopt = false;
@@ -671,6 +672,10 @@ void init_paging() {
     if (has_pcid) {
         cr4 |= (1ULL << 17); // CR4.PCIDE (zero-flush CR3 switch via PCID + NOFLUSH bit 63)
         g_pcid_enabled = true;
+        uint32_t a7 = 0, b7 = 0, c7 = 0, d7 = 0, max = 0;
+        asm volatile("cpuid" : "=a"(max), "=b"(b7), "=c"(c7), "=d"(d7) : "a"(0u));
+        if (max >= 7u) asm volatile("cpuid" : "=a"(a7), "=b"(b7), "=c"(c7), "=d"(d7) : "a"(7u), "c"(0u));
+        g_invpcid = max >= 7u && (b7 & (1u << 10)) != 0;
     }
     uint32_t max_leaf = 0, lb = 0, lc = 0, ld = 0;
     asm volatile("cpuid" : "+a"(max_leaf), "=b"(lb), "=c"(lc), "=d"(ld));
@@ -910,6 +915,65 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     tlb_page_changed(r, aspace, va);
     return true;
 }
+
+// Non-global translations of this CPU: a reload of CR3 drops those of its PCID (all of them without PCIDs)
+void tlb_flush_cpu() {
+    uint64_t cr3;
+    asm volatile("mov %%cr3, %0" : "=r"(cr3));
+    asm volatile("mov %0, %%cr3" : : "r"(cr3 & ~(1ULL << 63)) : "memory");
+}
+
+// All translations of this CPU, the global kernel entries too: INVPCID type 2, or a toggle of CR4.PGE
+void tlb_flush_global_cpu() {
+    if (g_invpcid) {
+        const struct { uint64_t pcid, va; } desc{0, 0};
+        asm volatile("invpcid %0, %1" : : "m"(desc), "r"(uint64_t{2}) : "memory");
+        return;
+    }
+    uint64_t cr4, flags;
+    asm volatile("pushfq; pop %0; cli" : "=r"(flags) : : "memory");
+    asm volatile("mov %%cr4, %0" : "=r"(cr4));
+    asm volatile("mov %0, %%cr4" : : "r"(cr4 & ~(1ULL << 7)) : "memory");
+    asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    asm volatile("push %0; popfq" : : "r"(flags) : "memory", "cc");
+}
+
+#ifdef KRNL_SELFTEST
+// The TLB self-test page in PML4[511]: the kernel and its identity map are in PML4[0], the direct map ends at 383
+constexpr uint64_t kTestPageVa = 0xFFFFFF8000000000ULL;
+static_assert(kDirectBase + kDirectMax <= kTestPageVa && kUserVirtBase + kUserVirtSize + kDevVirtSize <= (1ULL << 39));
+
+void* test_map_page(hal::PhysAddr pa) {
+    uint64_t* t = g_kern_pml4;
+    for (uint32_t shift = 39; shift > 12; shift -= 9) {
+        uint64_t& e = t[(kTestPageVa >> shift) & 511u];
+        if (e == 0) {
+            uint64_t* below = zeroed_table();
+            if (!below) return nullptr;
+            e = ptr_phys(below) | 3u;
+        }
+        t = reinterpret_cast<uint64_t*>(phys_ptr(e & 0x000FFFFFFFFFF000ULL));
+    }
+    t[(kTestPageVa >> 12) & 511u] = (pa & ~4095ULL) | 3u | (1u << 8); // P | RW | G
+    return reinterpret_cast<void*>(kTestPageVa);
+}
+
+// Removes the entry and flushes it on this CPU only, as an unmap does before its shootdown
+void test_unmap_page(void* va) {
+    uint64_t* t = g_kern_pml4;
+    for (uint32_t shift = 39; shift > 12; shift -= 9) {
+        const uint64_t e = t[(reinterpret_cast<uint64_t>(va) >> shift) & 511u];
+        if (e == 0) return;
+        t = reinterpret_cast<uint64_t*>(phys_ptr(e & 0x000FFFFFFFFFF000ULL));
+    }
+    t[(reinterpret_cast<uint64_t>(va) >> 12) & 511u] = 0;
+    asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+}
+#endif
+
+extern "C" int hal_probe_read(const void* va, uint64_t* out);
+extern "C" char hal_probe_insn[];
+bool probe_read(const void* va, uint64_t* out) { return hal_probe_read(va, out) == 0; }
 
 void aspace_switch(hal::AspaceId aspace) {
     Cpu& me = this_cpu();
@@ -2867,6 +2931,10 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
             frame->rip = ip;
             return 0;
         }
+        if (ip == reinterpret_cast<uintptr_t>(hal_probe_insn) && frame->vector == 14) {
+            frame->rip = reinterpret_cast<uintptr_t>(hal_rdmsr_fault); // returns 1
+            return 0;
+        }
         report_kernel_fault(*frame, me.id);
         halt();
     }
@@ -3016,6 +3084,7 @@ void hold_low_ram() {
         .msi_alloc = msi_alloc,
         .msi_free = msi_free,
         .map_mmio = map_mmio,
+        .tlb_flush_cpu = tlb_flush_cpu,
         .wait_for_interrupt = wait_for_interrupt,
         .idle_state = idle_state,
         .idle_enter = idle_enter,
@@ -3046,6 +3115,12 @@ void hold_low_ram() {
         .vcpu_set_regs = vcpu_set_regs_op,
         .vcpu_run = vcpu_run_op,
         .random = hal::x86::random_op,
+        .tlb_flush_global_cpu = tlb_flush_global_cpu,
+        .probe_read = probe_read,
+#ifdef KRNL_SELFTEST
+        .test_map_page = test_map_page,
+        .test_unmap_page = test_unmap_page,
+#endif
     };
 
     hold_low_ram();

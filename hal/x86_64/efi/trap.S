@@ -21,6 +21,8 @@
 .global hal_rdmsr_fault
 .global hal_wrmsr_safe
 .global hal_wrmsr_insn
+.global hal_probe_read
+.global hal_probe_insn
 .global hal_svm_vmenter
 .global hal_vmx_vmenter
 .global hal_vmx_vmexit_entry
@@ -318,6 +320,14 @@ hal_rdmsr_insn:
     ret
 hal_rdmsr_fault:
     mov $1, %eax
+    ret
+
+/* int hal_probe_read(const void* va, uint64_t* out): rcx = va, rdx = out; a fault at hal_probe_insn returns 1. */
+hal_probe_read:
+hal_probe_insn:
+    mov (%rcx), %rax
+    mov %rax, (%rdx)
+    xor %eax, %eax
     ret
 
 /* int hal_wrmsr_safe(uint32_t msr, uint64_t value): ecx = msr, rdx = value; faults as above. */

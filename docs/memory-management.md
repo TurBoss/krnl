@@ -269,6 +269,11 @@ overwrites slots while pages are out (`swaptest <dev> lose`).
   unmapped. Because VA is now reused, a process's page tables stop growing
   once its working layout is established, and they are bounded by its window
   (x86: 2.75 GiB window -> at most 704 PT pages).
+- TLB shootdown: `tlb_shootdown_broadcast()` reaches the CPUs that run an address space; the others flush it when they
+  load it again (PCID generations on x86_64). `tlb_shootdown_all()`, for kernel mappings that went away or lost rights,
+  reaches every online CPU, idle ones too, and waits for each: they drop global entries as well
+  (`HalOps::tlb_flush_global_cpu`; x86_64: INVPCID type 2 or a toggle of CR4.PGE). A kernel built with `SELFTEST=1` checks it with the boot option `tlbtest`:
+  a global kernel page that every CPU has read must fault on every CPU after the unmap (`scripts/test.sh x86_64`, TCG).
 
 ### Memory of the UEFI firmware (x86_64)
 

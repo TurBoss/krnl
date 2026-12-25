@@ -10,7 +10,7 @@ namespace kern_int {
 
 namespace {
 
-template <class Pick> void tlb_shootdown(Pick pick) {
+template <class Pick> void tlb_shootdown(Pick pick, bool global = false) {
 #if defined(__aarch64__)
     (void)pick;
     return; // ARM64 tlbi *is already broadcasts across all inner-shareable cores in hardware.
@@ -21,6 +21,7 @@ template <class Pick> void tlb_shootdown(Pick pick) {
     g_online_cpus.for_each([&](uint32_t c) {
         if (c == me || !pick(g_per_cpu[c])) return;
         PerCpu& pc = g_per_cpu[c];
+        if (global) __atomic_store_n(&pc.tlb_global, 1u, __ATOMIC_RELEASE);
         __atomic_fetch_add(&pc.tlb_req, 1u, __ATOMIC_ACQ_REL);
         g_hal->ipi_send(c);
         sent = true;
@@ -63,10 +64,61 @@ void tlb_shootdown_broadcast(uint32_t aspace) {
     });
 }
 
-// Kernel mappings went away: every CPU, whatever it runs
+// Kernel mappings went away or lost rights: every CPU, idle ones too, drops global entries as well
 void tlb_shootdown_all() {
-    tlb_shootdown([](const PerCpu&) { return true; });
+    if (g_hal && g_hal->tlb_flush_global_cpu) g_hal->tlb_flush_global_cpu();
+    tlb_shootdown([](const PerCpu&) { return true; }, true);
 }
+
+#ifdef KRNL_SELFTEST
+const void* volatile g_tlb_test_va = nullptr;
+
+// tlbtest: a global kernel page that every CPU has read must fault on every CPU once it is unmapped
+void tlb_selftest() {
+    if (!g_hal->test_map_page || !g_hal->test_unmap_page || !g_hal->probe_read || !g_hal->ipi_send) return;
+    const hal::PhysAddr pa = g_pmm.alloc_page();
+    void* va = pa ? g_hal->test_map_page(pa) : nullptr;
+    if (!va) {
+        if (pa) g_pmm.free_page(pa);
+        kwrite("[kern] tlb self-test: no page\n");
+        return;
+    }
+    // 1 per CPU that reads the page (kProbe), until it answers
+    auto readers = [&] {
+        uint32_t n = 0;
+        uint64_t v = 0;
+        if (g_hal->probe_read(va, &v)) ++n;
+        g_online_cpus.for_each([&](uint32_t c) {
+            if (c == current_cpu()) return;
+            PerCpu& pc = g_per_cpu[c];
+            const uint32_t seq = __atomic_load_n(&pc.reply_seq, __ATOMIC_ACQUIRE);
+            pc.to_cpu.push(InterCoreMsg{.kind = 4, .from_cpu = current_cpu(), .payload = 0, .reserved = 0});
+            g_hal->ipi_send(c);
+            for (uint32_t spin = 0; __atomic_load_n(&pc.reply_seq, __ATOMIC_ACQUIRE) == seq; ++spin) {
+                if (spin % 1000000u == 999999u) g_hal->ipi_send(c);
+                kern::cpu_relax();
+            }
+            n += pc.reply_val;
+        });
+        return n;
+    };
+    // Twice: a CPU loads CR3 at its first flush, which hides stale entries in the first round
+    bool ok = true;
+    for (uint32_t round = 1; round <= 2; ++round) {
+        g_tlb_test_va = g_hal->test_map_page(pa);
+        const uint32_t before = readers();
+        g_hal->test_unmap_page(va);
+        tlb_shootdown_all();
+        const uint32_t after = readers();
+        g_tlb_test_va = nullptr;
+        ok = ok && before == g_online_cpu_count && after == 0;
+        kwrite("[kern] tlb self-test %u: %u of %u CPUs read the kernel page, %u still after the unmap\n", round, before,
+               g_online_cpu_count, after);
+    }
+    g_pmm.free_page(pa);
+    kwrite("[kern] tlb self-test: %s\n", ok ? "OK" : "FAILED");
+}
+#endif
 
 // Counts a request up on every other CPU and waits until its acknowledge count follows.
 static void ask_other_cpus(volatile uint32_t PerCpu::*req, volatile uint32_t PerCpu::*ack) {

@@ -49,6 +49,21 @@ uint64_t g_boot_epoch = 0;
 uint64_t g_rtc_base_secs = 0;
 
 // Signed seconds added to a board's RTC at boot. Never alter the hardware clock.
+#ifdef KRNL_SELFTEST
+// Whether word stands alone on the command line
+static bool cmdline_word(const char* cmd, const char* word) {
+    size_t len = 0;
+    while (word[len]) ++len;
+    while (cmd && *cmd) {
+        while (*cmd == ' ' || *cmd == '\t') ++cmd;
+        const char* p = cmd;
+        while (*cmd && *cmd != ' ' && *cmd != '\t') ++cmd;
+        if (static_cast<size_t>(cmd - p) == len && __builtin_memcmp(p, word, len) == 0) return true;
+    }
+    return false;
+}
+#endif
+
 static int32_t rtc_offset(const char* cmd) {
     constexpr char key[] = "rtc.offset=";
     while (cmd && *cmd) {
@@ -1829,6 +1844,9 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         for (PciDevice& d : g_pci_devs) if (!d.msi_enabled) (void)pci_configure_msi(d);
     }
     release_held_ram(boot, held);
+#ifdef KRNL_SELFTEST
+    if (cmdline_word(boot.cmdline, "tlbtest")) tlb_selftest();
+#endif
 #if defined(__aarch64__) || defined(__x86_64__)
     check_cpu_features();
     const uint32_t features = __atomic_load_n(&g_cpu_features, __ATOMIC_ACQUIRE);

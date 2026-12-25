@@ -389,6 +389,13 @@ USER_LIB := build/$(ARCH)/libusr.a
 LIBC_LIB := build/$(ARCH)/libc.a
 LIBCXX_LIB := build/$(ARCH)/libcxx.a
 BUILD_DIR := build/$(ARCH)-$(PLATFORM)
+# SELFTEST=1: kernel and HAL with the test-only code (KRNL_SELFTEST) in their own directories; programs are shared
+SELFTEST ?= 0
+ifeq ($(SELFTEST),1)
+KERN_DIR := build/$(ARCH)/kern-selftest
+KERN_LIB := build/$(ARCH)/libkern-selftest.a
+BUILD_DIR := build/$(ARCH)-$(PLATFORM)-selftest
+endif
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
 ifeq ($(ARCH),ppc64le)
 HAL_DIR     := hal/ppc64/$(PLATFORM)
@@ -563,6 +570,9 @@ endif
 # Header dependencies of the target objects, as .d files beside them
 DEPFLAGS := -MMD -MP
 CXXFLAGS += $(DEPFLAGS)
+ifeq ($(SELFTEST),1)
+CXXFLAGS += -DKRNL_SELFTEST=1
+endif
 USER_CXXFLAGS += $(DEPFLAGS)
 USER_PIE_CXXFLAGS += $(DEPFLAGS)
 USER_PIC_CXXFLAGS += $(DEPFLAGS)
