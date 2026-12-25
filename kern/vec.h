@@ -14,6 +14,14 @@ namespace kern {
 struct PageHeap {
     static inline Pmm* pmm = nullptr;
     static inline uintptr_t direct_base = 0;
+    static inline uintptr_t high_base = 0; // of high_mem, in a window that is not linear with the direct map
+    static inline hal::PhysAddr high_mem = 0;
+
+    // For pages of any use; memory the kernel took for itself is always in the direct map.
+    static void* ptr(hal::PhysAddr pa) {
+        return reinterpret_cast<void*>(high_mem && pa >= high_mem ? high_base + static_cast<uintptr_t>(pa - high_mem)
+                                                                  : direct_base + static_cast<uintptr_t>(pa));
+    }
 };
 
 // Constant-initialisable (no static constructor); storage doubles in whole pages on demand.

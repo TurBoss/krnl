@@ -73,8 +73,7 @@ struct SwapArea {
 SwapArea g_swap;
 
 void phys_copy_page(hal::PhysAddr dst_pa, hal::PhysAddr src_pa, uint32_t page_sz) {
-    const void* src = reinterpret_cast<const void*>(g_boot->phys_map_base + static_cast<uintptr_t>(src_pa));
-    g_hal->phys_write(dst_pa, src, page_sz);
+    g_hal->phys_write(dst_pa, kern::PageHeap::ptr(src_pa), page_sz);
 }
 
 // Calls fn(start, end, exact) for the memory a call may copy from or to, until it returns true. What an operand means

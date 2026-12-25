@@ -348,7 +348,7 @@ void test_usr_heap() {
 }
 
 // Sessions: what a piece of work allocated is gone when one of its allocations fails.
-constexpr size_t kTooMuch = ~size_t{0} / 4; // refused by the heap itself
+constexpr size_t kTooMuch = ~size_t{0} / 8 * 7; // more than any address space has for a program
 
 // Blocks of many sizes, some freed or resized; then one that fails or not
 void work(unsigned seed, bool fail, void** out) {

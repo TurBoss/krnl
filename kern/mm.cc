@@ -68,23 +68,22 @@ void tlb_shootdown_all() {
     tlb_shootdown([](const PerCpu&) { return true; });
 }
 
-// After cache_clean where the HAL reached only this CPU's caches: the others write theirs back before the pages are
-// used, so lines that tasks there wrote through cached mappings cannot write back over device data.
-void cache_wb_other_cpus() {
-    if (!g_hal->cache_wb_cpu || g_online_cpu_count <= 1u || !g_hal->ipi_send) return;
+// Counts a request up on every other CPU and waits until its acknowledge count follows.
+static void ask_other_cpus(volatile uint32_t PerCpu::*req, volatile uint32_t PerCpu::*ack) {
+    if (g_online_cpu_count <= 1u || !g_hal->ipi_send) return;
     const hal::CpuId me = current_cpu();
     g_online_cpus.for_each([&](uint32_t c) {
         if (c == me) return;
-        __atomic_fetch_add(&g_per_cpu[c].cache_req, 1u, __ATOMIC_ACQ_REL);
+        __atomic_fetch_add(&(g_per_cpu[c].*req), 1u, __ATOMIC_ACQ_REL);
         g_hal->ipi_send(c);
     });
     constexpr uint32_t kResendSpins = 500000u;
     g_online_cpus.for_each([&](uint32_t c) {
         if (c == me) return;
         PerCpu& pc = g_per_cpu[c];
-        const uint32_t want = __atomic_load_n(&pc.cache_req, __ATOMIC_ACQUIRE);
+        const uint32_t want = __atomic_load_n(&(pc.*req), __ATOMIC_ACQUIRE);
         uint32_t spins = 0;
-        while (static_cast<int32_t>(__atomic_load_n(&pc.cache_ack, __ATOMIC_ACQUIRE) - want) < 0) {
+        while (static_cast<int32_t>(__atomic_load_n(&(pc.*ack), __ATOMIC_ACQUIRE) - want) < 0) {
             service_pending_tlb_shootdown(me);
             service_cpu_reg_request(me);
             service_mailbox(me);
@@ -94,6 +93,17 @@ void cache_wb_other_cpus() {
             g_hal->ipi_send(c);
         }
     });
+}
+
+// After cache_clean where the HAL reached only this CPU's caches: the others write theirs back before the pages are
+// used, so lines that tasks there wrote through cached mappings cannot write back over device data.
+void cache_wb_other_cpus() {
+    if (g_hal->cache_wb_cpu) ask_other_cpus(&PerCpu::cache_req, &PerCpu::cache_ack);
+}
+
+// After icache_sync, where that reached only this CPU's caches
+void icache_sync_other_cpus() {
+    if (g_hal->icache_sync_cpu) ask_other_cpus(&PerCpu::icache_req, &PerCpu::icache_ack);
 }
 
 void dev_maps_forget(hal::AspaceId aspace) {
@@ -1564,6 +1574,7 @@ int32_t handle_shm_cache(Task* t, const abi::Sqe& sqe) {
                         for (size_t p = 0; p < o->npages; ++p) {
                             g_hal->icache_sync(o->page(p), page_sz);
                         }
+                        icache_sync_other_cpus();
                     }
                     stale_allowed = o->allowed;
                     o->allowed = SlotList{};

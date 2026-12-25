@@ -1362,6 +1362,7 @@ bool load_elf_with_interp(const hal::BootInfo& boot, hal::AspaceId aspace,
                                              boot.user_vbase, boot.user_vsize);
     if (!elf.ok) return false;
     if (!elf.has_interp) {
+        icache_sync_other_cpus();
         *out = elf;
         return true;
     }
@@ -1380,6 +1381,7 @@ bool load_elf_with_interp(const hal::BootInfo& boot, hal::AspaceId aspace,
     if (interp_bias < min_interp) interp_bias = min_interp;
     kern::ElfLoadResult interp = kern::load_elf(*g_hal, g_pmm, aspace, interp_mod->data, interp_mod->size,
                                                 interp_bias, boot.user_vbase, boot.user_vsize);
+    icache_sync_other_cpus();
     if (!interp.ok || interp.has_interp) {
         interp.pages.free_all_and_clear(g_pmm);
         elf.pages.free_all_and_clear(g_pmm);

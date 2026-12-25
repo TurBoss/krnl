@@ -52,8 +52,13 @@ hal::PhysAddr Pmm::addr_of(size_t idx) const {
     return segments_[i].base + (static_cast<hal::PhysAddr>(idx - segments_[i].first) << kPageShift);
 }
 
-// Whether an allocation should come from below 4 GiB: until only the reserve is left there.
-bool Pmm::low_first(size_t num_pages) const { return zones_[0].free >= low_reserve_ + num_pages; }
+// Without high memory from below 4 GiB until only the reserve is left there. With it, programs leave the reserve to the kernel.
+Pmm::ZoneOrder Pmm::zone_order(size_t num_pages, PageUse use) const {
+    const bool low = low_to_spare(num_pages);
+    if (!high_mem_) return low ? ZoneOrder{2, {0, 1}} : ZoneOrder{2, {1, 0}};
+    if (!may_be_high(use)) return {1, {0, 0}};
+    return {low ? 2u : 1u, {1, 0}};
+}
 
 void Pmm::set_used(size_t idx) {
     bitmap_[idx / 32] &= ~(1u << (idx % 32));
@@ -91,16 +96,16 @@ void Pmm::take_run(size_t start, size_t count, PageUse use) {
 
 size_t Pmm::cached_pages() const {
     size_t total = 0;
-    for (size_t c = 0; c < mag_count_; ++c) {
+    for (size_t c = 0; c < mags(); ++c) {
         total += __atomic_load_n(&mags_[c].count, __ATOMIC_RELAXED);
     }
     return total;
 }
 
 void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base, uint32_t cpus,
-               hal::PhysAddr dma_end) {
+               hal::PhysAddr dma_end, hal::PhysAddr high_mem) {
     constexpr hal::PhysAddr kMask = kPageSize - 1;
-    constexpr uint64_t kLowEnd = 1ULL << 32;
+    const uint64_t low_end = high_mem ? static_cast<uint64_t>(high_mem) : 1ULL << 32;
     segments_ = nullptr;
     segment_count_ = managed_pages_ = free_pages_ = low_reserve_ = touch_reserve_ = 0;
     for (size_t& n : used_) n = 0;
@@ -110,12 +115,16 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     lock_.reset();
     mags_ = nullptr;
     mag_count_ = 0;
+    high_mem_ = high_mem;
+    if (high_mem && dma_end >= high_mem) dma_end = 0; // all that the kernel uses itself is in reach of the devices
 
-    // Calls fn(start, end) for the whole pages of each usable region.
+    // Calls fn(start, end) for the whole pages of each usable region, cut in two where high memory begins.
     auto each_region = [&](auto fn) {
         for (uint32_t i = 0; i < count; ++i) {
             const hal::PhysAddr start = (regions[i].base + kMask) & ~kMask, end = (regions[i].base + regions[i].size) & ~kMask;
-            if (regions[i].kind == hal::kMemUsable && end > start) fn(start, end);
+            if (regions[i].kind != hal::kMemUsable || end <= start) continue;
+            if (start < high_mem && end > high_mem) fn(start, high_mem), fn(high_mem, end);
+            else fn(start, end);
         }
     };
     // Calls fn(start, end) for each segment in ascending order: regions joined over gaps that cost little to
@@ -133,6 +142,7 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
                     if (next_end == 0 || s < next) next = s, next_end = e;
                 });
                 if (next_end == 0) break;
+                if (more && start < high_mem && next >= high_mem) break;
                 if (more && next > end) {
                     const uint64_t near = (end - start) / 16u > (64u << 20) ? (end - start) / 16u : (64u << 20);
                     if (next - end > near) break;
@@ -159,13 +169,13 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     auto align = [](size_t n, size_t a) { return (n + a - 1u) & ~(a - 1u); };
     const size_t segs_off = align(bitmap_bytes + refcnt_bytes, alignof(Segment));
     const size_t mags_off = align(segs_off + segments * sizeof(Segment), alignof(PerCpuMag));
-    const size_t meta_bytes = align(mags_off + cpus * sizeof(PerCpuMag), kPageSize);
+    const size_t meta_bytes = align(mags_off + (high_mem ? 2u : 1u) * cpus * sizeof(PerCpuMag), kPageSize);
 
     // The metadata goes into the highest region with room, away from memory that devices need.
     hal::PhysAddr meta_pa = 0, meta_end = 0;
     each_region([&](hal::PhysAddr s, hal::PhysAddr e) {
         if (s < dma_end) s = dma_end;
-        if (e <= s) return;
+        if (e <= s || (high_mem && s >= high_mem)) return;
         if (e - s >= meta_bytes && (meta_end == 0 || s > meta_pa)) meta_pa = s, meta_end = s + meta_bytes;
     });
     if (meta_end == 0) return;
@@ -176,8 +186,8 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     refcnt_ = reinterpret_cast<uint32_t*>(meta_va + bitmap_bytes);
     segments_ = reinterpret_cast<Segment*>(meta_va + segs_off);
     mags_ = reinterpret_cast<PerCpuMag*>(meta_va + mags_off);
-    for (uint32_t c = 0; c < cpus; ++c) mags_[c].lock.reset();
     mag_count_ = cpus;
+    for (size_t c = 0; c < mags(); ++c) mags_[c].lock.reset();
 
     size_t low_pages = 0, dma_pages = 0;
     each_segment([&](hal::PhysAddr s, hal::PhysAddr e) {
@@ -187,8 +197,8 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
             const auto below = static_cast<size_t>((dma_end - s) >> kPageShift);
             dma_pages = managed_pages_ + (below < n ? below : n + 1u);
         }
-        if (static_cast<uint64_t>(s) < kLowEnd) {
-            const uint64_t below = (kLowEnd - s) >> kPageShift;
+        if (static_cast<uint64_t>(s) < low_end) {
+            const uint64_t below = (low_end - s) >> kPageShift;
             low_pages = managed_pages_ + (below < n ? static_cast<size_t>(below) : n + 1u);
         }
         managed_pages_ += n + 1u;
@@ -204,17 +214,18 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
         if (s < before) set_range_free(index_of(s), static_cast<size_t>((before - s) >> kPageShift));
         if (after < e) set_range_free(index_of(after), static_cast<size_t>((e - after) >> kPageShift));
     });
-    if (zones_[1].free != 0) low_reserve_ = zones_[0].free / 4u;
+    if (zones_[1].free != 0) low_reserve_ = zones_[0].free / (high_mem ? 8u : 4u);
     constexpr size_t kMostReserve = (16u << 20) / kPageSize;
     touch_reserve_ = free_pages_ / 16u < kMostReserve ? free_pages_ / 16u : kMostReserve;
+    if (high_mem) touch_reserve_ += low_reserve_; // free, but not for programs
 }
 
-size_t Pmm::alloc_batch_locked(hal::PhysAddr* out, size_t max_count) {
+size_t Pmm::alloc_batch_locked(hal::PhysAddr* out, size_t max_count, PageUse use) {
     if (!bitmap_) return 0;
-    const size_t first = low_first(max_count) ? 0 : 1;
+    const ZoneOrder order = zone_order(max_count, use);
     size_t got = 0;
-    for (size_t pass = 0; pass < 2 && got < max_count; ++pass) {
-        Zone& z = zones_[first ^ pass];
+    for (size_t pass = 0; pass < order.n && got < max_count; ++pass) {
+        Zone& z = zones_[order.zone[pass]];
         while (z.free != 0 && got < max_count) {
             const size_t idx = find_run(z, 1);
             set_used(idx);
@@ -234,7 +245,7 @@ void Pmm::free_batch_locked(const hal::PhysAddr* pages, size_t count) {
 
 void Pmm::drain_per_cpu_caches() {
     hal::PhysAddr tmp[kPerCpuMagCap];
-    for (size_t c = 0; c < mag_count_; ++c) {
+    for (size_t c = 0; c < mags(); ++c) {
         size_t n = 0;
         mags_[c].lock.lock();
         n = mags_[c].count;
@@ -251,8 +262,7 @@ void Pmm::drain_per_cpu_caches() {
 
 hal::PhysAddr Pmm::alloc_page(PageUse use) {
     if (!bitmap_) return 0;
-    const hal::CpuId cpu = current_cpu_idx();
-    PerCpuMag& mag = mags_[cpu];
+    PerCpuMag& mag = mag_of(current_cpu_idx(), may_be_high(use));
 
     // Fast path: pop from this CPU's order-0 magazine without touching global Pmm::lock_.
     mag.lock.lock();
@@ -267,13 +277,13 @@ hal::PhysAddr Pmm::alloc_page(PageUse use) {
     // Slow path: refill a batch from the global bitmap.
     hal::PhysAddr batch[kPerCpuBatch];
     lock();
-    size_t got = alloc_batch_locked(batch, kPerCpuBatch);
+    size_t got = alloc_batch_locked(batch, kPerCpuBatch, use);
     unlock();
     if (got == 0) {
         // Global bitmap exhausted; reclaim pages cached on other CPUs and retry once.
         drain_per_cpu_caches();
         lock();
-        got = alloc_batch_locked(batch, kPerCpuBatch);
+        got = alloc_batch_locked(batch, kPerCpuBatch, use);
         unlock();
         if (got == 0) return 0;
     }
@@ -337,9 +347,9 @@ size_t Pmm::find_run(Zone& z, size_t num_pages) {
 
 hal::PhysAddr Pmm::alloc_contiguous_locked(size_t num_pages, PageUse use) {
     if (!bitmap_ || num_pages > managed_pages_) return 0;
-    const size_t first = low_first(num_pages) ? 0 : 1;
-    for (size_t pass = 0; pass < 2; ++pass) {
-        Zone& z = zones_[first ^ pass];
+    const ZoneOrder order = zone_order(num_pages, use);
+    for (size_t pass = 0; pass < order.n; ++pass) {
+        Zone& z = zones_[order.zone[pass]];
         const size_t start = z.free >= num_pages ? find_run(z, num_pages) : kNone;
         if (start == kNone) continue;
         take_run(start, num_pages, use);
@@ -376,6 +386,7 @@ hal::PhysAddr Pmm::alloc_aligned(size_t num_pages, PageUse use) {
     hal::PhysAddr pa = 0;
     for (size_t i = segment_count_; pa == 0 && i-- != 0;) { // high memory first: devices may need the other
         const Segment& s = segments_[i];
+        if (high_mem_ && (s.base >= high_mem_ ? !may_be_high(use) : !may_take_spared(num_pages, use))) continue;
         size_t at = static_cast<size_t>(0u - static_cast<size_t>(s.base >> kPageShift)) & (num_pages - 1u);
         while (at + num_pages <= s.pages && (s.first + at < dma_zone_.end || !all_free(s.first + at, s.first + at + num_pages))) at += num_pages;
         if (at + num_pages > s.pages) continue;
@@ -387,9 +398,10 @@ hal::PhysAddr Pmm::alloc_aligned(size_t num_pages, PageUse use) {
 }
 
 hal::PhysAddr Pmm::alloc_contiguous_below_locked(size_t num_pages, hal::PhysAddr max_pa, size_t boundary, PageUse use) {
-    const size_t spare = spared(max_pa);
+    max_pa = reach_of(max_pa, use);
+    const size_t spare = spared(max_pa, use);
     const hal::PhysAddr pa = run_below(num_pages, max_pa, boundary, use, spare);
-    return pa || !spare ? pa : run_below(num_pages, max_pa, boundary, use, 0);
+    return pa || !spare || !may_take_spared(num_pages, use) ? pa : run_below(num_pages, max_pa, boundary, use, 0);
 }
 
 // First run that ends at or below max_pa, among the pages from index `first` on.
@@ -457,11 +469,12 @@ size_t Pmm::find_page_below(hal::PhysAddr max_pa, size_t from) const {
 
 hal::PhysAddr Pmm::alloc_page_below(hal::PhysAddr max_pa, size_t& from, PageUse use) {
     if (!bitmap_) return 0;
+    max_pa = reach_of(max_pa, use);
     for (size_t pass = 0; pass < 2; ++pass) {
         lock();
-        const size_t spare = spared(max_pa);
+        const size_t spare = spared(max_pa, use);
         size_t idx = find_page_below(max_pa, from > spare ? from : spare);
-        if (idx == kNone && from < spare) idx = find_page_below(max_pa, from);
+        if (idx == kNone && from < spare && may_take_spared(1, use)) idx = find_page_below(max_pa, from);
         if (idx != kNone) take_run(idx, 1, use);
         unlock();
         if (idx != kNone) {
@@ -523,8 +536,7 @@ void Pmm::free_page(hal::PhysAddr pa) {
         return;
     }
 
-    const hal::CpuId cpu = current_cpu_idx();
-    PerCpuMag& mag = mags_[cpu];
+    PerCpuMag& mag = mag_of(current_cpu_idx(), pa >= high_mem_);
 
     // Fast path: push to this CPU's order-0 magazine without touching global Pmm::lock_.
     mag.lock.lock();

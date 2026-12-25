@@ -15,7 +15,8 @@ enum class PageUse : uint8_t { kKernel, kUser, kShm, kPageTable };
 // Physical page allocator. Its bitmap and reference counts live in RAM found at boot and only cover areas
 // with memory: each area (segment) gets a range of page indices, with one never-free index after it.
 // Searches start at hints below which no fitting run begins. Part of the memory below 4 GiB is kept for
-// devices that cannot reach more.
+// devices that cannot reach more. RAM from high_mem on is outside of the kernel's direct map: only pages of
+// programs and shared memory come from there, and first from there.
 class Pmm {
 public:
 #if (defined(__sparc__) && defined(__arch64__)) || defined(__alpha__)
@@ -30,7 +31,7 @@ public:
     static constexpr size_t kPerCpuBatch  = kPerCpuMagCap / 2;
 
     void init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base = 0, uint32_t cpus = 1,
-              hal::PhysAddr dma_end = 0);
+              hal::PhysAddr dma_end = 0, hal::PhysAddr high_mem = 0);
     void set_cpu_id_fn(hal::CpuId (*fn)()) { cpu_id_fn_ = fn; }
     hal::PhysAddr alloc_page(PageUse use = PageUse::kKernel);
     hal::PhysAddr alloc_contiguous(size_t num_pages, PageUse use = PageUse::kKernel);
@@ -76,7 +77,7 @@ private:
     static constexpr uint32_t kUseShift = 30; // the PageUse is above the count
     static constexpr uint32_t kMaxRefs = (1u << kUseShift) - 1u;
 
-    // Pages below or above 4 GiB, or in the dedicated DMA pool. No fitting run starts below hint[k].
+    // Pages below or above high_mem or else 4 GiB, or in the dedicated DMA pool. No fitting run starts below hint[k].
     struct Zone {
         size_t begin, end;
         size_t free; // in the bitmap
@@ -89,7 +90,15 @@ private:
     size_t index_of(hal::PhysAddr pa) const; // kNone outside of RAM
     hal::PhysAddr addr_of(size_t idx) const;
     Zone& zone_of(size_t idx) { return idx < dma_zone_.end ? dma_zone_ : zones_[idx >= zones_[1].begin]; }
-    bool low_first(size_t num_pages) const;
+    static bool may_be_high(PageUse use) { return use == PageUse::kUser || use == PageUse::kShm; }
+    // Zones to search for a request, in this order.
+    struct ZoneOrder {
+        size_t n, zone[2];
+    };
+    ZoneOrder zone_order(size_t num_pages, PageUse use) const;
+    bool low_to_spare(size_t num_pages) const { return zones_[0].free >= low_reserve_ + num_pages; }
+    PerCpuMag& mag_of(hal::CpuId cpu, bool high) { return mags_[high_mem_ && high ? mag_count_ + cpu : cpu]; }
+    size_t mags() const { return high_mem_ ? 2u * mag_count_ : mag_count_; }
     bool is_free(size_t idx) const;
     void set_free(size_t idx);
     void set_range_free(size_t idx, size_t count);
@@ -98,13 +107,20 @@ private:
     void hand_out(size_t start, size_t count, PageUse use);
     size_t find_run(Zone& z, size_t num_pages);
     size_t find_page_below(hal::PhysAddr max_pa, size_t from) const;
-    size_t alloc_batch_locked(hal::PhysAddr* out, size_t max_count);
+    size_t alloc_batch_locked(hal::PhysAddr* out, size_t max_count, PageUse use);
     void free_batch_locked(const hal::PhysAddr* pages, size_t count);
     hal::PhysAddr alloc_contiguous_locked(size_t num_pages, PageUse use);
     hal::PhysAddr alloc_contiguous_below_locked(size_t num_pages, hal::PhysAddr max_pa, size_t boundary, PageUse use);
     hal::PhysAddr run_below(size_t num_pages, hal::PhysAddr max_pa, size_t boundary, PageUse use, size_t first);
-    // Pages of the DMA zone that a request with this limit leaves alone while others are free.
-    size_t spared(hal::PhysAddr max_pa) const { return max_pa > dma_end_ ? dma_zone_.end : 0; }
+    // Pages at the start that a request leaves alone while others are free: the DMA zone, or all that the kernel can use.
+    size_t spared(hal::PhysAddr max_pa, PageUse use) const {
+        if (high_mem_ && may_be_high(use) && max_pa > high_mem_) return zones_[1].begin;
+        return max_pa > dma_end_ ? dma_zone_.end : 0;
+    }
+    bool may_take_spared(size_t num_pages, PageUse use) const { return !high_mem_ || !may_be_high(use) || low_to_spare(num_pages); }
+    hal::PhysAddr reach_of(hal::PhysAddr max_pa, PageUse use) const {
+        return high_mem_ && !may_be_high(use) && max_pa > high_mem_ ? high_mem_ : max_pa;
+    }
 
     Segment* segments_ = nullptr; // ascending
     size_t segment_count_ = 0;
@@ -114,6 +130,7 @@ private:
     Zone zones_[2]{};
     Zone dma_zone_{};
     hal::PhysAddr dma_end_ = 0;
+    hal::PhysAddr high_mem_ = 0; // 0 when the kernel reaches all RAM
     size_t low_reserve_ = 0;
     size_t touch_reserve_ = 0;
     uint64_t total_usable_bytes_ = 0;
@@ -121,7 +138,7 @@ private:
     uint32_t* refcnt_ = nullptr;
     hal::CpuId (*cpu_id_fn_)() = nullptr;
     mutable SpinLock lock_{};
-    PerCpuMag* mags_ = nullptr; // one per CPU, behind the bitmap and the reference counts
+    PerCpuMag* mags_ = nullptr; // one per CPU, a second set for high pages, behind the bitmap and the reference counts
     uint32_t mag_count_ = 0;
 };
 

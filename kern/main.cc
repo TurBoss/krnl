@@ -374,7 +374,10 @@ bool g_pc_on = false;
 
 // Maps a page whose content is new. No CPU fetches what the frame held before, or what is still in a data cache.
 bool map_filled_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    if ((flags & hal::kMapExec) && g_hal->icache_sync) g_hal->icache_sync(pa, g_boot->page_size);
+    if ((flags & hal::kMapExec) && g_hal->icache_sync) {
+        g_hal->icache_sync(pa, g_boot->page_size);
+        icache_sync_other_cpus();
+    }
     return g_hal->aspace_map_page(aspace, va, pa, flags);
 }
 ServiceTable g_services;
@@ -454,9 +457,8 @@ abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
     }
     const hal::VirtAddr page_va = ring_user_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
     auto pin = [&](hal::PhysAddr pa) {
-        const uintptr_t kva = g_boot->phys_map_base + static_cast<uintptr_t>(pa) + static_cast<uintptr_t>(page_off);
         t->pinned_ring_va = ring_user_addr;
-        t->pinned_ring_ptr = reinterpret_cast<abi::IoRing*>(kva);
+        t->pinned_ring_ptr = reinterpret_cast<abi::IoRing*>(static_cast<uint8_t*>(kern::PageHeap::ptr(pa)) + page_off);
         return t->pinned_ring_ptr;
     };
     Task& p = process_of(t);
@@ -1763,9 +1765,11 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_boot_epoch = realtime().sec;
 
     g_pmm.init(boot.mem_regions, boot.mem_region_count, boot.phys_map_base, boot.cpu_count,
-               boot.dma_limit > boot.isa_dma_end ? boot.dma_limit : boot.isa_dma_end);
+               boot.dma_limit > boot.isa_dma_end ? boot.dma_limit : boot.isa_dma_end, boot.high_mem);
     kern::String::set_allocator(&g_pmm, boot.phys_map_base);
     kern::PageHeap::direct_base = boot.phys_map_base;
+    kern::PageHeap::high_base = boot.high_mem_base;
+    kern::PageHeap::high_mem = boot.high_mem;
     g_pmm.set_cpu_id_fn(ops.cpu_id);
     kern::PageHeap::pmm = &g_pmm;
     init_per_cpu(boot.cpu_count);

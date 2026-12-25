@@ -214,6 +214,8 @@ struct BootInfo {
     PhysAddr pci_mem_phys = 0; // CPU address of PCI memory address 0
     uint32_t call_frame = 0;   // bytes above its stack pointer that a called function may use, by the ABI
     uintptr_t phys_map_base = 0; // Kernel direct-map base for physical RAM (0 = identity, KSEG0 on mips64)
+    PhysAddr high_mem = 0;         // Start of RAM outside of the direct map (0 = none); the kernel's own data stays below
+    uintptr_t high_mem_base = 0;   // Kernel address of high_mem; may miss in the TLB, unlike the direct map
     PhysAddr acpi_lapic_base = 0;  // ACPI MADT Local APIC physical base (or 0)
     PhysAddr acpi_ioapic_base = 0; // ACPI MADT IOAPIC physical base (or 0)
     PhysAddr acpi_ecam_base = 0;   // ACPI MCFG PCIe ECAM physical base (or 0)
@@ -371,6 +373,9 @@ struct HalOps {
     void (*phys_zero)(PhysAddr pa, size_t len);
     // Makes all CPUs fetch the code now in memory; null where the hardware does that.
     void (*icache_sync)(PhysAddr pa, size_t len) = nullptr;
+    // Set where icache_sync reaches only the calling CPU's caches: its data cache goes to memory, its instruction cache is
+    // emptied. The kernel runs it on the other online CPUs after icache_sync (icache_sync_other_cpus).
+    void (*icache_sync_cpu)() = nullptr;
     // Writes back CPU data cache lines covering a physical range before a non-coherent device reads it.
     void (*cache_clean)(PhysAddr pa, size_t len) = nullptr;
     // Set where cache_clean reaches only the calling CPU's caches (x86 WBINVD): writes all of them back. The kernel runs

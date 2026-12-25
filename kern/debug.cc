@@ -174,7 +174,10 @@ int32_t debug_copy(Task& p, const abi::Sqe& sqe, bool write) {
         if (write) {
             if (!copy_from_user(g_debug_buf, buf, n)) return abi::kErrPerm;
             g_hal->phys_write(pa + off, g_debug_buf, n);
-            if (g_hal->icache_sync) g_hal->icache_sync(pa, page_sz);
+            if (g_hal->icache_sync) {
+                g_hal->icache_sync(pa, page_sz);
+                icache_sync_other_cpus();
+            }
         } else if (!read_aspace(p.aspace, va, n)) {
             break;
         } else if (!copy_to_user(buf, g_debug_buf, n)) {
