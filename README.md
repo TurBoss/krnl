@@ -30,7 +30,7 @@ A minimal, portable, **multi-server, multi-kernel** operating system written in 
 | `ppc64` | PowerMac G5 / Mac99 970, POWER8 `pseries` (PAPR) | 64-bit Book-S Hashed PT / SLB (PAPR HPT on `pseries`) | `make ARCH=ppc64 [PLATFORM=pseries] run` |
 | `ppc64le` | POWER8 `pseries` (PAPR, ELFv2 little-endian) | 64-bit Book-S PAPR HPT / SLB (LE exceptions) | `make ARCH=ppc64le run` |
 | `mips64` | SGI O2 IP32 (RM5200 / R10000, ARCS, GXemul) | `KSEG0` kernel, ASID-tagged `XUSEG` | `make ARCH=mips64 run` |
-| `mipsel`, `mips` | MIPS Malta (MIPS32r2 24Kf, GT-64120, YAMON arguments), little and big endian; Creator CI20 (JZ4780, builds, not run yet) | `KSEG0` kernel, two-level tables behind a software TLB refill | `make ARCH=mipsel run` |
+| `mipsel`, `mips` | MIPS Malta (MIPS32r2, two VPEs of a 34Kf, GT-64120, YAMON arguments), little and big endian; Creator CI20 (JZ4780, builds, not run yet) | `KSEG0` kernel, two-level tables behind a software TLB refill | `make ARCH=mipsel run` |
 | `sparc64` | UltraSPARC `sun4u` (OpenBIOS) | Software-managed TLB, sun4u MMU | `make ARCH=sparc64 run` |
 
 On `riscv64`, krnl preserves all 32 vector registers and vector control state across scheduling, `fork`, and signal delivery (requiring `v` in `riscv,isa-extensions` on all enabled harts and uniform VLEN 128–1024 bits; exercise with `EXT2_TOOLS=rvvtest` under QEMU `-cpu rv64,v=true,vlen=256`).

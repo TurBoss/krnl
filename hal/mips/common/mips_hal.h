@@ -1,4 +1,4 @@
-// MIPS32 HAL core for both byte orders: TLB from two-level tables, traps, FPU, thread pointer, caches, CP0 timer
+// MIPS32 HAL core for both byte orders: per-CPU state, TLB from two-level tables, traps, FPU, thread pointer, caches, CP0 timer
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
@@ -8,21 +8,30 @@
 #include "hal/hal.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
+#include "../../../kern/spinlock.h"
 #include "../../common/percpu.h"
 #include "../../common/rtc.h"
 #include "../../common/usercopy.h"
 
 extern "C" {
 extern char _kernel_start[], _kernel_end[];
-extern char hal_wait_begin[], hal_wait_end[];
+extern char hal_wait_begin[], hal_wait_end[], _trap_stack_top[];
 
 void hal_tlb_refill();
 void hal_vec_general();
 void hal_wait_for_interrupt();
+void hal_secondary_start();
 [[noreturn]] void hal_enter_user_mode_asm(const TrapFrame* frame);
 
-// Tables of the loaded address space, read by hal_tlb_refill: 1024 pointers to 1024 EntryLo words each.
-uint32_t** g_cur_pgd;
+// Read by trap.S with the CPU number from Context, whose top 7 bits the kernel sets.
+constexpr uint32_t kMaxCpus = 128u;
+// Tables of the loaded address space: 1024 pointers to 1024 EntryLo words each.
+uint32_t** g_cur_pgd[kMaxCpus];
+uintptr_t g_trap_sp[kMaxCpus];
+// Tables of the kernel window from 0xC0000000 on, the same on all CPUs
+uint32_t* g_window_tables[256];
+// Of the CPU that is being started
+uintptr_t g_secondary_sp;
 }
 
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext::storage), "TaskContext too small");
@@ -36,6 +45,9 @@ constexpr uint32_t kPageSize  = 4096u;
 constexpr uint32_t kKseg0Base = 0x80000000u;
 constexpr uint32_t kKseg1Base = 0xA0000000u;
 constexpr uint32_t kKsegSize  = 0x20000000u; // physical memory that KSEG0 and KSEG1 reach
+constexpr uint32_t kWindowBase = 0xC0000000u, kWindowSize = 0x3F000000u; // KSEG2 and KSEG3: RAM beyond KSEG0, through the TLB
+constexpr uint32_t kCpuStack  = 32768u;
+constexpr uint32_t kContextCpuShift = 25u;
 
 // KUSEG without its first megabyte and its last page
 constexpr uint32_t kUserVirtBase = 0x00100000u;
@@ -48,7 +60,7 @@ constexpr uint32_t kCauseBd = 1u << 31, kCauseIp7 = 1u << 15;
 constexpr uint32_t kIpShift = 8u, kIpMask = 0xFF00u;
 
 // EntryLo: PFN from bit 6, cache attribute in bits 5:3, dirty (writable), valid, global
-constexpr uint32_t kLoValid = 1u << 1, kLoDirty = 1u << 2, kLoCacheShift = 3u, kLoPfnShift = 6u;
+constexpr uint32_t kLoGlobal = 1u << 0, kLoValid = 1u << 1, kLoDirty = 1u << 2, kLoCacheShift = 3u, kLoPfnShift = 6u;
 constexpr uint32_t kCacheUncached = 2u, kCacheCached = 3u;
 constexpr uint32_t kAsidMask = 0xFFu;
 
@@ -64,17 +76,34 @@ struct Platform {
     bool icache_vtag = false;         // instruction cache tagged with virtual address and ASID (XBurst)
     void (*irq)(uint32_t pending) = nullptr; // lines of Cause that are pending and enabled
     void (*console_write)(const char* s, size_t len) = nullptr;
+    void (*secondary_init)(hal::CpuId cpu) = nullptr; // on a started CPU, before it enters the kernel
 };
 
 struct AspaceRec {
     uint32_t** pgd;
-    uint32_t asid; // generation above the 8 bits of EntryHi
+    uint32_t birth; // unique number of this address space
+    uint32_t gen;   // unique number of the last change that can leave stale TLB entries
+};
+
+// What a CPU has in its TLB and caches under an ASID
+struct AsidUse {
+    uint32_t birth, gen;
 };
 
 struct Caches {
     uint32_t iline = 0, dline = 0, sline = 0; // line sizes in bytes, 0 without that cache
     uint32_t dway = 0;                        // bytes of one way of the data cache
-    uint32_t isize = 0;                       // bytes of the instruction cache
+    uint32_t dsize = 0, isize = 0, ssize = 0; // bytes of each cache
+};
+
+struct alignas(64) Cpu {
+    AsidUse asids[kAsidMask + 1u];
+    uint32_t last_count;
+    uint64_t count_hi;
+    uint32_t compare_target;
+    TrapFrame* current_task;
+    hal::TaskContext* current_ctx;
+    hal::AspaceId aspace;
 };
 
 struct State {
@@ -83,23 +112,20 @@ struct State {
     bool fpu = false;
     bool user_local = false; // the CPU has the UserLocal register for rdhwr $29
     Caches cache{};
-
-    uint32_t last_count = 0;
-    uint64_t count_hi = 0;
-    uint32_t compare_target = 0;
-
+    hal::PhysAddr window_pa = 0; // RAM in the kernel window
+    uint32_t window_size = 0;
+    uint32_t last_change = 0;    // of the numbers in AspaceRec
     hal::AspaceRegistry<AspaceRec> aspaces;
-    uint32_t asid_gen = kAsidMask + 1u;
-    uint32_t asid_next = 1;
-    hal::AspaceId loaded_aspace = hal::kInvalidAspace;
-
     const hal::KernelCallbacks* callbacks = nullptr;
-    TrapFrame* current_task = nullptr;
-    hal::TaskContext* current_ctx = nullptr;
-    hal::AspaceId current_aspace = hal::kInvalidAspace;
+    void (*secondary_entry)(hal::CpuId) = nullptr;
+    hal::CpuId secondary = 0;
 };
 
 inline State g_state;
+inline hal::PerCpu<Cpu> g_cpus;
+
+inline hal::CpuId current_cpu_id() { return MIPS_MFC0(4, 0) >> kContextCpuShift; }
+inline Cpu& this_cpu() { return g_cpus[current_cpu_id()]; }
 alignas(4096) inline uint32_t* g_no_pgd[kPgdEntries]{};
 alignas(16) inline const uint8_t g_zero_fpu[sizeof(hal::TaskContext::fpu)]{};
 
@@ -129,7 +155,10 @@ inline bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
     return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
 }
 
-inline uintptr_t direct_ptr(hal::PhysAddr pa) { return pa < kKsegSize ? kKseg0Base + static_cast<uint32_t>(pa) : 0; }
+inline uintptr_t direct_ptr(hal::PhysAddr pa) {
+    if (pa < kKsegSize) return kKseg0Base + static_cast<uint32_t>(pa);
+    return pa - g_state.window_pa < g_state.window_size ? kWindowBase + static_cast<uint32_t>(pa - g_state.window_pa) : 0;
+}
 inline uintptr_t device_ptr(hal::PhysAddr pa) { return pa < kKsegSize ? kKseg1Base + static_cast<uint32_t>(pa) : 0; }
 inline hal::PhysAddr virt_to_phys(uintptr_t va) { return va - kKseg0Base; }
 
@@ -180,16 +209,17 @@ inline void print_hex(uint32_t v) {
 inline uint32_t cp0_count() { return MIPS_MFC0(9, 0); }
 
 inline void cp0_write_compare(uint32_t v) {
-    g_state.compare_target = v;
+    this_cpu().compare_target = v;
     MIPS_MTC0(11, 0, v);
 }
 
 // The kernel reads the time at least once per wrap of the 32 bits.
 inline uint64_t timer_now() {
     const uint32_t cur = cp0_count();
-    if (cur < g_state.last_count) g_state.count_hi += 1ULL << 32;
-    g_state.last_count = cur;
-    return g_state.count_hi | cur;
+    Cpu& me = this_cpu();
+    if (cur < me.last_count) me.count_hi += 1ULL << 32;
+    me.last_count = cur;
+    return me.count_hi | cur;
 }
 
 // Count can pass a near Compare value before it is written: the match would then come a whole wrap later.
@@ -220,12 +250,16 @@ inline void cache_probe() {
     if (const uint32_t dl = c1 >> 10 & 7u) {
         g_state.cache.dline = 2u << dl;
         g_state.cache.dway = (64u << (c1 >> 13 & 7u)) * g_state.cache.dline;
+        g_state.cache.dsize = g_state.cache.dway * ((c1 >> 7 & 7u) + 1u);
     }
     g_state.tlb_entries = (c1 >> 25 & 63u) + 1u;
     g_state.fpu = c1 & 1u;
     if (!(c1 >> 31)) return;
     const uint32_t c2 = MIPS_MFC0(16, 2);
-    if (const uint32_t sl = c2 >> 4 & 15u) g_state.cache.sline = 2u << sl;
+    if (const uint32_t sl = c2 >> 4 & 15u) {
+        g_state.cache.sline = 2u << sl;
+        g_state.cache.ssize = (64u << (c2 >> 8 & 15u)) * g_state.cache.sline * ((c2 & 15u) + 1u);
+    }
     if (c2 >> 31) g_state.user_local = MIPS_MFC0(16, 3) >> 13 & 1u;
 }
 
@@ -248,11 +282,29 @@ inline void icache_sync(hal::PhysAddr pa, size_t len) {
     asm volatile("sync" ::: "memory");
 }
 
+inline void dcache_flush_all() {
+    MIPS_CACHE_RANGE(0x01, g_state.cache.dline, kKseg0Base, kKseg0Base + g_state.cache.dsize); // Index_Writeback_Inv_D
+}
+
+// For CPUs whose cache operations do not reach the caches of the others (HalOps::icache_sync_cpu, cache_wb_cpu)
+inline void icache_sync_cpu() {
+    dcache_flush_all();
+    icache_invalidate_all();
+    asm volatile("sync" ::: "memory");
+}
+inline void cache_wb_cpu() {
+    dcache_flush_all();
+    asm volatile("sync" ::: "memory");
+    MIPS_CACHE_RANGE(0x03, g_state.cache.sline, kKseg0Base, kKseg0Base + g_state.cache.ssize); // Index_Writeback_Inv_SD
+    asm volatile("sync" ::: "memory");
+}
+
 // For devices that do not see the caches: the lines go to memory and are dropped.
 inline void cache_clean(hal::PhysAddr pa, size_t len) {
     const uintptr_t start = direct_ptr(pa), end = start + len;
     if (!start || !len) return;
     MIPS_CACHE_RANGE(0x15, g_state.cache.dline, start, end); // Hit_Writeback_Inv_D
+    asm volatile("sync" ::: "memory");
     MIPS_CACHE_RANGE(0x17, g_state.cache.sline, start, end); // Hit_Writeback_Inv_SD
     asm volatile("sync" ::: "memory");
 }
@@ -298,22 +350,28 @@ inline void tlb_init() {
     MIPS_MTC0(6, 0, 0); // Wired
     MIPS_MTC0(10, 0, 0);
     tlb_flush_all();
-    g_cur_pgd = g_no_pgd;
+    g_cur_pgd[current_cpu_id()] = g_no_pgd;
 }
 
-inline bool asid_live(const AspaceRec* r) { return r->asid != 0 && (r->asid & ~kAsidMask) == g_state.asid_gen; }
+// Every CPU uses an address space under this ASID; those that share it take turns.
+inline uint32_t asid_of(hal::AspaceId aspace) { return (aspace - 1u) % kAsidMask + 1u; }
+inline uint32_t next_change() { return __atomic_add_fetch(&g_state.last_change, 1u, __ATOMIC_ACQ_REL); }
 
-inline uint32_t asid_get(AspaceRec* r) {
-    if (!asid_live(r)) {
-        if (g_state.asid_next > kAsidMask) {
-            g_state.asid_gen += kAsidMask + 1u;
-            g_state.asid_next = 1;
-            tlb_flush_all();
-            if (g_state.plat.icache_vtag) icache_invalidate_all(); // its tags hold the ASIDs handed out anew
-        }
-        r->asid = g_state.asid_gen | g_state.asid_next++;
-    }
-    return r->asid & kAsidMask;
+// RAM beyond KSEG0, for the kernel at kWindowBase. The tables come from the map, the range is added to it.
+inline bool window_add(hal::MemMap& map, hal::PhysAddr base, uint32_t size) {
+    if (size > kWindowSize) size = kWindowSize;
+    const uint32_t tables = (size + (kPtEntries * kPageSize - 1u)) / (kPtEntries * kPageSize);
+    auto* pt = static_cast<uint32_t*>(map.alloc(tables * kPageSize, kKsegSize));
+    if (!pt) return false;
+    for (uint32_t i = 0; i < size / kPageSize; ++i)
+        pt[i] = static_cast<uint32_t>((base >> 12) + i) << kLoPfnShift | kCacheCached << kLoCacheShift | kLoDirty | kLoValid | kLoGlobal;
+    // the G bits of both pages of a pair have to agree
+    for (uint32_t i = size / kPageSize; i < tables * kPtEntries; ++i) pt[i] = kLoGlobal;
+    for (uint32_t t = 0; t < tables; ++t) g_window_tables[t] = pt + t * kPtEntries;
+    g_state.window_pa = base;
+    g_state.window_size = size;
+    map.add(base, size);
+    return true;
 }
 
 inline bool user_va(hal::VirtAddr va) { return va >= kUserVirtBase && va < kUserVirtEnd; }
@@ -343,19 +401,23 @@ inline hal::AspaceId aspace_create() {
         free_table(pgd);
         return id;
     }
-    *g_state.aspaces.get(id) = AspaceRec{pgd, 0};
+    const uint32_t birth = next_change();
+    *g_state.aspaces.get(id) = AspaceRec{pgd, birth, birth};
     return id;
+}
+
+// No user addresses for this CPU
+inline void aspace_unload() {
+    const hal::CpuId cpu = current_cpu_id();
+    g_cpus[cpu].aspace = hal::kInvalidAspace;
+    g_cur_pgd[cpu] = g_no_pgd;
+    MIPS_MTC0(10, 0, 0);
 }
 
 inline void aspace_destroy(hal::AspaceId aspace) {
     AspaceRec* r = g_state.aspaces.get(aspace);
     if (!r) return;
-    if (g_state.loaded_aspace == aspace) {
-        g_state.loaded_aspace = hal::kInvalidAspace;
-        g_cur_pgd = g_no_pgd;
-    }
-    if (g_state.current_aspace == aspace) g_state.current_aspace = hal::kInvalidAspace;
-    if (asid_live(r)) tlb_flush_asid(r->asid & kAsidMask);
+    if (this_cpu().aspace == aspace) aspace_unload();
     for (uint32_t i = 0; i < kPgdEntries; ++i) free_table(r->pgd[i]);
     free_table(r->pgd);
     r->pgd = nullptr;
@@ -365,28 +427,35 @@ inline void aspace_destroy(hal::AspaceId aspace) {
 inline bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     AspaceRec* r = g_state.aspaces.get(aspace);
     if (!r || !r->pgd || !user_va(va)) return false;
-    uint32_t*& pt = r->pgd[va >> 22];
+    uint32_t* pt = __atomic_load_n(&r->pgd[va >> 22], __ATOMIC_ACQUIRE);
     if (!pt) {
         if (flags == 0) return true;
-        if (!(pt = static_cast<uint32_t*>(alloc_table()))) return false;
+        auto* fresh = static_cast<uint32_t*>(alloc_table());
+        if (!fresh) return false;
+        if (__atomic_compare_exchange_n(&r->pgd[va >> 22], &pt, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) pt = fresh;
+        else free_table(fresh); // another CPU was first
     }
     const uint32_t idx = va >> 12 & (kPtEntries - 1u);
-    if (flags == 0) {
-        pt[idx] = 0;
-    } else {
+    uint32_t lo = 0;
+    if (flags != 0) {
         uint32_t cca = kCacheCached;
         if (flags & hal::kMapDevice) cca = flags & hal::kMapWriteCombine ? g_state.plat.cca_write_combine : kCacheUncached;
-        pt[idx] = static_cast<uint32_t>(pa >> 12) << kLoPfnShift | cca << kLoCacheShift |
-                  (flags & hal::kMapWrite ? kLoDirty : 0u) | kLoValid;
+        lo = static_cast<uint32_t>(pa >> 12) << kLoPfnShift | cca << kLoCacheShift | (flags & hal::kMapWrite ? kLoDirty : 0u) | kLoValid;
     }
-    if (asid_live(r)) tlb_update(va, r->asid & kAsidMask, pt[idx & ~1u], pt[idx | 1u]);
+    const uint32_t old = __atomic_exchange_n(&pt[idx], lo, __ATOMIC_ACQ_REL), asid = asid_of(aspace);
+    AsidUse& use = this_cpu().asids[asid];
+    if (use.birth == r->birth) tlb_update(va, asid, pt[idx & ~1u], pt[idx | 1u]);
+    // other CPUs can only have the invalid entry of a new page: tlb_reload replaces it when it faults
+    if (!(old & kLoValid)) return true;
+    const uint32_t gen = next_change(), prev = __atomic_exchange_n(&r->gen, gen, __ATOMIC_ACQ_REL);
+    if (use.birth == r->birth && use.gen == prev) use.gen = gen;
     return true;
 }
 
 inline bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
     const AspaceRec* r = g_state.aspaces.get(aspace);
     if (!r || !r->pgd || !user_va(va)) return false;
-    const uint32_t* pt = r->pgd[va >> 22];
+    const uint32_t* pt = __atomic_load_n(&r->pgd[va >> 22], __ATOMIC_ACQUIRE);
     const uint32_t lo = pt ? pt[va >> 12 & (kPtEntries - 1u)] : 0;
     if (!(lo & kLoValid)) return false;
     if (out_pa) *out_pa = static_cast<hal::PhysAddr>(lo >> kLoPfnShift) << 12;
@@ -398,14 +467,33 @@ inline bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysA
 }
 
 inline void aspace_switch(hal::AspaceId aspace) {
-    AspaceRec* r = g_state.aspaces.get(aspace);
-    if (!r || !r->pgd) return;
-    g_state.current_aspace = aspace;
-    if (g_state.loaded_aspace == aspace && asid_live(r)) return;
-    g_state.loaded_aspace = aspace;
-    const uint32_t asid = asid_get(r);
-    g_cur_pgd = r->pgd;
+    const AspaceRec* r = g_state.aspaces.get(aspace);
+    if (!r || !r->pgd) return aspace_unload();
+    const hal::CpuId cpu = current_cpu_id();
+    const uint32_t asid = asid_of(aspace), gen = __atomic_load_n(&r->gen, __ATOMIC_ACQUIRE);
+    Cpu& me = g_cpus[cpu];
+    AsidUse& use = me.asids[asid];
+    if (me.aspace == aspace && use.gen == gen) return;
+    if (use.gen != gen) {
+        tlb_flush_asid(asid);
+        if (use.birth != r->birth && g_state.plat.icache_vtag) icache_invalidate_all(); // its tags hold the ASID
+        use = AsidUse{r->birth, gen};
+    }
+    me.aspace = aspace;
+    g_cur_pgd[cpu] = r->pgd;
     MIPS_MTC0(10, 0, asid);
+}
+
+// A fault on a page that is mapped by now: the TLB of this CPU still has the entry from before.
+inline bool tlb_reload(hal::VirtAddr va, bool write) {
+    const hal::AspaceId aspace = this_cpu().aspace;
+    const AspaceRec* r = g_state.aspaces.get(aspace);
+    if (!r || !r->pgd || !user_va(va)) return false;
+    const uint32_t* pt = __atomic_load_n(&r->pgd[va >> 22], __ATOMIC_ACQUIRE);
+    const uint32_t idx = va >> 12 & (kPtEntries - 1u), need = kLoValid | (write ? kLoDirty : 0u);
+    if (!pt || (pt[idx] & need) != need) return false;
+    tlb_update(va, asid_of(aspace), pt[idx & ~1u], pt[idx | 1u]);
+    return true;
 }
 
 inline void phys_write(hal::PhysAddr pa, const void* src, size_t len) { hal::phys_write_bytes(pa, src, len, direct_ptr); }
@@ -413,7 +501,7 @@ inline void phys_zero(hal::PhysAddr pa, size_t len) { hal::phys_zero_bytes(pa, l
 
 inline bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* pa_out) {
     uint32_t flags = 0;
-    if (!aspace_query_page(g_state.current_aspace, va & ~static_cast<hal::VirtAddr>(kPageSize - 1u), pa_out, &flags)) return false;
+    if (!aspace_query_page(this_cpu().aspace, va & ~static_cast<hal::VirtAddr>(kPageSize - 1u), pa_out, &flags)) return false;
     return !write || (flags & hal::kMapWrite);
 }
 
@@ -480,13 +568,13 @@ inline void ctx_set_retval(hal::TaskContext* ctx, hal::Word value) { frame_of(ct
 inline void task_grant_io(hal::TaskContext*) {}
 
 inline void ctx_store(hal::TaskContext* ctx) {
-    if (!ctx || g_state.current_ctx != ctx || !g_state.fpu) return;
+    if (!ctx || this_cpu().current_ctx != ctx || !g_state.fpu) return;
     fpu_save(ctx->fpu);
     ctx->fpu_valid = 1;
 }
 
 inline void ctx_load(const hal::TaskContext* ctx) {
-    if (!ctx || g_state.current_ctx != ctx) return;
+    if (!ctx || this_cpu().current_ctx != ctx) return;
     if (g_state.fpu) fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
     if (g_state.user_local) MIPS_MTC0(4, 2, ctx->tls);
 }
@@ -494,33 +582,34 @@ inline void ctx_load(const hal::TaskContext* ctx) {
 // rdhwr $29 reads the thread pointer: from UserLocal, or the trap handler supplies it.
 inline void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) {
     ctx->tls = tls;
-    if (g_state.current_ctx == ctx && g_state.user_local) MIPS_MTC0(4, 2, tls);
+    if (g_state.user_local && this_cpu().current_ctx == ctx) MIPS_MTC0(4, 2, tls);
 }
 inline hal::Word ctx_get_tls(const hal::TaskContext* ctx) { return ctx->tls; }
 
 inline void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    if (g_state.current_ctx != ctx) {
-        ctx_store(g_state.current_ctx);
-        g_state.current_ctx = ctx;
+    Cpu& me = this_cpu();
+    if (me.current_ctx != ctx) {
+        ctx_store(me.current_ctx);
+        me.current_ctx = ctx;
         ctx_load(ctx);
     }
-    g_state.current_task = ctx ? frame_of(ctx) : nullptr;
+    me.current_task = ctx ? frame_of(ctx) : nullptr;
     if (aspace != hal::kInvalidAspace) aspace_switch(aspace);
 }
 
 [[noreturn]] inline void task_run_current() {
-    if (!g_state.current_task) {
+    const TrapFrame* f = this_cpu().current_task;
+    if (!f) {
         print("[mips] no task to run\n");
         halt();
     }
-    hal_enter_user_mode_asm(g_state.current_task);
+    hal_enter_user_mode_asm(f);
 }
 
-inline hal::CpuId current_cpu_id() { return 0; }
-inline const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "single CPU"; }
-inline void ipi_send(hal::CpuId) {}
-inline void cpu_idle() {}
 inline void wait_for_interrupt() { hal_wait_for_interrupt(); }
+[[noreturn]] inline void cpu_idle() {
+    for (;;) hal_wait_for_interrupt();
+}
 
 // =========================================================================
 // Traps
@@ -587,10 +676,14 @@ inline void timer_tick() {
     if (g_state.callbacks && g_state.callbacks->on_timer_tick) g_state.callbacks->on_timer_tick();
 }
 
+inline void got_ipi() {
+    if (g_state.callbacks && g_state.callbacks->on_ipi) g_state.callbacks->on_ipi(current_cpu_id());
+}
+
 inline void interrupts(const TrapFrame* f) {
     const uint32_t pending = f->cause & f->status & kIpMask;
     if (g_state.plat.cp0_timer && (pending & kCauseIp7)) {
-        cp0_write_compare(g_state.compare_target); // drops the request
+        cp0_write_compare(this_cpu().compare_target); // drops the request
         timer_tick();
     }
     const uint32_t rest = g_state.plat.cp0_timer ? pending & ~kCauseIp7 : pending;
@@ -609,16 +702,21 @@ inline void user_trap(TrapFrame* f, uint32_t exc) {
         const uint32_t nr = f->gpr[2], a0 = f->gpr[4], a1 = f->gpr[5], a2 = f->gpr[6];
         if (!skip_instruction(f)) return user_fault(f, kExcRi);
         const intptr_t res = g_state.callbacks->on_syscall(nr, a0, a1, a2);
-        if (g_state.current_task == f) f->gpr[2] = static_cast<uint32_t>(res);
+        if (this_cpu().current_task == f) f->gpr[2] = static_cast<uint32_t>(res);
         return;
     }
+    case kExcMod:
+    case kExcTlbL:
+    case kExcTlbS:
+        if (tlb_reload(f->badvaddr, exc != kExcTlbL)) return;
+        break;
     case kExcBp:
         if (g_state.callbacks->on_debug_trap && g_state.callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) return;
         break;
     case kExcRi:
         // rdhwr rt, $29 on CPUs without UserLocal
-        if (trapped_instruction(f, &insn) && (insn & 0xFFE0FFFFu) == 0x7C00E83Bu && g_state.current_ctx) {
-            const uint32_t rt = insn >> 16 & 31u, tls = g_state.current_ctx->tls;
+        if (trapped_instruction(f, &insn) && (insn & 0xFFE0FFFFu) == 0x7C00E83Bu) {
+            const uint32_t rt = insn >> 16 & 31u, tls = this_cpu().current_ctx->tls;
             if (!skip_instruction(f)) break;
             if (rt) f->gpr[rt] = tls;
             return;
@@ -630,10 +728,37 @@ inline void user_trap(TrapFrame* f, uint32_t exc) {
     user_fault(f, exc);
 }
 
+// Registers that every CPU has for itself; Context names it already.
+inline void cpu_init() {
+    tlb_init();
+    if (g_state.user_local) MIPS_MTC0(7, 0, MIPS_MFC0(7, 0) | 1u << 29); // HWREna: rdhwr $29 in user mode
+    if (g_state.plat.cp0_timer) MIPS_MTC0(11, 0, cp0_count() - 1u);
+    // release 2 and later: a boot loader may have moved the vectors
+    if (MIPS_MFC0(16, 0) >> 10 & 7u) MIPS_MTC0(15, 1, kKseg0Base);
+    MIPS_MTC0(12, 0, (g_state.fpu ? kStatusCu1 : 0u) | g_state.plat.status_im);
+}
+
+// Records and stacks for n CPUs, before the kernel gets the memory. How many there are.
+inline uint32_t cpus_add(uint32_t n, hal::MemMap& map) {
+    if (n > kMaxCpus) n = kMaxCpus;
+    if (n < 2u) return 1;
+    auto* stacks = static_cast<uint8_t*>(map.alloc((n - 1u) * size_t{kCpuStack}, kKsegSize));
+    if (!stacks || !g_cpus.grow(n, map, kKsegSize, [](hal::CpuId, Cpu&) {})) return 1;
+    for (uint32_t c = 1; c < n; ++c) g_trap_sp[c] = reinterpret_cast<uintptr_t>(stacks) + c * kCpuStack;
+    return n;
+}
+
+// For hal_secondary_start on the CPU that the platform sets going next
+inline void secondary_prepare(hal::CpuId cpu, void (*entry)(hal::CpuId)) {
+    g_state.secondary = cpu;
+    g_state.secondary_entry = entry;
+    __atomic_store_n(&g_secondary_sp, g_trap_sp[cpu], __ATOMIC_RELEASE);
+}
+
 inline void init_common(const Platform& plat) {
     g_state.plat = plat;
+    g_trap_sp[0] = reinterpret_cast<uintptr_t>(_trap_stack_top);
     cache_probe();
-    tlb_init();
     // lui $k0, hi; ori $k0, $k0, lo; jr $k0; nop
     auto vector = [](uint32_t at, void (*handler)()) {
         const uint32_t addr = reinterpret_cast<uintptr_t>(handler);
@@ -647,11 +772,7 @@ inline void init_common(const Platform& plat) {
     vector(0x000, hal_tlb_refill);
     vector(0x180, hal_vec_general);
     vector(0x200, hal_vec_general); // interrupts, should Cause.IV be set
-    if (g_state.user_local) MIPS_MTC0(7, 0, MIPS_MFC0(7, 0) | 1u << 29); // HWREna: rdhwr $29 in user mode
-    if (plat.cp0_timer) MIPS_MTC0(11, 0, 0);
-    // release 2 and later: a boot loader may have moved the vectors
-    if (MIPS_MFC0(16, 0) >> 10 & 7u) MIPS_MTC0(15, 1, kKseg0Base);
-    MIPS_MTC0(12, 0, (g_state.fpu ? kStatusCu1 : 0u) | plat.status_im);
+    cpu_init();
 }
 
 } // namespace mips_hal
@@ -667,11 +788,23 @@ extern "C" TrapFrame* hal_trap_handler(TrapFrame* frame) {
             frame->epc = reinterpret_cast<uintptr_t>(hal_wait_end);
         return frame;
     }
-    TrapFrame* f = g_state.current_task;
+    const Cpu& me = this_cpu();
+    TrapFrame* f = me.current_task;
     if (!f) die("trap from user mode without a task", frame);
     *f = *frame;
     if (exc == kExcInt) interrupts(f);
     else user_trap(f, exc);
-    if (!g_state.current_task) die("no task to return to", frame);
-    return g_state.current_task;
+    if (!me.current_task) die("no task to return to", frame);
+    return me.current_task;
+}
+
+extern "C" [[noreturn]] void hal_secondary_main() {
+    using namespace mips_hal;
+    const hal::CpuId cpu = g_state.secondary;
+    MIPS_MTC0(4, 0, cpu << kContextCpuShift);
+    if (g_state.fpu && !(MIPS_MFC0(16, 1) & 1u)) halt(); // tasks move between CPUs
+    cpu_init();
+    if (g_state.plat.secondary_init) g_state.plat.secondary_init(cpu);
+    g_state.secondary_entry(cpu);
+    cpu_idle();
 }

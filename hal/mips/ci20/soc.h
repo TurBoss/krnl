@@ -20,7 +20,7 @@ constexpr uint32_t kGpioBase = 0x10010000u;
 constexpr uint32_t kUart4Base = 0x10034000u; // stdout-path of ci20.dts
 constexpr uint32_t kUart4Irq = 34u;
 constexpr uint32_t kExtHz    = 48'000'000u;  // EXCLK, ci20.dts:160
-constexpr uint32_t kRamLow   = 0x10000000u;  // ci20.dts:27; the second range at 0x30000000 is beyond KSEG0
+constexpr uint32_t kRamLow   = 0x10000000u, kRamHigh = 0x30000000u, kRamHighSize = 0x30000000u; // ci20.dts:27
 constexpr uint32_t kCauseIp2 = 1u << 10;     // INTC, jz4780.dtsi:49
 
 // INTC: two banks of 32 sources, drivers/irqchip/irq-ingenic.c:27-32
@@ -35,7 +35,7 @@ constexpr uint32_t kTcuTdfr0 = 0x40u, kTcuTdhr0 = 0x44u, kTcuTcnt0 = 0x48u, kTcu
 constexpr uint32_t kOstDr = 0xE0u, kOstCntl = 0xE4u, kOstCnth = 0xE8u, kOstTcsr = 0xECu;
 constexpr uint32_t kTcsrExt = 1u << 2, kTcsrPrescaleLsb = 3u, kTcsrPrescaleMax = 5u; // EXCLK / 4^n
 constexpr uint32_t kOstCntMd = 1u << 15;    // the counter goes on past the compare value
-constexpr uint32_t kChanTick = 1u << 0, kChanOst = 1u << 15, kChanWdt = 1u << 16;
+constexpr uint32_t kChanOst = 1u << 15, kChanWdt = 1u << 16;
 constexpr uint32_t kOstPrescale = 2u;       // 3 MHz as in ci20.dts:190
 constexpr uint32_t kTimerHz = kExtHz >> (kOstPrescale * 2u);
 constexpr uint32_t kTickMax = 0xFFFFu;      // TDFR has 16 bits

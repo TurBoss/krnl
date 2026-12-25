@@ -9,14 +9,20 @@
 .set noat
 
 /*
- * TLB refill: g_cur_pgd[va >> 22] is a table of EntryLo words, or 0. Only $k0 and $k1 are used.
- * Kernel segments have no tables, a miss there continues as a fault.
+ * TLB refill: g_cur_pgd[cpu][va >> 22] is a table of EntryLo words, or 0. Only $k0 and $k1 are used.
+ * Misses at 0xC0000000 and above are in the kernel window, which has tables of its own.
  */
 .globl hal_tlb_refill
 hal_tlb_refill:
     mfc0    $k0, $8                 /* BadVAddr */
-    lui     $k1, %hi(g_cur_pgd)
+    bltz    $k0, 2f
+     mfc0   $k1, $4                 /* Context: CPU number from bit 25 */
+    srl     $k1, $k1, 23
+    lui     $k0, %hi(g_cur_pgd)
+    addu    $k1, $k1, $k0
     lw      $k1, %lo(g_cur_pgd)($k1)
+    mfc0    $k0, $8
+1:
     srl     $k0, $k0, 22
     sll     $k0, $k0, 2
     addu    $k1, $k1, $k0
@@ -33,6 +39,10 @@ hal_tlb_refill:
     ehb
     tlbwr
     eret
+2:
+    lui     $k1, %hi(g_window_tables - 768 * 4)
+    b       1b
+     addiu  $k1, $k1, %lo(g_window_tables - 768 * 4)
 
 /* Enables interrupts for the wait only. The handler moves an EPC inside the marked range to its end. */
 .globl hal_wait_for_interrupt
@@ -52,7 +62,7 @@ hal_wait_end:
      nop
 
 /*
- * General exception: a trap from user mode starts on the trap stack, one from the kernel
+ * General exception: a trap from user mode starts on the trap stack of the CPU, one from the kernel
  * stays on its stack. hal_trap_handler returns the frame to resume.
  */
 .globl hal_vec_general
@@ -61,8 +71,11 @@ hal_vec_general:
     andi    $k0, $k0, 0x10          /* KSU: user */
     beqz    $k0, 1f
      move   $k1, $sp
-    lui     $sp, %hi(_trap_stack_top)
-    addiu   $sp, $sp, %lo(_trap_stack_top)
+    mfc0    $k0, $4                 /* Context: CPU number from bit 25 */
+    srl     $k0, $k0, 23
+    lui     $sp, %hi(g_trap_sp)
+    addu    $sp, $sp, $k0
+    lw      $sp, %lo(g_trap_sp)($sp)
 1:
     addiu   $sp, $sp, -(FR_SIZE + 16)
     sw      $k1, (16 + FR_GPR + 29 * 4)($sp)
@@ -169,3 +182,16 @@ hal_restore_and_eret:
     lw      $30, (FR_GPR + 30 * 4)($k0)
     lw      $31, (FR_GPR + 31 * 4)($k0)
     eret
+
+/* Where a started CPU enters cached kernel code: its stack is in g_secondary_sp */
+.globl hal_secondary_start
+hal_secondary_start:
+    mtc0    $zero, $12
+    mtc0    $zero, $13
+    ehb
+    lui     $sp, %hi(g_secondary_sp)
+    lw      $sp, %lo(g_secondary_sp)($sp)
+    lui     $t9, %hi(hal_secondary_main)
+    addiu   $t9, $t9, %lo(hal_secondary_main)
+    jr      $t9
+     addiu  $sp, $sp, -16

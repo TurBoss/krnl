@@ -254,7 +254,7 @@ else ifneq ($(filter mipsel mips,$(ARCH)),)
   RIVR_TARGET := $(ARCH)-krnl
   RIVR_CPU    ?= mips32r2
   QEMU        := qemu-system-$(ARCH)
-  QEMUFLAGS   := -machine malta -cpu 24Kf -nographic -no-reboot -m 256M \
+  QEMUFLAGS   := -machine malta -cpu 34Kf -smp $(VIRT_CPUS) -nographic -no-reboot -m 512M \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev $(QEMU_USER_NET) \

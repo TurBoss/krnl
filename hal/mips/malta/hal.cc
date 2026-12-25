@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "../common/mips_hal.h"
+#include "vpe.h"
 #include "abi/endian.h"
 #include "abi/platform.h"
 #include "hw/uart16550.h"
@@ -30,6 +30,7 @@ constexpr uint32_t kPciIoPhys  = 0x18000000u, kPciIoSize = 0x00200000u;
 constexpr uint32_t kPciMem0    = 0x10000000u, kPciMem0End = 0x17FFFFFFu;
 constexpr uint32_t kPciMem1    = 0x18200000u, kPciMem1End = 0x1BDFFFFFu;
 constexpr uint32_t kRamReach   = 0x10000000u; // RAM above it is not at its KSEG0 address
+constexpr uint32_t kRamHigh    = 0x80000000u; // all of the RAM once more, where there is more than kRamReach
 constexpr uint32_t kSoftRes    = 0x1F000500u;
 constexpr uint32_t kSoftResGo  = 0x42u;
 
@@ -52,6 +53,7 @@ char g_cmdline[1024];
 uint64_t g_timer_hz = 100'000'000u;
 bool g_timer_measured = false;
 uint8_t g_imr[2] = {static_cast<uint8_t>(0xFFu & ~(1u << kIrqCascade)), 0xFF};
+kern::SpinLock g_pic_lock;
 uint32_t g_io_next = kPciIoFirst;
 bool g_power = false;
 
@@ -210,27 +212,36 @@ void pic_init() {
 
 bool irq_enable(hal::IrqId irq) {
     if (irq >= kIrqCount || irq == kIrqCascade) return false;
+    kern::SpinLockGuard guard(g_pic_lock);
     g_imr[irq >> 3] &= static_cast<uint8_t>(~(1u << (irq & 7u)));
     pic_write_imr(irq >> 3);
     return true;
 }
 
-void on_irq(uint32_t pending) {
-    if (!(pending & kCauseIp2)) return;
+// The interrupt that the controller asks for, now masked and acknowledged. kIrqCount without one.
+uint32_t pic_take() {
+    kern::SpinLockGuard guard(g_pic_lock);
     const uint32_t irq = gt_r(kGtPci0Iack) & 0xFFu;
-    if (irq >= kIrqCount) return;
+    if (irq >= kIrqCount) return kIrqCount;
     const uint32_t bank = irq >> 3;
     // without a request the controller answers with its level 7
     if ((irq & 7u) == 7u && !(inb(bank ? kPic2 : kPic1) & 0x80u)) {
         if (bank) outb(kPic1, 0x60 | kIrqCascade);
-        return;
+        return kIrqCount;
     }
     // masked until the kernel enables it again, after its owner serviced the device
     g_imr[bank] |= static_cast<uint8_t>(1u << (irq & 7u));
     pic_write_imr(bank);
     outb(bank ? kPic2 : kPic1, static_cast<uint8_t>(0x60 | (irq & 7u)));
     if (bank) outb(kPic1, 0x60 | kIrqCascade);
-    if (g_state.callbacks && g_state.callbacks->on_irq) g_state.callbacks->on_irq(irq);
+    return irq;
+}
+
+void on_irq(uint32_t pending) {
+    if (pending & kCauseIp0) vpe_ipi_irq();
+    if (!(pending & kCauseIp2)) return;
+    const uint32_t irq = pic_take();
+    if (irq < kIrqCount && g_state.callbacks && g_state.callbacks->on_irq) g_state.callbacks->on_irq(irq);
 }
 
 // =========================================================================
@@ -283,6 +294,8 @@ void boot_report(void (*put)(const char* s, size_t len)) {
     r.s("[hal] cpu prid=").x(MIPS_MFC0(15, 0)).s(" tlb=").u(g_state.tlb_entries).s(g_state.fpu ? " fpu" : " no fpu");
     r.s(g_state.user_local ? " userlocal" : "").s(" icache line=").u(g_state.cache.iline);
     r.s(" dcache line=").u(g_state.cache.dline).s(" way=").u(g_state.cache.dway).s(" l2 line=").u(g_state.cache.sline).s("\n");
+    if (g_state.window_size)
+        r.s("[hal] ").u(g_state.window_size >> 20).s(" MiB of RAM from ").x(static_cast<uint32_t>(g_state.window_pa)).s(" on, mapped through the TLB\n");
     if (g_state.cache.dway > kPageSize) r.s("[hal] data cache ways are larger than a page: aliases are not handled\n");
     r.s("[hal] count ").u(static_cast<uint32_t>(g_timer_hz)).s(g_timer_measured ? " Hz, measured\n" : " Hz, assumed\n");
 }
@@ -323,21 +336,27 @@ void boot_args(uint32_t argc, uint32_t argv, uint32_t envp, uint32_t memsize) {
     uint32_t ram = boot_ptr(memsize) ? 0u : memsize;
     if (boot_ptr(envp)) {
         const auto* env = reinterpret_cast<const uint32_t*>(envp);
-        for (uint32_t i = 0; i < 256u && boot_ptr(env[i]) && boot_ptr(env[i + 1u]); i += 2u)
-            if (str_eq(reinterpret_cast<const char*>(env[i]), "memsize")) ram = parse_number(reinterpret_cast<const char*>(env[i + 1u]));
+        for (uint32_t i = 0; i < 256u && boot_ptr(env[i]) && boot_ptr(env[i + 1u]); i += 2u) {
+            const char* name = reinterpret_cast<const char*>(env[i]);
+            // ememsize counts what is beyond KSEG0 as well
+            if (!str_eq(name, "memsize") && !str_eq(name, "ememsize")) continue;
+            const uint32_t v = parse_number(reinterpret_cast<const char*>(env[i + 1u]));
+            if (v > ram) ram = v;
+        }
     }
     if (ram < (16u << 20)) ram = 32u << 20;
-    if (ram > kRamReach) ram = kRamReach;
+    const uint32_t low = ram < kRamReach ? ram : kRamReach;
     // the vectors, YAMON's data and the kernel stay out
     const uint32_t first = (virt_to_phys(reinterpret_cast<uintptr_t>(_kernel_end)) + kPageSize - 1u) & ~(kPageSize - 1u);
-    g_mem.add(first, ram - first);
+    g_mem.add(first, low - first);
+    if (ram > low) window_add(g_mem, kRamHigh + low, ram - low < kRamHigh ? ram - low : kRamHigh - low);
 }
 
 } // namespace
 
 extern "C" [[noreturn]] void hal_main(uint32_t argc, uint32_t argv, uint32_t envp, uint32_t memsize) {
     init_common(Platform{
-        .status_im = kCauseIp7 | kCauseIp2,
+        .status_im = kCauseIp7 | kCauseIp2 | kCauseIp0,
         .cp0_timer = true,
         .irq = on_irq,
         .console_write = console_write,
@@ -347,6 +366,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t argc, uint32_t argv, uint32_t env
     pci_init();
     pic_init();
     timer_measure();
+    const uint32_t cpus = cpus_add(vpe_count(), g_mem);
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -385,8 +405,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t argc, uint32_t argv, uint32_t env
         .pci_read32 = pci_read32,
         .pci_write32 = pci_write32,
         .cpu_id = current_cpu_id,
-        .cpu_start = cpu_start,
-        .ipi_send = ipi_send,
+        .cpu_start = vpe_start,
+        .ipi_send = vpe_ipi_send,
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
@@ -411,7 +431,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t argc, uint32_t argv, uint32_t env
     boot.mem_region_count = g_mem.count();
     boot.modules = g_boot_modules;
     boot.module_count = mod_count;
-    boot.cpu_count = 1;
+    boot.cpu_count = cpus;
     boot.console_kind = abi::kConsole16550Mmio;
     boot.console_irq = kUartIrq;
     boot.console_phys = kPciIoPhys + hw::kCom1;
@@ -421,6 +441,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t argc, uint32_t argv, uint32_t env
     boot.pci_mem_phys = 0;
     boot.call_frame = 16;
     boot.phys_map_base = kKseg0Base;
+    boot.high_mem = g_state.window_pa;
+    boot.high_mem_base = kWindowBase;
     boot.cmdline = g_cmdline[0] ? g_cmdline : nullptr;
 
     kern_main(ops, boot);

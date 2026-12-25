@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "cores.h"
 #include "ethernet.h"
 #include "sd_slot.h"
 #include "hal/fdt.h"
@@ -13,7 +14,7 @@ namespace {
 using namespace ci20;
 
 // CGU, drivers/clk/ingenic/jz4780-cgu.c:30,754
-constexpr uint32_t kCguClkgr1 = 0x28u, kClkgr1Uart4 = 1u << 10;
+constexpr uint32_t kClkgr1Uart4 = 1u << 10;
 
 constexpr uint32_t kTcuIrqs = (1u << 27) | (1u << 26) | (1u << 25); // jz4780.dtsi:114, all in bank 0
 
@@ -67,24 +68,33 @@ void console_write(const char* s, size_t len) {
 }
 
 // =========================================================================
-// Timers: the XBurst has no CP0 Count. The 64-bit OST gives the time, TCU channel 0 the next tick.
+// Timers: the XBurst has no CP0 Count. The 64-bit OST gives the time, a TCU channel for each core the next tick.
+// Channels 1 and 2 take register writes late, so core 1 has channel 3. All of them interrupt core 0 only.
 // =========================================================================
+constexpr uint32_t kTickChannel[kCores] = {0u, 3u};
+constexpr uint32_t kTickChannels = 1u << kTickChannel[0] | 1u << kTickChannel[1];
+kern::SpinLock g_tick_lock; // a channel is stopped by core 0 and started by its own core
+
+constexpr uint32_t tick_reg(uint32_t reg, hal::CpuId cpu) { return reg + kTickChannel[cpu] * 0x10u; }
+
 void timer_init() {
     tcu_w(kTcuTmsr, ~0u);
-    tcu_w(kTcuTscr, kChanTick | kChanOst);
-    tcu_w(kTcuTecr, kChanTick | kChanOst);
+    tcu_w(kTcuTscr, kTickChannels | kChanOst);
+    tcu_w(kTcuTecr, kTickChannels | kChanOst);
     tcu_w(kOstTcsr, kTcsrExt | kOstPrescale << kTcsrPrescaleLsb | kOstCntMd);
     tcu_w(kOstDr, ~0u);
     tcu_w(kOstCntl, 0);
     tcu_w(kOstCnth, 0);
     tcu_w(kTcuTesr, kChanOst);
-    tcu_w(kTcuTcsr0, kTcsrExt | kOstPrescale << kTcsrPrescaleLsb);
-    tcu_w(kTcuTdhr0, kTickMax);
+    for (hal::CpuId cpu = 0; cpu < kCores; ++cpu) {
+        tcu_w(tick_reg(kTcuTcsr0, cpu), kTcsrExt | kOstPrescale << kTcsrPrescaleLsb);
+        tcu_w(tick_reg(kTcuTdhr0, cpu), kTickMax);
+    }
     tcu_w(kTcuTfcr, ~0u);
-    tcu_w(kTcuTmcr, kChanTick); // only the full match of channel 0 interrupts
+    tcu_w(kTcuTmcr, kTickChannels); // only the full matches interrupt
 }
 
-// Channel 0 counts EXCLK / 4^n up to 16 bits: the smallest divider that holds the delay, a longer one ends early.
+// The channels count EXCLK / 4^n up to 16 bits: the smallest divider that holds the delay, a longer one ends early.
 void tick_set_next(uint64_t deadline_ticks) {
     const uint64_t now = ost_now();
     uint64_t count = deadline_ticks > now ? deadline_ticks - now : 0;
@@ -92,12 +102,34 @@ void tick_set_next(uint64_t deadline_ticks) {
     for (; prescale < kTcsrPrescaleMax && count > kTickMax; ++prescale) count >>= 2;
     if (count > kTickMax) count = kTickMax;
     if (count < 2u) count = 2u;
-    tcu_w(kTcuTecr, kChanTick);
-    tcu_w(kTcuTcsr0, kTcsrExt | prescale << kTcsrPrescaleLsb);
-    tcu_w(kTcuTdfr0, static_cast<uint32_t>(count));
-    tcu_w(kTcuTcnt0, 0);
-    tcu_w(kTcuTfcr, kChanTick);
-    tcu_w(kTcuTesr, kChanTick);
+    const hal::CpuId cpu = current_cpu_id();
+    const uint32_t chan = 1u << kTickChannel[cpu];
+    kern::SpinLockGuard guard(g_tick_lock);
+    for (;; count = count * 2u < kTickMax ? count * 2u : kTickMax) {
+        tcu_w(kTcuTecr, chan);
+        tcu_w(tick_reg(kTcuTcsr0, cpu), kTcsrExt | prescale << kTcsrPrescaleLsb);
+        tcu_w(tick_reg(kTcuTdfr0, cpu), static_cast<uint32_t>(count));
+        tcu_w(tick_reg(kTcuTcnt0, cpu), 0);
+        tcu_w(kTcuTfcr, chan);
+        tcu_w(kTcuTesr, chan);
+        // past the compare value without a match, the event would come a whole wrap later
+        if (tcu_r(tick_reg(kTcuTcnt0, cpu)) <= count || (tcu_r(kTcuTfr) & chan)) break;
+    }
+}
+
+// Ticks that are due, for this core and through the mailbox for the other one
+void tick_irq() {
+    uint32_t due;
+    {
+        kern::SpinLockGuard guard(g_tick_lock);
+        due = tcu_r(kTcuTfr) & ~tcu_r(kTcuTmr) & kTickChannels;
+        tcu_w(kTcuTecr, due); // one shot
+        tcu_w(kTcuTfcr, due);
+    }
+    const hal::CpuId me = current_cpu_id();
+    for (hal::CpuId cpu = 0; cpu < kCores; ++cpu)
+        if (cpu != me && (due >> kTickChannel[cpu] & 1u)) mail_send(cpu, kMailTimer);
+    if (due >> kTickChannel[me] & 1u) timer_tick();
 }
 
 // =========================================================================
@@ -137,17 +169,20 @@ void gpio_irq(uint32_t ports) {
     }
 }
 
+void mail_irq() {
+    const uint32_t action = mail_take();
+    if (action & kMailTimer) timer_tick();
+    if (action & kMailIpi) got_ipi();
+}
+
 void on_irq(uint32_t pending) {
+    if (pending & kCauseIp3) mail_irq();
     if (!(pending & kCauseIp2)) return;
     for (uint32_t bank = 0; bank < kIntcBanks; ++bank) {
         uint32_t req = reg_r(intc_reg(bank, kIntcPending));
         if (bank == 0 && (req & kTcuIrqs)) {
             req &= ~kTcuIrqs;
-            if (tcu_r(kTcuTfr) & ~tcu_r(kTcuTmr) & kChanTick) {
-                tcu_w(kTcuTecr, kChanTick); // one shot
-                tcu_w(kTcuTfcr, kChanTick);
-                timer_tick();
-            }
+            tick_irq();
         }
         if (bank == 0 && (req & kGpioIntcIrqs)) {
             gpio_irq(req & kGpioIntcIrqs);
@@ -198,9 +233,11 @@ void boot_report(void (*put)(const char* s, size_t len)) {
     hal::Report r{put};
     r.s("[hal] cpu prid=").x(MIPS_MFC0(15, 0)).s(" tlb=").u(g_state.tlb_entries).s(g_state.fpu ? " fpu" : " no fpu");
     r.s(g_state.user_local ? " userlocal" : "").s(" icache line=").u(g_state.cache.iline).s(" size=").u(g_state.cache.isize);
-    r.s(" dcache line=").u(g_state.cache.dline).s(" way=").u(g_state.cache.dway).s("\n");
+    r.s(" dcache line=").u(g_state.cache.dline).s(" way=").u(g_state.cache.dway);
+    r.s(" l2 line=").u(g_state.cache.sline).s(" size=").u(g_state.cache.ssize).s("\n");
     if (g_state.cache.dway > kPageSize) r.s("[hal] data cache ways are larger than a page: aliases are not handled\n");
-    r.s("[hal] ost ").u(kTimerHz).s(" Hz, one of two cores, ").u(kRamLow >> 20).s(" MiB below the devices in use\n");
+    r.s("[hal] ost ").u(kTimerHz).s(" Hz, ").u(kRamLow >> 20).s(" MiB of RAM in the direct map, ");
+    r.u(g_state.window_size >> 20).s(" MiB mapped through the TLB\n");
 }
 
 // A pointer from the boot loader is usable if it points into KSEG0 or KSEG1.
@@ -224,6 +261,7 @@ void boot_args(uint32_t a0, uint32_t a1) {
     // the vectors and the kernel stay out
     const uint32_t first = (virt_to_phys(reinterpret_cast<uintptr_t>(_kernel_end)) + kPageSize - 1u) & ~(kPageSize - 1u);
     g_mem.add(first, kRamLow - first);
+    window_add(g_mem, kRamHigh, kRamHighSize);
 }
 
 // No PCI on this SoC.
@@ -235,18 +273,20 @@ void pci_write32(uint8_t, uint8_t, uint8_t, uint16_t, uint32_t) {}
 extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32_t) {
     console_init();
     init_common(Platform{
-        .status_im = kCauseIp2,
+        .status_im = kCauseIp2 | kCauseIp3,
         .cp0_timer = false,
         .cca_write_combine = 1u, // XBurst: cacheable, write accelerated (Linux cpu-probe.c:1820)
         .icache_vtag = true,     // Linux cpu-probe.c:1767
         .irq = on_irq,
         .console_write = console_write,
+        .secondary_init = mail_enable,
     });
     boot_args(a0, a1);
     intc_init();
     timer_init();
     add_sd_slot();
     add_ethernet();
+    const uint32_t cpus = cores_init();
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -267,7 +307,9 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
         .phys_write = phys_write,
         .phys_zero = phys_zero,
         .icache_sync = icache_sync,
+        .icache_sync_cpu = icache_sync_cpu,
         .cache_clean = cache_clean,
+        .cache_wb_cpu = cache_wb_cpu,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
@@ -285,7 +327,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
         .pci_read32 = pci_read32,
         .pci_write32 = pci_write32,
         .cpu_id = current_cpu_id,
-        .cpu_start = cpu_start,
+        .cpu_start = core_start,
         .ipi_send = ipi_send,
         .cpu_idle = cpu_idle,
         .halt = halt,
@@ -311,7 +353,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
     boot.module_count = mod_count;
     boot.platform_devices = g_devices.data();
     boot.platform_device_count = g_devices.count();
-    boot.cpu_count = 1;
+    boot.cpu_count = cpus;
     boot.console_kind = abi::kConsoleIngenicMmio;
     boot.console_irq = kUart4Irq;
     boot.console_phys = kUart4Base;
@@ -319,6 +361,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
     boot.platform_name = "ci20";
     boot.call_frame = 16;
     boot.phys_map_base = kKseg0Base;
+    boot.high_mem = g_state.window_pa;
+    boot.high_mem_base = kWindowBase;
     boot.cmdline = g_cmdline[0] ? g_cmdline : nullptr;
 
     kern_main(ops, boot);

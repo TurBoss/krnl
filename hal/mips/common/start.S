@@ -11,6 +11,7 @@ _start:
     /* kernel mode, interrupts off, exception vectors in RAM (BEV = 0) */
     mtc0    $zero, $12
     mtc0    $zero, $13
+    mtc0    $zero, $4               /* Context: CPU 0 */
     ehb
 
     lui     $sp, %hi(_boot_stack_top)

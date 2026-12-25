@@ -11,7 +11,7 @@ board next to it. `PLATFORM=malta` is the default and the one that runs in QEMU.
 
 ## Build and run
 
-    make ARCH=mipsel run          # QEMU malta, 24Kf, virtio-blk and pcnet on PCI
+    make ARCH=mipsel run          # QEMU malta, 34Kf with two CPUs, 512 MiB, virtio-blk and pcnet on PCI
     make ARCH=mips run            # the same, big endian (qemu-system-mips)
     bash scripts/test.sh mipsel   # self-test
 
@@ -26,18 +26,31 @@ the even registers). rivr compiles the tools on the disk with the targets `mipse
 | 0x00100000 – 0x7fffefff | user window; programs link at 0x10000000 (`user/user32.ld`) |
 | 0x80000000 – 0x9fffffff | KSEG0: kernel and direct map of RAM (`phys_map_base`) |
 | 0xa0000000 – 0xbfffffff | KSEG1: devices, uncached |
+| 0xc0000000 – 0xfeffffff | kernel window: RAM beyond KSEG0, up to 1008 MiB, through the TLB |
 
-Only RAM below 512 MiB is used: the kernel reaches physical memory through KSEG0 alone. Device
-memory above that range gets no mapping in the kernel; user drivers map it through their page
+**High memory** (`BootInfo::high_mem`): a HAL with RAM beyond KSEG0 gives it to `window_add`, which
+builds page tables with global entries for the window at 0xc0000000. An access there can miss in the
+TLB, and a miss while an exception is being entered or left is fatal. So page tables, task contexts and
+all other data of the kernel stay in the direct map; the page allocator hands high pages out for
+programs and shared memory only, and those first. An eighth of the lower memory is kept for the
+kernel when programs have used up the high pages. `PageHeap::ptr` gives the kernel address of any page.
+
+Device memory above 512 MiB gets no mapping in the kernel; user drivers map it through their page
 tables.
 
 ## CPU handling
 
 - **Page tables**: a directory of 1024 pointers to tables of 1024 words in EntryLo format. The TLB
   refill handler at the vector 0x80000000 loads the pair for the faulting address from the
-  current directory; an invalid entry leads to the general handler, which reports the fault to
-  the kernel. After a change of a mapping the HAL probes the TLB and rewrites that entry.
-- **Address spaces**: 8-bit ASIDs with a generation; a new generation flushes the TLB.
+  current directory of the CPU; an invalid entry leads to the general handler, which reports the
+  fault to the kernel. After a change of a mapping the HAL probes the TLB and rewrites that entry.
+- **Address spaces**: an address space has the same 8-bit ASID on every CPU, (number - 1) % 255 + 1.
+  Each CPU remembers for every ASID which address space used it last and up to which change its TLB
+  is current; it flushes the ASID when either differs. A page that was not mapped before counts as no
+  change: a CPU that still has its invalid entry takes a fault and loads the new one.
+- **More CPUs**: the CPU number is in the top 7 bits of the CP0 register Context, where the refill
+  handler and the trap entry take it as an index. Records and stacks come from the memory map at boot
+  (`cpus_add`). A platform starts a CPU at `hal_secondary_start`.
 - **Traps**: one frame layout (`frame.h`) for all exceptions. A trap from user mode switches to
   the kernel stack of the task; interrupts are only enabled in the kernel inside `wait`, and one
   that arrives just before `wait` moves the EPC back so that the idle loop looks again.
@@ -49,8 +62,9 @@ tables.
 - **Thread pointer**: the UserLocal register where Config3 has it; else `rdhwr $3, $29` traps and
   the HAL returns the value. This also runs in a delay slot.
 - **Caches**: line sizes from Config1 and Config2. A data cache with ways larger than a page can
-  alias; the HAL only reports this at boot and does not colour pages.
-- **Single CPU**: more cores are not started.
+  alias; the HAL only reports this at boot and does not colour pages. Where cache operations reach
+  only the CPU that runs them, the HAL sets `icache_sync_cpu` and `cache_wb_cpu` and the kernel has
+  the other CPUs run these.
 
 ## Dynamic linking
 
@@ -85,8 +99,13 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
 - **Boot**: `uImage` is a legacy U-Boot image (written by `hal/mips/ci20/mkuimage.cc`), loaded and
   entered at 0x80010000 by `bootm`. The command line comes from `bootargs` of a device tree
   (`a0` = -2, `a1` = its address) or from `argv`.
-- **Memory**: the 256 MiB below the devices at 0x10000000. The other 768 MiB of the board sit at
-  0x30000000, beyond KSEG0, and stay unused.
+- **Memory**: all of the 1 GiB. 256 MiB are below the devices at 0x10000000, in the direct map; the
+  other 768 MiB at 0x30000000 are high memory.
+- **Second core** (`cores.h`): the HAL switches its power and clock on and releases it from reset. It
+  starts uncached at a 64 KiB boundary, because the register for the reset entry has 16 address
+  bits, clears its caches and goes on in the common code. The cores interrupt each other through a
+  mailbox register each, on IP3; a bit says whether an IPI or a tick is meant. The registers are
+  shared, a lock covers each change.
 - **Console**: UART4 (the `stdout-path` of Linux' `ci20.dts`), 115200 8N1. The HAL opens its clock
   gate, selects the pin function and sets the divisor, so it does not depend on the boot loader.
   The Ingenic UART is a 16550 with 32-bit registers that stops when bit 4 of the FIFO control
@@ -96,13 +115,15 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
   GPIO pins follow as interrupt 64 + port * 32 + pin; the HAL serves the six port sources of the
   INTC itself and masks the pin until the kernel enables it again.
 - **Timers**: the XBurst has no CP0 Count. The 64-bit OST counts at 3 MHz for `timer_now`; TCU
-  channel 0 gives the next tick as a one-shot. That channel has 16 bits, so the HAL picks the
-  smallest clock divider that holds the delay; beyond 1.4 s the tick comes early and the kernel
-  sets the next one.
+  channels 0 and 3 give the next tick of core 0 and core 1 as one-shots. Channels 1 and 2
+  run in another mode (TCU2) and take register writes late. The INTC interrupts core 0 only, which passes a tick
+  of core 1 on through the mailbox. The channels have 16 bits, so the HAL picks the smallest clock
+  divider that holds the delay; beyond 1.4 s the tick comes early and the kernel sets the next one.
 - **Caches**: the instruction cache is tagged with the virtual address and the ASID. Hit
   operations through KSEG0 do not reach user code there, so `icache_sync` invalidates the whole
-  instruction cache by index, and so does a new ASID generation. Device mappings with
-  write combining use cache attribute 1.
+  instruction cache by index, and so does a CPU that gives an ASID to another address space. The HAL
+  does not rely on cache operations to reach the other core. The second-level cache is written back after the data
+  cache, for memory that devices read. Device mappings with write combining use cache attribute 1.
 - **Clock, reset**: seconds of the RTC, if its scratchpad says they were set. Reboot goes through
   the watchdog. There is no power off: `shutdown` halts.
 
@@ -120,7 +141,7 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
   sends one frame at a time and lets the chip pad and check frames; the platform device range
   has the index port at its start and the data port in its middle.
 
-Not there yet: the second core, USB, HDMI and the PowerVR SGX540.
+Not there yet: USB, HDMI and the PowerVR SGX540.
 
 ## Byte order
 

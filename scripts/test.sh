@@ -64,14 +64,15 @@ test_arch() {
     local fdt_pattern=''
     [[ $arch == ppc || $arch == ppc64 || $arch == aarch64 || $arch == riscv64 || $arch == riscv32 || $arch == sparc64 ]] &&
         fdt_pattern='\[kern\] fdt: nodes=[1-9]'
-    rm -f build/test-disk.img
+    local img=build/${arch}/test-disk.img # tests of other architectures can run at the same time
+    rm -f "$img"
     echo "=== Testing ARCH=${arch}${2:+ -smp $cpus} ==="
     if [[ "${arch}" == "mips64" ]]; then
-        make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all > /dev/null
-        out="$(timeout 60 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=build/test-disk.img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
+        make --no-print-directory ARCH="${arch}" DISK_IMG=$img all > /dev/null
+        out="$(timeout 60 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=$img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
     else
-        make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all build/test-disk.img > /dev/null
-        out="$(timeout 60 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
+        make --no-print-directory ARCH="${arch}" DISK_IMG="$img" all "$img" > /dev/null
+        out="$(timeout 60 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=$img run < /dev/null 2>&1 || true)"
     fi
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp|ld\.so|dltest)" || true
     # usr/include and the rivr tools (cat, test, sort, httpget, ...) come with the native rivr compiler, which not
@@ -233,7 +234,8 @@ test_arch() {
         exit 1
     fi
 
-    if [[ "${arch}" == "riscv64" || "${arch}" == "riscv32" || "${arch}" == "aarch64" || "${arch}" == "x86_64" ]]; then
+    if [[ "${arch}" == "riscv64" || "${arch}" == "riscv32" || "${arch}" == "aarch64" || "${arch}" == "x86_64" ||
+          "${arch}" == mips* && "${arch}" != "mips64" ]]; then
         # Both CPUs now run the same scheduler. Check the boot-time IPI
         # test and actual user-mode activity on CPU 1 via /proc/perf.
         for pattern in \
@@ -344,10 +346,10 @@ test_arch() {
 
     # Verify the modified ext2 partition passes Linux e2fsck with zero errors on VirtIO-blk targets!
     if [[ "${arch}" == "riscv64" || "${arch}" == "riscv32" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc" || "${arch}" == "ppc64" || "${arch}" == "sparc64" ]]; then
-        dd if=build/test-disk.img of=build/test-ext2.img bs=512 skip=2048 status=none
-        if ! /sbin/e2fsck -fn build/test-ext2.img >/dev/null 2>&1; then
+        dd if="$img" of=build/test-ext2-${arch}.img bs=512 skip=2048 status=none
+        if ! /sbin/e2fsck -fn build/test-ext2-${arch}.img >/dev/null 2>&1; then
             echo "FAIL (${arch}): host e2fsck reported errors on modified ext2 partition!"
-            /sbin/e2fsck -fn build/test-ext2.img || true
+            /sbin/e2fsck -fn build/test-ext2-${arch}.img || true
             exit 1
         fi
     fi
