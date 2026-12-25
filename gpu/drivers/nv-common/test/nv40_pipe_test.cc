@@ -154,7 +154,7 @@ void open_dev(const DevCfg& c) {
     delete g_dev;
     delete g_m;
     nv40model::Config mc;
-    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be, mc.depth_alias_faults = c.be, mc.identity_remap = c.be;
+    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be, mc.depth_alias_faults = c.be, mc.identity_remap = c.be, mc.rt_change_kick = c.curie && !c.be;
     mc.obj_3d = 0x31337000, mc.dma_vram = 0xfeed0000, mc.dma_gart = 0xfeed0001, mc.dma_sem = 0x66626660;
     mc.dma_query = kDmaQuery, mc.query_base = kQueryArea, mc.query_bytes = kQueryBytes;
     mc.push_base = c.push_base, mc.push_in_gart = c.push_in_gart, mc.push_off = c.push_in_gart ? 0x8000 : kPushOff;
@@ -811,6 +811,33 @@ void case_uniform_index() {
     sc.clear(abi::kPipeClearColor, {0, 0, 0, 0});
     sc.draw(PipePrim::kTriangles, 240);
     compare(sc, "uniform array index", 0);
+}
+
+// Target switches: desktop NV4x submit before targets that really change after drawing, never for the same ones
+// (the model fails a change in the same submission)
+void case_target_switch() {
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene a(32, 16), b(16, 32);
+    for (Scene* sc : {&a, &b}) sc->prog = &pr, sc->color(0, PipeFmt::kB8G8R8A8Unorm);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 3 * 8; ++i) pos.insert(pos.end(), {frand(-1, 1), frand(-1, 1), 0, 1}), col.push_back(rnd());
+    for (Scene* sc : {&a, &b}) {
+        sc->vbuf(0, buf(pos), 16), sc->vbuf(1, buf(col, 1), 4);
+        sc->attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc->attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    }
+    const uint64_t start = g_dev->p3d.rt_kicks;
+    a.clear(abi::kPipeClearColor, {0.1f, 0.2f, 0.3f, 1});
+    a.draw(PipePrim::kTriangles, 6);
+    a.draw(PipePrim::kTriangles, 6, 6); // same targets: no submission
+    b.clear(abi::kPipeClearColor, {0.4f, 0.2f, 0.1f, 1});
+    b.draw(PipePrim::kTriangles, 6, 12);
+    a.draw(PipePrim::kTriangles, 6, 18);
+    const unsigned long long kicks = g_dev->p3d.rt_kicks - start, want = g_cfg->curie && !g_cfg->be ? 2 : 0;
+    check(kicks == want, "target switches: %llu submissions, %llu expected", kicks, want);
+    compare(a, "target switch, first", 0);
+    compare(b, "target switch, second", 0);
 }
 
 // Two targets with their own colours, and gl_FragColor to both (hardware broadcast or a program copy)
@@ -1965,6 +1992,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("textures", case_textures);
     run("uniform index", case_uniform_index);
     run("derivatives", case_derivatives);
+    run("target switch", case_target_switch);
     run("uniforms", case_uniforms);
     run("mrt", case_mrt);
     run("misc", case_misc);

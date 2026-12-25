@@ -37,6 +37,7 @@ struct Config {
     bool psize_params = false;    // the VP point size only with POINT_PARAMETERS_ENABLE (RSX)
     bool depth_alias_faults = false; // A8L8 / A16L16 textures on a depth buffer raise STATE_INVALID (RSX)
     bool identity_remap = false;  // 16-bit and float textures remap with identity inputs only (RSX)
+    bool rt_change_kick = false;  // render targets change only in a new submission after drawing (desktop NV4x)
     bool round_down = false;      // unorm stores truncate, FP16 texels and registers round toward zero (UNVERIFIED which)
     uint32_t obj_3d = 0, dma_vram = 0, dma_gart = 0, dma_sem = 0;
     uint32_t dma_query = 0, query_base = 0, query_bytes = 0; // the query DMA object: video memory at query_base
@@ -63,6 +64,7 @@ public:
     // run; false on an error (err)
     bool run(uint32_t get, uint32_t put, uint32_t ring_words) {
         uint32_t at = get;
+        drawn_ = false;
         for (uint32_t guard = 0; at != put; ++guard) {
             if (guard > (1u << 26)) return fail("push buffer does not end at PUT");
             if (at >= ring_words) return fail("GET beyond the ring");
@@ -102,6 +104,7 @@ private:
     uint32_t st_[0x2000 / 4] = {};
     bool bound_ = false;
     vpsim::Machine vs_;
+    bool drawn_ = false; // a draw or clear in this submission
     std::vector<uint32_t> vp_code_;
     std::vector<float> vp_const_;
     uint32_t vp_upload_ = 0, vp_const_id_ = 0, vp_const_word_ = 0;
@@ -163,6 +166,12 @@ private:
             return true;
         }
         if (!bound_) return fail("3D method before the object");
+        // the G70 writes colour still pending at a target change into the new targets; 3D WAIT_FOR_IDLE and NOTIFY do
+        // not order it, a submission does (g70-validation.md GPU hang, ps3 Mesa 84522ddf467; the RSX passes)
+        if (cfg.rt_change_kick && drawn_ && st_[m / 4] != v &&
+            (m == n::kRtFormat || m == n::kColor0Pitch || m == n::kColor0Offset || m == n::kZetaOffset || m == n::kColor1Offset ||
+             m == n::kColor1Pitch || m == n::kRtEnable || m == n::kZetaPitch || (m >= n::kColor2Pitch && m <= n::kColor3Offset + 4)))
+            return fail("render target " + hex(m) + " changed after drawing in the same submission");
         switch (m) {
         case n::kVpUploadFromId: vp_upload_ = v * 4; return true;
         case n::kVpUploadConstId: vp_const_id_ = v, vp_const_word_ = 0; return true;
@@ -184,7 +193,7 @@ private:
             for (uint32_t i = 0; i < k; ++i) batch_.push_back(first + i);
             return true;
         }
-        case n::kClearBuffers: st_[m / 4] = v; return clear(v);
+        case n::kClearBuffers: st_[m / 4] = v, drawn_ = true; return clear(v);
         case n::kSemRelease: {
             st_[m / 4] = v;
             const uint32_t off = st_[n::kSemOffset / 4];
@@ -592,7 +601,7 @@ private:
 
     bool flush_prim() {
         if (batch_.empty()) return true;
-        ++draws;
+        ++draws, drawn_ = true;
         fp_off_ = ~0u;
         const uint32_t p = prim_;
         if (st_[n::kLineSmoothEnable / 4]) return fail("smooth lines are not modelled");

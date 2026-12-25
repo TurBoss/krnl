@@ -268,7 +268,34 @@ struct PipeCtx {
     bool counting = false;               // QUERY_ENABLE as last sent
     uint32_t zs_swizzled_made = 0;       // depth buffers given the swizzled layout; none: no record to read
     uint64_t zs_relayouts = 0;           // depth buffers copied into another layout
+    Targets rt_last;                     // the render targets as last sent
+    uint32_t rt_put = 0;                 // PUT after the last draw or clear: unchanged, it has not been submitted
+    bool rt_drawn = false;
+    uint64_t rt_kicks = 0;               // submissions before a target change
 };
+
+inline bool same_targets(const Targets& a, const Targets& b) {
+    auto same = [](const Surf& x, const Surf& y) { return x.off == y.off && x.pitch == y.pitch && x.fmt == y.fmt; };
+    if (a.colors != b.colors || a.has_zeta != b.has_zeta || a.swizzled != b.swizzled || a.broadcast != b.broadcast ||
+        a.width != b.width || a.height != b.height || a.samples != b.samples || (a.has_zeta && !same(a.zeta, b.zeta)))
+        return false;
+    for (uint32_t i = 0; i < a.colors; ++i)
+        if (!same(a.color[i], b.color[i])) return false;
+    return true;
+}
+// Desktop NV4x write colour still pending at a target change into the new targets, only a submission orders it
+// (g70-validation.md GPU hang, ps3 Mesa 84522ddf467; the RSX passes): kick when a draw since went unsubmitted
+template <typename D> void change_targets(D* d, const Targets& t) {
+    PipeCtx& c = d->p3d;
+    if (c.rt_drawn && d->put == c.rt_put && curie(d) && !trait_gpu_big_endian(d) && !same_targets(c.rt_last, t))
+        nv04::push_kick(d), ++c.rt_kicks;
+    c.rt_last = t;
+    set_targets(d, t);
+}
+template <typename D> void drew(D* d) {
+    PipeCtx& c = d->p3d;
+    c.busy = c.rt_drawn = true, c.rt_put = d->put;
+}
 
 // ---- the draw plan: everything checked and translated before anything is sent ----
 
@@ -1104,7 +1131,7 @@ template <typename D> bool rect_draw(D* d, const uint32_t* fw, uint32_t n, uint3
     load_vp(d, vw, 1, 0);
     c.vp_id = 0;
     start_vp(d, 0, 1, 0);
-    set_targets(d, t);
+    change_targets(d, t);
     const float sc[3] = {t.width * 0.5f, t.height * 0.5f, 0.5f};
     set_viewport(d, sc, sc, 0.0f, 1.0f, 0, 0, t.width, t.height);
     set_scissor(d, x, y, w, h);
@@ -1129,7 +1156,7 @@ template <typename D> bool rect_draw(D* d, const uint32_t* fw, uint32_t n, uint3
     set_arrays(d, a, 16); // NV4x: also TEX_CACHE_CTL, for the second copy reading the first one's output
     if (c40) m1(d, kPrimitiveRestartEnable, 0);
     draw_arrays(d, kPrimQuads, 0, 4);
-    c.busy = true;
+    drew(d);
     return !d->dead;
 }
 
@@ -1311,7 +1338,7 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
     PipeCtx& c = d->p3d;
     const bool c40 = curie(d);
     const P::Viewport& vp = st.vp;
-    set_targets(d, p.t);
+    change_targets(d, p.t);
     // the transform of the pipe's viewport; the rectangle is the whole target as in nv30_state_validate.c
     const float sc[3] = {vp.w * 0.5f, vp.h * 0.5f, (vp.zfar - vp.znear) * 0.5f};
     const float tr[3] = {vp.x + vp.w * 0.5f, vp.y + vp.h * 0.5f, (vp.zfar + vp.znear) * 0.5f};
@@ -1334,7 +1361,7 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
         if (c40 && st.ib.restart) m1(d, kPrimitiveRestartIndex, st.ib.restart_index);
         draw_indexed(d, p.prim, p.idx_off, p.idx_fmt, dr.first, dr.count);
     } else draw_split(d, st, p, dr);
-    c.busy = true;
+    drew(d);
     note_writes(c, st);
     return !d->dead || refuse(why, "draw: engine lost");
 }
@@ -1476,12 +1503,12 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
     if (zs_convert && zs_whole) zs_mark(d, st.zs.mem, st.zs.fmt, st.zs.width, st.zs.height, t.swizzled);
     else if (zs_convert && !zs_relayout(d, st.zs.mem, st.zs.fmt, st.zs.width, st.zs.height, t.swizzled)) return refuse(why, "clear: depth buffer layout");
     t.width = w, t.height = h, t.samples = ns;
-    set_targets(d, t);
+    change_targets(d, t);
     send_scissor(d, st, w, h);
     if (ns > 1) m1(d, kMultisampleControl, 0xffff0000u); // every sample (UNVERIFIED whether clears follow the mask)
     if (buffers) nv40::clear(d, buffers, color, zs);
     if (drawn && !clear_draw(d, t, cl.color, drawn)) return refuse(why, "clear: program memory");
-    d->p3d.busy = true;
+    drew(d);
     note_writes(d->p3d, st);
     return !d->dead || refuse(why, "clear: engine lost");
 }
