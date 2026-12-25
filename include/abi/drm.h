@@ -680,7 +680,7 @@ constexpr uint32_t kPipeRsOffsetFill    = 1u << 1;
 constexpr uint32_t kPipeRsOffsetLine    = 1u << 2;
 constexpr uint32_t kPipeRsOffsetPoint   = 1u << 3;
 constexpr uint32_t kPipeRsProgPointSize = 1u << 4; // point size from the vertex shader
-constexpr uint32_t kPipeRsPointSprite   = 1u << 5;
+constexpr uint32_t kPipeRsPointSprite   = 1u << 5; // sprite rules (GL 4.6 14.4.1), else GL 2.1 3.4 points
 constexpr uint32_t kPipeRsFlatFirst     = 1u << 6; // provoking vertex is the first (Vulkan) instead of the last (GL)
 constexpr uint32_t kPipeRsClipHalfZ     = 1u << 7; // clip-space z in [0, w] (Vulkan) instead of [-w, w] (GL)
 constexpr uint32_t kPipeRsDepthClamp    = 1u << 8;
@@ -697,6 +697,9 @@ constexpr uint32_t kPipeRsMultisample   = 1u << 17; // multisampled targets: cov
 constexpr uint32_t kPipeRsPointSmooth   = 1u << 18; // antialiased round points, without sprite coordinates
 constexpr uint32_t kPipeRsClampFragColor = 1u << 19; // colour outputs clamp to [0, 1] before blending (ARB_color_buffer_float);
                                                      // pipes that ignore it rely on the clamp in the shader
+constexpr uint32_t kPipeRsWindowLowerLeft = 1u << 20; // GL window y rises against the target rows (row 0 is GL's top): points
+                                                      // without kPipeRsPointSprite centre on GL's pixel grid (GL 2.1 3.4.1);
+                                                      // libvk never sets it, pipes drawing all points as sprites may ignore it
 
 // kPipeSetSamples flags, applied to the fragment before the depth and stencil tests. The alpha of colour output 0
 // selects the covered samples; afterwards alpha becomes 1 in all colour outputs.

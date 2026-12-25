@@ -1096,36 +1096,39 @@ static void test_points_lines() {
 }
 
 // Polygon modes line and point of a triangle larger than the viewport: the view volume clips the polygon (GL 4.6
-// section 13.7), so neither its edges nor its vertices are drawn outside the viewport beyond half a line width; the
-// vertices clipping adds start boundary edges
+// section 13.7), so neither its edges nor its vertices are drawn outside the viewport beyond half a line width, and GL
+// 2.1 points (section 3.4.1) half a pixel more; the vertices clipping adds start boundary edges
 static void test_poly_mode_clip() {
     Scene sc(64, 64, PipeFmt::kR32G32B32A32Float);
     sc.shaders(vs_pass(0), fs_const(1, 1, 1, 1));
     sc.st.vp = {16, 16, 32, 32, 0, 1};
     sc.verts({-0.46875f, -0.46875f, 0, 1, 1.5f, -0.46875f, 0, 1, -0.46875f, 1.5f, 0, 1}, 1); // vertex 0 at (24.5, 24.5)
-    auto outside = [&](int& n) {
+    auto outside = [&](int& n, uint32_t hi) {
         int out = 0;
         n = 0;
         for (uint32_t y = 0; y < 64; ++y)
             for (uint32_t x = 0; x < 64; ++x) {
                 float o[4];
                 sc.c(x, y, o);
-                n += o[0] > 0, out += o[0] > 0 && (x < 15 || x > 48 || y < 15 || y > 48);
+                n += o[0] > 0, out += o[0] > 0 && (x < 15 || x > hi || y < 15 || y > hi);
             }
         return out;
     };
     int n;
     sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kLine;
     sc.draw(abi::PipePrim::kTriangles, 3);
-    int out = outside(n);
+    int out = outside(n, 48);
     CHECKM(out == 0 && n > 40, "line mode: %d of %d pixels outside the viewport", out, n);
-    sc.clear(0, 0, 0, 0);
     sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kPoint;
     sc.st.rs.point_size = 3;
-    sc.draw(abi::PipePrim::kTriangles, 3);
-    out = outside(n);
-    // vertex 0 and the four clip vertices (48, 24.5), (48, 32.5), (32.5, 48), (24.5, 48), which start boundary edges
-    CHECKM(out == 0 && n == 45, "point mode: %d of %d pixels outside the viewport", out, n);
+    for (int sprite = 0; sprite < 2; ++sprite) {
+        sc.clear(0, 0, 0, 0);
+        sc.st.rs.flags = (sc.st.rs.flags & ~abi::kPipeRsPointSprite) | (sprite ? abi::kPipeRsPointSprite : 0u);
+        sc.draw(abi::PipePrim::kTriangles, 3);
+        out = outside(n, sprite ? 48 : 49);
+        // vertex 0 and the four clip vertices (48, 24.5), (48, 32.5), (32.5, 48), (24.5, 48), which start boundary edges
+        CHECKM(out == 0 && n == 45, "point mode, sprite %d: %d of %d pixels outside the viewport", sprite, out, n);
+    }
 }
 
 // A triangle through w = 0 with depth clamping: noperspective values that are an affine function of the window position
@@ -2122,23 +2125,29 @@ static void test_ms_smooth() {
             for (uint32_t k = 3; k < planes[1][i].size(); k += 4) partial += planes[1][i][k] > 0 && planes[1][i][k] < 1;
         }
         CHECKM(msr ? same && !partial : partial > 0, "multisample %d: smooth line as others %u, partial alpha %u", msr, same, partial);
-        // Round point of size 5.1 at (16.25, 15.625): the samples within 2.55 of the centre
-        sc.clear(0, 0, 0, 0);
-        sc.st.rs.flags = base | abi::kPipeRsPointSmooth;
-        sc.st.rs.point_size = 5.1f;
-        sc.verts(P(16.25f, 15.625f), 1);
-        CHECK(sc.draw(abi::PipePrim::kPoints, 1));
-        uint32_t bad = 0, covered = 0;
-        for (uint32_t i = 0; msr && i < 4; ++i) {
-            const std::vector<float> p = ms_plane(sc, i);
-            for (uint32_t y = 0; y < 32; ++y)
-                for (uint32_t x = 0; x < 32; ++x) {
-                    const float dx = float(x) + pos[i][0] - 16.25f, dy = float(y) + pos[i][1] - 15.625f;
-                    const float a = p[(y * 32 + x) * 4 + 3], want = dx * dx + dy * dy <= 2.55f * 2.55f ? 1.0f : 0.0f;
-                    bad += a != want, covered += a == 1.0f;
-                }
+        // Round point of size 5.1 at (16.25, 15.625): the samples within 2.55 of the centre, smooth or not; a sprite
+        // covers the square (GL 2.1 section 3.3.3)
+        for (const uint32_t kind : {uint32_t(abi::kPipeRsPointSmooth), 0u, uint32_t(abi::kPipeRsPointSprite)}) {
+            sc.clear(0, 0, 0, 0);
+            sc.st.rs.flags = base | kind;
+            sc.st.rs.point_size = 5.1f;
+            sc.verts(P(16.25f, 15.625f), 1);
+            CHECK(sc.draw(abi::PipePrim::kPoints, 1));
+            uint32_t bad = 0, covered = 0;
+            for (uint32_t i = 0; msr && i < 4; ++i) {
+                const std::vector<float> p = ms_plane(sc, i);
+                for (uint32_t y = 0; y < 32; ++y)
+                    for (uint32_t x = 0; x < 32; ++x) {
+                        const float dx = float(x) + pos[i][0] - 16.25f, dy = float(y) + pos[i][1] - 15.625f;
+                        const bool in = kind == abi::kPipeRsPointSprite ? std::fabs(dx) < 2.55f && std::fabs(dy) < 2.55f
+                                                                         : dx * dx + dy * dy <= 2.55f * 2.55f;
+                        const float a = p[(y * 32 + x) * 4 + 3];
+                        bad += a != (in ? 1.0f : 0.0f), covered += a == 1.0f;
+                    }
+            }
+            CHECKM(!msr || (!bad && covered > 4 * 16), "multisampled point %#x: %u samples differ from its region, %u covered", kind, bad,
+                   covered);
         }
-        CHECKM(!msr || (!bad && covered > 4 * 16), "multisampled round point: %u samples differ from the circle, %u covered", bad, covered);
     }
 }
 

@@ -75,6 +75,11 @@ Corrected on 2026-12-24 (commits name the section):
   polygon is left open (14.6.1).
 - The depth of a polygon with offset is clamped to [0, 1] before the fragment shader, for float depth buffers too
   (GL 4.6 14.6.5); gl_FragCoord.z had the unclamped value.
+- Points follow the sprite rules (square of the unrounded size, pixel centres inside it, GL 4.6 14.4.1) only with
+  `kPipeRsPointSprite`, which libGL sets in the core profile and with GL_POINT_SPRITE. Without it, aliased points round
+  the width to an integer and centre an odd width at floor(xw) + ½, an even one at floor(xw + ½) (GL 2.1 3.4.1), in GL
+  window coordinates: `kPipeRsWindowLowerLeft` tells that GL's y runs against the target rows. Multisampled points
+  without sprites cover the samples in their circle, smooth or not (GL 2.1 3.3.3).
 
 Choices the specifications leave open:
 - Window coordinates are snapped to 1/256 pixel (SUBPIXEL_BITS 8). Facing, culling, coverage and the depth slope come
@@ -97,11 +102,6 @@ Choices the specifications leave open:
   local); the exact areas would cost a polygon clip per fragment on these paths.
 
 Deviations kept:
-- Points always follow the point sprite rules (square of the unrounded size, pixel centres inside it, GL 4.6 14.4.1).
-  The compatibility profile's points without POINT_SPRITE round the width to an integer and centre an odd width at
-  floor(xw) + ½. `kPipeRsPointSprite` is not consulted, and libGL sets it for every draw. Cost to fix: a rounded size
-  and a half-open square in GL's row direction for the non-sprite case, and libGL's flag; the row direction relative to
-  the target is not known to the pipe today.
 - POLYGON_SMOOTH has no coverage in the pipe; polygons are drawn aliased.
 - drivers/common tnl (fixed-function T&L) keeps the hardware's line interpolation: corners with their end's values,
   along the major axis. It shares the facing of zero-area polygons and the points of clip vertices with the pipe.

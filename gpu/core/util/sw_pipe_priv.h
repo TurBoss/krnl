@@ -309,6 +309,7 @@ struct Ctx {
     uint32_t cur_view = 0; // of the primitive
     float line_w = 1, line_aw = 1, point_size = 1;
     bool line_aa = false, point_aa = false, point_round = false;
+    bool point_grid = false, win_lower = false; // aliased points without sprites (GL 2.1 section 3.4.1), GL y against the rows
     uint64_t plane_mask = 0;
     bool flat_first = false, front_ccw = true, half_z = false, depth_clamp = false, fc_lower = false, pc_lower = false;
     bool split_polys = true; // quads and polygons as their triangles: filled only, a geometry batch or shader

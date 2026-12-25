@@ -192,7 +192,8 @@ P::State* aa_point_state(GcnDev* d, const P::State& st) {
     if (!d->aa_st && !(d->aa_st = gpu::make<P::State>())) return no(d, "out of memory"), nullptr;
     P::State& as = *d->aa_st;
     as = st;
-    as.fs = reinterpret_cast<P::Shader*>(fv->point_fs), as.rs.flags &= ~abi::kPipeRsPointSmooth;
+    // sprites give the coverage variant its PointCoord, also without kPipeRsPointSprite (GL 2.1 smooth points)
+    as.fs = reinterpret_cast<P::Shader*>(fv->point_fs), as.rs.flags = (as.rs.flags & ~abi::kPipeRsPointSmooth) | abi::kPipeRsPointSprite;
     return &as;
 }
 

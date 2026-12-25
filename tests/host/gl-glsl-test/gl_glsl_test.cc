@@ -8388,6 +8388,73 @@ void test_texture_rg() {
     CHECK(take_err() == GL_NO_ERROR);
 }
 
+// Aliased points without GL_POINT_SPRITE (GL 2.1 section 3.4.1): the width rounds to an integer, an even one centres at
+// floor(xw + 1/2) in window coordinates; sprites cover the centres inside the unrounded square (GL 4.6 section 14.4.1).
+// Ties on GL's grid, in the top-down window and in a bottom-up FBO, catch a wrong row direction.
+void test_point_grid() {
+    const auto mark = [](float x, float y) {
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBegin(GL_POINTS);
+        glVertex2f(x, y);
+        glEnd();
+    };
+    glViewport(0, 0, kW, kH);
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    glOrtho(0, kW, 0, kH, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+    glClearColor(0, 0, 0, 0);
+    glColor4f(1, 1, 1, 1);
+    GLfloat smax = 0.0f, att[3] = {}, one[3] = {1.0f, 0.0f, 0.0f};
+    glGetFloatv(GL_POINT_SIZE_MAX, &smax);
+    glGetFloatv(GL_POINT_DISTANCE_ATTENUATION, att);
+    glPointParameterf(GL_POINT_SIZE_MAX, 64.0f);
+    glPointParameterfv(GL_POINT_DISTANCE_ATTENUATION, one);
+    const GLuint rb = new_rb(GL_RGBA8, kW, kH);
+    GLuint fb = 0;
+    glGenFramebuffers(1, &fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    // window, FBO, FBO with glClipControl's upper left origin: window y = kH - y, so rows mirror except at ties
+    for (int t = 0; t < 3; ++t) {
+        glBindFramebuffer(GL_FRAMEBUFFER, t ? fb : 0);
+        if (t == 2) glClipControl(GL_UPPER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+        const auto px = [t](int x, int y) { return read_px(x, t == 2 ? int(kH) - 1 - y : y); };
+        const int lo = t == 2 ? 19 : 20, lo3 = t == 2 ? 28 : 29;
+        glPointSize(2.4f);
+        mark(20.5f, 20.5f); // width 2, tie at (20.5, 20.5) centred at (21, 21): pixels 20 and 21
+        CHECK(px(20, lo) == 0xffffffffu && px(21, lo + 1) == 0xffffffffu && px(20, lo + 1) == 0xffffffffu);
+        CHECK(px(19, lo) == 0u && px(20, lo - 1) == 0u && px(22, lo + 1) == 0u && px(21, lo + 2) == 0u);
+        glPointSize(3.0f);
+        mark(10.25f, 10.75f); // width 3 around (10.5, 10.5): pixels 9 to 11
+        CHECK(px(9, 9) == 0xffffffffu && px(11, 11) == 0xffffffffu && px(8, 10) == 0u && px(10, 12) == 0u);
+        mark(30.0f, 30.0f); // width 3, tie at (30, 30) centred at (30.5, 30.5): pixels 29 to 31
+        CHECK(px(29, lo3) == 0xffffffffu && px(31, lo3 + 2) == 0xffffffffu && px(28, lo3 + 1) == 0u && px(30, lo3 + 3) == 0u &&
+              px(30, lo3 - 1) == 0u);
+        glEnable(GL_POINT_SPRITE);
+        glPointSize(2.4f);
+        mark(20.5f, 20.5f); // the square 19.3 to 21.7: pixels 19 to 21
+        CHECK(px(19, 19) == 0xffffffffu && px(21, 21) == 0xffffffffu && px(22, 20) == 0u && px(20, 22) == 0u);
+        glDisable(GL_POINT_SPRITE);
+    }
+    glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fb);
+    glDeleteRenderbuffers(1, &rb);
+    glPointSize(1.0f);
+    glPointParameterf(GL_POINT_SIZE_MAX, smax);
+    glPointParameterfv(GL_POINT_DISTANCE_ATTENUATION, att);
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    CHECK(take_err() == GL_NO_ERROR);
+}
+
 // GL_POINT_SMOOTH (GL 2.1 section 3.3.2): round points with edge coverage in alpha; GL_POINT_SPRITE squares them
 void test_point_smooth() {
     GlContext& g = ctx();
@@ -11559,6 +11626,7 @@ int main(int argc, char** argv) {
     test_tex_completeness();
     test_line_smooth();
     test_point_smooth();
+    test_point_grid();
     test_oes_read_format();
     test_npot();
     test_window_pos_arb();

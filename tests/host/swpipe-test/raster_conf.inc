@@ -121,6 +121,7 @@ static void test_clip_edges() {
         sc.shaders(vs_pass(0), fs_const(1, 0, 0, 1));
         sc.st.vp = {16, 16, 32, 32, 0, 1};
         sc.st.rs.poly_front = sc.st.rs.poly_back = mode ? abi::PipePolyMode::kPoint : abi::PipePolyMode::kLine;
+        sc.st.rs.flags |= abi::kPipeRsPointSprite; // centred on the vertex: GL 2.1 points on x = 48 take column 47 or 48
         sc.verts(v, 1);
         sc.draw(abi::PipePrim::kTriangles, 3);
         float o[4];
@@ -240,7 +241,42 @@ static void test_offset_depth_clamp() {
     }
 }
 
+// Points without kPipeRsPointSprite (GL 2.1 section 3.4.1): integer width, centre floor(xw) + 1/2 (odd) or floor(xw + 1/2)
+// in GL window coordinates (y against the rows with kPipeRsWindowLowerLeft); sprites: the unrounded square (GL 4.6 14.4.1)
+static void test_point_rules() {
+    constexpr uint32_t kH = 32;
+    struct Pt { float x, y, size; };
+    const Pt pts[] = {{10.5f, 10.5f, 3}, {20, 20, 2}, {7.25f, 12.75f, 2}, {7.25f, 12.75f, 3}, {15.5f, 15, 4}, {15, 15.5f, 4},
+                      {9.5f, 9.5f, 2.4f}, {9.5f, 9.5f, 2.6f}, {12.3f, 18.7f, 0.5f}, {16, 16, 5}, {16.5f, 16.5f, 6}};
+    for (const uint32_t flags : {0u, uint32_t(abi::kPipeRsWindowLowerLeft), uint32_t(abi::kPipeRsPointSprite)}) {
+        for (const Pt& p : pts) {
+            Scene sc(32, kH, PipeFmt::kR32Float);
+            sc.shaders(vs_pass(0), fs_const(1, 0, 0, 1));
+            sc.st.rs.flags = abi::kPipeRsFrontCcw | flags, sc.st.rs.point_size = p.size;
+            sc.verts({p.x / 16 - 1, p.y / 16 - 1, 0, 1}, 1);
+            sc.draw(abi::PipePrim::kPoints, 1);
+            const bool lower = flags & abi::kPipeRsWindowLowerLeft, sprite = flags & abi::kPipeRsPointSprite;
+            const double w = sprite ? p.size : std::max(1.0, std::nearbyint(double(p.size))), yw = lower ? kH - double(p.y) : p.y;
+            const bool odd = int(w) & 1;
+            const double cx = sprite ? p.x : odd ? std::floor(double(p.x)) + 0.5 : std::floor(double(p.x) + 0.5);
+            const double cy = sprite ? yw : odd ? std::floor(yw) + 0.5 : std::floor(yw + 0.5);
+            int bad = 0, n = 0;
+            for (uint32_t y = 0; y < kH; ++y)
+                for (uint32_t x = 0; x < 32; ++x) {
+                    float o[4];
+                    sc.c(x, y, o);
+                    const double gy = lower ? kH - y - 0.5 : y + 0.5; // pixel centre in GL window coordinates
+                    const double dx = std::fabs(x + 0.5 - cx), dy = std::fabs(gy - cy);
+                    if (sprite && (dx == w / 2 || dy == w / 2)) continue; // a centre on the edge: the fill rule decides
+                    bad += (dx < w / 2 && dy < w / 2) != (o[0] > 0), n += o[0] > 0;
+                }
+            CHECKM(bad == 0, "point %g %g size %g flags %#x: %d pixels differ, %d lit", p.x, p.y, p.size, flags, bad, n);
+        }
+    }
+}
+
 static void test_raster_conformance() {
+    test_point_rules();
     test_degenerate_polygon();
     test_restart_index();
     test_line_interp();

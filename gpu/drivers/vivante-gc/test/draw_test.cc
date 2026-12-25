@@ -274,6 +274,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     if (sprite && rnd(2)) st.rs.flags |= abi::kPipeRsPointSpriteLowerLeft;
     const bool smooth = prim == abi::PipePrim::kPoints && !sprite && !extra && rnd(3) == 0;
     if (smooth) st.rs.flags |= abi::kPipeRsPointSmooth;
+    else if (prim == abi::PipePrim::kPoints) st.rs.flags |= abi::kPipeRsPointSprite; // the PA draws sprites, as Mesa etnaviv
     stats.smooth += smooth, stats.lower_left += sprite && (st.rs.flags & abi::kPipeRsPointSpriteLowerLeft);
     // Some scenes write the depth in the FS; depth clamp (no z clipping, the FS writes the clamped depth)
     const bool zout = zfmt != F::kNone && rnd(6) == 0;
@@ -1812,6 +1813,7 @@ void msaa_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     r.fb.pipe_reason = nullptr;
     check(r.fb.pipe_draw_supported(&r.fb, st, dl) != ms_raster, "multisampled lines and points declined", ms_raster);
     if (!ms_raster && rnd(2)) dr.prim = rnd(2) ? abi::PipePrim::kLines : abi::PipePrim::kPoints, dr.count = nv - nv % 2;
+    if (dr.prim == abi::PipePrim::kPoints) st.rs.flags |= abi::kPipeRsPointSprite, rs.rs.flags |= abi::kPipeRsPointSprite;
     r.fb.pipe_reason = nullptr;
     check(r.fb.pipe_draw(&r.fb, st, dr), "multisampled draw", r.fb.pipe_reason ? 1u : 0u);
     if (r.fb.pipe_reason) std::printf("  %s: %s\n", chip.name, r.fb.pipe_reason);

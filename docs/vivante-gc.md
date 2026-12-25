@@ -196,6 +196,8 @@ same plan. A draw:
   polygon offset are off for them. They are front facing as GL has them (which face the PA gives them is not
   known): the shader's front face input is the constant true (CgOptions::face_front), colour inputs take the front
   colours, both stencil faces the front state. Sprite coordinates from the bottom become 1 - t in the shader.
+  Points follow the sprite rules also without kPipeRsPointSprite (the PA's squares, as Mesa etnaviv); GL 2.1's
+  rounded, grid-centred points would need a VS epilogue snapping the window position.
   Smooth points (Mesa nir_lower_point_smooth): the PA or VS size grows by 2, a point coordinate varying follows the
   others, and the shader multiplies alpha by the coverage sat(s / 2 - distance), the distance of the pixel from the
   centre ((c - ½) S with S = 1 / dx(c.s)), killing uncovered pixels. Declined: a point coordinate in other

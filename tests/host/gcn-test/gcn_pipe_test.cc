@@ -6057,6 +6057,7 @@ int main() {
                 a = run(rd);
                 const GcnPipeShader* pf = rfs->variants->point_fs ? fs_for_targets(d, rfs->variants->point_fs, rs, p) : nullptr;
                 CHECK(a.reg.size() && pf && rg(a, kShSpiPgmLoPs) == static_cast<uint32_t>((d->vram_mc_base + pf->code_off) >> 8));
+                CHECK(rg(a, kCtxSpiInterpControl0) & 2u); // drawn as sprites for the coverage, kPipeRsPointSprite or not
             }
             rs.rs.poly_front = rs.rs.poly_back = abi::PipePolyMode::kFill;
             // several viewports: a VS writing the index exports it in the misc vector's w (USE_VTX_VIEWPORT_INDX);

@@ -724,7 +724,7 @@ stays 0 on CIK until it is found.
   about 160 steps, one corner about 100): about 1080 with quads and 1590 with triangles, because
   every vertex repeats the setup. The VS-only path also needs a second pass, a buffer sized by
   the draw, and a vertex count the CPU knows.
-- **Smooth points:** point sprites with the FS variant point_aa_fs. It weights alpha by
+- **Smooth points:** point sprites (kPipeRsPointSprite forced on) with the FS variant point_aa_fs. It weights alpha by
   clamp(size / 2 - distance, 0, 1), with the size taken from the PointCoord derivative. This covers
   point lists, and polygons drawn as points on both sides.
 - With multisampling, smoothing is ignored (GL 4.6 sections 14.4.3, 14.5.4).

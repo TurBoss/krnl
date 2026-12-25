@@ -1142,7 +1142,13 @@ void Ctx::batch_vertex(const Corner& c, float offset, bool front, const float* f
 
 // flat: the provoking vertex's attributes for the points of an unfilled polygon (GL 3.2 section 2.19.7)
 void Ctx::point(const Vtx* v, bool front, float offset, const float* flat) {
-    const float s = v->psize, h = s * 0.5f + (point_aa ? 1.0f : 0.0f), x = on_grid(v->win[0]), y = on_grid(v->win[1]);
+    float s = v->psize, x = on_grid(v->win[0]), y = on_grid(v->win[1]);
+    if (point_grid) { // integer width centred on GL's pixel grid (GL 2.1 section 3.4.1): GL's y may run against the rows
+        s = fm::max(fm::round_even(s), 1.0f);
+        if (static_cast<int32_t>(s) & 1) x = fm::floor(x) + 0.5f, y = win_lower ? fm::ceil(y) - 0.5f : fm::floor(y) + 0.5f;
+        else x = fm::floor(x + 0.5f), y = win_lower ? fm::ceil(y - 0.5f) : fm::floor(y + 0.5f);
+    }
+    const float h = s * 0.5f + (point_aa ? 1.0f : 0.0f);
     const float cxs[4] = {x - h, x + h, x + h, x - h}, cys[4] = {y - h, y - h, y + h, y + h};
     Tri t;
     t.flat = flat ? flat : attr(v), t.front = front, t.kind = kPrimPoint, t.offset = offset, t.rect = &views[cur_view].point;
