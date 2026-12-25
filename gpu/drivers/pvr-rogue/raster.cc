@@ -947,8 +947,13 @@ bool flush_draw_resources(const RogueDevice& d, const Dma& gen, const Dma& vb, c
 } // namespace
 
 bool init(abi::IoRing& ring) {
-    if (g_r.ready) return true;
-    if (g_r.hw_lost) return false;
+    if (g_r.ready && !g_r.hw_lost) return true;
+    if (g_r.hw_lost) {
+        // Firmware reset the 3D/TA context (e.g. a TA kick timeout).  Drop the
+        // lost state and re-initialise the raster runtime so subsequent draws
+        // can proceed instead of permanently failing.
+        log_rt("raster: recovering from hw reset");
+    }
     g_r = Runtime{};
     const RogueDevice* const d = rogue_device();
     if (!d || !d->aux) {
@@ -1069,6 +1074,7 @@ static void sync_ta_pm_state(const RogueDevice& d) {
 
 bool ready() { return g_r.ready && !g_r.hw_lost; }
 bool lost() { return g_r.hw_lost; }
+abi::IoRing* ring() { return g_r.ring; }
 uint32_t max_pitch_pixels() { return 1u << 16u; }
 
 bool submit(const Target& tgt, const usc::FragProgram& frag,
@@ -1096,10 +1102,15 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
         if ((tgt.depth_va & 15u) != 0u || (tgt.depth_va >> 40) != 0u) return false;
         if (tgt.depth_width == 0 || tgt.depth_height == 0 ||
             tgt.depth_width > 4096u || tgt.depth_height > 4096u) return false;
-        if ((tgt.depth_width & 15u) != 0u || (tgt.depth_height & 15u) != 0u) return false;
+        // width fills whole tiles (the depth tile addressing is linear); the
+        // last tile row may be partial, the caller guarantees the padded allocation.
+        if ((tgt.depth_width & 15u) != 0u) return false;
         const uint32_t dbpp = tgt.depth_fmt == DepthFormat::kZ16Unorm ? 2u : 4u;
         if (tgt.depth_pitch != tgt.depth_width * dbpp) return false;
-        if (tgt.depth_width != tgt.width || tgt.depth_height != tgt.height) return false;
+        // depth_width may be wider than the narrowed colour target: it defines
+        // the depth tile-row stride of the full buffer; depth_height is the
+        // walked row count from the (shifted) depth base.
+        if (tgt.depth_width < tgt.width || tgt.depth_height != tgt.height) return false;
         if ((tgt.gpu_va & 3u) == 0u && tgt.depth_va == tgt.gpu_va) return false;
     }
     const RogueDevice& d = *g_r.dev;
@@ -1174,6 +1185,9 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
             return false;
         }
         ++g_r.draws;
+        // Let the firmware finish its post-job context switch and the tile
+        // pipeline drain before the next submission rewrites the shared state.
+        usr::sleep_ms(ring, 5u);
         return true;
     }
 }

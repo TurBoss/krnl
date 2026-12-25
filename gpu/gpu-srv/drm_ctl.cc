@@ -302,9 +302,10 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         bytes = pitch64 * h;
         // Give render targets the complete last tile row without changing
         // their logical dimensions or the layout of ordinary textures.
-        if (dev->target_row_align > 1 && hinted && !is_depth_bo && (req.x & abi::kTexUseTarget) &&
-            !(req.flags & abi::kGemFlagMipmap)) {
-            const uint64_t mask = dev->target_row_align - 1u;
+        const uint32_t row_align = is_depth_bo ? dev->depth_row_align : dev->target_row_align;
+        if (row_align > 1 && hinted && !(req.flags & abi::kGemFlagMipmap) &&
+            (is_depth_bo ? !dev->pipe_zs_size : (req.x & abi::kTexUseTarget) != 0u)) {
+            const uint64_t mask = row_align - 1u;
             bytes = pitch64 * ((h + mask) & ~mask);
         }
         // Full chain to 1x1 (GL floor rule); levels start 32-byte aligned
@@ -497,8 +498,13 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             if (!bo.keyed) gpusrv::vram_zero(dev, off, allocation); // a placed texture comes back cleared
         } else if (plain_color && !(req.flags & abi::kGemFlagScanout) && color_sys_take(ring, dev, fmt, w, h, req.x, color, off)) {
             place_color(), bo.sys = true, warn_full(bo.alloc_sz);
-        } else if (uint8_t* cpu = nullptr; want_vram && (pipe_bo || depth || (plain_color && !(req.flags & abi::kGemFlagScanout))) &&
-                   sys_take(ring, dev, aligned, off, cpu) && (!(off & (layout_align - 1u)) || (dev->hw_sys_give(dev, off), false))) {
+        } else if (uint8_t* cpu = nullptr;
+                   // Drivers without a VRAM heap (e.g. pvr-rogue) place GPU surfaces in
+                   // system memory via hw_sys_take so the GPU MMU can reach them.
+                   !dev->vram_bytes && !(req.flags & abi::kGemFlagScanout) &&
+                   (want_vram || (req.flags & abi::kGemFlagTexture) || (req.flags & abi::kGemFlagBuffer)) &&
+                   sys_take(ring, dev, aligned, off, cpu) &&
+                   (!(off & (layout_align - 1u)) || (dev->hw_sys_give(dev, off), false))) {
             warn_full(aligned);
             bo.in_vram = bo.sys = true, bo.alloc = bo.vram_off = off, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(cpu);

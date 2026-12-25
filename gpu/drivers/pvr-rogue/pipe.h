@@ -4,6 +4,11 @@
 
 #pragma once
 
+#include <stdint.h>
+
+// Debug counter: how many times the draw hook (hook_raster) was entered.
+extern uint64_t g_raster_draw_calls;
+
 namespace fb { struct FbDev; }
 
 namespace pvr::rogue {

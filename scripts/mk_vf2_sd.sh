@@ -2,7 +2,7 @@
 # Make a VisionFive 2 SD card that boots krnl directly:
 #   p1 spl   (GPT type 2E54B353-...), p2 uboot (GPT type 5B193300-...),
 #   p3 FAT (GPT type EBD0A0A2-...) with vf2_uEnv.txt + kernel/dtb/vf2go.
-# Usage: scripts/mk_vf2_sd.sh DEVICE [BUILD_DIR] [FIRMWARE_DIR]
+# Usage: scripts/mk_vf2_sd.sh DEVICE [BUILD_DIR] [FIRMWARE_DIR] [GPU_FIRMWARE_DIR]
 # WARNING: destroys the partition table and data on DEVICE.
 set -eu
 
@@ -13,6 +13,7 @@ if [ -z "$dev" ]; then
 fi
 build=${2:-build/riscv64-visionfive2}
 fw=${3:-$build/firmware}
+gpu_fw=${4:-${GPU_FIRMWARE_DIR:-$fw}}
 for f in krnl.bin visionfive2.dtb vf2go.bin; do
     [ -f "$build/$f" ] || { echo "missing $build/$f; build the VF2 target first" >&2; exit 1; }
 done
@@ -41,6 +42,16 @@ mcopy -i "$dev@@$off" "$build/visionfive2.dtb" ::visionfive2.dtb
 mcopy -i "$dev@@$off" "$build/vf2go.bin" ::vf2go.bin
 mcopy -i "$dev@@$off" scripts/vf2_uEnv.txt ::vf2_uEnv.txt
 [ -f "$build/vf2.itb" ] && mcopy -i "$dev@@$off" "$build/vf2.itb" ::vf2.itb
+# PowerVR Rogue firmware, needed by gpu-srv (e.g. from a Buildroot rootfs lib/firmware)
+for f in rgx.fw.36.50.54.182 rgx.sh.36.50.54.182; do
+    if [ -f "$gpu_fw/$f" ]; then
+        mcopy -i "$dev@@$off" "$gpu_fw/$f" "::$f"
+    elif [ -f "$fw/$f" ]; then
+        mcopy -i "$dev@@$off" "$fw/$f" "::$f"
+    else
+        echo "warning: $f not found in $gpu_fw; gpu-srv will not boot Rogue firmware" >&2
+    fi
+done
 sync
 echo "Done. Partitions:"
 sgdisk -p "$dev" | tail -6

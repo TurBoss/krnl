@@ -15,6 +15,8 @@
 #include "drivers/pvr-rogue/raster.h"
 #include "drivers/pvr-rogue/target.h"
 
+uint64_t g_raster_draw_calls = 0;  // Debug counter for hook_raster calls
+
 namespace {
 
 namespace P = gpu::pipe;
@@ -65,12 +67,149 @@ bool rt_fmt_of(abi::PipeFmt f, pvr::rogue::RtFmt& out) {
 }
 bool rt_u8(pvr::rogue::RtFmt f) { return pvr::rogue::rt_format(f).src == pvr::rogue::RtSrc::kU8; }
 
+// Consecutive compatible draws are combined into one TA/3D submit.  The client
+// command stream keeps state updates ordered; a pending batch is flushed before
+// clears, presents, readbacks and state changes that cannot share one submit.
+struct RasterPending {
+    bool active = false;
+    pvr::rogue::raster::Target target{};
+    const pvr::rogue::usc::FragProgram* frag = nullptr; // identity of the compiled program
+    pvr::rogue::usc::FragProgram frag_copy{};           // kept alive while cached programs change
+    uint32_t nin = 1u;
+    uint32_t count = 0u;
+    gpu::Vec<gpu::sw::RasterVertex> verts;
+    gpu::Vec<float> extra;
+};
+RasterPending g_pending{};
+
+bool same_frag(const pvr::rogue::usc::FragProgram& a, const pvr::rogue::usc::FragProgram& b) {
+    if (a.bytes() != b.bytes() || a.temps != b.temps || a.input_index != b.input_index ||
+        a.uses_varying != b.uses_varying || a.perspective != b.perspective || a.np_mask != b.np_mask ||
+        a.input_count != b.input_count || a.num_targets != b.num_targets || a.target_mask != b.target_mask ||
+        a.uses_discard != b.uses_discard || a.uses_control_flow != b.uses_control_flow ||
+        a.uses_texture != b.uses_texture || a.texture_unit != b.texture_unit ||
+        a.texture_mask != b.texture_mask || a.shared_units != b.shared_units || a.meta_mask != b.meta_mask)
+        return false;
+    return a.bytes() == 0u || __builtin_memcmp(a.code.data(), b.code.data(), a.bytes()) == 0;
+}
+
+// Returns true when `st`/`d` can be merged into the pending batch: same fragment
+// program (or an equal one, as the GL client may recreate its handle per slice),
+// same render target (gpu_va, dimensions, format, depth), same input count, and
+// bound vertex capacity remaining.
+bool pending_compatible(const pvr::rogue::raster::Target& tgt,
+                        const pvr::rogue::usc::FragProgram* frag, uint32_t nin,
+                        uint32_t nverts) {
+    if (!g_pending.active || g_pending.nin != nin) return false;
+    if (g_pending.frag != frag && !same_frag(g_pending.frag_copy, *frag)) return false;
+    if (g_pending.count + nverts > pvr::rogue::raster::kMaxVertices) return false;
+    if (g_pending.target.gpu_va != tgt.gpu_va ||
+        g_pending.target.width != tgt.width || g_pending.target.height != tgt.height ||
+        g_pending.target.pitch != tgt.pitch || g_pending.target.fmt != tgt.fmt ||
+        g_pending.target.num_targets != tgt.num_targets ||
+        g_pending.target.depth_test != tgt.depth_test ||
+        g_pending.target.depth_write != tgt.depth_write ||
+        g_pending.target.depth_fmt != tgt.depth_fmt ||
+        g_pending.target.depth_va != tgt.depth_va)
+        return false;
+    for (uint32_t t = 0; t < tgt.num_targets; ++t) {
+        const auto& a = g_pending.target.extra_targets[t];
+        const auto& b = tgt.extra_targets[t];
+        if (a.gpu_va != b.gpu_va || a.pitch != b.pitch || a.fmt != b.fmt) return false;
+    }
+    for (uint32_t u = 0; u < pvr::rogue::usc::kMaxTextureUnits; ++u) {
+        const auto& a = g_pending.target.tex[u];
+        const auto& b = tgt.tex[u];
+        if (a.enabled != b.enabled || a.image_word0 != b.image_word0 ||
+            a.image_word1 != b.image_word1 || a.sampler_word0 != b.sampler_word0 ||
+            a.sampler_word1 != b.sampler_word1)
+            return false;
+        for (uint32_t m = 0; m < pvr::rogue::usc::kTexMetaDwords; ++m)
+            if (a.meta[m] != b.meta[m]) return false;
+    }
+    return true;
+}
+
+// Narrow the render target to the 16-pixel aligned bounding box of the batch so
+// the 3D tile walk only covers the touched tiles (the rasterizer walks the whole
+// target grid on every job).  The colour PBE stride stays target.pitch; the depth
+// buffer keeps its full tile-row stride (depth_width) with the base shifted to
+// the aligned origin; vertex window coordinates are shifted to match.
+bool shrink_target(pvr::rogue::raster::Target& tgt, uint32_t& sx, uint32_t& sy) {
+    if (!tgt.clip_w || !tgt.clip_h || (tgt.width & 15u) != 0u) return false;
+    if (tgt.num_targets == 0u || tgt.num_targets > pvr::rogue::usc::kMaxColorTargets) return false;
+    const uint32_t bpp = pvr::rogue::rt_format(tgt.fmt).bpp;
+    if (!bpp) return false;
+    for (uint32_t t = 1u; t < tgt.num_targets; ++t) {
+        const auto& c = tgt.extra_targets[t - 1u];
+        if (pvr::rogue::rt_format(c.fmt).bpp != bpp) return false;
+    }
+    uint32_t x0 = tgt.clip_x & ~15u, y0 = tgt.clip_y & ~15u;
+    uint32_t x1 = (tgt.clip_x + tgt.clip_w + 15u) & ~15u;
+    uint32_t y1 = (tgt.clip_y + tgt.clip_h + 15u) & ~15u;
+    if (x1 > tgt.width) x1 = tgt.width;
+    if (y1 > tgt.height) y1 = tgt.height;
+    if (x0 >= x1 || y0 >= y1) return false;
+    const uint32_t nw = x1 - x0, nh = y1 - y0;
+    if (x0 == 0u && y0 == 0u && nw == tgt.width && nh == tgt.height) return false;
+    for (uint32_t t = 1u; t < tgt.num_targets; ++t) {
+        auto& c = tgt.extra_targets[t - 1u];
+        c.gpu_va += uint64_t{y0} * c.pitch + uint64_t{x0} * bpp;
+    }
+    tgt.gpu_va += uint64_t{y0} * tgt.pitch + uint64_t{x0} * bpp;
+    if (tgt.depth_fmt != pvr::rogue::raster::DepthFormat::kNone) {
+        const uint32_t dbpp = tgt.depth_fmt == pvr::rogue::raster::DepthFormat::kZ16Unorm ? 2u : 4u;
+        tgt.depth_va += uint64_t{y0} * tgt.depth_pitch + uint64_t{x0} * dbpp;
+        tgt.depth_height = nh;
+    }
+    tgt.width = nw, tgt.height = nh;
+    tgt.clip_x = 0u, tgt.clip_y = 0u, tgt.clip_w = 0u, tgt.clip_h = 0u;
+    sx = x0, sy = y0;
+    return true;
+}
+
+// Submit the accumulated batch as one TA + one 3D kick (split above kMaxVertices).
+Result flush_pending(fb::FbDev* self) {
+    if (!g_pending.active) return Result::kSubmitted;
+    const uint32_t count = g_pending.count;
+    pvr::rogue::raster::Target tgt = g_pending.target;
+    const gpu::sw::RasterVertex* verts = g_pending.verts.data();
+    static gpu::Vec<gpu::sw::RasterVertex> shifted;
+    uint32_t sx = 0, sy = 0;
+    bool ok = true;
+    if (count && shrink_target(tgt, sx, sy)) {
+        if (shifted.resize(count)) {
+            __builtin_memcpy(shifted.data(), verts, size_t{count} * sizeof(gpu::sw::RasterVertex));
+            for (uint32_t i = 0; i < count; ++i) {
+                shifted[i].x -= static_cast<float>(sx);
+                shifted[i].y -= static_cast<float>(sy);
+            }
+            verts = shifted.data();
+        } else {
+            tgt = g_pending.target;
+        }
+    }
+    ok = count == 0u ||
+         pvr::rogue::raster::submit(tgt, g_pending.frag_copy, verts, count, g_pending.extra.data());
+    g_pending.active = false;
+    g_pending.count = 0u;
+    g_pending.verts.clear();
+    g_pending.extra.clear();
+    if (!ok) {
+        if (self) self->pipe_reason = "raster submit failed";
+        return Result::kFailed;
+    }
+    return Result::kSubmitted;
+}
+
 // Linear surfaces of gpu-srv start at their level and layer (pitch 0: the twiddled driver layout)
 bool clear_surface_supported(const P::State& st, const P::Surface& s) {
     pvr::rogue::RtFmt fmt{};
     if (!s.valid() || s.samples != 1 || s.tiling || s.driver_zs || s.layers != 1 || !rt_fmt_of(s.fmt, fmt)) return false;
     if (s.width == 0 || s.height == 0 || s.width > 8192u || s.height > 8192u) return false;
-    if (s.width % 16u != 0u || s.height % 16u != 0u) return false;
+    // width fills whole tiles; the last tile row may be partial (the PBE clips
+    // to the screen extents, so rows beyond the logical height are not written).
+    if (s.width % 16u != 0u) return false;
     if (!pvr::rogue::target_layout_ok(fmt, s.width, s.pitch, 0u)) return false;
     if (st.scissor_en &&
         (st.scissor.x != 0u || st.scissor.y != 0u || st.scissor.w < s.width || st.scissor.h < s.height))
@@ -78,13 +217,25 @@ bool clear_surface_supported(const P::State& st, const P::Surface& s) {
     return true;
 }
 
+// Host VA of the boot scanout framebuffer, set in pipe_attach. Surfaces that
+// alias it (the real-time backbuffer) have mem.vram in
+// [g_scanout_host_va, g_scanout_host_va + pitch*height) and are resolved via
+// g_screen.gpu_va + offset instead of rt::host_to_gpu.
+static uintptr_t g_scanout_host_va = 0;
+static uint64_t g_scanout_gpu_va = 0;
+
 bool draw_target_va(const P::Surface& s, uint64_t& gva, pvr::rogue::RtFmt& fmt) {
     if (!s.valid() || s.samples != 1u || s.tiling || s.driver_zs || s.layers != 1u || !rt_fmt_of(s.fmt, fmt)) return false;
     if (s.width == 0u || s.height == 0u || s.width > 4096u || s.height > 4096u) return false;
     if (!pvr::rogue::target_layout_ok(fmt, s.width, s.pitch, 0u)) return false;
     const uint64_t bytes = uint64_t{s.pitch} * s.height;
     if (s.mem.vram == 0u || s.mem.size < bytes) return false;
-    return pvr::rogue::rt::host_to_gpu(s.mem.vram, bytes, gva) && pvr::rogue::target_layout_ok(fmt, s.width, s.pitch, gva);
+    if (s.mem.vram == g_scanout_host_va) {
+        gva = g_scanout_gpu_va;
+    } else if (!pvr::rogue::rt::host_to_gpu(s.mem.vram, bytes, gva)) {
+        return false;
+    }
+    return pvr::rogue::target_layout_ok(fmt, s.width, s.pitch, gva);
 }
 
 // No border colour table yet (CR_TPU_BORDER_COLOUR_TABLE_PDM): no border reads. GL_CLAMP with nearest filtering is
@@ -673,9 +824,14 @@ bool depth_surface_va(const P::Surface& z, uint64_t& gva, uint64_t& bytes,
         return false;
     }
     if (z.width == 0u || z.height == 0u || z.width > 4096u || z.height > 4096u) return false;
-    if ((z.width & 15u) != 0u || (z.height & 15u) != 0u) return false;
+    // The depth buffer is addressed in 16x16 tiles: the width must fill whole
+    // tiles and the allocation covers the complete last tile row (padded by
+    // gem_create via depth_row_align); the logical height may end mid-tile.
+    if ((z.width & 15u) != 0u) return false;
+    const uint32_t row_align = 16u;
+    const uint32_t padded_h = (z.height + row_align - 1u) & ~(row_align - 1u);
     if (z.pitch != z.width * bpp) return false;
-    bytes = uint64_t{z.pitch} * z.height;
+    bytes = uint64_t{z.pitch} * padded_h;
     if (z.mem.vram == 0u || z.mem.size < bytes) return false;
     if (!pvr::rogue::rt::host_to_gpu(z.mem.vram, bytes, gva)) return false;
     if ((gva & 15u) != 0u || (gva >> 40) != 0u) return false;
@@ -848,6 +1004,8 @@ const pvr::rogue::usc::FragProgram* clear_program(uint8_t mask, const pvr::rogue
 }
 
 Result hook_present(fb::FbDev* self, uintptr_t start, uint32_t pitch, const P::Rect& r) {
+    // End any pending draw batch: a present uses a different target/shader.
+    if (flush_pending(self) == Result::kFailed) return Result::kFailed;
     if (!g_screen.ready || !self || !pvr::rogue::raster::ready()) return Result::kDeclined;
     if (r.x != 0u || r.y != 0u || r.w != g_screen.width || r.h != g_screen.height ||
         pitch != g_screen.pitch) return Result::kDeclined;
@@ -1161,11 +1319,15 @@ const char* frag_blend(const P::State& st, uint32_t t, pvr::rogue::RtFmt fmt, pv
 }
 
 Result hook_raster(fb::FbDev* self, const P::State& st_in, const P::Draw& d) {
+    ++g_raster_draw_calls;  // Track calls for debugging
     auto decline = [&](const char* why) {
         self->pipe_reason = why;
         return Result::kDeclined;
     };
-    if (!pvr::rogue::raster::ready()) return decline("raster runtime not ready");
+    if (!pvr::rogue::raster::ready() &&
+        !(pvr::rogue::raster::lost() && pvr::rogue::raster::ring() &&
+          pvr::rogue::raster::init(*pvr::rogue::raster::ring())))
+        return decline("raster runtime not ready");
     if (!st_in.fs_ir || !st_in.vs || !st_in.fs) return decline("no shader stages");
     // Points, lines and polygon modes become triangles; smooth ones weight the alpha by their coverage
     const uint8_t kinds = gpu::sw::batch_kinds(st_in, d);
@@ -1384,16 +1546,73 @@ Result hook_raster(fb::FbDev* self, const P::State& st_in, const P::Draw& d) {
     if (frag->input_count != nin) return decline("fragment shader inputs");
     for (uint32_t i = 0; i < pvr::rogue::usc::kMaxTextureUnits; ++i)
         tgt.tex[i] = tstates[i];
-    // Batches above the geometry buffer run as consecutive passes of whole triangles
-    constexpr uint32_t kChunk = pvr::rogue::raster::kMaxVertices - pvr::rogue::raster::kMaxVertices % 3u;
-    const size_t stride = nin > 1u ? size_t(nin - 1u) * 4u : 0u;
-    for (uint32_t first = 0; first < nverts; first += kChunk) {
-        const uint32_t n = nverts - first < kChunk ? nverts - first : kChunk;
-        if (!pvr::rogue::raster::submit(tgt, *frag, batch.vertices.data() + first, n,
-                                        extra ? extra + size_t(first) * stride : nullptr)) {
-            self->pipe_reason = "raster submit failed";
-            return Result::kFailed;
+    // Merge this draw's clip region into the pending batch clip (bounding box).
+    const uint32_t own_clip_x = tgt.clip_x, own_clip_y = tgt.clip_y;
+    const uint32_t own_clip_w = tgt.clip_w, own_clip_h = tgt.clip_h;
+    if (g_pending.active) {
+        const uint32_t pcx1 = g_pending.target.clip_x + g_pending.target.clip_w;
+        const uint32_t pcy1 = g_pending.target.clip_y + g_pending.target.clip_h;
+        const uint32_t ncx1 = tgt.clip_x + tgt.clip_w;
+        const uint32_t ncy1 = tgt.clip_y + tgt.clip_h;
+        const uint32_t nx0 = g_pending.target.clip_x < tgt.clip_x ? g_pending.target.clip_x : tgt.clip_x;
+        const uint32_t ny0 = g_pending.target.clip_y < tgt.clip_y ? g_pending.target.clip_y : tgt.clip_y;
+        const uint32_t nx1 = pcx1 > ncx1 ? pcx1 : ncx1;
+        const uint32_t ny1 = pcy1 > ncy1 ? pcy1 : ncy1;
+        tgt.clip_x = nx0; tgt.clip_y = ny0;
+        tgt.clip_w = nx1 - nx0; tgt.clip_h = ny1 - ny0;
+    }
+
+    // A single draw larger than the geometry buffer cannot be batched: flush and
+    // submit it directly in chunks.
+    if (nverts > pvr::rogue::raster::kMaxVertices) {
+        if (flush_pending(self) == Result::kFailed) return Result::kFailed;
+        constexpr uint32_t kChunk = pvr::rogue::raster::kMaxVertices - pvr::rogue::raster::kMaxVertices % 3u;
+        const size_t stride = nin > 1u ? size_t(nin - 1u) * 4u : 0u;
+        for (uint32_t first = 0; first < nverts; first += kChunk) {
+            const uint32_t n = nverts - first < kChunk ? nverts - first : kChunk;
+            if (!pvr::rogue::raster::submit(tgt, *frag, batch.vertices.data() + first, n,
+                                            extra ? extra + size_t(first) * stride : nullptr)) {
+                self->pipe_reason = "raster submit failed";
+                return Result::kFailed;
+            }
         }
+        return Result::kSubmitted;
+    }
+
+    if (!pending_compatible(tgt, frag, nin, nverts)) {
+        // State changed: flush the pending batch, then begin a new one.
+        if (flush_pending(self) == Result::kFailed) return Result::kFailed;
+        g_pending.active = true;
+        g_pending.target = tgt;
+        g_pending.target.clip_x = own_clip_x;
+        g_pending.target.clip_y = own_clip_y;
+        g_pending.target.clip_w = own_clip_w;
+        g_pending.target.clip_h = own_clip_h;
+        g_pending.frag = frag;
+        if (!g_pending.frag_copy.copy_from(*frag)) {
+            g_pending.active = false;
+            return decline("fragment shader copy");
+        }
+        g_pending.nin = nin;
+        g_pending.count = 0u;
+        g_pending.verts.clear();
+        g_pending.extra.clear();
+    }
+    // Track the merged clip region in the pending target.
+    g_pending.target.clip_x = tgt.clip_x;
+    g_pending.target.clip_y = tgt.clip_y;
+    g_pending.target.clip_w = tgt.clip_w;
+    g_pending.target.clip_h = tgt.clip_h;
+    // Append this draw's vertices (and per-input varyings) to the pending batch.
+    if (!g_pending.verts.resize(g_pending.count + nverts)) return decline("out of memory");
+    __builtin_memcpy(g_pending.verts.data() + g_pending.count, batch.vertices.data(),
+                     nverts * sizeof(gpu::sw::RasterVertex));
+    g_pending.count += nverts;
+    if (nin > 1u) {
+        const size_t esz = size_t(nverts) * (nin - 1u) * 4u;
+        const size_t e0 = g_pending.extra.size();
+        if (!g_pending.extra.resize(e0 + esz)) return decline("out of memory");
+        __builtin_memcpy(g_pending.extra.data() + e0, extra, esz * sizeof(float));
     }
     return Result::kSubmitted;
 }
@@ -1409,10 +1628,14 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
     if (bits & ~(abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil))
         return decline("depth/stencil clear bits");
     const bool nomask = (c.mask & abi::kPipeClearNoMasks) != 0u;
+    // End any pending draw batch: a clear cannot share a TA/3D submit.
+    if (flush_pending(self) == Result::kFailed) return Result::kFailed;
     if (bits & abi::kPipeClearColor) {
         if (!pvr::rogue::rt::ready()) return decline("runtime not ready");
         if (st.ncolor != 1u) return decline("multiple render targets");
-        if (!clear_surface_supported(st, st.color[0])) return decline("clear target layout or format");
+        // clear_surface_supported (used below for the hardware raster clear)
+        // rejects non-16x16-aligned targets; those fall through to the CPU
+        // TQ_3D path below which handles any colour format.
     }
     // Validate a depth/stencil clear before any side effects.
     pvr::rogue::raster::DepthFormat zfmt = pvr::rogue::raster::DepthFormat::kNone;
@@ -1436,9 +1659,13 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
         if (smask != 0 && z.fmt != abi::PipeFmt::kZ24UnormS8Uint) return decline("stencil clear format");
         if (z.width == 0u || z.height == 0u || z.pitch < z.width * bpp || (z.pitch % bpp) != 0u)
             return decline("depth clear layout");
-        const uint64_t bytes = uint64_t{z.pitch} * z.height;
-        if (z.mem.vram == 0u || z.mem.size < bytes || !pvr::rogue::rt::host_to_gpu(z.mem.vram, bytes, zgva))
+        const uint64_t bytes = uint64_t{z.pitch} * ((z.height + 15u) & ~15u);
+        if (z.mem.vram == 0u || z.mem.size < bytes) return decline("depth clear mapping");
+        if (z.mem.vram == g_scanout_host_va) {
+            zgva = g_scanout_gpu_va;
+        } else if (!pvr::rogue::rt::host_to_gpu(z.mem.vram, bytes, zgva)) {
             return decline("depth clear mapping");
+        }
         uint32_t x0 = 0, y0 = 0, x1 = z.width, y1 = z.height;
         if (st.scissor_en) {
             const uint32_t sx0 = st.scissor.x, sy0 = st.scissor.y;
@@ -1462,21 +1689,28 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
     // Prefer one full-screen hardware raster draw for the colour and depth
     // clear (the TQ_3D colour clear stays as a fallback).
     const P::Surface& cs = st.color[0];
-    bool gpu_clear = kEnableGpuClear && pvr::rogue::raster::ready() && st.ncolor == 1u &&
+    const bool raster_ready = pvr::rogue::raster::ready() ||
+        (pvr::rogue::raster::lost() && pvr::rogue::raster::ring() &&
+         pvr::rogue::raster::init(*pvr::rogue::raster::ring()));
+    bool gpu_clear = kEnableGpuClear && raster_ready && st.ncolor == 1u &&
                      smask == 0u && clear_surface_supported(st, cs) &&
                      cs.width <= 4096u && cs.height <= 4096u;
     if (want_depth && smask == 0u) {
         const P::Surface& z = *zs;
         const uint32_t dbpp = zfmt == pvr::rogue::raster::DepthFormat::kZ16Unorm ? 2u : 4u;
         if (z.width != cs.width || z.height != cs.height ||
-            (z.width & 15u) != 0u || (z.height & 15u) != 0u ||
+            (z.width & 15u) != 0u ||
             z.pitch != z.width * dbpp || (zgva & 15u) != 0u || (zgva >> 40) != 0u)
             gpu_clear = false;
     }
     if (gpu_clear) {
         uint64_t cgva = 0;
         const uint64_t cbytes = uint64_t{cs.pitch} * cs.height;
-        if (!pvr::rogue::rt::host_to_gpu(cs.mem.vram, cbytes, cgva)) return decline("clear target mapping");
+        if (cs.mem.vram == g_scanout_host_va) {
+            cgva = g_scanout_gpu_va;
+        } else if (!pvr::rogue::rt::host_to_gpu(cs.mem.vram, cbytes, cgva)) {
+            return decline("clear target mapping");
+        }
         pvr::rogue::RtFmt cfmt{};
         if (!rt_fmt_of(cs.fmt, cfmt) || !pvr::rogue::target_layout_ok(cfmt, cs.width, cs.pitch, cgva))
             return decline("clear target layout or format");
@@ -1545,14 +1779,16 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
 
     if (want_color) {
         uint8_t px[16]{};
-        if (cs.fmt != abi::PipeFmt::kB8G8R8A8Unorm && cs.fmt != abi::PipeFmt::kR8G8B8A8Unorm)
-            return decline("clear target layout or format");
         if (!gpu::sw::sw_pack_clear(cs.fmt, c, px)) return decline("clear format pack");
         uint32_t word = 0;
         __builtin_memcpy(&word, px, sizeof(word));
         const uint64_t bytes = uint64_t{cs.pitch} * cs.height;
         uint64_t gva = 0;
-        if (!pvr::rogue::rt::host_to_gpu(cs.mem.vram, bytes, gva)) return decline("clear target mapping");
+        if (cs.mem.vram == g_scanout_host_va) {
+            gva = g_scanout_gpu_va;
+        } else if (!pvr::rogue::rt::host_to_gpu(cs.mem.vram, bytes, gva)) {
+            return decline("clear target mapping");
+        }
         if (!pvr::rogue::rt::submit_clear_rgba8(gva, cs.width, cs.height, cs.pitch, word)) {
             self->pipe_reason = "TQ_3D clear failed";
             return Result::kFailed;
@@ -1629,11 +1865,12 @@ bool blit_source(const P::Surface& src, abi::PipeFilter filter, P::TexBinding& t
     return true;
 }
 
-bool hook_blit(fb::FbDev*, const P::Surface& dst, const P::Rect& dr,
+bool hook_blit(fb::FbDev* self, const P::Surface& dst, const P::Rect& dr,
                const P::Surface& src, const P::Rect& sr, abi::PipeFilter filter,
                bool mirror_x, bool mirror_y) {
     if (!pvr::rogue::raster::ready()) return false;
     if (dr.w == 0u || dr.h == 0u || sr.w == 0u || sr.h == 0u) return true;
+    if (flush_pending(self) == Result::kFailed) return false;
     // Decline potentially overlapping in-place blits (fall back to CPU).
     if (dst.mem.vram == src.mem.vram) return false;
     uint64_t dst_gva = 0u;
@@ -1691,12 +1928,16 @@ bool hook_blit(fb::FbDev*, const P::Surface& dst, const P::Rect& dr,
     return pvr::rogue::raster::submit(tgt, blit_frag, qv, 6u);
 }
 
-bool hook_flush(fb::FbDev*, bool) {
-    pvr::rogue::rt::wait_idle();
+bool hook_flush(fb::FbDev* self, bool slice_end) {
+    // A successful slice boundary may retain the pending batch for the next
+    // command stream submission (draws are combined until state or target
+    // changes, a clear/present/read happens).
+    if (!slice_end && flush_pending(self) == Result::kFailed) return false;
     return true;
 }
 
-bool hook_resolve(fb::FbDev*, uintptr_t start, uint64_t bytes) {
+bool hook_resolve(fb::FbDev* self, uintptr_t start, uint64_t bytes) {
+    if (flush_pending(self) == Result::kFailed) return false;
     pvr::rogue::rt::wait_idle();
     uint64_t gva = 0;
     if (bytes && pvr::rogue::rt::host_to_gpu(start, bytes, gva))
@@ -1704,14 +1945,23 @@ bool hook_resolve(fb::FbDev*, uintptr_t start, uint64_t bytes) {
     return true;
 }
 
-void hook_discard(fb::FbDev*, uintptr_t start, uint64_t bytes) {
+void hook_discard(fb::FbDev* self, uintptr_t start, uint64_t bytes) {
+    if (flush_pending(self) == Result::kFailed) return;
+    pvr::rogue::rt::wait_idle();
     uint64_t gva = 0;
     if (bytes && pvr::rogue::rt::host_to_gpu(start, bytes, gva))
         (void)pvr::rogue::rt::flush_gpu_range(gva, bytes);
 }
 
-void hook_wait_idle(fb::FbDev*) { pvr::rogue::rt::wait_idle(); }
-void hook_stop(fb::FbDev*) { pvr::rogue::rt::wait_idle(); }
+void hook_wait_idle(fb::FbDev* self) {
+    if (flush_pending(self) == Result::kFailed) return;
+    pvr::rogue::rt::wait_idle();
+}
+
+void hook_stop(fb::FbDev* self) {
+    if (flush_pending(self) == Result::kFailed) return;
+    pvr::rogue::rt::wait_idle();
+}
 
 void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
     const pvr::rogue::RogueDevice* const dev = pvr::rogue::rogue_device();
@@ -1871,6 +2121,7 @@ bool hook_dispatch_supported(fb::FbDev* self, const P::State& st, const P::Dispa
 }
 
 bool hook_dispatch(fb::FbDev* self, P::State& st, const P::Dispatch& d) {
+    if (flush_pending(self) == Result::kFailed) return false;
     pvr::rogue::cdm::Binding bind{};
     uint64_t ind_va = 0u;
     const char* why = nullptr;
@@ -1949,6 +2200,7 @@ void pipe_attach(fb::FbDev& display) {
     display.hw_wait_idle       = hook_wait_idle;
     display.hw_stop            = hook_stop;
     g_screen = {};
+    g_scanout_host_va = reinterpret_cast<uintptr_t>(display.pixels);
     if (display.fb_dma && display.pixels && display.bpp == 32u &&
         display.width && display.height && display.width <= 4096u && display.height <= 4096u &&
         display.pitch >= display.width * 4u && (display.pitch & 7u) == 0u) {
@@ -1960,6 +2212,7 @@ void pipe_attach(fb::FbDev& display) {
             (void)rt::mmu_sync_cache();
             g_screen.ready = true;
             g_screen.gpu_va = gva;
+            g_scanout_gpu_va = gva;
             g_screen.width = display.width;
             g_screen.height = display.height;
             g_screen.pitch = display.pitch;
@@ -1976,6 +2229,8 @@ void pipe_attach(fb::FbDev& display) {
     display.pipe_tex_views     = true;
     display.hw_info            = "pvr-rogue-raster";
     display.pipe_native_only   = true;
+    display.target_row_align   = 16u;
+    display.depth_row_align    = 16u;
 }
 
 } // namespace pvr::rogue

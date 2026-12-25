@@ -185,6 +185,7 @@ inline uint32_t background_state(const Target& tgt, uint32_t (&w)[8u * usc::kMax
 bool init(abi::IoRing& ring);
 bool ready();
 bool lost();
+abi::IoRing* ring();
 uint32_t max_pitch_pixels();
 
 // Submit one triangle-list batch (already window-space; 3 vertices per

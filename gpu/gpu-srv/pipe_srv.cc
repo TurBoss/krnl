@@ -533,9 +533,10 @@ bool surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uin
             uint64_t bytes = uint64_t{s.pitch} * s.height;
             if (s.fmt == PipeFmt::kNone || !s.pitch || bytes > v.size) return false;
             if (s.driver_zs) bytes = v.size;
-            else if (!depth && dev->target_row_align > 1 && !(v.flags & abi::kGemFlagMipmap)) {
+            else if (!(v.flags & abi::kGemFlagMipmap) &&
+                     (depth ? dev->depth_row_align : dev->target_row_align) > 1) {
                 // Keep the complete last tile row when gem_create reserved it.
-                const uint64_t mask = dev->target_row_align - 1u;
+                const uint64_t mask = (depth ? dev->depth_row_align : dev->target_row_align) - 1u;
                 if (v.size == s.pitch * ((s.height + mask) & ~mask)) bytes = v.size;
             }
             if (!bo_mem(dev, v, 0, bytes, s.mem)) return false;

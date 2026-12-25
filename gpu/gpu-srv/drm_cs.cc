@@ -4,6 +4,7 @@
 
 #include "pnv_profile.h"
 #include "srv_internal.h"
+#include "common/klog.h"
 namespace fb::i915 {
 void pineview_sync_copy(FbDev*);
 bool pineview_padded_flip(FbDev*, uint64_t, bool);
@@ -343,6 +344,8 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
                 ? (cs_shm_base_off + static_cast<uint64_t>(payload - cs)) : 0u;
             if (const int32_t r = gpusrv::pipe_exec(dev, *cctx.pipe, cctx.file, cmd, words, &slice, payload,
                                                     (shared && payload) ? cs_shm_id : 0u, payload_shm_off)) {
+                if (g_ring) usr::KlogLine(*g_ring).s("[gpu-srv] pipe_exec failed op=").x(static_cast<uint32_t>(op))
+                    .s(" r=").x(static_cast<uint32_t>(r)).s(" words=").u(words);
                 off += size_t{words} * 4u;
                 return r;
             }
