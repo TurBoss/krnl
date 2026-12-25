@@ -345,6 +345,57 @@ private:
         return nullptr;
     }
 
+    // GL 2.1 points without sprites (section 3.4.1) in place: the size rounded, the centre on GL's pixel grid in
+    // window coordinates; outside the view volume in x or y the clipper gets the position as it is
+    void point_grid() {
+        int32_t pos = -1, ps = -1;
+        for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+            if (m_.outputs[o].sem == Sem::kPosition) pos = static_cast<int32_t>(o);
+            if (m_.outputs[o].sem == Sem::kPointSize) ps = static_cast<int32_t>(o);
+        }
+        if (pos < 0) return;
+        const uint32_t p = out_base_ + static_cast<uint32_t>(pos), t = scratch(), k = scratch(), rows = scratch(kPointRows);
+        for (uint32_t r = 0; r < kPointRows; ++r) { // the raw words; any index of the stride 0 buffer
+            isa::Fetch f;
+            f.resource = o_.point_resource, f.dst = static_cast<uint8_t>(rows + r), f.format = 34; // FMT_32_32_32_32
+            f.num_format = 1, f.offset = 16 * r, f.src = 0, f.src_sel[0] = 0, f.fetch_type = 2;
+            p_.fetch(f, true);
+        }
+        auto cv = [rows](uint32_t r, uint32_t c) { return isa::gpr(rows + r, c); };
+        Src size = cv(kPointInv, 3);
+        if (o_.point_grid == 2 && ps >= 0) { // clamped to [1, max_point_size] (pipe caps) before the rounding
+            const R s{out_base_ + static_cast<uint32_t>(ps), 0};
+            o2(isa::kMax, s, isa::gpr(s.gpr, 0), isa::one());
+            o2(isa::kMin, s, isa::gpr(s.gpr, 0), isa::litf(4095.0f));
+            o1(isa::kRndne, s, isa::gpr(s.gpr, 0));
+            size = isa::gpr(s.gpr, 0);
+        }
+        // odd sizes floor(u) + 1/2, even ones floor(u + 1/2): k.x the 1/2 after, k.y before the floor
+        o2(isa::kMulIeee, R{k, 0}, size, isa::half());
+        o1(isa::kFract, R{k, 0}, isa::gpr(k, 0));
+        o2(isa::kAdd, R{k, 1}, isa::half(), isa::neg(isa::gpr(k, 0)));
+        o1(isa::kRecipIeee, R{k, 2}, isa::gpr(p, 3));
+        o2(isa::kAdd, R{k, 3}, isa::gpr(p, 3), isa::neg(isa::absval(isa::gpr(p, 0))));
+        o2(isa::kAdd, R{t, 2}, isa::gpr(p, 3), isa::neg(isa::absval(isa::gpr(p, 1))));
+        o2(isa::kMin, R{k, 3}, isa::gpr(k, 3), isa::gpr(t, 2));
+        o3(isa::kCndGe, R{k, 3}, isa::gpr(k, 3), isa::gpr(p, 3), isa::zero()); // above 0: inside, W > 0
+        for (uint32_t c = 0; c < 2; ++c) { // window = c * (1 / w) * scale + offset as the software pipe
+            const R u{t, c};
+            o2(isa::kMulIeee, u, isa::gpr(p, c), isa::gpr(k, 2));
+            o2(isa::kMulIeee, u, isa::gpr(t, c), cv(kPointView, c));
+            o2(isa::kAdd, u, isa::gpr(t, c), cv(kPointView, 2 + c));
+            if (c) o2(isa::kMulIeee, u, isa::gpr(t, c), cv(kPointInv, 2));
+            o2(isa::kAdd, u, isa::gpr(t, c), isa::gpr(k, 1));
+            o1(isa::kFloor, u, isa::gpr(t, c));
+            o2(isa::kAdd, u, isa::gpr(t, c), isa::gpr(k, 0));
+            if (c) o2(isa::kMulIeee, u, isa::gpr(t, c), cv(kPointInv, 2));
+            o2(isa::kAdd, u, isa::gpr(t, c), isa::neg(cv(kPointView, 2 + c)));
+            o2(isa::kMulIeee, u, isa::gpr(t, c), cv(kPointInv, c));
+            o2(isa::kMulIeee, u, isa::gpr(t, c), isa::gpr(p, 3));
+            o3(isa::kCndGt, R{p, c}, isa::gpr(k, 3), isa::gpr(t, c), isa::gpr(p, c));
+        }
+    }
+
     uint32_t scratch(uint32_t n = 1) {
         const uint32_t r = scratch_top_;
         scratch_top_ += n;
@@ -1335,6 +1386,7 @@ private:
                 for (uint32_t c = 0; c < so.count; ++c) p_.mov(scratch_base_, c, isa::gpr(gpr, so.first + c));
                 p_.mem_stream(so.buffer, so.dword, so.count, scratch_base_, (1u << so.count) - 1u);
             }
+            if (o_.point_grid) point_grid(); // after the stream outputs, which take the shader's values
             int32_t pos = -1;
             for (uint32_t o = 0; o < m_.outputs.size(); ++o)
                 if (m_.outputs[o].sem == Sem::kPosition) pos = static_cast<int32_t>(o);

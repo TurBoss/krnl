@@ -59,6 +59,9 @@ struct CompileOptions {
     uint8_t ring_resource = 0;      // GS: RESOURCE_ID of the ESGS ring
     bool copy_shader = false;       // VS: R0.x is a GSVS ring dword offset with the stream in bits 31:30
     bool prim_id = false;           // VS of GS_SCENARIO_A: R0.z, the primitive id, as parameter 0x63
+    // VS or copy shader drawing points without sprite rules: 1 size of the PointRow buffer, 2 of the shader;
+    // point_resource the RESOURCE_ID of that buffer (stride 0)
+    uint8_t point_grid = 0, point_resource = 0;
 };
 
 // SPI_PS_INPUT_CNTL_n and the GPR n of a fragment shader input slot
@@ -119,6 +122,9 @@ struct ShaderInfo {
 // Driver constants of a buffer texture unit: the VTX fetch has no DST_SEL in its resource, so the components are
 // picked by masks (result c = OR over k of fetched k & kMaskK.c, | kOr.c) for format defaults and the view swizzle
 enum BufferRow : uint32_t { kBufMaskX, kBufMaskY, kBufMaskZ, kBufMaskW, kBufOr, kBufSize, kBufferRows };
+// The vec4s of the buffer for points without sprites: PA_CL_VPORT X/Y scale and offset, their reciprocal scales,
+// GL's row direction (-1 against the target rows) and the rounded point size
+enum PointRow : uint32_t { kPointView, kPointInv, kPointRows };
 
 // SEMANTIC of a VS output / FS input; 0 for those not passed as parameters
 uint8_t spi_semantic(gpu::shader::Sem sem, uint8_t index);

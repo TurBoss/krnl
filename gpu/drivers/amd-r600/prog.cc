@@ -26,6 +26,7 @@ constexpr uint32_t kTdVsSamplerBorderRed = 0xa600;
 // GS resources: its textures, the ESGS ring, the buffers of relatively read constants; the copy shader's GSVS ring
 // after those of the VS, whose resources the ES takes
 constexpr uint32_t kGsRing = kProgUnits, kGsCbufBase = kProgUnits + 1, kVsGsvsRing = kVsCbufBase + isa::kKcacheBanks;
+constexpr uint32_t kVsPointRows = kVsGsvsRing + 1; // PointRow of points without sprites
 constexpr uint32_t kPm4DrawIndex = 0x2b, kFmt32_32_32 = 47;
 constexpr uint32_t kRegPaSuPolyOffsetFrontScale = 0x28e00;
 constexpr uint32_t kFsTwoSide = 1, kFsAlphaOne = 2;
@@ -41,6 +42,7 @@ struct Program {
     bool es = false;
     bool prim_id = false;         // VS key: the primitive id for the fragment shader (scenario A)
     uint32_t key = 0;             // FS key
+    uint8_t grid = 0;             // VS and copy shader key: CompileOptions::point_grid
 };
 
 // A geometry shader keeps its program as variant 0, the copy shaders per stream output in copies
@@ -234,16 +236,17 @@ bool copy_layout(gpu::Vec<VsAttr>& a, uint32_t n) {
     return true;
 }
 
-Program* copy_program(R600Dev* d, Shader* gs, const gpu::Vec<StreamOut>& so, const char*& why) {
+Program* copy_program(R600Dev* d, Shader* gs, const gpu::Vec<StreamOut>& so, uint8_t grid, const char*& why) {
     for (Program* p : gs->copies)
-        if (same_so(p->so, so)) return p;
+        if (p->grid == grid && same_so(p->so, so)) return p;
     gpu::Vec<VsAttr> layout; // one per GS output, beyond the vertex attributes
     if (!copy_layout(layout, static_cast<uint32_t>(gs->copy.inputs.size()))) return why = "out of memory", nullptr;
     CompileOptions o;
     o.attrs = layout.data(), o.nattrs = static_cast<uint32_t>(layout.size()), o.copy_shader = true;
-    o.so = so.data(), o.nso = static_cast<uint32_t>(so.size());
+    o.so = so.data(), o.nso = static_cast<uint32_t>(so.size()), o.point_grid = grid, o.point_resource = kVsPointRows;
     Program* p = build(d, gs->copy, o, why);
     if (!p) return nullptr;
+    p->grid = grid;
     if (!p->so.copy_from(so) || !gs->copies.push(p)) return why = "out of memory", free_program(d, p), nullptr;
     return p;
 }
@@ -304,7 +307,7 @@ P::Shader* prog_shader_create(FbDev* self, const S::Module& m) {
     const bool keep = m.stage != S::Stage::kVertex;
     if (p && gs && (why = gs_supported(d, p->info))) free_program(d, p), p = nullptr;
     if (p && gs && (!gs_ring_inputs(m, sh->ring) || !copy_module(m, sh->copy))) why = "out of memory", free_program(d, p), p = nullptr;
-    if (!p || (keep && !sh->variants.push(p)) || (gs && !copy_program(d, sh, {}, why))) {
+    if (!p || (keep && !sh->variants.push(p)) || (gs && !copy_program(d, sh, {}, 0, why))) {
         if (p && !(keep && sh->variants.size())) free_program(d, p);
         prog_shader_destroy(self, reinterpret_cast<P::Shader*>(sh));
         return pipe_decline(*self, why ? why : "out of memory"), nullptr;
@@ -366,16 +369,18 @@ Program* es_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* la
 }
 
 Program* vs_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* layout, const gpu::Vec<StreamOut>& so,
-                    bool prim_id, const char*& why) {
+                    bool prim_id, uint8_t grid, const char*& why) {
     for (Program* p : sh->variants)
-        if (!p->es && p->prim_id == prim_id && same_layout(p->attrs, layout) && same_so(p->so, so)) return p;
+        if (!p->es && p->prim_id == prim_id && p->grid == grid && same_layout(p->attrs, layout) && same_so(p->so, so)) return p;
     CompileOptions o;
     o.prim_id = prim_id;
     o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
     o.cbuf_resource_base = kVsCbufBase, o.so = so.data(), o.nso = static_cast<uint32_t>(so.size());
+    o.point_grid = grid, o.point_resource = kVsPointRows;
     Program* p = build(d, m, o, why);
     if (!p) return nullptr;
     __builtin_memcpy(p->attrs, layout, sizeof(p->attrs));
+    p->grid = grid;
     if (!p->so.copy_from(so)) return why = "out of memory", free_program(d, p), nullptr;
     p->prim_id = prim_id;
     if (!sh->variants.push(p)) return why = "out of memory", free_program(d, p), nullptr;
@@ -508,6 +513,18 @@ abi::PipePrim raster_prim(const P::State& st, abi::PipePrim p) {
     const S::GsPrim o = st.gs_ir->gs_out;
     return o == S::GsPrim::kPoints ? abi::PipePrim::kPoints : o == S::GsPrim::kLines ? abi::PipePrim::kLineStrip
                                                                                     : abi::PipePrim::kTriangleStrip;
+}
+
+// Points without sprite rules (GL 2.1 3.4.1) by the shader before the PA, which draws squares of any size and centre;
+// multisampled ones are round in GL 2.1 3.3.3, which the PA cannot draw (docs/R600.md); m: the VS or GS
+uint8_t point_grid(const P::State& st, const P::Draw& draw, const S::Module& m) {
+    const uint32_t fl = st.rs.flags;
+    if (raster_prim(st, draw.prim) != abi::PipePrim::kPoints || (fl & abi::kPipeRsPointSprite)) return 0;
+    if ((fl & abi::kPipeRsMultisample) && P::target_samples(st) > 1) return 0;
+    if (fl & abi::kPipeRsProgPointSize)
+        for (const S::Io& io : m.outputs)
+            if (io.sem == S::Sem::kPointSize) return 2;
+    return 1;
 }
 
 } // namespace
@@ -905,7 +922,10 @@ uint32_t pack_12_4(float v) {
     return f <= 0 ? 0u : f >= 65535.0f ? 0xffffu : static_cast<uint32_t>(f + 0.5f);
 }
 
-void emit_raster(Commands& c, const P::State& st, const P::Draw& draw, const Frame& f, const Program& vs) {
+// The size of points without sprite rules: an integer of at least 1 (GL 2.1 3.4.1)
+float grid_size(float s) { return gpu::fmath::round_even(s < 1.0f ? 1.0f : s > 4095.0f ? 4095.0f : s); }
+
+void emit_raster(Commands& c, const P::State& st, const P::Draw& draw, const Frame& f, const Program& vs, uint8_t grid) {
     const P::Raster& rs = st.rs;
     const abi::PipePrim prim = raster_prim(st, draw.prim);
     const bool tri = filled(prim);
@@ -937,7 +957,7 @@ void emit_raster(Commands& c, const P::State& st, const P::Draw& draw, const Fra
     const uint32_t po[4] = {f2u(rs.offset_factor * 16.0f), f2u(units), f2u(rs.offset_factor * 16.0f), f2u(units)};
     c.set(kRegPaSuPolyOffsetFrontScale, po, 4);
     // Points: radius in 12.4 (R6xx_3D_Registers PA_SU_POINT_SIZE, MINMAX); lines: half width in 1/16 pixel
-    const uint32_t ps = pack_12_4(rs.point_size * 0.5f);
+    const uint32_t ps = pack_12_4((grid ? grid_size(rs.point_size) : rs.point_size) * 0.5f);
     c.set(kPaSuPointSize, ps | ps << 16);
     c.set(kPaSuPointMinmax, (rs.flags & abi::kPipeRsProgPointSize) ? 0xffffu << 16 : ps | ps << 16);
     c.set(kPaSuLineCntl, pack_12_4(rs.line_width * 0.5f));
@@ -1320,13 +1340,15 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     const uint32_t key = ((st.rs.flags & abi::kPipeRsTwoSide) ? kFsTwoSide : 0u) | (ns > 1 && st.ms.alpha_to_one ? kFsAlphaOne : 0u);
     // vs on the VS sets (the VS, or as ES before the GS gp), out the VS of the PA (the VS, or the GS's copy shader)
     Shader* gsh = reinterpret_cast<Shader*>(st.gs);
+    if (gsh && !st.gs_ir) return pipe_decline(*self, "draw: geometry shader without its module");
+    const uint8_t grid = point_grid(st, draw, gsh ? *st.gs_ir : *st.vs_ir);
     Program *vs = nullptr, *gp = nullptr, *out = nullptr;
     if (gsh) {
         vs = es_program(d, vsh, *st.vs_ir, layout, gsh->ring, why);
         gp = gsh->variants[0];
-        out = vs ? copy_program(d, gsh, decls, why) : nullptr;
+        out = vs ? copy_program(d, gsh, decls, grid, why) : nullptr;
     } else {
-        vs = out = vs_program(d, vsh, *st.vs_ir, layout, decls, reads_prim_id(*st.fs_ir), why);
+        vs = out = vs_program(d, vsh, *st.vs_ir, layout, decls, reads_prim_id(*st.fs_ir), grid, why);
     }
     Program* fs = out ? fs_program(d, fsh, *st.fs_ir, key, why) : nullptr;
     if (!out || !fs) return pipe_decline(*self, why ? why : "draw: shader");
@@ -1372,6 +1394,19 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         if (!b.mem.size || b.mem.vram + b.mem.size > d->base.vram_bytes || skip >= b.mem.size || b.stride > 0x7ff)
             return pipe_decline(*self, "draw: vertex buffer", a.resource);
         v = {mc(d, b.mem.vram + skip), b.mem.size - skip, b.stride, true};
+    }
+    uint64_t points_at = 0;
+    if (grid) { // the viewport as emit_viewport has it (PointRow)
+        volatile uint8_t* cpu;
+        points_at = vertices(d, kPointRows * 16, cpu);
+        if (!points_at) return pipe_decline(*self, "draw: vertex room");
+        const P::Viewport& v = st.vp;
+        const float sx = v.w * 0.5f, sy = v.h * 0.5f;
+        const float row[kPointRows * 4] = {sx, sy, v.x + sx, v.y + sy, sx ? 1.0f / sx : 0.0f, sy ? 1.0f / sy : 0.0f,
+                                           (st.rs.flags & abi::kPipeRsWindowLowerLeft) ? -1.0f : 1.0f,
+                                           grid_size(st.rs.point_size)};
+        auto* w = reinterpret_cast<volatile uint32_t*>(cpu);
+        for (uint32_t i = 0; i < kPointRows * 4; ++i) w[i] = abi::cpu_to_le32(f2u(row[i]));
     }
     uint64_t defaults_at = 0;
     if (defaults) {
@@ -1471,7 +1506,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     emit_blend(c, st, f, multiwrite, d->family != Family::kR600);
     emit_ds(c, st, f, filled(raster_prim(st, draw.prim)), is_r700(d->family));
     emit_viewport(c, st);
-    emit_raster(c, st, draw, f, *out);
+    emit_raster(c, st, draw, f, *out, grid);
     emit_msaa(c, f.samples, st.rs.flags & abi::kPipeRsMultisample, st.ms.mask, st.ms.alpha_to_coverage);
     emit_programs(c, d, *out, *fs, written);
     if (gp) emit_geometry(c, d, *vs, *gp, st.gs_ir->gs_out, es_dwords, gs_dwords);
@@ -1510,6 +1545,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i)
         if (vb[i].on) emit_vtx_resource(c, i, vb[i].at, vb[i].bytes, vb[i].stride);
     if (defaults) emit_vtx_resource(c, kResDefaults, defaults_at, P::kMaxAttribs * 16, 0);
+    if (grid) emit_vtx_resource(c, kVsPointRows, points_at, kPointRows * 16, 0);
 
     // VGT: R0.x is the index plus VGT_INDX_OFFSET (base vertex, or the first vertex of an array draw)
     c.set(kVgtPrimitiveType, vgt_prim(prim));

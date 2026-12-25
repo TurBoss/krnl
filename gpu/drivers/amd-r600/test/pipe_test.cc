@@ -1970,6 +1970,58 @@ void case_geometry() {
 }
 
 // Culling, front faces, two-sided colours, flat and linear interpolation, provoking vertex, gl_FragCoord with both
+// Points without sprite rules (GL 2.1 3.4.1): sizes rounded to integers, centres on GL's pixel grid in both row
+// directions, from fixed and shader sizes and from a geometry shader; centres on pixel edges and centres included
+void case_point_grid() {
+    const std::string base = g_where;
+    std::vector<float> pos, sz;
+    std::vector<uint32_t> col;
+    for (uint32_t k = 0; k < 40; ++k) {
+        float x, y;
+        const bool exact = k < 24; // quarter pixels: edges, centres and between, at W 2
+        ndc(exact ? float(rnd() % 240 + 8) * 0.25f : frand(2, 62), exact ? float(rnd() % 160 + 8) * 0.25f : frand(2, 46), 64, 48, x, y);
+        const float w = exact ? 2.0f : frand(0.6f, 1.8f);
+        pos.insert(pos.end(), {x * w, y * w, frand(-0.9f, 0.9f) * w, w});
+        col.push_back(rnd() | 0xff000000u);
+        static constexpr float kSizes[] = {0.6f, 1.0f, 1.4f, 2.0f, 2.5f, 3.0f, 3.5f, 4.49f, 5.0f, 6.0f, 7.2f};
+        sz.push_back(kSizes[k % (sizeof(kSizes) / sizeof(kSizes[0]))]);
+    }
+    const char* vs = "#version 130\nin vec4 pos; in vec4 col; in vec4 sz; out vec4 v;\n"
+                     "void main() { v = col; gl_PointSize = sz.x; gl_Position = pos; }\n";
+    const char* vs_gs = "#version 130\nin vec4 pos; in vec4 col; in vec4 sz; out vec4 vc; out float s;\n"
+                        "void main() { vc = col; s = sz.x; gl_Position = pos; }\n";
+    const char* gs = "#version 150\nlayout(points) in; layout(points, max_vertices = 2) out;\n"
+                     "in vec4 vc[]; in float s[]; out vec4 v;\n"
+                     "void main() { for (int i = 0; i < 2; ++i) { v = vc[0].zxyw;\n"
+                     "  gl_PointSize = s[0] + float(i) * 1.5; gl_Position = gl_in[0].gl_Position + vec4(float(i) * 0.15, 0.0, 0.0, 0.0);\n"
+                     "  EmitVertex(); EndPrimitive(); } }\n";
+    struct V {
+        const char* name;
+        float size; // 0: the shader's
+        bool lower, gs;
+    } const vs_[] = {{"size 1", 1, false, false},     {"size 2", 2, false, false},     {"size 3", 3, true, false},
+                     {"size 4", 4, true, false},      {"size 5.4", 5.4f, false, false}, {"size 5.4 lower left", 5.4f, true, false},
+                     {"size 0.3", 0.3f, true, false}, {"shader sizes", 0, false, false}, {"shader sizes lower left", 0, true, false},
+                     {"geometry shader", 0, false, true}, {"geometry shader lower left", 0, true, true}};
+    for (const V& t : vs_) {
+        g_where = base + ", point grid " + t.name;
+        Prog pr;
+        if (!program(pr, t.gs ? vs_gs : vs, kFsColor, t.gs ? gs : nullptr)) return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4), sc.vbuf(2, buf(sz), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.attrib("sz", 2, PipeFmt::kR32Float);
+        sc.st.rs.flags = (t.lower ? abi::kPipeRsWindowLowerLeft : 0u) | (t.size ? 0u : abi::kPipeRsProgPointSize);
+        sc.st.rs.point_size = t.size ? t.size : 1.0f;
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.draw(PipePrim::kPoints, 40);
+        compare(sc, "point grid", 0);
+    }
+    g_where = base;
+}
+
 // Stencil writes of the outlines and vertices of unfilled polygons with the state of their face (GL 2.1 4.1.5),
 // then where each value landed
 void case_unfilled_stencil() {
@@ -2905,6 +2957,7 @@ int main(int argc, char** argv) {
             run(case_attrib_value);
             run(case_indices);
             run(case_primitives);
+            run(case_point_grid);
             run(case_line_params);
             run(case_instancing);
             run(case_uniforms);
