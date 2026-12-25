@@ -19,14 +19,16 @@
 
 namespace {
 
+// Until EOF: under memory pressure a read may be short
 bool read_proc(const char* path, char* buf, size_t cap) {
     const int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
-    const ssize_t n = read(fd, buf, cap - 1u);
+    size_t got = 0;
+    ssize_t n = 0;
+    while (got + 1u < cap && (n = read(fd, buf + got, cap - 1u - got)) > 0) got += static_cast<size_t>(n);
     close(fd);
-    if (n < 0) return false;
-    buf[n] = '\0';
-    return true;
+    buf[got] = '\0';
+    return n >= 0;
 }
 
 uint64_t parse_kv(const char* text, const char* key) {

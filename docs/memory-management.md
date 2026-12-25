@@ -169,8 +169,30 @@ when swapping has nothing to free (pages shared after a fork are not swapped
 out), the faulting program ends ("no free page"). A fault whose page,
 or page table, cannot be allocated waits as well; once swap is full, or the
 area is gone, nothing waits and the program ends. A swap-in without a free page
-waits for the swap-out that runs. `tests/oomtest.cc` checks this, with and
-without swap. It is a margin, not accounting.
+waits for the swap-out that runs. If none runs, the slot and its data stay:
+the task waits for a swap-out or 10 ms (`swap_wait_page_memory()`) and reads
+the page again, a call is made again. A page is lost only by a read error or
+a wrong hash. After `g_swap_wait_ms` (30 s) without a page the program ends
+("no free page"), also in a call, before the call has any effect. A call does
+not fail with `kErrNoMem` there: libc maps that by call, to `EMFILE` (open,
+pipe2, dup), `ENOSPC` (mkdir), `EAGAIN` (fork), `ENOBUFS` (sockets), `ENOLCK`
+(fcntl locks), so a page that cannot come in would read as another error.
+`tests/oomtest.cc` checks this, with and without swap. It is a margin, not
+accounting.
+
+The kernel has no floor of its own beneath the margin yet: allocations of the
+kernel and those for programs take the same last pages. A first attempt, a
+quarter of the margin that only servers, `no_swap` processes and the swap path
+may take, did not hold under 64 small processes and a full area:
+- an allocation failed at 149 free pages, above that floor of 108: the spared
+  pages below 16 MiB for ISA DMA count as free, so `free_pages()` is the wrong
+  measure for a floor;
+- kernel allocations made for a program (kernel stack and structures of a
+  fork, `kKernel`) are not under it, and they are what took the pages;
+- a rivr shell that gets `kErrNoMem` ends ("std.string: out of memory"), so
+  who may take the floor decides whether the console survives.
+A floor needs a measure of usable free pages, accounting of kernel allocations
+by the program they are for, and a rule for who may take it.
 
 **Calls and swapping.** The kernel holds its lock in a copy from or to a
 program and cannot wait for the disk there. `swap_await_operands()` brings in
@@ -371,6 +393,7 @@ RAM above 256 MiB no longer collides with the user window at 0x10000000. Facts f
 | `mprotect()` in libc is a no-op | `user/libc/libc.cc` | |
 | kernel device mappings (`map_mmio`) on i386: 12 MiB | `hal/x86/pc-bios/hal.cc` | they grow into free kernel PDEs, but the 3G/1G layout leaves only one beside the two boot PDEs: the direct map runs to PDE 1017. Ending the direct map at the top of RAM lifts this |
 | libc heap (`grow_heap`) maps eagerly and never unmaps | `user/libc/libc.cc` | |
+| no kernel floor beneath the margin | `kern::Pmm` | under many small processes kernel allocations and programs take the same last pages (see Page faults) |
 | sparc64 kernel image: 40 locked 4 MiB TLB entries (160 MiB from 0x400000) | `hal/sparc64/sun4u/linker.ld` | 64 entries, up to 8 for OpenBIOS, 16 kept unlocked; the link fails beyond. The embedded programs in `.rodata` count, but need no locked entry |
 
 ## Target design

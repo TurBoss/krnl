@@ -665,6 +665,8 @@ struct Task {
     hal::VirtAddr raced_page;
     hal::VirtAddr swap_wait_va;
     bool swap_wait_err;
+    bool swap_wait_nomem;      // its page-in found no free page: the slot stays, the task waits for memory
+    uint64_t swap_nomem_since; // timer_now() of the first such page-in, 0 for none
     CopyMiss copy_miss;    // of the current call, at swap_wait_va
     bool exiting;          // leader of a process that ends once no CPU runs one of its threads
     bool ending;           // never runs user code again
@@ -1615,6 +1617,7 @@ bool swap_copy_missed(Task* t, hal::VirtAddr page_va, PageFault why);
 bool swap_repeat_call(Task* t, int32_t& result);
 void swap_leave_call();
 bool swap_wait_for_memory(Task* t);
+bool swap_wait_page_memory(Task* t);
 bool swap_should_throttle(const Task* t, bool no_page = false);
 bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner);
 void swap_on_service_close(uint32_t svc_idx);

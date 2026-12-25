@@ -134,6 +134,23 @@ def main():
             g.check("swapon /dev/blk3 8M", True)
             check(g, "oomtest", True, "oomtest: PASS", 180, kills=True)
             g.check("swapoff /dev/blk3 && echo alive", True, "alive")
+            # A page-in finds no free page: the task waits for memory, the slot stays. This shell and a holder go on,
+            # the holder's pages come back as they went out.
+            g.check("swapon /dev/blk3 2M", True)
+            g.run("oomtest keep 256 16 > /tmp/k.log &")
+            g.console.send(b"oomtest many 64 8; wait; cat /tmp/k.log; swapoff /dev/blk3 && echo off\r")
+            try:
+                out = g.console.receive(150).decode(errors="replace")
+            except TimeoutError as e:
+                out = str(e)
+            expect(g, "page-in without memory", out, r"oomtest: many: \d+ of 64 started, [1-9]\d* killed",
+                   r"oomtest: keep: PASS .* swapped up to [1-9]\d* pages", r"\noff\n")
+            print(f"page-in without memory: {len(re.findall('no free page for a page-in', out))} waits")
+            good = "page lost" not in out and "is lost" not in out
+            g.passed += good
+            g.failed += not good
+            if not good:
+                print(f"FAIL: page-in without memory: a page was taken for lost: {out[-1500:]!r}")
             g.run("sync")
 
             # Its server ends under memory pressure: the area is detached and goes on with the next blk-srv, which

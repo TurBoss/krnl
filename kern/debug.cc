@@ -442,14 +442,21 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     swap_leave_call();
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_va = fault_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
-    const bool prev_swap_err = t->swap_wait_err;
-    t->swap_wait_err = false;
+    const bool prev_swap_err = t->swap_wait_err, prev_nomem = t->swap_wait_nomem;
+    t->swap_wait_err = t->swap_wait_nomem = false;
     PageFault res = prev_swap_err ? PageFault::kNoPage : fault_user_page(t, page_va, false);
     if (res == PageFault::kResolved) {
         ++process_of(t).page_changes;
+        t->swap_nomem_since = 0;
         return;
     }
-    if (res == PageFault::kSwapIn && swap_begin_fault_in(t, page_va)) {
+    if (res == PageFault::kSwapIn && prev_nomem) { // its page-in found no free page
+        if (swap_wait_page_memory(t)) {
+            schedule_next();
+            return;
+        }
+        res = PageFault::kNoPage;
+    } else if (res == PageFault::kSwapIn && swap_begin_fault_in(t, page_va)) {
         schedule_next();
         return;
     }

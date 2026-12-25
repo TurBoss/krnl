@@ -14,6 +14,7 @@ constexpr uint64_t kSwapWaitFault   = 1u;
 constexpr uint64_t kSwapWaitOff     = 2u;
 constexpr uint64_t kSwapWaitReclaim = 3u;
 constexpr uint64_t kSwapWaitOn      = 4u;
+constexpr uint64_t kSwapWaitMem     = 5u;
 constexpr size_t   kSwapEmergencyReserve = 32u;
 constexpr uint32_t kMaxCopy = 1u << 18; // of one read or write while there is swap space
 constexpr uint32_t kMaxSwapSlots  = 1u << 20; // up to 4 GiB (4 KiB pages) or 8 GiB (8 KiB pages)
@@ -213,11 +214,13 @@ bool page_is_ring_pinned(const Task& p, hal::VirtAddr page_va, uint32_t page_sz)
     return false;
 }
 
-void wake_fault_waiters(uint32_t vm_slot, hal::VirtAddr page_va, bool err) {
+void wake_fault_waiters(uint32_t vm_slot, hal::VirtAddr page_va, bool err, bool nomem = false) {
     for_waiters(WaitOn::kSwap, kSwapWaitFault, [&](Task& t) {
         if (process_of(&t).slot == vm_slot && t.swap_wait_va == page_va) {
             t.swap_wait_va = 0;
             t.swap_wait_err = err;
+            t.swap_wait_nomem = nomem;
+            if (!err && !nomem) t.swap_nomem_since = 0;
             t.set_state(TaskState::kRunnable);
             kick_idle_cpu_for(t.slot);
         }
@@ -236,11 +239,14 @@ void wake_swapoff_waiter(int32_t err) {
 }
 
 void wake_reclaim_waiters() {
-    for_waiters(WaitOn::kSwap, kSwapWaitReclaim, [&](Task& t) {
+    const auto wake = [](Task& t) {
+        t.blocked_deadline = 0;
         t.set_state(TaskState::kRunnable);
         kick_idle_cpu_for(t.slot);
         return true;
-    });
+    };
+    for_waiters(WaitOn::kSwap, kSwapWaitReclaim, wake);
+    for_waiters(WaitOn::kSwap, kSwapWaitMem, wake);
 }
 
 void swap_pump();
@@ -717,6 +723,14 @@ void swap_leave_call() { g_swap.call_slot = kNoTask; }
 bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe) {
     t->copy_miss = t->swap_wait_err ? CopyMiss::kLost : CopyMiss::kNone;
     t->swap_wait_err = false;
+    if (t->swap_wait_nomem && static_cast<abi::OpCode>(sqe.opcode) != abi::OpCode::kSigReturn) {
+        t->swap_wait_nomem = false;
+        // As a fault: no errno, which several calls give another meaning (EMFILE, ENOSPC)
+        if (!swap_wait_page_memory(t) && begin_exit(process_of(t), kExitNoMemory, abi::kSigKill))
+            log_process("no free page: killing task #", 0, *t);
+        return true;
+    }
+    t->swap_wait_nomem = false;
     if (!g_swap.active || !g_hal->aspace_query_page) return false;
     swap_leave_call();
     const auto op = static_cast<abi::OpCode>(sqe.opcode);
@@ -777,6 +791,26 @@ bool swap_wait_for_memory(Task* t) {
     return swap_wait_reclaim(t) || g_swap.pages_out != before;
 }
 
+// A page-in found no free page: the task waits for a swap-out, or a while, and pages in again. False once it waited
+// g_swap_wait_ms since the first such page-in; the slot stays until the task ends.
+bool swap_wait_page_memory(Task* t) {
+    const uint64_t now = g_hal->timer_now(), hz = g_boot->timer_freq_hz;
+    if (t->swap_nomem_since == 0) {
+        t->swap_nomem_since = now;
+        klog_fmt_unlocked_kern("[kern] swap: no free page for a page-in of task #%u, it waits up to %u ms\n",
+                               static_cast<unsigned>(t->id), static_cast<unsigned>(g_swap_wait_ms));
+    } else if (now - t->swap_nomem_since >= uint64_t{g_swap_wait_ms} * hz / 1000u) {
+        t->swap_nomem_since = 0;
+        return false;
+    }
+    swap_leave_call();
+    if (swap_wait_reclaim(t)) return true;
+    t->wait_on(WaitOn::kSwap, kSwapWaitMem);
+    t->blocked_deadline = now + hz / 100u; // pages freed by an exit wake nobody: looks again in 10 ms
+    note_task_deadline(*t, t->blocked_deadline);
+    return true;
+}
+
 bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
     if (!g_swap.active || req_id == 0) return false;
     if (caller_owner != kReqOwnerAny && caller_owner != g_swap.owner_task_idx) return false;
@@ -814,7 +848,7 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
         g_swap.in_va = 0;
         g_swap.in_slot = 0;
 
-        bool ok = (status == static_cast<int32_t>(page_sz));
+        bool ok = (status == static_cast<int32_t>(page_sz)), nomem = false;
         int32_t err_code = ok ? abi::kErrOk : abi::kErrIo;
         if (!ok) ++g_swap.io_errors;
         if (ok && page_hash(g_swap.in_shm_pa) != g_swap.slot_hash[slot]) { // the page is lost, its owner faults
@@ -845,6 +879,7 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
                     }
                     if (pa == 0) {
                         ok = false;
+                        nomem = true;
                         err_code = abi::kErrNoMem;
                     } else {
                         phys_copy_page(pa, g_swap.in_shm_pa, page_sz);
@@ -858,6 +893,7 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
                         } else {
                             g_pmm.free_page(pa);
                             ok = false;
+                            nomem = true;
                             err_code = abi::kErrNoMem;
                         }
                     }
@@ -865,7 +901,7 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
             }
         }
 
-        wake_fault_waiters(vm_slot, va, !ok);
+        wake_fault_waiters(vm_slot, va, !ok && !nomem, nomem); // no free page is no loss: the slot stays
 
         if (for_swapoff && !ok) {
             // Cannot pull all pages back in (e.g. out of RAM or I/O error): abort swapoff.
@@ -931,6 +967,11 @@ bool swap_deadline_over(Task& t) {
                                static_cast<unsigned>(g_swap_wait_ms));
         t.blocked_deadline = 0;
         reattach_finish(abi::kErrTimedOut); // wakes the caller with it
+        return true;
+    }
+    if (t.wait_kind == WaitOn::kSwap && t.wait_id == kSwapWaitMem) {
+        t.blocked_deadline = 0;
+        t.set_state(TaskState::kRunnable);
         return true;
     }
     if (t.wait_kind != WaitOn::kSwap || t.wait_id != kSwapWaitFault) return false;

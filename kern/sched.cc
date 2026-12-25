@@ -125,6 +125,7 @@ void set_task_id(Task& t, uint32_t id) {
     t.id = t.pid = id;
     t.id_round = g_id_round;
     t.exiting = t.ending = false;
+    t.swap_nomem_since = 0;
     t.id_next = g_id_heads[id & g_id_mask];
     g_id_heads[id & g_id_mask] = t.slot + 1u;
     t.id_linked = true;
