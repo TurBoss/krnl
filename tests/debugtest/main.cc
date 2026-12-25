@@ -627,10 +627,74 @@ void breakpoints() {
     check(exit_code(pid) == 21 && exit_code(sibling) == 22, "both end");
 }
 
+#if defined(__arm__)
+// All ways to load or compute pc, taken and not taken; every wrong turn is undefined. Returns 0.
+extern "C" uint32_t arm_jumps();
+extern "C" char arm_jumps_end[];
+constexpr uint32_t kArmJumpSteps = 36; // instructions on the way
+asm(R"(
+    .text
+    .arm
+    .balign 4
+    .globl arm_jumps, arm_jumps_end
+arm_jumps:
+    push {r4, r5, lr}
+    adr r4, 1f
+    mov pc, r4
+    udf #0
+1:  adr r4, 2f
+    push {r3, r4}
+    pop {r3, pc}
+    udf #0
+2:  adr r4, 3f
+    str r4, [sp, #-4]!
+    ldr pc, [sp], #4
+    udf #0
+3:  cmp r4, r4
+    movne pc, r4
+    popne {r3, pc}
+    ldrne pc, [sp]
+    adr r4, 4f
+    moveq pc, r4
+    udf #0
+4:  mov r3, #1
+    add pc, pc, r3, lsl #2
+    udf #0
+    udf #0
+    adr r4, 5f
+    push {r4, r5}
+    sub r12, sp, #4
+    ldmib r12, {pc}
+    udf #0
+5:  mov r3, #-2
+    adr r4, 6f
+    str r4, [sp, #4]
+    add r12, sp, #12
+    ldr pc, [r12, r3, lsl #2]
+    udf #0
+6:  adr r4, 7f
+    str r4, [sp, #4]
+    add r12, sp, #4
+    ldmda r12, {r3, pc}
+    udf #0
+7:  add sp, sp, #8
+    mov r0, #0
+    subs r12, r0, #0
+    adr r4, 8f - 1
+    adc pc, r4, r0
+    udf #0
+8:  pop {r4, r5, pc}
+arm_jumps_end:
+)");
+#endif
+
 // Loop, branches, calls, an atomic sequence and system calls
 [[gnu::noinline, gnu::aligned(64)]] uint32_t mixed(uint32_t n) {
     uint32_t sum = 0;
     for (uint32_t i = 1; i <= n; ++i) sum += (i & 1u) != 0 ? i * 3u : g_answer();
+#if defined(__arm__)
+    sum += arm_jumps();
+#endif
     __atomic_fetch_add(const_cast<uint32_t*>(&g_shared->count[2]), sum, __ATOMIC_SEQ_CST);
 #if defined(__riscv)
     uint32_t old = 0, failed = 0; // the compiler uses AMOs, which are single instructions
@@ -667,6 +731,7 @@ void steps() {
     check(s.cont_thread(s.pid() + 100000u, true) == abi::kErrNoEnt, "step nobody");
     const uint32_t want = (1 + 3 + 5 + 7) * 3u + 3 * 41u + 1000u, t0 = now_us();
     uint32_t n = 0, calls = 0;
+    [[maybe_unused]] uint32_t jumps = 0;
     uint64_t pc = ev.pc;
     for (; n < 5000 && g_shared->value == 0; ++n) {
         const int32_t rc = s.step(s.pid(), ev);
@@ -679,7 +744,13 @@ void steps() {
         if (!check((ev.pc != pc || kRepeats) && in_code, "pc after a step", static_cast<long>(ev.pc - info.code_lo))) return;
         pc = ev.pc;
         calls += pc == code(answer);
+#if defined(__arm__)
+        jumps += pc >= reinterpret_cast<uintptr_t>(arm_jumps) && pc < reinterpret_cast<uintptr_t>(arm_jumps_end);
+#endif
     }
+#if defined(__arm__)
+    check(jumps == kArmJumpSteps, "steps through every kind of jump", jumps);
+#endif
     check(g_shared->value == want && g_shared->count[2] == want - 1000u && g_shared->count[3] == want - 1000u, "result of stepped code", static_cast<long>(g_shared->value));
     check(calls == 3 && n > 60, "steps into a function", calls);
     printf("[debugtest] %u steps, %u us each\n", n, n ? (now_us() - t0) / n : 0);

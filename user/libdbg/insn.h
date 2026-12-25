@@ -17,28 +17,6 @@ inline constexpr uint8_t kBreak[] = {0, 0, 0x20, 0xD4}; // brk #0
 inline constexpr uint8_t kBreak[] = {0x70, 0x00, 0x20, 0xE1}; // bkpt #0
 #elif defined(__riscv)
 inline constexpr uint8_t kBreak[] = {0x02, 0x90};       // c.ebreak, also fits below a 2-byte instruction
-#elif defined(__arm__)
-
-inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
-    uint32_t w = 0;
-    __builtin_memcpy(&w, code, sizeof(w));
-    Flow f{pc + 4u};
-    const uint32_t cond = w >> 28;
-    if ((w & 0x0E000000u) == 0x0A000000u) { // b, bl
-        const int64_t off = sign_extend(w & 0xFFFFFFu, 24) * 4;
-        if (cond == 0xEu) f.next = 0;
-        f.target = static_cast<uint64_t>(static_cast<int64_t>(pc) + 8 + off);
-    } else if ((w & 0x0FFFFFF0u) == 0x012FFF10u || (w & 0x0FFFFFF0u) == 0x012FFF30u) { // bx, blx reg
-        if (cond == 0xEu) f.next = 0;
-        f.target = regs[w & 15u] & ~uint64_t{1};
-    } else if ((w & 0x0F900FF0u) == 0x01900F90u) { // ldrex*
-        f.locks = true;
-    } else if ((w & 0x0F900FF0u) == 0x01800F90u) { // strex*
-        f.stores = true;
-    }
-    return f;
-}
-
 #elif defined(__powerpc__)
 inline constexpr uint8_t kBreak[] = {0x7F, 0xE0, 0, 8}; // trap
 #elif defined(__mips__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -83,6 +61,7 @@ inline int64_t sign_extend(uint64_t v, unsigned bits) {
 // Where an instruction leads to. next = 0: never to the one behind it.
 struct Flow {
     uint64_t next = 0, target = 0;
+    uint64_t target_at = 0; // where in memory the target is, for a jump that loads it
     bool locks = false, stores = false; // load-reserved, store-conditional
 };
 
@@ -247,11 +226,31 @@ inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t*) {
 
 #elif defined(__arm__)
 
+// Second operand of a data processing instruction, or the register offset of a load. DDI 0406C A5.2.4, A8.4
+inline uint32_t shifted(uint32_t w, uint32_t rm, uint32_t rs, bool carry) {
+    const uint32_t kind = w >> 5 & 3u;
+    uint32_t n = w >> 7 & 31u;
+    if (w & 0x10u) { // by a register
+        n = rs & 255u;
+        if (n == 0) return rm;
+    } else if (n == 0) {
+        if (kind == 0) return rm;
+        if (kind == 3) return (carry ? 0x80000000u : 0u) | rm >> 1; // rrx
+        n = 32;
+    }
+    if (kind == 3) return rm >> (n & 31u) | rm << (-n & 31u);
+    if (kind == 2) return static_cast<uint32_t>(static_cast<int32_t>(rm) >> (n < 32u ? n : 31u));
+    return n >= 32u ? 0u : kind ? rm >> n : rm << n;
+}
+
+// regs: r0..r15, cpsr. For ARM code: the bit that selects Thumb in the target of a jump is only cut off.
 inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
     uint32_t w = 0;
     __builtin_memcpy(&w, code, sizeof(w));
     Flow f{pc + 4u};
     const uint32_t cond = w >> 28;
+    const bool carry = regs[16] >> 29 & 1u;
+    const auto reg = [&](uint32_t n) { return static_cast<uint32_t>(n == 15u ? pc + 8u : regs[n]); };
     if ((w & 0x0E000000u) == 0x0A000000u) { // b, bl
         const int64_t off = sign_extend(w & 0xFFFFFFu, 24) * 4;
         if (cond == 0xEu) f.next = 0;
@@ -259,6 +258,38 @@ inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
     } else if ((w & 0x0FFFFFF0u) == 0x012FFF10u || (w & 0x0FFFFFF0u) == 0x012FFF30u) { // bx, blx reg
         if (cond == 0xEu) f.next = 0;
         f.target = regs[w & 15u] & ~uint64_t{1};
+    } else if (cond != 0xFu && (w & 0x0C50F000u) == 0x0410F000u && (w & 0x02000010u) != 0x02000010u) { // ldr pc
+        if (cond == 0xEu) f.next = 0;
+        const uint32_t off = w & 0x02000000u ? shifted(w, reg(w & 15u), 0, carry) : w & 0xFFFu;
+        const uint32_t base = reg(w >> 16 & 15u);
+        f.target_at = !(w & 1u << 24) ? base : w & 1u << 23 ? base + off : base - off;
+    } else if (cond != 0xFu && (w & 0x0E108000u) == 0x08108000u) { // ldm, pop with pc, which is the highest
+        if (cond == 0xEu) f.next = 0;
+        const uint32_t base = reg(w >> 16 & 15u), size = 4u * static_cast<uint32_t>(__builtin_popcount(w & 0xFFFFu));
+        const bool up = w & 1u << 23, before = w & 1u << 24;
+        f.target_at = up ? base + size - (before ? 0u : 4u) : base - (before ? 4u : 0u);
+    } else if (cond != 0xFu && (w & 0x0C00F000u) == 0x0000F000u && (w & 0x01800000u) != 0x01000000u &&
+               (w & 0x02000090u) != 0x00000090u) { // mov, add ... with pc as the result
+        if (cond == 0xEu) f.next = 0;
+        const uint32_t turn = w >> 7 & 30u;
+        const uint32_t b = w & 0x02000000u ? (w & 255u) >> turn | (w & 255u) << (-turn & 31u)
+                                           : shifted(w, reg(w & 15u), reg(w >> 8 & 15u), carry);
+        const uint32_t a = reg(w >> 16 & 15u);
+        switch (w >> 21 & 15u) {
+        case 0: f.target = a & b; break;
+        case 1: f.target = a ^ b; break;
+        case 2: f.target = a - b; break;
+        case 3: f.target = b - a; break;
+        case 4: f.target = a + b; break;
+        case 5: f.target = a + b + carry; break;
+        case 6: f.target = a - b - !carry; break;
+        case 7: f.target = b - a - !carry; break;
+        case 12: f.target = a | b; break;
+        case 13: f.target = b; break;
+        case 14: f.target = a & ~b; break;
+        default: f.target = ~b; break;
+        }
+        f.target = static_cast<uint32_t>(f.target) & ~3u;
     } else if ((w & 0x0F900FF0u) == 0x01900F90u) { // ldrex*
         f.locks = true;
     } else if ((w & 0x0F900FF0u) == 0x01800F90u) { // strex*
