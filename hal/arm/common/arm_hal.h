@@ -9,15 +9,20 @@
 #include "../../common/percpu.h"
 #include "../../common/usercopy.h"
 
+namespace hal::arm { struct TrapFrame32; }
+
 extern "C" {
 extern char hal_vectors[];
 extern char hal_mode_scratch[];
-[[noreturn]] void hal_enter_user_mode_asm(uint32_t entry, uint32_t user_sp, uint32_t arg0, uint32_t cpsr);
+[[noreturn]] void hal_enter_user_mode_asm(const hal::arm::TrapFrame32* frame);
 }
 
 namespace hal::arm {
 
-constexpr uint32_t kKernVirtBase = 0xC0000000u;
+#ifndef KRNL_KERN_VIRT_BASE
+#define KRNL_KERN_VIRT_BASE 0xC0000000
+#endif
+constexpr uint32_t kKernVirtBase = KRNL_KERN_VIRT_BASE;
 constexpr uint32_t kMmioVirtBase = 0xF0000000u;
 constexpr uint32_t kUserVirtBase = 0x10000000u;
 constexpr size_t   kUserVirtSize = 0x30000000u; // 768 MiB ([0x10000000, 0x40000000) in TTBR0)
@@ -72,6 +77,12 @@ inline void dccimvac(uintptr_t va) {
 inline void iciallu() {
     uint32_t zero = 0;
     asm volatile("mcr p15, 0, %0, c7, c5, 0" : : "r"(zero) : "memory");
+}
+
+inline void tlbiall() {
+    asm volatile("mcr p15, 0, %0, c8, c7, 0" : : "r"(0) : "memory");
+    dsb();
+    isb();
 }
 
 inline void tlbiasid(uint32_t asid) {
@@ -453,8 +464,7 @@ inline void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 }
 
 [[noreturn]] inline void task_run_current() {
-    const TrapFrame32& task = *this_cpu().current_task;
-    hal_enter_user_mode_asm(task.pc, task.sp, task.r[0], task.cpsr);
+    hal_enter_user_mode_asm(this_cpu().current_task);
 }
 
 // ARMv7 has only the WFI instruction, ARMv6 the CP15 operation and takes the instruction as a no-op.

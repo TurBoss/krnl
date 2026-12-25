@@ -1,4 +1,4 @@
-/* ARMv6 Raspberry Pi Zero (BCM2835) higher-half kernel linker script (VMA 0xC0010000, PA 0x00010000) */
+/* Raspberry Pi 0 to 3, 32 bit: linked at 1 MiB, above where the firmware loads the image and keeps its data */
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
@@ -12,10 +12,10 @@ PHDRS
 
 SECTIONS
 {
-    . = 0xC0010000;
+    . = 0x80100000;
     _kernel_start = .;
 
-    .text : AT(0x00010000) {
+    .text : AT(0x00100000) {
         *(.text.boot)
         *(.text.vectors)
         *(.text .text.*)
@@ -27,6 +27,8 @@ SECTIONS
 
     .data : ALIGN(4096) {
         *(.data .data.*)
+        . = ALIGN(16);
+        _image_end = .;
     } :kernel
 
     .bss : ALIGN(4096) {
@@ -43,6 +45,9 @@ SECTIONS
     . = ALIGN(4096);
     _vec_l2 = .;
     . += 4096;  /* 4 KiB page holding 1 KiB L2 table for 0xFFFF0000 high vectors */
+
+    _ident_l1 = .;
+    . += 4096;  /* TTBR0 table of the first instructions with the MMU */
 
     . = ALIGN(16);
     _stack_bottom = .;

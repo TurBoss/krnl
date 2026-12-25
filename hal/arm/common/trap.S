@@ -145,7 +145,9 @@ hal_trap_finish_save:
     bl hal_trap_handler
     mov sp, r4
 
+.Lreturn:
     /* Return to User or SVC mode based on frame->cpsr. */
+    clrex                      /* a reservation of the interrupted code must not serve another */
     ldr r3, [sp, #64]
     msr spsr_cxsf, r3
     and r2, r3, #0x1F
@@ -168,32 +170,13 @@ hal_trap_finish_save:
     add sp, sp, #76
     ldmia sp!, {pc}^
 
-/*
- * void hal_enter_user_mode_asm(uint32_t entry, uint32_t user_sp, uint32_t arg0, uint32_t cpsr)
- *   r0 = entry, r1 = user_sp, r2 = arg0, r3 = cpsr
- */
+/* void hal_enter_user_mode_asm(const TrapFrame32* frame): resumes a task with all of its registers */
 .global hal_enter_user_mode_asm
 hal_enter_user_mode_asm:
-    msr spsr_cxsf, r3
-    sub sp, sp, #8
-    str r1, [sp, #0]
-    mov r4, #0
-    str r4, [sp, #4]
-    ldmia sp, {sp, lr}^
-    nop
-    add sp, sp, #8
-    mov lr, r0
-    mov r0, r2
-    mov r1, #0
-    mov r2, #0
-    mov r3, #0
-    mov r4, #0
-    mov r5, #0
-    mov r6, #0
-    mov r7, #0
-    mov r8, #0
-    mov r9, #0
-    mov r10, #0
-    mov r11, #0
-    mov r12, #0
-    movs pc, lr
+    sub sp, sp, #80
+    mov r1, sp
+    ldmia r0!, {r2-r11}
+    stmia r1!, {r2-r11}
+    ldmia r0, {r2-r11}
+    stmia r1, {r2-r11}
+    b .Lreturn

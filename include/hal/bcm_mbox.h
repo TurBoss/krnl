@@ -26,6 +26,7 @@ inline constexpr uint32_t kVcBusAliasUncached = 0xC0000000u; // BCM2711 (uncache
 // Property Mailbox tags
 inline constexpr uint32_t kTagGetBoardMac     = 0x00010003u;
 inline constexpr uint32_t kTagGetArmMemory    = 0x00010005u;
+inline constexpr uint32_t kTagSetPowerState   = 0x00028001u;
 inline constexpr uint32_t kTagGetClockRate    = 0x00030002u;
 inline constexpr uint32_t kTagGetMaxClockRate = 0x00030004u;
 inline constexpr uint32_t kTagGetTemperature  = 0x00030006u;
@@ -37,6 +38,7 @@ inline constexpr uint32_t kTagSetClockState   = 0x00038001u;
 inline constexpr uint32_t kTagSetClockRate    = 0x00038002u;
 inline constexpr uint32_t kTagAllocFb         = 0x00040001u;
 inline constexpr uint32_t kTagGetPitch        = 0x00040008u;
+inline constexpr uint32_t kTagGetPhysWh       = 0x00040003u;
 inline constexpr uint32_t kTagSetPhysWh       = 0x00048003u;
 inline constexpr uint32_t kTagSetVirtWh       = 0x00048004u;
 inline constexpr uint32_t kTagSetDepth        = 0x00048005u;
@@ -45,7 +47,9 @@ inline constexpr uint32_t kTagSetVirtOffset   = 0x00048009u;
 inline constexpr uint32_t kTagSetCursorInfo   = 0x00008010u;
 inline constexpr uint32_t kTagSetCursorState  = 0x00008011u;
 
+inline constexpr uint32_t kClockUart          = 2u;
 inline constexpr uint32_t kClockArm           = 3u;
+inline constexpr uint32_t kPowerUsb           = 3u;
 
 struct MboxFb {
     uint32_t phys = 0;
@@ -79,6 +83,21 @@ inline bool mbox_call(uintptr_t mbox_va, volatile uint32_t* buf, uint64_t buf_pa
         }
     }
     return false;
+}
+
+// One tag: its values go in and come back. buf has words + 6 words.
+template <typename CallFn>
+inline bool mbox_tag(volatile uint32_t* buf, uint32_t tag, uint32_t* values, uint32_t words, CallFn call_fn) {
+    buf[0] = (words + 6u) * 4u;
+    buf[1] = 0u;
+    buf[2] = tag;
+    buf[3] = words * 4u;
+    buf[4] = 0u;
+    for (uint32_t i = 0; i < words; ++i) buf[5u + i] = values[i];
+    buf[5u + words] = 0u;
+    if (!call_fn() || !(buf[4] & kMboxRespOk)) return false;
+    for (uint32_t i = 0; i < words; ++i) values[i] = buf[5u + i];
+    return true;
 }
 
 template <typename CallFn>

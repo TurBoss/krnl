@@ -66,6 +66,7 @@ else ifeq ($(ARCH),aarch64)
   RIVR_TARGET := arm64-krnl
   QEMU        := qemu-system-aarch64
   ifeq ($(PLATFORM),raspi4b)
+    PI_IMG    := kernel8.img
     SD_IMG    := build/$(ARCH)-$(PLATFORM)/sd.img
     QEMUFLAGS := -machine raspi4b -nographic -drive file=$(SD_IMG),format=raw,if=sd
   else
@@ -106,8 +107,12 @@ else ifeq ($(ARCH),arm)
   ifeq ($(PLATFORM),tegra)
     HAL_PLATFORM_FLAGS += -march=armv7-a -mtune=cortex-a9
   endif
-  ifeq ($(PLATFORM),raspi0)
-    QEMUFLAGS := -machine raspi0 -nographic
+  # One kernel for Raspberry Pi 0 to 3, the name is only that of the QEMU machine
+  ifneq ($(filter raspi0 raspi1 raspi2,$(PLATFORM)),)
+    HAL_PLATFORM_FLAGS += -DKRNL_KERN_VIRT_BASE=0x80000000
+    PI_IMG    := kernel7.img kernel.img
+    SD_IMG    := build/$(ARCH)-$(PLATFORM)/sd.img
+    QEMUFLAGS := -machine $(patsubst raspi1,raspi1ap,$(patsubst raspi2,raspi2b,$(PLATFORM))) -nographic -drive file=$(SD_IMG),format=raw,if=sd
   else
     QEMUFLAGS := -machine virt -cpu cortex-a15 -nographic -m 256M
   endif
@@ -398,6 +403,9 @@ KERN_LIB := build/$(ARCH)/libkern-selftest.a
 BUILD_DIR := build/$(ARCH)-$(PLATFORM)-selftest
 endif
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
+ifneq ($(filter arm:raspi1 arm:raspi2,$(ARCH):$(PLATFORM)),)
+HAL_DIR     := hal/arm/raspi0
+endif
 ifeq ($(ARCH),ppc64le)
 HAL_DIR     := hal/ppc64/$(PLATFORM)
 endif
@@ -898,6 +906,9 @@ HAL_OBJS := \
 ifneq ($(filter riscv32 mipsel mips,$(ARCH)),)
 LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
 endif
+ifeq ($(ARCH),arm)
+$(BUILD_DIR)/hal/trap.o: hal/arm/common/trap.S
+endif
 ifneq ($(filter mipsel mips,$(ARCH)),)
 $(BUILD_DIR)/hal/start.o $(BUILD_DIR)/hal/trap.o: $(wildcard hal/mips/common/*.S hal/mips/common/*.h)
 endif
@@ -990,9 +1001,14 @@ endif
 
 ifneq ($(SD_IMG),)
 # What the firmware of the Raspberry Pi loads from the boot partition
-all: $(BUILD_DIR)/kernel8.img
-$(BUILD_DIR)/kernel8.img: $(BUILD_DIR)/krnl.bin
+all: $(addprefix $(BUILD_DIR)/,$(PI_IMG))
+$(addprefix $(BUILD_DIR)/,$(PI_IMG)): $(BUILD_DIR)/krnl.bin
 	cp $< $@
+
+ifeq ($(ARCH),arm)
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	llvm-objcopy -O binary $< $@
+endif
 
 # QEMU takes only SD cards whose size is a power of two
 $(SD_IMG): $(DISK_IMG)
@@ -1177,7 +1193,7 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S $(HAL_EL2_DEPS)
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
-run: $(TARGET) $(if $(filter ia64,$(ARCH)),$(BUILD_DIR)/krnl.bin) $(if $(SD_IMG),$(BUILD_DIR)/kernel8.img $(SD_IMG)) $(DISK_IMG)
+run: $(TARGET) $(if $(filter ia64,$(ARCH)),$(BUILD_DIR)/krnl.bin) $(if $(SD_IMG),$(BUILD_DIR)/$(firstword $(PI_IMG)) $(SD_IMG)) $(DISK_IMG)
 ifeq ($(ARCH),i860)
 	I860_MAME=$(I860_MAME) scripts/mame-i860.sh $(BUILD_DIR)/bootdisk.img $(BUILD_DIR)/console.log; cat $(BUILD_DIR)/console.log
 else ifeq ($(ARCH),mips64)
@@ -1204,7 +1220,7 @@ else ifeq ($(PLATFORM),milkv-duos)
 	@echo "Copy milkv-duos.itb to the boot FAT partition and load it from U-Boot (bootm)."
 	@exit 1
 else ifneq ($(SD_IMG),)
-	$(QEMU) $(QEMUFLAGS) -kernel $(BUILD_DIR)/kernel8.img -append '$(CMDLINE)'
+	$(QEMU) $(QEMUFLAGS) -kernel $(BUILD_DIR)/$(firstword $(PI_IMG)) -append '$(CMDLINE)'
 else
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET) -append '$(CMDLINE)'
 endif

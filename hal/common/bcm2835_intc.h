@@ -68,6 +68,8 @@ struct Bcm2836Local {
         intc_w(base + kMailboxControl + cpu * 4u, 1u);
     }
     uint32_t pending(uint32_t cpu) const { return intc_r(base + kIrqSource + cpu * 4u); }
+    // A core that waits in the firmware jumps to the physical address it finds in its mailbox 3.
+    void start_cpu(uint32_t cpu, uint32_t entry) const { intc_w(base + kMailboxSet + 12u + cpu * 16u, entry); }
     void send_ipi(uint32_t cpu) const { intc_w(base + kMailboxSet + cpu * 16u, 1u); }
     void ack_ipi(uint32_t cpu) const { intc_w(base + kMailboxClear + cpu * 16u, ~0u); }
 };
