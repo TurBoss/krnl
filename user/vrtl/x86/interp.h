@@ -36,6 +36,7 @@ public:
     void translate(bool on);
     const Jit& jit() const { return _jit; }
     Jit& jit() { return _jit; }
+    JitState& state() { return _state; }
 
 private:
     friend class Jit;
@@ -90,6 +91,7 @@ private:
     bool step(const Insn& in);
     bool step_0f(const Insn& in);
     bool step_x87(const Insn& in);
+    bool step_sse(const Insn& in);
     bool string(const Insn& in);
     uint32_t plane_run(const Insn& in, bool from, uint32_t most);
     uint32_t ram_run(const Insn& in, bool from, uint32_t most);
@@ -108,7 +110,7 @@ private:
     void push(uint32_t bytes, uint64_t v);
     uint64_t pop(uint32_t bytes);
     void jump(uint64_t to, uint32_t bytes);
-    bool read_desc(uint16_t sel, abi::x86::VmSeg& out);
+    bool read_desc(uint16_t sel, abi::x86::VmSeg& out, bool system16 = false);
     bool load_seg(Seg seg, uint16_t sel);
     bool deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t ret_ip);
     bool raise_fault(uint32_t vec, bool has_err = false, uint32_t err = 0);
@@ -132,6 +134,7 @@ private:
     std::vector<Page> _pages[2]{};
     std::vector<Cached> _insns{};
     X87& _x87 = _state.x87;
+    JitState::Sse& _sse = _state.sse;
 };
 
 } // namespace vrtl

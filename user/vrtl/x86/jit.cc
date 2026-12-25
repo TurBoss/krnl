@@ -25,9 +25,9 @@ Flow flow(const Insn& in) {
     case 0xFF: return which == 2 || which == 4 ? Flow::kLeave : which == 3 || which == 5 ? Flow::kStop : Flow::kPlain;
     case 0x07: case 0x17: case 0x1F: case 0x8E: case 0x9A: case 0x9B: case 0xC4: case 0xC5: case 0xCA: case 0xCB:
     case 0xCC: case 0xCD: case 0xCF: case 0xEA: case kOp0F | 0xA1: case kOp0F | 0xA9:
-    case kOp0F | 0x00: case kOp0F | 0x01: case kOp0F | 0x06: case kOp0F | 0x08: case kOp0F | 0x09: case kOp0F | 0x0B:
-    case kOp0F | 0x20: case kOp0F | 0x21: case kOp0F | 0x22: case kOp0F | 0x23: case kOp0F | 0x30: case kOp0F | 0x32:
-    case kOp0F | 0xA2: case kOp0F | 0xAE:
+    case kOp0F | 0x00: case kOp0F | 0x01: case kOp0F | 0x05: case kOp0F | 0x06: case kOp0F | 0x07: case kOp0F | 0x08: case kOp0F | 0x09: case kOp0F | 0x0B:
+    case kOp0F | 0x20: case kOp0F | 0x21: case kOp0F | 0x22: case kOp0F | 0x23: case kOp0F | 0x30: case kOp0F | 0x32: case kOp0F | 0x34: case kOp0F | 0x35:
+    case kOp0F | 0xA2: case kOp0F | 0xAE: case kOp0F | 0xB9:
     case kOp0F | 0xB2: case kOp0F | 0xB4: case kOp0F | 0xB5:
     case 0x9D: case 0xFA: case 0xFB: return Flow::kStop; // may change segments or end the interpreter's run
     default: return Flow::kPlain;
@@ -242,7 +242,7 @@ Region* Jit::translate(uint64_t va) {
 bool Jit::explore(Region& r, uint32_t max_insns) {
     constexpr uint32_t kInlineMax = 24;
     const bool mode64 = r.shape.mode == 8;
-    const bool fast_sys = !(r.shape.direct & 3u) && r.shape.mode == 4 && _i._machine.vm().software() && !_i._machine.firmware();
+    const bool fast_sys = !(r.shape.direct & 3u) && (r.shape.mode == 4 || mode64) && _i._machine.vm().software() && !_i._machine.firmware();
     r.insns.clear();
     std::unordered_map<uint64_t, uint32_t> at{};
     std::unordered_map<uint64_t, uint64_t> inlined_calls{}, inlined_rets{};
@@ -251,11 +251,13 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
     auto add_cold = [&](uint64_t target) { cold.push_back(target), all_leads.push_back(target); };
     auto insn_flow = [&](const Insn& in) {
         if (fast_sys) {
-            if ((in.op == 0xCD && (in.imm & 0xFF) == 0x80) || in.op == 0xCF) return Flow::kLeave;
-            if (in.op == 0xFA || in.op == 0xFB || in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9)) return Flow::kPlain;
-            if (in.op == 0x8E && (in.reg & 7u) < 6 && (in.reg & 7u) != 1 && (in.reg & 7u) != 2) return Flow::kPlain;
-            if (in.op == (kOp0F | 0x20) && in.mod == 3 && (in.reg & 7u) == 2) return Flow::kPlain;
+            if ((!mode64 && in.op == 0xCD && (in.imm & 0xFF) == 0x80) || in.op == 0xCF || (mode64 && (in.op == (kOp0F | 0x05) || in.op == (kOp0F | 0x07)))) return Flow::kLeave;
+            if (in.op == 0xFA || in.op == 0xFB) return Flow::kPlain;
+            if (!mode64 && (in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9))) return Flow::kPlain;
+            if (!mode64 && in.op == 0x8E && (in.reg & 7u) < 6 && (in.reg & 7u) != 1 && (in.reg & 7u) != 2) return Flow::kPlain;
+            if (in.op == (kOp0F | 0x20) && in.mod == 3 && in.reg == 2) return Flow::kPlain;
             if (in.op == (kOp0F | 0x01) && in.mod != 3 && (in.reg & 7u) == 7) return Flow::kPlain;
+            if (mode64 && in.op == (kOp0F | 0x01) && in.mod == 3 && (in.reg & 7u) == 7 && (in.rm & 7u) == 0) return Flow::kPlain;
         }
         return flow(in);
     };

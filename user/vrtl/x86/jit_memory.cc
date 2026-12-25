@@ -12,7 +12,11 @@ namespace vrtl {
 // Goes to slow unless it is direct RAM (non-paged, SMC-safe) or RAM within one page that JitState::lines has.
 Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block* slow) {
     if (_mode64) {
-        const Value va = (seg == kFs || seg == kGs) ? _b.op(::Op::Add, offset, _seg_base[seg]) : offset;
+        Value va = offset;
+        if (seg == kFs || seg == kGs) {
+            const size_t off = offsetof(JitState, g) + (seg == kFs ? offsetof(abi::x86::VmRegs, fs) : offsetof(abi::x86::VmRegs, gs)) + offsetof(abi::x86::VmSeg, base);
+            va = _b.op(::Op::Add, offset, kept(8, off));
+        }
         static_assert(sizeof(JitState::Line64) == 32);
         const Value index = _b.op(::Op::And, _b.op(::Op::ShrL, va, _b.c(JitState::kPageShift - 5u)), _b.c((JitState::kLines64 - 1u) << 5));
         const Value line = _b.op(::Op::Add, _lines_base, index);

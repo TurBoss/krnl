@@ -19,8 +19,8 @@ public:
         void* ctx = nullptr;
         uint32_t chain_sig = 0;
     };
-    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr)
-        : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _mode64(region.shape.mode == 8), _calls(calls), _jit(jit), _fast_tier(fast_tier) {
+    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr, bool has_mulhs = true)
+        : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _calls(calls), _jit(jit), _fast_tier(fast_tier) {
         for (uint32_t& id : _helper_id) id = ~0u;
     }
     void run();
@@ -135,13 +135,16 @@ private:
     Value count(Value a, uint32_t bytes, bool down, Flags& flags, bool live_cf);
     void shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n, uint8_t live_flags, bool rex = false);
     void shift_double(const Insn& in, uint8_t live_flags);
+    Value mulhs(Value a, Value b);
     void multiply(Value a, Value b, bool sign, Value& low, Value& high);
     void multiply_low(const Insn& in, Value a, Value b, uint8_t live_flags);
     void analyze();
     bool plain(const JitInsn& n, uint8_t live_flags); // false if the interpreter has to do it
     bool plain_0f(const JitInsn& n, uint8_t live_flags);
     bool plain_x87(const JitInsn& n);
+    bool plain_sse(const JitInsn& n);
     static bool supports_x87(const Insn& in);
+    bool supports_sse(const Insn& in) const;
     void sync_x87_top();
     Value x87_slot(Value idx);
     Value x87_get(uint32_t i);
@@ -163,7 +166,7 @@ private:
     RirBuilder _b;
     const Region& _region;
     const JitShape _shape;
-    const bool _mode64;
+    const bool _mode64, _has_mulhs;
     const Calls _calls;
     uint32_t _helper_id[static_cast<size_t>(Helper::kCount)]{};
     Jit* _jit = nullptr;

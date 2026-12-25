@@ -47,8 +47,13 @@ struct JitState {
     };
     static_assert(sizeof(Dispatch) == 2 * sizeof(uintptr_t));
 
+    struct alignas(16) Sse {
+        uint64_t xmm[16][2]{};
+        uint32_t mxcsr = 0x1F80;
+    };
+
     abi::x86::VmRegs g{};
-    uint64_t cr2 = 0;
+    uint64_t cr2 = 0, kernel_gs_base = 0;
     uint32_t flags = 0; // FlagOp, and the bytes of its operands from bit 8 on
     uintptr_t a = 0, b = 0, c = 0;
     int32_t budget = 0;  // instructions until the code returns, counted in loops
@@ -68,6 +73,7 @@ struct JitState {
     Interpreter* interpreter = nullptr;
     const Region* region = nullptr; // that runs
     X87 x87{};
+    Sse sse{};
     union {
         Line tlb[2][kLines]{};
         Line64 tlb64[2][kLines64];

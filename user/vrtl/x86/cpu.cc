@@ -64,7 +64,8 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
         r.exit.reason = abi::kVmExitIntr;
         return true;
     }
-    const uint64_t va = (g.cs.base + g.rip) & 0xFFFFFFFFu;
+    const bool long64 = (g.efer & kEferLma) && (g.cs.attrib & kSegLong);
+    const uint64_t va = long64 ? g.rip : (g.cs.base + g.rip) & 0xFFFFFFFFu;
     uint8_t insn_buf[2]{};
     const uint8_t* p = nullptr;
     if (g.cr0 & kCr0Pg) {
@@ -74,7 +75,7 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
             if (const uint8_t* const b0 = _vm.at(gpa, 1)) {
                 insn_buf[0] = *b0;
                 uint64_t gpa1 = 0;
-                if (_interpreter.translate_va((va + 1u) & 0xFFFFFFFFu, gpa1))
+                if (_interpreter.translate_va(long64 ? va + 1u : (va + 1u) & 0xFFFFFFFFu, gpa1))
                     if (const uint8_t* const b1 = _vm.at(gpa1, 1)) insn_buf[1] = *b1;
                 p = insn_buf;
             }
@@ -82,6 +83,11 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
     } else {
         p = _vm.at(va, 2);
     }
+    auto advance_rip = [&](uint64_t len) {
+        g.rip = long64 ? g.rip + len : (g.rip + len) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
+        set_regs(g);
+        r.rip = g.rip;
+    };
     if (p) {
         if ((g.cr0 & kCr0Pe) && _machine.firmware()) {
             // Ring-3 DPMI protected mode: HLT and INT n fault as #GP(0) / #GP(vec*8+2), INT 3 as #BP.
@@ -98,26 +104,20 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
                 return true;
             }
             if (p[0] == 0xCC) {
-                g.rip = (g.rip + 1u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
-                set_regs(g);
-                r.rip = g.rip;
+                advance_rip(1);
                 r.exit.reason = abi::kVmExitFault;
                 r.exit.mmio_gpa = 3;
                 r.exit.vendor_info1 = 0;
                 return true;
             }
         } else if (p[0] == 0xF4) { // HLT (real mode or kernel ring 0)
-            g.rip = (g.rip + 1u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
-            set_regs(g);
-            r.rip = g.rip;
+            advance_rip(1);
             r.exit.reason = abi::kVmExitHlt;
             r.exit.insn_len = 1;
             return true;
         }
         if (p[0] == 0xE6 && (p[1] == kFirmwarePort || p[1] == kVideoPort)) { // OUT imm8, AL
-            g.rip = (g.rip + 2u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
-            set_regs(g);
-            r.rip = g.rip;
+            advance_rip(2);
             r.exit.reason = abi::kVmExitIo;
             r.exit.io_port = p[1];
             r.exit.io_size = 1;
@@ -127,9 +127,7 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
             return true;
         }
         if (p[0] == 0xEE && ((g.rdx & 0xFFFFu) == kFirmwarePort || (g.rdx & 0xFFFFu) == kVideoPort)) { // OUT DX, AL
-            g.rip = (g.rip + 1u) & ((g.cs.attrib & kSegDefault32) ? 0xFFFFFFFFu : 0xFFFFu);
-            set_regs(g);
-            r.rip = g.rip;
+            advance_rip(1);
             r.exit.reason = abi::kVmExitIo;
             r.exit.io_port = static_cast<uint32_t>(g.rdx & 0xFFFFu);
             r.exit.io_size = 1;
@@ -268,6 +266,8 @@ void Cpu::report(const abi::x86::VmRun& r) {
     fprintf(stderr, "rip %04x:%016llx rflags %llx rsp %04x:%016llx\r\ncr0 %llx cr3 %llx cr4 %llx efer %llx\r\n", g.cs.selector, x(g.rip), x(g.rflags), g.ss.selector, x(g.rsp),
             x(g.cr0), x(g.cr3), x(g.cr4), x(g.efer));
     fprintf(stderr, "rax %016llx rbx %016llx rcx %016llx rdx %016llx\r\nrsi %016llx rdi %016llx rbp %016llx\r\n", x(g.rax), x(g.rbx), x(g.rcx), x(g.rdx), x(g.rsi), x(g.rdi), x(g.rbp));
+    if (g.efer & kEferLma)
+        fprintf(stderr, "r8  %016llx r9  %016llx r10 %016llx r11 %016llx\r\nr12 %016llx r13 %016llx r14 %016llx r15 %016llx\r\n", x(g.r8), x(g.r9), x(g.r10), x(g.r11), x(g.r12), x(g.r13), x(g.r14), x(g.r15));
 }
 
 bool Cpu::device(uint64_t gpa) const { return _machine.device(gpa); }

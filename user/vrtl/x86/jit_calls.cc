@@ -130,13 +130,14 @@ uintptr_t JitCalls::rep_string(JitState* s, const void* insn) {
 uintptr_t JitCalls::sys_flow(JitState* s, const void* insn) {
     Interpreter& i = *s->interpreter;
     const Insn& in = *static_cast<const Insn*>(insn);
+    const uint8_t prev_mode = i._mode;
     s->settle();
     i._pf_fault = false, i._fault = false, i._last = false, i._region_changed = false;
     if (!i.attempt(in)) {
         s->retry = 1;
         return 0;
     }
-    if (i._last || i._region_changed || i._machine.stopped() || (s->g.rflags & hw::kEflagsTf) || i._mode != 4) {
+    if (i._last || i._region_changed || i._machine.stopped() || (s->g.rflags & hw::kEflagsTf) || i._mode != prev_mode) {
         s->retry = 0;
         return 0;
     }

@@ -74,13 +74,23 @@ void Lowering::shift_double(const Insn& in, uint8_t live_flags) {
     if (live_flags) set_flags({right ? FlagOp::kShrd : FlagOp::kShld, static_cast<uint8_t>(bytes), a, b, _b.c(n), r});
 }
 
+// Signed high-word product (uses native MulHS when target supports FT_MULHS, else MulHU identity)
+Value Lowering::mulhs(Value a, Value b) {
+    if (_has_mulhs) return _b.op(::Op::MulHS, a, b);
+    const Value hu = _b.op(::Op::MulHU, a, b);
+    const uint32_t sh = _b.wide ? 63u : 31u;
+    const Value sa = _b.op(::Op::And, _b.op(::Op::ShrA, a, _b.c(sh)), b);
+    const Value sb = _b.op(::Op::And, _b.op(::Op::ShrA, b, _b.c(sh)), a);
+    return _b.op(::Op::Sub, _b.op(::Op::Sub, hu, sa), sb);
+}
+
 // Two words of 32 bits
 void Lowering::multiply(Value a, Value b, bool sign, Value& low, Value& high) {
     if (_b.wide) {
         const Value r = sign ? _b.op(::Op::Mul, _b.sext(a, 4), _b.sext(b, 4)) : _b.op(::Op::Mul, a, b);
         low = _b.zext(r, 4), high = _b.op(::Op::ShrL, r, _b.c(32));
     } else {
-        low = _b.op(::Op::Mul, a, b), high = _b.op(sign ? ::Op::MulHS : ::Op::MulHU, a, b);
+        low = _b.op(::Op::Mul, a, b), high = sign ? mulhs(a, b) : _b.op(::Op::MulHU, a, b);
     }
 }
 
@@ -91,7 +101,7 @@ void Lowering::multiply_low(const Insn& in, Value a, Value b, uint8_t live_flags
     if (bytes == 8) {
         low = _b.op(::Op::Mul, a, b);
         if (live_flags) {
-            const Value high = _b.op(::Op::MulHS, a, b);
+            const Value high = mulhs(a, b);
             more = is(::Op::Ne, high, _b.op(::Op::ShrA, low, _b.c(63)));
         }
     } else if (bytes == 4) {
@@ -346,7 +356,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             if (bytes == 8) {
                 const Value a = reg(kAx, 8, true), b = get(place(in), 8, in.rex);
                 const Value low = _b.op(::Op::Mul, a, b);
-                const Value high = _b.op(which == 5 ? ::Op::MulHS : ::Op::MulHU, a, b);
+                const Value high = which == 5 ? mulhs(a, b) : _b.op(::Op::MulHU, a, b);
                 set_reg(kAx, 8, low, true), set_reg(kDx, 8, high, true);
                 if (live_flags) {
                     const Value expected = which == 4 ? _b.c64(0) : _b.op(::Op::ShrA, low, _b.c(63));
@@ -425,11 +435,22 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
     }
     switch (op) {
     case 0x01: {
-        if (in.mod == 3 || (in.reg & 7u) != 7) return false;
+        if ((in.reg & 7u) != 7) return false;
         const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
         Block* const ring0 = _b.block();
         _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kLikely);
         _b.bb = ring0;
+        if (in.mod == 3) {
+            if (!_mode64 || (in.rm & 7u) != 0) return false; // SWAPGS
+            const size_t gs_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, gs) + offsetof(abi::x86::VmSeg, base);
+            const size_t kgs_off = offsetof(JitState, kernel_gs_base);
+            const Value a = kept(8, gs_off), b = kept(8, kgs_off);
+            keep(8, gs_off, b);
+            keep(8, kgs_off, a);
+            for (AddrCache& c : _env.addrs)
+                if (c.seg == kGs) c = AddrCache{};
+            return true;
+        }
         const Value ok = _b.call(helper(Helper::kInvlpg), {_state, _b.c(in.seg), offset(in)}, true);
         Block* const cont = _b.block();
         _b.br(ok, cont, leaving(rip_const(n.rip + in.len), false), RirBuilder::kLikely);
@@ -438,7 +459,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         return true;
     }
     case 0x20: {
-        if (in.mod != 3 || (in.reg & 7u) != 2) return false;
+        if (in.mod != 3 || in.reg != 2) return false;
         const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
         Block* const ring0 = _b.block();
         _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kLikely);
@@ -515,8 +536,106 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         set_reg(in.reg, gpr_bytes(), _b.select(is(::Op::Ne, v, _b.c(0)), _b.zext(bit, bytes), gpr(in.reg)), true);
         return true;
     }
-    default: return false;
+    default: return (_shape.direct & 8u) && plain_sse(n);
     }
+}
+
+bool Lowering::supports_sse(const Insn& in) const {
+    const uint32_t op = in.op & 0xFFu;
+    const bool f2 = in.rep == 0xF2, f3 = in.rep == 0xF3, p66 = in.p66 && !f2 && !f3;
+    if (f2) return op == 0x10 || op == 0x11 || op == 0x2A || op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5E;
+    if (p66 && (op == 0x2E || op == 0x2F)) return true;
+    if (p66 && (op == 0x57 || op == 0xEF) && in.mod == 3 && (in.reg & 15u) == (in.rm & 15u)) return true;
+    if (_mode64 && !f2 && ((!f3 && (op == 0x10 || op == 0x11 || op == 0x28 || op == 0x29)) || ((p66 || f3) && (op == 0x6F || op == 0x7F)))) return true;
+    return false;
+}
+
+bool Lowering::plain_sse(const JitInsn& n) {
+    const Insn& in = n.in;
+    if (!supports_sse(in)) return false;
+    const uint32_t op = in.op & 0xFFu, r = in.reg & 15u, rm = in.rm & 15u;
+    const bool mem = in.mod != 3, f2 = in.rep == 0xF2;
+    auto xmm_off = [](uint32_t idx) { return offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + (idx & 15u) * 16u; };
+    auto xmm_ptr = [&](uint32_t idx) { return _b.at(_state, static_cast<uint32_t>(xmm_off(idx))); };
+    auto zero_q = [&](size_t off) {
+        if (_b.wide) keep(8, off, _b.c64(0));
+        else keep(4, off, _b.c(0)), keep(4, off + 4u, _b.c(0));
+    };
+
+    if (f2) {
+        if (op == 0x10) { // MOVSD load
+            const Value v = mem ? load_f64(in.seg, offset(in)) : _b.fload(8, xmm_ptr(rm));
+            _b.fstore(8, xmm_ptr(r), v);
+            if (mem) zero_q(xmm_off(r) + 8u);
+            return true;
+        }
+        if (op == 0x11) { // MOVSD store
+            const Value v = _b.fload(8, xmm_ptr(r));
+            if (mem) store_f64(in.seg, offset(in), v);
+            else _b.fstore(8, xmm_ptr(rm), v);
+            return true;
+        }
+        if (op == 0x2A) { // CVTSI2SD
+            const uint32_t bytes = in.size == 8 ? 8u : 4u;
+            const Value iv = get(place(in), bytes, in.rex);
+            _b.fstore(8, xmm_ptr(r), _b.itof(bytes == 8 ? iv : _b.sext(iv, 4)));
+            return true;
+        }
+        const Value b = mem ? load_f64(in.seg, offset(in)) : _b.fload(8, xmm_ptr(rm));
+        Value res = nullptr;
+        if (op == 0x51) {
+            res = _b.funary(::Op::FSqrt, b);
+        } else {
+            const Value a = _b.fload(8, xmm_ptr(r));
+            const ::Op fo = op == 0x58 ? ::Op::FAdd : op == 0x59 ? ::Op::FMul : op == 0x5C ? ::Op::FSub : ::Op::FDiv;
+            res = _b.fop(fo, a, b);
+        }
+        _b.fstore(8, xmm_ptr(r), res);
+        return true;
+    }
+    if (op == 0x2E || op == 0x2F) { // UCOMISD / COMISD
+        const Value a = _b.fload(8, xmm_ptr(r));
+        const Value b = mem ? load_f64(in.seg, offset(in)) : _b.fload(8, xmm_ptr(rm));
+        const Value lt = _b.fcmp(::Op::FLt, a, b);
+        const Value eq = _b.fcmp(::Op::FEq, a, b);
+        const Value gt = _b.fcmp(::Op::FLt, b, a);
+        const Value un = _b.op(::Op::Xor, _b.op(::Op::Or, _b.op(::Op::Or, lt, eq), gt), _b.c(1));
+        const Value cf = _b.op(::Op::Or, lt, un);
+        const Value zf = _b.op(::Op::Or, eq, un);
+        const Value fl = _b.op(::Op::Or, _b.op(::Op::Or, cf, _b.op(::Op::Shl, zf, _b.c(6))), _b.op(::Op::Shl, un, _b.c(2)));
+        const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+        keep(4, rf_off, _b.op(::Op::Or, _b.op(::Op::And, kept(4, rf_off), _b.c(~0x8D5u)), fl));
+        set_flags({});
+        return true;
+    }
+    if (op == 0x57 || op == 0xEF) { // XORPD / PXOR self-zero
+        zero_q(xmm_off(r));
+        zero_q(xmm_off(r) + 8u);
+        return true;
+    }
+    // 16-byte MOVUPS / MOVAPS / MOVDQA / MOVDQU (64-bit mode)
+    const bool is_store = op == 0x11 || op == 0x29 || op == 0x7F;
+    if (is_store) {
+        const Value lo = kept(8, xmm_off(r)), hi = kept(8, xmm_off(r) + 8u);
+        if (mem) {
+            const Value addr = access(in.seg, offset(in), 16, true, retry());
+            _b.store(8, addr, lo);
+            _b.store(8, _b.at(addr, 8), hi);
+        } else {
+            keep(8, xmm_off(rm), lo);
+            keep(8, xmm_off(rm) + 8u, hi);
+        }
+    } else {
+        if (mem) {
+            const Value addr = access(in.seg, offset(in), 16, false, retry());
+            keep(8, xmm_off(r), _b.load(8, addr));
+            keep(8, xmm_off(r) + 8u, _b.load(8, _b.at(addr, 8)));
+        } else {
+            keep(8, xmm_off(r), kept(8, xmm_off(rm)));
+            keep(8, xmm_off(r) + 8u, kept(8, xmm_off(rm) + 8u));
+        }
+    }
+    return true;
 }
 
 bool Lowering::supports_x87(const Insn& in) {

@@ -23,7 +23,7 @@ bool Vm::create_software(uint64_t bytes, bool user) {
     _software = true;
     _caps = {};
     _caps.backend = abi::kVmBackendNone;
-    _caps.caps = abi::kVmCapRealMode | (user ? abi::kVmCapUser32 : abi::kVmCapProtected32) | abi::kVmCapIrqInject;
+    _caps.caps = abi::kVmCapRealMode | (user ? abi::kVmCapUser32 : (abi::kVmCapProtected32 | abi::kVmCapLong64 | abi::kVmCapNestedPaging)) | abi::kVmCapIrqInject;
     _caps.max_vcpus = 1;
     _caps.max_gpa = 1ull << 32;
     _ram = static_cast<uint8_t*>(calloc(1, bytes));

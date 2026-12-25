@@ -309,9 +309,10 @@ Value Lowering::checked(Value rip, uint32_t bytes) {
 }
 
 static Flow region_flow(const Insn& in) {
-    if (in.op == 0xCD || in.op == 0xCF) return Flow::kLeave;
+    if (in.op == 0xCD || in.op == 0xCF || in.op == (kOp0F | 0x05) || in.op == (kOp0F | 0x07)) return Flow::kLeave;
     if (in.op == 0xFA || in.op == 0xFB || in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9) || in.op == 0x8E ||
-        (in.op == (kOp0F | 0x20) && in.mod == 3 && (in.reg & 7u) == 2) || (in.op == (kOp0F | 0x01) && in.mod != 3 && (in.reg & 7u) == 7))
+        (in.op == (kOp0F | 0x20) && in.mod == 3 && in.reg == 2) ||
+        (in.op == (kOp0F | 0x01) && ((in.mod != 3 && (in.reg & 7u) == 7) || (in.mod == 3 && (in.reg & 7u) == 7 && (in.rm & 7u) == 0))))
         return Flow::kPlain;
     return flow(in);
 }
@@ -348,7 +349,7 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
             if (which == 2) push(in.size, rip_const(b.next_rip));
             return leave(to, cost);
         }
-        if (in.op == 0xCD || in.op == 0xCF) {
+        if (in.op == 0xCD || in.op == 0xCF || in.op == (kOp0F | 0x05) || in.op == (kOp0F | 0x07)) {
             const Value rem = _b.op(::Op::Sub, _b.sext(load_budget(), 4), _b.c(cost));
             store_budget(rem);
             sync_state();
@@ -468,7 +469,7 @@ void Lowering::analyze() {
         if (fl == Flow::kLeave) {
             if (op == 0xE8 || op == 0xC2 || op == 0xC3) {
                 used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
-            } else if (op == 0xCD || op == 0xCF) {
+            } else if (op == 0xCD || op == 0xCF || op == (kOp0F | 0x05) || op == (kOp0F | 0x07)) {
                 uses_mem = true, uses_flags = true, inf.reads = kAllFlags, inf.retry = true;
             } else if (op == 0xFF) {
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex);
@@ -506,10 +507,13 @@ void Lowering::analyze() {
                 } else {
                     fallback();
                 }
-            } else if (op2 == 0x20 && in.mod == 3 && (in.reg & 7u) == 2) { // MOV r32/r64, CR2
+            } else if (op2 == 0x20 && in.mod == 3 && in.reg == 2) { // MOV r32/r64, CR2
                 written |= gpr_bit(in.rm, gpr_bytes(), true), inf.retry = true;
-            } else if (op2 == 0x01 && in.mod != 3 && (in.reg & 7u) == 7) { // INVLPG
-                inf.retry = true;
+            } else if (op2 == 0x01 && ((in.mod != 3 && (in.reg & 7u) == 7) || (_mode64 && in.mod == 3 && (in.reg & 7u) == 7 && (in.rm & 7u) == 0))) { // INVLPG / SWAPGS
+                uses_mem = true, inf.retry = true;
+            } else if ((_shape.direct & 8u) && supports_sse(in)) {
+                if (op2 == 0x2A && in.mod == 3) used |= gpr_bit(in.rm, in.size == 8 ? 8u : 4u, in.rex);
+                if (op2 == 0x2E || op2 == 0x2F) inf.writes = kAllFlags, writes_flags = true;
             } else if (op2 == 0xA0 || op2 == 0xA8) { // PUSH FS / GS
                 used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
             } else if (op2 == 0xA1 || op2 == 0xA9) { // POP FS / GS (same-selector fast path)
@@ -894,8 +898,6 @@ void Lowering::run() {
     }
     if (_uses_mem) {
         if (_mode64) {
-            _seg_base[kFs] = kept(8, kRegs + offsetof(abi::x86::VmRegs, fs) + offsetof(abi::x86::VmSeg, base));
-            _seg_base[kGs] = kept(8, kRegs + offsetof(abi::x86::VmRegs, gs) + offsetof(abi::x86::VmSeg, base));
             _lines_base = kept(sizeof(uintptr_t), offsetof(JitState, lines64));
         } else {
             for (uint32_t s = 0; s < 6; ++s) {
@@ -1182,7 +1184,7 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
     constexpr const char* kEntry = "vrtl_region";
     IRFunc* const f = function(m, kEntry, IT_VOID, 1);
     f->exported = true;
-    Lowering(f, m.wordBits == 64, r, calls, opt_level == 0, jit).run();
+    Lowering(f, m.wordBits == 64, r, calls, opt_level == 0, jit, (t->features & FT_MULHS) != 0).run();
 
     CompileOptions options;
     options.optLevel = opt_level;
