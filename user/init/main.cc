@@ -210,6 +210,25 @@ void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
     ++restarts;
 }
 
+// Whether the writer holds kCapSuper, by the last "caps=" of its status: its name may contain one, too
+bool writer_has_super(abi::IoRing& ring, uint32_t pid) {
+    char path[32];
+    (void)usr::fmt_buf(path, "/proc/%u/status", static_cast<unsigned>(pid));
+    usr::Vec<char> text;
+    if (pid == 0 || !usr::read_all(ring, path, text)) return false;
+    const char* caps = nullptr;
+    for (const char* p = text.data(); *p; ++p)
+        if (starts_with(p, " caps=0x")) caps = p + 8;
+    uint32_t v = 0;
+    for (const char* p = caps; p && *p && *p != ' '; ++p) {
+        const char c = *p;
+        if (c >= '0' && c <= '9') v = v << 4 | static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') v = v << 4 | static_cast<uint32_t>(c - 'a' + 10);
+        else return false;
+    }
+    return (v & abi::kCapSuper) != 0;
+}
+
 bool file_contains(abi::IoRing& ring, const char* path, const char* tag) {
     usr::Vec<char> text;
     if (!usr::read_all(ring, path, text)) return false;
@@ -1116,9 +1135,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     d->gave_up = false;
                 }
             } else if (starts_with(cmd, "kill ")) {
-                // Ends a core service as a crash would, for tests of its supervision and of its clients
+                // Ends a core service as a crash would, for tests of its supervision and of its clients; kKill needs kCapSuper
                 failed = true;
-                for (size_t i = 0; i < kCoreSvcs; ++i) {
+                if (!writer_has_super(ring, msg.client_id)) error = abi::kErrPerm;
+                else for (size_t i = 0; i < kCoreSvcs; ++i) {
                     const int32_t live = str_eq(svcs[i].name, cmd + 5) ? find_live_pid(ring, svcs[i].name, svcs[i].pid) : -1;
                     if (live > 0) failed = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(live), 0, 0, 0, 24)) != abi::kErrOk;
                 }

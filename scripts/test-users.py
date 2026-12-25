@@ -248,7 +248,7 @@ def test_files(g):
     g.user("ann", "echo x > /dev/blk0", False)
     g.user("ann", "cat /proc/cmdline", False)
     # What a blocked task waits for: only for who may debug it (kCapSuper, or its parent of the same user), also
-    # through a descriptor kept across setuid. The login shell of root has no kCapSuper.
+    # through a descriptor kept across setuid. cat, started by the login shell of root, has no kCapSuper.
     def no_wait(line):
         out = g.check(line, True, "name=init")
         if " wait=" in out:
@@ -261,6 +261,17 @@ def test_files(g):
     g.user("ann", "dbg -c c /bin/env", True, "ended, code 0")
     g.user("ann", "cat /dev/drivers > /dev/null", True)
     g.user("ann", "echo stop ext2-srv > /proc/svc", False)
+    # Ending a server needs kCapSuper, which uid 0 alone does not give: cat, started by the shell, has none
+    svc = lambda: re.search(r"tmpfs-srv:#(\d+)", g.run("cat /proc/svc")[0])
+    before = svc()
+    g.check("echo kill tmpfs-srv | cat > /proc/svc", False)
+    time.sleep(1)
+    after = svc()
+    good = bool(before and after and before.group(1) == after.group(1))
+    g.passed += good
+    g.failed += not good
+    if not good:
+        print(f"FAIL: kill by uid 0 without kCapSuper: tmpfs-srv {before and before.group(1)} -> {after and after.group(1)}")
     g.user("ann", "passwd ann", False)
 
 

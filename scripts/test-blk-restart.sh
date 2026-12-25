@@ -5,30 +5,34 @@
 #
 # Needs the test image with the POSIX shell: make ARCH=x86_64 INTERACTIVE=1 DISK_IMG=build/test-disk.img all build/test-disk.img
 # The root grows to 80 MiB and the guest has 128 MiB, so that files outrun the caches of ext2-srv and blk-srv.
-# STOP=restart ends blk-srv in order (it syncs first), PORT the rshd forward. The guest prints "[blk] ...: new server".
+# STOP=restart ends blk-srv in order (it syncs first). The guest prints "[blk] ...: new server".
+# The commands go to the shell of init on the serial console: only kCapSuper may end a server.
 set -u
 cd "$(dirname "$0")/.."
-PORT=${PORT:-25234} WAIT=${WAIT:-65} # 60 s of a stable blk-srv start the crash count of init anew
+WAIT=${WAIT:-65} # 60 s of a stable blk-srv start the crash count of init anew
 dir=tmp/blk-restart
 mkdir -p $dir
 qpid=
 boot() {
   rm -f $dir/serial$1.log
-  nice -n 10 qemu-system-x86_64 -machine pc -smp 2 -display none -no-reboot -m 128M -serial file:$dir/serial$1.log -monitor none \
+  nice -n 10 qemu-system-x86_64 -machine pc -smp 2 -display none -no-reboot -m 128M -monitor none \
+    -chardev socket,id=con,path=$dir/con.sock,server=on,wait=off,logfile=$dir/serial$1.log -serial chardev:con \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
     -drive file=$dir/disk.img,format=raw,if=none,id=hd0 -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -drive file=$dir/raw.img,format=raw,if=none,id=hd1 -device virtio-blk-pci,drive=hd1,disable-modern=on \
-    -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$PORT-:2323 -device virtio-net-pci,netdev=net0,disable-modern=on \
-    -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI -append 'root=/dev/blk0p2 rshd.password=dbg' &
+    -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI -append 'root=/dev/blk0p2' &
   qpid=$!
-  for _ in $(seq 1 120); do grep -aq "remote login on tcp" $dir/serial$1.log 2>/dev/null && return 0; sleep 1; done
-  echo "boot $1: no rshd"; kill $qpid; exit 1
+  for _ in $(seq 1 120); do
+    sleep 1; printf 'echo shell$((6*7))\r\n' | timeout 2 socat - UNIX-CONNECT:$dir/con.sock >/dev/null 2>&1
+    grep -aq "shell42" $dir/serial$1.log 2>/dev/null && return 0
+  done
+  echo "boot $1: no shell"; kill $qpid; exit 1
 }
 session() { # lines for the shell, WAIT seconds apart
   local out=$1; shift
   sleep 3
-  { sleep 2; printf 'dbg\r\n'; sleep 2; for l in "$@"; do printf '%s\r\n' "$l"; sleep $WAIT; done; printf 'poweroff\r\n'; sleep 5; } \
-    | timeout 900 socat - TCP:127.0.0.1:$PORT | tr -d '\r' > $out
+  { sleep 2; for l in "$@"; do printf '%s\r\n' "$l"; sleep $WAIT; done; printf 'poweroff\r\n'; sleep 5; } \
+    | timeout 900 socat - UNIX-CONNECT:$dir/con.sock | tr -d '\r' > $out
   sleep 5; kill $qpid 2>/dev/null; wait $qpid 2>/dev/null
 }
 
@@ -59,6 +63,8 @@ grep -q "krnl sh (type" $dir/session1.txt && echo "blk-restart: the image has th
 results=$(cat $dir/session1.txt $dir/session2.txt | grep -o '^[wcrd][0-9]*=[0-9]*')
 echo $results
 want='w0=0 c0=0 w1=0 c1=0 w2=0 c2=0 r0=0 c0=0 c1=0 c2=0 d=0'
-if [ "$fsck" = 0 ] && [ "$(echo $results)" = "$want" ]; then echo "blk-restart: PASS"; rm -rf $dir; exit 0; fi
+starts=$(grep -ac "\[init\] blk-srv #.* started again" $dir/serial1.log) # at least one per line of the session
+echo "blk-srv started again $starts times"
+if [ "$fsck" = 0 ] && [ "$(echo $results)" = "$want" ] && { [ "${STOP:-kill}" != kill ] || [ "$starts" -ge 5 ]; }; then echo "blk-restart: PASS"; rm -rf $dir; exit 0; fi
 echo "blk-restart: FAIL (e2fsck $fsck, logs in $dir)"
 exit 1
