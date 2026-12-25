@@ -8,8 +8,10 @@
 
 #include "core/util/sw_pipe_fixed.h"
 #include "drivers/common/test/model.h"
+#include <fcntl.h>
 #include <functional>
 #include <set>
+#include <unistd.h>
 
 using namespace soft;
 namespace i2c {
@@ -105,8 +107,9 @@ std::string g_where;
 fb::FbDev* dev() { return g_rig.dev; }
 std::vector<uint8_t>& vram() { return *g_rig.vram; }
 
-// Scene selector: FIXED_SCENE="<card>, scene <n>" draws only that picture scene, ends the test after it and prints
-// FIXED_RNG; the other scenes skip their draws, not their random numbers. FIXED_RNG with it jumps there, no other tests.
+// Scene selector: FIXED_SCENE="<card>, scene <n>" reports only that picture scene, ends the test after it and prints
+// FIXED_RNG; the scenes before it run in full without output, so it is the full run's scene. FIXED_RNG with it jumps
+// there, no other tests.
 // FIXED_PASS=<k>: in the k-th test_pictures of that card.
 struct SceneSel {
     std::string where;
@@ -786,11 +789,27 @@ LodRefs lod_refs(P::State& st, uint32_t units, const std::function<void()>& refe
 void test_pictures(uint32_t rounds) {
     const SceneSel& sel = scene_sel();
     static uint32_t passes;
-    const bool mine = sel.where.rfind(g_rig.name + ", scene ", 0) == 0 && !sel.where.empty() && ++passes == sel.pass;
-    if (sel.jump && !mine) return;
     if (sel.jump) g_seed = sel.rng[0];
     const uint64_t rng0 = g_seed;
     g_rig.open();
+    // the rig names its board in open()
+    const bool mine = !sel.where.empty() && sel.where.rfind(g_rig.name + ", scene ", 0) == 0 && ++passes == sel.pass;
+    if (sel.jump && !mine) return;
+    // the scenes before the selected one without output: stdout to /dev/null
+    struct Quiet {
+        int saved = -1;
+        void on() {
+            if (saved >= 0) return;
+            fflush(stdout), saved = dup(1);
+            const int null = ::open("/dev/null", O_WRONLY);
+            if (null >= 0) dup2(null, 1), close(null);
+        }
+        void off() {
+            if (saved < 0) return;
+            fflush(stdout), dup2(saved, 1), close(saved), saved = -1;
+        }
+        ~Quiet() { off(); }
+    } quiet;
     g_where = g_rig.name + ", old hooks";
     const uint64_t old = g_rig.old_hooks ? g_rig.old_hooks() : 0;
     const abi::PipeCaps& caps = g_rig.caps;
@@ -820,8 +839,9 @@ void test_pictures(uint32_t rounds) {
     bool picked = false;
     for (uint32_t round = sel.jump ? sel.round : 0; round < rounds && !picked; ++round) {
         g_where = g_rig.name + ", scene " + std::to_string(round);
-        const bool skip = !sel.where.empty() && (!mine || g_where != sel.where);
-        picked = !sel.where.empty() && !skip;
+        picked = mine && g_where == sel.where;
+        if (!sel.where.empty()) picked ? quiet.off() : quiet.on();
+        if (picked) g_pass = g_fail = 0; // its checks alone
         if (picked) printf("%s, pass %u: FIXED_RNG=%#llx:%#llx\n", g_where.c_str(), sel.pass, static_cast<unsigned long long>(rng0), static_cast<unsigned long long>(g_seed));
         std::unique_ptr<P::State> st(new_state(*f));
         *f = {};
@@ -937,10 +957,6 @@ void test_pictures(uint32_t rounds) {
             }
             if (g_rig.old_hooks && one_in(5)) check(g_rig.old_hooks() == old, "%s: the old hooks draw something else", g_where.c_str());
         };
-        if (skip) {
-            copies();
-            continue;
-        }
         // the software has no stipple in this path: what it leaves out comes back from a copy
         const std::vector<uint32_t> before[2] = {pixels(st->color[0], false), pixels(st->zs, false)};
         g_notes.clear();
@@ -959,7 +975,7 @@ void test_pictures(uint32_t rounds) {
         const bool op_note = g_notes.erase("stencil operation");
         if (!gpusrv::g_fixed_exact_sw && dev()->fixed_exact) { // FIXED_CLOSEST: a closest mode is drawn and logged, compared only when it saturates stencil
             check(!g_notes.empty() || op_note || dev()->fixed_exact(dev(), *st), "%s: closest mode without a note", g_where.c_str());
-            if (!g_notes.empty()) { // the copies as a skipped scene has them: FIXED_SCENE reaches the same numbers
+            if (!g_notes.empty()) {
                 ++t.closest, copies();
                 continue;
             }
@@ -1144,6 +1160,7 @@ void test_pictures(uint32_t rounds) {
         }
         copies();
     }
+    quiet.off();
     if (picked) {
         printf("%s: %d checks, %d failed\n", g_where.c_str(), g_pass + g_fail, g_fail);
         fflush(stdout);
