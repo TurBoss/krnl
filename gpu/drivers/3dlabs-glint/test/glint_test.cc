@@ -185,6 +185,7 @@ void test_boards_3d(uint32_t rounds, uint64_t seed) {
             test_pictures(rounds);
             g_record = false, frames[k] = g_frames;
         }
+        if (jumping()) continue; // FIXED_RNG draws one scene of one board
         size_t at = 0;
         while (at < frames[0].size() && at < frames[1].size() && frames[0][at] == frames[1][at]) ++at;
         check(!frames[0].empty() && frames[0] == frames[1], "%s and %s: %zu and %zu pictures, the same up to %zu", delta.name, alone.name,
