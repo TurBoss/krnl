@@ -277,7 +277,7 @@ void add_device(const hal::PlatformDevice& dev) {
 }
 
 void find_devices(const hal::fdt::FdtView* fdt) {
-    size_t nodes = 9; // those added below
+    size_t nodes = 10; // those added below
     if (fdt) fdt->walk([&](const hal::fdt::Node& n) { nodes += hal::fdt::match_platform_kind(n, nullptr) != 0u; });
     g_platform_devs = static_cast<hal::PlatformDevice*>(g_mem.alloc(nodes * sizeof(hal::PlatformDevice), ~0u));
     if (!g_platform_devs) return;
@@ -299,6 +299,8 @@ void find_devices(const hal::fdt::FdtView* fdt) {
     }
     add_device({.phys = g_chip->peri + kMboxOffset, .size = 0x40u, .irq = 0u, .kind = abi::kPlatformBcmVc4Disp});
     add_device({.phys = g_chip->peri + kMboxOffset, .size = 0x40u, .irq = 0u, .kind = abi::kPlatformBcmThermal});
+    // Its driver powers it up. Linux arch/arm/boot/dts/broadcom/bcm2835-common.dtsi:138
+    add_device({.phys = g_chip->peri + 0xC00000u, .size = 0x1000u, .irq = 10u, .kind = abi::kPlatformBcmV3d, .compat = "brcm,bcm2835-v3d"});
     // I2C on pins 3 and 5 of the header, on the first boards the other controller. Then SPI 0.
     uint32_t revision[2] = {};
     const bool first = mbox_tag(hal::bcm::kTagGetBoardRevision, revision) && hal::bcm::first_header(revision[0]);

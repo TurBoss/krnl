@@ -179,6 +179,13 @@ built rp1 tests/host/rp1-test/build.sh && check rp1 objs/host/rp1-test/rp1_test
 built cadence_gem tests/host/gem-test/build.sh && check cadence_gem objs/host/gem-test/gem_test
 # USB Ethernet of the LAN95xx and LAN78xx against models of the chips
 built usb_lan tests/host/usb-lan/build.sh && check usb_lan objs/host/usb-lan/usb_lan_test
+# 3D of the Raspberry Pi 0 to 3: compiler, packets, jobs and pictures on models of the V3D and its QPUs
+for t in qpu cg cl job; do
+    sel vc4_$t && check vc4_$t sh gpu/drivers/bcm-vc4/test/run_$t.sh
+done
+rm -f $B/vc4.caps
+sel vc4_draw && VC4_CAPS_OUT=$PWD/$B/vc4.caps check vc4_draw sh gpu/drivers/bcm-vc4/test/run_draw.sh
+[ -x $B/gl_glsl_test ] && [ -s $B/vc4.caps ] && sel vc4_draw && check "gl_glsl_test bcm-vc4 caps" $B/gl_glsl_test caps $B/vc4.caps -v21
 # Headphone jack and random numbers of the Raspberry Pi against register models
 built bcm_pwm tests/host/bcm-pwm/build.sh && check bcm_pwm objs/host/bcm-pwm/bcm_pwm_test
 built bcm_hdmi tests/host/bcm-hdmi/build.sh && check bcm_hdmi objs/host/bcm-hdmi/bcm_hdmi_test

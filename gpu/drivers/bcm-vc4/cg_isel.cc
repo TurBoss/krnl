@@ -873,11 +873,17 @@ bool Sel::tex(const sh::Inst& in) {
         ++n;
         emit(i);
     };
-    if (L.cube) put(wr::kTmu0R, coord[2]);
-    else if (key.border) put(wr::kTmu0R, vreg(mov(ukind(UniformKind::kTexBorder, in.unit))));
-    put(wr::kTmu0T, coord[1]);
-    if (lod.k != Opd::K::kNone) put(wr::kTmu0B, lod);
-    put(wr::kTmu0S, coord[0]);
+    if (key.rows) {
+        const Opd x = ftoi(fmulv(coord[0], ukind(UniformKind::kTexSizeX, in.unit))), y = ftoi(fmulv(coord[1], ukind(UniformKind::kTexSizeY, in.unit)));
+        const Opd row = vm(MulOp::kMul24, y, ukind(UniformKind::kTexP1, in.unit));
+        A(AddOp::kAdd, dperi(wr::kTmu0S), va(AddOp::kAdd, row, va(AddOp::kShl, x, simm(2))), ukind(UniformKind::kTexP0, in.unit));
+    } else {
+        if (L.cube) put(wr::kTmu0R, coord[2]);
+        else if (key.border) put(wr::kTmu0R, vreg(mov(ukind(UniformKind::kTexBorder, in.unit))));
+        put(wr::kTmu0T, coord[1]);
+        if (lod.k != Opd::K::kNone) put(wr::kTmu0B, lod);
+        put(wr::kTmu0S, coord[0]);
+    }
     fetch();
     SIG(Sig::kLdtmu0);
 
@@ -1082,6 +1088,7 @@ bool Sel::fs_prologue() {
         case sh::Sem::kPointCoord:
             if (px == kNone) d[0] = mov(simm(0)), d[1] = mov(simm(0));
             else d[0] = px, d[1] = fk->point_coord_upper_left ? keep(va(AddOp::kFsub, kf(1.0f), vreg(py))) : py;
+            if (mask & 8) d[3] = mov(kf(1.0f));
             break;
         case sh::Sem::kGeneric: case sh::Sem::kColor: case sh::Sem::kTexCoord: case sh::Sem::kFog: case sh::Sem::kClipDist: {
             const bool flat = io.interp == sh::Interp::kFlat || (io.sem == sh::Sem::kColor && fk->flat_colors);
@@ -1430,8 +1437,7 @@ bool Sel::vs_epilogue() {
         MOV(dperi(wr::kVpm), v);
         ++out.vpm_out;
     };
-    if (coord)
-        for (const Opd& o : p) st(o);
+    for (uint32_t c = 0; coord && c < 4; ++c) st(c == 2 && vk->clip_half_z ? va(AddOp::kFsub, va(AddOp::kFadd, p[2], p[2]), p[3]) : p[c]);
     // 1/16 pixels from the centre of the viewport: the bias rounds to the nearest where the conversion truncates
     const uint32_t xy = nv(kFileA);
     for (uint32_t c = 0; c < 2; ++c) {

@@ -24,7 +24,7 @@ enum class UniformKind : uint8_t {
     kCbufWord,         // word at byte offset b of constant buffer a
     kCbufAddr,         // GPU address of constant buffer a, plus byte offset b
     kTexP0,            // texture unit a: address, type, cube bit, levels
-    kTexP1,            // size, filters, wrap modes
+    kTexP1,            // size, filters, wrap modes; TexKey::rows: bytes of a row
     kTexP2,            // cube face stride | value (bit 0: the bias is the level)
     kTexBorder,        // border colour as a texel of the unit's format
     kTexScaleX,        // f32: 1 / width, for rectangles
@@ -72,6 +72,9 @@ struct TexKey {
     enum Lod : uint8_t { kHardware, kFixed, kShader } lod = kHardware;
     bool mirror_s = false, mirror_t = false; // mirrored once: the magnitude of the coordinate
     bool srgb = false;                  // colours decode to linear after the filter
+    // Rows of 32-bit pixels at kTexP0, kTexP1 bytes apart, read by address: HW-2898, the TMU's own raster order
+    // needs widths that are powers of two (reference guide page 109)
+    bool rows = false;
     bool operator==(const TexKey&) const = default;
 };
 
@@ -97,6 +100,7 @@ struct VsKey {
     const VaryingSlot* varyings = nullptr; // Program::fs_inputs of the fragment program
     uint32_t num_varyings = 0;
     bool point_size = false;               // the shader's point size goes to the VPM
+    bool clip_half_z = false;              // the near plane is z = 0: the hardware clips at -w
     abi::PipeFmt attr[kMaxAttribs] = {};   // vertex format of each location, kNone: four floats
 };
 

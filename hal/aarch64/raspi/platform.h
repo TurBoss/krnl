@@ -345,6 +345,7 @@ struct Platform {
                               [&](uint32_t id, uint32_t (&v)[2]) { return mbox->tag(direct, id, v, 2); },
                               [&](const hal::PlatformDevice& dev) { (void)add(dev); }, r32, w32);
         if (fdt && pi4) discover_v3d(*fdt);
+        if (!pi4) (void)add({.phys = g_board->peripherals + 0xC00000u, .size = 0x1000u, .irq = 10u, .kind = abi::kPlatformBcmV3d, .compat = "brcm,bcm2835-v3d"});
     }
 
     void random_numbers(const FdtView* fdt) {

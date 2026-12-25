@@ -567,8 +567,8 @@ void run_vs(const char* name, const sh::Module& m, const VsKey& key, const Env& 
             auto got = [&] { return row < s.vpm_out.size() ? s.vpm_out[row++][l] : 0xfeedfaceu; };
             const float x = f(out(pos, 0, l)), y = f(out(pos, 1, l)), z = f(out(pos, 2, l)), rcp = 1.0f / f(out(pos, 3, l));
             for (uint32_t c = 0; coord && c < 4; ++c) {
-                const uint32_t g = got();
-                EXPECT(close(g, out(pos, c, l), true, 2e-6f), "clip %u lane %d: %g want %g", c, l, f(g), f(out(pos, c, l)));
+                const uint32_t g = got(), want = c == 2 && key.clip_half_z ? u(2.0f * z - f(out(pos, 3, l))) : out(pos, c, l);
+                EXPECT(close(g, want, true, 2e-6f), "clip %u lane %d: %g want %g", c, l, f(g), f(want));
             }
             const uint32_t xy = got();
             const float sx = x * env.vp[0] * 16.0f * rcp, sy = y * env.vp[1] * 16.0f * rcp;
@@ -783,6 +783,8 @@ void t_vertex() {
     v.run("transform", e);
     v.key.point_size = true, v.key.attr[2] = PipeFmt::kR32G32Float;
     v.run("transform with point size", e);
+    v.key.clip_half_z = true;
+    v.run("transform with a depth range from 0", e);
 }
 
 void t_vertex_loops() {

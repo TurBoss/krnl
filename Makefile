@@ -3230,6 +3230,8 @@ QCOM_ADRENO_SRCS := driver chip hfi rpmh mmu gmu gpu layout cs fmt desc border i
 QCOM_ADRENO_OBJS := $(patsubst %,$(USER_DIR)/fb_qcom_adreno_%.o,$(QCOM_ADRENO_SRCS))
 BCM_V3D_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_v3d_%.o,driver device mem job selftest arena batch pipe texture state cl_decode qpu tiling \
 	draw clear blit query cg_isel cg_ra cg_sched)
+BCM_VC4_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_vc4_%.o,driver device power job selftest batch pipe texture tiling state cl_decode qpu \
+	draw clear query cg_isel cg_ra cg_sched)
 VIVANTE_GC_OBJS := $(patsubst %,$(USER_DIR)/fb_vivante_gc_%.o,driver hwdb device mem batch selftest cg tex pipe draw)
 NVIDIA_TEGRA_SRCS := driver core_krnl mem_krnl accel2d soc mmu host1x device gr2d dc hdmi ddc disp_clk \
 	gr3d_tex gr3d_job gr3d_prog gr3d_draw gr3d_pipe gr3d_fallback fp/gfp_emit fp/gfp_front fp/gfp_opt fp/gfp_sched
@@ -3250,8 +3252,9 @@ FB_PLATFORM_i860 := samsung-magic2-fb
 # Apple DCP and AGX are probed from gpu-srv main.cc through weak symbols
 FB_OBJS_apple-dcp := $(USER_DIR)/fb_apple_dcp.o
 FB_OBJS_apple-agx := $(USER_DIR)/fb_apple_agx.o $(patsubst %,$(USER_DIR)/fb_apple_agx_%.o,isa cg cg_ra desc format layout encode hooks gs fwmem fw submit scratch)
-FB_OBJS_bcm-vc4 := $(USER_DIR)/fb_bcm_vc4.o
+FB_OBJS_bcm-vc4 := $(BCM_VC4_OBJS)
 FB_PROBE_bcm-vc4 := X(kPlatformBcmVc4Disp,probe_bcm_vc4)
+FB_RENDER_bcm-vc4 := X(attach_bcm_vc4_v3d,kOnPlatformFb)
 FB_OBJS_bcm-v3d := $(BCM_V3D_OBJS)
 FB_RENDER_bcm-v3d := X(attach_bcm_v3d,kOnPlatformFb)
 FB_OBJS_nvidia-tegra := $(NVIDIA_TEGRA_OBJS)
@@ -3584,11 +3587,13 @@ $(USER_DIR)/fb_boot.o: gpu/drivers/boot-fb/driver.cc gpu/drivers/boot-fb/de2.h u
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_bcm_vc4.o: gpu/drivers/bcm-vc4/driver.cc $(FB_DRV_H) gpu/drivers/common/mode.h user/common/hwio.h user/common/klog.h $(ABI_HDRS)
+BCM_VC4_HDRS := $(wildcard gpu/drivers/bcm-vc4/*.h) $(wildcard gpu/drivers/bcm-common/*.h) include/hal/bcm_mbox.h $(FB_DRV_H) $(ABI_HDRS) \
+	$(wildcard gpu/core/*.h) $(wildcard gpu/core/util/*.h) $(wildcard gpu/core/shader/*.h) gpu/drivers/common/mode.h \
+	user/common/hwio.h user/common/klog.h user/common/ring_client.h user/common/pci_client.h
+$(USER_DIR)/fb_bcm_vc4_%.o: gpu/drivers/bcm-vc4/%.cc $(BCM_VC4_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
-
-BCM_V3D_HDRS := $(wildcard gpu/drivers/bcm-v3d/*.h) include/hal/bcm_mbox.h gpu/core/util/range_heap.h $(FB_DRV_H) $(ABI_HDRS) \
+BCM_V3D_HDRS := $(wildcard gpu/drivers/bcm-v3d/*.h) $(wildcard gpu/drivers/bcm-common/*.h) include/hal/bcm_mbox.h gpu/core/util/range_heap.h $(FB_DRV_H) $(ABI_HDRS) \
 	user/common/hwio.h user/common/klog.h user/common/ring_client.h user/common/pci_client.h user/common/lru_cache.h
 $(USER_DIR)/fb_bcm_v3d_%.o: gpu/drivers/bcm-v3d/%.cc $(BCM_V3D_HDRS)
 	@mkdir -p $(dir $@)

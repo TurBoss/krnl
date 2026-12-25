@@ -63,6 +63,8 @@ struct Sim {
     std::vector<L16> vpm_in;
     L16 x{}, y{}, ms{}, rev{}, dest{};
     L16 zpass{};                                // lanes that pass depth and stencil
+    std::function<void(Sim&)> on_z;             // sets zpass from z_value and z_mask, if given
+    uint32_t stream_base = kStreamBase;         // address of the uniforms
     std::function<L16(const Lookup&)> tmu;
     uint64_t limit = 1u << 26;
     // State
@@ -404,17 +406,17 @@ struct Sim {
         }
         switch (w) {
         case wr::kUnifAddr:
-            if (v[0] < kStreamBase || (v[0] - kStreamBase) / 4 > uniforms.size()) return err("stream address");
-            unif_ = (v[0] - kStreamBase) / 4, unif_at_ = t_;
+            if (v[0] < stream_base || (v[0] - stream_base) / 4 > uniforms.size()) return err("stream address");
+            unif_ = (v[0] - stream_base) / 4, unif_at_ = t_;
             return true;
         case wr::kStencil: stencil.push_back(v[0]); return true;
         case wr::kTlbZ:
             if (z_written || color_written) return err("Z written late or twice");
             z_written = true, z_value = v;
-            for (int l = 0; l < kLanes; ++l) {
-                z_mask[l] = pass[l] && ms[l];
+            for (int l = 0; l < kLanes; ++l) z_mask[l] = pass[l] && ms[l];
+            if (on_z) on_z(*this);
+            for (int l = 0; l < kLanes; ++l)
                 if (z_mask[l] && !zpass[l]) ms[l] = 0;
-            }
             return true;
         case wr::kTlbColor:
             if (color_written) return err("colour written twice");
