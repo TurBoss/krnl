@@ -13,7 +13,7 @@ common="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc g
       $d/ir3_isa.cc $d/ir3_cg.cc $d/ir3_ra.cc $d/ir3_emit.cc $d/test/ir3_emu.cc"
 srcs="$common $d/cs.cc $d/prog.cc $d/test/ir3_cg_test.cc $d/test/ir3_gfx_test.cc"
 obj() { echo "objs/ir3-cg-test/$(echo "$1" | tr / _).o"; }
-for f in $srcs; do host_stale "$(obj "$f")" && echo "$f"; done | xargs -r -P "${JOBS:-6}" -I{} sh -c '
+for f in $srcs; do host_stale "$(obj "$f")" && echo "$f"; done | xargs -r -P "${JOBS:-4}" -I{} sh -c '
     ${CXX:-g++} $IR3_FLAGS -MD -c "{}" -o objs/ir3-cg-test/$(echo "{}" | tr / _).o' || exit 1
 link() { # binary, sources
     bin=objs/ir3-cg-test/$1

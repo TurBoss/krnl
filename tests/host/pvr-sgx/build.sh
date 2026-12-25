@@ -12,5 +12,5 @@ SRC="tests/host/pvr-sgx/*.cc gpu/drivers/pvr-sgx/*.cc gpu/drivers/ingenic-sgx/*.
     gpu/core/shader/spirv.cc gpu/core/shader/glsl/*.cc tests/host/shader-test/host_usr.cc gpu/core/pipe.cc gpu/core/util/sw_pipe*.cc gpu/core/util/sw_2d*.cc
     gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc gpu/core/util/sw_compute.cc"
 for f in $SRC; do echo "$f"; done |
-    xargs -P4 -I{} sh -c 'clang++ '"$F"' -c {} -o '"$O"'/$(echo {} | tr / _).o' || exit 1
+    xargs -P"${JOBS:-4}" -I{} sh -c 'clang++ '"$F"' -c {} -o '"$O"'/$(echo {} | tr / _).o' || exit 1
 clang++ -no-pie -fsanitize=undefined,bounds -fsanitize-trap=all "$O"/*.o rivr/build/librivr.a -lpthread -o "$O"/sgx_test

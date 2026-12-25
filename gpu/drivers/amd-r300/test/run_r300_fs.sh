@@ -3,6 +3,7 @@
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 cd "$(dirname "$0")/../../../.." || exit 1
+. scripts/host-jobs.sh
 out=objs/r300-fs-test
 mkdir -p $out
 . scripts/host-rivr.sh
@@ -12,19 +13,14 @@ stale() {
     for dep in $(sed -e 's/^[^:]*://' -e 's/\\$//' "$1.d"); do [ "$dep" -nt "$1" ] && return 0; done
     return 1
 }
-objs="" pids="" n=0
+objs=""
 for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc gpu/core/shader/glsl/*.cc gpu/drivers/amd-r300/r300_us.cc gpu/drivers/amd-r300/r300_fs.cc \
          gpu/drivers/amd-r300/test/r300_fs_test.cc; do
     o=$out/$(echo "$f" | tr / _).o
     objs="$objs $o"
     stale "$o" || continue
-    nice ${CXX:-g++} $flags -MD -MF "$o.d" -c "$f" -o "$o" &
-    pids="$pids $!" n=$((n + 1))
-    if [ $n -ge 4 ]; then
-        for p in $pids; do wait "$p" || exit 1; done
-        pids="" n=0
-    fi
+    host_job nice ${CXX:-g++} $flags -MD -MF "$o.d" -c "$f" -o "$o"
 done
-for p in $pids; do wait "$p" || exit 1; done
+host_wait || exit 1
 ${CXX:-g++} -fsanitize=address,undefined $objs rivr/build/librivr.a -lpthread -o $out/r300_fs_test || exit 1
 exec $out/r300_fs_test "$@"

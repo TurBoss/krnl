@@ -21,7 +21,7 @@ for f in tests/host/xe-test/xe_test.cc tests/host/xe-test/sim.cc tests/host/xe-t
     $R/gpu/core/shader/ir.cc $R/gpu/core/shader/doubles.cc $R/gpu/core/shader/interp.cc $R/gpu/core/shader/jit.cc $R/gpu/core/shader/fragtest.cc $G/common/mode.cc $R/gpu/core/pipe.cc $R/gpu/core/util/sw_pipe.cc $R/gpu/core/util/sw_pipe_*.cc gpu/core/util/sw_tess.cc $R/gpu/core/util/sw_tex.cc $R/gpu/core/util/sw_compute.cc $R/gpu/core/util/prim_aa.cc $R/gpu/core/util/sw_2d.cc $R/gpu/core/util/sw_2d_jit.cc; do
     [ $f = $G/intel-common/render_rect.cc ] && continue # part of xe_test.cc
     echo $f
-done | xargs -P16 -I{} sh -c 'clang++ '"$F"' -c {} -o '$O'/$(echo {} | tr /. __).o' || exit 1
+done | xargs -P"${JOBS:-4}" -I{} sh -c 'clang++ '"$F"' -c {} -o '$O'/$(echo {} | tr /. __).o' || exit 1
 # Mesa's surface layouts, from a build of 21.3
 [ -f objs/mesa-brw/libbrwcheck.a ] || sh tests/host/eu-test/mesa/build.sh || exit 1
 [ -f objs/mesa-dec/libmesadec.a ] || sh tests/host/xe-dec/build-lib.sh || exit 1

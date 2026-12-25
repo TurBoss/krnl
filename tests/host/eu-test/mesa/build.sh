@@ -13,7 +13,7 @@ M=${MESA:-/home/ai/src/mesa-remeber/mesa}
 B=${MESA_BUILD:-$M/objs/build-i965-x86-64}
 CC=${CC:-clang}
 CXX=${CXX:-clang++}
-JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
+JOBS=${JOBS:-4}
 
 rm -rf "$OUT"
 mkdir -p "$OUT/obj" "$OUT/asm"

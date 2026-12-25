@@ -6,10 +6,9 @@ cd "$(dirname "$0")/../../../.." || exit 1
 mkdir -p objs/impact-test
 . scripts/host-rivr.sh
 . scripts/host-objs.sh
+. scripts/host-jobs.sh
 flags="-std=c++20 -O2 -g -Wall -Wextra -fno-rtti -Igpu/drivers/sgi-impact/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -isystem rivr -isystem rivr/comp -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
-# at most 3 compilers (loaded build machine)
-jobs=${JOBS:-3}
-objs="" n=0
+objs=""
 for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc gpu/core/shader/glsl/*.cc gpu/core/util/sw_pipe.cc gpu/core/util/sw_pipe_*.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc \
          gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc gpu/core/util/sw_compute.cc gpu/core/pipe.cc gpu/drivers/common/tnl.cc \
          gpu/drivers/common/mode.cc gpu/drivers/common/agp.cc i2c/core/algo_bit.cc i2c/core/core.cc gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/sw_backend.cc gpu/gpu-srv/draw2d.cc gpu/gpu-srv/draw2d_fs.cc \
@@ -19,10 +18,8 @@ for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc 
     host_stale "$o" || continue
     extra=""
     case "$f" in *impact_test.cc) extra="-Wno-unused-function" ;; esac
-    ${CXX:-g++} $flags $extra -MD -c "$f" -o "$o" &
-    n=$((n + 1))
-    if [ $n -ge "$jobs" ]; then wait -n 2>/dev/null || { wait; exit 1; }; n=$((n - 1)); fi
+    host_job ${CXX:-g++} $flags $extra -MD -c "$f" -o "$o"
 done
-while [ $n -gt 0 ]; do wait -n || exit 1; n=$((n - 1)); done
+host_wait || exit 1
 ${CXX:-g++} -fsanitize=address,undefined $objs rivr/build/librivr.a -lpthread -o objs/impact-test/impact_test || exit 1
 exec objs/impact-test/impact_test "$@"

@@ -15,7 +15,7 @@ gpu/core/util/sw_tex.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_compute.cc gpu
 gpu/core/util/line_vs.cc gpu/core/util/prim_aa.cc"
 # Objects stay while they are newer than every file of their dependency list (-MD, the shared headers too)
 export out flags CXX
-for f in $files; do echo "$f"; done | xargs -P 4 -n 1 sh -c '
+for f in $files; do echo "$f"; done | xargs -P "${JOBS:-4}" -n 1 sh -c '
     o=$out/$(echo "$1" | tr / _).o
     [ "$o" -nt "$1" ] && [ -f "$o.d" ] && [ -z "$(find $(sed -e "s/^[^:]*://" -e "s/[\\\\]//g" "$o.d") -newer "$o" 2>/dev/null | head -n 1)" ] && exit 0
     exec ${CXX:-g++} $flags -MD -MF "$o.d" -c "$1" -o "$o"' sh || exit 1

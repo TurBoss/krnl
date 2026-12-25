@@ -29,7 +29,7 @@ export FP_FLAGS="-std=c++20 -O1 -g -Wall -Wextra -Werror -ffp-contract=off -fno-
 srcs="gpu/core/pipe.cc gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc
       $(ls gpu/core/shader/glsl/*.cc | tr '\n' ' ') $fp $d/test/fp_test.cc"
 obj() { echo "$out/$(echo "$1" | tr / _).o"; }
-for f in $srcs; do host_stale "$(obj "$f")" && echo "$f"; done | xargs -r -P "${JOBS:-6}" -I{} sh -c '
+for f in $srcs; do host_stale "$(obj "$f")" && echo "$f"; done | xargs -r -P "${JOBS:-4}" -I{} sh -c '
     ${CXX:-g++} $FP_FLAGS -MD -c "{}" -o '"$out"'/$(echo "{}" | tr / _).o' || exit 1
 objs=""
 for f in $srcs; do objs="$objs $(obj "$f")"; done
