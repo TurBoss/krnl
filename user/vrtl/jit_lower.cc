@@ -5,8 +5,12 @@
 #include "jit_lower.h"
 
 #include "codegen/jit.h"
+#include "codegen/link.h"
 #include "comp/abi.h"
 #include "comp/compile.h"
+#include "comp/diag.h"
+#include "libc/string.h"
+#include "libc/sys/mman.h"
 
 #include <memory>
 #include <stddef.h>
@@ -28,11 +32,24 @@ void Lowering::flush_flags() {
     _env.flags_dirty = false;
 }
 
+void Lowering::flush_x87() {
+    if (!_x87_top_slot || (!_env.x87_dirty && !_env.x87_delta)) return;
+    const Value top = _b.load(4, _x87_top_slot);
+    for (uint32_t s = 0; s < 8; ++s) {
+        if (_env.x87_dirty >> s & 1u) _b.fstore(8, x87_slot(s ? _b.op(::Op::Add, top, _b.c(s)) : top), _env.x87[s]);
+        _env.x87[s] = nullptr;
+    }
+    if (_env.x87_delta) _b.store(4, _x87_top_slot, _b.op(::Op::And, _b.op(::Op::Add, top, _b.c(_env.x87_delta)), _b.c(7)));
+    _env.x87_dirty = 0;
+    _env.x87_delta = 0;
+}
+
 void Lowering::flush() {
     for (uint32_t i = 0; i < kGprs; ++i)
         if (_env.dirty >> i & 1u) _b.store(4, _gpr_slot[i], _env.gpr[i]);
     _env.dirty = 0;
     flush_flags();
+    flush_x87();
 }
 
 void Lowering::sync_flags() {
@@ -47,6 +64,7 @@ void Lowering::sync_flags() {
 
 void Lowering::sync_x87_top() {
     if (!_x87_top_slot) return;
+    flush_x87();
     const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw);
     const Value sw = _b.op(::Op::And, kept(2, sw_off), _b.c(0xC7FFu));
     const Value top = _b.op(::Op::Shl, _b.load(4, _x87_top_slot), _b.c(11));
@@ -262,6 +280,10 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
     case Flow::kLeave: {
         if (in.op == 0xE8) {
             push(in.size, _b.c(b.next_rip));
+            if (b.taken >= 0) {
+                if (joins(b.taken)) flush();
+                return _b.br(target(b.taken, b.taken_rip, cost));
+            }
             return leave(_b.c(branch_target(in, n.rip)), cost);
         }
         if (in.op == 0xFF) {
@@ -272,6 +294,10 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
         const Value sp = stack(0), to = checked(load(kSs, sp, in.size), in.size);
         const uint32_t freed = in.size + (static_cast<uint32_t>(in.imm) & 0xFFFFu);
         set_reg(kSp, _shape.stack, _b.zext(_b.op(::Op::Add, sp, _b.c(freed)), _shape.stack));
+        if (b.next >= 0) {
+            if (joins(b.next)) flush();
+            return _b.br(is(::Op::Eq, to, _b.c(b.next_rip)), target(b.next, b.next_rip, cost), leaving(to, false, cost), RirBuilder::kLikely);
+        }
         return leave(to, cost);
     }
     default: break;
@@ -492,6 +518,16 @@ void Lowering::analyze() {
             if (op & 2u) used |= gpr_bit(0, bytes);
             else written |= gpr_bit(0, bytes);
             break;
+        case 0xA4: case 0xA5: case 0xAA: case 0xAB:
+            if ((!in.rep || in.rep == 0xF3) && bytes <= 4) {
+                const bool from = (op & 0xFEu) == 0xA4;
+                used |= static_cast<uint8_t>((1u << 7) | (from ? (1u << 6) : (1u << 0)) | (in.rep ? (1u << 1) : 0u));
+                written |= static_cast<uint8_t>((1u << 7) | (from ? (1u << 6) : 0u) | (in.rep ? (1u << 1) : 0u));
+                uses_mem = true, inf.retry = true;
+            } else {
+                fallback();
+            }
+            break;
         case 0xA8: case 0xA9:
             used |= gpr_bit(0, bytes), inf.writes = kAllFlags, writes_flags = true;
             break;
@@ -578,7 +614,7 @@ void Lowering::analyze() {
             const Flow fl = flow(_region.insns[b.first + b.count - 1u].in);
             uint8_t live = 0;
             if (fl == Flow::kLeave) {
-                live = kAllFlags;
+                live = b.taken >= 0 ? in_live[static_cast<size_t>(b.taken)] : kAllFlags;
             } else {
                 if (fl == Flow::kBranch || fl == Flow::kJump) live |= b.taken < 0 ? kAllFlags : in_live[static_cast<size_t>(b.taken)];
                 if (fl == Flow::kBranch || fl == Flow::kPlain) live |= b.next < 0 ? kAllFlags : in_live[static_cast<size_t>(b.next)];
@@ -719,7 +755,97 @@ void Region::drop() {
     verified_gen = 0;
 }
 
-bool compile(Region& r, uint32_t opt_level) {
+CodeArena::~CodeArena() {
+    for (const Chunk& c : chunks)
+        if (c.base) munmap(c.base, c.size);
+}
+
+void CodeArena::reset() {
+    for (Chunk& c : chunks) c.used = 0;
+}
+
+uint8_t* CodeArena::alloc(size_t bytes, size_t align) {
+    if (unavailable || !bytes) return nullptr;
+    for (Chunk& c : chunks) {
+        const size_t at = (c.used + align - 1u) & ~(align - 1u);
+        if (at <= c.size && bytes <= c.size - at) {
+            c.used = at + bytes;
+            return c.base + at;
+        }
+    }
+    const size_t sz = bytes > kChunk ? ((bytes + 4095u) & ~size_t{4095u}) : kChunk;
+    void* const p = mmap(nullptr, sz, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        unavailable = true;
+        return nullptr;
+    }
+    chunks.push_back({static_cast<uint8_t*>(p), sz, bytes});
+    return static_cast<uint8_t*>(p);
+}
+
+static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSym>& symbols, const char* entry, void (*&out)(JitState*)) {
+    if (arena.unavailable || o.data.n || o.bss || o.imports.n || o.dataRelocs.n) return false;
+    const u32 plt_ent = pltStubSize(t), got_ent = t.wordBits() / 8u;
+    ::Vec<u32> ext_fns;
+    ::Vec<void*> ext_addrs;
+    ::Vec<i32> fn_slot;
+    fn_slot.assign(o.funcs.n, -1);
+    for (const Reloc& rel : o.relocs) {
+        if (rel.skind == RS_DATA && o.dataSec[rel.sym] == Global::NONE) return false;
+        if ((rel.skind != RS_FUNC && rel.skind != RS_FDESC) || o.funcs[rel.sym].emitted || fn_slot[rel.sym] >= 0) continue;
+        void* addr = nullptr;
+        const std::string_view sv(S(o.funcs[rel.sym].name));
+        for (const JitSym& sym : symbols)
+            if (sym.name && sv == sym.name) { addr = sym.addr; break; }
+        if (!addr) return false;
+        fn_slot[rel.sym] = static_cast<i32>(ext_fns.n);
+        ext_fns.push(rel.sym);
+        ext_addrs.push(addr);
+    }
+    if (ext_fns.n && !plt_ent) return false;
+    const u32 plt_base = static_cast<u32>(alignUp(o.text.n, 16));
+    if (ext_fns.n) {
+        o.text.resize(plt_base + ext_fns.n * plt_ent);
+        for (u32 s = 0; s < o.funcs.n; ++s)
+            if (fn_slot[s] >= 0) o.funcs[s].off = plt_base + static_cast<u32>(fn_slot[s]) * plt_ent;
+    }
+    const u64 ro_off = alignUp(o.text.n, 16);
+    const u64 relro_off = alignUp(ro_off + o.rodata.n, 16);
+    const u64 got_off = alignUp(relro_off + o.relro.n, got_ent);
+    const u64 total = got_off + static_cast<u64>(got_ent) * ext_fns.n;
+    uint8_t* const mem = arena.alloc(static_cast<size_t>(total), 16);
+    if (!mem) return false;
+    Layout L{};
+    L.textVA = reinterpret_cast<uintptr_t>(mem);
+    L.roVA = L.textVA + ro_off;
+    L.relroVA = L.textVA + relro_off;
+    L.dataVA = L.bssVA = L.loadVA = L.roVA;
+    link(o, t, L);
+    if (ext_fns.n) {
+        ::Vec<u8> stub;
+        for (u32 k = 0; k < ext_fns.n; ++k) {
+            stub.n = 0;
+            if (!emitPltStub(stub, t, L.textVA + plt_base + static_cast<u64>(k) * plt_ent, L.textVA + got_off + static_cast<u64>(k) * got_ent)) return false;
+            memcpy(o.text.p + plt_base + static_cast<u64>(k) * plt_ent, stub.p, stub.n);
+            const uintptr_t a = reinterpret_cast<uintptr_t>(ext_addrs[k]);
+            memcpy(mem + got_off + static_cast<u64>(k) * got_ent, &a, got_ent);
+        }
+    }
+    if (o.text.n) memcpy(mem, o.text.p, o.text.n);
+    if (o.rodata.n) memcpy(mem + ro_off, o.rodata.p, o.rodata.n);
+    if (o.relro.n) memcpy(mem + relro_off, o.relro.p, o.relro.n);
+    if (o.text.n) __builtin___clear_cache(reinterpret_cast<char*>(mem), reinterpret_cast<char*>(mem + o.text.n));
+    const std::string_view ev(entry);
+    for (u32 k = 0; k < o.funcs.n; ++k) {
+        if (o.funcs[k].emitted && ev == S(o.funcs[k].name)) {
+            out = reinterpret_cast<void (*)(JitState*)>(funcAddr(o, L, k));
+            return out != nullptr;
+        }
+    }
+    return false;
+}
+
+bool compile(Region& r, uint32_t opt_level, CodeArena* arena) {
     const char* const host = hostTarget();
     const std::unique_ptr<Target> owned(host ? targetByName(host) : nullptr); // one for each compilation, as they keep state
     Target* const t = owned.get();
@@ -745,7 +871,8 @@ bool compile(Region& r, uint32_t opt_level) {
     const uint32_t chain_sig = m.sigs.n;
     m.sigs.push(std::move(csig));
     const Lowering::Calls calls{call("vrtl_load", IT_W, 4, reinterpret_cast<void*>(&JitCalls::load)), call("vrtl_store", IT_VOID, 5, reinterpret_cast<void*>(&JitCalls::store)),
-                                call("vrtl_condition", IT_W, 2, reinterpret_cast<void*>(&JitCalls::condition)), call("vrtl_step", IT_W, 2, reinterpret_cast<void*>(&JitCalls::step)), chain_sig};
+                                call("vrtl_condition", IT_W, 2, reinterpret_cast<void*>(&JitCalls::condition)), call("vrtl_step", IT_W, 2, reinterpret_cast<void*>(&JitCalls::step)),
+                                call("vrtl_rep_string", IT_W, 2, reinterpret_cast<void*>(&JitCalls::rep_string)), chain_sig};
     constexpr const char* kEntry = "vrtl_region";
     IRFunc* const f = function(m, kEntry, IT_VOID, 1);
     f->exported = true;
@@ -756,9 +883,32 @@ bool compile(Region& r, uint32_t opt_level) {
     options.noLoopVec = options.noSlp = options.noInline = true;
     options.unroll = 0;
     options.exceptions = options.mathErrno = false;
-    auto image = std::make_unique<JitImage>();
     Obj object;
     StrBuf error;
+    if (arena && !arena->unavailable) {
+        resetDiagErrors();
+        jmp_buf jb;
+        setFatalTrap(&jb, &error);
+        const bool compiled = setjmp(jb) == 0 && (compileIR(m, *t, options, object, false), true);
+        clearFatalTrap();
+        if (!compiled) return false;
+        void (*fn)(JitState*) = nullptr;
+        if (load_in_arena(*arena, object, *t, symbols, kEntry, fn)) {
+            r.code = fn;
+            r.image.reset();
+            return true;
+        }
+        auto image = std::make_unique<JitImage>();
+        resetDiagErrors();
+        setFatalTrap(&jb, &error);
+        const bool loaded = setjmp(jb) == 0 && (image->load(object, *t, false, nullptr, &symbols), true);
+        clearFatalTrap();
+        if (!loaded) return false;
+        r.code = reinterpret_cast<void (*)(JitState*)>(image->lookup(object, kEntry));
+        r.image = std::move(image);
+        return r.code != nullptr;
+    }
+    auto image = std::make_unique<JitImage>();
     if (!jitCompileIR(m, *t, options, *image, object, &error, &symbols)) return false;
     r.code = reinterpret_cast<void (*)(JitState*)>(image->lookup(object, kEntry));
     r.image = std::move(image);

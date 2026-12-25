@@ -60,7 +60,7 @@ struct Region {
         const uint8_t* host;
     };
 
-    uint32_t rip = 0, base = 0, last = 0; // the entry, of the code segment, and the highest address used in it
+    uint32_t rip = 0, base = 0, last = 0, gpa_page = 0; // the entry, of the code segment, highest address, and physical page
     JitShape shape{};
     std::vector<JitInsn> insns{};
     std::vector<JitBlock> blocks{};
@@ -79,8 +79,22 @@ enum class Flow { kPlain, kBranch, kJump, kLeave, kStop };
 Flow flow(const Insn& in); // kStop: not for translated code
 uint32_t branch_target(const Insn& in, uint32_t rip);
 
+struct CodeArena {
+    static constexpr size_t kChunk = 65536;
+    struct Chunk {
+        uint8_t* base = nullptr;
+        size_t size = 0, used = 0;
+    };
+    std::vector<Chunk> chunks{};
+    bool unavailable = false;
+
+    ~CodeArena();
+    uint8_t* alloc(size_t bytes, size_t align = 16);
+    void reset();
+};
+
 // Sets the region's code; false if it cannot be compiled.
-bool compile(Region& r, uint32_t opt_level = 2);
+bool compile(Region& r, uint32_t opt_level = 2, CodeArena* arena = nullptr);
 
 class Jit {
 public:
@@ -100,11 +114,10 @@ public:
 
     // The region at RIP, if there is one that is translated for the present shape
     Region* find(uint32_t va);
-    inline Region* enter_fast(uint32_t va, uint32_t base, const JitShape& shape, uint32_t cs_limit, int32_t budget_val, JitState& state) {
-        const Key k{va, base, shape};
-        const CacheEntry& e = _cache[cache_index(k)];
+    inline Region* enter_fast(uint32_t va, uint32_t base, const JitShape& shape, uint32_t cr3, uint32_t cs_limit, int32_t budget_val, JitState& state) {
+        const CacheEntry& e = _cache[cache_index(va, base)];
         Region* const r = e.region;
-        if (e.gen != _code_gen || !r || !(e.key == k) || r->verified_gen != _code_gen || r->last > cs_limit) return nullptr;
+        if (e.gen != _code_gen || e.cr3 != cr3 || !r || e.key.va != va || e.key.base != base || !(e.key.shape == shape) || r->verified_gen != _code_gen || r->last > cs_limit) return nullptr;
         if (r->tier == 1 && r->executed >= kTier2Insns) return nullptr; // promote to Tier 2 via enter()
         JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
         d.tag = state.dispatch_tag | r->rip;
@@ -147,7 +160,7 @@ private:
     static constexpr size_t kMaxRegions = 16384, kMaxPatched = 2048;
 
     struct Key {
-        uint32_t va, base;
+        uint32_t va, gpa_page, base;
         JitShape shape;
         bool operator==(const Key&) const = default;
     };
@@ -156,14 +169,18 @@ private:
     };
     struct CacheEntry {
         Key key{};
+        uint32_t cr3 = 0;
         Region* region = nullptr;
         uint64_t gen = 0;
     };
 
-    static uint32_t cache_index(const Key& k) { return (k.va ^ (k.va >> 14) ^ (k.base >> 4)) & (kCacheSize - 1u); }
+    static uint32_t cache_index(uint32_t va, uint32_t base) { return (va ^ (va >> 14) ^ (base >> 4)) & (kCacheSize - 1u); }
+    static uint32_t cache_index(const Key& k) { return cache_index(k.va, k.base); }
+    uint32_t active_cr3() const;
     Key key(uint32_t va) const;
     bool explore(Region& r, uint32_t max_insns = kRegionInsns);
-    void connect(Region& r, const std::unordered_map<uint32_t, uint32_t>& at);
+    void connect(Region& r, const std::unordered_map<uint32_t, uint32_t>& at, const std::unordered_map<uint32_t, uint32_t>& inlined_calls,
+                 const std::unordered_map<uint32_t, uint32_t>& inlined_rets);
     void keep_code(Region& r);
     void mark_code_page(uint64_t gpa);
     void mark_code_range(Region& r, uint64_t gpa, uint32_t bytes);
@@ -189,6 +206,7 @@ private:
     std::vector<uint8_t> _code_map{};        // 64-byte code map for direct RAM
     std::unordered_map<uint32_t, std::array<uint8_t, kPage / 8u>> _page_bits{}; // exact 1-bit-per-byte immutable code map
     std::unordered_map<uint32_t, std::vector<Region*>> _page_regions{};         // regions touching each physical page
+    CodeArena _cold_arena{}, _hot_arena{};
 };
 
 } // namespace vrtl

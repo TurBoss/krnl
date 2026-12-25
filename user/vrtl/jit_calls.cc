@@ -101,4 +101,30 @@ uintptr_t JitCalls::step(JitState* s, const void* insn) {
     return s->g.rip == next && !i._last && !i._region_changed && !i._machine.stopped();
 }
 
+uintptr_t JitCalls::rep_string(JitState* s, const void* insn) {
+    Interpreter& i = *s->interpreter;
+    const Insn& in = *static_cast<const Insn*>(insn);
+    i._pf_fault = false, i._region_changed = false;
+    if (in.rep && !(i._g.rflags & hw::kEflagsDf) && !(i._g.rflags & hw::kEflagsTf)) {
+        const bool from = (in.op & 0xFEu) == 0xA4;
+        const uint64_t mask = in.address == 2 ? 0xFFFFull : 0xFFFFFFFFull;
+        constexpr uint32_t kBatch = 65536;
+        uint32_t left = kBatch;
+        while (left && (i._g.rcx & mask)) {
+            const uint32_t done = i.ram_run(in, from, left);
+            if (!done) break;
+            left -= done;
+        }
+        if (!(i._g.rcx & mask)) return 1;
+        if (!left) return s->retry = 1, 0;
+    }
+    i._g.rip = 0;
+    const bool ok = i.string(in);
+    i._ok = true;
+    const bool done = ok && i._g.rip == in.len;
+    if (!done) return s->retry = 1, 0;
+    if (i._last || i._region_changed || i._machine.stopped()) return s->retry = 0, 0;
+    return 1;
+}
+
 } // namespace vrtl

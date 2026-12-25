@@ -57,7 +57,7 @@ private:
         uint8_t mode = 0;
         uint8_t bytes[kMaxInsn]{};
         Insn insn{};
-        uint32_t hits = 0, checked_gen = 0;
+        uint32_t hits = 0, checked_gen = 0, cr3 = 0;
         JitShape shape{};
         Region* region = nullptr;
     };

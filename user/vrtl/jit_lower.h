@@ -14,7 +14,7 @@ namespace vrtl {
 class Lowering {
 public:
     struct Calls { // functions of the module
-        uint32_t load, store, condition, step, chain_sig;
+        uint32_t load, store, condition, step, rep_string, chain_sig;
     };
     Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false)
         : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _calls(calls), _fast_tier(fast_tier) {}
@@ -36,6 +36,9 @@ private:
         uint8_t dirty = 0;
         Flags flags{};
         bool flags_dirty = false;
+        Value x87[8]{};
+        uint8_t x87_dirty = 0;
+        uint8_t x87_delta = 0;
     };
     struct Place { // of an operand
         bool memory;
@@ -53,6 +56,7 @@ private:
     Value kept(uint32_t bytes, size_t offset) { return _b.load(bytes, _b.at(_state, static_cast<uint32_t>(offset))); }
     void flush();
     void flush_flags();
+    void flush_x87();
     void sync_flags(); // flush_flags + copy flag slots to JitState (for vrtl_condition / exit / step)
     void sync_state(); // flush + copy GPR, budget, and flag slots to JitState (for exit / step)
     void sync_slots_to_state(); // copy GPR, budget, x87, and flag slots to JitState (for shared exit blocks)

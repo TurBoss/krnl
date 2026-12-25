@@ -273,14 +273,14 @@ uint32_t Interpreter::ram_run(const Insn& in, bool from, uint32_t most) {
         src = s->host + from_at;
         n = std::min<uint64_t>(n, (kPage - from_at) / in.size);
     }
-    if (n <= 1) return _ok = true, 0u;
+    if (!n) return _ok = true, 0u;
     (void)linear(kEs, di + (n - 1u) * in.size, in.size, true);
     if (from) (void)linear(in.seg, si + (n - 1u) * in.size, in.size, false);
     if (!_ok) return _ok = true, 0u;
     const uint32_t bytes = static_cast<uint32_t>(n * in.size);
     if (_jit.has_code_bytes(dst_gpa, bytes)) return 0u;
     if (from) {
-        if (dst > src && dst < src + bytes) return 0u; // forward overlapping copy repeats pattern
+        if (n > 1 && dst > src && dst < src + bytes) return 0u; // forward overlapping copy repeats pattern
         memmove(dst, src, bytes);
     } else {
         const uint64_t val = reg(kAx, in.size, true);
@@ -288,10 +288,18 @@ uint32_t Interpreter::ram_run(const Insn& in, bool from, uint32_t most) {
             memset(dst, static_cast<int>(val & 0xFFu), bytes);
         } else if (in.size == 2) {
             const uint16_t v16 = static_cast<uint16_t>(val);
-            for (uint32_t i = 0; i < n; ++i) memcpy(dst + i * 2u, &v16, 2);
+            if ((v16 & 0xFFu) == (v16 >> 8)) memset(dst, static_cast<int>(v16 & 0xFFu), bytes);
+            else for (uint32_t i = 0; i < n; ++i) memcpy(dst + i * 2u, &v16, 2);
         } else if (in.size == 4) {
             const uint32_t v32 = static_cast<uint32_t>(val);
-            for (uint32_t i = 0; i < n; ++i) memcpy(dst + i * 4u, &v32, 4);
+            if (v32 == (v32 & 0xFFu) * 0x01010101u) {
+                memset(dst, static_cast<int>(v32 & 0xFFu), bytes);
+            } else {
+                const uint64_t v64 = (uint64_t{v32} << 32) | v32;
+                uint32_t i = 0;
+                for (; i + 1u < n; i += 2u) memcpy(dst + i * 4u, &v64, 8);
+                if (i < n) memcpy(dst + i * 4u, &v32, 4);
+            }
         } else {
             for (uint32_t i = 0; i < n; ++i) memcpy(dst + i * 8u, &val, 8);
         }
@@ -1166,17 +1174,18 @@ void Interpreter::set_shape() {
 Region* Interpreter::region(Cached& c) {
     if (_mode == 8 || !_hot || (_g.rflags & kEflagsTf)) return nullptr;
     const uint32_t va = static_cast<uint32_t>(c.va);
-    if (c.region && (!(c.shape == _shape) || c.region->base != static_cast<uint32_t>(_g.cs.base))) c.region = nullptr, c.checked_gen = 0;
+    const uint32_t cr3 = (_g.cr0 & kCr0Pg) ? static_cast<uint32_t>(_g.cr3) : 0u;
+    if (c.region && (!(c.shape == _shape) || c.region->base != static_cast<uint32_t>(_g.cs.base) || c.cr3 != cr3)) c.region = nullptr, c.checked_gen = 0;
     const uint32_t tgen = _jit.translate_gen();
     if (!c.region && c.checked_gen != tgen) {
         c.checked_gen = tgen;
         c.region = _jit.find(va);
-        if (c.region) c.shape = _shape;
+        if (c.region) c.shape = _shape, c.cr3 = cr3;
     }
     if (!c.region && ++c.hits % _hot == 0) {
         c.region = _jit.translate(va);
         c.checked_gen = _jit.translate_gen();
-        if (c.region) c.shape = _shape;
+        if (c.region) c.shape = _shape, c.cr3 = cr3;
     }
     return c.region && _jit.enter(*c.region) ? c.region : (c.region = nullptr);
 }
@@ -1222,7 +1231,8 @@ bool Interpreter::run(uint64_t until, bool masked) {
         Region* r = nullptr;
         if (!alone && _mode != 8 && _hot && !(_g.rflags & kEflagsTf) && _g.rip <= _g.cs.limit) {
             const uint32_t cs_base = static_cast<uint32_t>(_g.cs.base);
-            r = _jit.enter_fast(static_cast<uint32_t>(cs_base + _g.rip), cs_base, _shape, _g.cs.limit, jit_budget, _state);
+            const uint32_t cr3 = (_g.cr0 & kCr0Pg) ? static_cast<uint32_t>(_g.cr3) : 0u;
+            r = _jit.enter_fast(static_cast<uint32_t>(cs_base + _g.rip), cs_base, _shape, cr3, _g.cs.limit, jit_budget, _state);
         }
         if (r) {
             any |= run_region(*r, n);

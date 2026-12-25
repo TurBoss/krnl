@@ -9,7 +9,7 @@
 
 namespace vrtl {
 
-static constexpr uint8_t kAx = 0, kCx = 1, kDx = 2, kSp = 4, kBp = 5;
+static constexpr uint8_t kAx = 0, kCx = 1, kDx = 2, kSp = 4, kBp = 5, kSi = 6, kDi = 7;
 
 // Zero extended from the operand's size
 Value Lowering::immediate(const JitInsn& n, uint32_t bytes) {
@@ -191,6 +191,24 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         const Value at = offset(in);
         if (op & 2u) store(in.seg, at, bytes, reg(kAx, bytes));
         else set_reg(kAx, bytes, load(in.seg, at, bytes));
+        return true;
+    }
+    case 0xA4: case 0xA5: case 0xAA: case 0xAB: {
+        if ((in.rep && in.rep != 0xF3) || bytes > 4) return false;
+        const bool from = (op & 0xFEu) == 0xA4;
+        if (from) keep(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi), gpr(kSi));
+        else keep(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rax), gpr(kAx));
+        keep(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi), gpr(kDi));
+        if (in.rep) keep(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx), gpr(kCx));
+        const Value ok = _b.call(_calls.rep_string, {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
+        set_reg(kDi, 4, kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi)));
+        if (from) set_reg(kSi, 4, kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi)));
+        if (in.rep) set_reg(kCx, 4, kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx)));
+        Block *const next = _b.block(), *const fail = _b.block();
+        _b.br(ok, next, fail, RirBuilder::kLikely);
+        _b.bb = fail;
+        _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(_b.c(n.rip + in.len), false), RirBuilder::kLikely);
+        _b.bb = next;
         return true;
     }
     case 0xA8: case 0xA9:
@@ -414,23 +432,30 @@ Value Lowering::x87_slot(Value idx) {
 }
 
 Value Lowering::x87_get(uint32_t i) {
-    const Value top = _b.load(4, _x87_top_slot);
-    return _b.fload(8, x87_slot(i ? _b.op(::Op::Add, top, _b.c(i)) : top));
+    const uint32_t s = (_env.x87_delta + i) & 7u;
+    if (!_env.x87[s]) {
+        const Value top = _b.load(4, _x87_top_slot);
+        _env.x87[s] = _b.fload(8, x87_slot(s ? _b.op(::Op::Add, top, _b.c(s)) : top));
+    }
+    return _env.x87[s];
 }
 
 void Lowering::x87_set(uint32_t i, Value v) {
-    const Value top = _b.load(4, _x87_top_slot);
-    _b.fstore(8, x87_slot(i ? _b.op(::Op::Add, top, _b.c(i)) : top), v);
+    const uint32_t s = (_env.x87_delta + i) & 7u;
+    _env.x87[s] = v;
+    _env.x87_dirty = static_cast<uint8_t>(_env.x87_dirty | (1u << s));
 }
 
 void Lowering::x87_push(Value v) {
-    const Value nt = _b.op(::Op::And, _b.op(::Op::Sub, _b.load(4, _x87_top_slot), _b.c(1)), _b.c(7));
-    _b.store(4, _x87_top_slot, nt);
-    _b.fstore(8, x87_slot(nt), v);
+    _env.x87_delta = static_cast<uint8_t>((_env.x87_delta - 1u) & 7u);
+    x87_set(0, v);
 }
 
 void Lowering::x87_pop() {
-    _b.store(4, _x87_top_slot, _b.op(::Op::And, _b.op(::Op::Add, _b.load(4, _x87_top_slot), _b.c(1)), _b.c(7)));
+    const uint32_t s = _env.x87_delta & 7u;
+    _env.x87[s] = nullptr;
+    _env.x87_dirty = static_cast<uint8_t>(_env.x87_dirty & ~(1u << s));
+    _env.x87_delta = static_cast<uint8_t>((_env.x87_delta + 1u) & 7u);
 }
 
 void Lowering::x87_cmp(Value a, Value b) {

@@ -71,6 +71,7 @@ struct JitCalls {
     static void store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes, uintptr_t v);
     static uintptr_t condition(JitState* s, uintptr_t cc);
     static uintptr_t step(JitState* s, const void* insn); // 0: the code has to return
+    static uintptr_t rep_string(JitState* s, const void* insn);
 };
 
 } // namespace vrtl
