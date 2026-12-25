@@ -4206,7 +4206,7 @@ $(USER_DIR)/fb_bochs.o: gpu/drivers/bochs-vbe/driver.cc $(FB_DRV_H) $(ABI_HDRS) 
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-GPU_SRV_HDRS := gpu/gpu-srv/srv_internal.h gpu/gpu-srv/draw2d.h gpu/gpu-srv/color_view.h gpu/gpu-srv/pipe_srv.h gpu/gpu-srv/shared_buf.h gpu/gpu-srv/pace.h gpu/gpu-srv/vram_zero.h gpu/gpu-srv/work_log.h $(FB_DRV_H) user/common/stop.h user/common/ring_client.h user/common/shm_map.h
+GPU_SRV_HDRS := gpu/gpu-srv/srv_internal.h gpu/gpu-srv/audio_node.h gpu/gpu-srv/draw2d.h gpu/gpu-srv/color_view.h gpu/gpu-srv/pipe_srv.h gpu/gpu-srv/shared_buf.h gpu/gpu-srv/pace.h gpu/gpu-srv/vram_zero.h gpu/gpu-srv/work_log.h $(FB_DRV_H) user/common/stop.h user/common/ring_client.h user/common/shm_map.h
 
 $(USER_DIR)/gpu_srv_drm_%.o: gpu/gpu-srv/drm_%.cc $(GPU_SRV_HDRS)
 	@mkdir -p $(dir $@)
