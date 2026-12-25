@@ -117,10 +117,12 @@ void Jit::register_dispatch(const Region& r, uint32_t cs_limit) {
 void Jit::clear() {
     ++_code_gen;
     memset(_va_bloom, 0, sizeof(_va_bloom));
+    memset(_code_va_bloom, 0, sizeof(_code_va_bloom));
     for (CacheEntry& e : _cache) e = CacheEntry{};
     clear_dispatch();
     for (Interpreter::Cached& c : _i._insns) c.region = nullptr;
     _regions.clear();
+    _region_ht.clear();
     _patched.clear();
     _code_vas.clear();
     _page_bits.clear();
@@ -134,14 +136,43 @@ void Jit::clear() {
     _i._state.flush();
 }
 
+Region* Jit::ht_find(const Key& k) const {
+    if (_region_ht.empty()) return nullptr;
+    const size_t mask = _region_ht.size() - 1u;
+    for (size_t i = Hash{}(k) & mask;; i = (i + 1u) & mask) {
+        Region* const r = _region_ht[i];
+        if (!r) return nullptr;
+        if (r->base + r->rip == k.va && r->gpa_page == k.gpa_page && r->base == k.base && r->shape == k.shape) return r;
+    }
+}
+
+void Jit::ht_insert(Region* r) {
+    if (2u * (_regions.size() + 1u) >= _region_ht.size()) {
+        const size_t next = _region_ht.empty() ? 4096u : _region_ht.size() * 2u;
+        std::vector<Region*> grown(next, nullptr);
+        const size_t mask = next - 1u;
+        for (Region* const old : _region_ht) {
+            if (!old) continue;
+            size_t i = Hash{}(Key{old->base + old->rip, old->gpa_page, old->base, old->shape}) & mask;
+            while (grown[i]) i = (i + 1u) & mask;
+            grown[i] = old;
+        }
+        _region_ht.swap(grown);
+    }
+    const size_t mask = _region_ht.size() - 1u;
+    size_t i = Hash{}(Key{r->base + r->rip, r->gpa_page, r->base, r->shape}) & mask;
+    while (_region_ht[i]) i = (i + 1u) & mask;
+    _region_ht[i] = r;
+}
+
 Region* Jit::find(uint32_t va) {
     if (!maybe_has_va(va)) return nullptr;
     const Key k = key(va);
     const uint32_t cr3 = active_cr3();
     CacheEntry& e = _cache[cache_index(k)];
     if (e.gen == _code_gen && e.cr3 == cr3 && e.region && e.key == k) return e.region;
-    const auto it = _regions.find(k);
-    Region* const r = it != _regions.end() && it->second->code ? it->second.get() : nullptr;
+    Region* const found = ht_find(k);
+    Region* const r = found && found->code ? found : nullptr;
     if (r) e = {k, cr3, r, _code_gen};
     return r;
 }
@@ -149,8 +180,8 @@ Region* Jit::find(uint32_t va) {
 Region* Jit::translate(uint32_t va) {
     const Key k = key(va);
     const uint32_t cr3 = active_cr3();
-    if (const auto it = _regions.find(k); it != _regions.end()) {
-        Region& r = *it->second;
+    if (Region* const existing = ht_find(k)) {
+        Region& r = *existing;
         if (r.code) {
             _cache[cache_index(k)] = {k, cr3, &r, _code_gen};
             return &r;
@@ -158,7 +189,7 @@ Region* Jit::translate(uint32_t va) {
         if (r.wait) return --r.wait, nullptr;
         if (!explore(r, kTier1Insns)) {
             if (_i._insns[k.va % Interpreter::kInsns].region == &r) _i._insns[k.va % Interpreter::kInsns].region = nullptr;
-            _regions.erase(it);
+            r.wait = 16;
             return nullptr;
         }
         keep_code(r);
@@ -167,7 +198,7 @@ Region* Jit::translate(uint32_t va) {
         ++(ok ? _counts.translated : _counts.failed);
         if (!ok) {
             if (_i._insns[k.va % Interpreter::kInsns].region == &r) _i._insns[k.va % Interpreter::kInsns].region = nullptr;
-            _regions.erase(it);
+            r.wait = 16;
             return nullptr;
         }
         r.tier = level == 2u ? 2 : 1, r.entries = 0, r.executed = 0;
@@ -187,7 +218,8 @@ Region* Jit::translate(uint32_t va) {
     r->tier = level == 2u ? 2 : 1, r->entries = 0, r->executed = 0;
     ++_translate_gen;
     Region* const ptr = r.get();
-    _regions.emplace(k, std::move(r));
+    _regions.push_back(std::move(r));
+    ht_insert(ptr);
     mark_va(va);
     _cache[cache_index(k)] = {k, cr3, ptr, _code_gen};
     return ptr;
@@ -516,7 +548,9 @@ bool Jit::enter(Region& r) {
             c.host = p->host + c.va % kPage;
             c.gpa = p->gpa + c.va % kPage;
             if (memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
-            _code_vas[c.va >> JitState::kPageShift] = c.gpa >> JitState::kPageShift;
+            const uint32_t va_pg = c.va >> JitState::kPageShift;
+            _code_vas[va_pg] = c.gpa >> JitState::kPageShift;
+            _code_va_bloom[(va_pg & 4095u) >> 6] |= uint64_t{1} << (va_pg & 63u);
             mark_code_range(r, c.gpa, c.bytes);
         }
         for (Region::Field& f : r.fields) {

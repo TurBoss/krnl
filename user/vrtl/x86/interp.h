@@ -21,7 +21,7 @@ class Machine;
 
 class Interpreter {
 public:
-    static constexpr uint32_t kHot = 2048, kSoftHot = 256; // times until an instruction's region is translated
+    static constexpr uint32_t kHot = 2048, kSoftHot = 96; // times until an instruction's region is translated
 
     Interpreter(Machine& machine, Cpu& cpu, uint32_t hot = kHot) : _machine(machine), _cpu(cpu), _hot(hot) { _state.interpreter = this; } // hot 0: never
 
@@ -55,7 +55,7 @@ private:
     struct Cached {
         uint64_t va = ~0ull;
         uint8_t mode = 0;
-        uint8_t bytes[kMaxInsn]{};
+        uint8_t bytes[16]{};
         Insn insn{};
         uint32_t hits = 0, checked_gen = 0, cr3 = 0;
         JitShape shape{};

@@ -99,6 +99,10 @@ const Interpreter::Page* Interpreter::planes(uint64_t va, uint32_t bytes, bool w
 }
 
 uint64_t Interpreter::linear(Seg seg, uint64_t offset, uint32_t bytes, bool write) {
+    if (_mode == 4 && offset <= 0xFFFFFFFFull - (bytes - 1u)) {
+        if (!_supervisor && (_shape.flat >> seg & 1u)) return offset;
+        if (_supervisor && seg == kSs && _g.ss.base == 0 && _g.ss.limit == 0xFFFFFFFFu && (_g.ss.attrib & 0x82u) == 0x82u && !(_g.ss.attrib & 0xCu)) return offset;
+    }
     const abi::x86::VmSeg& s = *(const abi::x86::VmSeg*[]){&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs}[seg];
     if (_mode == 8) return seg == kFs || seg == kGs ? s.base + offset : offset;
     constexpr uint16_t kPresent = 0x80, kCode = 8, kDown = 4, kAccess = 2; // writable data, readable code
@@ -111,6 +115,17 @@ uint64_t Interpreter::linear(Seg seg, uint64_t offset, uint32_t bytes, bool writ
 }
 
 uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
+    if (!_ok) return 0;
+    if (_mode != 8 && (va & (kPageBytes - 1u)) + bytes <= kPageBytes) {
+        const uint32_t va32 = static_cast<uint32_t>(va);
+        const uint32_t tag = va32 & ~static_cast<uint32_t>(kPageBytes - 1u);
+        const JitState::Line& l = _state.tlb[_supervisor ? 0u : _cpl][JitState::line_index(va32)];
+        if (l.load == tag) {
+            uint64_t v = 0;
+            memcpy(&v, reinterpret_cast<const uint8_t*>(l.host + va32), bytes);
+            return v;
+        }
+    }
     uint64_t v = 0;
     for (uint32_t done = 0; done < bytes && _ok;) {
         const Page* p = page(va + done, false);
@@ -131,9 +146,21 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
 }
 
 void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
-    if (!_ok || !page(va, true) || !page(va + bytes - 1u, true)) return; // all of it or nothing
+    if (!_ok) return;
+    const bool single = (va & (kPageBytes - 1u)) + bytes <= kPageBytes;
+    if (single && _mode != 8) {
+        const uint32_t va32 = static_cast<uint32_t>(va);
+        const uint32_t tag = va32 & ~static_cast<uint32_t>(kPageBytes - 1u);
+        const JitState::Line& l = _state.tlb[_supervisor ? 0u : _cpl][JitState::line_index(va32)];
+        if (l.store == tag) {
+            memcpy(reinterpret_cast<uint8_t*>(l.host + va32), &v, bytes);
+            return;
+        }
+    }
+    const Page* first = page(va, true);
+    if (!first || (!single && !page(va + bytes - 1u, true))) return; // all of it or nothing
     for (uint32_t done = 0; done < bytes;) {
-        const Page* p = page(va + done, true);
+        const Page* p = done ? page(va + done, true) : first;
         const uint64_t at = (va + done) % kPageBytes;
         const uint32_t n = kPageBytes - at < bytes - done ? static_cast<uint32_t>(kPageBytes - at) : bytes - done;
         if (p->host) {
@@ -215,14 +242,42 @@ Interpreter::Cached* Interpreter::fetch() {
     if (_mode != 8 && _g.rip > _g.cs.limit) return nullptr;
     const uint8_t* code = nullptr;
     uint8_t joined[kMaxInsn];
-    const size_t n = this->code(va, code, joined);
-    if (!n) return nullptr;
+    size_t n = 0;
+    const uint64_t at = va & (kPageBytes - 1u);
+    if (_mode != 8 && !_supervisor && at <= kPageBytes - kMaxInsn) {
+        const uint32_t va32 = static_cast<uint32_t>(va);
+        const JitState::Line& l = _state.lines[JitState::line_index(va32)];
+        if (l.load == (va32 & ~static_cast<uint32_t>(kPageBytes - 1u))) {
+            code = reinterpret_cast<const uint8_t*>(l.host + va32);
+            n = kPageBytes - at;
+        }
+    }
+    if (!n) {
+        n = this->code(va, code, joined);
+        if (!n) return nullptr;
+    }
     Cached& c = _insns[va % kInsns];
-    if (c.va != va || c.mode != _mode || c.insn.len > n || memcmp(c.bytes, code, c.insn.len)) {
+    bool same = c.va == va && c.mode == _mode && c.insn.len <= n;
+    if (same) {
+        if (c.insn.len <= 8 && n >= 8) {
+            uint64_t a = 0, b = 0;
+            memcpy(&a, c.bytes, 8);
+            memcpy(&b, code, 8);
+            const uint64_t mask = c.insn.len == 8 ? ~0ull : (1ull << (c.insn.len * 8u)) - 1u;
+            same = ((a ^ b) & mask) == 0;
+        } else {
+            same = memcmp(c.bytes, code, c.insn.len) == 0;
+        }
+    }
+    if (!same) {
         Insn in{};
         const bool known = decode(code, n, _mode, in), patched = known && c.va == va && c.mode == _mode && in.same_form(c.insn);
-        if (!patched) c = Cached{};
-        else if (_mode != 8) _jit.patched(static_cast<uint32_t>(va));
+        if (!patched) {
+            c.hits = 0, c.checked_gen = 0, c.cr3 = 0, c.region = nullptr;
+            if (!known) return c.va = ~0ull, nullptr;
+        } else if (_mode != 8) {
+            _jit.patched(static_cast<uint32_t>(va));
+        }
         if (!known) return nullptr;
         c.va = va, c.mode = _mode, c.insn = in;
         memcpy(c.bytes, code, in.len);

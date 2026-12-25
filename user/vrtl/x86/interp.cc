@@ -24,8 +24,8 @@ uint64_t low(uint32_t bytes) { return bytes == 8 ? ~0ull : (1ull << bytes * 8u) 
 } // namespace
 
 uint64_t& Interpreter::gpr(uint32_t n) {
-    uint64_t* const r[] = {&_g.rax, &_g.rcx, &_g.rdx, &_g.rbx, &_g.rsp, &_g.rbp, &_g.rsi, &_g.rdi, &_g.r8, &_g.r9, &_g.r10, &_g.r11, &_g.r12, &_g.r13, &_g.r14, &_g.r15};
-    return *r[n];
+    static constexpr uint8_t kMap[16] = {0, 2, 3, 1, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15};
+    return (&_g.rax)[kMap[n]];
 }
 
 uint64_t Interpreter::reg(uint32_t n, uint32_t bytes, bool rex) {
@@ -57,12 +57,12 @@ Interpreter::Operand Interpreter::operand(const Insn& in, uint32_t bytes, bool w
 void Interpreter::push(uint32_t bytes, uint64_t v) {
     const uint64_t sp = (_g.rsp - bytes) & low(_stack);
     store(linear(kSs, sp, bytes, true), bytes, v);
-    set_reg(kSp, _stack, true, sp);
+    if (_ok) set_reg(kSp, _stack, true, sp);
 }
 
 uint64_t Interpreter::pop(uint32_t bytes) {
     const uint64_t sp = _g.rsp & low(_stack), v = load(linear(kSs, sp, bytes, false), bytes);
-    set_reg(kSp, _stack, true, sp + bytes);
+    if (_ok) set_reg(kSp, _stack, true, sp + bytes);
     return v;
 }
 
@@ -113,6 +113,8 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
     if ((_g.cr0 & kCr0Pg) && seg != kCs && seg != kSs) {
         constexpr uint32_t kMost = 4;
         const uint64_t limit = next.limit;
+        const uint8_t old_flat = _shape.flat;
+        _shape.flat = static_cast<uint8_t>(old_flat & ~(1u << seg));
         auto end = [&](bool write) {
             if (limit < kMost) return 0u;
             linear(seg, 0, 1, write);
@@ -123,11 +125,9 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
         JitState::Segment& js = _state.segments[seg];
         js = {static_cast<uint32_t>(next.base), end(false), end(true)};
         const bool flat = js.base == 0 && limit == 0xFFFFFFFFu && js.load_end && js.store_end;
-        const uint8_t new_flat = flat ? static_cast<uint8_t>(_shape.flat | (1u << seg)) : static_cast<uint8_t>(_shape.flat & ~(1u << seg));
-        if (new_flat != _shape.flat) {
-            _shape.flat = new_flat;
-            _state.dispatch_tag = _jit.dispatch_tag_for(static_cast<uint32_t>(_g.cs.base), _g.cs.limit, _shape);
-        }
+        const uint8_t new_flat = flat ? static_cast<uint8_t>(old_flat | (1u << seg)) : static_cast<uint8_t>(old_flat & ~(1u << seg));
+        _shape.flat = new_flat;
+        if (new_flat != old_flat) _state.dispatch_tag = _jit.dispatch_tag_for(static_cast<uint32_t>(_g.cs.base), _g.cs.limit, _shape);
         return true;
     }
     const bool was_flat = (_g.cr0 & kCr0Pg) && (_shape.flat >> seg & 1u);
@@ -678,6 +678,7 @@ bool Interpreter::step_0f(const Insn& in) {
         case 0xB6: case 0xB7: case 0xBE: case 0xBF: {
             const uint32_t bytes = op & 1u ? 2 : 1;
             const uint64_t v = get(operand(in, bytes, false), bytes, in.rex);
+            if (!_ok) return false;
             set_reg(in.reg, n, in.rex, op & 8u ? static_cast<uint64_t>(extend(v, bytes)) : v);
             break;
         }
@@ -716,7 +717,7 @@ bool Interpreter::step_0f(const Insn& in) {
         default: return false;
         }
     }
-    _g.rip = next;
+    if (_ok) _g.rip = next;
     return _ok;
 }
 
@@ -791,7 +792,12 @@ bool Interpreter::step(const Insn& in) {
     case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
     case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F: set_reg(in.rm, n, true, alu.step(reg(in.rm, n, true), op & 8u)); break;
     case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: push(n, reg(in.rm, n, true)); break;
-    case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F: set_reg(in.rm, n, true, pop(n)); break;
+    case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F: {
+        const uint64_t v = pop(n);
+        if (!_ok) return false;
+        set_reg(in.rm, n, true, v);
+        break;
+    }
     case 0x60: {
         const uint64_t sp = _g.rsp;
         for (uint32_t i = 0; i < 8; ++i) push(n, i == kSp ? sp : gpr(i));
@@ -821,7 +827,12 @@ bool Interpreter::step(const Insn& in) {
         if (which != 7) put(o, n, in.rex, r);
         break;
     }
-    case 0x84: case 0x85: alu.logic(get(operand(in, n, false), n, in.rex) & reg(in.reg, n, in.rex)); break;
+    case 0x84: case 0x85: {
+        const uint64_t v = get(operand(in, n, false), n, in.rex);
+        if (!_ok) return false;
+        alu.logic(v & reg(in.reg, n, in.rex));
+        break;
+    }
     case 0x86: case 0x87: {
         const Operand o = operand(in, n, true);
         const uint64_t v = get(o, n, in.rex);
@@ -830,7 +841,12 @@ bool Interpreter::step(const Insn& in) {
         break;
     }
     case 0x88: case 0x89: put(operand(in, n, true), n, in.rex, reg(in.reg, n, in.rex)); break;
-    case 0x8A: case 0x8B: set_reg(in.reg, n, in.rex, get(operand(in, n, false), n, in.rex)); break;
+    case 0x8A: case 0x8B: {
+        const uint64_t v = get(operand(in, n, false), n, in.rex);
+        if (!_ok) return false;
+        set_reg(in.reg, n, in.rex, v);
+        break;
+    }
     case 0x8C: {
         const uint16_t selectors[] = {_g.es.selector, _g.cs.selector, _g.ss.selector, _g.ds.selector, _g.fs.selector, _g.gs.selector};
         if ((in.reg & 7u) > kGs) return false;
@@ -920,7 +936,8 @@ bool Interpreter::step(const Insn& in) {
     }
     case 0xC2: case 0xC3: {
         const uint64_t to = pop(n);
-        set_reg(kSp, _stack, true, _g.rsp + (static_cast<uint64_t>(in.imm) & 0xFFFFu));
+        if (!_ok) return false;
+        if (op == 0xC2) set_reg(kSp, _stack, true, _g.rsp + (static_cast<uint64_t>(in.imm) & 0xFFFFu));
         jump(to, n);
         return _ok;
     }
@@ -1048,7 +1065,10 @@ bool Interpreter::step(const Insn& in) {
     case 0xEC: case 0xED: case 0xEE: case 0xEF:
         if (!port(in, static_cast<uint16_t>(_g.rdx), !(op & 2u))) return false;
         break;
-    case 0xE8: push(n, next); [[fallthrough]];
+    case 0xE8:
+        push(n, next);
+        if (!_ok) return false;
+        [[fallthrough]];
     case 0xE9: case 0xEB: jump(next + static_cast<uint64_t>(in.imm), n); return _ok;
     case 0xF5: _g.rflags ^= kEflagsCf; break;
     case 0xF6: case 0xF7:
@@ -1099,28 +1119,37 @@ bool Interpreter::step(const Insn& in) {
     }
     default: return false;
     }
-    _g.rip = next;
+    if (_ok) _g.rip = next;
     return _ok;
 }
 
-static bool pure_reg_insn(const Insn& in) {
+static bool no_save_insn(const Insn& in, bool flat_cs) {
     const uint32_t op = in.op;
     if (op & kOp0F) {
         const uint32_t o2 = op & 0xFFu;
-        return in.mod == 3 && ((o2 & 0xF0u) == 0x40 || (o2 & 0xF0u) == 0x90 || o2 == 0xB6 || o2 == 0xB7 || o2 == 0xBE || o2 == 0xBF);
+        if (o2 == 0xB6 || o2 == 0xB7 || o2 == 0xBE || o2 == 0xBF) return true;
+        if ((o2 & 0xF0u) == 0x80) return flat_cs;
+        return in.mod == 3 && ((o2 & 0xF0u) == 0x40 || (o2 & 0xF0u) == 0x90);
     }
-    if (op < 0x40 && (op & 7u) < 6) return (op & 4u) || in.mod == 3;
-    if ((op >= 0x40 && op <= 0x4F) || (op >= 0x90 && op <= 0x99) || (op >= 0xA8 && op <= 0xBF)) return true;
+    if (op < 0x40 && (op & 7u) < 6) return (op & 4u) || (op & 2u) || (op >> 3) == 7 || in.mod == 3;
+    if ((op >= 0x40 && op <= 0x5F) || op == 0x68 || op == 0x6A || (op >= 0x90 && op <= 0x99) || (op >= 0xA8 && op <= 0xBF)) return true;
+    if ((op & 0xF0u) == 0x70 || op == 0xE8 || op == 0xE9 || op == 0xEB || op == 0xC3) return flat_cs;
+    if (op == 0x84 || op == 0x85 || (op >= 0x88 && op <= 0x8B)) return true;
     if (op == 0x8D) return in.mod != 3;
+    if ((op == 0x80 || op == 0x81 || op == 0x83) && (in.reg & 7u) == 7) return true;
+    if ((op == 0xC6 || op == 0xC7) && (in.reg & 7u) == 0) return true;
     if (op == 0xF5 || op == 0xF8 || op == 0xF9 || op == 0xFC || op == 0xFD) return true;
     if (in.mod != 3) return false;
-    return op == 0x80 || op == 0x81 || op == 0x83 || op == 0x84 || op == 0x85 || (op >= 0x86 && op <= 0x8B) ||
-           ((op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1 || op == 0xD2 || op == 0xD3) && (in.reg & 7u) != 6) ||
-           ((op == 0xC6 || op == 0xC7) && (in.reg & 7u) == 0);
+    return op == 0x80 || op == 0x81 || op == 0x83 || op == 0x86 || op == 0x87 ||
+           ((op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1 || op == 0xD2 || op == 0xD3) && (in.reg & 7u) != 6);
 }
 
 bool Interpreter::attempt(const Insn& in) {
-    if (pure_reg_insn(in)) return step(in) && _ok;
+    if (no_save_insn(in, _mode == 4 && _g.cs.limit == 0xFFFFFFFFu)) {
+        if (step(in) && _ok) return true;
+        _ok = true;
+        return false;
+    }
     struct Saved {
         uint64_t gprs[16], rip, rflags;
     } saved;
@@ -1134,6 +1163,7 @@ bool Interpreter::attempt(const Insn& in) {
 
 // The segments as translated code uses them, which does not change them
 void Interpreter::set_shape() {
+    _shape.flat = 0;
     JitShape shape{_mode, _stack, 0, 0};
     const abi::x86::VmSeg* const segments[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
     constexpr uint32_t kMost = 4;
@@ -1197,8 +1227,10 @@ Region* Interpreter::region(Cached& c, bool backedge) {
     const uint32_t tgen = _jit.translate_gen();
     if (!c.region && c.checked_gen != tgen) {
         c.checked_gen = tgen;
-        c.region = _jit.find(va);
-        if (c.region) c.shape = _shape, c.cr3 = cr3;
+        if (_jit.maybe_has_va(va)) {
+            c.region = _jit.find(va);
+            if (c.region) c.shape = _shape, c.cr3 = cr3;
+        }
     }
     if (!c.region) {
         c.hits += backedge ? 8u : 1u;
@@ -1258,7 +1290,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
         Region* r = nullptr;
         const uint32_t cs_base = static_cast<uint32_t>(_g.cs.base);
         const uint32_t cur_va = static_cast<uint32_t>(cs_base + _g.rip);
-        if (!alone && _mode != 8 && _hot && !(_g.rflags & kEflagsTf) && _g.rip <= _g.cs.limit && (probe_jit || _jit.maybe_has_va(cur_va))) {
+        if (!alone && _mode != 8 && _hot && !(_g.rflags & kEflagsTf) && _g.rip <= _g.cs.limit && _jit.maybe_has_va(cur_va)) {
             const uint32_t cr3 = (_g.cr0 & kCr0Pg) ? static_cast<uint32_t>(_g.cr3) : 0u;
             r = _jit.enter_fast(cur_va, cs_base, _shape, cr3, _g.cs.limit, jit_budget, _state);
         }

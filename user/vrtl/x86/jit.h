@@ -124,8 +124,8 @@ public:
 
     // The region at RIP, if there is one that is translated for the present shape
     bool maybe_has_va(uint32_t va) const {
-        const uint32_t b = bloom_bit(va);
-        return (_va_bloom[b >> 6] >> (b & 63u)) & 1u;
+        const uint32_t b1 = bloom_bit1(va), b2 = bloom_bit2(va);
+        return ((_va_bloom[b1 >> 6] >> (b1 & 63u)) & (_va_bloom[b2 >> 6] >> (b2 & 63u)) & 1u) != 0;
     }
     Region* find(uint32_t va);
     inline Region* enter_fast(uint32_t va, uint32_t base, const JitShape& shape, uint32_t cr3, uint32_t cs_limit, int32_t budget_val, JitState& state) {
@@ -155,7 +155,11 @@ public:
     void invalidate_page(uint64_t gpa);
     void clear();
     bool code_page(uint64_t gpa) const { return gpa / kPage < _code_pages.size() && _code_pages[gpa / kPage]; }
-    bool has_code_va(uint32_t va) const { return _code_vas.count(va >> JitState::kPageShift) != 0; }
+    bool has_code_va(uint32_t va) const {
+        const uint32_t pg = va >> JitState::kPageShift;
+        if (!((_code_va_bloom[(pg & 4095u) >> 6] >> (pg & 63u)) & 1u)) return false;
+        return _code_vas.count(pg) != 0;
+    }
     const std::unordered_map<uint32_t, uint64_t>& code_vas() const { return _code_vas; }
     bool has_code_bytes(uint64_t gpa, uint32_t bytes) const;
     struct Counts {
@@ -202,17 +206,22 @@ private:
     void rebuild_page_bits(uint32_t pg);
     void changed(Region& r);
 
-    static uint32_t bloom_bit(uint32_t va) { return (va ^ (va >> 12)) & 4095u; }
+    static uint32_t bloom_bit1(uint32_t va) { return (va ^ (va >> 13)) & 32767u; }
+    static uint32_t bloom_bit2(uint32_t va) { return ((va * 0x9E3779B1u) >> 17) & 32767u; }
     void mark_va(uint32_t va) {
-        const uint32_t b = bloom_bit(va);
-        _va_bloom[b >> 6] |= uint64_t{1} << (b & 63u);
+        const uint32_t b1 = bloom_bit1(va), b2 = bloom_bit2(va);
+        _va_bloom[b1 >> 6] |= uint64_t{1} << (b1 & 63u);
+        _va_bloom[b2 >> 6] |= uint64_t{1} << (b2 & 63u);
     }
+    Region* ht_find(const Key& k) const;
+    void ht_insert(Region* r);
 
     Interpreter& _i;
     Counts _counts{};
     uint64_t _code_gen = 1;
     uint32_t _translate_gen = 1;
-    uint64_t _va_bloom[64]{};
+    uint64_t _va_bloom[512]{};
+    uint64_t _code_va_bloom[64]{};
     CacheEntry _cache[kCacheSize]{};
     struct DispatchCtx {
         uint32_t base, limit, id;
@@ -221,7 +230,8 @@ private:
     JitState::Dispatch _dispatch[JitState::kDispatchSize]{};
     std::vector<DispatchCtx> _dispatch_ctxs{};
     uint32_t _next_dispatch_id = 1;
-    std::unordered_map<Key, std::unique_ptr<Region>, Hash> _regions{};
+    std::vector<std::unique_ptr<Region>> _regions{};
+    std::vector<Region*> _region_ht{};
     std::unordered_set<uint32_t> _patched{};
     std::unordered_map<uint32_t, uint64_t> _code_vas{}; // addresses of such instructions
     std::vector<uint8_t> _code_pages{};      // by guest physical page

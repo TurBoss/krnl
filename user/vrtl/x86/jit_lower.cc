@@ -44,11 +44,12 @@ void Lowering::flush_x87() {
     _env.x87_delta = 0;
 }
 
-void Lowering::flush() {
+void Lowering::flush(bool keep_flags) {
     for (uint32_t i = 0; i < kGprs; ++i)
         if (_env.dirty >> i & 1u) _b.store(4, _gpr_slot[i], _env.gpr[i]);
     _env.dirty = 0;
-    flush_flags();
+    if (keep_flags) flush_flags();
+    else _env.flags_dirty = false;
     flush_x87();
 }
 
@@ -300,14 +301,14 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
         const int32_t to = jump ? b.taken : b.next;
         const uint32_t rip = jump ? b.taken_rip : b.next_rip;
         if (to < 0) return leave(_b.c(rip), cost);
-        if (joins(to)) flush();
+        if (joins(to)) flush(_region.blocks[static_cast<uint32_t>(to)].loop != 0 || _block_in_live[static_cast<uint32_t>(to)] != 0);
         return _b.br(target(to, rip, cost));
     }
     case Flow::kLeave: {
         if (in.op == 0xE8) {
             push(in.size, _b.c(b.next_rip));
             if (b.taken >= 0) {
-                if (joins(b.taken)) flush();
+                if (joins(b.taken)) flush(_region.blocks[static_cast<uint32_t>(b.taken)].loop != 0 || _block_in_live[static_cast<uint32_t>(b.taken)] != 0);
                 return _b.br(target(b.taken, b.taken_rip, cost));
             }
             return leave(_b.c(branch_target(in, n.rip)), cost);
@@ -371,7 +372,12 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
         k = condition(in.op & 14u);
         flip = in.op & 1u;
     }
-    if (joins(b.taken) || joins(b.next)) flush();
+    if (joins(b.taken) || joins(b.next)) {
+        const bool keep = b.taken < 0 || b.next < 0 || _region.blocks[static_cast<uint32_t>(b.taken)].loop != 0 ||
+                          _block_in_live[static_cast<uint32_t>(b.taken)] != 0 || _region.blocks[static_cast<uint32_t>(b.next)].loop != 0 ||
+                          _block_in_live[static_cast<uint32_t>(b.next)] != 0;
+        flush(keep);
+    }
     Block *const taken = target(b.taken, b.taken_rip, cost), *const next = target(b.next, b.next_rip, cost);
     flip ? _b.br(k, next, taken) : _b.br(k, taken, next);
 }
@@ -707,6 +713,8 @@ void Lowering::analyze() {
             if (live != in_live[bi]) in_live[bi] = live, changed = true;
         }
     }
+
+    _block_in_live = std::move(in_live);
 
     // If any conditional_step (ROL/ROR/D2/D3) still has live flags, it will fall back to step().
     for (size_t k = 0; k < ninsns; ++k) {

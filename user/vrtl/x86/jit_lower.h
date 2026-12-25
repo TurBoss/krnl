@@ -70,7 +70,7 @@ private:
     // State
     void keep(uint32_t bytes, size_t offset, Value v) { _b.store(bytes, _b.at(_state, static_cast<uint32_t>(offset)), v); }
     Value kept(uint32_t bytes, size_t offset) { return _b.load(bytes, _b.at(_state, static_cast<uint32_t>(offset))); }
-    void flush();
+    void flush(bool keep_flags = true);
     void flush_flags();
     void flush_x87();
     void sync_flags(); // flush_flags + copy flag slots to JitState (for vrtl_condition / exit / step)
@@ -155,7 +155,7 @@ private:
     uint32_t _num_hoisted = 0;
     Block *_retry_bb = nullptr, *_chain_bb = nullptr;
     Value _chain_rip_slot = nullptr;
-    std::vector<uint8_t> _live_flags{};
+    std::vector<uint8_t> _live_flags{}, _block_in_live{};
     Env _env{};
     std::vector<Block*> _blocks{};
     std::vector<Todo> _todo{};
