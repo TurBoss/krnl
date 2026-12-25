@@ -1244,7 +1244,6 @@ bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw)
     using Pr = abi::PipePrim;
     if (st.gs) {
         if (!st.gs_ir) return pipe_decline(*self, "draw: shaders");
-        if (st.so.nbuf || st.count_prims) return pipe_decline(*self, "draw: stream output or primitive count with a geometry shader");
         const S::GsPrim in = st.gs_ir->gs_in;
         const bool ok = draw.prim == Pr::kPoints ? in == S::GsPrim::kPoints
                         : draw.prim == Pr::kLines || draw.prim == Pr::kLineStrip || draw.prim == Pr::kLineLoop ? in == S::GsPrim::kLines

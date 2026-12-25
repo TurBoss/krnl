@@ -2048,7 +2048,6 @@ private:
         ends.push_back(ids.size());
         const uint32_t scenario = R(kVgtGsMode) & 3;
         const bool gs = scenario == 3, vs_pid = scenario == 1;
-        if (gs && so) return fail("stream out with a geometry shader is not modelled");
         if (vs_pid && (!(R(kVgtPrimitiveIdEn) & 1) || !(R(kVgtReuseOff) & 1)))
             return fail("GS_SCENARIO_A is modelled only for the primitive id, with VGT_PRIMITIVEID_EN and VGT_REUSE_OFF");
         // Scenario A: R0.z of a vertex is the id of the primitive it provokes, counted per instance across
@@ -2064,7 +2063,7 @@ private:
         }
         for (uint32_t inst = 0; inst < num_instances_; ++inst) {
             if (gs) {
-                if (!kill) geometry(prim, ids, ends, inst);
+                if (!kill || so) geometry(prim, ids, ends, inst, so, kill);
                 continue;
             }
             std::vector<Vtx> v(ids.size());
@@ -2119,7 +2118,8 @@ private:
     // copy shader (VS) of every vertex it emitted, strips of VGT_GS_OUT_PRIM_TYPE. Batches as many primitives as both
     // rings hold. UNVERIFIED thread inputs: GS R0.xyw R1.xyz the ESGS dword offsets of the vertices, R0.z the
     // primitive id (Mesa sfn_shader_gs.cpp:133); copy shader R0.x the GSVS dword offset (Mesa r600_shader.c:727)
-    void geometry(uint32_t prim, const std::vector<uint32_t>& ids, const std::vector<size_t>& ends, uint32_t inst) {
+    void geometry(uint32_t prim, const std::vector<uint32_t>& ids, const std::vector<size_t>& ends, uint32_t inst, bool so,
+                  bool kill) {
         using namespace mm;
         std::vector<std::array<size_t, 6>> prims;
         uint32_t nv = 0;
@@ -2230,7 +2230,9 @@ private:
                 std::vector<size_t> cuts = o.cuts;
                 cuts.push_back(v.size());
                 for (size_t c : cuts) {
-                    if (c > s) assemble(kPrim[out_prim], v, s, c);
+                    // the copy shader's strips to the stream buffers in the order of the GS threads (UNVERIFIED)
+                    if (c > s && so) stream_out(kPrim[out_prim], v, s, c);
+                    if (c > s && !kill) assemble(kPrim[out_prim], v, s, c);
                     s = std::max(s, c);
                 }
             }
