@@ -959,6 +959,26 @@ void case_line_stipple() {
         compare(sc, what);
     }
     sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kFill, sc.st.edge.on = false;
+    // geometry shader strips: the counter restarts with each strip and goes on across its segments
+    Prog pg;
+    if (!program(pg, "#version 150\nin vec4 pos; in vec4 col; out vec4 vc;\nvoid main() { vc = col; gl_Position = pos; }\n",
+                 "#version 150\nin vec4 v; out vec4 c;\nvoid main() { c = v; }\n",
+                 "#version 150\nlayout(lines) in; layout(line_strip, max_vertices = 6) out;\nin vec4 vc[]; out vec4 v;\n"
+                 "void main() { for (int s = 0; s < 2; ++s) { for (int i = 0; i < 3; ++i) { int j = (s + i) % 2; v = vc[j];\n"
+                 "  gl_Position = gl_in[j].gl_Position + vec4(0.03 * float(i) - 0.03, 0.04 * float(s) - 0.02 * float(i), 0.0, 0.0);\n"
+                 "  EmitVertex(); }\n  EndPrimitive(); } }\n"))
+        return;
+    sc.prog = &pg;
+    for (uint32_t k = 0; k < 3; ++k) {
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.st.rs.line_pattern = static_cast<uint16_t>(rnd() | 1);
+        sc.st.rs.line_factor = static_cast<uint16_t>(k == 2 ? 1 + rnd() % 256 : 1 + rnd() % 4);
+        sc.st.rs.line_width = static_cast<float>(1 + k % 2);
+        sc.draw(PipePrim::kLines, 16, 0), sc.draw(PipePrim::kLineStrip, 8, 20);
+        char what[96];
+        snprintf(what, sizeof(what), "line stipple 0x%04x x%u of geometry shader strips", sc.st.rs.line_pattern, sc.st.rs.line_factor);
+        compare(sc, what);
+    }
 }
 
 // Per-instance attributes with divisors, gl_InstanceID, gl_VertexID, base instance

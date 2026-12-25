@@ -11,7 +11,8 @@ namespace S = gpu::shader;
 
 uint8_t spi_semantic(S::Sem sem, uint8_t index) {
     switch (sem) {
-    case S::Sem::kGeneric: return index < 63 ? static_cast<uint8_t>(1 + index) : 0;
+    case S::Sem::kGeneric: // line_gs() varyings of 0xfe and 0xfd on otherwise unused semantics
+        return index < 63 ? static_cast<uint8_t>(1 + index) : index >= 0xfd && index <= 0xfe ? static_cast<uint8_t>(index - 0x80) : 0;
     case S::Sem::kColor: return index < 2 ? static_cast<uint8_t>(0x40 + index) : 0;
     case S::Sem::kBackColor: return index < 2 ? static_cast<uint8_t>(0x42 + index) : 0;
     case S::Sem::kTexCoord: return index < 16 ? static_cast<uint8_t>(0x50 + index) : 0;
