@@ -876,6 +876,35 @@ SH::Module make_fs(uint32_t kind, uint32_t ncolor, uint32_t top = 0, uint32_t u1
 
 template <class T> T pick(std::mt19937& rng, std::initializer_list<T> l) { return l.begin()[rng() % l.size()]; }
 
+// The largest difference of a pixel's channels in unorm8 steps: floats relative to their magnitude (blends may grow
+// values), 565 in its own steps
+uint32_t pixel_steps(PipeFmt fmt, const uint8_t* got, const uint8_t* want) {
+    uint32_t dmax = 0;
+    if (fmt == PipeFmt::kR32G32B32A32Float) {
+        for (int c = 0; c < 4; ++c) {
+            float a, b;
+            memcpy(&a, got + c * 4, 4), memcpy(&b, want + c * 4, 4);
+            const float e = std::fabs(a - b) / std::fmax(1.0f, std::fmax(std::fabs(a), std::fabs(b)));
+            const bool same = a == b || (std::isnan(a) && std::isnan(b));
+            dmax = std::max(dmax, same ? 0u : !(e < 1.0f) ? 256u : static_cast<uint32_t>(e * 255.0f) + 1);
+        }
+    } else if (fmt == PipeFmt::kB5G6R5Unorm) {
+        uint16_t a, b;
+        memcpy(&a, got, 2), memcpy(&b, want, 2);
+        dmax = static_cast<uint32_t>(std::max({std::abs((a >> 11) - (b >> 11)), std::abs(((a >> 5) & 63) - ((b >> 5) & 63)), std::abs((a & 31) - (b & 31))}));
+    } else {
+        for (int c = 0; c < 4; ++c) dmax = std::max(dmax, static_cast<uint32_t>(std::abs(got[c] - want[c])));
+    }
+    return dmax;
+}
+
+// SVGA_DRAW_SCENE=n: the checks after each draw of SVGA_DRAW_DEBUG and SVGA_DRAW_GRID in that scene only, by the
+// scene's measure, without taking the driver's picture over
+bool draw_debug(const char* var, uint32_t scene) {
+    const char* only = getenv("SVGA_DRAW_SCENE");
+    return getenv(var) && (!only || strtoul(only, nullptr, 10) == scene);
+}
+
 struct DrawStats {
     uint32_t draws = 0, face_passes = 0, left_out = 0, declined = 0, clears = 0, pixels = 0, differ = 0, zdiffer = 0, exact_scenes = 0, scenes = 0, worst = 0;
     uint32_t strips = 0, strips_declined = 0; // stippled line strips and loops
@@ -1273,6 +1302,47 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     bool offset_slope = false; // polygon offset factor of unfilled triangles (the GS's m, see below)
     double offset_r = 0;       // float depth: units of unfilled triangles times a step of r (the GS's r, see below)
     double offset_m = 0;       // the largest polygon offset factor of unfilled triangles
+    // Depth pixels of the driver apart from the reference, the first of them in *first
+    auto zdiffer = [&](uint32_t* first) {
+        const uint32_t zbpp = P::fmt_info(zf).bytes;
+        // Depth of the reference as a double (float, or unorm steps) and its steepest step to a neighbour: a vertex a
+        // sub-pixel elsewhere (the driver's GS goes through D3D's clip space and back) moves it by a part of that
+        auto zref = [&](uint32_t q) {
+            uint32_t v = 0;
+            memcpy(&v, &sc.arena[zb->ref + q * zbpp], zbpp);
+            return zf == PipeFmt::kZ32Float ? static_cast<double>(__builtin_bit_cast(float, v))
+                                            : static_cast<double>(zf == PipeFmt::kZ24UnormS8Uint ? v & 0xffffff : v);
+        };
+        // the steeper step along the axis of the flatter neighbours: along a thin line, not across to the background.
+        // The GS's m of clipped triangles is the plane's, the reference's that of the snapped clipped polygon: any step
+        auto slope = [&](uint32_t q) {
+            const uint32_t x = q % W, y = q / W;
+            double mx = 0, my = 0;
+            if (x > 0) mx = std::max(mx, std::fabs(zref(q) - zref(q - 1)));
+            if (x + 1 < W) mx = std::max(mx, std::fabs(zref(q) - zref(q + 1)));
+            if (y > 0) my = std::max(my, std::fabs(zref(q) - zref(q - W)));
+            if (y + 1 < H) my = std::max(my, std::fabs(zref(q) - zref(q + W)));
+            // the GS's m of triangles the view volume cuts is that of the snapped triangle, not of the snapped clipped
+            // polygon: a few percent of the slope times the factor
+            return offset_slope ? std::max(mx, my) * (1 + offset_m * 4) : std::min(mx, my);
+        };
+        uint32_t differ = 0;
+        for (uint32_t p = 0; p < W * H; ++p) {
+            uint32_t a = 0, b2 = 0;
+            memcpy(&a, zb->bo->cpu + p * zbpp, zbpp), memcpy(&b2, &sc.arena[zb->ref + p * zbpp], zbpp);
+            if (a == b2) continue;
+            if (zf == PipeFmt::kZ32Float) {
+                float fa, fb;
+                memcpy(&fa, &a, 4), memcpy(&fb, &b2, 4);
+                // the GS's r of float depth comes from the vertices, the reference's from the clipped polygon
+                differ += std::fabs(fa - fb) > 4e-6 + slope(p) / 64 + offset_r;
+            } else if (zf == PipeFmt::kZ24UnormS8Uint) { // z through another equivalent order of operations: a few steps
+                differ += (a >> 24) != (b2 >> 24) || std::abs(static_cast<int>(a & 0xffffff) - static_cast<int>(b2 & 0xffffff)) > 8 + slope(p) / 64;
+            } else differ += std::abs(static_cast<int>(a) - static_cast<int>(b2)) > 1 + slope(p) / 64;
+            if (first && differ && *first == ~0u) *first = p;
+        }
+        return differ;
+    };
     for (uint32_t k = 0; k < draws; ++k) {
         // State of this draw
         P::State& s = st;
@@ -1553,7 +1623,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         std::vector<uint8_t> before;
         if (left_out) before = sc.arena;
         std::vector<uint8_t> prev; // target 0 before the draw, for SVGA_DRAW_GRID
-        if (getenv("SVGA_DRAW_GRID")) prev.assign(&sc.arena[tg[0].buf->ref], &sc.arena[tg[0].buf->ref] + size_t{W} * H * tg[0].bpp);
+        if (draw_debug("SVGA_DRAW_GRID", ds.scenes)) prev.assign(&sc.arena[tg[0].buf->ref], &sc.arena[tg[0].buf->ref] + size_t{W} * H * tg[0].bpp);
         // Stencil or fill mode per face: the reference draws front faces, then back faces as the driver does
         const P::DepthStencil& z = rs.ds;
         const bool tri = gsm ? gsm->gs_out == SH::GsPrim::kTriangles : dr.prim >= abi::PipePrim::kTriangles && dr.prim <= abi::PipePrim::kPolygon;
@@ -1581,19 +1651,28 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         no_gs();
         if (left_out) check(before == sc.arena, "draw left out (prim %u, count %u)", static_cast<uint32_t>(dr.prim), dr.count);
         ++ds.draws, ds.left_out += left_out;
-        if (getenv("SVGA_DRAW_DEBUG")) { // the first draw that differs, with its state
+        if (draw_debug("SVGA_DRAW_DEBUG", ds.scenes)) { // the first draw that differs, with its state
             b->hw_wait_idle(b);
             std::vector<uint8_t> got(size_t{W} * H * tg[0].bpp);
             (void)b->pipe_tex_read(b, tg[0].tex, 0, 0, 0, 0, W, H, got.data());
+            const bool keep = getenv("SVGA_DRAW_SCENE") != nullptr; // else the next draws go on from the driver's picture
             uint32_t n = 0, first = ~0u;
-            for (size_t q = 0; q < got.size(); ++q)
-                if (std::abs(got[q] - sc.arena[tg[0].buf->ref + q]) > 1) n++, first = std::min<uint32_t>(first, static_cast<uint32_t>(q));
+            if (keep) {
+                for (uint32_t q = 0; q < W * H; ++q)
+                    if (pixel_steps(tg[0].fmt, &got[q * tg[0].bpp], &sc.arena[tg[0].buf->ref + q * tg[0].bpp]) > 1)
+                        n++, first = std::min(first, q * tg[0].bpp);
+            } else {
+                for (size_t q = 0; q < got.size(); ++q)
+                    if (std::abs(got[q] - sc.arena[tg[0].buf->ref + q]) > 1) n++, first = std::min<uint32_t>(first, static_cast<uint32_t>(q));
+            }
             if (zb) {
                 const uint32_t zbpp = P::fmt_info(zf).bytes;
                 (void)S::bo_cpu_read(d, *zb->bo);
                 uint32_t zn = 0, zfirst = ~0u;
-                for (uint32_t q = 0; q < W * H; ++q)
-                    if (memcmp(zb->bo->cpu + q * zbpp, &sc.arena[zb->ref + q * zbpp], zbpp)) zn++, zfirst = std::min(zfirst, q);
+                if (keep && ns == 1) zn = zdiffer(&zfirst);
+                else
+                    for (uint32_t q = 0; q < W * H; ++q)
+                        if (memcmp(zb->bo->cpu + q * zbpp, &sc.arena[zb->ref + q * zbpp], zbpp)) zn++, zfirst = std::min(zfirst, q);
                 if (zn) {
                     uint32_t a = 0, r = 0;
                     memcpy(&a, zb->bo->cpu + zfirst * zbpp, zbpp), memcpy(&r, &sc.arena[zb->ref + zfirst * zbpp], zbpp);
@@ -1603,7 +1682,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
                            s.ds.stencil, s.rs.flags, static_cast<uint32_t>(dr.prim), static_cast<uint32_t>(s.rs.poly_front),
                            static_cast<uint32_t>(s.rs.poly_back), s.vp.znear, s.vp.zfar, static_cast<uint32_t>(s.rs.cull),
                            s.rs.offset_factor, s.rs.offset_units, s.rs.offset_clamp);
-                    memcpy(&sc.arena[zb->ref], zb->bo->cpu, size_t{W} * H * zbpp);
+                    if (!keep) memcpy(&sc.arena[zb->ref], zb->bo->cpu, size_t{W} * H * zbpp);
                 }
             }
             if (n) {
@@ -1629,7 +1708,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
                         printf("  ");
                         for (uint32_t xx = 0; xx < W; ++xx) {
                             const size_t o = (size_t{yy} * W + xx) * tg[0].bpp;
-                            const bool dg = memcmp(&got[o], &sc.arena[tg[0].buf->ref + o], tg[0].bpp) != 0;
+                            const bool dg = keep ? pixel_steps(tg[0].fmt, &got[o], &sc.arena[tg[0].buf->ref + o]) > 1
+                                                 : memcmp(&got[o], &sc.arena[tg[0].buf->ref + o], tg[0].bpp) != 0;
                             const bool gch = memcmp(&got[o], &prev[o], tg[0].bpp) != 0;
                             const bool wch = memcmp(&sc.arena[tg[0].buf->ref + o], &prev[o], tg[0].bpp) != 0;
                             printf("%c", !dg ? (wch ? 'o' : '.') : gch && !wch ? 'G' : wch && !gch ? 'W' : 'X');
@@ -1641,7 +1721,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
                 printf(" want");
                 for (uint32_t c = 0; c < tg[0].bpp; ++c) printf(" %02x", sc.arena[tg[0].buf->ref + q + c]);
                 printf("\n");
-                memcpy(&sc.arena[tg[0].buf->ref], got.data(), got.size()); // go on from the driver's picture
+                if (!keep) memcpy(&sc.arena[tg[0].buf->ref], got.data(), got.size());
             }
         }
     }
@@ -1714,24 +1794,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         const uint8_t* want = &sc.arena[wref];
         uint32_t differ = 0, worst = 0;
         for (uint32_t p = 0; p < W * H; ++p) {
-            uint32_t dmax = 0;
-            if (t.fmt == PipeFmt::kR32G32B32A32Float) {
-                for (int c = 0; c < 4; ++c) {
-                    float a, b2;
-                    memcpy(&a, &got[p * 16 + c * 4], 4), memcpy(&b2, &want[p * 16 + c * 4], 4);
-                    // relative to the magnitude (blends may grow values), as unorm8 steps
-                    const float e = std::fabs(a - b2) / std::fmax(1.0f, std::fmax(std::fabs(a), std::fabs(b2)));
-                    const bool same = a == b2 || (std::isnan(a) && std::isnan(b2));
-                    dmax = std::max(dmax, same ? 0u : !(e < 1.0f) ? 256u : static_cast<uint32_t>(e * 255.0f) + 1);
-                }
-            } else if (t.fmt == PipeFmt::kB5G6R5Unorm) {
-                uint16_t a, b2;
-                memcpy(&a, &got[p * 2], 2), memcpy(&b2, &want[p * 2], 2);
-                const int da[3] = {std::abs((a >> 11) - (b2 >> 11)), std::abs(((a >> 5) & 63) - ((b2 >> 5) & 63)), std::abs((a & 31) - (b2 & 31))};
-                dmax = static_cast<uint32_t>(std::max({da[0], da[1], da[2]}));
-            } else {
-                for (int c = 0; c < 4; ++c) dmax = std::max(dmax, static_cast<uint32_t>(std::abs(got[p * 4 + c] - want[p * 4 + c])));
-            }
+            const uint32_t dmax = pixel_steps(t.fmt, &got[p * t.bpp], &want[p * t.bpp]);
             if (dmax > 1) ++differ; // one step: rounding of differently ordered arithmetic
             worst = std::max(worst, dmax);
         }
@@ -1740,43 +1803,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         exact &= differ == 0, scene_differ += differ;
     }
     if (zb && ns == 1) {
-        const uint32_t zbpp = P::fmt_info(zf).bytes;
         check(S::bo_cpu_read(d, *zb->bo), "depth read");
-        uint32_t differ = 0;
-        // Depth of the reference as a double (float, or unorm steps) and its steepest step to a neighbour: a vertex a
-        // sub-pixel elsewhere (the driver's GS goes through D3D's clip space and back) moves it by a part of that
-        auto zref = [&](uint32_t q) {
-            uint32_t v = 0;
-            memcpy(&v, &sc.arena[zb->ref + q * zbpp], zbpp);
-            return zf == PipeFmt::kZ32Float ? static_cast<double>(__builtin_bit_cast(float, v))
-                                            : static_cast<double>(zf == PipeFmt::kZ24UnormS8Uint ? v & 0xffffff : v);
-        };
-        // the steeper step along the axis of the flatter neighbours: along a thin line, not across to the background.
-        // The GS's m of clipped triangles is the plane's, the reference's that of the snapped clipped polygon: any step
-        auto slope = [&](uint32_t q) {
-            const uint32_t x = q % W, y = q / W;
-            double mx = 0, my = 0;
-            if (x > 0) mx = std::max(mx, std::fabs(zref(q) - zref(q - 1)));
-            if (x + 1 < W) mx = std::max(mx, std::fabs(zref(q) - zref(q + 1)));
-            if (y > 0) my = std::max(my, std::fabs(zref(q) - zref(q - W)));
-            if (y + 1 < H) my = std::max(my, std::fabs(zref(q) - zref(q + W)));
-            // the GS's m of triangles the view volume cuts is that of the snapped triangle, not of the snapped clipped
-            // polygon: a few percent of the slope times the factor
-            return offset_slope ? std::max(mx, my) * (1 + offset_m * 4) : std::min(mx, my);
-        };
-        for (uint32_t p = 0; p < W * H; ++p) {
-            uint32_t a = 0, b2 = 0;
-            memcpy(&a, zb->bo->cpu + p * zbpp, zbpp), memcpy(&b2, &sc.arena[zb->ref + p * zbpp], zbpp);
-            if (a == b2) continue;
-            if (zf == PipeFmt::kZ32Float) {
-                float fa, fb;
-                memcpy(&fa, &a, 4), memcpy(&fb, &b2, 4);
-                // the GS's r of float depth comes from the vertices, the reference's from the clipped polygon
-                differ += std::fabs(fa - fb) > 4e-6 + slope(p) / 64 + offset_r;
-            } else if (zf == PipeFmt::kZ24UnormS8Uint) { // z through another equivalent order of operations: a few steps
-                differ += (a >> 24) != (b2 >> 24) || std::abs(static_cast<int>(a & 0xffffff) - static_cast<int>(b2 & 0xffffff)) > 8 + slope(p) / 64;
-            } else differ += std::abs(static_cast<int>(a) - static_cast<int>(b2)) > 1 + slope(p) / 64;
-        }
+        const uint32_t differ = zdiffer(nullptr);
         if (differ && getenv("SVGA_DRAW_TRACE")) {
             uint32_t zmax = 0, sdiff = 0;
             for (uint32_t p = 0; p < W * H && zf == PipeFmt::kZ24UnormS8Uint; ++p) {
@@ -2152,6 +2180,82 @@ void test_gs_layers(fb::FbDev* b) {
     S::bo_give(d, tbo), S::bo_give(d, vbo);
 }
 
+// Wide lines of the driver's GS with steep depth and values along them, corners off the sub-pixel grid: the GS takes
+// each corner's t, depth and values where the rasteriser snaps it, as the reference does (GL 4.6 equation 14.5)
+void test_line_corners(fb::FbDev* b) {
+    S::SvgaDev& d = S::dev(b);
+    constexpr uint32_t W = 24, H = 40, kBpp = 16;
+    P::Texture t;
+    t.fmt = PipeFmt::kR32G32B32A32Float, t.width = W, t.height = H, t.driver_layout = true;
+    const uint64_t cbytes = b->pipe_tex_size(b, t), zbytes = b->pipe_zs_size(b, PipeFmt::kZ32Float, W, H, 1);
+    S::SysBo* tbo = S::bo_take(d, static_cast<uint32_t>(cbytes));
+    S::SysBo* zbo = S::bo_take(d, static_cast<uint32_t>(zbytes));
+    S::SysBo* vbo = S::bo_take(d, 4096);
+    t.mem = {tbo->off, cbytes};
+    // window ends (x, y, z) and clip w: y major with a slight slope, the second line in perspective
+    const float ends[2][2][4] = {{{5.3172f, 3.4113f, 0.05f, 1}, {9.1291f, 35.7347f, 0.975f, 1}},
+                                 {{17.6123f, 36.2071f, 0.93f, 1}, {13.4519f, 2.8833f, 0.11f, 3}}};
+    std::vector<float> v;
+    for (const auto& line : ends)
+        for (int e = 0; e < 2; ++e) {
+            const float* w = line[e];
+            const float x = 2 * w[0] / W - 1, y = 2 * w[1] / H - 1, z = 2 * w[2] - 1;
+            v.insert(v.end(), {x * w[3], y * w[3], z * w[3], w[3], static_cast<float>(e), 1.0f - static_cast<float>(e), 0.5f, 1});
+        }
+    check(b->pipe_write(b, vbo->off, v.data(), v.size() * 4), "vertices written");
+    SH::Module vs, fs;
+    vs.stage = SH::Stage::kVertex, fs.stage = SH::Stage::kFragment;
+    vs.emit(SH::Op::kMov, SH::odst(vs.output(SH::Sem::kPosition)), SH::isrc(vs.input(SH::Sem::kGeneric, 0)));
+    vs.emit(SH::Op::kMov, SH::odst(vs.output(SH::Sem::kGeneric, 0)), SH::isrc(vs.input(SH::Sem::kGeneric, 1)));
+    fs.emit(SH::Op::kMov, SH::odst(fs.output(SH::Sem::kColor, 0)), SH::isrc(fs.input(SH::Sem::kGeneric, 0)));
+    P::State st, rs;
+    st.vs = b->pipe_shader_create(b, vs), st.fs = b->pipe_shader_create(b, fs);
+    check(st.vs && st.fs, "shaders of the wide lines");
+    st.vs_ir = rs.vs_ir = &vs, st.fs_ir = rs.fs_ir = &fs;
+    st.ncolor = rs.ncolor = 1;
+    const size_t cb = size_t{W} * H * kBpp, zb = size_t{W} * H * 4;
+    std::vector<uint8_t> ref(cb + zb);
+    P::Surface& c = st.color[0];
+    c.mem = t.mem, c.width = c.tex_width = W, c.height = c.tex_height = H, c.fmt = t.fmt;
+    P::Surface& rc = rs.color[0];
+    rc.mem = {0, cb}, rc.width = W, rc.height = H, rc.pitch = W * kBpp, rc.fmt = t.fmt;
+    st.zs.mem = {zbo->off, zbytes}, st.zs.width = W, st.zs.height = H, st.zs.fmt = PipeFmt::kZ32Float, st.zs.driver_zs = true;
+    rs.zs.mem = {cb, zb}, rs.zs.width = W, rs.zs.height = H, rs.zs.fmt = PipeFmt::kZ32Float, rs.zs.pitch = W * 4;
+    for (P::State* q : {&st, &rs}) {
+        q->nattrib = 2, q->attrib[0] = {0, 0, PipeFmt::kR32G32B32A32Float, 0}, q->attrib[1] = {1, 0, PipeFmt::kR32G32B32A32Float, 16};
+        q->vb[0].stride = 32, q->vp = {0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
+        q->ds.depth_test = q->ds.depth_write = true, q->ds.depth_func = abi::PipeCompare::kAlways;
+        q->rs.line_width = 2.9f, q->rs.cull = abi::PipeCull::kNone;
+    }
+    st.vb[0].mem = {vbo->off, v.size() * 4};
+    const size_t vat = ref.size();
+    ref.insert(ref.end(), reinterpret_cast<const uint8_t*>(v.data()), reinterpret_cast<const uint8_t*>(v.data() + v.size()));
+    rs.vb[0].mem = {vat, v.size() * 4};
+    P::Clear cl;
+    cl.mask = abi::kPipeClearColor | abi::kPipeClearDepth;
+    cl.depth = 1;
+    check(b->pipe_clear(b, st, cl) && gpu::sw::sw_pipe_clear(ref.data(), ref.size(), rs, cl), "targets of the wide lines cleared");
+    P::Draw dr;
+    dr.prim = abi::PipePrim::kLines, dr.count = 4;
+    check(b->pipe_draw_supported(b, st, dr) && b->pipe_draw(b, st, dr), "wide lines");
+    check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), rs, dr, nullptr, nullptr), "reference of the wide lines");
+    b->hw_wait_idle(b);
+    std::vector<float> got(size_t{W} * H * 4);
+    check(b->pipe_tex_read(b, t, 0, 0, 0, 0, W, H, got.data()) && S::bo_cpu_read(d, *zbo), "wide lines read");
+    // a corner a 1/512 pixel elsewhere moves depth and values by up to 7e-5 here
+    uint32_t bad = 0, drawn = 0;
+    for (uint32_t q = 0; q < W * H; ++q) {
+        float zg, zr, cr[4];
+        memcpy(&zg, zbo->cpu + q * 4, 4), memcpy(&zr, &ref[cb + q * 4], 4), memcpy(cr, &ref[q * kBpp], kBpp);
+        bool off = std::fabs(zg - zr) > 4e-6f;
+        for (int k = 0; k < 4; ++k) off |= std::fabs(got[q * 4 + k] - cr[k]) > 4e-6f;
+        bad += off, drawn += zr != 1.0f;
+    }
+    check(!bad && drawn > 150, "wide lines: %u of %u drawn pixels apart in depth or values", bad, drawn);
+    b->pipe_shader_destroy(b, st.vs), b->pipe_shader_destroy(b, st.fs);
+    S::bo_give(d, tbo), S::bo_give(d, zbo), S::bo_give(d, vbo);
+}
+
 // Cube maps without seamless filtering: a mipmapped cube map, and a cube array with SM4.1, sampled by tex, txb, txl and
 // txd in the FS and tex in the VS over directions through all faces (each a fifth of the target), every byte within 2
 // of the reference
@@ -2377,6 +2481,7 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
     test_blits(b, rng, scenes);
     test_int_blend(b);
     test_gs_layers(b);
+    if (!hw_lines) test_line_corners(b);
     test_cube_faces(b);
     // Differences come from rounding where the D3D path computes the same values in another order (y flip, depth range,
     // vertex order of split primitives): edge pixels and depth ties
@@ -2636,6 +2741,16 @@ void test_sm4_round(uint32_t seed, uint32_t count) {
 int main(int argc, char** argv) {
     const uint32_t ops = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 400;
     const uint32_t seed = argc > 2 ? static_cast<uint32_t>(atoi(argv[2])) : 1;
+    // SVGA_DRAW_PHASE=dx-draw, dx-draw-hw, dx-evict or dx-msaa: that one alone, up to the scene SVGA_DRAW_SCENE
+    if (const char* ph = getenv("SVGA_DRAW_PHASE")) {
+        const std::string p = ph;
+        const char* only = getenv("SVGA_DRAW_SCENE");
+        const uint32_t n = p == "dx-draw" ? ops / 4 : ops / 16;
+        test_draw(seed, only ? std::min<uint32_t>(n, static_cast<uint32_t>(strtoul(only, nullptr, 10)) + 1) : n, p == "dx-draw-hw",
+                  p == "dx-evict", p == "dx-msaa");
+        printf("[svga] SUMMARY: %u checks, %u failed\n", g_checks, g_failed);
+        return g_failed ? 1 : 0;
+    }
     for (const Case& c : all_cases()) run_case(c, ops, seed);
     g_where = "svga-id-1";
     Config old;

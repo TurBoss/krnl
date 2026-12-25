@@ -375,7 +375,7 @@ struct Gen {
         if (stip != ~0u) span(xm, wa, wb, dd, sp, se, cnt != ~0u);
         // the corners' t = (p - a).(b - a) / |b - a|^2 (GL 4.6 equation 14.5): il.x = 1 / |b - a|^2, il.y = qb - qa,
         // il.z = zb - za of the window depths, il.w the smallest 1 / w a corner takes
-        const uint32_t il = m.temp(), tc = m.temp(), qw = m.temp();
+        const uint32_t il = m.temp(), tc = m.temp(), qw = m.temp(), sn = m.temp();
         op(Op::kDp2, S::rdst(il, 0x1), S::rsrc(dd), S::rsrc(dd));
         op(Op::kDiv, S::rdst(il, 0x1), f1(1.0f), S::rsrc(il, S::swz_rep(0)));
         op(Op::kAdd, S::rdst(il, 0x6), S::rsrc(wb, S::swz(0, 3, 2, 0)), S::neg(S::rsrc(wa, S::swz(0, 3, 2, 0))));
@@ -394,6 +394,15 @@ struct Gen {
                 op(Op::kAdd, S::rdst(cw, 0x3), S::rsrc(at_b ? wb : wa), S::rsrc(cw));
                 op(Op::kAdd, S::rdst(cw, 0x3), S::rsrc(cw), S::neg(S::rsrc(sh)));
             }
+            // on the rasteriser's grid (gr::snap: clamped, 1/256 pixel, halves away from zero), where the reference
+            // takes the corner's t
+            op(Op::kMax, S::rdst(cw, 0x3), S::rsrc(cw), f1(-131072.0f));
+            op(Op::kMin, S::rdst(cw, 0x3), S::rsrc(cw), f1(131072.0f));
+            op(Op::kMad, S::rdst(sn, 0x3), S::abs(S::rsrc(cw)), f1(256.0f), f1(0.5f));
+            op(Op::kFloor, S::rdst(sn, 0x3), S::rsrc(sn));
+            op(Op::kSlt, S::rdst(sn, 0xc), S::rsrc(cw, S::swz(0, 1, 0, 1)), f1(0));
+            op(Op::kSel, S::rdst(sn, 0x3), S::rsrc(sn, S::swz(2, 3, 2, 3)), S::neg(S::rsrc(sn)), S::rsrc(sn));
+            op(Op::kMul, S::rdst(cw, 0x3), S::rsrc(sn), f1(1.0f / 256.0f));
             // tc: t, q = 1 / w (kept above half the ends' smaller one), the clip parameter t qb / q, the depth
             op(Op::kAdd, S::rdst(tc, 0x3), S::rsrc(cw), S::neg(S::rsrc(wa)));
             op(Op::kDp2, S::rdst(tc, 0x1), S::rsrc(tc), S::rsrc(dd));
