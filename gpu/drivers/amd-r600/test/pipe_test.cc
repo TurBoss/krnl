@@ -75,7 +75,7 @@ bool check(bool ok, const char* fmt, ...) {
 // ---------------------------------------------------------------- the card and its memory
 
 constexpr uint64_t kMcBase = 0xa0000000;
-constexpr size_t kVramBytes = 48u << 20;
+constexpr size_t kVramBytes = 96u << 20; // room for a GSVS ring of 1024-vertex geometry shaders
 constexpr uint64_t kBufEnd = 32u << 20; // test buffers below, programs above
 
 enum CardKind { kRv670, kRv730, kCards };
@@ -302,7 +302,10 @@ bool program(Prog& pr, const char* vs, const char* fs, const char* gs = nullptr,
     G::Options opt;
     opt.max_version = version ? version : gs ? 150 : 140, opt.instancing = true, opt.texture_array = true, opt.uniform_blocks = true;
     opt.texture_lod = true, opt.texture_ms = true, opt.max_uniform_vec4s = 247;
-    opt.max_geometry_vertices = 1024, opt.max_geometry_components = 4096, opt.gpu_shader5 = gs != nullptr;
+    abi::PipeCaps caps{};
+    dev()->pipe_caps(dev(), caps);
+    opt.max_geometry_vertices = caps.max_gs_vertices, opt.max_geometry_components = caps.max_gs_vec4s * 4;
+    opt.gpu_shader5 = gs != nullptr;
     G::Shader v, f, g;
     auto log = [](const auto& l) { return l.size() ? l.data() : "-"; };
     if (!check(G::compile(S::Stage::kVertex, vs, strlen(vs), opt, v), "GLSL vertex shader: %s", log(v.log)) ||
@@ -2236,17 +2239,19 @@ void same_texels(const Tex& t, const char* what) {
 
 // Layers first to first + n - 1 of a 2D array texture as a layered target: the card's view of its tiles, the
 // reference's linear layers
-P::Surface layered_card(const P::Texture& t, uint32_t first, uint32_t n) {
+P::Surface layered_card(const P::Texture& t, uint32_t first, uint32_t n, uint32_t level = 0) {
     P::Surface s;
-    s.fmt = t.fmt, s.width = s.tex_width = t.width, s.height = s.tex_height = t.height, s.depth = t.depth, s.levels = 1;
+    s.fmt = t.fmt, s.width = std::max(1u, t.width >> level), s.height = std::max(1u, t.height >> level);
+    s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels, s.level = level;
     s.mem = t.mem, s.target = t.target, s.layer = first, s.layers = n;
     return s;
 }
-P::Surface layered_ref(const P::Texture& t, uint32_t first, uint32_t n) {
+P::Surface layered_ref(const P::Texture& t, uint32_t first, uint32_t n, uint32_t level = 0) {
     P::Surface s;
-    s.fmt = t.fmt, s.width = t.width, s.height = t.height, s.pitch = P::linear_pitch(t, 0), s.layers = n;
-    s.layer_stride = P::linear_offset(t, 0, 1);
-    s.mem = {t.mem.vram + first * s.layer_stride, s.layer_stride * n};
+    s.fmt = t.fmt, s.width = std::max(1u, t.width >> level), s.height = std::max(1u, t.height >> level);
+    s.pitch = P::linear_pitch(t, level), s.layers = n;
+    s.layer_stride = P::linear_offset(t, level, 1) - P::linear_offset(t, level, 0);
+    s.mem = {t.mem.vram + P::linear_offset(t, level, first), s.layer_stride * n};
     return s;
 }
 
@@ -2285,8 +2290,8 @@ void case_gs_stream_out() {
     g_where = base;
 }
 
-// A geometry shader with 16 vec4 inputs of 6 adjacent vertices, and with more outputs than vertex attributes,
-// all read by the fragment shader (max_varyings)
+// A geometry shader at the limits the caps report: 16 vec4 inputs of 6 adjacent vertices, 1024 vertices of 4 vec4s
+// (max_gs_vertices, max_gs_vec4s), and 24 vec4 outputs that the fragment shader reads (max_varyings)
 void case_gs_limits() {
     const std::string base = g_where;
     std::vector<float> pos;
@@ -2324,6 +2329,22 @@ void case_gs_limits() {
         set_i(pr, "sh", {2});
         sc.draw(PipePrim::kTrianglesAdj, 48);
         compare(sc, "16 inputs of adjacent vertices", 0);
+    }
+    {
+        g_where = base + ", 1024 vertices of 4 vec4s";
+        Prog pr;
+        if (!program(pr, kVsGs,
+                     "#version 150\nin vec4 v; in vec4 a; in vec4 b; out vec4 c;\nvoid main() { c = v * 0.5 + a * 0.3 + b * 0.2; }\n",
+                     "#version 150\nlayout(points) in; layout(points, max_vertices = 1024) out;\n"
+                     "in vec4 vc[]; out vec4 v; out vec4 a; out vec4 b;\n"
+                     "void main() { for (int i = 0; i < 1024; ++i) { float x = float(i & 31) / 16.0 - 1.0, y = float(i >> 5) / 16.0 - 1.0;\n"
+                     "  v = vc[0]; a = vec4(x, y, 0.5, 1.0) * 0.5 + 0.5; b = vc[0].wzyx * float(i & 7) / 7.0;\n"
+                     "  gl_Position = vec4(gl_in[0].gl_Position.xy * 0.03 + vec2(x, y), gl_in[0].gl_Position.zw); EmitVertex(); } }\n"))
+            return;
+        Scene sc;
+        scene(sc, pr);
+        sc.draw(PipePrim::kPoints, 3);
+        compare(sc, "1024 vertices of 4 vec4s", 0);
     }
     {
         g_where = base + ", 24 outputs";
@@ -2371,19 +2392,20 @@ void case_gs_limits() {
 }
 
 // Every layer of level 0 of the card's texture against the reference, within the tolerance of compare()
-void same_layers(const Tex& t, const char* what) {
+void same_layers(const Tex& t, const char* what, uint32_t level = 0) {
     finish();
     const P::FmtInfo& fi = P::fmt_info(t.card.fmt);
-    const uint32_t w = t.card.width, h = t.card.height;
+    const uint32_t w = std::max(1u, t.card.width >> level), h = std::max(1u, t.card.height >> level);
+    const uint32_t d = t.card.target == abi::PipeTexTarget::k3D ? std::max(1u, t.card.depth >> level) : t.card.depth;
     std::vector<uint8_t> rows(size_t{w} * h * fi.bytes);
     uint32_t bad = 0;
-    for (uint32_t z = 0; z < t.card.depth; ++z) {
-        check(dev()->pipe_tex_read(dev(), t.card, 0, z, 0, 0, w, h, rows.data()), "%s: pipe_tex_read layer %u", what, z);
-        const uint64_t at = t.ref.mem.vram + P::linear_offset(t.ref, 0, z);
+    for (uint32_t z = 0; z < d; ++z) {
+        check(dev()->pipe_tex_read(dev(), t.card, level, z, 0, 0, w, h, rows.data()), "%s: pipe_tex_read layer %u", what, z);
+        const uint64_t at = t.ref.mem.vram + P::linear_offset(t.ref, level, z);
         for (uint32_t y = 0; y < h; ++y)
             for (uint32_t x = 0; x < w; ++x) {
                 const uint8_t* c = &rows[(size_t{y} * w + x) * fi.bytes];
-                const uint8_t* r = &g_ref[at + uint64_t{y} * P::linear_pitch(t.ref, 0) + uint64_t{x} * fi.bytes];
+                const uint8_t* r = &g_ref[at + uint64_t{y} * P::linear_pitch(t.ref, level) + uint64_t{x} * fi.bytes];
                 for (uint32_t k = 0; k < fi.comps; ++k) {
                     double tol;
                     const double a = component(t.card.fmt, c, k, tol), b = component(t.card.fmt, r, k, tol);
@@ -2404,7 +2426,7 @@ void case_layers() {
     const uint32_t w = 48, h = 32, layers = 4;
     Prog pr;
     if (!program(pr, kVsGs, kFsGs,
-                 "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 12) out;\n"
+                 "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 18) out;\n"
                  "in vec4 vc[]; out vec4 v; uniform int n;\n"
                  "void main() { for (int l = 0; l < n; ++l) { for (int i = 0; i < 3; ++i) {\n"
                  "  v = vc[i] * (0.4 + 0.2 * float(l)); gl_Layer = l;\n"
@@ -2456,6 +2478,31 @@ void case_layers() {
         set_i(p, "n", {static_cast<int32_t>(n)});
         sc.draw(PipePrim::kTriangles, 3 * 10);
         same_layers(col, kWhat[pass]);
+    }
+    // the layers of cube maps, 3D textures and a level of an array as layered colour targets
+    struct Kind {
+        const char* what;
+        abi::PipeTexTarget target;
+        uint32_t w, h, depth, levels, level, layers;
+    } const kKinds[] = {{"layered cube map", abi::PipeTexTarget::kCube, 32, 32, 6, 1, 0, 6},
+                        {"layered 3D texture", abi::PipeTexTarget::k3D, 40, 24, 4, 1, 0, 4},
+                        {"layered level 1 of an array", abi::PipeTexTarget::k2DArray, 64, 48, 3, 2, 1, 3},
+                        {"layered level 1 of a 3D texture", abi::PipeTexTarget::k3D, 64, 32, 8, 2, 1, 4}};
+    for (const Kind& k : kKinds) {
+        g_where = base + ", " + k.what;
+        const Tex t = texture(PipeFmt::kR8G8B8A8Unorm, k.target, k.w, k.h, k.depth, k.levels,
+                              [](uint32_t l, uint32_t z, uint32_t x, uint32_t y, uint8_t* o) {
+                                  o[0] = static_cast<uint8_t>(x * 7 + l), o[1] = static_cast<uint8_t>(y * 5), o[2] = static_cast<uint8_t>(z * 40), o[3] = 255;
+                              });
+        Scene sc(std::max(1u, k.w >> k.level), std::max(1u, k.h >> k.level));
+        sc.prog = &pr;
+        sc.st.color[0] = layered_card(t.card, 0, k.layers, k.level), sc.ref_color[0] = layered_ref(t.ref, 0, k.layers, k.level);
+        sc.st.ncolor = 1;
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(cl), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        set_i(pr, "n", {static_cast<int32_t>(k.layers)});
+        sc.draw(PipePrim::kTriangles, 3 * 10);
+        same_layers(t, k.what, k.level);
     }
     g_where = base;
 }

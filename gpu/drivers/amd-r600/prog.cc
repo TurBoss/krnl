@@ -133,7 +133,7 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatIndepEnable | abi::kPipeFeatTexOffset | abi::kPipeFeatCubeFaces |
                  abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexRgtc |
                  abi::kPipeFeatSrgb | abi::kPipeFeatShadow | abi::kPipeFeatDepthFloat | abi::kPipeFeatStreamOut |
-                 abi::kPipeFeatDepthClamp | abi::kPipeFeatTexMs;
+                 abi::kPipeFeatDepthClamp | abi::kPipeFeatTexMs | abi::kPipeFeatGeometry;
     c.features2 |= abi::kPipeFeat2SrgbRender;
     // CB_BLEND0-7_CONTROL with PER_MRT_BLEND; UNVERIFIED that the R600 itself lacks them (Mesa r600_state.c:331)
     if (d->family != Family::kR600) c.features |= abi::kPipeFeatIndepBlend;
@@ -149,6 +149,9 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
     c.samples_bits = 64;
     c.max_xfb_components = 64; // UNVERIFIED limit of VGT_STRMOUT_VTX_STRIDE; GL's least
     c.max_texel_buffer = 1u << 27; // 16-byte texels within SQ_VTX_CONSTANT_WORD1 SIZE (32 bits)
+    // GSVS items of 16384 dwords, within SQ_GSVS_RING_ITEMSIZE (15 bits); 32 parameters of the copy shader
+    // (SPI_VS_OUT_CONFIG VS_EXPORT_COUNT); 16 input vec4s, GL 3.2's least, fetched from the ring where read
+    c.max_gs_vertices = S::kMaxGsVertices, c.max_gs_vec4s = 4096, c.max_gs_inputs = 16, c.max_gs_outputs = 32;
 }
 
 uint32_t prog_fmt_caps(FbDev* self, PipeFmt f) {
