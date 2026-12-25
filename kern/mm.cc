@@ -10,7 +10,7 @@ namespace kern_int {
 
 namespace {
 
-template <class Pick> void tlb_shootdown(Pick pick, bool global = false) {
+template <class Pick> void tlb_shootdown(Pick pick, [[maybe_unused]] bool global = false) {
 #if defined(__aarch64__)
     (void)pick;
     return; // ARM64 tlbi *is already broadcasts across all inner-shareable cores in hardware.
