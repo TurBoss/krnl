@@ -34,11 +34,11 @@ struct RirBuilder {
         return add(i);
     }
     Value op(::Op o, Value a, Value b) { return add(f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a, b)); }
-    Value fop(::Op o, Value a, Value b) { return add(f->newInst(o, IT_F64, bb, IRFunc::zeroLoc, a, b)); }
-    Value funary(::Op o, Value a) { return add(f->newInst(o, IT_F64, bb, IRFunc::zeroLoc, a)); }
+    Value fop(::Op o, Value a, Value b, u8 ty = IT_F64) { return add(f->newInst(o, ty, bb, IRFunc::zeroLoc, a, b)); }
+    Value funary(::Op o, Value a, u8 ty = IT_F64) { return add(f->newInst(o, ty, bb, IRFunc::zeroLoc, a)); }
     Value fcmp(::Op o, Value a, Value b) { return add(f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a, b)); }
-    Value itof(Value a) {
-        const Value i = f->newInst(::Op::IToF, IT_F64, bb, IRFunc::zeroLoc, a);
+    Value itof(Value a, u8 ty = IT_F64) {
+        const Value i = f->newInst(::Op::IToF, ty, bb, IRFunc::zeroLoc, a);
         i->sign = true;
         return add(i);
     }

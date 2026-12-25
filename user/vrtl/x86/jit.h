@@ -71,6 +71,9 @@ struct Region {
     std::vector<Field> fields{};
     std::unique_ptr<JitImage> image;
     void (*code)(JitState*) = nullptr;
+#if defined(__ia64__)
+    void* desc[2]{}; // official function descriptor { entry_ip, gp }
+#endif
     uint32_t changed = 0, wait = 0, entries = 0, retries = 0; // how often its code has, requests until retranslate, tier-1 entries, and direct-RAM bailouts
     uint64_t executed = 0;
     uint8_t tier = 0;

@@ -1082,7 +1082,7 @@ Jit::Jit(Interpreter& interpreter) : _i(interpreter) {}
 Jit::~Jit() = default;
 void Jit::set_compile_cache(std::unique_ptr<CompileCache> c) { _compile_cache = std::move(c); }
 
-static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSym>& symbols, const char* entry, void (*&out)(JitState*), CompileCache& cc) {
+static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSym>& symbols, const char* entry, void*& out_addr, void*& out_gp, CompileCache& cc) {
     if (arena.unavailable || o.data.n || o.bss || o.imports.n || o.dataRelocs.n) return false;
     const u32 plt_ent = pltStubSize(t), got_ent = t.wordBits() / 8u;
     ::Vec<u32>& ext_fns = cc.ext_fns;
@@ -1134,12 +1134,21 @@ static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSy
     if (o.text.n) memcpy(mem, o.text.p, o.text.n);
     if (o.rodata.n) memcpy(mem + ro_off, o.rodata.p, o.rodata.n);
     if (o.relro.n) memcpy(mem + relro_off, o.relro.p, o.relro.n);
-    if (o.text.n) __builtin___clear_cache(reinterpret_cast<char*>(mem), reinterpret_cast<char*>(mem + o.text.n));
+    if (o.text.n) {
+#if defined(__ia64__)
+        for (u64 k = 0; k < o.text.n; k += 32)
+            __asm__ volatile("fc.i %0" ::"r"(mem + k) : "memory");
+        __asm__ volatile(";;\n\tsync.i\n\t;;\n\tsrlz.i\n\t;;" ::: "memory");
+#else
+        __builtin___clear_cache(reinterpret_cast<char*>(mem), reinterpret_cast<char*>(mem + o.text.n));
+#endif
+    }
     const std::string_view ev(entry);
     for (u32 k = 0; k < o.funcs.n; ++k) {
         if (o.funcs[k].emitted && ev == S(o.funcs[k].name)) {
-            out = reinterpret_cast<void (*)(JitState*)>(funcAddr(o, L, k));
-            return out != nullptr;
+            out_addr = reinterpret_cast<void*>(funcAddr(o, L, k));
+            out_gp = reinterpret_cast<void*>(static_cast<uintptr_t>(L.roVA));
+            return out_addr != nullptr;
         }
     }
     return false;
@@ -1221,6 +1230,16 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
     Obj& object = cc->object;
     reset_obj(object);
     StrBuf error;
+    auto set_entry = [&](void* addr, void* gp) {
+#if defined(__ia64__)
+        r.desc[0] = addr;
+        r.desc[1] = gp;
+        r.code = addr ? reinterpret_cast<void (*)(JitState*)>(r.desc) : nullptr;
+#else
+        (void)gp;
+        r.code = reinterpret_cast<void (*)(JitState*)>(addr);
+#endif
+    };
     if (arena && !arena->unavailable) {
         resetDiagErrors();
         jmp_buf jb;
@@ -1228,11 +1247,11 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
         const bool compiled = setjmp(jb) == 0 && (compileIR(m, *t, options, object, false), true);
         clearFatalTrap();
         if (!compiled) return false;
-        void (*fn)(JitState*) = nullptr;
-        if (load_in_arena(*arena, object, *t, symbols, kEntry, fn, *cc)) {
-            r.code = fn;
+        void *fn_addr = nullptr, *fn_gp = nullptr;
+        if (load_in_arena(*arena, object, *t, symbols, kEntry, fn_addr, fn_gp, *cc)) {
+            set_entry(fn_addr, fn_gp);
             r.image.reset();
-            return true;
+            return r.code != nullptr;
         }
         auto image = std::make_unique<JitImage>();
         resetDiagErrors();
@@ -1240,13 +1259,13 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
         const bool loaded = setjmp(jb) == 0 && (image->load(object, *t, false, nullptr, &symbols), true);
         clearFatalTrap();
         if (!loaded) return false;
-        r.code = reinterpret_cast<void (*)(JitState*)>(image->lookup(object, kEntry));
+        set_entry(image->lookup(object, kEntry), reinterpret_cast<void*>(static_cast<uintptr_t>(layoutAddr(object, image->L, LS_GP))));
         r.image = std::move(image);
         return r.code != nullptr;
     }
     auto image = std::make_unique<JitImage>();
     if (!jitCompileIR(m, *t, options, *image, object, &error, &symbols)) return false;
-    r.code = reinterpret_cast<void (*)(JitState*)>(image->lookup(object, kEntry));
+    set_entry(image->lookup(object, kEntry), reinterpret_cast<void*>(static_cast<uintptr_t>(layoutAddr(object, image->L, LS_GP))));
     r.image = std::move(image);
     return r.code != nullptr;
 }

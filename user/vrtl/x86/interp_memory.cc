@@ -31,10 +31,19 @@ bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa) {
         _pf_err = (present ? 1u : 0u) | (write ? 2u : 0u) | (user ? 4u : 0u);
         return false;
     };
+    uint8_t* const ram = vm.ram_base() == 0 ? vm.ram_at(0, vm.ram_size()) : nullptr;
+    const uint64_t ram_size = vm.ram_size();
     for (uint32_t shift = long_mode ? 39 : pae ? 30 : 22;; shift -= bits) {
         const uint64_t at = table + (va >> shift & ((1u << bits) - 1u)) * bytes;
-        if (!vm.at(at, bytes)) return pf(false);
-        const uint64_t e = pae ? vm.get<uint64_t>(at) : vm.get<uint32_t>(at);
+        uint8_t* const pte = (ram && at >= 0x100000u && at + bytes <= ram_size) ? ram + at : vm.at(at, bytes);
+        if (!pte) return pf(false);
+        uint64_t e = 0;
+        if (pae) memcpy(&e, pte, 8);
+        else {
+            uint32_t e32 = 0;
+            memcpy(&e32, pte, 4);
+            e = e32;
+        }
         const bool pointer = shift == 30 && !long_mode; // these have no rights
         if (!(e & kPagePresent)) return pf(false);
         if (!pointer && user && !(e & kPageUser)) return pf(true);
@@ -42,7 +51,6 @@ bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa) {
         const bool may_be_large = shift == 21 || (shift == 22 && (_g.cr4 & kCr4Pse)) || (shift == 30 && long_mode), leaf = shift == 12 || (may_be_large && (e & kPageLarge));
         const uint64_t used = e | (pointer ? 0 : kPageAccessed) | (leaf && write ? kPageDirty : 0);
         if (used != e) {
-            uint8_t* const pte = vm.at(at, 1);
             if (_machine.cpus() == 1) *pte |= static_cast<uint8_t>(used);
             else __atomic_or_fetch(pte, static_cast<uint8_t>(used), __ATOMIC_SEQ_CST);
         }

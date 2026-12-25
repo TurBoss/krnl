@@ -545,11 +545,11 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
 bool Lowering::supports_sse(const Insn& in) const {
     const uint32_t op = in.op & 0xFFu;
     const bool f2 = in.rep == 0xF2, f3 = in.rep == 0xF3, p66 = in.p66 && !f2 && !f3;
-    if (f2) return op == 0x10 || op == 0x11 || op == 0x2A || op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5E;
-    if (p66 && (op == 0x2E || op == 0x2F)) return true;
-    if (p66 && (op == 0x57 || op == 0xEF) && in.mod == 3 && (in.reg & 15u) == (in.rm & 15u)) return true;
+    if (f2 || f3) return op == 0x10 || op == 0x11 || op == 0x2A || op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5A || op == 0x5C || op == 0x5E || (f3 && _mode64 && (op == 0x6F || op == 0x7F));
+    if (op == 0x2E || op == 0x2F) return true;
+    if ((op == 0x57 || (p66 && op == 0xEF)) && in.mod == 3 && (in.reg & 15u) == (in.rm & 15u)) return true;
     if (!_mode64) return false;
-    if (!f2 && ((!f3 && (op == 0x10 || op == 0x11 || op == 0x28 || op == 0x29)) || ((p66 || f3) && (op == 0x6F || op == 0x7F)))) return true;
+    if (op == 0x10 || op == 0x11 || op == 0x28 || op == 0x29 || (p66 && (op == 0x6F || op == 0x7F))) return true;
     if (!p66) return false;
     switch (op) {
     case 0x60: case 0x61: case 0x62: case 0x68: case 0x69: case 0x6A: // PUNPCK*
@@ -571,7 +571,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
     const Insn& in = n.in;
     if (!supports_sse(in)) return false;
     const uint32_t op = in.op & 0xFFu, r = in.reg & 15u, rm = in.rm & 15u;
-    const bool mem = in.mod != 3, f2 = in.rep == 0xF2;
+    const bool mem = in.mod != 3, f2 = in.rep == 0xF2, f3 = in.rep == 0xF3;
     auto xmm_off = [](uint32_t idx) { return offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + (idx & 15u) * 16u; };
     auto xmm_ptr = [&](uint32_t idx) { return _b.at(_state, static_cast<uint32_t>(xmm_off(idx))); };
     auto zero_q = [&](size_t off) {
@@ -579,40 +579,60 @@ bool Lowering::plain_sse(const JitInsn& n) {
         else keep(4, off, _b.c(0)), keep(4, off + 4u, _b.c(0));
     };
 
-    if (f2) {
-        if (op == 0x10) { // MOVSD load
-            const Value v = mem ? load_f64(in.seg, offset(in)) : _b.fload(8, xmm_ptr(rm));
-            _b.fstore(8, xmm_ptr(r), v);
-            if (mem) zero_q(xmm_off(r) + 8u);
+    if ((f2 || f3) && op != 0x6F && op != 0x7F) {
+        const uint32_t fb = f2 ? 8u : 4u;
+        const u8 fty = f2 ? IT_F64 : IT_F32;
+        auto load_fp = [&] {
+            if (!mem) return _b.fload(fb, xmm_ptr(rm));
+            return f2 ? load_f64(in.seg, offset(in)) : _b.fload(4, access(in.seg, offset(in), 4, false, retry()));
+        };
+        if (op == 0x10) { // MOVSD / MOVSS load
+            const Value v = load_fp();
+            _b.fstore(fb, xmm_ptr(r), v);
+            if (mem) {
+                if (f3) keep(4, xmm_off(r) + 4u, _b.c(0));
+                zero_q(xmm_off(r) + 8u);
+            }
             return true;
         }
-        if (op == 0x11) { // MOVSD store
-            const Value v = _b.fload(8, xmm_ptr(r));
-            if (mem) store_f64(in.seg, offset(in), v);
-            else _b.fstore(8, xmm_ptr(rm), v);
+        if (op == 0x11) { // MOVSD / MOVSS store
+            const Value v = _b.fload(fb, xmm_ptr(r));
+            if (mem) {
+                if (f2) store_f64(in.seg, offset(in), v);
+                else _b.fstore(4, access(in.seg, offset(in), 4, true, retry()), v);
+            } else {
+                _b.fstore(fb, xmm_ptr(rm), v);
+            }
             return true;
         }
-        if (op == 0x2A) { // CVTSI2SD
+        if (op == 0x2A) { // CVTSI2SD / CVTSI2SS
             const uint32_t bytes = in.size == 8 ? 8u : 4u;
             const Value iv = get(place(in), bytes, in.rex);
-            _b.fstore(8, xmm_ptr(r), _b.itof(bytes == 8 ? iv : _b.sext(iv, 4)));
+            _b.fstore(fb, xmm_ptr(r), _b.itof(bytes == 8 ? iv : _b.sext(iv, 4), fty));
             return true;
         }
-        const Value b = mem ? load_f64(in.seg, offset(in)) : _b.fload(8, xmm_ptr(rm));
+        if (op == 0x5A) { // CVTSD2SS (F2) / CVTSS2SD (F3)
+            const Value v = load_fp();
+            _b.fstore(f2 ? 4u : 8u, xmm_ptr(r), _b.fconv(f2 ? IT_F32 : IT_F64, v));
+            return true;
+        }
+        const Value b = load_fp();
         Value res = nullptr;
         if (op == 0x51) {
-            res = _b.funary(::Op::FSqrt, b);
+            res = _b.funary(::Op::FSqrt, b, fty);
         } else {
-            const Value a = _b.fload(8, xmm_ptr(r));
+            const Value a = _b.fload(fb, xmm_ptr(r));
             const ::Op fo = op == 0x58 ? ::Op::FAdd : op == 0x59 ? ::Op::FMul : op == 0x5C ? ::Op::FSub : ::Op::FDiv;
-            res = _b.fop(fo, a, b);
+            res = _b.fop(fo, a, b, fty);
         }
-        _b.fstore(8, xmm_ptr(r), res);
+        _b.fstore(fb, xmm_ptr(r), res);
         return true;
     }
-    if (op == 0x2E || op == 0x2F) { // UCOMISD / COMISD
-        const Value a = _b.fload(8, xmm_ptr(r));
-        const Value b = mem ? load_f64(in.seg, offset(in)) : _b.fload(8, xmm_ptr(rm));
+    if (op == 0x2E || op == 0x2F) { // UCOMISD/SS / COMISD/SS
+        const bool is_sd = in.p66;
+        const Value a = _b.fload(is_sd ? 8u : 4u, xmm_ptr(r));
+        const Value b = mem ? (is_sd ? load_f64(in.seg, offset(in)) : _b.fload(4, access(in.seg, offset(in), 4, false, retry())))
+                            : _b.fload(is_sd ? 8u : 4u, xmm_ptr(rm));
         const Value lt = _b.fcmp(::Op::FLt, a, b);
         const Value eq = _b.fcmp(::Op::FEq, a, b);
         const Value gt = _b.fcmp(::Op::FLt, b, a);
