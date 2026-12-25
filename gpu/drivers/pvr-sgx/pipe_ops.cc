@@ -719,7 +719,9 @@ bool Pipe::flush(fb::FbDev* display, bool slice_end) {
     return slice_end ? true : complete_pending_3d(true, 1u << 3);
 }
 
-Result Pipe::present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const P::Rect& r) {
+Result Pipe::present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const P::Rect& r,
+                     uint32_t src_width, uint32_t src_height) {
+    (void)src_width; (void)src_height;
     (void)pitch;
     if (!dev_ || !display || !scanout_at_surf0_ || !dev_->twod_ready()) return Result::kDeclined;
     if (pass_active_ && pass_color_.mem.vram == start &&

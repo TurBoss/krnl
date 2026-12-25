@@ -80,6 +80,7 @@ struct Target {
     // Optional ISP depth bias (polygon offset).
     bool depth_bias_en = false;
     float depth_bias_units = 0.0f, depth_bias_factor = 0.0f, depth_bias_clamp = 0.0f;
+    bool overwrite = false; // full-coverage clear/copy: skip destination background load
     // Front and optional two-sided back packed Z24S8 stencil state.
     bool stencil_test = false;
     bool two_sided_stencil = false;

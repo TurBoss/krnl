@@ -126,6 +126,7 @@ struct FbDev {
     uint32_t scanout_align = 4096u; // VRAM offset alignment hw_set_scanout needs (power of two, at least 4096)
     uint32_t tex_pitch_align = 0u; // required VRAM texture level-0 row pitch alignment in bytes (0 = tight)
     uint32_t target_row_align = 1; // allocation height in rows for linear colour targets, power of two
+    uint32_t target_depth_row_align = 1; // allocation height in rows for linear depth targets, power of two
     bool hw_cursor = false;
     bool hw_venus = false;
     bool (*venus_info)(FbDev* self, abi::VenusInfo& out) = nullptr;
@@ -311,7 +312,8 @@ struct FbDev {
     bool (*pipe_raster_flush)(FbDev*, bool slice_end) = nullptr;
     // A retained linear back buffer may still be on the GPU at present.
     // Copy this rectangle to the same coordinates on the fixed scanout.
-    RasterResult (*pipe_raster_present)(FbDev*, uintptr_t start, uint32_t pitch, const gpu::pipe::Rect&) = nullptr;
+    RasterResult (*pipe_raster_present)(FbDev*, uintptr_t start, uint32_t pitch, const gpu::pipe::Rect&,
+                                        uint32_t src_width, uint32_t src_height) = nullptr;
     // A host raster driver may retain native tiles between draws.
     // Resolve overlaps before any other access to the linear host range.
     bool (*pipe_resolve_host)(FbDev*, uintptr_t start, uint64_t bytes) = nullptr;

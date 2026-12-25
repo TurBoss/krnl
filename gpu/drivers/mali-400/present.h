@@ -214,7 +214,9 @@ bool copy_window(Mali400& gpu, uint32_t dst, uint32_t pitch, uint32_t w, uint32_
     return va && copy_window(batch, va, pitch, w, h, clear, src) && batch.jobs.finish();
 }
 
-Result present_tiles(FbDev* display, uintptr_t start, uint32_t pitch, const P::Rect& r) {
+Result present_tiles(FbDev* display, uintptr_t start, uint32_t pitch, const P::Rect& r,
+                     uint32_t src_width, uint32_t src_height) {
+    (void)src_width; (void)src_height;
     const uint64_t addr = display->fb_dma;
     const uint64_t bytes = uint64_t{display->pitch} * display->height;
     if (!device.ready || !addr || display->bpp != 32 || display->pitch % 8 || addr % kPageBytes ||

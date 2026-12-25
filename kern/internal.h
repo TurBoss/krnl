@@ -58,6 +58,9 @@ struct FaultDetail;
 #ifndef KRNL_RT_LOCAL_TIMER
 #define KRNL_RT_LOCAL_TIMER 1
 #endif
+#ifndef KRNL_VF2_SPI
+#define KRNL_VF2_SPI 0
+#endif
 constexpr bool kRtClass = KRNL_RT_CLASS != 0;
 constexpr bool kRtReserve = kRtClass && (KRNL_RT_RESERVE != 0);
 constexpr bool kRtLocalTimer = KRNL_RT_LOCAL_TIMER != 0;
@@ -130,6 +133,7 @@ struct ShmObject {
     bool lazy;                     // kShmLazy
     bool given_up;                 // its creator has dropped it
     bool sealed;                   // immutable shared code/rodata segment (world R/RX, never writable)
+    bool is_public;                // kShmCreate kShmPublic: any task may map by id
     uint64_t cache_tag;            // segment offset/size/index tag for kShmCache
     char cache_key[96];            // path key for kShmCache
     SlotList allowed;              // task slots, plus kShmCore1
@@ -326,6 +330,7 @@ enum class FdKind : uint8_t {
     kDevBusAttr    = 48, // Virtual /dev/bus/<bus>/<dev>/<attr> sysfs attribute file
     kDevDtProp     = 49, // Virtual /dev/dt/.../<prop> raw FDT property file
     kProcSwaps     = 50, // Virtual /proc/swaps (active swap area stats)
+    kDevSpi        = 51, // Virtual /dev/spi0 (VisionFive 2 SPI0 on the 40-pin header)
     kDevRandom     = 51, // Virtual /dev/random (like /dev/urandom, but waits for a seed that cannot be guessed)
 };
 

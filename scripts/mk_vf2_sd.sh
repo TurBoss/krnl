@@ -32,8 +32,10 @@ sgdisk \
     -n 2:8192:+4M -t 2:5B193300-FC78-40CD-8002-E86C45580B47 -c 2:uboot \
     -n 3:16384:0 -t 3:EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 -c 3:boot \
     "$dev" >/dev/null
+payload_jlogo=$fw/visionfive2_fw_payload.jauria.img
+python3 scripts/mk_uboot_logo.py "$payload" assets/jauria_logo.png "$payload_jlogo"
 dd if="$spl" of="$dev" bs=512 seek=4096 conv=notrunc status=none
-dd if="$payload" of="$dev" bs=512 seek=8192 conv=notrunc status=none
+dd if="$payload_jlogo" of="$dev" bs=512 seek=8192 conv=notrunc status=none
 mkfs.vfat -F 32 -n BOOT -I --offset=16384 "$dev" >/dev/null
 off=$((16384 * 512))
 mcopy -i "$dev@@$off" "$build/krnl.bin" ::krnl.bin

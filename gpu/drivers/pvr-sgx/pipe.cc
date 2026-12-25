@@ -203,8 +203,9 @@ Result hook_clear(fb::FbDev* d, const P::State& st, const P::Clear& op) {
 bool hook_flush(fb::FbDev* d, bool slice_end) {
     return g_active_pipe ? g_active_pipe->flush(d, slice_end) : true;
 }
-Result hook_present(fb::FbDev* d, uintptr_t start, uint32_t pitch, const P::Rect& r) {
-    return g_active_pipe ? g_active_pipe->present(d, start, pitch, r) : Result::kDeclined;
+Result hook_present(fb::FbDev* d, uintptr_t start, uint32_t pitch, const P::Rect& r,
+                    uint32_t src_width, uint32_t src_height) {
+    return g_active_pipe ? g_active_pipe->present(d, start, pitch, r, src_width, src_height) : Result::kDeclined;
 }
 bool hook_resolve(fb::FbDev* d, uintptr_t start, uint64_t bytes) {
     return g_active_pipe ? g_active_pipe->resolve(d, start, bytes) : true;

@@ -624,7 +624,8 @@ void transfer(const P::Surface& s, uint8_t* dma, const P::Rect& box, uint32_t pi
 bool overlaps(const P::Mem& m, uintptr_t start, uint64_t bytes);
 bool contains(const P::Rect& outer, const P::Rect& inner);
 bool uniform_stencil(const P::Surface& s, const P::Rect& r, uint32_t& value);
-fb::FbDev::RasterResult present_tiles(FbDev* display, uintptr_t dst, uint32_t dst_pitch, const P::Rect& box);
+fb::FbDev::RasterResult present_tiles(FbDev* display, uintptr_t dst, uint32_t dst_pitch, const P::Rect& box,
+                                      uint32_t src_width = 0u, uint32_t src_height = 0u);
 void discard_host(FbDev* dev, uintptr_t start, uint64_t bytes);
 
 // The two optional DE2 frames share the uncached DMA pool with retained

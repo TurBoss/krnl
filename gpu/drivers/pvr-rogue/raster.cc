@@ -413,7 +413,7 @@ void setup_aux(const RogueDevice& d, const Dma& gen,
     wr32(ccb3d, base + 0x04u, aux_fw(kHwrtOff));
     wr32(ccb3d, base + 0x10u, 0x00001ff8u | num_rt); // USC_PIXEL_OUTPUT_CTRL (1..4 MRT regs)
     wr32(ccb3d, base + 0x24u, isp_aa_mode(tgt.samples)); // ISP_AA (1x/2x/4x/8x MSAA)
-    wr32(ccb3d, base + 0x28u, 0x00000300u); // ISP_BGOBJVALS: preserve background (load-op)
+    wr32(ccb3d, base + 0x28u, tgt.overwrite ? 0x00000000u : 0x00000300u); // ISP_BGOBJVALS: preserve background (load-op)
     wr32(ccb3d, base + 0x30u, 0x80033000u); // ISP_CTL: 4 tiles in flight
     // RGXFWIF_3DREGISTERS: scissor (+0x48), depth-bias (+0x50), occlusion query (+0x58).
     wr64(ccb3d, base + 0x48u, kGenScissorVa);
@@ -818,6 +818,7 @@ bool write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
     // shifting the remaining fields by one dword each.  The secondary
     // terminate update moves from +0x50 to +0x58 (main update: 21 words).
     copy_blob(gen.cpu, kGenPppOff, 0x1000u, cap::kCapPpp, cap::kCapPpp_size);
+    for (uint32_t i = 0; i < kMaxVertices; ++i) wr16(g_r.ib.cpu, i * 2u, static_cast<uint16_t>(i));
     for (uint32_t off = 0x54u;; off -= 4u) {
         wr32(gen.cpu, kGenPppOff + off + 4u, rd32(gen.cpu, kGenPppOff + off));
         if (off == 0x1cu) break;

@@ -7,6 +7,11 @@
 #include "../../common/cmdline.h"
 #include "../../common/percpu.h"
 
+extern "C" {
+extern const uint8_t g_boot_logo_start[];
+extern const uint8_t g_boot_logo_end[];
+}
+
 #ifndef KRNL_VF2_I2C
 #define KRNL_VF2_I2C 0
 #endif
@@ -58,6 +63,51 @@ void vf2_cache_clean(hal::PhysAddr pa, size_t bytes) {
         l1_evict[i] = static_cast<uint8_t>(l1_evict[i] + 1u);
     }
     vf2_flush_l2(static_cast<uintptr_t>(pa), bytes);
+}
+
+void vf2_draw_boot_logo(hal::PhysAddr fb_phys, uint32_t width, uint32_t height, uint32_t pitch) {
+    if (fb_phys == 0 || width < 2 || height < 2 || pitch < width * 4u) return;
+    const uint8_t* p = g_boot_logo_start;
+    const size_t len = static_cast<size_t>(g_boot_logo_end - g_boot_logo_start);
+    if (len < 12) return;
+    auto rd32 = [](const uint8_t* q) -> uint32_t {
+        return uint32_t(q[0]) | (uint32_t(q[1]) << 8) | (uint32_t(q[2]) << 16) | (uint32_t(q[3]) << 24);
+    };
+    if (rd32(p) != 0x4F474F4Cu) return;
+    const uint32_t lw = rd32(p + 4), lh = rd32(p + 8);
+    if (lw == 0 || lh == 0 || lw > width || lh > height) return;
+
+    uint32_t* fb = reinterpret_cast<uint32_t*>(riscv::phys_ptr(static_cast<uintptr_t>(fb_phys)));
+    const uint32_t pitch_px = pitch / 4u;
+    for (uint32_t y = 0; y < height; ++y) {
+        uint32_t* row = fb + static_cast<size_t>(y) * pitch_px;
+        for (uint32_t x = 0; x < width; ++x) row[x] = 0x00FFFFFFu;
+    }
+
+    const uint32_t ox = (width - lw) / 2u, oy = (height - lh) / 2u;
+    size_t off = 12;
+    uint32_t cx = 0, cy = 0;
+    uint64_t left = static_cast<uint64_t>(lw) * lh;
+    while (left != 0 && off + 8 <= len) {
+        const uint32_t px = rd32(p + off), runs = rd32(p + off + 4);
+        off += 8;
+        uint32_t rem = runs > left ? static_cast<uint32_t>(left) : runs;
+        if (rem == 0) break;
+        left -= rem;
+        while (rem != 0) {
+            uint32_t take = lw - cx;
+            if (take > rem) take = rem;
+            uint32_t* dst = fb + static_cast<size_t>(oy + cy) * pitch_px + ox + cx;
+            for (uint32_t i = 0; i < take; ++i) dst[i] = px;
+            cx += take;
+            if (cx == lw) {
+                cx = 0;
+                ++cy;
+            }
+            rem -= take;
+        }
+    }
+    vf2_cache_clean(fb_phys, static_cast<size_t>(pitch) * height);
 }
 
 void vf2_node(const hal::fdt::Node& n, riscv::Platform& hw) {
@@ -140,6 +190,207 @@ bool vf2_gpu_probe() {
     }
     asm volatile("fence iorw, iorw" ::: "memory");
     return ok;
+}
+
+// Shared VOUT power, clock gates and MIPI D-PHY reference for the DC8200/DSI/HDMI
+// display complex. Idempotent, so it is safe when U-Boot already left HDMI running.
+void vf2_display_clocks() {
+    constexpr uintptr_t kSyscrg = 0x13020000ULL;
+    constexpr uintptr_t kPmu = 0x17030000ULL;
+    constexpr uintptr_t kAon = 0x17010000ULL;
+    volatile uint32_t* const syscrg =
+        reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(kSyscrg));
+    volatile uint32_t* const pmu =
+        reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(kPmu));
+    volatile uint32_t* const aon =
+        reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(kAon));
+
+    // VOUT power domain (PMU bit 4), same software-encourage sequence as the GPU domain.
+    constexpr uint32_t kVoutPower = 1u << 4;
+    if ((pmu[0x80u / 4u] & kVoutPower) == 0) {
+        pmu[0x0Cu / 4u] = kVoutPower;
+        pmu[0x44u / 4u] = 0xFFu;
+        pmu[0x44u / 4u] = 0x05u;
+        pmu[0x44u / 4u] = 0x50u;
+        asm volatile("fence iorw, iorw" ::: "memory");
+        const uint64_t deadline = vf2_timer_now() + kJh7110TimerHz / 10u;
+        while ((pmu[0x80u / 4u] & kVoutPower) == 0 &&
+               static_cast<int64_t>(deadline - vf2_timer_now()) > 0) {}
+    }
+
+    // SYSCRG VOUT aliases: VOUT_SRC, NOC_BUS_DISP_AXI, VOUT_TOP_AHB/AXI, HDMITX0_MCLK.
+    constexpr uint32_t kGateOffsets[] = {0xE8u, 0xF0u, 0xF4u, 0xF8u, 0xFCu};
+    for (uint32_t off : kGateOffsets) syscrg[off / 4u] |= 0x80000000u;
+    // MIPIPHY_REF divider from OSC: 24 MHz / 2 = 12 MHz, matching the D-PHY table.
+    syscrg[0x100u / 4u] = (syscrg[0x100u / 4u] & ~0xFFFFFFu) | 2u;
+
+    // NOC_BUS_DISP_AXI reset (group 0 bit 26) and VOUT_TOP_SRC reset (group 1 bit 11).
+    constexpr uint32_t kNocDispBit = 1u << 26;
+    constexpr uint32_t kVoutTopBit = 1u << 11;
+    if ((syscrg[0x308u / 4u] & kNocDispBit) == 0) {
+        syscrg[0x2F8u / 4u] &= ~kNocDispBit;
+        const uint64_t deadline = vf2_timer_now() + kJh7110TimerHz / 10u;
+        while ((syscrg[0x308u / 4u] & kNocDispBit) == 0 &&
+               static_cast<int64_t>(deadline - vf2_timer_now()) > 0) {}
+    }
+    if ((syscrg[0x30Cu / 4u] & kVoutTopBit) == 0) {
+        syscrg[0x2FCu / 4u] &= ~kVoutTopBit;
+        const uint64_t deadline = vf2_timer_now() + kJh7110TimerHz / 10u;
+        while ((syscrg[0x30Cu / 4u] & kVoutTopBit) == 0 &&
+               static_cast<int64_t>(deadline - vf2_timer_now()) > 0) {}
+    }
+
+    // MIPI TX D-PHY power switch (ECO bit 30 of AON GP register 0).
+    aon[0] |= 1u << 30;
+
+    // HDMI DDC (GPIO0/1) and HPD (GPIO15) pinmux. Enable the APB0/IOMUX_APB
+    // bus clocks first so the SYSCRG IOMUX writes are not dropped.
+    syscrg[12u] |= 1u << 31;
+    syscrg[112u] |= 1u << 31;
+    constexpr uintptr_t kSysIomux = 0x13040000ULL;
+    volatile uint32_t* const iomux =
+        reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(kSysIomux));
+    auto rmw_iomux = [&](uintptr_t off, uint32_t mask, uint32_t val) {
+        iomux[off / 4u] = (iomux[off / 4u] & ~mask) | (val & mask);
+    };
+    auto set_pinmux = [&](uint32_t pin, uint32_t dout, uint32_t doen, uint32_t din) {
+        const uintptr_t off = 4u * (pin / 4u);
+        const uint32_t shift = 8u * (pin % 4u);
+        rmw_iomux(0x040u + off, 0x7Fu << shift, dout << shift);
+        rmw_iomux(0x000u + off, 0x3Fu << shift, doen << shift);
+        if (din != 0xFFu) {
+            const uintptr_t ioff = 4u * (din / 4u);
+            const uint32_t ishift = 8u * (din % 4u);
+            rmw_iomux(0x080u + ioff, 0x7Fu << ishift, ((pin + 2u) & 0x7Fu) << ishift);
+        }
+    };
+    // GPIO0 = HDMI DDC SCL (dout 11, doen 3, din 6), GPIO1 = HDMI DDC SDA
+    // (dout 12, doen 4, din 7). DTS: bias-pull-up + input-enable (IE|PU).
+    set_pinmux(0u, 11u, 3u, 6u);
+    set_pinmux(1u, 12u, 4u, 7u);
+    rmw_iomux(0x120u + 0u * 4u, 0xFFu, 0x09u);
+    rmw_iomux(0x120u + 1u * 4u, 0xFFu, 0x09u);
+    // GPIO15 = HDMI HPD input (gpi 8, function 0), input-enable only.
+    set_pinmux(15u, 0u, 1u, 8u);
+    rmw_iomux(0x29Cu, 0x3u << 17u, 0u);
+    rmw_iomux(0x120u + 15u * 4u, 0xFFu, 0x01u);
+
+    asm volatile("fence iorw, iorw" ::: "memory");
+}
+
+// U-Boot leaves the DC8200/HDMI scanout at 1920x1080. Reconfigure the DC
+// pixel clock divider (PLL2 1188 MHz / 11 = 108 MHz), the Inno HDMI TX PLL and
+// the timing registers for 1280x1024@60 (VESA DMT), matching the userspace
+// display driver so boot-fb and direct framebuffer clients see 1280x1024.
+bool vf2_set_display_1280x1024(uint32_t base) {
+    constexpr uint32_t kWidth = 1280u, kHeight = 1024u;
+    constexpr uint32_t kClockHz = 108000000u;
+    constexpr uint32_t kPixDiv = 1188000000u / kClockHz; // PLL2 / 11
+    constexpr uint32_t kHtotal = 1688u, kHsyncStart = 1328u, kHsyncEnd = 1440u;
+    constexpr uint32_t kVtotal = 1066u, kVsyncStart = 1025u, kVsyncEnd = 1028u;
+    if (base < 0x40000000u || (base & 0xFFFu) != 0) return false;
+    volatile uint32_t* const dc =
+        reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x29400000ULL));
+    volatile uint32_t* const hdmi =
+        reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x29590000ULL));
+    volatile uint32_t* const vout =
+        reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x295c0000ULL));
+    if ((dc[0x1430 / 4] & 0xFFFFu) == kWidth &&
+        (dc[0x1440 / 4] & 0xFFFFu) == kHeight &&
+        dc[0x1408 / 4] == kWidth * 4u) {
+        return false;
+    }
+
+    dc[0x1ccc / 4] = 0; // stop scanout while reclocking
+
+    // DC8200 pixel clock divider from PLL2 1188 MHz and clock gates/mux.
+    vout[0x04 / 4] = (vout[0x04 / 4] & ~0x3Fu) | kPixDiv;
+    static constexpr uint32_t kHdmiGates[] = {0x10u, 0x14u, 0x18u, 0x1cu, 0x3cu, 0x40u, 0x44u};
+    for (uint32_t off : kHdmiGates) vout[off / 4] |= 0x80000000u;
+    vout[0x1c / 4] &= ~0x0F000000u;
+
+    // Inno HDMI TX PLL entry for 108000000 Hz (StarFive pre/post table).
+    hdmi[0x1b0] = hdmi[0x1b0] | 0x04u; // bandgap enable
+    hdmi[0x1cc] = 0x0fu;
+    hdmi[0x1a0] = 0x01u;
+    hdmi[0x1aa] = 0x0fu;
+    hdmi[0x1a1] = 0x01u;
+    hdmi[0x1a2] = 0xf0u;
+    hdmi[0x1a3] = 0x5au;
+    hdmi[0x1a4] = 0x30u;
+    hdmi[0x1a5] = 0x05u;
+    hdmi[0x1a6] = 0x42u;
+    hdmi[0x1ab] = 0x01u;
+    hdmi[0x1ac] = 0x14u;
+    hdmi[0x1ad] = 0x01u;
+    hdmi[0x1aa] = 0x0eu;
+    hdmi[0x1a0] = 0x00u;
+
+    const uint64_t lock_deadline = vf2_timer_now() + kJh7110TimerHz / 5u;
+    while (!(hdmi[0x1a9] & 1u) && static_cast<int64_t>(lock_deadline - vf2_timer_now()) > 0) {}
+    while (!(hdmi[0x1af] & 1u) && static_cast<int64_t>(lock_deadline - vf2_timer_now()) > 0) {}
+
+    hdmi[0x1b4] = 0x07u; // LDO on
+    hdmi[0x1be] = 0x71u; // serializer on
+    hdmi[0x00] = 0x63u;  // PHY power down
+
+    // External DE, RGB888 input.
+    hdmi[0x01] = 0x01u;
+    hdmi[0x02] = 0x30u;
+    hdmi[0x03] = 0x01u;
+    hdmi[0x04] = 0x18u;
+
+    // HDMI external timing: 1280x1024@60, +H/+V sync.
+    hdmi[0x08] = 0x0du; // external video, positive H/V sync
+    hdmi[0x09] = 0x98u; hdmi[0x0a] = 0x06u; // htotal 1688
+    hdmi[0x0b] = 0x98u; hdmi[0x0c] = 0x01u; // hblank 408
+    hdmi[0x0d] = 0x68u; hdmi[0x0e] = 0x01u; // hdelay 360
+    hdmi[0x0f] = 0x70u; hdmi[0x10] = 0x00u; // hduration 112
+    hdmi[0x11] = 0x2au; hdmi[0x12] = 0x04u; // vtotal 1066
+    hdmi[0x13] = 0x2au; // vblank 42
+    hdmi[0x14] = 0x29u; // vdelay 41
+    hdmi[0x15] = 0x03u; // vduration 3
+
+    // AVI InfoFrame: RGB, underscan, 4:3 picture, no CEA VIC.
+    static constexpr uint8_t kAvi[17] = {
+        0x82, 0x02, 0x0d, 0x55, 0x12, 0x08, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    hdmi[0x9f] = 0x06u;
+    for (uint32_t i = 0; i < sizeof(kAvi); ++i) hdmi[0xa0u + i] = kAvi[i];
+    hdmi[0xc9] = 0x10u;
+
+    hdmi[0x00] = 0x61u;  // PHY power on
+    hdmi[0x1b2] = 0x8fu; // TMDS driver on
+    vf2_delay_ms(50u);
+    hdmi[0xce] = 0x00u;
+    hdmi[0xce] = 0x01u;
+
+    // DC8200 timing: 1280x1024@60, +H/+V sync, 32 bpp stride 5120.
+    dc[0x1430 / 4] = kWidth | (kHtotal << 16);
+    dc[0x1438 / 4] = kHsyncStart | (kHsyncEnd << 15) | 0x40000000u;
+    dc[0x1440 / 4] = kHeight | (kVtotal << 16);
+    dc[0x1448 / 4] = kVsyncStart | (kVsyncEnd << 15) | 0x40000000u;
+    dc[0x1400 / 4] = base;
+    dc[0x1408 / 4] = kWidth * 4u;
+    dc[0x1810 / 4] = kWidth | (kHeight << 15);
+    dc[0x24d8 / 4] = 0u;
+    dc[0x24e0 / 4] = kWidth | (kHeight << 15);
+
+    // Clear the resized framebuffer so stale pixels from the old 1920x1080
+    // layout do not appear until a client paints it.
+    volatile uint32_t* const pixels =
+        reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(static_cast<uintptr_t>(base)));
+    const uint32_t pitch_px = kWidth;
+    for (uint32_t y = 0; y < kHeight; ++y) {
+        volatile uint32_t* row = pixels + static_cast<size_t>(y) * pitch_px;
+        for (uint32_t x = 0; x < kWidth; ++x) row[x] = 0u;
+    }
+    vf2_cache_clean(base, static_cast<size_t>(pitch_px) * kHeight * 4u);
+
+    dc[0x1ccc / 4] = 1; // start scanout
+    vf2_delay_ms(100u);
+    return true;
 }
 
 #if KRNL_VF2_I2C
@@ -373,8 +624,10 @@ bool vf2_pci_addr_valid(uint8_t bus, uint8_t slot) {
 }
 
 bool vf2_framebuffer(hal::MemMap& mem, riscv::BootFb& fb) {
+    vf2_display_clocks();
     volatile uint32_t* dc = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x29400000ULL));
     const uint32_t base = dc[0x1400 / 4];
+    const bool reconfigured = vf2_set_display_1280x1024(base);
     const uint32_t stride = dc[0x1408 / 4];
     const uint32_t hactive = dc[0x1430 / 4] & 0xFFFFu;
     const uint32_t vactive = dc[0x1440 / 4] & 0xFFFFu;
@@ -389,11 +642,15 @@ bool vf2_framebuffer(hal::MemMap& mem, riscv::BootFb& fb) {
         fb.height = vactive;
         fb.pitch = stride;
         fb.bpp = 32;
-        mem.reserve(fb.phys, static_cast<uint64_t>(stride) * vactive);
+        fb.reconfigured = reconfigured;
+        uint64_t reserve_bytes = static_cast<uint64_t>(stride) * vactive;
+        if (reserve_bytes < 1920ULL * 1080u * 4u) reserve_bytes = 1920ULL * 1080u * 4u;
+        mem.reserve(fb.phys, reserve_bytes);
+        vf2_draw_boot_logo(fb.phys, fb.width, fb.height, fb.pitch);
     }
+    if (reconfigured) fb.note = "[kern] vf2: HDMI 1280x1024@60 (108 MHz)\n";
     return fb.phys != 0;
 }
-
 } // namespace
 
 // U-Boot may leave the device tree anywhere in RAM, so all of it is mapped.

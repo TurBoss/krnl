@@ -21,7 +21,8 @@ public:
     fb::FbDev::RasterResult clear(fb::FbDev* display, const gpu::pipe::State& st, const gpu::pipe::Clear& op);
     fb::FbDev::RasterResult raster(fb::FbDev* display, const gpu::pipe::State& st, const gpu::pipe::Draw& draw);
     bool flush(fb::FbDev* display, bool slice_end = false);
-    fb::FbDev::RasterResult present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const gpu::pipe::Rect& r);
+    fb::FbDev::RasterResult present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const gpu::pipe::Rect& r,
+                                    uint32_t src_width = 0u, uint32_t src_height = 0u);
     bool resolve(fb::FbDev* display, uintptr_t start, uint64_t bytes);
     void discard(fb::FbDev* display, uintptr_t start, uint64_t bytes);
     bool wait_idle();

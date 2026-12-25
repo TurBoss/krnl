@@ -23,6 +23,36 @@ constexpr uint32_t kSubpixelBits = 4u;
 constexpr bool kEnableGpuPresent = true;
 using Result = fb::FbDev::RasterResult;
 
+// Consecutive compatible draws are combined into one TA/3D job. The client
+// command stream keeps state updates and unrelated commands ordered; a
+// pending batch is flushed before clears, presents, readbacks and state
+// changes that cannot share one submit.
+struct RasterPending {
+    bool active = false;
+    pvr::rogue::raster::Target target{};
+    pvr::rogue::usc::FragProgram frag{};
+    uint32_t nin = 1u;
+    uint32_t count = 0u;
+    gpu::Vec<gpu::sw::RasterVertex> verts;
+};
+RasterPending g_pending{};
+
+bool flush_pending(fb::FbDev* self) {
+    if (!g_pending.active) return Result::kSubmitted;
+    const uint32_t count = g_pending.count;
+    const bool ok = count == 0u ||
+                    pvr::rogue::raster::submit(g_pending.target, g_pending.frag,
+                                               g_pending.verts.data(), count);
+    g_pending.active = false;
+    g_pending.count = 0u;
+    g_pending.verts.clear();
+    if (!ok) {
+        if (self) self->pipe_reason = "raster submit failed";
+        return Result::kFailed;
+    }
+    return Result::kSubmitted;
+}
+
 // Colour formats the PBE packs from the program's U8 output (target.h rt_format)
 bool rt_fmt_of(abi::PipeFmt f, pvr::rogue::RtFmt& out) {
     using R = pvr::rogue::RtFmt;
@@ -1209,6 +1239,7 @@ Result hook_raster(fb::FbDev* self, const P::State& st_in, const P::Draw& d) {
 }
 
 Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
+    if (flush_pending(self) == Result::kFailed) return Result::kFailed;
     auto decline = [&](const char* why) {
         self->pipe_reason = why;
         return Result::kDeclined;
@@ -1515,14 +1546,22 @@ bool hook_resolve(fb::FbDev*, uintptr_t start, uint64_t bytes) {
     return true;
 }
 
-void hook_discard(fb::FbDev*, uintptr_t start, uint64_t bytes) {
+void hook_discard(fb::FbDev* self, uintptr_t start, uint64_t bytes) {
+    if (flush_pending(self) == Result::kFailed) return;
     uint64_t gva = 0;
     if (bytes && pvr::rogue::rt::host_to_gpu(start, bytes, gva))
         (void)pvr::rogue::rt::flush_gpu_range(gva, bytes);
 }
 
-void hook_wait_idle(fb::FbDev*) { pvr::rogue::rt::wait_idle(); }
-void hook_stop(fb::FbDev*) { pvr::rogue::rt::wait_idle(); }
+void hook_wait_idle(fb::FbDev* self) {
+    if (flush_pending(self) == Result::kFailed) return;
+    pvr::rogue::rt::wait_idle();
+}
+
+void hook_stop(fb::FbDev* self) {
+    if (flush_pending(self) == Result::kFailed) return;
+    pvr::rogue::rt::wait_idle();
+}
 
 void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
     const pvr::rogue::RogueDevice* const dev = pvr::rogue::rogue_device();
