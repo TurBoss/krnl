@@ -1628,6 +1628,206 @@ void case_indices() {
     compare(sc, "indices from a cleared target", 0);
 }
 
+// Multisampled targets (2x, 4x): a colour texture with a multisampled depth texture or none, cleared, flat coloured
+// triangles with depth, blending, sample masks and multisample rasterization on or off. The reference: one single
+// sampled plane per sample, drawn with the viewport moved by that sample's position from the caps, so the card's
+// samples compare one by one (within the colour tolerance of the other scenes: blending and R5G6B5 round). Then
+// resolves (whole or a part, mirrored) into a single sampled texture against the means of the card's samples, rounded
+// half up.
+void case_msaa(uint32_t ns, PipeFmt fmt, PipeFmt zfmt) {
+    abi::PipeCaps caps{};
+    dev()->pipe_caps(dev(), caps);
+    if (!check(caps.sample_counts == 7u, "sample counts %u", caps.sample_counts)) return;
+    check(dev()->pipe_fmt_caps(dev(), fmt) & abi::kFmtCapMultisample, "multisample format cap");
+    check(!(dev()->pipe_fmt_caps(dev(), PipeFmt::kR16G16B16A16Float) & abi::kFmtCapMultisample), "no multisampled float targets");
+    const uint32_t w = 64, h = 48, bpe = P::fmt_info(fmt).bytes;
+    auto ms_tex = [&](PipeFmt f, P::Surface& sf) {
+        P::Texture t;
+        t.fmt = f, t.target = abi::PipeTexTarget::k2D, t.width = w, t.height = h, t.samples = ns, t.driver_layout = true;
+        t.use = abi::kTexUseTarget;
+        const uint64_t bytes = dev()->pipe_tex_size(dev(), t);
+        if (!check(bytes >= uint64_t{(2 * w * P::fmt_info(f).bytes + 63) & ~63u} * (ns == 4 ? 2 * h : h), "multisampled texture size")) return t;
+        t.mem = {alloc(bytes, dev()->pipe_tex_align(dev(), t)), bytes};
+        std::fill_n(g_m->vram.begin() + int64_t(t.mem.vram), bytes, 0xa5);
+        sf = {};
+        sf.mem = t.mem, sf.fmt = f, sf.width = sf.tex_width = w, sf.height = sf.tex_height = h, sf.samples = ns, sf.use = t.use;
+        return t;
+    };
+    P::Surface cs, zs;
+    const P::Texture ct = ms_tex(fmt, cs);
+    std::vector<uint8_t> row(size_t{w} * bpe);
+    check(!dev()->pipe_tex_write(dev(), ct, 0, 0, 0, 0, w, 1, row.data()), "multisampled texture written by the CPU");
+    if (zfmt != PipeFmt::kNone) ms_tex(zfmt, zs);
+    // the planes of the reference
+    std::vector<P::Surface> rc(ns), rz(ns);
+    for (uint32_t i = 0; i < ns; ++i) {
+        rc[i] = target(fmt, w, h);
+        if (zfmt == PipeFmt::kNone) continue;
+        const uint32_t zb = P::fmt_info(zfmt).bytes;
+        rz[i].fmt = zfmt, rz[i].width = w, rz[i].height = h, rz[i].pitch = w * zb, rz[i].mem = {alloc(uint64_t{w} * zb * h), uint64_t{w} * zb * h};
+    }
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene sc(w, h);
+    sc.prog = &pr;
+    sc.st.color[0] = cs, sc.st.ncolor = 1;
+    const bool ms_raster = rnd() % 4 != 0;
+    if (ms_raster) sc.st.rs.flags |= abi::kPipeRsMultisample;
+    if (rnd() % 3 == 0) sc.st.ms.mask = 1 + rnd() % ((1u << ns) - 1);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 24; ++i) { // flat colours: shading at the pixel centre or at the sample is the same
+        const uint32_t c = rnd() | (rnd() % 2 ? 0xff000000u : 0);
+        for (uint32_t k = 0; k < 3; ++k) {
+            // on the 1/256 grid and exact through the viewport, also moved by quarter pixels (see case_query)
+            const float x = std::round((frand(-1.1f, 1.1f) + 1) * 8192) / 8192 - 1, y = std::round((frand(-1.1f, 1.1f) + 1) * 2048) / 2048 - 1;
+            pos.insert(pos.end(), {x, y, frand(-0.9f, 0.9f), 1.0f});
+            col.push_back(c);
+        }
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    if (zfmt != PipeFmt::kNone) {
+        sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = rnd() % 2 ? abi::PipeCompare::kLess : abi::PipeCompare::kGreater;
+        if (zfmt == PipeFmt::kZ24UnormS8Uint && rnd() % 2) {
+            P::Stencil& f = sc.st.ds.front;
+            sc.st.ds.stencil = true, f.func = abi::PipeCompare::kAlways, f.zpass = abi::PipeStencilOp::kIncrWrap, f.writemask = f.mask = 0xff;
+            sc.st.ds.back = f;
+        }
+    }
+    if (rnd() % 3 == 0) {
+        P::Blend& b = sc.st.blend[0];
+        b.enable = true, b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha, b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+    }
+    // the card's state and that of plane i
+    auto states = [&](P::State& a, P::State& b, uint32_t i) {
+        sc.states(a, b);
+        if (zfmt != PipeFmt::kNone) a.zs = zs, b.zs = rz[i];
+        b.color[0] = rc[i], b.rs.flags &= ~abi::kPipeRsMultisample, b.ms.mask = ~0u;
+        float xy[2];
+        P::sample_position(caps, ns, i, xy);
+        if (ms_raster) b.vp.x -= xy[0] - 0.5f, b.vp.y -= xy[1] - 0.5f;
+        return !ms_raster || (sc.st.ms.mask >> i & 1);
+    };
+    {
+        P::State a, b;
+        P::Clear cl;
+        cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks | (zfmt != PipeFmt::kNone ? abi::kPipeClearDepth | abi::kPipeClearStencil : 0u);
+        const float cc[4] = {0.1f, 0.3f, 0.6f, 0.8f};
+        for (uint32_t k = 0; k < 4; ++k) cl.color[k] = cc[k], cl.color_bits[k] = fbits(cc[k]);
+        cl.depth = sc.st.ds.depth_func == abi::PipeCompare::kLess ? 1.0f : 0.0f, cl.stencil = 3;
+        for (uint32_t i = 0; i < ns; ++i) {
+            states(a, b, i);
+            if (!i) check(dev()->pipe_clear(dev(), a, cl), "multisampled clear: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+            check(gpu::sw::sw_pipe_clear(g_ref.data(), g_ref.size(), b, cl), "software clear");
+        }
+    }
+    for (uint32_t part = 0; part < 2; ++part) {
+        P::Draw d;
+        d.prim = PipePrim::kTriangles, d.count = 36, d.first = 36 * part;
+        P::State a, b;
+        states(a, b, 0);
+        const char* why = nullptr;
+        n::DrawPlan p;
+        if (!check(dev()->pipe_draw_supported(dev(), a, d) || (n::plan_draw(g_dev, a, d, p, why), false), "multisampled draw declined: %s", why ? why : "-"))
+            return;
+        d.supported = true;
+        check(dev()->pipe_draw(dev(), a, d), "multisampled draw: %s %s", dev()->pipe_reason ? dev()->pipe_reason : "-", g_m->err.c_str());
+        d.supported = false;
+        for (uint32_t i = 0; i < ns; ++i)
+            if (states(a, b, i)) check(gpu::sw::sw_pipe_draw(g_ref.data(), g_ref.size(), b, d, nullptr, nullptr), "software draw");
+    }
+    finish();
+    // the samples one by one
+    auto same = [&](const uint8_t* x, const uint8_t* y) {
+        for (uint32_t k = 0; k < (fmt == PipeFmt::kB5G6R5Unorm ? 3u : 4u); ++k) {
+            double tol;
+            const double u = component(fmt, x, k, tol), v = component(fmt, y, k, tol);
+            if (std::fabs(u - v) > tol + 1e-9) return false;
+        }
+        return true;
+    };
+    const uint32_t pitch = (2 * w * bpe + 63) & ~63u;
+    auto card_sample = [&](uint32_t i, uint32_t x, uint32_t y, uint8_t* c) {
+        const uint32_t ry = ns == 4 ? 2 * y + i / 2 : y, rx = 2 * x + (i & 1);
+        card_pixel(fmt, ct.mem.vram + uint64_t{ry} * pitch + uint64_t{rx} * bpe, c);
+    };
+    uint32_t bad = 0, changed = 0;
+    for (uint32_t i = 0; i < ns; ++i)
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                uint8_t c[16];
+                card_sample(i, x, y, c);
+                const uint8_t* r = &g_ref[rc[i].mem.vram + uint64_t{y} * rc[i].pitch + uint64_t{x} * bpe];
+                if (std::memcmp(r, &g_ref[rc[i].mem.vram], bpe)) ++changed;
+                ++g_pixels;
+                if (same(c, r)) continue;
+                if (++bad <= 4) std::printf("  msaa sample %u (%u,%u): card %02x%02x%02x%02x, software %02x%02x%02x%02x\n", i, x, y, c[3], c[2], c[1], c[0], r[3], r[2], r[1], r[0]);
+            }
+    check(!bad, "multisampled draw: %u samples differ", bad);
+    check(changed > 0, "multisampled draw: nothing drawn");
+    // resolves: NV3x has no linear 2D targets but rectangles
+    const abi::PipeTexTarget dt = g_cfg->curie ? abi::PipeTexTarget::k2D : abi::PipeTexTarget::kRect;
+    for (uint32_t round = 0; round < 3; ++round) {
+        Tex out = texture(fmt, dt, w, h, 1, 1, [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) { std::memset(o, 0x5a, bpe); }, abi::kTexUseTarget);
+        P::Surface os;
+        os.mem = out.card.mem, os.fmt = fmt, os.width = os.tex_width = w, os.height = os.tex_height = h, os.target = dt, os.use = out.card.use;
+        P::Blit bl;
+        uint32_t bw = w, bh = h, dx = 0, dy = 0, sx = 0, sy = 0;
+        if (round) bw = 1 + rnd() % w, bh = 1 + rnd() % h, dx = rnd() % (w - bw + 1), dy = rnd() % (h - bh + 1), sx = rnd() % (w - bw + 1), sy = rnd() % (h - bh + 1);
+        const bool mx = round == 2 && rnd() % 2, my = round == 2;
+        bl.dst[0] = int32_t(dx), bl.dst[1] = int32_t(dy), bl.dst[2] = int32_t(dx + bw), bl.dst[3] = int32_t(dy + bh);
+        bl.src[0] = int32_t(mx ? sx + bw : sx), bl.src[1] = int32_t(my ? sy + bh : sy), bl.src[2] = int32_t(mx ? sx : sx + bw), bl.src[3] = int32_t(my ? sy : sy + bh);
+        bl.clip = {0, 0, w, h};
+        dev()->pipe_reason = nullptr;
+        check(dev()->pipe_blit_region(dev(), os, cs, bl), "resolve: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+        finish();
+        std::vector<uint8_t> got(size_t{w} * h * bpe);
+        check(dev()->pipe_tex_read(dev(), out.card, 0, 0, 0, 0, w, h, got.data()), "resolved texture read");
+        uint32_t rbad = 0;
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                uint8_t want[4];
+                std::memset(want, 0x5a, sizeof want);
+                if (x >= dx && x < dx + bw && y >= dy && y < dy + bh) {
+                    const uint32_t px = mx ? sx + bw - 1 - (x - dx) : sx + x - dx, py = my ? sy + bh - 1 - (y - dy) : sy + y - dy;
+                    // the mean of each channel's integers, rounded half up
+                    uint32_t sum[4] = {};
+                    for (uint32_t i = 0; i < ns; ++i) {
+                        uint8_t r[16];
+                        card_sample(i, px, py, r);
+                        if (fmt == PipeFmt::kB5G6R5Unorm) {
+                            const uint32_t v = r[0] | r[1] << 8;
+                            sum[0] += v >> 11, sum[1] += v >> 5 & 63, sum[2] += v & 31;
+                        } else {
+                            for (uint32_t k = 0; k < 4; ++k) sum[k] += r[k];
+                        }
+                    }
+                    for (uint32_t k = 0; k < 4; ++k) sum[k] = (2 * sum[k] + ns) / (2 * ns);
+                    if (fmt == PipeFmt::kB5G6R5Unorm) {
+                        const uint32_t v = sum[0] << 11 | sum[1] << 5 | sum[2];
+                        want[0] = uint8_t(v), want[1] = uint8_t(v >> 8);
+                    } else {
+                        for (uint32_t k = 0; k < 4; ++k) want[k] = uint8_t(sum[k]);
+                    }
+                }
+                const uint8_t* g = &got[(size_t{y} * w + x) * bpe];
+                if (!std::memcmp(g, want, bpe)) continue;
+                if (++rbad > 4) continue;
+                std::printf("  resolve %u (%u,%u): card %02x%02x%02x%02x, expected %02x%02x%02x%02x from", round, x, y, g[bpe - 1], g[bpe > 2 ? 2 : 0], g[1],
+                            g[0], want[bpe - 1], want[bpe > 2 ? 2 : 0], want[1], want[0]);
+                const uint32_t px = mx ? sx + bw - 1 - (x - dx) : sx + x - dx, py = my ? sy + bh - 1 - (y - dy) : sy + y - dy;
+                for (uint32_t i = 0; i < ns; ++i) {
+                    uint8_t r[16];
+                    card_sample(i, px, py, r);
+                    std::printf(" %02x%02x%02x%02x", r[bpe - 1], r[bpe > 2 ? 2 : 0], r[1], r[0]);
+                }
+                std::printf("\n");
+            }
+        check(!rbad, "resolve %u (%u x %u at %u,%u from %u,%u%s%s): %u pixels differ", round, bw, bh, dx, dy, sx, sy, mx ? ", mirrored x" : "", my ? ", mirrored y" : "", rbad);
+    }
+}
+
 void run_device(const DevCfg& c, uint32_t seed, bool first) {
     g_where = std::string(c.name) + " seed " + std::to_string(seed);
     g_rng = seed;
@@ -1675,6 +1875,10 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("depth read swizzled Z16", [] { case_zread(PipeFmt::kZ16Unorm, true); });
     run("depth layout", [] { case_zs_layout(PipeFmt::kZ24UnormS8Uint); });
     run("depth layout Z16", [] { case_zs_layout(PipeFmt::kZ16Unorm); });
+    run("msaa 2x", [] { case_msaa(2, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kNone); });
+    run("msaa 4x", [] { case_msaa(4, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kZ24UnormS8Uint); });
+    run("msaa 2x Z16", [] { case_msaa(2, PipeFmt::kB5G6R5Unorm, PipeFmt::kZ16Unorm); });
+    run("msaa 4x 565", [] { case_msaa(4, PipeFmt::kB5G6R5Unorm, PipeFmt::kNone); });
     if (first) {
         run("depth layout exact", [] { case_zs_exact(PipeFmt::kZ24UnormS8Uint); });
         run("depth layout exact Z16", [] { case_zs_exact(PipeFmt::kZ16Unorm); });

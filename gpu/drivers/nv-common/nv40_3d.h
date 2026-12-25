@@ -236,10 +236,14 @@ struct Targets {
     bool swizzled = false; // power of two width and height, all targets
     bool broadcast = false; // colour 0 to every target: the RT_ENABLE without the MRT bit
     uint32_t width = 0, height = 0;
+    uint32_t samples = 1; // 2: two texels per pixel side by side, 4: 2 x 2 texels; linear targets only
 };
+// RT_FORMAT bits 12-15 (Mesa nv30_miptree.c ms_mode): the gcm surface antialias modes DIAGONAL_CENTERED_2 (3) and
+// SQUARE_CENTERED_4 (4) of RPCS3 gcm_enums.h:932; SQUARE_ROTATED_4 (5) unused, its positions unknown
+inline uint32_t rt_ms_mode(uint32_t samples) { return samples == 4 ? 4u << 12 : samples == 2 ? 3u << 12 : 0u; }
 
 template <typename D> void set_targets(D* d, const Targets& t) {
-    uint32_t fmt = t.swizzled ? kRtSwizzled | ilog2(t.width) << 16 | ilog2(t.height) << 24 : kRtLinear;
+    uint32_t fmt = t.swizzled ? kRtSwizzled | ilog2(t.width) << 16 | ilog2(t.height) << 24 : kRtLinear | rt_ms_mode(t.samples);
     // a format each without a buffer, as Mesa picks it
     fmt |= t.colors ? t.color[0].fmt : t.has_zeta && t.zeta.fmt == kRtZ24S8 ? kRtA8R8G8B8 : kRtR5G6B5;
     fmt |= t.has_zeta ? t.zeta.fmt : t.colors && t.color[0].fmt != kRtR5G6B5 ? kRtZ24S8 : kRtZ16;

@@ -248,7 +248,26 @@ private:
         bool on = false;
         uint32_t fmt = 0, off = 0, pitch = 0, bpp = 0;
         bool swz = false;
+        uint32_t msx = 0, msy = 0; // samples as 2 (x) or 2 x 2 texels of the surface per pixel
     };
+    // RT_FORMAT bits 12-15, the gcm surface antialias modes (RPCS3 gcm_enums.h): 0 one sample, 3 two (diagonal),
+    // 4 four (square); 5 (rotated four) and the others refused, their sample positions unknown
+    bool ms_mode(uint32_t& msx, uint32_t& msy) {
+        const uint32_t m = st_[n::kRtFormat / 4] >> 12 & 15;
+        msx = m ? 1 : 0, msy = m == 4 ? 1 : 0;
+        return m == 0 || m == 3 || m == 4 || fail("RT_FORMAT antialias mode " + hex(m));
+    }
+    uint32_t samples() const {
+        const uint32_t m = st_[n::kRtFormat / 4] >> 12 & 15;
+        return m == 4 ? 4 : m == 3 ? 2 : 1;
+    }
+    // Sample s of a pixel, from its upper left corner: 2x (0.25, 0.25) and (0.75, 0.75) as the left and right texel
+    // (UNVERIFIED which diagonal), 4x the square grid of the texels (g70-validation.md edge sweep)
+    static void sample_pos(uint32_t n, uint32_t s, float& x, float& y) {
+        if (n == 1) x = y = 0.5f;
+        else if (n == 2) x = y = s ? 0.75f : 0.25f;
+        else x = s & 1 ? 0.75f : 0.25f, y = s & 2 ? 0.75f : 0.25f;
+    }
     uint32_t width() const { return st_[n::kRtHoriz / 4] >> 16; }
     uint32_t height() const { return st_[n::kRtVert / 4] >> 16; }
     static bool float_rt(uint32_t f) { return f == n::kRtA16B16G16R16F || f == n::kRtA32B32G32R32F || f == n::kRtR32F; }
@@ -276,6 +295,9 @@ private:
         static const uint32_t kOff[4] = {n::kColor0Offset, n::kColor1Offset, n::kColor2Offset, n::kColor3Offset};
         t.on = true, t.fmt = fmt & 0x1f, t.off = st_[kOff[i] / 4], t.swz = (fmt >> 8 & 15) == 2;
         if ((fmt >> 8 & 15) != 1 && !t.swz) return fail("RT_FORMAT type");
+        if (!ms_mode(t.msx, t.msy)) return false;
+        if (t.msx && t.swz) return fail("swizzled multisampled target (Mesa nv30_miptree.c: linear)");
+        if (t.msx && float_rt(t.fmt)) return fail("multisampled float target (UNVERIFIED, not offered)");
         if (!cfg.curie && i > 1) return fail("NV30 has two colour targets");
         t.pitch = i == 0 ? st_[n::kColor0Pitch / 4] & (cfg.curie ? ~0u : 0xffffu)
                          : st_[(i == 1 ? n::kColor1Pitch : i == 2 ? n::kColor2Pitch : n::kColor3Pitch) / 4];
@@ -288,7 +310,7 @@ private:
         if (t.off & 63) return fail("colour target offset not 64-byte aligned");
         if (t.swz && (1u << (fmt >> 16 & 0xff)) != width()) return fail("swizzled target log2 width");
         if (t.swz && (1u << (fmt >> 24)) != height()) return fail("swizzled target log2 height");
-        if (!t.swz && (t.pitch < width() * t.bpp || t.pitch & 63)) return fail("colour pitch");
+        if (!t.swz && (t.pitch < (width() << t.msx) * t.bpp || t.pitch & 63)) return fail("colour pitch");
         return true;
     }
     bool zeta(Target& t) {
@@ -301,14 +323,17 @@ private:
         t.bpp = t.fmt == n::kRtZ16 ? 2 : t.fmt == n::kRtZ24S8 ? 4 : 0;
         if (!t.bpp) return fail("RT_FORMAT zeta code");
         if (t.off & 63) return fail("zeta offset not 64-byte aligned");
-        if (!t.swz && (t.pitch < width() * t.bpp || t.pitch & 63)) return fail("zeta pitch");
+        if (!ms_mode(t.msx, t.msy)) return false;
+        if (t.msx && t.swz) return fail("swizzled multisampled zeta");
+        if (!t.swz && (t.pitch < (width() << t.msx) * t.bpp || t.pitch & 63)) return fail("zeta pitch");
         Target c0;
         if (!target(0, c0)) return false;
         if (c0.on && c0.bpp != t.bpp && cfg.gpu_be && t.bpp == 2) return fail("Z16 with a colour target of another size");
         return true;
     }
-    uint64_t texel_addr(const Target& t, uint32_t x, uint32_t y) const {
+    uint64_t texel_addr(const Target& t, uint32_t x, uint32_t y, uint32_t s = 0) const {
         if (t.swz) return t.off + uint64_t(n::swizzle_index(x, y, 0, width(), height(), 1)) * t.bpp;
+        x = (x << t.msx) + (s & t.msx), y = (y << t.msy) + (s >> t.msx);
         return t.off + uint64_t(y) * t.pitch + uint64_t(x) * t.bpp;
     }
 
@@ -334,8 +359,8 @@ private:
         const float x = v * float((1u << bits) - 1);
         return uint32_t(cfg.round_down ? std::floor(x) : std::lround(x));
     }
-    void read_px(const Target& t, uint32_t x, uint32_t y, float c[4]) const {
-        const uint64_t a = texel_addr(t, x, y);
+    void read_px(const Target& t, uint32_t x, uint32_t y, float c[4], uint32_t s = 0) const {
+        const uint64_t a = texel_addr(t, x, y, s);
         const bool be = cfg.gpu_be;
         auto u8 = [&](uint64_t o) { return o < vram.size() ? vram[o] : uint8_t(0); };
         auto u16 = [&](uint64_t o) { return be ? uint16_t(u8(o) << 8 | u8(o + 1)) : uint16_t(u8(o) | u8(o + 1) << 8); };
@@ -372,12 +397,12 @@ private:
         default: break;
         }
     }
-    void write_px(const Target& t, uint32_t x, uint32_t y, const float c[4], uint32_t mask) {
+    void write_px(const Target& t, uint32_t x, uint32_t y, const float c[4], uint32_t mask, uint32_t s = 0) {
         float old[4];
-        read_px(t, x, y, old);
+        read_px(t, x, y, old, s);
         float v[4];
         for (int k = 0; k < 4; ++k) v[k] = mask >> k & 1 ? c[k] : old[k];
-        const uint64_t a = texel_addr(t, x, y);
+        const uint64_t a = texel_addr(t, x, y, s);
         const bool be = cfg.gpu_be;
         auto w8 = [&](uint64_t o, uint32_t b) { if (o < vram.size()) vram[o] = uint8_t(b); };
         auto w16 = [&](uint64_t o, uint32_t b) {
@@ -413,14 +438,14 @@ private:
         default: break;
         }
     }
-    uint32_t read_zs(const Target& z, uint32_t x, uint32_t y) const {
-        const uint64_t a = texel_addr(z, x, y);
+    uint32_t read_zs(const Target& z, uint32_t x, uint32_t y, uint32_t s = 0) const {
+        const uint64_t a = texel_addr(z, x, y, s);
         if (z.bpp == 4) return rd32(vram, a, cfg.gpu_be);
         if (a + 2 > vram.size()) return 0;
         return cfg.gpu_be ? uint32_t(vram[a]) << 8 | vram[a + 1] : uint32_t(vram[a]) | uint32_t(vram[a + 1]) << 8;
     }
-    void write_zs(const Target& z, uint32_t x, uint32_t y, uint32_t v) {
-        const uint64_t a = texel_addr(z, x, y);
+    void write_zs(const Target& z, uint32_t x, uint32_t y, uint32_t v, uint32_t s = 0) {
+        const uint64_t a = texel_addr(z, x, y, s);
         if (z.bpp == 4) return wr32(vram, a, v, cfg.gpu_be);
         if (a + 2 > vram.size()) return;
         vram[a] = uint8_t(cfg.gpu_be ? v >> 8 : v), vram[a + 1] = uint8_t(cfg.gpu_be ? v : v >> 8);
@@ -463,7 +488,8 @@ private:
                 c[3] = float(cv >> 24) / 255.0f;
             const uint32_t mask = b >> 4 & 15;
             for (uint32_t y = y0; y < y1; ++y)
-                for (uint32_t x = x0; x < x1; ++x) write_px(t, x, y, c, mask);
+                for (uint32_t x = x0; x < x1; ++x)
+                    for (uint32_t sm = 0; sm < samples(); ++sm) write_px(t, x, y, c, mask, sm);
         }
         if (b & (n::kClearDepth | n::kClearStencil)) {
             Target z;
@@ -473,7 +499,8 @@ private:
             if (z.bpp == 4) keep = (b & n::kClearDepth ? 0 : 0xffffff00u) | (b & n::kClearStencil ? 0 : 0xffu);
             else if (!(b & n::kClearDepth)) keep = 0xffff;
             for (uint32_t y = y0; y < y1; ++y)
-                for (uint32_t x = x0; x < x1; ++x) write_zs(z, x, y, (read_zs(z, x, y) & keep) | (v & ~keep));
+                for (uint32_t x = x0; x < x1; ++x)
+                    for (uint32_t sm = 0; sm < samples(); ++sm) write_zs(z, x, y, (read_zs(z, x, y, sm) & keep) | (v & ~keep), sm);
         }
         zclear_ = false;
         return true;
@@ -842,28 +869,48 @@ private:
             const bool top_left = area > 0 ? (dy < 0 || (dy == 0 && dx > 0)) : (dy > 0 || (dy == 0 && dx < 0));
             return top_left;
         };
+        // multisampled: coverage and depth per sample position with MULTISAMPLE_CONTROL's enable, else the centre's for
+        // all; its coverage mask nibble per pixel of a quad (g70-validation.md), sample s bit s (UNVERIFIED)
+        const uint32_t ns = samples(), msc = st_[n::kMultisampleControl / 4];
+        const bool per_sample = ns > 1 && (msc & 1);
+        uint32_t smask = (1u << ns) - 1;
+        if (ns > 1) {
+            const uint32_t m = msc >> 16;
+            if (m != (m & 15) * 0x1111u) return fail("MULTISAMPLE_CONTROL coverage differs between the pixels of a quad (order UNVERIFIED)");
+            smask &= m;
+        }
         for (int qy = by0; qy < by1; qy += 2)
             for (int qx = bx0; qx < bx1; qx += 2) {
-                float bary[4][3];
-                bool cover[4];
+                float bary[4][3], zs[4][4];
+                uint8_t cover[4];
                 bool any = false;
                 for (int l = 0; l < 4; ++l) {
                     const float px = float(qx + (l & 1)) + 0.5f, py = float(qy + (l >> 1)) + 0.5f;
                     const float e0 = edge(b, c, px, py), e1 = edge(c, a, px, py), e2 = edge(a, b, px, py);
                     bary[l][0] = e0 / area, bary[l][1] = e1 / area, bary[l][2] = e2 / area;
                     const int x = qx + (l & 1), y = qy + (l >> 1);
-                    cover[l] = inside(e0, b, c) && inside(e1, c, a) && inside(e2, a, b) && x >= int(x0) && x < int(x1) &&
-                               y >= int(y0) && y < int(y1);
+                    cover[l] = 0;
+                    if (x < int(x0) || x >= int(x1) || y < int(y0) || y >= int(y1)) continue;
+                    for (uint32_t sm = 0; sm < ns; ++sm) {
+                        float sx = 0.5f, sy = 0.5f;
+                        if (per_sample) sample_pos(ns, sm, sx, sy);
+                        const float fx = float(x) + sx, fy = float(y) + sy;
+                        const float f0 = edge(b, c, fx, fy), f1 = edge(c, a, fx, fy), f2 = edge(a, b, fx, fy);
+                        if (inside(f0, b, c) && inside(f1, c, a) && inside(f2, a, b)) cover[l] = uint8_t(cover[l] | 1u << sm);
+                        zs[l][sm] = f0 / area * a.z + f1 / area * b.z + f2 / area * c.z; // as the centre's z in shade()
+                    }
+                    cover[l] = uint8_t(cover[l] & smask);
                     any = any || cover[l];
                 }
-                if (any && !shade(a, b, c, bary, cover, front, qx, qy)) return false;
+                if (any && !shade(a, b, c, bary, cover, zs, front, qx, qy)) return false;
             }
         return true;
     }
 
     // --- fragments ---
 
-    bool shade(const Win& a, const Win& b, const Win& c, const float (*bary)[3], const bool* cover, bool front, int qx, int qy) {
+    bool shade(const Win& a, const Win& b, const Win& c, const float (*bary)[3], const uint8_t* cover, const float (*zs)[4], bool front,
+               int qx, int qy) {
         ++quads_shaded;
         fpsim::Quad q;
         const bool flat = st_[n::kShadeModel / 4] == n::kGlFlat;
@@ -922,9 +969,12 @@ private:
             if (!cover[l]) continue;
             if (m.killed[l] && !kil_flag) return fail("KIL without the FP_CONTROL KIL bit");
             if (m.killed[l]) continue;
-            float depth = z[l];
-            if ((st_[n::kFpControl / 4] & 0xe) == 0xe) depth = m.depth[l];
-            if (!fragment(qx + (l & 1), qy + (l >> 1), depth, front, m, l)) return false;
+            for (uint32_t sm = 0; sm < samples(); ++sm) {
+                if (!(cover[l] >> sm & 1)) continue;
+                float depth = zs[l][sm] + offset_;
+                if ((st_[n::kFpControl / 4] & 0xe) == 0xe) depth = m.depth[l];
+                if (!fragment(qx + (l & 1), qy + (l >> 1), sm, depth, front, m, l)) return false;
+            }
         }
         return true;
     }
@@ -956,10 +1006,10 @@ private:
         }
     }
 
-    bool fragment(int x, int y, float depth, bool front, const fpsim::Machine& m, int l) {
+    bool fragment(int x, int y, uint32_t sm, float depth, bool front, const fpsim::Machine& m, int l) {
         Target z;
         if (!zeta(z)) return false;
-        uint32_t zs = z.on ? read_zs(z, uint32_t(x), uint32_t(y)) : 0;
+        uint32_t zs = z.on ? read_zs(z, uint32_t(x), uint32_t(y), sm) : 0;
         const bool z24 = z.bpp == 4;
         const float dmax = z24 ? 16777215.0f : 65535.0f;
         const uint32_t dbits = uint32_t(std::lround(std::fmin(std::fmax(depth, 0.0f), 1.0f) * dmax));
@@ -982,21 +1032,21 @@ private:
         };
         if (stencil && !cmp(sf[2], float(ref & fmask), float(s & fmask))) {
             put_stencil(sf[5]);
-            write_zs(z, uint32_t(x), uint32_t(y), zs);
+            write_zs(z, uint32_t(x), uint32_t(y), zs, sm);
             return true;
         }
         if (z.on && st_[n::kDepthTestEnable / 4]) {
             const uint32_t old = z24 ? zs >> 8 : zs;
             if (!cmp(st_[n::kDepthFunc / 4], float(dbits), float(old))) {
                 put_stencil(sf[6]);
-                if (stencil) write_zs(z, uint32_t(x), uint32_t(y), zs);
+                if (stencil) write_zs(z, uint32_t(x), uint32_t(y), zs, sm);
                 return true;
             }
             if (st_[n::kDepthWriteEnable / 4]) zs = z24 ? (dbits << 8) | (zs & 255) : dbits;
         }
         put_stencil(sf[7]);
-        if (z.on) write_zs(z, uint32_t(x), uint32_t(y), zs);
-        if (st_[n::kQueryEnable / 4]) ++samples_;
+        if (z.on) write_zs(z, uint32_t(x), uint32_t(y), zs, sm);
+        if (st_[n::kQueryEnable / 4]) ++samples_; // per sample (UNVERIFIED with multisampling)
         for (uint32_t i = 0; i < 4; ++i) {
             Target t;
             if (!target(i, t)) return false;
@@ -1014,8 +1064,8 @@ private:
                 mask = (mm >> 1 & 1) | (mm >> 1 & 2) | (mm >> 1 & 4) | (mm << 3 & 8);
             }
             const bool blend = i == 0 || !cfg.curie ? st_[n::kBlendFuncEnable / 4] & 1 : st_[n::kMrtBlendEnable / 4] >> i & 1;
-            if (blend && !blend_px(t, uint32_t(x), uint32_t(y), c)) return false;
-            write_px(t, uint32_t(x), uint32_t(y), c, mask);
+            if (blend && !blend_px(t, uint32_t(x), uint32_t(y), c, sm)) return false;
+            write_px(t, uint32_t(x), uint32_t(y), c, mask, sm);
         }
         return true;
     }
@@ -1041,9 +1091,9 @@ private:
         default: return 0;
         }
     }
-    bool blend_px(const Target& t, uint32_t x, uint32_t y, float* c) {
+    bool blend_px(const Target& t, uint32_t x, uint32_t y, float* c, uint32_t sm) {
         float d[4];
-        read_px(t, x, y, d);
+        read_px(t, x, y, d, sm);
         float s[4];
         for (int k = 0; k < 4; ++k) {
             s[k] = c[k];
