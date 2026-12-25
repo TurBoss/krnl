@@ -1593,6 +1593,24 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
             }
         }
         if (so_on && xs() % 5 == 0) st.rs.flags |= abi::kPipeRsDiscard, rs.rs.flags |= abi::kPipeRsDiscard, ++ds.so_discards;
+        // A segment drawn again the other way is another primitive, which GL's invariance rule leaves free (GL 4.6 appendix
+        // A): Equal and NotEqual against the depth the first one wrote would compare its last bits
+        const bool lprim = dr.prim == Q::kLines || dr.prim == Q::kLineStrip || dr.prim == Q::kLineLoop ||
+                           dr.prim == Q::kLinesAdj || dr.prim == Q::kLineStripAdj;
+        if (lprim && st.ds.depth_test && (st.ds.depth_func == abi::PipeCompare::kEqual || st.ds.depth_func == abi::PipeCompare::kNotEqual)) {
+            std::vector<uint32_t> id;
+            for (uint32_t i = 0; i < dr.count; ++i) {
+                uint32_t v = dr.first + i;
+                if (dr.indexed) v = 0, memcpy(&v, &ib[size_t{dr.first + i} * ib_bytes], ib_bytes);
+                id.push_back(dr.indexed && use_restart && v == restart ? ~0u : v);
+            }
+            if (dr.prim == Q::kLineLoop && !id.empty()) id.push_back(id[0]);
+            bool reversed = false;
+            for (size_t i = 0; i + 1 < id.size() && !reversed; ++i)
+                for (size_t j = i + 1; j + 1 < id.size() && !reversed; ++j)
+                    reversed = id[i] != id[i + 1] && id[i] != ~0u && id[i + 1] != ~0u && id[j] == id[i + 1] && id[j + 1] == id[i];
+            if (reversed) st.ds.depth_func = rs.ds.depth_func = abi::PipeCompare::kAlways;
+        }
         st.count_samples = qs[0] != nullptr, st.count_prims = qs[1] || qs[2];
         const bool ok_sup = b->pipe_draw_supported(b, st, dr);
         const bool sstrip = (dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kLineLoop) &&
