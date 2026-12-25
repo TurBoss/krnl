@@ -9,6 +9,7 @@
 #include "../disp_clk.h"
 #include "dc_model.h"
 #include "host_alloc.h"
+#include "tests/host/edid_build.h"
 
 namespace i2c {
 void udelay(uint32_t) {}
@@ -46,46 +47,6 @@ const modes::ModeTiming k720p = timing(74250, 1280, 1390, 1430, 1650, 720, 725, 
 const modes::ModeTiming k1080p =
     timing(148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, modes::kModePHSync | modes::kModePVSync);
 
-void put_dtd(uint8_t* p, const modes::ModeTiming& m) {
-    const uint32_t c = m.clock / 10, hb = m.htotal - m.hdisplay, vb = m.vtotal - m.vdisplay;
-    const uint32_t hso = m.hsync_start - m.hdisplay, hsw = m.hsync_end - m.hsync_start;
-    const uint32_t vso = m.vsync_start - m.vdisplay, vsw = m.vsync_end - m.vsync_start;
-    p[0] = c & 0xff, p[1] = c >> 8;
-    p[2] = m.hdisplay & 0xff, p[3] = hb & 0xff, p[4] = ((m.hdisplay >> 8) << 4) | (hb >> 8);
-    p[5] = m.vdisplay & 0xff, p[6] = vb & 0xff, p[7] = ((m.vdisplay >> 8) << 4) | (vb >> 8);
-    p[8] = hso & 0xff, p[9] = hsw & 0xff, p[10] = ((vso & 0xf) << 4) | (vsw & 0xf);
-    p[11] = ((hso >> 8) << 6) | ((hsw >> 8) << 4) | ((vso >> 4) << 2) | (vsw >> 4);
-    p[17] = 0x18 | (m.flags & modes::kModePHSync ? 2 : 0) | (m.flags & modes::kModePVSync ? 4 : 0);
-}
-
-void checksum(uint8_t* b) {
-    uint8_t s = 0;
-    for (int i = 0; i < 127; ++i) s = static_cast<uint8_t>(s + b[i]);
-    b[127] = static_cast<uint8_t>(0x100 - s);
-}
-
-// EDID 1.3: 1080p60 preferred; with hdmi a CEA extension with the HDMI VSDB and a 720p60 DTD
-std::vector<uint8_t> make_edid(bool hdmi) {
-    std::vector<uint8_t> e(hdmi ? 256 : 128, 0);
-    const uint8_t hdr[8] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
-    std::memcpy(e.data(), hdr, 8);
-    e[18] = 1, e[19] = 3, e[20] = 0x80, e[24] = 0x0a;
-    put_dtd(&e[54], k1080p);
-    for (int d = 1; d < 4; ++d) e[54 + d * 18 + 3] = 0x10;
-    e[126] = hdmi ? 1 : 0;
-    checksum(e.data());
-    if (hdmi) {
-        uint8_t* c = &e[128];
-        c[0] = 2, c[1] = 3;
-        const uint8_t blocks[] = {0x42, 0x90, 0x04, 0x65, 0x03, 0x0c, 0x00, 0x10, 0x00};
-        std::memcpy(c + 4, blocks, sizeof(blocks));
-        c[2] = static_cast<uint8_t>(4 + sizeof(blocks));
-        put_dtd(c + c[2], k720p);
-        checksum(c);
-    }
-    return e;
-}
-
 Soc g_soc;
 DisplayBlocks blocks() {
     DisplayBlocks b;
@@ -98,7 +59,7 @@ DisplayBlocks blocks() {
 
 void boot(bool t30, bool hdmi_edid = true) {
     g_m.cold(t30);
-    g_m.edid = make_edid(hdmi_edid);
+    g_m.edid = edid_build::make_edid(k1080p, k720p, hdmi_edid);
     g_soc = Soc{t30 ? Chip::kTegra30 : Chip::kTegra20, model::kCar, 0, 0};
 }
 
@@ -119,9 +80,9 @@ void test_avi() {
     expect("avi vic 16", f[7], 16);
     modes::ModeTiming ntsc = k1080p;
     ntsc.clock = 148352;
-    expect("vic of the 1000/1001 rate", cea_vic(ntsc, nullptr), 16);
-    expect("vic of 640x480", cea_vic(timing(25175, 640, 656, 752, 800, 480, 490, 492, 525, 0xa), nullptr), 1);
-    expect("no vic for 1024x768", cea_vic(timing(65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, 0xa), nullptr), 0);
+    expect("vic of the 1000/1001 rate", fb::modes::mode_cea_vic(ntsc, nullptr), 16);
+    expect("vic of 640x480", fb::modes::mode_cea_vic(timing(25175, 640, 656, 752, 800, 480, 490, 492, 525, 0xa), nullptr), 1);
+    expect("no vic for 1024x768", fb::modes::mode_cea_vic(timing(65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, 0xa), nullptr), 0);
 }
 
 void test_pll_calc() {

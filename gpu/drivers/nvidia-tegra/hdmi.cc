@@ -50,25 +50,6 @@ constexpr Tmds kTmdsT30[] = {
     {~0u, pll0(3, 0), kTerm | kPeEn, lanes(0xa), lanes(0x0a)},
 };
 
-struct Cea {
-    uint8_t vic, aspect;
-    uint32_t clock;
-    uint16_t hd, hss, hse, ht, vd, vss, vse, vt;
-};
-// Linux drivers/gpu/drm/drm_edid.c:786-970 (edid_cea_modes_1), progressive formats up to 148.5 MHz
-constexpr Cea kCea[] = {
-    {1, 1, 25175, 640, 656, 752, 800, 480, 490, 492, 525},
-    {2, 1, 27000, 720, 736, 798, 858, 480, 489, 495, 525},
-    {4, 2, 74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750},
-    {16, 2, 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125},
-    {17, 1, 27000, 720, 732, 796, 864, 576, 581, 586, 625},
-    {19, 2, 74250, 1280, 1720, 1760, 1980, 720, 725, 730, 750},
-    {31, 2, 148500, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125},
-    {32, 2, 74250, 1920, 2558, 2602, 2750, 1080, 1084, 1089, 1125},
-    {33, 2, 74250, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125},
-    {34, 2, 74250, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125},
-};
-
 // GPIO: bank = pin / 32, port = pin / 8 % 4; masked writes carry the enable in bits 15:8
 uint32_t gpio_reg(const Soc& s, uint32_t pin) { return (pin >> 5) * (s.t30() ? 0x100u : 0x80u) + ((pin >> 3) & 3) * 4; }
 uint32_t gpio_msk(const Soc& s) { return s.t30() ? 0x80u : 0x800u; }
@@ -88,25 +69,11 @@ bool hpd_asserted(const Soc& s, const HpdGpio& g) {
     return level != g.active_low;
 }
 
-uint8_t cea_vic(const modes::ModeTiming& m, uint8_t* aspect) {
-    for (const Cea& c : kCea) {
-        if (m.hdisplay != c.hd || m.hsync_start != c.hss || m.hsync_end != c.hse || m.htotal != c.ht) continue;
-        if (m.vdisplay != c.vd || m.vsync_start != c.vss || m.vsync_end != c.vse || m.vtotal != c.vt) continue;
-        // 0.5% covers the 1000/1001 variants of each format
-        const uint32_t d = m.clock > c.clock ? m.clock - c.clock : c.clock - m.clock;
-        if (d * 200 > c.clock || (m.flags & modes::kModeInterlace)) continue;
-        if (aspect) *aspect = c.aspect;
-        return c.vic;
-    }
-    if (aspect) *aspect = 0;
-    return 0;
-}
-
 // Fields as Linux drm_edid.c drm_hdmi_avi_infoframe_from_display_mode, packed as video/hdmi.c hdmi_avi_infoframe_pack
 void avi_infoframe(const modes::ModeTiming& m, uint8_t out[17]) {
     for (uint32_t i = 0; i < 17; ++i) out[i] = 0;
     uint8_t aspect = 0;
-    const uint8_t vic = cea_vic(m, &aspect);
+    const uint8_t vic = modes::mode_cea_vic(m, &aspect);
     out[0] = 0x82, out[1] = 2, out[2] = 13;
     out[4] = 0x10 | 2;                          // RGB, active format present, underscan
     out[5] = static_cast<uint8_t>(aspect << 4 | 8); // picture aspect, active aspect = picture

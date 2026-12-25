@@ -19,8 +19,6 @@ struct HpdGpio {
 void hpd_init(const Soc& s, const HpdGpio& g);
 bool hpd_asserted(const Soc& s, const HpdGpio& g);
 
-// CEA-861 video identification code of a timing, 0 if it is none of the listed formats; aspect 1 = 4:3, 2 = 16:9
-uint8_t cea_vic(const modes::ModeTiming& m, uint8_t* aspect);
 // AVI infoframe as Linux drm_hdmi_avi_infoframe_from_display_mode + hdmi_avi_infoframe_pack: RGB, underscan,
 // active aspect = picture; header (3 bytes), checksum and 13 data bytes
 void avi_infoframe(const modes::ModeTiming& m, uint8_t out[17]);

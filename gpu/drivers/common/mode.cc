@@ -10,6 +10,25 @@ namespace {
 
 #include "dmt_data.h"
 
+struct Cea {
+    uint8_t vic, aspect;
+    uint32_t clock;
+    uint16_t hd, hss, hse, ht, vd, vss, vse, vt;
+};
+// Linux drivers/gpu/drm/drm_edid.c:786-970 (edid_cea_modes_1), progressive formats up to 148.5 MHz
+constexpr Cea kCea[] = {
+    {1, 1, 25175, 640, 656, 752, 800, 480, 490, 492, 525},
+    {2, 1, 27000, 720, 736, 798, 858, 480, 489, 495, 525},
+    {4, 2, 74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750},
+    {16, 2, 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125},
+    {17, 1, 27000, 720, 732, 796, 864, 576, 581, 586, 625},
+    {19, 2, 74250, 1280, 1720, 1760, 1980, 720, 725, 730, 750},
+    {31, 2, 148500, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125},
+    {32, 2, 74250, 1920, 2558, 2602, 2750, 1080, 1084, 1089, 1125},
+    {33, 2, 74250, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125},
+    {34, 2, 74250, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125},
+};
+
 constexpr uint32_t kMinClock = 25000; // nouveau_connector_mode_valid() lower bound
 
 ModeTiming from_row(const DmtRow& r) {
@@ -336,6 +355,20 @@ bool mode_preferred(const EdidInfo& e, uint32_t max_clock, ModeTiming& out) {
     if (best < 0) return false;
     out = e.modes[static_cast<size_t>(best)];
     return true;
+}
+
+uint8_t mode_cea_vic(const ModeTiming& m, uint8_t* aspect) {
+    for (const Cea& c : kCea) {
+        if (m.hdisplay != c.hd || m.hsync_start != c.hss || m.hsync_end != c.hse || m.htotal != c.ht) continue;
+        if (m.vdisplay != c.vd || m.vsync_start != c.vss || m.vsync_end != c.vse || m.vtotal != c.vt) continue;
+        // 0.5% covers the 1000/1001 variants of each format
+        const uint32_t d = m.clock > c.clock ? m.clock - c.clock : c.clock - m.clock;
+        if (d * 200 > c.clock || (m.flags & kModeInterlace)) continue;
+        if (aspect) *aspect = c.aspect;
+        return c.vic;
+    }
+    if (aspect) *aspect = 0;
+    return 0;
 }
 
 } // namespace fb::modes
