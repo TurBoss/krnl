@@ -489,6 +489,9 @@ hal::AspaceRegistry<AspaceRec> g_aspaces;
 bool g_nxe_enabled = false;
 bool g_nx_kernel = false; // kernel mappings outside the kernel's code are not executable
 constexpr uint64_t kNx = 1ULL << 63;
+#ifdef KRNL_SELFTEST
+uint64_t g_released_pages, g_released_ro; // nxtest: module frame pages given to the PMM, and those not writable
+#endif
 bool g_pat_wc = false;
 bool g_pcid_enabled = false;
 bool g_invpcid = false;
@@ -532,7 +535,22 @@ struct PageFmt {
 
 bool g_giant_pages = false;
 
-extern "C" const uint8_t hal_text_end[];
+// Calls f(start, end, characteristics) for each section of the running image, from the PE headers that UEFI loads;
+// mk_bzimage64.py puts a copy into the bzImage payload. Both have the offset at 0x3C. False without them.
+template <typename F> bool each_image_section(F f) {
+    const auto image = reinterpret_cast<uint64_t>(__ImageBase);
+    const auto u16_at = [](uint64_t a) { return *reinterpret_cast<const uint16_t*>(a); };
+    const auto u32_at = [](uint64_t a) { return *reinterpret_cast<const uint32_t*>(a); };
+    if (u32_at(image + 0x3Cu) >= 4096u - 24u) return false;
+    const uint64_t pe = image + u32_at(image + 0x3Cu);
+    if (u32_at(pe) != 0x00004550u) return false; // PE\0\0
+    const uint64_t sec = pe + 24u + u16_at(pe + 20u);
+    for (uint32_t i = 0; i < u16_at(pe + 6u); ++i) {
+        const uint64_t s = sec + i * 40u, start = image + u32_at(s + 12u);
+        f(start, (start + u32_at(s + 8u) + 4095u) & ~4095ULL, u32_at(s + 36u));
+    }
+    return true;
+}
 
 // Block entry e (1 << shift bytes) as a table of the next smaller pages with its attributes
 bool split_block(uint64_t& e, uint32_t shift) {
@@ -544,29 +562,46 @@ bool split_block(uint64_t& e, uint32_t shift) {
     return true;
 }
 
-// NX on the leaves of t (each 1 << shift bytes from va) outside [lo, hi), read-only inside; split across lo and hi
-bool nx_outside(uint64_t* t, uint32_t shift, uint64_t va, uint64_t lo, uint64_t hi) {
+// Sets and clears bits in the leaves of t (each 1 << shift bytes from va) inside [b, e); splits leaves across b or e
+bool update_leaves(uint64_t* t, uint32_t shift, uint64_t va, uint64_t b, uint64_t e, uint64_t set, uint64_t clear) {
     for (uint64_t i = 0; i < 512; ++i) {
-        uint64_t& e = t[i];
-        if (!(e & 1u) || (shift == 30 && i >= kUserPdptFirst && i < kDevPdptFirst + kDevPdptCount)) continue;
+        uint64_t& entry = t[i];
         const uint64_t a = va + (i << shift), end = a + (1ULL << shift);
-        const bool leaf = shift == 12 || (e & 0x80u);
-        if (leaf && (end <= lo || a >= hi)) e |= kNx;
-        else if (leaf && a >= lo && end <= hi) e &= ~uint64_t{2};
-        else if ((leaf && !split_block(e, shift)) ||
-                 !nx_outside(reinterpret_cast<uint64_t*>(e & 0x000FFFFFFFFFF000ULL), shift - 9, a, lo, hi))
+        if (!(entry & 1u) || end <= b || a >= e || (shift == 30 && i >= kUserPdptFirst && i < kDevPdptFirst + kDevPdptCount))
+            continue;
+        const bool leaf = shift == 12 || (entry & 0x80u);
+        if (leaf && a >= b && end <= e) entry = (entry | set) & ~clear;
+        else if ((leaf && !split_block(entry, shift)) ||
+                 !update_leaves(reinterpret_cast<uint64_t*>(entry & 0x000FFFFFFFFFF000ULL), shift - 9, a, b, e, set, clear))
             return false;
     }
     return true;
 }
 
-// W^X for the identity map, and with it the shared part of the direct map: the kernel's code (image start to
-// hal_text_end) read-only and executable, the rest not executable. Runs before the tables are loaded.
+uint64_t g_code_start, g_code_end; // the executable section
+uint32_t g_ro_sections;
+
+// W^X for the identity map, and with it the shared part of the direct map, by the image's section table: code
+// read-only and executable, the header and read-only data read-only, the rest not executable. Runs before the tables
+// are loaded; the relocations are applied by then.
 void protect_kernel_code() {
     if (!g_nxe_enabled) return;
-    const uint64_t lo = reinterpret_cast<uint64_t>(__ImageBase) & ~4095ULL;
-    const uint64_t hi = (reinterpret_cast<uint64_t>(hal_text_end) + 4095u) & ~4095ULL;
-    g_nx_kernel = nx_outside(g_kern_pdpt, 30, 0, lo, hi);
+    const auto image = reinterpret_cast<uint64_t>(__ImageBase);
+    bool ok = update_leaves(g_kern_pdpt, 30, 0, 0, 1ULL << 39, kNx, 0) &&
+              update_leaves(g_kern_pdpt, 30, 0, image, image + 4096u, 0, 2u);
+    const bool pe = each_image_section([&](uint64_t start, uint64_t end, uint32_t flags) {
+        constexpr uint32_t kExec = 0x20000000u, kWrite = 0x80000000u;
+        if (flags & kExec) {
+            ok = ok && update_leaves(g_kern_pdpt, 30, 0, start, end, 0, kNx | 2u);
+            g_code_start = start, g_code_end = end;
+        } else if (!(flags & kWrite)) {
+            ok = ok && update_leaves(g_kern_pdpt, 30, 0, start, end, 0, 2u);
+            ++g_ro_sections;
+        }
+    });
+    // Without the section table, or out of table memory, the code might not be executable: no NX bits
+    if (!pe || !ok) update_leaves(g_kern_pdpt, 30, 0, 0, 1ULL << 39, 0, kNx);
+    g_nx_kernel = ok && pe;
 }
 
 // The first 64 GiB above kDirectBase share the identity map's entries.
@@ -1026,9 +1061,15 @@ extern "C" char hal_probe_exec_ret[], hal_probe_write_insn[];
 
 bool probe_exec_phys(hal::PhysAddr pa) { return hal_probe_exec(reinterpret_cast<const void*>(phys_ptr(pa))) == 0; }
 
-bool probe_write_code() {
-    auto* at = reinterpret_cast<uint8_t*>(&probe_write_code);
-    return hal_probe_write(at, *at) == 0;
+extern "C" const uint8_t g_probe_rodata[64] = {1};
+
+// Stores into the code, the read-only data, and that data's alias in the direct map
+uint32_t probe_write_image() {
+    auto* code = reinterpret_cast<uint8_t*>(&probe_write_image);
+    auto* data = const_cast<uint8_t*>(g_probe_rodata);
+    auto* alias = reinterpret_cast<uint8_t*>(kDirectBase + reinterpret_cast<uint64_t>(g_probe_rodata));
+    return (hal_probe_write(code, *code) == 0 ? 1u : 0u) + (hal_probe_write(data, *data) == 0 ? 1u : 0u) +
+           (hal_probe_write(alias, *alias) == 0 ? 1u : 0u);
 }
 
 // Removes the entry and flushes it on this CPU only, as an unmap does before its shootdown
@@ -2142,9 +2183,14 @@ void boot_report(void (*put)(const char* s, size_t len)) {
     r.s("[hal] timer=").s(g_lapic_timer.active() ? "lapic hz=" : "pit hz=").u(g_lapic_timer.active() ? g_lapic_timer.hz() : kPitBaseHz).s("\n");
     r.s("[hal] kernel page tables at ").x(reinterpret_cast<uintptr_t>(&g_kern_pml4[0])).s("\n");
     if (g_nx_kernel)
-        r.s("[hal] nx: kernel code ").x(reinterpret_cast<uintptr_t>(__ImageBase)).s("..").x(reinterpret_cast<uintptr_t>(hal_text_end))
-            .s(" read-only, the rest not executable\n");
-    else r.s(g_nxe_enabled ? "[hal] nx: no page tables for the kernel code\n" : "[hal] nx: not supported\n");
+        r.s("[hal] nx: kernel code ").x(g_code_start).s("..").x(g_code_end).s(", header and ").u(g_ro_sections)
+            .s(" data sections read-only, the rest not executable\n");
+    else r.s(g_nxe_enabled ? "[hal] nx: WARNING: no page tables or no PE section table, kernel memory unprotected\n"
+                           : "[hal] nx: not supported by the CPU\n");
+#ifdef KRNL_SELFTEST
+    if (g_boot_efi && hal::cmdline_has(g_cmdline, "nxtest"))
+        r.s("[hal] nx self-test: ").u(g_released_pages).s(" module frame pages released, ").u(g_released_ro).s(" not writable\n");
+#endif
     r.s("[hal] rdmsr #GP fixup self-test ").s(g_rdmsr_fixup_ok ? "OK\n" : "FAILED\n");
 }
 
@@ -2480,9 +2526,20 @@ void release_packed_modules() {
         const auto at = reinterpret_cast<uint64_t>(g_packed[i].data);
         const hal::PageSpan span = hal::pages_inside(at, at + g_packed[i].size);
         if (span.end == span.base) continue;
+        // The frames are in the image's read-only data: writable again for the PMM. A local flush is enough: the other
+        // CPUs are not started yet (cpu_start comes from the kernel), so no other TLB holds these pages.
+        if (g_nx_kernel && !update_leaves(g_kern_pdpt, 30, 0, span.base, span.end, 2u, 0)) continue;
         const uint64_t to = hal::map_direct_range(g_mem, &g_kern_pml4[256], span.base, span.end, mapped, 1ULL << 32, fmt);
         if (to > span.base) g_mem.add(span.base, to - span.base);
+#ifdef KRNL_SELFTEST
+        g_released_pages += (to - span.base) >> 12;
+        if (hal::cmdline_has(g_cmdline, "nxtest")) tlb_flush_global_cpu();
+        for (uint64_t p = span.base; p < to && hal::cmdline_has(g_cmdline, "nxtest"); p += 4096u)
+            if (hal_probe_write(reinterpret_cast<uint8_t*>(p), *reinterpret_cast<uint8_t*>(p)) != 0) ++g_released_ro;
+#endif
     }
+    for (uint64_t g = 0; g < mapped && g < (kIdentityMax >> 30); ++g) g_direct_pdpt[g] = g_kern_pdpt[g];
+    tlb_flush_global_cpu();
 }
 
 // Save usable ranges before HAL and kernel allocations, including the range occupied by
@@ -3231,7 +3288,7 @@ void hold_low_ram() {
         .test_map_page = test_map_page,
         .test_unmap_page = test_unmap_page,
         .probe_exec_phys = probe_exec_phys,
-        .probe_write_code = probe_write_code,
+        .probe_write_image = probe_write_image,
 #endif
     };
 

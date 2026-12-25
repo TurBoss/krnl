@@ -95,19 +95,19 @@ static hal::PhysAddr g_nx_page;
 static const hal::MemRegion* g_nx_held;
 static const kern::Vec<uint8_t>* g_nx_held_ok;
 
-// kExecProbe on this CPU: how many of the test pages (each a ret) ran, plus 1 if a store into the kernel's code went
+// kExecProbe on this CPU: how many of the test pages (each a ret) ran, plus the stores into code and read-only data
 uint32_t nx_probe_here() {
     uint32_t ran = g_hal->probe_exec_phys(g_nx_page) ? 1u : 0u;
     for (size_t i = 0; i < g_nx_held_ok->size(); ++i)
         for (uint64_t o = 0; (*g_nx_held_ok)[i] && o < g_nx_held[i].size; o += kern::Pmm::kPageSize)
             ran += g_hal->probe_exec_phys(g_nx_held[i].base + o) ? 1u : 0u;
-    return ran + (g_hal->probe_write_code() ? 1u : 0u);
+    return ran + g_hal->probe_write_image();
 }
 
 // nxtest: on every CPU a RAM page and the start code pages (still held) do not execute, the kernel's code takes no
 // store. Each test page holds a ret, so a missing NX shows as a count, not a crash.
 void nx_selftest(const hal::BootInfo& boot, const kern::Vec<uint8_t>& held) {
-    if (!g_hal->probe_exec_phys || !g_hal->probe_write_code || !g_hal->phys_write) return;
+    if (!g_hal->probe_exec_phys || !g_hal->probe_write_image || !g_hal->phys_write) return;
     const uint8_t ret = 0xC3;
     g_nx_page = g_pmm.alloc_page();
     if (!g_nx_page) return;

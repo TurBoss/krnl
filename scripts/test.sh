@@ -387,6 +387,18 @@ if [[ " ${TARGETS[*]} " == *" x86_64 "* ]]; then
         exit 1
     fi
     echo "PASS (x86_64-tlb)"
+    # EFI only: the zstd module frames inside the image's read-only data go to the PMM and must be writable
+    echo "=== Testing x86_64 EFI NX with released module frames (nxtest) ==="
+    make -s ARCH=x86_64 SELFTEST=1 build/x86_64-efi-selftest/esp/EFI/BOOT/BOOTX64.EFI
+    efi_out="$(timeout 120 qemu-system-x86_64 -machine q35,accel=kvm:tcg -smp 2 -nographic -no-reboot -m 1G -net none \
+        -drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
+        -kernel build/x86_64-efi-selftest/esp/EFI/BOOT/BOOTX64.EFI -append "console=ttyS0 nxtest" < /dev/null 2>&1 || true)"
+    if ! grep -Eq '\[hal\] nx self-test: [1-9][0-9]* module frame pages released, 0 not writable' <<<"${efi_out}" ||
+       ! grep -q '\[kern\] nx self-test: .*: OK' <<<"${efi_out}"; then
+        echo "FAIL (x86_64-efi-nx): $(grep -a 'self-test\|\[hal\] nx' <<<"${efi_out}")"
+        exit 1
+    fi
+    echo "PASS (x86_64-efi-nx)"
 fi
 if [[ $ONLY == 1 ]]; then
     exit 0

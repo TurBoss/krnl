@@ -279,15 +279,20 @@ overwrites slots while pages are out (`swaptest <dev> lose`).
   a global kernel page that every CPU has read must fault on every CPU after the unmap (`scripts/test.sh x86_64`, TCG).
 - W^X for kernel memory on x86_64: the HAL turns on EFER.NXE where the CPU has it. Before the kernel tables are
   loaded, every leaf of the identity map gets NX, and with it the direct map, which shares those tables. The direct
-  map above 64 GiB, map_mmio and the early framebuffer get NX too. The exception is the kernel's code, from the image
-  start to `hal_text_end` (trap.S, section `.text$~`, sorted last), which is read-only and executable. Large pages
-  across its ends are split down to 4 KiB.
+  map above 64 GiB, map_mmio and the early framebuffer get NX too. The image's own pages follow its PE section table:
+  UEFI loads the headers, and `mk_bzimage64.py` puts a copy at 0x100 of the bzImage payload with its offset at 0x3C. Code sections are read-only and
+  executable. The header and the sections without write access (.rdata, .rodata, .reloc) are read-only. Large pages
+  across section ends are split down to 4 KiB. `release_packed_modules` (EFI) makes the zstd module frames writable
+  again before they go to the PMM. The image's alias in the direct map shares these entries, so it has the same
+  rights; nxtest stores through it. Without a section table the HAL warns
+  (`[hal] nx: WARNING: ... kernel memory unprotected`) and drops every NX bit; nxtest then fails.
   - The AP start code at 0x8000 is executable from the first `cpu_start` until `HalOps::cpus_started`. That hook
     makes it NX and runs `tlb_shootdown_all()`, before pages 1..15 go to the PMM.
   - `kexec` makes the page of its copied trampoline executable on the boot CPU right before the jump.
-  - The boot log shows `[hal] nx: kernel code <start>..<end> read-only, the rest not executable`.
+  - The boot log shows `[hal] nx: kernel code <start>..<end>, header and <n> data sections read-only, the rest not
+    executable`.
   - `SELFTEST=1` with `nxtest` checks every CPU: a fresh RAM page and the held start code pages, each holding a
-    `ret`, must not execute, and a store into the HAL's code must fault.
+    `ret`, must not execute, and stores into the HAL's code and read-only data must fault.
 
 ### Memory of the UEFI firmware (x86_64)
 

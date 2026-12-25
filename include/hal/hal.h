@@ -535,10 +535,10 @@ struct HalOps {
     // TLB self-test (tlbtest): a global kernel mapping of one page, and its removal on this CPU only
     void* (*test_map_page)(PhysAddr pa) = nullptr;
     void (*test_unmap_page)(void* va) = nullptr;
-    // NX self-test (nxtest): call the kernel's mapping of pa, which holds a ret; store into the HAL's own code.
-    // Both return false when it faulted.
+    // NX self-test (nxtest): call the kernel's mapping of pa, which holds a ret (false when it faulted); store into
+    // the HAL's code and read-only data (how many stores went through).
     bool (*probe_exec_phys)(PhysAddr pa) = nullptr;
-    bool (*probe_write_code)() = nullptr;
+    uint32_t (*probe_write_image)() = nullptr;
 #endif
 };
 
