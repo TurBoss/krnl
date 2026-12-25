@@ -5,7 +5,9 @@
 #include "abi/drm.h"
 #include "abi/endian.h"
 #include "abi/platform.h"
+#include "common/hwio.h"
 #include "common/klog.h"
+#include "drivers/common/dw_hdmi.h"
 #include "drivers/common/sunxi_de2.h"
 #include "drivers/fb_drv.h"
 
@@ -47,26 +49,6 @@ constexpr uint32_t kTcon1Basic5 = 0x0A8u;
 constexpr uint32_t kTcon1IoPol  = 0x0F0u;
 constexpr uint32_t kTcon1IoTri  = 0x0F4u;
 
-// DW-HDMI TX 8-bit registers (+0x500000, unscrambled)
-constexpr uint32_t kHdmiTxInvid0        = 0x0200u;
-constexpr uint32_t kHdmiFcInvidConf     = 0x1000u;
-constexpr uint32_t kHdmiFcInhActv0      = 0x1001u;
-constexpr uint32_t kHdmiFcInhActv1      = 0x1002u;
-constexpr uint32_t kHdmiFcInhBlank0     = 0x1003u;
-constexpr uint32_t kHdmiFcInhBlank1     = 0x1004u;
-constexpr uint32_t kHdmiFcInvActv0      = 0x1005u;
-constexpr uint32_t kHdmiFcInvActv1      = 0x1006u;
-constexpr uint32_t kHdmiFcInvBlank      = 0x1007u;
-constexpr uint32_t kHdmiFcHsyncInDelay0 = 0x1008u;
-constexpr uint32_t kHdmiFcHsyncInDelay1 = 0x1009u;
-constexpr uint32_t kHdmiFcHsyncInWidth0 = 0x100Au;
-constexpr uint32_t kHdmiFcHsyncInWidth1 = 0x100Bu;
-constexpr uint32_t kHdmiFcVsyncInDelay  = 0x100Cu;
-constexpr uint32_t kHdmiFcVsyncInWidth  = 0x100Du;
-constexpr uint32_t kHdmiMcClkdis        = 0x4001u;
-constexpr uint32_t kHdmiMcSwrstz        = 0x4002u;
-constexpr uint32_t kHdmiMcFlowctrl      = 0x4004u;
-
 // Allwinner sun8i HDMI PHY 32-bit registers (+0x510000)
 constexpr uint32_t kPhyDbgCtrl   = 0x00u;
 constexpr uint32_t kPhyReadEn    = 0x10u;
@@ -97,6 +79,9 @@ constexpr DisplayMode kModes[] = {
     {1920, 1080, 60, 148500, 88,  44, 148,  4, 5, 36, true,  true},
 };
 
+uint8_t hdmi_r8(uintptr_t base, uint32_t reg) { return usr::mmio_r8(base + reg); }
+void hdmi_w8(uintptr_t base, uint32_t reg, uint8_t v) { usr::mmio_w8(base + reg, v); }
+
 struct SunxiDe2 {
     FbDev fb{};
     abi::IoRing* ring = nullptr;
@@ -104,13 +89,9 @@ struct SunxiDe2 {
     volatile uint32_t* mixer0 = nullptr;
     volatile uint32_t* tcon_top = nullptr;
     volatile uint32_t* tcon_tv = nullptr;
-    volatile uint8_t*  hdmi = nullptr;
+    dw_hdmi::Regs hdmi{};
     volatile uint32_t* hdmi_phy = nullptr;
     uint64_t fb_pa = 0;
-
-    static void wr8(volatile uint8_t* base, uint32_t off, uint8_t val) {
-        base[off] = val;
-    }
 
     bool wait_dbuffer_idle() const {
         return sunxi_de2::wait_dbuffer_idle(mixer0, ring, 50u);
@@ -209,36 +190,28 @@ struct SunxiDe2 {
             wr32(hdmi_phy, kPhyDbgCtrl, rd32(hdmi_phy, kPhyDbgCtrl) | (1u << 0) | (1u << 16));
             wr32(hdmi_phy, kPhyAnaCfg1, rd32(hdmi_phy, kPhyAnaCfg1) | (1u << 0) | (1u << 1) | (1u << 17));
         }
-        if (!hdmi) return;
+        if (!hdmi.base) return;
 
-        const uint16_t hblank = static_cast<uint16_t>(m.hfp + m.hsync + m.hbp);
-        const uint16_t vblank = static_cast<uint16_t>(m.vfp + m.vsync + m.vbp);
+        modes::ModeTiming t;
+        t.clock = m.clock_khz;
+        t.hdisplay = m.width;
+        t.hsync_start = static_cast<uint16_t>(t.hdisplay + m.hfp);
+        t.hsync_end = static_cast<uint16_t>(t.hsync_start + m.hsync);
+        t.htotal = static_cast<uint16_t>(t.hsync_end + m.hbp);
+        t.vdisplay = m.height;
+        t.vsync_start = static_cast<uint16_t>(t.vdisplay + m.vfp);
+        t.vsync_end = static_cast<uint16_t>(t.vsync_start + m.vsync);
+        t.vtotal = static_cast<uint16_t>(t.vsync_end + m.vbp);
+        t.flags = (m.phsync ? modes::kModePHSync : modes::kModeNHSync) | (m.pvsync ? modes::kModePVSync : modes::kModeNVSync);
 
         // RGB 8-bit input video mapping, bypass CSC, enable pixel + TMDS clocks.
-        wr8(hdmi, kHdmiTxInvid0, 0x01u);
-        wr8(hdmi, kHdmiMcFlowctrl, 0x00u);
-
-        // Frame Composer video timings & sync polarities (DVI/HDMI progressive).
-        const uint8_t invid = static_cast<uint8_t>(
-            0x18u | (m.phsync ? 0x20u : 0u) | (m.pvsync ? 0x40u : 0u));
-        wr8(hdmi, kHdmiFcInvidConf, invid);
-        wr8(hdmi, kHdmiFcInhActv0, static_cast<uint8_t>(m.width & 0xFFu));
-        wr8(hdmi, kHdmiFcInhActv1, static_cast<uint8_t>((m.width >> 8) & 0x3Fu));
-        wr8(hdmi, kHdmiFcInhBlank0, static_cast<uint8_t>(hblank & 0xFFu));
-        wr8(hdmi, kHdmiFcInhBlank1, static_cast<uint8_t>((hblank >> 8) & 0x1Fu));
-        wr8(hdmi, kHdmiFcInvActv0, static_cast<uint8_t>(m.height & 0xFFu));
-        wr8(hdmi, kHdmiFcInvActv1, static_cast<uint8_t>((m.height >> 8) & 0x1Fu));
-        wr8(hdmi, kHdmiFcInvBlank, static_cast<uint8_t>(vblank & 0xFFu));
-        wr8(hdmi, kHdmiFcHsyncInDelay0, static_cast<uint8_t>(m.hfp & 0xFFu));
-        wr8(hdmi, kHdmiFcHsyncInDelay1, static_cast<uint8_t>((m.hfp >> 8) & 0x1Fu));
-        wr8(hdmi, kHdmiFcHsyncInWidth0, static_cast<uint8_t>(m.hsync & 0xFFu));
-        wr8(hdmi, kHdmiFcHsyncInWidth1, static_cast<uint8_t>((m.hsync >> 8) & 0x03u));
-        wr8(hdmi, kHdmiFcVsyncInDelay, static_cast<uint8_t>(m.vfp & 0xFFu));
-        wr8(hdmi, kHdmiFcVsyncInWidth, static_cast<uint8_t>(m.vsync & 0x3Fu));
+        hdmi.w(dw_hdmi::kTxInvid0, 0x01u);
+        hdmi.w(dw_hdmi::kMcFlowctrl, 0x00u);
+        dw_hdmi::frame_composer(hdmi, t, true);
 
         // Release pixel + TMDS clock gates and software reset.
-        wr8(hdmi, kHdmiMcClkdis, 0x7Cu); // enable pixel (bit 0) and TMDS (bit 1) clocks
-        wr8(hdmi, kHdmiMcSwrstz, 0xFFu);
+        hdmi.w(dw_hdmi::kMcClkdis, 0x7Cu); // enable pixel (bit 0) and TMDS (bit 1) clocks
+        hdmi.w(dw_hdmi::kMcSwrstz, 0xFFu);
     }
 
     static const DisplayMode* find_mode(uint32_t w, uint32_t h) {
@@ -335,7 +308,7 @@ FbDev* probe_sunxi_de2(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
         g_de2.mixer0   = reinterpret_cast<volatile uint32_t*>(base + kMixer0Off);
         g_de2.tcon_top = reinterpret_cast<volatile uint32_t*>(base + kTconTopOff);
         g_de2.tcon_tv  = reinterpret_cast<volatile uint32_t*>(base + kTconTv0Off);
-        g_de2.hdmi     = reinterpret_cast<volatile uint8_t*>(base + kHdmiOff);
+        g_de2.hdmi     = {base + kHdmiOff, hdmi_r8, hdmi_w8};
         g_de2.hdmi_phy = reinterpret_cast<volatile uint32_t*>(base + kHdmiPhyOff);
     } else if (dev.mmio_size >= kUiOvlSize + 4u) {
         g_de2.mixer0 = reinterpret_cast<volatile uint32_t*>(base);

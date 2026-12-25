@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "cores.h"
+#include "display.h"
 #include "ethernet.h"
 #include "sd_slot.h"
 #include "hal/fdt.h"
@@ -286,6 +287,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
     timer_init();
     add_sd_slot();
     add_ethernet();
+    add_display(g_cmdline);
     const uint32_t cpus = cores_init();
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
@@ -338,6 +340,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
         .map_mmio = map_mmio,
         .wait_for_interrupt = wait_for_interrupt,
         .boot_report = boot_report,
+        .platform_call = display_call,
     };
 
     static hal::BootInfo boot{};

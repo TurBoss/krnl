@@ -140,8 +140,27 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
   of the device tree: an edge during the time the pin is masked could be lost. The driver
   sends one frame at a time and lets the chip pad and check frames; the platform device range
   has the index port at its start and the data port in its middle.
+- **Display**: LCD controller 0 with the DesignWare HDMI transmitter behind it, driver `ingenic-lcdc`
+  (`gpu/drivers/ingenic-lcdc`; the transmitter in `gpu/drivers/common/dw_hdmi`). `hal/mips/ci20/display.h`
+  opens the gates, runs the transmitter from the MPLL at 26.7 MHz (the manual allows 18 to 27 MHz),
+  switches on the DDC pins and level shifter (port F 24 and 25, port A 25) and reserves the frame
+  memory: `lcd_mem=<MiB>` on the command line, 32 by default, 0 for no display. It is region 2 of the
+  platform device; a render engine draws into the same physical range.
+  - The VPLL feeds the pixel clock alone. `kLcdcPixelClock` (`include/abi/ingenic_lcdc.h`) sets it with
+    the divider, exactly for the 60 Hz CEA formats, and is refused while the controller is enabled:
+    a clock that changes under a running controller stops it.
+  - Foreground 0 is the screen and always covers it: a smaller one under foreground 1 never ends its
+    frame. Foreground 1 is the cursor, a 64x64 window that stays whole on the screen while the
+    image moves inside it. Its plane alpha is 0, else the screen around it turns black.
+  - `OSDCTRL` drops writes without a pixel clock.
+  - A flip writes the address in the descriptor, which the controller reads at the start of a frame;
+    the next end-of-frame flag tells that the old frame is no longer read. No interrupt is used.
+  - Under memory load the controller can stop after an underrun of its FIFO. The driver looks for
+    frames every 250 ms and after two silent periods restarts it with a quick stop.
+  - Row pitches are multiples of 128 bytes. Where that is more than the row, the descriptor has the
+    gap in words in `OFFSIZE` and the row in words in `PAGEWIDTH`, as the vendor kernel sets them.
 
-Not there yet: USB, HDMI and the PowerVR SGX540.
+Not there yet: USB, sound over HDMI and the PowerVR SGX540.
 
 ## Byte order
 

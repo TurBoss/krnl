@@ -3113,6 +3113,7 @@ FB_PLATFORM_ppc := nubus-fb
 FB_PLATFORM_ppc64 := sony-rsx
 FB_PLATFORM_sparc64 := sun-ffb
 FB_PLATFORM_m68k := next-fb x68k-fb
+FB_PLATFORM_mipsel := ingenic-lcdc
 FB_PLATFORM_mips64 := sgi-vpro sgi-impact sgi-crime
 FB_PLATFORM_i860 := samsung-magic2-fb
 
@@ -3125,7 +3126,9 @@ FB_OBJS_bcm-v3d := $(BCM_V3D_OBJS)
 FB_RENDER_bcm-v3d := X(attach_bcm_v3d,kOnPlatformFb)
 FB_OBJS_nvidia-tegra := $(NVIDIA_TEGRA_OBJS)
 FB_PROBE_nvidia-tegra := X(kPlatformTegra,probe_nvidia_tegra)
-FB_OBJS_sunxi-de2 := $(USER_DIR)/fb_sunxi_de2.o
+FB_OBJS_ingenic-lcdc := $(patsubst %,$(USER_DIR)/fb_ingenic_lcdc_%.o,driver display lcdc) $(USER_DIR)/fb_common_dw_hdmi.o
+FB_PROBE_ingenic-lcdc := X(kPlatformIngenicLcdc,probe_ingenic_lcdc)
+FB_OBJS_sunxi-de2 := $(USER_DIR)/fb_sunxi_de2.o $(USER_DIR)/fb_common_dw_hdmi.o
 FB_PROBE_sunxi-de2 := X(kPlatformSunxiDe2,probe_sunxi_de2)
 FB_OBJS_rk-vop := $(USER_DIR)/fb_rk_vop.o
 FB_PROBE_rk-vop := X(kPlatformRkVop,probe_rk_vop)
@@ -3467,9 +3470,19 @@ $(USER_DIR)/fb_sun_ffb_%.o: gpu/drivers/sun-ffb/%.cc $(SUN_FFB_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_sunxi_de2.o: gpu/drivers/sunxi-de2/driver.cc $(FB_DRV_H) user/common/klog.h $(ABI_HDRS)
+DW_HDMI_HDRS := gpu/drivers/common/dw_hdmi.h gpu/drivers/common/mode.h $(I2C_CORE_HDRS)
+$(USER_DIR)/fb_common_dw_hdmi.o: gpu/drivers/common/dw_hdmi.cc $(DW_HDMI_HDRS) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+$(USER_DIR)/fb_ingenic_lcdc_%.o: gpu/drivers/ingenic-lcdc/%.cc gpu/drivers/ingenic-lcdc/display.h gpu/drivers/ingenic-lcdc/lcdc.h \
+	gpu/drivers/common/edid.h $(DW_HDMI_HDRS) $(FB_DRV_H) user/common/hwio.h user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+$(USER_DIR)/fb_sunxi_de2.o: gpu/drivers/sunxi-de2/driver.cc $(DW_HDMI_HDRS) $(FB_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_nubus_fb.o: gpu/drivers/nubus-fb/driver.cc $(FB_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)

@@ -519,6 +519,7 @@ FbDev* probe_sgi_vpro(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sgi_impact(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sgi_crime(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_nvidia_tegra(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_ingenic_lcdc(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 [[gnu::weak]] FbDev* probe_apple_dcp(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 [[gnu::weak]] FbDev* probe_apple_agx(abi::IoRing& ring, const abi::PlatformDevInfo& dev, FbDev* display = nullptr);
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

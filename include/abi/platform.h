@@ -117,7 +117,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformSonyRsx = 96,      // PS3 RSX under LV1: local memory, regions 1-4 driver_info, dma_control, reports, XDR pool
     kPlatformIngenicMmc = 97,   // Ingenic JZ47xx MSC SD/MMC host; clock_hz: its module clock
     kPlatformDavicomDm9000 = 98, // Davicom DM9000 Ethernet: index port at the start of the range, data port in its middle
-    kPlatformIngenicLcdc = 99,  // Ingenic JZ4780 LCD controller; region 1: its DesignWare HDMI transmitter
+    kPlatformIngenicLcdc = 99,  // Ingenic JZ4780 LCD controller; region 1: its DesignWare HDMI transmitter, region 2: memory for frames
     kPlatformPvrSgx = 100,      // PowerVR SGX5xx core outside of a PCI function: compat names the SoC, clock_hz: core clock
     kPlatformIngenicNand = 101, // Ingenic JZ4780 NAND chip select; region 1: NEMC registers, region 2: BCH engine
 };
