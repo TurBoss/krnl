@@ -1303,7 +1303,7 @@ stage would take:
   the VDM instance count.
 - PDS vertex program: one DOUTD per vertex buffer binding to fetch
   attributes into the USC vertex input registers, the vertex and instance
-  index by DOUTW (Mesa `pds/pvr_pds.c:705` `pvr_pds_vertex_shader`), then DOUTU of
+  index by DOUTW (Mesa `vulkan/pds/pvr_pds.c:705` `pvr_pds_vertex_shader`), then DOUTU of
   the USC vertex program.
 - USC vertex program: `compile_vertex` (encoders on main, model tested)
   writing clip position and varyings to the output registers in the
@@ -1319,10 +1319,16 @@ stage would take:
   the CPU frontend.
 
 Compute needs a PDS input program writing the workgroup ID and local
-invocation IDs into USC registers (`pds/pvr_pds.c:1756`
+invocation IDs into USC registers (`vulkan/pds/pvr_pds.c:1756`
 `pvr_pds_compute_shader`: DOUTW of the
 workgroup ID from the CDM, the local IDs from the PDS instance registers)
 in front of `submit_cdm`.
+
+Checked again in round 4 against Mesa: `INDEX_LIST0` at `vdm.xml:373`,
+the vertex program's DOUTD per stream element (`pvr_pds.c:1406-1521`)
+and DOUTW of the vertex and instance index (`pvr_pds.c:1611-1656`) ahead
+of the DOUTU, `pvr_setup_isp_faces_and_control` and
+`pvr_setup_output_select` in `pvr_arch_cmd_buffer.c`; the design stands.
 
 The host model covers the USC only; the VDM control stream, PDS programs
 and TA clipping cannot be checked against it, so nothing of this is
