@@ -39,6 +39,7 @@ const DevCfg kDevs[] = {
 constexpr uint32_t kVram = 16u << 20, kGart = 1u << 20;
 constexpr uint32_t kBufEnd = 12u << 20, kFpArena = 13u << 20, kFpArenaBytes = 64u << 10, kPushOff = 15u << 20;
 constexpr uint32_t kQueryArea = kFpArena + kFpArenaBytes, kQueryBytes = 4096, kDmaQuery = 0x71757279;
+constexpr uint32_t kScratch = kQueryArea + kQueryBytes, kScratchEnd = kPushOff; // FbDev::vram_take for the driver
 
 } // namespace
 
@@ -136,6 +137,17 @@ bool fence_passed(fb::FbDev* b, uint64_t t) {
     return t <= d->fence; // the model runs each kick to its end
 }
 void wait_idle(fb::FbDev* b) { fb::nv04::push_kick(reinterpret_cast<Dev*>(b)); }
+// gpu-srv's video memory for the driver: one range below the push buffer, taken once at a time
+bool g_scratch_taken;
+bool vram_take(fb::FbDev*, uint64_t bytes, uint64_t align, uint64_t& off) {
+    off = (kScratch + align - 1) & ~(align - 1);
+    if (g_scratch_taken || off + bytes > kScratchEnd) return false;
+    return g_scratch_taken = true;
+}
+void vram_give(fb::FbDev*, uint64_t off, uint64_t) {
+    check(g_scratch_taken && off >= kScratch, "vram_give of a range not taken");
+    g_scratch_taken = false;
+}
 
 void open_dev(const DevCfg& c) {
     delete g_dev;
@@ -152,6 +164,7 @@ void open_dev(const DevCfg& c) {
     d.c = g_cfg = &c, d.m = g_m;
     d.put = d.cur = d.get = fb::nv04::kPushSkips, d.free = ring_words(&d) - d.cur;
     d.base.hw_present = true, d.base.hw_fence = fence, d.base.hw_fence_passed = fence_passed, d.base.hw_wait_idle = wait_idle;
+    d.base.vram_take = vram_take, d.base.vram_give = vram_give, g_scratch_taken = false;
     n::PipeHooks<Dev>::attach(d.base);
     g_next = 0;
     std::fill(g_ref.begin(), g_ref.end(), 0);
@@ -245,6 +258,7 @@ Zs depth_target(PipeFmt fmt, uint32_t w, uint32_t h) {
     const uint64_t bytes = dev()->pipe_zs_size(dev(), fmt, w, h, w * bpe);
     check(bytes != 0, "pipe_zs_size");
     z.card.driver_zs = true, z.card.mem = {alloc(bytes, dev()->pipe_zs_align(dev(), fmt, w, h, w * bpe)), bytes};
+    std::fill_n(g_m->vram.begin() + int64_t(z.card.mem.vram), bytes, 0); // gpu-srv clears new depth BOs
     z.ref.pitch = w * bpe, z.ref.mem = {alloc(uint64_t{w} * bpe * h), uint64_t{w} * bpe * h};
     return z;
 }
@@ -1033,6 +1047,7 @@ Tex depth_texture(PipeFmt fmt, uint32_t w, uint32_t h, const std::function<doubl
     const uint64_t bytes = dev()->pipe_zs_size(dev(), fmt, w, h, w * bpe);
     check(bytes != 0, "pipe_zs_size");
     c.mem = {alloc(bytes, dev()->pipe_zs_align(dev(), fmt, w, h, w * bpe)), bytes};
+    std::fill_n(g_m->vram.begin() + int64_t(c.mem.vram), bytes, 0); // gpu-srv clears new depth BOs
     t.ref = c;
     t.ref.driver_zs = false, t.ref.pitch = w * bpe, t.ref.mem = {alloc(uint64_t{w} * bpe * h), uint64_t{w} * bpe * h};
     std::vector<uint8_t> rows(size_t{w} * h * bpe);
@@ -1052,7 +1067,41 @@ Tex depth_texture(PipeFmt fmt, uint32_t w, uint32_t h, const std::function<doubl
     std::memcpy(&g_ref[t.ref.mem.vram], rows.data(), rows.size());
     return t;
 }
-void case_shadow(PipeFmt zfmt) {
+void compare_tex(const Scene& sc, uint32_t i, const Tex& t, uint32_t level, uint32_t layer, const char* what, uint32_t allowed);
+
+// The depth texture dt bound as a depth target (depth test, no writes), as an application renders it; with a
+// swizzled colour texture of its size the buffer is copied into the swizzled layout first, once
+void zs_pass(const Tex& dt, bool swz) {
+    const PipeFmt zfmt = dt.card.fmt, cf = zfmt == PipeFmt::kZ16Unorm ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm;
+    const uint32_t w = dt.card.width, h = dt.card.height;
+    Prog flat;
+    if (!program(flat, "attribute vec4 pos;\nvoid main() { gl_Position = pos; }\n", "void main() { gl_FragColor = vec4(0.5, 0.25, 1.0, 1.0); }\n")) return;
+    Scene pre(w, h);
+    pre.prog = &flat;
+    Tex ct;
+    if (swz) {
+        ct = texture(cf, abi::PipeTexTarget::k2D, w, h, 1, 1, [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
+            std::memset(o, 0x40, P::fmt_info(cf).bytes);
+        }, abi::kTexUseSampled);
+        pre.color_tex(0, ct, 0, 0);
+    } else {
+        pre.color(0, cf);
+    }
+    Zs z;
+    z.card.fmt = z.ref.fmt = zfmt, z.card.width = z.ref.width = w, z.card.height = z.ref.height = h;
+    z.card.driver_zs = true, z.card.mem = dt.card.mem, z.ref.pitch = dt.ref.pitch, z.ref.mem = dt.ref.mem;
+    pre.zs = &z;
+    pre.vbuf(0, buf(std::vector<float>{-1, -1, 0.5f, 1, 1, -1, 0.5f, 1, -1, 1, 0.5f, 1}), 16);
+    pre.attrib("pos", 0, PipeFmt::kR32G32B32A32Float);
+    pre.st.ds.depth_test = true, pre.st.ds.depth_func = abi::PipeCompare::kAlways;
+    const uint64_t moves = g_dev->p3d.zs_relayouts;
+    pre.draw(PipePrim::kTriangles, 3);
+    if (swz) compare_tex(pre, 0, ct, 0, 0, "depth pass, swizzled colour", 0);
+    else compare(pre, "depth pass", 0);
+    check(g_dev->p3d.zs_relayouts == moves + (swz ? 1 : 0), "depth pass: %llu layout copies", (unsigned long long)(g_dev->p3d.zs_relayouts - moves));
+}
+
+void case_shadow(PipeFmt zfmt, bool swz) {
     for (int proj = 0; proj < 2; ++proj) {
         Prog pr;
         const char* fs = proj ? "uniform sampler2DShadow s; varying vec4 v;\nvoid main() { gl_FragColor = shadow2DProj(s, v); }\n"
@@ -1063,6 +1112,7 @@ void case_shadow(PipeFmt zfmt) {
         const Tex dt = depth_texture(zfmt, 32, 16, [&](uint32_t x, uint32_t y) {
             return 0.25 + 0.012 * x + 0.015 * y + 0.02 * std::sin(x * fx) * std::cos(y * fy);
         });
+        if (swz) zs_pass(dt, true);
         Scene sc;
         sc.prog = &pr;
         sc.color(0, PipeFmt::kB8G8R8A8Unorm);
@@ -1101,7 +1151,7 @@ void case_shadow(PipeFmt zfmt) {
 // precision): nearest to 1 ulp of the stored value over 2^24 - 1 (2^16 - 1) on FP32 targets, bilinear by four taps
 // (X16: the unit), view swizzles, after a pass with the buffer as depth target; NV3x into unorm
 // channels as d, fract(256 d), fract(65536 d) (nearest)
-void case_zread(PipeFmt zfmt) {
+void case_zread(PipeFmt zfmt, bool swz) {
     const bool c40 = g_cfg->curie;
     Prog pr;
     const char* fs = c40 ? "uniform sampler2D s; varying vec4 v;\nvoid main() { gl_FragColor = texture2D(s, v.xy); }\n"
@@ -1112,23 +1162,7 @@ void case_zread(PipeFmt zfmt) {
     const Tex dt = depth_texture(zfmt, 32, 16, [&](uint32_t, uint32_t) {
         return double((rnd() & 255) << 16 | (32 + rnd() % 192) << 8 | (32 + rnd() % 192)) / 16777215.0;
     });
-    {
-        // the buffer bound as a depth target first (depth test, no writes), as an application renders it
-        Prog flat;
-        if (!program(flat, "attribute vec4 pos;\nvoid main() { gl_Position = pos; }\n", "void main() { gl_FragColor = vec4(0.5, 0.25, 1.0, 1.0); }\n")) return;
-        Scene pre(32, 16);
-        pre.prog = &flat;
-        pre.color(0, zfmt == PipeFmt::kZ16Unorm ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm);
-        Zs z;
-        z.card.fmt = z.ref.fmt = zfmt, z.card.width = z.ref.width = 32, z.card.height = z.ref.height = 16;
-        z.card.driver_zs = true, z.card.mem = dt.card.mem, z.ref.pitch = dt.ref.pitch, z.ref.mem = dt.ref.mem;
-        pre.zs = &z;
-        pre.vbuf(0, buf(std::vector<float>{-1, -1, 0.5f, 1, 1, -1, 0.5f, 1, -1, 1, 0.5f, 1}), 16);
-        pre.attrib("pos", 0, PipeFmt::kR32G32B32A32Float);
-        pre.st.ds.depth_test = true, pre.st.ds.depth_func = abi::PipeCompare::kAlways;
-        pre.draw(PipePrim::kTriangles, 3);
-        compare(pre, "depth read: depth pass", 0);
-    }
+    zs_pass(dt, swz);
     for (int lin = 0; lin < 2; ++lin) {
         Scene sc;
         sc.prog = &pr;
@@ -1157,7 +1191,7 @@ void case_zread(PipeFmt zfmt) {
         compare(sc, lin ? "depth read linear" : "depth read", 0);
         g_float_ulps = 0, g_float_abs = 0;
     }
-    // a rectangle, its coordinate computed
+    // a rectangle, its coordinate computed; NV3x reads rectangles of linear buffers only, a swizzled one goes back first
     Prog rp;
     if (!program(rp, "attribute vec4 pos; attribute vec4 tc; varying vec4 v;\nvoid main() { v = tc; gl_Position = pos; }\n",
                  "#extension GL_ARB_texture_rectangle : enable\nuniform sampler2DRect s; uniform vec2 k; varying vec4 v;\n"
@@ -1180,9 +1214,172 @@ void case_zread(PipeFmt zfmt) {
     sc.sampler("s", rt, smp);
     set_f(rp, "k", {c40 ? 1.0f : 256.0f, c40 ? 1.0f : 65536.0f});
     g_float_ulps = g_cfg->be && zfmt == PipeFmt::kZ16Unorm ? 4097 : 1; // as above
+    const uint64_t moves = g_dev->p3d.zs_relayouts;
     sc.draw(PipePrim::kTriangles, 6);
     compare(sc, "depth read rectangle", 0);
     g_float_ulps = 0;
+    check(g_dev->p3d.zs_relayouts == moves + (swz && !c40 ? 1 : 0), "rectangle read: %llu layout copies", (unsigned long long)(g_dev->p3d.zs_relayouts - moves));
+}
+
+// A depth buffer with a swizzled colour texture, then a linear colour target, then the texture again: a clear of all
+// of it sets the layout, each later change of layout is one copy that the next draws keep (RT_FORMAT has one type
+// for colour and zeta)
+void case_zs_layout(PipeFmt zfmt) {
+    const bool z16 = zfmt == PipeFmt::kZ16Unorm;
+    const PipeFmt cf = z16 ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm;
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    const Tex t = texture(cf, abi::PipeTexTarget::k2D, 32, 32, 1, 1, [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
+        std::memset(o, 0x30, P::fmt_info(cf).bytes);
+    }, abi::kTexUseSampled);
+    Zs z = depth_target(zfmt, 32, 32);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 3 * 36; ++i) { // on the software pipe's grid (see case_query)
+        const float x = std::round((frand(-1, 1) + 1) * 4096) / 4096 - 1, y = std::round((frand(-1, 1) + 1) * 4096) / 4096 - 1;
+        pos.insert(pos.end(), {x, y, frand(-1, 1), 1.0f});
+        col.push_back(rnd() | 0xff000000u);
+    }
+    auto setup = [&](Scene& sc) {
+        sc.prog = &pr, sc.zs = &z;
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
+    };
+    const uint64_t start = g_dev->p3d.zs_relayouts;
+    auto copies = [&] { return (unsigned long long)(g_dev->p3d.zs_relayouts - start); };
+    Scene sw(32, 32), lin(32, 32);
+    sw.color_tex(0, t, 0, 0), setup(sw);
+    lin.color(0, cf), setup(lin);
+    sw.clear(abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil, {0.25f, 0.5f, 0.75f, 1.0f}, 0.8f, 0x5a);
+    sw.draw(PipePrim::kTriangles, 18), sw.draw(PipePrim::kTriangles, 18, 18);
+    compare_tex(sw, 0, t, 0, 0, "swizzled depth", 0);
+    check(copies() == 0, "a whole clear sets the layout: %llu copies", copies());
+    lin.clear(abi::kPipeClearColor, {0.5f, 0.25f, 0.0f, 1.0f});
+    lin.draw(PipePrim::kTriangles, 18, 36), lin.draw(PipePrim::kTriangles, 18, 54);
+    compare(lin, "depth buffer made linear", 0);
+    check(copies() == 1, "to linear: %llu copies", copies());
+    sw.draw(PipePrim::kTriangles, 18, 72), sw.draw(PipePrim::kTriangles, 18, 90);
+    compare_tex(sw, 0, t, 0, 0, "depth buffer swizzled again", 0);
+    check(copies() == 2, "swizzled again: %llu copies", copies());
+    // depth alone keeps the layout it has
+    Scene dz(32, 32);
+    setup(dz);
+    dz.draw(PipePrim::kTriangles, 18, 18);
+    sw.draw(PipePrim::kTriangles, 18, 36);
+    compare_tex(sw, 0, t, 0, 0, "after a depth-only draw", 0);
+    check(copies() == 2, "depth-only draw: %llu copies", copies());
+    // a depth-only clear of part of it keeps the rest: a copy
+    lin.st.scissor.x = 4, lin.st.scissor.y = 6, lin.st.scissor.w = 20, lin.st.scissor.h = 17;
+    lin.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0.0f, 0.5f, 0.25f, 1.0f}, 0.3f, 0, true);
+    check(copies() == 3, "partial clear: %llu copies", copies());
+    lin.draw(PipePrim::kTriangles, 36, 0);
+    compare(lin, "after a partial clear", 0);
+    // a size other than the swizzled colour's: declined, the layout unchanged
+    Zs big = depth_target(zfmt, 64, 32);
+    sw.zs = &big;
+    P::State a, b;
+    sw.states(a, b);
+    P::Draw dr;
+    dr.prim = PipePrim::kTriangles, dr.count = 3;
+    check(!dev()->pipe_draw_supported(dev(), a, dr), "swizzled colour with a larger depth buffer declined");
+}
+
+// Every value through both copies and back, in both ROP rounding modes: Z16 all 2^16 words, Z24S8 a dense sweep
+void case_zs_exact(PipeFmt zfmt) {
+    const bool z16 = zfmt == PipeFmt::kZ16Unorm;
+    const PipeFmt cf = z16 ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm;
+    const uint32_t w = z16 ? 256 : 128, h = z16 ? 256 : 128, bpe = z16 ? 2 : 4;
+    Prog flat;
+    if (!program(flat, "attribute vec4 pos;\nvoid main() { gl_Position = pos; }\n", "void main() { gl_FragColor = vec4(1.0); }\n")) return;
+    std::vector<uint8_t> rows(size_t{w} * h * bpe), back(rows.size());
+    for (uint32_t i = 0; i < w * h; ++i) {
+        if (z16) {
+            const uint16_t v = uint16_t(i);
+            std::memcpy(&rows[2 * i], &v, 2);
+        } else {
+            const uint32_t v = (i << 10 | ((i * 0x9e3779b1u) >> 22)) & 0xffffffu; // all upper 14 bits, low bits spread
+            const uint32_t word = v | ((i * 151u + (i >> 8)) & 255u) << 24;   // stencil above
+            std::memcpy(&rows[4 * i], &word, 4);
+        }
+    }
+    for (int down = 0; down < 2; ++down) {
+        g_m->cfg.round_down = down;
+        const Tex ct = texture(cf, abi::PipeTexTarget::k2D, w, h, 1, 1, [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
+            std::memset(o, 0, bpe);
+        }, abi::kTexUseSampled);
+        Zs z = depth_target(zfmt, w, h);
+        P::Texture zt;
+        zt.fmt = zfmt, zt.width = w, zt.height = h, zt.driver_zs = true, zt.mem = z.card.mem;
+        check(dev()->pipe_tex_write(dev(), zt, 0, 0, 0, 0, w, h, rows.data()), "pipe_tex_write depth");
+        const uint64_t moves = g_dev->p3d.zs_relayouts;
+        for (int pass = 0; pass < 2; ++pass) {
+            // a draw that passes nothing: only the layout changes
+            Scene sc(w, h);
+            sc.prog = &flat, sc.zs = &z;
+            if (!pass) sc.color_tex(0, ct, 0, 0);
+            else sc.color(0, cf);
+            sc.vbuf(0, buf(std::vector<float>{-1, -1, 0.5f, 1, 1, -1, 0.5f, 1, -1, 1, 0.5f, 1}), 16);
+            sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float);
+            sc.st.ds.depth_test = true, sc.st.ds.depth_func = abi::PipeCompare::kNever;
+            sc.draw(PipePrim::kTriangles, 3);
+            finish();
+            check(dev()->pipe_tex_read(dev(), zt, 0, 0, 0, 0, w, h, back.data()), "pipe_tex_read depth");
+            uint32_t bad = 0, first = 0;
+            for (uint32_t i = 0; i < w * h; ++i)
+                if (std::memcmp(&rows[i * bpe], &back[i * bpe], bpe) && !bad++) first = i;
+            check(!bad, "%s, rounding %s: %u of %u values differ, first %u", pass ? "to linear" : "to swizzled", down ? "down" : "nearest", bad, w * h, first);
+            check(g_dev->p3d.zs_relayouts == moves + pass + 1, "one copy per change");
+        }
+    }
+    g_m->cfg.round_down = false;
+}
+
+// The copy program alone on the fragment program model, its real words: every R5G6B5 word, A8R8G8B8 words of all
+// byte values in every channel, texels and registers at FP16 rounded to nearest and toward zero, unorm stores
+// rounding and truncating
+bool copy_sweep() {
+    uint32_t bad = 0;
+    for (int nv40 = 0; nv40 < 2; ++nv40)
+        for (int b16 = 0; b16 < 2; ++b16)
+            for (int down = 0; down < 2; ++down) {
+                uint32_t words[n::kCopyFpWords];
+                const uint32_t nw = n::copy_fp(nv40, b16, !nv40 && down, 16, 8, words);
+                const std::vector<uint32_t> mem(words, words + nw);
+                fpsim::Machine m;
+                m.cfg.nv40 = nv40, m.cfg.round_down = down;
+                const uint32_t total = b16 ? 1u << 16 : 1u << 20;
+                uint32_t vals[4];
+                const fpsim::TexFn tex = [&](uint32_t, uint8_t, const float (*)[4], const float (*)[4], const float (*)[4], float (*res)[4]) {
+                    for (int l = 0; l < 4; ++l) {
+                        const uint32_t v = vals[l];
+                        const float c[4] = {b16 ? float(v & 31) / 31 : float(v & 255) / 255, b16 ? float(v >> 5 & 63) / 63 : float(v >> 8 & 255) / 255,
+                                            b16 ? float(v >> 11 & 31) / 31 : float(v >> 16 & 255) / 255, b16 ? 1.0f : float(v >> 24) / 255};
+                        for (int k = 0; k < 4; ++k) res[l][k] = fpsim::half_conv(c[k], down);
+                    }
+                };
+                auto unorm = [&](float v, uint32_t bits) {
+                    const float x = std::fmin(std::fmax(v, 0.0f), 1.0f) * float((1u << bits) - 1);
+                    return uint32_t(down ? std::floor(x) : std::lround(x));
+                };
+                fpsim::Quad q{};
+                for (uint32_t i = 0; i < total; i += 4) {
+                    for (uint32_t l = 0; l < 4; ++l) {
+                        const uint32_t j = i + l;
+                        vals[l] = b16 ? j : j * 0x0001010fu ^ (j >> 4) * 0x01000000u ^ (j & 15) << 20; // every byte in every channel
+                    }
+                    if (!m.run(mem, n::copy_fp_control(nv40), q, tex)) return check(false, "copy program: %s", m.err.c_str());
+                    for (uint32_t l = 0; l < 4; ++l) {
+                        const float* c = m.color[0][l];
+                        const uint32_t got = b16 ? unorm(c[0], 5) << 11 | unorm(c[1], 6) << 5 | unorm(c[2], 5)
+                                                 : unorm(c[3], 8) << 24 | unorm(c[0], 8) << 16 | unorm(c[1], 8) << 8 | unorm(c[2], 8);
+                        if (got != vals[l] && bad++ < 4)
+                            check(false, "copy program %s %s rounding %s: %08x became %08x", nv40 ? "NV40" : "NV30", b16 ? "R5G6B5" : "A8R8G8B8",
+                                  down ? "down" : "nearest", vals[l], got);
+                    }
+                }
+            }
+    return check(!bad, "copy program: %u values changed", bad);
 }
 
 // Occlusion queries: intervals of draws that count (depth and stencil tests, discards), draws that do not and
@@ -1428,7 +1625,7 @@ void case_indices() {
     compare(sc, "indices from a cleared target", 7);
 }
 
-void run_device(const DevCfg& c, uint32_t seed) {
+void run_device(const DevCfg& c, uint32_t seed, bool first) {
     g_where = std::string(c.name) + " seed " + std::to_string(seed);
     g_rng = seed;
     const std::string base = g_where;
@@ -1461,14 +1658,24 @@ void run_device(const DevCfg& c, uint32_t seed) {
     run("float exact FP16", [] { case_float_exact(PipeFmt::kR16G16B16A16Float); });
     run("float exact FP32", [] { case_float_exact(PipeFmt::kR32G32B32A32Float); });
     run("float exact R32", [] { case_float_exact(PipeFmt::kR32Float); });
-    run("shadow", [] { case_shadow(PipeFmt::kZ24UnormS8Uint); });
-    run("shadow Z16", [] { case_shadow(PipeFmt::kZ16Unorm); });
+    run("shadow", [] { case_shadow(PipeFmt::kZ24UnormS8Uint, false); });
+    run("shadow Z16", [] { case_shadow(PipeFmt::kZ16Unorm, false); });
+    run("shadow swizzled", [] { case_shadow(PipeFmt::kZ24UnormS8Uint, true); });
+    run("shadow swizzled Z16", [] { case_shadow(PipeFmt::kZ16Unorm, true); });
     run("query", case_query);
     run("rt texture", case_rt_texture);
     run("srgb", [] { case_srgb(PipeFmt::kB8G8R8A8Srgb); });
     run("srgb rgba", [] { case_srgb(PipeFmt::kR8G8B8A8Srgb); });
-    run("depth read", [] { case_zread(PipeFmt::kZ24UnormS8Uint); });
-    run("depth read Z16", [] { case_zread(PipeFmt::kZ16Unorm); });
+    run("depth read", [] { case_zread(PipeFmt::kZ24UnormS8Uint, false); });
+    run("depth read Z16", [] { case_zread(PipeFmt::kZ16Unorm, false); });
+    run("depth read swizzled", [] { case_zread(PipeFmt::kZ24UnormS8Uint, true); });
+    run("depth read swizzled Z16", [] { case_zread(PipeFmt::kZ16Unorm, true); });
+    run("depth layout", [] { case_zs_layout(PipeFmt::kZ24UnormS8Uint); });
+    run("depth layout Z16", [] { case_zs_layout(PipeFmt::kZ16Unorm); });
+    if (first) {
+        run("depth layout exact", [] { case_zs_exact(PipeFmt::kZ24UnormS8Uint); });
+        run("depth layout exact Z16", [] { case_zs_exact(PipeFmt::kZ16Unorm); });
+    }
 }
 
 } // namespace
@@ -1476,9 +1683,11 @@ void run_device(const DevCfg& c, uint32_t seed) {
 int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? uint32_t(std::atoi(argv[1])) : 3, seed = argc > 2 ? uint32_t(std::atoi(argv[2])) : 1;
     const char* only = argc > 3 ? argv[3] : nullptr;
+    g_where = "copy program";
+    if (!std::getenv("NV3D_CASE")) copy_sweep();
     for (const DevCfg& c : kDevs) {
         if (only && std::strcmp(only, c.name)) continue;
-        for (uint32_t r = 0; r < rounds; ++r) run_device(c, seed + r * 7919);
+        for (uint32_t r = 0; r < rounds; ++r) run_device(c, seed + r * 7919, r == 0);
     }
     delete g_dev;
     delete g_m;

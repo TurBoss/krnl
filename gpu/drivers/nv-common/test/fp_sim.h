@@ -28,6 +28,7 @@ namespace isa = fb::nv::fp::isa;
 struct Config {
     bool nv40 = true;
     bool big_endian = false; // a big-endian GPU: the 32-bit words of the image hold halfword swapped program words
+    bool round_down = false; // FP16 results rounded toward zero, else to nearest
 };
 
 using Vec4 = float[4];
@@ -49,6 +50,17 @@ inline float half_round(float f) {
     const float q = std::nearbyint(m * 2048.0f) / 2048.0f;
     return std::copysign(std::ldexp(q, e), f);
 }
+// FP16 toward zero: the largest finite half at most
+inline float half_trunc(float f) {
+    if (std::isnan(f) || std::isinf(f)) return f;
+    const float a = std::fabs(f);
+    if (a >= 65504.0f) return std::copysign(65504.0f, f);
+    if (a < 6.103515625e-05f) return std::copysign(std::trunc(a * 16777216.0f) / 16777216.0f, f);
+    int e;
+    const float m = std::frexp(a, &e);
+    return std::copysign(std::ldexp(std::trunc(m * 2048.0f) / 2048.0f, e), f);
+}
+inline float half_conv(float f, bool down) { return down ? half_trunc(f) : half_round(f); }
 
 struct Quad {
     float in[15][4][4]; // input register, lane, component
@@ -362,7 +374,7 @@ private:
             if (!(active >> l & 1)) continue;
             for (int k = 0; k < 4; ++k) {
                 if (!(mask >> k & 1) || !test(cond, cc_[l][swz >> (2 * k) & 3])) continue;
-                const float v = half ? half_round(res[l][k]) : res[l][k];
+                const float v = half ? half_conv(res[l][k], cfg.round_down) : res[l][k];
                 if (!no_dest) (half ? h_[dst][l][k] : r_[dst][l][k]) = v;
                 if (cc_set) cc_[l][k] = v;
             }

@@ -149,7 +149,7 @@ inline bool tex_layout(const P::Texture& t, bool curie, TexLayout& l) {
     const uint32_t d = tex_depth(t);
     if (t.width > kMaxTexSize || t.height > kMaxTexSize || d > kMaxTex3dSize) return false;
     l = TexLayout{};
-    // NV4x 2D textures made as colour targets: linear, the layout of depth buffers (RT_FORMAT has one type for both);
+    // NV4x 2D textures made as colour targets: linear, as depth buffers start (RT_FORMAT has one type for both);
     // float ones too: their swizzled layout is not known as target (ps3 Mesa nv30_miptree.c keeps them linear)
     const bool target_hint = curie && tg == abi::PipeTexTarget::k2D && ((t.use & abi::kTexUseTarget) || f.bpp > 4);
     l.swizzled = tg != abi::PipeTexTarget::kRect && pot(t.width) && pot(t.height) && pot(d) && !target_hint;
@@ -175,6 +175,22 @@ inline uint64_t texel_off(const TexLayout& l, const TexFmt& f, uint32_t x, uint3
 
 // Depth buffers: rows of 64-byte multiples
 inline uint32_t zs_pitch(PipeFmt f, uint32_t w) { return (w * (f == PipeFmt::kZ16Unorm ? 2u : 4u) + 63) & ~63u; }
+
+// The layout of a depth buffer: a record after its linear rows (zs_size reserves it), magic, version, offset, size and
+// format bound by a check word. gpu-srv clears new depth BOs (drm_ctl.cc vram_zero), so a buffer without one is linear
+constexpr uint32_t kZsMagic = 0x4c5a564e, kZsVersion = 1, kZsWords = 8, kZsRecordBytes = 64;
+inline uint64_t zs_record_at(PipeFmt f, uint32_t w, uint32_t h) { return uint64_t{zs_pitch(f, w)} * h; }
+inline bool zs_record_fits(const P::Mem& m, PipeFmt f, uint32_t w, uint32_t h) {
+    const uint64_t at = zs_record_at(f, w, h);
+    return m.size >= at + kZsRecordBytes && m.vram + at + kZsRecordBytes <= 0x100000000ull;
+}
+inline void zs_record(const P::Mem& m, PipeFmt f, uint32_t w, uint32_t h, bool swizzled, uint32_t r[kZsWords]) {
+    r[0] = kZsMagic, r[1] = kZsVersion, r[2] = static_cast<uint32_t>(m.vram), r[3] = static_cast<uint32_t>(m.vram >> 32);
+    r[4] = w | h << 16, r[5] = static_cast<uint32_t>(f), r[6] = swizzled ? 1u : 0u;
+    uint32_t c = 0x811c9dc5u; // FNV-1a over the words before it
+    for (uint32_t k = 0; k < kZsWords - 1; ++k) c = (c ^ r[k]) * 0x01000193u;
+    r[7] = c ? c : 1u;
+}
 
 // ---- shaders ----
 
@@ -234,6 +250,8 @@ struct PipeCtx {
     gpu::Vec<uint8_t> slot_used;         // per report slot of the query area
     QueryObj* query_open = nullptr;
     bool counting = false;               // QUERY_ENABLE as last sent
+    uint32_t zs_swizzled_made = 0;       // depth buffers given the swizzled layout; none: no record to read
+    uint64_t zs_relayouts = 0;           // depth buffers copied into another layout
 };
 
 // ---- the draw plan: everything checked and translated before anything is sent ----
@@ -260,9 +278,29 @@ struct DrawPlan {
     uint32_t idx_fmt = 0, idx_off = 0;
     uint32_t idx_bytes = 0;
     bool idx_cpu = false; // the driver reads the indices: 8-bit ones inline, restart on NV3x by splitting
+    bool zs_convert = false;    // the depth buffer goes into the layout of t.swizzled first
+    uint32_t zs_swz = 0;        // units sampling a swizzled depth buffer
+    uint32_t zs_linearize = 0;  // units whose swizzled depth buffer goes linear first (NV3x rectangle reads)
 };
 
 template <typename D> D* dev3d(FbDev* b) { return reinterpret_cast<D*>(b); }
+
+// A depth buffer's layout from its record: magic, version and check word read, the check binds the other fields
+template <typename D> bool zs_swizzled(const D* d, const P::Mem& m, PipeFmt f, uint32_t w, uint32_t h) {
+    if (!d->p3d.zs_swizzled_made || !zs_record_fits(m, f, w, h)) return false;
+    uint32_t r[kZsWords];
+    zs_record(m, f, w, h, true, r);
+    const volatile uint32_t* p = reinterpret_cast<const volatile uint32_t*>(vram_cpu(const_cast<D*>(d), static_cast<uint32_t>(m.vram + zs_record_at(f, w, h))));
+    return p[0] == r[0] && p[1] == r[1] && p[kZsWords - 1] == r[kZsWords - 1];
+}
+template <typename D> void zs_mark(D* d, const P::Mem& m, PipeFmt f, uint32_t w, uint32_t h, bool swizzled) {
+    if (!zs_record_fits(m, f, w, h)) return;
+    uint32_t r[kZsWords];
+    zs_record(m, f, w, h, swizzled, r);
+    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(vram_cpu(d, static_cast<uint32_t>(m.vram + zs_record_at(f, w, h))));
+    for (uint32_t k = 0; k < kZsWords; ++k) p[k] = r[k];
+    if (swizzled) ++d->p3d.zs_swizzled_made;
+}
 
 // COLOR_MASK: A << 24 | R << 16 | G << 8 | B; MRT_COLOR_MASK nibble i: A, R, G, B from bit 0
 inline uint32_t mask_bits(uint8_t m) { return (m & 1 ? 0x00010000u : 0) | (m & 2 ? 0x00000100u : 0) | (m & 4 ? 1u : 0) | (m & 8 ? 0x01000000u : 0); }
@@ -327,13 +365,14 @@ template <typename D> bool colour_target(const D* d, const P::Surface& s, Surf& 
     return true;
 }
 
-// NV3x: a depth texture is linear, so a rectangle code, sampled with normalized coordinates the program scales
-inline bool nv30_scaled(bool curie, const P::TexBinding& b) {
-    return !curie && b.tex.driver_zs && b.samp.compare != abi::kPipeNone && b.tex.target != abi::PipeTexTarget::kRect && !b.samp.unnormalized;
+// NV3x: a linear depth texture takes a rectangle code, sampled with normalized coordinates the program scales
+inline bool nv30_scaled(bool curie, const P::TexBinding& b, bool zswz) {
+    return !curie && b.tex.driver_zs && !zswz && b.samp.compare != abi::kPipeNone && b.tex.target != abi::PipeTexTarget::kRect &&
+           !b.samp.unnormalized;
 }
 
-// A texture unit from its binding (nv30_texture.c, nv40_texture.c)
-template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, TexUnit& u, const char*& why) {
+// A texture unit from its binding (nv30_texture.c, nv40_texture.c); zswz: a depth buffer in the swizzled layout
+template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool zswz, TexUnit& u, const char*& why) {
     const P::Texture& t = b.tex;
     const P::Sampler& s = b.samp;
     TexLayout l;
@@ -346,7 +385,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, TexU
     const bool zread = t.driver_zs && !shadow;
     PipeFmt code_fmt = t.fmt; // the format of the NV3x code
     if (t.driver_zs) {
-        // the depth buffer's linear rows; native depth formats sample only with a comparison (RSX: 0 without one,
+        // the depth buffer's rows or swizzled texels; native depth formats sample only with a comparison (RSX: 0 without one,
         // hw-test-plan.md "Depth values without comparison"), else the bytes (fp::ZRead): Z24S8 as A8R8G8B8, Z16 as A8L8
         if (!rt_zeta(t.fmt) || t.target == abi::PipeTexTarget::k3D || t.target == abi::PipeTexTarget::kCube)
             return refuse(why, "draw: depth texture format");
@@ -365,7 +404,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, TexU
             f.code = kTexA8R8G8B8, code_fmt = PipeFmt::kB8G8R8A8Unorm;
             f.comp[0] = 2, f.comp[1] = 1, f.comp[2] = 0, f.comp[3] = 3; // r, g depth 15:8, 7:0, b stencil, a depth 23:16
         }
-        l.pitch = zs_pitch(t.fmt, t.width), l.bytes = uint64_t{l.pitch} * t.height;
+        l.swizzled = zswz, l.pitch = zswz ? 0u : zs_pitch(t.fmt, t.width), l.bytes = uint64_t{zs_pitch(t.fmt, t.width)} * t.height;
     } else if (shadow) {
         return refuse(why, "draw: shadow sampler of a colour texture");
     } else if (!tex_layout(t, curie(d), l) || !tex_format(t.fmt, curie(d), f)) {
@@ -403,7 +442,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, TexU
                    (rect ? kTexRect : 0u) | kTexNv40Bit15;
     } else {
         // NV3x: the rectangle codes take unnormalized coordinates; log2 sizes and the mipmap bit in place of a count
-        const bool scaled = nv30_scaled(false, b) || zread; // depth reads: texel coordinates from the program
+        const bool scaled = nv30_scaled(false, b, zswz) || (zread && !zswz); // linear depth reads: texel coordinates
         if (scaled && (wrap[0] != 3 || (t.target != abi::PipeTexTarget::k1D && wrap[1] != 3)))
             return refuse(why, "draw: wrap of a linear texture (NV30)"); // repeats of rectangle codes: UNVERIFIED
         if (scaled) rect = true;
@@ -450,6 +489,18 @@ template <typename D> FpVariant* fp_variant(const D* d, ShaderObj* o, const S::M
     if (!v->ok && !v->why) v->why = "fragment program";
     if (!o->variants.push(v)) return usr::destroy(v), refuse(why, "draw: out of memory"), nullptr;
     return v->ok ? v : (why = v->why, nullptr);
+}
+
+// The layout of the depth buffer z for targets of layout swizzled (colours bound), w x h: RT_FORMAT has one type and
+// size for colour and zeta, so z follows the colours, converted first; alone it keeps its layout
+template <typename D> bool zs_layout(const D* d, const P::Surface& z, bool colours, bool& swizzled, uint32_t w, uint32_t h,
+                                     bool& convert, const char*& why) {
+    const bool now = zs_swizzled(d, z.mem, z.fmt, z.width, z.height);
+    if (!colours) swizzled = now;
+    convert = swizzled != now;
+    if (colours && swizzled && (z.width != w || z.height != h)) return refuse(why, "swizzled colour target with a depth buffer of another size");
+    if (convert && !zs_record_fits(z.mem, z.fmt, z.width, z.height)) return refuse(why, "depth buffer without a layout record");
+    return true;
 }
 
 template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Draw& dr, DrawPlan& p, const char*& why) {
@@ -503,10 +554,10 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         const P::Surface& z = st.zs;
         const uint32_t code = rt_zeta(z.fmt);
         if (!code || !z.driver_zs || z.samples > 1 || (z.mem.vram & 63) || z.mem.vram > 0xffffffffu) return refuse(why, "draw: depth target");
-        if (t.swizzled) return refuse(why, "draw: swizzled colour target with a depth buffer");
         if (trait_gpu_big_endian(d) && code == kRtZ16 && st.ncolor && t.color[0].fmt != kRtR5G6B5)
             return refuse(why, "draw: Z16 with a colour target of another size"); // RSX: equal bytes per pixel
-        t.has_zeta = true, t.zeta = {static_cast<uint32_t>(z.mem.vram), zs_pitch(z.fmt, z.width), code};
+        if (!zs_layout(d, z, st.ncolor != 0, t.swizzled, p.rt_w, p.rt_h, p.zs_convert, why)) return false;
+        t.has_zeta = true, t.zeta = {static_cast<uint32_t>(z.mem.vram), t.swizzled ? 0u : zs_pitch(z.fmt, z.width), code};
         p.rt_w = z.width < p.rt_w ? z.width : p.rt_w, p.rt_h = z.height < p.rt_h ? z.height : p.rt_h;
         p.stencil = st.ds.stencil && code == kRtZ24S8;
     }
@@ -527,9 +578,18 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     for (size_t i = 0; i < st.fs_ir->inputs.size(); ++i) pcoord = pcoord || st.fs_ir->inputs[i].sem == S::Sem::kPointCoord;
     key.pcoord_flip = pcoord && (rs.flags & abi::kPipeRsPointSpriteLowerLeft);
     key.fp32_out = st.ncolor && rt_fp32(t.color[0].fmt); // FP16 exports truncate (g70-validation.md, mesa 6a4762ba93c)
+    // depth buffers sampled in the layout they have; NV3x reads rectangles of linear ones only
     for (size_t i = 0; i < st.fs_ir->samplers.size(); ++i) {
         const uint32_t u = st.fs_ir->samplers[i].unit;
-        if (u < 16 && nv30_scaled(c40, st.tex[1][u])) key.unnorm = static_cast<uint16_t>(key.unnorm | 1u << u);
+        if (u >= 16) continue;
+        const P::TexBinding& tb = st.tex[1][u];
+        if (!tb.bound() || !tb.tex.driver_zs || !zs_swizzled(d, tb.tex.mem, tb.tex.fmt, tb.tex.width, tb.tex.height)) continue;
+        if (!c40 && (tb.tex.target == abi::PipeTexTarget::kRect || tb.samp.unnormalized)) p.zs_linearize |= 1u << u;
+        else p.zs_swz |= 1u << u;
+    }
+    for (size_t i = 0; i < st.fs_ir->samplers.size(); ++i) {
+        const uint32_t u = st.fs_ir->samplers[i].unit;
+        if (u < 16 && nv30_scaled(c40, st.tex[1][u], p.zs_swz >> u & 1)) key.unnorm = static_cast<uint16_t>(key.unnorm | 1u << u);
         const P::TexBinding& tb = st.tex[1][u];
         if (u >= 16 || !tb.tex.driver_zs || tb.samp.compare != abi::kPipeNone) continue;
         fp::ZRead& z = key.zread[u];
@@ -538,7 +598,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         if (z.kind != fp::ZKind::kZ16X16 && tb.samp.min != tb.samp.mag)
             return refuse(why, "draw: depth texture read with different min and mag filters");
         z.linear = z.kind != fp::ZKind::kZ16X16 && tb.samp.mag == abi::PipeFilter::kLinear;
-        z.texels = !c40 || tb.tex.target == abi::PipeTexTarget::kRect;
+        z.texels = (!c40 && !(p.zs_swz >> u & 1)) || tb.tex.target == abi::PipeTexTarget::kRect;
         for (int k = 0; k < 4; ++k) z.swz[k] = tb.tex.swizzle[k];
     }
     const bool all = st.fs_ir->color0_all && st.ncolor > 1;
@@ -597,7 +657,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         if (!tb.bound()) return refuse(why, "draw: unbound texture");
         UnitPlan& up = p.units[p.nunits++];
         up.unit = u;
-        if (!plan_texture(d, tb, up.t, why)) return false;
+        if (!plan_texture(d, tb, p.zs_swz >> u & 1, up.t, why)) return false;
         p.units_mask |= 1u << u;
     }
     // vertex attributes the program reads: from arrays, else the constant of the state
@@ -888,11 +948,167 @@ template <typename D> void count_samples(D* d, bool on) {
     d->p3d.counting = on;
 }
 
+// ---- copies of an image into another layout: depth buffers as colour texels ----
+
+// An image of the copy: its offset, the pitch of linear rows, or swizzled
+struct CopyImg {
+    uint32_t off = 0, pitch = 0;
+    bool swizzled = false;
+};
+constexpr uint32_t kCopyFpWords = 32;
+// The copy's fragment program: the texel at the fragment's position (WPOS, half-integer centres), its channels as
+// integers (FLR of t * max + 0.5) and back at a quarter LSB above: truncating and rounding ROPs both store the
+// same bits, also from an FP16 texel and an FP16 export. b16: R5G6B5 fields, else A8R8G8B8 bytes. normalize: NV3x
+// swizzled sources take normalized coordinates. Texel components in hardware order (identity remap), x the lowest
+// bits, so the program reads them as zyxw.
+inline uint32_t copy_fp(bool nv40, bool b16, bool normalize, uint32_t w, uint32_t h, uint32_t words[kCopyFpWords]) {
+    namespace I = fp::isa;
+    uint32_t n = 0;
+    auto put = [&](const I::Insn& in, const float* c) {
+        I::encode(in, nv40, &words[n]);
+        n += 4;
+        if (c)
+            for (uint32_t k = 0; k < 4; ++k) words[n++] = fbits(c[k]);
+    };
+    I::Insn in;
+    if (normalize) {
+        in.op = I::kMul, in.dst = 1, in.mask = 0x3, in.input = I::kWpos, in.s[1].type = I::kConst;
+        const float c[4] = {1.0f / float(w), 1.0f / float(h), 0, 0};
+        put(in, c);
+    }
+    in = I::Insn{};
+    in.op = I::kTex, in.dst = 1, in.mask = 0xf, in.unit = 0, in.input = I::kWpos;
+    if (normalize) in.s[0].type = I::kTemp, in.s[0].reg = 1;
+    put(in, nullptr);
+    in = I::Insn{};
+    in.op = I::kMad, in.dst = 1, in.mask = 0xf;
+    in.s[0].type = I::kTemp, in.s[0].reg = 1, in.s[0].swz = 0xc6;   // zyxw
+    in.s[1].type = I::kConst, in.s[1].swz = 0xa4;                     // xyzz
+    in.s[2].type = I::kConst, in.s[2].swz = 0xff;                     // wwww
+    const float scale[4] = {b16 ? 31.0f : 255.0f, b16 ? 63.0f : 255.0f, b16 ? 31.0f : 255.0f, 0.5f};
+    put(in, scale);
+    in = I::Insn{};
+    in.op = I::kFlr, in.dst = 1, in.mask = 0xf, in.s[0].type = I::kTemp, in.s[0].reg = 1;
+    put(in, nullptr);
+    in = I::Insn{};
+    in.op = I::kMad, in.dst = 0, in.half = true, in.mask = 0xf, in.end = true; // H0: colour 0
+    in.s[0].type = I::kTemp, in.s[0].reg = 1;
+    in.s[1].type = I::kConst, in.s[1].swz = b16 ? 0x04 : 0x00;        // xyxx : xxxx
+    in.s[2].type = I::kConst, in.s[2].swz = b16 ? 0xae : 0x55;        // zwzz : yyyy
+    const float back16[4] = {1.0f / 31, 1.0f / 63, 0.25f / 31, 0.25f / 63}, back8[4] = {1.0f / 255, 0.25f / 255, 0, 0};
+    put(in, b16 ? back16 : back8);
+    return n;
+}
+inline uint32_t copy_fp_control(bool nv40) { return nv40 ? 2u << 24 : 0u; } // R0-R1
+
+// Copies a w x h image of 32-bit (A8R8G8B8) or 16-bit (R5G6B5) texels from src into dst, any layouts: a rectangle
+// over dst with nothing else enabled, the source in unit 0 (Mesa nv30_transfer.c nv30_transfer_rect_blit)
+template <typename D> bool copy_draw(D* d, bool b16, uint32_t w, uint32_t h, const CopyImg& src, const CopyImg& dst) {
+    PipeCtx& c = d->p3d;
+    const bool c40 = curie(d);
+    const PipeFmt fmt = b16 ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm;
+    uint32_t fw[kCopyFpWords];
+    const uint32_t n = copy_fp(c40, b16, !c40 && src.swizzled, w, h, fw);
+    uint32_t off;
+    if (!fp_place(d, 4 * n + 64, off)) return false;
+    write_fp(d, off, fw, n);
+    c.fp_last_var = nullptr;
+    count_samples(d, false);
+    const uint32_t voff = off + 4 * n;
+    volatile uint32_t* v = reinterpret_cast<volatile uint32_t*>(vram_cpu(d, voff));
+    const float pos[16] = {-1, -1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1, -1, 1, 0, 1};
+    for (uint32_t i = 0; i < 16; ++i) v[i] = trait_vertex_fetch_be(d) ? abi::cpu_to_be32(fbits(pos[i])) : abi::cpu_to_le32(fbits(pos[i]));
+    vp::isa::Insn mv; // MOV o[HPOS], v[0]
+    mv.vop = vp::isa::kVMov, mv.vmask = 0xf, mv.exp = vp::kPositionExport, mv.exp_vec = true, mv.end = true;
+    uint32_t vw[4];
+    if (c40) vp::isa::encode(mv, 0, vw);
+    else vp::isa::encode_nv30(mv, vw);
+    load_vp(d, vw, 1, 0);
+    c.vp_id = 0;
+    start_vp(d, 0, 1, 0);
+    Targets t;
+    t.color[0] = {dst.off, dst.swizzled ? 0u : dst.pitch, b16 ? kRtR5G6B5 : kRtA8R8G8B8};
+    t.colors = 1, t.swizzled = dst.swizzled, t.width = w, t.height = h;
+    set_targets(d, t);
+    const float sc[3] = {w * 0.5f, h * 0.5f, 0.5f};
+    set_viewport(d, sc, sc, 0.0f, 1.0f, 0, 0, w, h);
+    set_scissor(d, 0, 0, w, h);
+    c.state.clear();
+    add(d, kColorMask, mask_bits(0xf));
+    if (c40) add(d, kMrtColorMask, 0), add(d, kMrtBlendEnable, 0);
+    add(d, kDitherEnable, 0), add(d, kAlphaFuncEnable, 0), add(d, kBlendFuncEnable, 0);
+    add(d, kStencil, 0), add(d, kStencil + 0x20, 0), add(d, kDepthTestEnable, 0), add(d, kVpClipPlanesEnable, 0);
+    add(d, kPolygonOffsetPointEnable, 0), add(d, kPolygonOffsetLineEnable, 0), add(d, kPolygonOffsetFillEnable, 0);
+    add(d, kPolygonModeFront, kGlFill), add(d, kPolygonModeBack, kGlFill), add(d, kCullFaceEnable, 0);
+    add(d, kDepthControl, 0);
+    nv40::send_state(d, c.state.data(), static_cast<uint32_t>(c.state.size()));
+    bind_fp(d, off, copy_fp_control(c40), 0);
+    set_coords(d, 0, 0, 0);
+    // the source: nearest, clamped, one level; NV4x unnormalized in both layouts (RECT), NV3x rectangle codes linear only
+    TexFmt f;
+    tex_format(fmt, c40, f);
+    TexUnit u;
+    u.offset = src.off;
+    if (c40) {
+        u.format = kTexDma0 | kTexNoBorder | kTex2D | f.code << 8 | 1u << 16 | (src.swizzled ? 0u : kTexLinear) | kTexRect | kTexNv40Bit15;
+    } else {
+        u.format = kTexDma0 | kTexNoBorder | kTex2D | nv30_tex_code(fmt, !src.swizzled) << 8 | 0x10000u | ilog2(w) << 20 | ilog2(h) << 24;
+    }
+    u.wrap = 3 | 3 << 8 | 3 << 16;
+    u.enable = c40 ? kTexEnable40 : kTexEnable30;
+    const uint8_t sel[4] = {kSwzTexel, kSwzTexel, kSwzTexel, kSwzTexel}, comp[4] = {0, 1, 2, 3};
+    const uint32_t pitch = src.swizzled ? 0u : src.pitch;
+    u.swizzle = tex_swizzle(sel, comp) | (c40 ? 0u : pitch << 16);
+    u.filter = 1u << 16 | 1u << 24 | 0x2000u;
+    u.npot = w << 16 | h;
+    u.size1 = 1u << 20 | pitch;
+    set_texture(d, 0, u);
+    for (uint32_t k = 1; k < 16; ++k)
+        if (c.tex_on >> k & 1) disable_texture(d, k);
+    c.tex_on = 1;
+    VtxArray a[16];
+    for (uint32_t i = 0; i < 16; ++i) a[i].fmt = kVtxF32; // size 0: no fetch
+    a[0] = {voff, kVtxF32 | 4u << 4 | 16u << 8};
+    set_arrays(d, a, 16); // NV4x: also TEX_CACHE_CTL, for the second copy reading the first one's output
+    if (c40) m1(d, kPrimitiveRestartEnable, 0);
+    draw_arrays(d, kPrimQuads, 0, 4);
+    c.busy = true;
+    return !d->dead;
+}
+
+// The depth buffer at m (format f, w x h) into the swizzled or the linear layout: copied out to scratch video memory
+// in the new layout and back, as colour texels (Z24S8 as A8R8G8B8, Z16 as R5G6B5); its record says the new layout
+template <typename D> bool zs_relayout(D* d, const P::Mem& m, PipeFmt f, uint32_t w, uint32_t h, bool swizzled) {
+    if (zs_swizzled(d, m, f, w, h) == swizzled) return true;
+    if (!zs_record_fits(m, f, w, h) || (swizzled && (!pot(w) || !pot(h)))) return false;
+    FbDev* b = &d->base;
+    const uint32_t pitch = zs_pitch(f, w);
+    const uint64_t bytes = uint64_t{pitch} * h;
+    uint64_t at = 0;
+    if (!b->vram_take || !b->vram_give || !b->vram_take(b, bytes, 4096, at)) return false;
+    bool ok = at + bytes <= 0x100000000ull;
+    const bool b16 = f == PipeFmt::kZ16Unorm;
+    const CopyImg zeta{static_cast<uint32_t>(m.vram), pitch, !swizzled}, tmp{static_cast<uint32_t>(at), pitch, swizzled};
+    const CopyImg out{static_cast<uint32_t>(m.vram), pitch, swizzled};
+    ok = ok && copy_draw(d, b16, w, h, zeta, tmp) && copy_draw(d, b16, w, h, tmp, out);
+    idle(d); // the scratch goes back to gpu-srv only after the copies
+    b->vram_give(b, at, bytes);
+    if (!ok) return false;
+    zs_mark(d, m, f, w, h, swizzled);
+    ++d->p3d.zs_relayouts;
+    return true;
+}
+
 template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, const char*& why) {
     DrawPlan p;
     if (!plan_draw(d, st, dr, p, why)) return false;
     if (d->dead) return refuse(why, "draw: engine lost");
     if (p.empty || !dr.count) return true;
+    for (uint32_t u = 0; u < 16; ++u) {
+        const P::Texture& zt = st.tex[1][u].tex;
+        if (p.zs_linearize >> u & 1 && !zs_relayout(d, zt.mem, zt.fmt, zt.width, zt.height, false)) return refuse(why, "draw: depth texture layout");
+    }
+    if (p.zs_convert && !zs_relayout(d, st.zs.mem, st.zs.fmt, st.zs.width, st.zs.height, p.t.swizzled)) return refuse(why, "draw: depth buffer layout");
     PipeCtx& c = d->p3d;
     const bool c40 = curie(d);
     const P::Viewport& vp = st.vp;
@@ -995,6 +1211,7 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
     Targets t;
     uint32_t w = kMaxTexSize, h = kMaxTexSize, buffers = 0, color = 0, zs = 0;
     uint8_t drawn = 0; // float colour channels, drawn
+    bool zs_convert = false, zs_whole = false;
     if (cl.mask & abi::kPipeClearColor) {
         if (st.ncolor > (curie(d) ? 4u : 2u)) return refuse(why, "clear: render targets");
         uint8_t m = 0xf;
@@ -1035,19 +1252,24 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
         const P::Surface& z = st.zs;
         const uint32_t code = z.valid() ? rt_zeta(z.fmt) : 0u;
         if (!code || !z.driver_zs || (z.mem.vram & 63) || z.mem.vram > 0xffffffffu) return refuse(why, "clear: depth target");
-        if (t.swizzled) return refuse(why, "clear: swizzled colour target with a depth buffer");
+        if (!zs_layout(d, z, t.colors != 0, t.swizzled, w, h, zs_convert, why)) return false;
         const bool cd = cl.mask & abi::kPipeClearDepth, cs = (cl.mask & abi::kPipeClearStencil) && code == kRtZ24S8;
         if (!nomask && cd && !st.ds.depth_write) return refuse(why, "clear: depth write mask");
         if (!nomask && cs && st.ds.front.writemask != 0xff) return refuse(why, "clear: stencil write mask");
         const double dv = cl.depth > 0 ? cl.depth < 1 ? cl.depth : 1.0 : 0.0;
         zs = code == kRtZ16 ? static_cast<uint32_t>(dv * 65535.0 + 0.5) : static_cast<uint32_t>(dv * 16777215.0 + 0.5) << 8 | cl.stencil;
         buffers |= (cd ? kClearDepth : 0u) | (cs ? kClearStencil : 0u);
-        t.has_zeta = true, t.zeta = {static_cast<uint32_t>(z.mem.vram), zs_pitch(z.fmt, z.width), code};
+        t.has_zeta = true, t.zeta = {static_cast<uint32_t>(z.mem.vram), t.swizzled ? 0u : zs_pitch(z.fmt, z.width), code};
         w = z.width < w ? z.width : w, h = z.height < h ? z.height : h;
+        // all of it cleared: nothing to keep, only the record changes
+        zs_whole = cd && (cs || code == kRtZ16) && w == z.width && h == z.height &&
+                   (!st.scissor_en || (!st.scissor.x && !st.scissor.y && st.scissor.w >= w && st.scissor.h >= h));
     }
     if (!buffers && !drawn) return true;
     if (d->dead) return refuse(why, "clear: engine lost");
     if (st.scissor_en && (!st.scissor.w || !st.scissor.h || st.scissor.x >= w || st.scissor.y >= h)) return true;
+    if (zs_convert && zs_whole) zs_mark(d, st.zs.mem, st.zs.fmt, st.zs.width, st.zs.height, t.swizzled);
+    else if (zs_convert && !zs_relayout(d, st.zs.mem, st.zs.fmt, st.zs.width, st.zs.height, t.swizzled)) return refuse(why, "clear: depth buffer layout");
     t.width = w, t.height = h;
     set_targets(d, t);
     send_scissor(d, st, w, h);
@@ -1140,9 +1362,11 @@ template <typename D> bool zs_access(D* d, const P::Texture& t, uint32_t x, uint
     idle(d);
     const bool be = trait_gpu_big_endian(d);
     const uint32_t pitch = zs_pitch(t.fmt, t.width), bpp = code == kRtZ16 ? 2 : 4;
+    const bool swz = zs_swizzled(d, t.mem, t.fmt, t.width, t.height);
     for (uint32_t r = 0; r < h; ++r)
         for (uint32_t c = 0; c < w; ++c) {
-            volatile uint8_t* p = vram_cpu(d, static_cast<uint32_t>(t.mem.vram + uint64_t{y + r} * pitch + uint64_t{x + c} * bpp));
+            const uint64_t at = swz ? uint64_t{swizzle_index(x + c, y + r, 0, t.width, t.height, 1)} * bpp : uint64_t{y + r} * pitch + uint64_t{x + c} * bpp;
+            volatile uint8_t* p = vram_cpu(d, static_cast<uint32_t>(t.mem.vram + at));
             uint8_t* q = rows + (uint64_t{r} * w + c) * bpp;
             if (bpp == 2) {
                 if (write) texel_store(p, q, 2, 2, be);
@@ -1268,7 +1492,7 @@ template <typename D> struct PipeHooks {
         if (t.driver_zs) return level == 0 && layer == 0 && zs_access(dev3d<D>(b), t, x, y, w, h, rows, false);
         return tex_access(dev3d<D>(b), t, level, layer, x, y, w, h, rows, false);
     }
-    static uint64_t zs_size(FbDev*, PipeFmt f, uint32_t w, uint32_t h, uint32_t) { return rt_zeta(f) ? uint64_t{zs_pitch(f, w)} * h : 0; }
+    static uint64_t zs_size(FbDev*, PipeFmt f, uint32_t w, uint32_t h, uint32_t) { return rt_zeta(f) ? zs_record_at(f, w, h) + kZsRecordBytes : 0; }
     static uint64_t zs_align(FbDev*, PipeFmt, uint32_t, uint32_t, uint32_t) { return 64; }
 
     static P::Query* query_create(FbDev* b, abi::PipeQueryType type, uint32_t stream) {

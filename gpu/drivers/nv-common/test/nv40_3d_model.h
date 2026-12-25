@@ -36,6 +36,7 @@ struct Config {
     bool vertex_fetch_be = false; // attributes and indices big-endian
     bool psize_params = false;    // the VP point size only with POINT_PARAMETERS_ENABLE (RSX)
     bool depth_alias_faults = false; // A8L8 / A16L16 textures on a depth buffer raise STATE_INVALID (RSX)
+    bool round_down = false;      // unorm stores truncate, FP16 texels and registers round toward zero (UNVERIFIED which)
     uint32_t obj_3d = 0, dma_vram = 0, dma_gart = 0, dma_sem = 0;
     uint32_t dma_query = 0, query_base = 0, query_bytes = 0; // the query DMA object: video memory at query_base
     uint32_t push_base = 0; // push address of ring word 0, which jumps give
@@ -328,9 +329,10 @@ private:
         const float m = std::frexp(a, &e); // a = m 2^e
         return s | uint16_t((e + 14) << 10) | uint16_t(std::lround((m * 2.0f - 1.0f) * 1024.0f));
     }
-    static uint32_t unorm(float v, uint32_t bits) {
+    uint32_t unorm(float v, uint32_t bits) const {
         v = std::fmin(std::fmax(v, 0.0f), 1.0f);
-        return uint32_t(std::lround(v * float((1u << bits) - 1)));
+        const float x = v * float((1u << bits) - 1);
+        return uint32_t(cfg.round_down ? std::floor(x) : std::lround(x));
     }
     void read_px(const Target& t, uint32_t x, uint32_t y, float c[4]) const {
         const uint64_t a = texel_addr(t, x, y);
@@ -891,7 +893,7 @@ private:
         }
         const std::vector<uint32_t>& mem = fp_mem_;
         fpsim::Machine m;
-        m.cfg.nv40 = cfg.curie, m.cfg.big_endian = cfg.gpu_be;
+        m.cfg.nv40 = cfg.curie, m.cfg.big_endian = cfg.gpu_be, m.cfg.round_down = cfg.round_down;
         const fpsim::TexFn tex = [&](uint32_t unit, uint8_t op, const float (*co)[4], const float (*a1)[4], const float (*a2)[4],
                                      float (*res)[4]) { sample(unit, op, co, a1, a2, res); };
         if (!m.run(mem, st_[n::kFpControl / 4], q, tex)) return fail("fragment program: " + m.err);
@@ -1080,7 +1082,7 @@ private:
                 v = v <= 0.04045f ? v / 12.92f : float(std::pow((double(v) + 0.055) / 1.055, 2.4));
             }
         if (code != n::kTexRgba16F && code != n::kTexRgba32F && code != n::kTexZ24 && code != n::kTexZ16)
-            for (int k = 0; k < 4; ++k) c[k] = fpsim::half_round(c[k]);
+            for (int k = 0; k < 4; ++k) c[k] = fpsim::half_conv(c[k], cfg.round_down);
         return true;
     }
     bool fetch_texel_raw(uint32_t code, const std::vector<uint8_t>& mem, uint64_t a, float c[4]) const {
