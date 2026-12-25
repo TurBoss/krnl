@@ -749,6 +749,13 @@ void test_programs(CardKind kind, uint32_t rounds) {
             for (uint32_t& w : px) w = kind != kRv515 && kind != kR520 ? depth16(w) : w;
             memcpy(g_mem + soft::texels_at(t.mem.vram), px.data(), px.size() * 4);
         }
+        // shadow compares within the error of the US's coordinates: up to 4 roundings of values up to 2, fp24 (R3xx/R4xx) 2^-14,
+        // fp32 2^-21; r against the depth, s and t against the borders of the nearest texels
+        const bool shadow = (pc.draw & kDrawShadow) && st->tex[1][pr->unit[0]].samp.compare != abi::kPipeNone;
+        const float tc_error = kind == kRv515 || kind == kR520 ? 0x1p-21f : 0x1p-14f;
+        const uint32_t r_error = static_cast<uint32_t>(tc_error * 16777216.0f); // in steps of 24-bit depth
+        std::vector<uint8_t> start[2];
+        if (shadow) start[0] = ref_save(st->color[0]), start[1] = ref_save(st->zs);
         auto rs = std::make_unique<P::State>(*st);
         const auto base = reinterpret_cast<uintptr_t>(g_mem);
         rs->color[0] = soft::tight(st->color[0]), rs->zs = soft::tight(st->zs);
@@ -764,6 +771,43 @@ void test_programs(CardKind kind, uint32_t rounds) {
         g_rig.finish();
         check((g_emu.tcl_vertices > tcl_before) == tcl, "%s: vertex stage on the %s", g_where.c_str(), tcl ? "PVS" : "CPU");
         const std::vector<uint32_t> got = pixels(st->color[0], true), want = pixels(st->color[0], false);
+        // the references of the results 0 and 1, of r <= d + r_error and r >= d - r_error (d within r_error of r: either result),
+        // and with s and t tc_error off
+        std::vector<std::vector<uint32_t>> tie;
+        std::vector<uint32_t> res[2], near_d[2];
+        if (shadow) {
+            const std::vector<uint8_t> end[2] = {ref_save(st->color[0]), ref_save(st->zs)};
+            auto ref = [&] {
+                ref_load(st->color[0], start[0]), ref_load(st->zs, start[1]);
+                check(gpusrv::g_sw_backend.draw(nullptr, ~uint64_t{0}, *rs, d, nullptr, nullptr), "%s: reference of shadow ties", g_where.c_str());
+                return pixels(st->color[0], false);
+            };
+            P::TexBinding& t = rs->tex[1][pr->unit[0]];
+            const P::TexBinding keep = t;
+            for (int k = 0; k < 2; ++k) t.samp.compare = static_cast<uint32_t>(k ? PipeCompare::kAlways : PipeCompare::kNever), res[k] = ref();
+            const auto* src = reinterpret_cast<const uint32_t*>(keep.tex.mem.vram);
+            std::vector<uint32_t> moved_z(size_t{t.tex.width} * t.tex.height);
+            for (int k = 0; k < 2; ++k) {
+                for (size_t i = 0; i < moved_z.size(); ++i) {
+                    const uint32_t z = src[i] & 0xffffffu;
+                    moved_z[i] = (src[i] & 0xff000000u) | (k ? std::min(z + r_error, 0xffffffu) : z > r_error ? z - r_error : 0u);
+                }
+                t.tex.mem = {reinterpret_cast<uintptr_t>(moved_z.data()), moved_z.size() * 4};
+                t.samp.border[0] = keep.samp.border[0] + (k ? tc_error : -tc_error);
+                t.samp.compare = static_cast<uint32_t>(k ? PipeCompare::kLessEqual : PipeCompare::kGreaterEqual);
+                near_d[k] = ref();
+            }
+            t = keep;
+            std::vector<float> moved_v;
+            for (int k = 0; k < 4; ++k) { // a_tc0.st
+                moved_v = data;
+                for (size_t i = 0; i < moved_v.size(); i += kF) moved_v[i + 8] += k & 1 ? tc_error : -tc_error, moved_v[i + 9] += k & 2 ? tc_error : -tc_error;
+                rs->vb[0].mem = {reinterpret_cast<uintptr_t>(moved_v.data()), moved_v.size() * 4};
+                tie.push_back(ref());
+            }
+            rs->vb[0].mem = {reinterpret_cast<uintptr_t>(data.data()), data.size() * 4};
+            ref_load(st->color[0], end[0]), ref_load(st->zs, end[1]);
+        }
         // clip distances: the reference interpolates at the clipped vertices, the card the whole primitive (one more step)
         const uint32_t tol = (kCard[kind].chip == emu::Card::kRv515 || kCard[kind].chip == emu::Card::kR520 ? 1 : 3) + (pc.clip ? 1 : 0);
         auto err = [](uint32_t a, uint32_t b) {
@@ -788,11 +832,15 @@ void test_programs(CardKind kind, uint32_t rounds) {
                     if (at(x + dx, y + dy) && err(a[i], b[size_t(y + dy) * kW + size_t(x + dx)]) <= tol + step) return true;
             return false;
         };
-        uint32_t bad = 0, drawn = 0, worst = 0, moved = 0;
+        uint32_t bad = 0, drawn = 0, worst = 0, moved = 0, undecided = 0;
         for (size_t i = 0; i < got.size(); ++i) {
             drawn += want[i] != 0u;
             uint32_t e = err(got[i], want[i]);
             if (e > tol && edges && near(got, want, i) && near(want, got, i)) e = 0, ++moved;
+            for (size_t k = 0; e > tol && k < tie.size(); ++k)
+                if (err(got[i], tie[k][i]) <= tol) e = 0, ++undecided;
+            if (e > tol && shadow && near_d[0][i] == res[1][i] && near_d[1][i] == res[1][i] && (err(got[i], res[0][i]) <= tol || err(got[i], res[1][i]) <= tol))
+                e = 0, ++undecided;
             if (e > tol && ++bad <= 4 && getenv("R300_DIFF")) printf("  %zu,%zu: %08x want %08x\n", i % kW, i / kW, got[i], want[i]);
             if (e > tol) worst = std::max(worst, e);
         }
@@ -831,6 +879,8 @@ void test_programs(CardKind kind, uint32_t rounds) {
         }
         printf("%-10s program %-12s %6u pixels, %4u differ (largest %u), %u on moved edges\n", kCard[kind].name, pc.name, drawn, bad, worst, moved);
         check(bad == 0, "%s: %u of %u pixels differ, by up to %u", g_where.c_str(), bad, drawn, worst);
+        if (undecided) printf("%s: %u pixels of compares within the error of the coordinates\n", g_where.c_str(), undecided);
+        check(undecided <= 4 + drawn / 200, "%s: %u of %u pixels only within the error of the coordinates", g_where.c_str(), undecided, drawn);
         // ties only: up to 2% of the pixels, 4% of thin lines and points
         const bool thin = pc.prim == PipePrim::kLines || pc.prim == PipePrim::kLineStrip || pc.prim == PipePrim::kLineLoop || pc.prim == PipePrim::kPoints ||
                           pc.front != abi::PipePolyMode::kFill || pc.back != abi::PipePolyMode::kFill;
