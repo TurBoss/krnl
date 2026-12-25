@@ -210,7 +210,8 @@ struct Platform {
         if (!fdt) {
             const uint32_t sdhci_irq = pi4 ? 32u + 126u : 62u;
             if (pi4) add_vc(0x340000u, 0x1000u, sdhci_irq, abi::kPlatformSdhci, mbox->clock_hz(direct, hal::bcm::kClockEmmc2) / 1000u);
-            add_vc(0x300000u, 0x1000u, sdhci_irq, abi::kPlatformSdhci, mbox->clock_hz(direct, hal::bcm::kClockEmmc) / 1000u);
+            (void)add({.phys = g_board->peripherals + 0x300000u, .size = 0x1000u, .irq = sdhci_irq, .kind = abi::kPlatformSdhci,
+                       .clock_khz = mbox->clock_hz(direct, hal::bcm::kClockEmmc) / 1000u, .compat = "brcm,bcm2835-sdhci"});
         }
         add_vc(0x980000u, 0x11000u, pi4 ? 32u + 73u : 9u, abi::kPlatformDwc2);
         add_vc(0x804000u, 0x1000u, i2c_irq, abi::kPlatformBcmI2c, core_khz); // GPIO 2 and 3

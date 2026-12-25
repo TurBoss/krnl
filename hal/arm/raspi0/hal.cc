@@ -284,12 +284,16 @@ void find_devices(const hal::fdt::FdtView* fdt) {
     // The firmware changes the core clock with the load, so the drivers get the divider for its maximum.
     uint32_t clock[2] = {hal::bcm::kClockCore, 0};
     const uint32_t core_khz = mbox_tag(hal::bcm::kTagGetMaxClockRate, clock) ? clock[1] / 1000u : 0u;
-    if (fdt) (void)hal::fdt::discover_platform_devices(*fdt, g_platform_devs, nodes, g_platform_dev_count, [core_khz](const hal::fdt::Node&, hal::PlatformDevice& dev) {
+    uint32_t emmc[2] = {hal::bcm::kClockEmmc, 0};
+    const uint32_t emmc_khz = mbox_tag(hal::bcm::kTagGetClockRate, emmc) ? emmc[1] / 1000u : 0u;
+    if (fdt) (void)hal::fdt::discover_platform_devices(*fdt, g_platform_devs, nodes, g_platform_dev_count, [=](const hal::fdt::Node&, hal::PlatformDevice& dev) {
+        if (dev.kind == abi::kPlatformSdhci) dev.clock_khz = emmc_khz;
         if (dev.kind == abi::kPlatformBcmSdhost || dev.kind == abi::kPlatformBcmI2c || dev.kind == abi::kPlatformBcmSpi) dev.clock_khz = core_khz;
         return true;
     });
     if (!g_platform_dev_count) {
-        add_device({.phys = g_chip->peri + kSdhciOffset, .size = 0x1000u, .irq = kSdhciIrq, .kind = abi::kPlatformSdhci});
+        add_device({.phys = g_chip->peri + kSdhciOffset, .size = 0x1000u, .irq = kSdhciIrq, .kind = abi::kPlatformSdhci,
+                    .clock_khz = emmc_khz, .compat = "brcm,bcm2835-sdhci"});
         add_device({.phys = g_chip->peri + kDwc2Offset, .size = 0x10000u, .irq = kDwc2Irq, .kind = abi::kPlatformDwc2});
     }
     add_device({.phys = g_chip->peri + kMboxOffset, .size = 0x40u, .irq = 0u, .kind = abi::kPlatformBcmVc4Disp});
