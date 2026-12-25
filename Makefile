@@ -1660,7 +1660,7 @@ $(USER_DIR)/blk_sunxi_mmc.o: blk/drivers/sunxi-mmc/driver.cc blk/drivers/sunxi-m
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_sdhci.o: blk/drivers/sdhci/driver.cc $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
+$(USER_DIR)/blk_sdhci.o: blk/drivers/sdhci/driver.cc user/common/sdhci.h user/common/hwio.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -1668,7 +1668,7 @@ $(USER_DIR)/blk_dw_mmc.o: blk/drivers/dw-mmc/driver.cc $(BLK_DRV_H) user/common/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_ingenic_mmc.o: blk/drivers/ingenic-mmc/driver.cc blk/drivers/sd_common.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
+$(USER_DIR)/blk_ingenic_mmc.o: blk/drivers/ingenic-mmc/driver.cc user/common/ingenic_msc.h user/common/hwio.h blk/drivers/sd_common.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 

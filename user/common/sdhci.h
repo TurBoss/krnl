@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-#include "abi/endian.h"
+#include "common/hwio.h"
 
 namespace usr {
 
@@ -42,6 +42,10 @@ constexpr uint32_t kIntBufWrReady  = 1u << 4;
 constexpr uint32_t kIntBufRdReady  = 1u << 5;
 constexpr uint32_t kIntErrMask     = 0xFFFF8000u;
 
+// SW_RESET bits of kRegClkToutRst
+constexpr uint32_t kResetCmdLine   = 1u << 25;
+constexpr uint32_t kResetDatLine   = 1u << 26;
+
 // XFER_MODE bits (low 16 bits of kRegXferCmd)
 constexpr uint32_t kXferDmaEn      = 1u << 0;
 constexpr uint32_t kXferBlkCntEn   = 1u << 1;
@@ -63,8 +67,8 @@ constexpr uint32_t kCmdDataPresent = 1u << 21;
 struct SdhciRegs {
     volatile uint32_t* regs = nullptr;
 
-    uint32_t r32(uint32_t off) const { return abi::le32_to_cpu(regs[off / 4u]); }
-    void w32(uint32_t off, uint32_t v) { regs[off / 4u] = abi::cpu_to_le32(v); }
+    uint32_t r32(uint32_t off) const { return mmio_le_r32(reinterpret_cast<uintptr_t>(regs) + off); }
+    void w32(uint32_t off, uint32_t v) { mmio_le_w32(reinterpret_cast<uintptr_t>(regs) + off, v); }
 
     bool wait_clear(uint32_t off, uint32_t mask, uint32_t loops = 200000u) const {
         for (uint32_t i = 0; i < loops; ++i) {

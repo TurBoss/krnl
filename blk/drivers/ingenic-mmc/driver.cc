@@ -4,6 +4,7 @@
 
 #include "abi/endian.h"
 #include "abi/platform.h"
+#include "common/ingenic_msc.h"
 #include "common/klog.h"
 #include "common/mem.h"
 #include "drivers/blk_drv.h"
@@ -12,52 +13,40 @@
 namespace blk {
 namespace {
 
-// Registers and bits: Linux drivers/mmc/host/jz4740_mmc.c:30-112
-constexpr uint32_t kStrpcl = 0x00u, kStatus = 0x04u, kClkrt = 0x08u, kCmdat = 0x0Cu;
-constexpr uint32_t kBlklen = 0x18u, kNob = 0x1Cu, kImask = 0x24u, kIreg = 0x28u;
-constexpr uint32_t kCmd = 0x2Cu, kArg = 0x30u, kResFifo = 0x34u, kRxFifo = 0x38u, kTxFifo = 0x3Cu;
-constexpr uint32_t kLpm = 0x40u, kDmac = 0x44u, kRegEnd = 0x48u;
+using namespace usr::ingenic_msc;
 
-constexpr uint32_t kStrpclReset = 1u << 3, kStrpclStartOp = 1u << 2, kStrpclClockStart = 2u, kStrpclClockStop = 1u;
-
-constexpr uint32_t kStatusResetting = 1u << 15, kStatusClkEn = 1u << 8, kStatusFifoEmpty = 1u << 6;
-constexpr uint32_t kStatusCrcRes = 1u << 5, kStatusTimeoutRes = 1u << 1;
-constexpr uint32_t kStatusReadErr = (1u << 4) | (1u << 0), kStatusWriteErr = (1u << 3) | (1u << 2);
-
-constexpr uint32_t kCmdatBus4 = 1u << 10, kCmdatInit = 1u << 7, kCmdatBusy = 1u << 6;
-constexpr uint32_t kCmdatWrite = 1u << 4, kCmdatData = 1u << 3;
-constexpr uint32_t kRspNone = 0u, kRspR1 = 1u, kRspR2 = 2u, kRspR3 = 3u, kRspMask = 7u;
-
-constexpr uint32_t kIrqTxReq = 1u << 6, kIrqRxReq = 1u << 5, kIrqEndCmd = 1u << 2, kIrqPrgDone = 1u << 1, kIrqDataDone = 1u << 0;
-
-// Above 25 MHz: drive and sample a quarter phase late; the clock stops while the bus idles (jz4740_mmc.c:906)
-constexpr uint32_t kLpmFast = (1u << 31) | (1u << 29) | (1u << 0);
-
-constexpr uint32_t kMaxClkDiv = 7u;       // CLKRT divides by 2^n
-constexpr uint32_t kFifoBytes = 32u;      // a FIFO request stands for eight words (jz4740_mmc.c:527,571)
 constexpr uint32_t kMaxBlocks = 128u;     // of one command; NOB would take 32767
-constexpr uint32_t kCmdTimeoutMs = 1000u, kDataTimeoutMs = 5000u;
 
 constexpr uint32_t kOcrVoltage = 0x00300000u, kOcrHcs = 1u << 30, kOcrReady = 1u << 31;
 constexpr uint32_t kSwitchCheckHs = 0x00FFFFF1u, kSwitchSetHs = 0x80FFFFF1u, kSwitchBytes = 64u;
 
-struct Sd : BlkDev {
-    volatile uint8_t* regs = nullptr;
+struct Sd : BlkDev, usr::IngenicMsc {
     uint32_t index = 0;
-    uint32_t module_hz = 0;
-    uint32_t bus_hz = 0;
-    uint32_t bus_width = 0;   // CMDAT bits
     uint32_t rca = 0;
-    uint32_t last_cmd = 0, last_status = 0;
     uint64_t retry_at = 0;
     bool sdhc = false;
-    bool send_init = false;
 
-    uint32_t r32(uint32_t off) const { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(regs + off)); }
-    uint32_t r16(uint32_t off) const { return abi::le16_to_cpu(*reinterpret_cast<volatile uint16_t*>(regs + off)); }
-    void w32(uint32_t off, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(regs + off) = abi::cpu_to_le32(v); }
-    void w16(uint32_t off, uint32_t v) { *reinterpret_cast<volatile uint16_t*>(regs + off) = abi::cpu_to_le16(static_cast<uint16_t>(v)); }
-    void w8(uint32_t off, uint32_t v) { regs[off] = static_cast<uint8_t>(v); }
+    // Sleeps until the interrupt of the awaited flag
+    struct Waiter {
+        abi::IoRing& ring;
+        IrqLine* irq;
+        template <class Done> bool operator()(uint32_t ms, Done done) { return wait_done(ring, irq, ms, done); }
+    };
+    Waiter waiter(abi::IoRing& ring) { return {ring, &irq}; }
+    bool host_reset(abi::IoRing& ring) {
+        return IngenicMsc::host_reset([&](uint32_t ms, auto done) {
+            for (Deadline limit(ring, ms); !done();)
+                if (limit.passed()) return false;
+            return true;
+        });
+    }
+    bool command(abi::IoRing& ring, uint32_t op, uint32_t arg, uint32_t flags, uint32_t* resp = nullptr,
+                 uint32_t blocks = 0, uint32_t block_bytes = 512u) {
+        return IngenicMsc::command(waiter(ring), op, arg, flags, resp, blocks, block_bytes);
+    }
+    bool read_data(abi::IoRing& ring, uint8_t* buf, uint32_t bytes) { return IngenicMsc::read_data(waiter(ring), buf, bytes); }
+    bool write_data(abi::IoRing& ring, const uint8_t* buf, uint32_t bytes) { return IngenicMsc::write_data(waiter(ring), buf, bytes); }
+    bool data_end(abi::IoRing& ring, bool write) { return IngenicMsc::data_end(waiter(ring), write); }
 
     bool present(abi::IoRing& ring) const {
         abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapMediaPresent, 100);
@@ -68,120 +57,6 @@ struct Sd : BlkDev {
     void error(abi::IoRing& ring, const char* what) const {
         usr::KlogLine(ring).s("ingenic-mmc: CMD").u(last_cmd).s(" ").s(what).s(", status=").x(last_status)
             .s(" ireg=").x(r32(kIreg));
-    }
-
-    // Only the awaited flag reaches the interrupt line; `fail` are STATUS bits that end the wait as well.
-    bool wait_flag(abi::IoRing& ring, uint32_t flag, uint32_t fail, uint32_t ms) {
-        w32(kImask, ~flag);
-        const bool done = wait_done(ring, &irq, ms, [&] { return (r32(kIreg) & flag) || (r32(kStatus) & fail); });
-        w32(kImask, ~0u);
-        last_status = r32(kStatus);
-        return done && !(last_status & fail);
-    }
-
-    bool clock_stop() {
-        w16(kStrpcl, kStrpclClockStop);
-        for (uint32_t i = 0; i < 100000u; ++i)
-            if (!(r32(kStatus) & kStatusClkEn)) return true;
-        return false;
-    }
-
-    void set_clock(uint32_t hz) {
-        uint32_t div = 0, rate = module_hz;
-        for (; rate > hz && div < kMaxClkDiv; ++div) rate >>= 1;
-        (void)clock_stop();
-        w16(kClkrt, div);
-        w32(kLpm, rate > 25'000'000u ? kLpmFast : 0u);
-        bus_hz = rate;
-    }
-
-    bool host_reset(abi::IoRing& ring) {
-        w16(kStrpcl, kStrpclReset);
-        Deadline limit(ring, 100u);
-        while (r32(kStatus) & kStatusResetting)
-            if (limit.passed()) return false;
-        w32(kImask, ~0u);
-        w32(kIreg, ~0u);
-        w32(kDmac, 0u);
-        if (bus_hz) set_clock(bus_hz);
-        return true;
-    }
-
-    // `flags`: response format, kCmdatBusy, kCmdatData and kCmdatWrite. R2 fills four words, bits 127:96 first.
-    bool command(abi::IoRing& ring, uint32_t op, uint32_t arg, uint32_t flags, uint32_t* resp = nullptr,
-                 uint32_t blocks = 0, uint32_t block_bytes = 512u) {
-        last_cmd = op;
-        if (!clock_stop()) {
-            last_status = r32(kStatus);
-            return false;
-        }
-        uint32_t cmdat = bus_width | flags;
-        if (send_init) cmdat |= kCmdatInit;
-        send_init = false;
-        if (flags & kCmdatData) {
-            w16(kBlklen, block_bytes);
-            w16(kNob, blocks);
-        }
-        w32(kIreg, kIrqEndCmd | kIrqPrgDone | kIrqDataDone);
-        w8(kCmd, op);
-        w32(kArg, arg);
-        w32(kCmdat, cmdat);
-        w16(kStrpcl, kStrpclClockStart | kStrpclStartOp);
-
-        const uint32_t rsp = flags & kRspMask;
-        const uint32_t fail = rsp == kRspNone ? 0u : rsp == kRspR3 ? kStatusTimeoutRes : kStatusTimeoutRes | kStatusCrcRes;
-        const bool ok = wait_flag(ring, kIrqEndCmd, fail, kCmdTimeoutMs);
-        w32(kIreg, kIrqEndCmd);
-        if (!ok) return false;
-
-        if (rsp == kRspR2) {
-            uint32_t word = r16(kResFifo);
-            for (uint32_t i = 0; i < 4u; ++i) {
-                uint32_t v = word << 24;
-                word = r16(kResFifo);
-                v |= word << 8;
-                word = r16(kResFifo);
-                v |= word >> 8;
-                if (resp) resp[i] = v;
-            }
-        } else if (rsp != kRspNone) {
-            uint32_t v = r16(kResFifo) << 24;
-            v |= r16(kResFifo) << 8;
-            v |= r16(kResFifo) & 0xFFu;
-            if (resp) resp[0] = v;
-        }
-        if (flags & kCmdatBusy) {
-            const bool idle = wait_flag(ring, kIrqPrgDone, 0u, kDataTimeoutMs);
-            w32(kIreg, kIrqPrgDone);
-            return idle;
-        }
-        return true;
-    }
-
-    bool read_data(abi::IoRing& ring, uint8_t* buf, uint32_t bytes) {
-        for (uint32_t done = 0; done < bytes;) {
-            if (!wait_flag(ring, kIrqRxReq, kStatusReadErr, kDataTimeoutMs)) return false;
-            const uint32_t end = bytes - done < kFifoBytes ? bytes : done + kFifoBytes;
-            for (; done < end; done += 4u) abi::wr_le32(buf + done, r32(kRxFifo));
-        }
-        // at times one word more than requested is in the FIFO (jz4740_mmc.c:617)
-        for (uint32_t i = 0; i < 1000u && !(r32(kStatus) & kStatusFifoEmpty); ++i) (void)r32(kRxFifo);
-        return true;
-    }
-
-    bool write_data(abi::IoRing& ring, const uint8_t* buf, uint32_t bytes) {
-        for (uint32_t done = 0; done < bytes;) {
-            if (!wait_flag(ring, kIrqTxReq, kStatusWriteErr, kDataTimeoutMs)) return false;
-            const uint32_t end = bytes - done < kFifoBytes ? bytes : done + kFifoBytes;
-            for (; done < end; done += 4u) w32(kTxFifo, abi::rd_le32(buf + done));
-        }
-        return true;
-    }
-
-    bool data_end(abi::IoRing& ring, bool write) {
-        const bool ok = wait_flag(ring, kIrqDataDone, write ? kStatusWriteErr : kStatusReadErr, kDataTimeoutMs);
-        w32(kIreg, kIrqDataDone);
-        return ok;
     }
 
     // The card is back in the transfer state and takes data.

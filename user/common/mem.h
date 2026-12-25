@@ -15,9 +15,9 @@ inline void* operator new(size_t, void* p) noexcept { return p; }
 
 namespace usr {
 
-template <class T> T* make() {
+template <class T, class... Args> T* make(Args&&... args) {
     void* m = usr::malloc(sizeof(T));
-    return m ? new (m) T() : nullptr;
+    return m ? new (m) T(static_cast<Args&&>(args)...) : nullptr;
 }
 
 template <class T> void destroy(T* p) {
