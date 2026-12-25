@@ -579,6 +579,10 @@ void test_wpa2_psk_ccmp() {
     sta.rx_80211_frame(group.data(), group.size(), -42, 256);
     CHECK(sta.rx_eth_pop(&eth_rx, &eth_len, &tok) && eth_len == 214 && sta.rx_group_ok == 2);
 
+    // The access point sends our own group frames back, which IPv6 would take for a duplicate address
+    auto echo = make_ap_data_ccmp(bssid, bcast, sta_mac, gtk, 1, 12, group_llc, sizeof(group_llc));
+    sta.rx_80211_frame(echo.data(), echo.size(), -42, 257);
+    CHECK(!sta.rx_eth_has_pending() && sta.rx_group_ok == 3);
     // A repeated M3 is answered, but keeps the keys and their packet numbers: old frames stay old, no nonce comes twice.
     const size_t answers = mr.tx_log.size();
     auto again_llc = make_eapol_key_llc(m3_info, 16, 3, anonce, kde_wrapped, sizeof(kde_wrapped), ap_ptk);

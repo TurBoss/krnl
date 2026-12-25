@@ -1094,6 +1094,7 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
     const uint8_t* sa = f + 16;
     const bool is_group = (da[0] & 1u) != 0;
     if (!is_group && __builtin_memcmp(da, s->radio.mac, 6) != 0) return;
+    const bool echo = is_group && __builtin_memcmp(sa, s->radio.mac, 6) == 0; // our own frame, sent on by the access point
 
     const size_t hdr_len = ieee80211_hdr_len(fc);
     if (len <= hdr_len) return;
@@ -1176,7 +1177,7 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
     }
 
     // Only deliver regular data frames to the IP stack once authorized (Connected)
-    if (s->state != WifiState::kConnected) return;
+    if (s->state != WifiState::kConnected || echo) return;
     // Drop unencrypted data frames on a secured network
     if (s->active_sec != WifiSec::kOpen && !(fc & kFcProtected)) return;
 
