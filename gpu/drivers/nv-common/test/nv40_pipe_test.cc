@@ -525,6 +525,7 @@ void compare(const Scene& sc, const char* what, uint32_t allowed = 0, double tol
                     std::printf("  %s target %u (%u,%u): card%s, software%s\n", what, t, x, y, cs.c_str(), rs.c_str());
                 }
             }
+        if (std::getenv("NV3D_COUNTS")) std::printf("count %s: target %u, %u pixels\n", what, t, bad); // allowance measurements
         check(bad <= allowed, "%s: target %u, %u pixels differ (%u allowed)", what, t, bad, allowed);
         if (t == 0) check(changed > 0, "%s: nothing drawn", what);
     }
@@ -1044,8 +1045,8 @@ void case_polygon(PipeFmt zfmt) {
 
 // 8-bit indices (odd and even counts), primitive restart with 8, 16 and 32-bit indices on strips, fans and line strips:
 // NV4x restarts in hardware, NV3x and 8-bit indices split in the driver; identical images on all three devices.
-// Allowances: the line end shift as in case_points_lines on the line strips, at most 4 over 10 seeds x 8 rounds,
-// plus one.
+// Allowances: the line end shift as in case_points_lines on the line strips (snapped line ends: at most 1 over
+// 40 seeds x 8 rounds); unsnapped at most 6 there and 8 in the full runs of seeds 2026 and 7920, plus one.
 // Float targets (NV4x): values beyond [0, 1] and below 0, drawn colour clears (no CLEAR_SURFACE colour), masked and
 // scissored ones, FP16 blending with the half blend colour, FP32 exports of one and two targets; FP32 blending refused
 const char* kVsFloat = "attribute vec4 pos; attribute vec4 col; varying vec4 v;\nvoid main() { v = col * 4.0 - 1.0; gl_Position = pos; }\n";
@@ -1701,7 +1702,7 @@ void case_indices() {
             sc.st.ib.mem = with_restart(sizes[k], restarts[k], 24);
             sc.draw(prims[j], 21 + j, 1, true);
         }
-        compare(sc, k == 0 ? "restart, 8-bit" : k == 1 ? "restart, 16-bit" : "restart, 32-bit", 5);
+        compare(sc, k == 0 ? "restart, 8-bit" : k == 1 ? "restart, 16-bit" : "restart, 32-bit", 9);
     }
     sc.st.ib.restart = false;
     // indices the engine wrote: a cleared target as the 8-bit index buffer of the next draw, read while the clear may
@@ -1766,10 +1767,13 @@ void case_msaa(uint32_t ns, PipeFmt fmt, PipeFmt zfmt) {
     std::vector<uint32_t> col;
     for (uint32_t i = 0; i < 24; ++i) { // flat colours: shading at the pixel centre or at the sample is the same
         const uint32_t c = rnd() | (rnd() % 2 ? 0xff000000u : 0);
+        // depth slopes in disjoint ranges per triangle: the reference's moved viewport rounds the interpolated depth
+        // otherwise than the plane at the sample, ties of intersecting triangles flip (Z16 seed 17864)
+        const float zb = float(i * 7 % 24) * 0.075f - 0.9f;
         for (uint32_t k = 0; k < 3; ++k) {
             // on the 1/256 grid and exact through the viewport, also moved by quarter pixels (see case_query)
             const float x = std::round((frand(-1.1f, 1.1f) + 1) * 8192) / 8192 - 1, y = std::round((frand(-1.1f, 1.1f) + 1) * 2048) / 2048 - 1;
-            pos.insert(pos.end(), {x, y, frand(-0.9f, 0.9f), 1.0f});
+            pos.insert(pos.end(), {x, y, zb + (frand(-0.9f, 0.9f) + 0.9f) * (0.05f / 1.8f), 1.0f});
             col.push_back(c);
         }
     }
