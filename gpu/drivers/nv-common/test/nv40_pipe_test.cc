@@ -1797,6 +1797,20 @@ void case_blits() {
     compare_tex(sc2, 0, out, 0, 0, "pipe_blit into a swizzled level", 0);
 }
 
+// The depth buffer z read back against its reference words
+void compare_zs(const Zs& z, const char* what) {
+    finish();
+    const uint32_t bpe = P::fmt_info(z.card.fmt).bytes, n = z.card.width * z.card.height;
+    std::vector<uint8_t> back(size_t{n} * bpe);
+    P::Texture zt;
+    zt.fmt = z.card.fmt, zt.width = z.card.width, zt.height = z.card.height, zt.driver_zs = true, zt.mem = z.card.mem;
+    check(dev()->pipe_tex_read(dev(), zt, 0, 0, 0, 0, zt.width, zt.height, back.data()), "pipe_tex_read depth");
+    uint32_t bad = 0, first = 0;
+    for (uint32_t i = 0; i < n; ++i)
+        if (std::memcmp(&back[size_t{i} * bpe], &g_ref[z.ref.mem.vram + uint64_t{i} * bpe], bpe) && !bad++) first = i;
+    check(!bad, "%s: %u of %u words differ, first at %u,%u", what, bad, n, first % zt.width, first / zt.width);
+}
+
 // Depth and stencil blits (pipe_blit_region, pipe_blit) as colour draws of the depth words against the software pipe's:
 // Z16 and Z24S8, linear and swizzled buffers, depth, stencil or both, unscaled and scaled nearest (odd source spans, as
 // in case_blits), mirrored; bit exact under both store roundings
@@ -1828,18 +1842,6 @@ void case_zs_blits() {
         std::memcpy(&g_ref[z.ref.mem.vram], v.data(), v.size());
         return z;
     };
-    auto same = [](const Zs& z, const char* what) {
-        finish();
-        const uint32_t bpe = P::fmt_info(z.card.fmt).bytes, n = z.card.width * z.card.height;
-        std::vector<uint8_t> back(size_t{n} * bpe);
-        P::Texture zt;
-        zt.fmt = z.card.fmt, zt.width = z.card.width, zt.height = z.card.height, zt.driver_zs = true, zt.mem = z.card.mem;
-        check(dev()->pipe_tex_read(dev(), zt, 0, 0, 0, 0, zt.width, zt.height, back.data()), "pipe_tex_read depth");
-        uint32_t bad = 0, first = 0;
-        for (uint32_t i = 0; i < n; ++i)
-            if (std::memcmp(&back[size_t{i} * bpe], &g_ref[z.ref.mem.vram + uint64_t{i} * bpe], bpe) && !bad++) first = i;
-        check(!bad, "%s: %u of %u words differ, first at %u,%u", what, bad, n, first % zt.width, first / zt.width);
-    };
     for (uint32_t round = 0; round < 16; ++round) {
         const PipeFmt f = rnd() % 2 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
         const bool sswz = rnd() % 2, dswz = rnd() % 2, exact = round < 6;
@@ -1868,7 +1870,7 @@ void case_zs_blits() {
             std::snprintf(what, sizeof(what), "depth blit fmt %u, %s, %s to %s, %dx%d at %d,%d from %dx%d at %d,%d%s%s%s", unsigned(f),
                           m == 1 ? "depth" : m == 2 ? "stencil" : "both", sswz ? "swizzled" : "linear", dswz ? "swizzled" : "linear",
                           dw, dh, dx, dy, bw, bh, sx, sy, mx ? ", mirrored x" : "", my ? ", mirrored y" : "", down ? ", truncating" : "");
-            same(dst, what);
+            compare_zs(dst, what);
         }
     }
     g_m->cfg.round_down = false;
@@ -1881,7 +1883,62 @@ void case_zs_blits() {
     P::Blit bl = n::blit_of(dr, sr, abi::PipeFilter::kNearest, false, true);
     bl.mask = abi::kPipeBlitDepth | abi::kPipeBlitStencil;
     check(gpu::sw::sw_pipe_blit_region(g_ref.data(), g_ref.size(), dst.ref, src.ref, bl), "software depth blit");
-    same(dst, "depth pipe_blit");
+    compare_zs(dst, "depth pipe_blit");
+}
+
+// Clears CLEAR_SURFACE can't take, drawn: per-target colour masks (NV4x; NV3x declines), unorm under both store
+// roundings and FP16; a partial stencil write mask, alone and with colour and depth; depth with writes off untouched
+void case_masked_clears() {
+    const bool c40 = g_cfg->curie;
+    for (int down = 0; down < 2; ++down) {
+        g_m->cfg.round_down = down;
+        const PipeFmt f = c40 && down && rnd() % 2 ? PipeFmt::kR16G16B16A16Float : rnd() % 2 ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm;
+        const uint32_t n = c40 ? 2 + rnd() % 3 : 2;
+        Scene sc(24, 20);
+        for (uint32_t i = 0; i < n; ++i) sc.color(i, f);
+        sc.clear(abi::kPipeClearColor, {0.1f, 0.2f, 0.3f, 0.4f});
+        for (uint32_t i = 0; i < n; ++i) sc.st.blend[i].color_mask = uint8_t(i ? rnd() % 16 : 0x5 + (rnd() % 2) * 8);
+        sc.st.blend[1].color_mask = uint8_t(sc.st.blend[0].color_mask ^ (1 + rnd() % 15)); // masks differ
+        sc.st.scissor = {uint32_t(rnd() % 8), uint32_t(rnd() % 6), 6 + uint32_t(rnd() % 12), 5 + uint32_t(rnd() % 10)};
+        const float c[4] = {float(rnd() % 1000) / 999.0f, float(rnd() % 1000) / 999.0f, float(rnd() % 1000) / 999.0f, float(rnd() % 1000) / 999.0f};
+        if (!c40) {
+            P::State a = sc.st;
+            P::Clear cl;
+            cl.mask = abi::kPipeClearColor;
+            for (uint32_t i = 0; i < 4; ++i) cl.color[i] = c[i];
+            a.scissor_en = true;
+            check(!dev()->pipe_clear(dev(), a, cl), "per-target masks declined on NV3x");
+            continue;
+        }
+        const uint64_t draws = g_dev->p3d.clear_draws;
+        sc.clear(abi::kPipeClearColor, {c[0], c[1], c[2], c[3]}, 1.0f, 0, true, true);
+        check(g_dev->p3d.clear_draws == draws + 1, "per-target masks drawn");
+        char what[96];
+        std::snprintf(what, sizeof(what), "per-target masks, fmt %u, %u targets%s", unsigned(f), n, down ? ", truncating" : "");
+        compare(sc, what, 0);
+    }
+    g_m->cfg.round_down = false;
+    for (uint32_t round = 0; round < 4; ++round) {
+        Scene sc(24, 20);
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        Zs z = depth_target(PipeFmt::kZ24UnormS8Uint, 24, 20);
+        sc.zs = &z;
+        sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil, {0, 0, 0, 1}, 0.25f, uint8_t(rnd()));
+        const uint8_t wm = uint8_t(1 + rnd() % 254), sv = uint8_t(rnd());
+        sc.st.ds.front.writemask = sc.st.ds.back.writemask = wm;
+        sc.st.ds.depth_write = round & 1;
+        sc.st.blend[0].color_mask = 0xf;
+        sc.st.scissor = {uint32_t(rnd() % 8), uint32_t(rnd() % 6), 6 + uint32_t(rnd() % 12), 5 + uint32_t(rnd() % 10)};
+        const uint32_t mask = abi::kPipeClearStencil | (round >= 2 ? abi::kPipeClearColor | abi::kPipeClearDepth : 0u);
+        const uint64_t draws = g_dev->p3d.clear_draws;
+        sc.clear(mask, {0.5f, 0.25f, 0.75f, 1}, 0.75f, sv, round >= 2, true);
+        check(g_dev->p3d.clear_draws == draws + 1, "stencil write mask drawn");
+        char what[96];
+        std::snprintf(what, sizeof(what), "stencil write mask 0x%02x%s%s%s", wm, round >= 2 ? ", colour and depth" : "",
+                      round & 1 ? "" : ", depth writes off", round >= 2 ? ", scissored" : "");
+        if (round >= 2) compare(sc, what, 0); // colour untouched by stencil alone
+        compare_zs(z, what);
+    }
 }
 
 // The copy program alone on the fragment program model, its real words: every R5G6B5 word, A8R8G8B8 words of all
@@ -2482,6 +2539,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("textures", case_textures);
     run("blits", case_blits);
     run("depth blits", case_zs_blits);
+    run("masked clears", case_masked_clears);
     run("wrap modes", case_wrap_modes);
     run("uniform index", case_uniform_index);
     run("derivatives", case_derivatives);

@@ -308,7 +308,7 @@ struct PipeCtx {
     uint64_t tall_copies = 0;            // draws and clears into swizzled levels 1 pixel wide
     uint64_t tall_mem = 0, tall_bytes = 0; // their scratch copies (vram_take), grown as needed, kept
     Meta* meta = nullptr;                // made on the first blit, kept
-    uint64_t blit_draws = 0;
+    uint64_t blit_draws = 0, clear_draws = 0; // meta draws: blits, masked clears
 };
 
 inline bool same_targets(const Targets& a, const Targets& b) {
@@ -1663,11 +1663,17 @@ template <typename D> bool clear_draw(D* d, const Targets& t, const float* rgba,
     return !d->dead;
 }
 
+template <typename D> bool clear_meta(D* d, const P::State& st, const P::Clear& cl, bool colour, uint8_t smask, const char*& why);
 template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, const char*& why) {
     const bool nomask = cl.mask & abi::kPipeClearNoMasks;
+    // per-target colour masks: drawn (NV4x MRT_COLOR_MASK)
+    bool per = false;
+    for (uint32_t i = 1; (cl.mask & abi::kPipeClearColor) && !nomask && i < st.ncolor; ++i)
+        per |= (st.blend[i].color_mask & 0xf) != (st.blend[0].color_mask & 0xf);
+    if (per && !curie(d)) return refuse(why, "clear: per-target masks (NV3x)");
     Targets t;
     uint32_t w = kMaxTexSize, h = kMaxTexSize, buffers = 0, color = 0, zs = 0;
-    uint8_t drawn = 0; // float colour channels, drawn
+    uint8_t drawn = 0, smask = 0; // float colour channels drawn; a partial stencil write mask
     bool zs_convert = false, zs_whole = false;
     TallRt tr;
     const bool zs_cleared = cl.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil);
@@ -1688,9 +1694,7 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
             if (i && code != t.color[0].fmt) return refuse(why, "clear: colour targets of different formats");
             if (i && (swz != t.swizzled || (swz && (sw != w || sh != h)))) return refuse(why, "clear: colour targets of different layouts");
             t.swizzled = swz;
-            const uint8_t bm = nomask ? 0xf : st.blend[i].color_mask & 0xf;
-            if (i && bm != m) return refuse(why, "clear: per-target masks");
-            m = bm;
+            m = nomask ? 0xf : st.blend[i].color_mask & 0xf;
             w = sw < w ? sw : w, h = sh < h ? sh : h;
         }
         t.colors = st.ncolor;
@@ -1708,7 +1712,8 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
         case kRtG8B8: color = g << 8 | r, chan = (m & 1 ? kClearB : 0u) | (m & 2 ? kClearG : 0u); break;
         default: color = a << 24 | r << 16 | g << 8 | bl; break;
         }
-        if (t.colors && rt_float(t.color[0].fmt)) drawn = m;
+        if (per) {
+        } else if (t.colors && rt_float(t.color[0].fmt)) drawn = m;
         else if (t.colors) buffers |= chan;
     }
     if (zs_cleared) {
@@ -1718,9 +1723,11 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
         if (ms && !ms_zeta(z, ns, t.zeta, why)) return false;
         if (!code || (!ms && !z.driver_zs) || (z.mem.vram & 63) || z.mem.vram > 0xffffffffu) return refuse(why, "clear: depth target");
         if (!ms && !zs_layout(d, z, t.colors != 0, t.swizzled, w, h, zs_convert, why)) return false;
-        const bool cd = cl.mask & abi::kPipeClearDepth, cs = (cl.mask & abi::kPipeClearStencil) && code == kRtZ24S8;
-        if (!nomask && cd && !st.ds.depth_write) return refuse(why, "clear: depth write mask");
-        if (!nomask && cs && st.ds.front.writemask != 0xff) return refuse(why, "clear: stencil write mask");
+        // a partial stencil write mask is drawn (UNVERIFIED whether CLEAR_SURFACE follows STENCIL_MASK)
+        const bool cd = (cl.mask & abi::kPipeClearDepth) && (nomask || st.ds.depth_write);
+        const uint8_t sm = (cl.mask & abi::kPipeClearStencil) && code == kRtZ24S8 ? nomask ? 0xff : st.ds.front.writemask : 0;
+        const bool cs = sm == 0xff;
+        smask = sm == 0xff ? 0 : sm;
         const double dv = cl.depth > 0 ? cl.depth < 1 ? cl.depth : 1.0 : 0.0;
         zs = code == kRtZ16 ? static_cast<uint32_t>(dv * 65535.0 + 0.5) : static_cast<uint32_t>(dv * 16777215.0 + 0.5) << 8 | cl.stencil;
         buffers |= (cd ? kClearDepth : 0u) | (cs ? kClearStencil : 0u);
@@ -1731,9 +1738,10 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
         zs_whole = !ms && cd && (cs || code == kRtZ16) && w == z.width && h == z.height &&
                    (!st.scissor_en || (!st.scissor.x && !st.scissor.y && st.scissor.w >= w && st.scissor.h >= h));
     }
-    if (!buffers && !drawn) return true;
+    if (!buffers && !drawn && !per && !smask) return true;
     if (d->dead) return refuse(why, "clear: engine lost");
     if (st.scissor_en && (!st.scissor.w || !st.scissor.h || st.scissor.x >= w || st.scissor.y >= h)) return true;
+    if (!buffers && !drawn) return clear_meta(d, st, cl, per, smask, why);
     if (zs_convert && zs_whole) zs_mark(d, st.zs.mem, st.zs.fmt, st.zs.width, st.zs.height, t.swizzled);
     else if (zs_convert && !zs_relayout(d, st.zs.mem, st.zs.fmt, st.zs.width, st.zs.height, t.swizzled)) return refuse(why, "clear: depth buffer layout");
     t.width = w, t.height = h, t.samples = ns;
@@ -1746,7 +1754,8 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
     drew(d);
     if (!tall_end(d, tr, t)) return refuse(why, "clear: engine lost");
     note_writes(d->p3d, st);
-    return !d->dead || refuse(why, "clear: engine lost");
+    if (d->dead) return refuse(why, "clear: engine lost");
+    return (!per && !smask) || clear_meta(d, st, cl, per, smask, why);
 }
 
 // ---- occlusion queries (nv30_query.c): QUERY_RESET at begin, a report per interval at end ----
@@ -1881,9 +1890,15 @@ inline void meta_vs_module(S::Module& m) {
 
 // Fragment programs of the blits: key bit 0 a 3D source; bits 4-5 the destination's unorm fields the texel is rounded
 // to (1: 8 bits, 2: R5G6B5), stored a quarter LSB above as copy_fp does, so truncating and rounding ROPs agree
-enum : uint32_t { kMeta3d = 1, kMetaQ8 = 1u << 4, kMetaQ565 = 2u << 4 };
+enum : uint32_t { kMeta3d = 1, kMetaQ8 = 1u << 4, kMetaQ565 = 2u << 4, kMetaClear = 1u << 8 };
+// clears (kMetaClear): the colour of constant 0 into targets 0 .. key >> 9
 inline void meta_fs_module(S::Module& m, uint32_t key) {
     m.stage = S::Stage::kFragment;
+    if (key & kMetaClear) {
+        m.cbuf(0, 1);
+        for (uint8_t i = 0; i < (key >> 9 & 7); ++i) m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kColor, i)), S::csrc(0, 0));
+        return;
+    }
     const S::TexTarget tg = key & kMeta3d ? S::TexTarget::k3D : S::TexTarget::k2D;
     const uint32_t tc = m.input(S::Sem::kGeneric, 0), o = m.output(S::Sem::kColor), t = m.temp();
     m.sampler(0, tg);
@@ -2039,6 +2054,59 @@ inline P::Blit blit_of(const P::Rect& dr, const P::Rect& sr, abi::PipeFilter fil
     b.src[1] = static_cast<int32_t>(mirror_y ? sr.y + sr.h : sr.y), b.src[3] = static_cast<int32_t>(mirror_y ? sr.y : sr.y + sr.h);
     b.clip = dr, b.filter = filter;
     return b;
+}
+
+// Clears the CLEAR_SURFACE can't take (per-target colour masks, a partial stencil write mask) as a quad over the
+// targets through the draw path: the colour from a constant, unorm fields a quarter LSB above as the blits round;
+// the stencil value REPLACEd under its write mask
+template <typename D> bool clear_meta(D* d, const P::State& st, const P::Clear& cl, bool colour, uint8_t smask, const char*& why) {
+    const uint32_t n = colour ? st.ncolor : 0u;
+    P::State* m = meta_state(d, kMetaClear | (n ? n : 1u) << 9, why);
+    if (!m) return false;
+    uint32_t w = kMaxTexSize, h = kMaxTexSize;
+    for (uint32_t i = 0; i < n; ++i) {
+        const P::Surface& c = st.color[i];
+        m->color[i] = c, m->blend[i].color_mask = (cl.mask & abi::kPipeClearNoMasks) ? 0xfu : st.blend[i].color_mask & 0xfu;
+        const uint32_t cw = c.tex_width ? mip(c.tex_width, c.level) : c.width, ch = c.tex_width ? mip(c.tex_height, c.level) : c.height;
+        w = cw < w ? cw : w, h = ch < h ? ch : h;
+    }
+    m->ncolor = n;
+    float k[4];
+    const uint32_t code = n ? rt_color(st.color[0].fmt, trait_rt_r8_as_b8(d), curie(d)) : 0u;
+    for (uint32_t i = 0; i < 4; ++i) {
+        const float v = cl.color[i], mx = code == kRtR5G6B5 ? (i == 1 ? 63.0f : i == 3 ? 1.0f : 31.0f) : 255.0f;
+        const float q = __builtin_floorf((v > 0 ? v < 1 ? v : 1.0f : 0.0f) * mx + 0.5f);
+        k[i] = !code || rt_float(code) ? v : (q + 0.25f) / mx;
+    }
+    m->cb[1][0].cpu = reinterpret_cast<const uint8_t*>(k), m->cb[1][0].bytes = sizeof(k);
+    if (smask) {
+        m->zs = st.zs, m->ds.stencil = true;
+        P::Stencil s;
+        s.func = abi::PipeCompare::kAlways, s.ref = cl.stencil, s.writemask = smask;
+        s.fail = s.zfail = s.zpass = abi::PipeStencilOp::kReplace;
+        m->ds.front = m->ds.back = s;
+        w = st.zs.width < w ? st.zs.width : w, h = st.zs.height < h ? st.zs.height : h;
+    }
+    m->vp = {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f};
+    m->scissor_en = st.scissor_en, m->scissor = st.scissor;
+    m->rs.cull = abi::PipeCull::kNone;
+    uint32_t off;
+    if (!fp_place(d, 4 * 32, off)) return refuse(why, "clear: program memory");
+    volatile uint32_t* v = reinterpret_cast<volatile uint32_t*>(vram_cpu(d, off));
+    static constexpr float kQuad[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    for (uint32_t c = 0; c < 4; ++c) {
+        const float vtx[8] = {kQuad[c][0], kQuad[c][1], 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+        for (uint32_t e = 0; e < 8; ++e)
+            v[8 * c + e] = trait_vertex_fetch_be(d) ? abi::cpu_to_be32(fbits(vtx[e])) : abi::cpu_to_le32(fbits(vtx[e]));
+    }
+    m->vb[0].mem = {off, 4 * 32}, m->vb[0].stride = 32;
+    m->attrib[0] = {0, 0, PipeFmt::kR32G32B32A32Float, 0}, m->attrib[1] = {1, 0, PipeFmt::kR32G32B32A32Float, 16};
+    m->nattrib = 2;
+    P::Draw dr;
+    dr.prim = abi::PipePrim::kQuads, dr.count = 4;
+    if (!draw(d, *m, dr, why)) return false;
+    ++d->p3d.clear_draws;
+    return true;
 }
 
 // ---- the FbDev hooks ----
