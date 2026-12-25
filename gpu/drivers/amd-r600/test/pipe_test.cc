@@ -2657,7 +2657,8 @@ int main(int argc, char** argv) {
             } kPinned[] = {
                 // the software pipe's depth of a triangle clipped at W, depth clamp (vertex 3 at W -0.114): 26
                 // depths 2.5e-4 too high, the card within 1.2e-5 of the exact value
-                {"RV730", case_clipping, "clipping", 0x62e5d1a8, "sw_pipe depth-clamp precision, see docs/R600.md"},
+                {"RV730", case_clipping, "clipping", 0x62e5d1a8,
+                 "sw_pipe depth-clamp precision: window depth from clipped small-w vertices, exact 0.2427354 at (40,15)"},
             };
             for (const auto& p : kPinned) {
                 if (card != p.card) continue;
