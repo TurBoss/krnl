@@ -6,6 +6,7 @@
 //   mkdir -p objs && g++ -std=c++20 -O2 -Wall -Wextra -Werror -DKRNL_WIFI_HOST_TEST -Iinclude -Inet scripts/test-wifi.cc net/wifi/crypto.cc net/wifi/wifi.cc -o objs/test-wifi && objs/test-wifi
 
 #include <cstdio>
+#include <utility>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -1115,9 +1116,79 @@ void test_disassoc_during_auth() {
     CHECK(sta.state == WifiState::kError);
 }
 
+// Time and an access point around the station: beacons, answers to probes and to an open association.
+void run_ap(WifiSta& sta, MockRadio& mr, uint32_t& now, uint32_t ms, bool present) {
+    const uint8_t ap[6]{0x10, 0x20, 0x30, 0x40, 0x50, 0x60};
+    const auto beacon = make_beacon(ap, "Cafe", 6, false, false);
+    for (const uint32_t end = now + ms; now != end; now += 50) {
+        const auto sent = std::exchange(mr.tx_log, {});
+        if (present && mr.cur_freq == 2437) {
+            for (const Frame& f : sent) {
+                const uint16_t type = rd_le16(f.data.data()) & (kFcTypeMask | kFcSubtypeMask);
+                std::vector<uint8_t> reply;
+                if (type == (kFcTypeMgmt | kFcAuth)) reply = make_auth_resp(ap, sta.radio.mac, kAuthOpen, 2, 0);
+                else if (type == (kFcTypeMgmt | kFcAssocReq)) reply = make_assoc_resp(ap, sta.radio.mac, 0, 1);
+                if (!reply.empty()) sta.rx_80211_frame(reply.data(), reply.size(), -42, now);
+            }
+            if (now % 100 == 0) sta.rx_80211_frame(beacon.data(), beacon.size(), -42, now);
+        }
+        sta.tick(now);
+    }
+}
+
+void test_reconnect() {
+    const uint8_t mac[6]{0, 0x24, 0x2b, 0xf2, 0xf2, 0x95};
+    MockRadio mr;
+    uint32_t rng = 5, now = 1000;
+    WifiSta sta;
+    init_sta(sta, mr, rng, mac);
+    sta.radio.hears_beacons = true;
+    // no network yet: the station keeps on looking
+    CHECK(sta.connect_open(reinterpret_cast<const uint8_t*>("Cafe"), 4, now) == 0);
+    run_ap(sta, mr, now, 20000, false);
+    CHECK(sta.state != WifiState::kConnected && sta.reconnects >= 2);
+    run_ap(sta, mr, now, 20000, true);
+    CHECK(sta.state == WifiState::kConnected && sta.reconnects == 0);
+    // an idle link stays up
+    run_ap(sta, mr, now, 60000, true);
+    CHECK(sta.state == WifiState::kConnected);
+    // the access point disappears and comes back
+    run_ap(sta, mr, now, 6000, false);
+    CHECK(sta.state == WifiState::kConnected && sta.unheard > 0);
+    run_ap(sta, mr, now, 2000, false);
+    CHECK(sta.state == WifiState::kError && std::strcmp(sta.last_error, "beacon_loss") == 0);
+    run_ap(sta, mr, now, 10000, true);
+    CHECK(sta.state == WifiState::kConnected);
+    // the end of a connection by the access point
+    const uint8_t ap[6]{0x10, 0x20, 0x30, 0x40, 0x50, 0x60};
+    auto deauth = make_auth_resp(ap, mac, 7, 0, 0);
+    deauth.resize(26);
+    wr_le16(deauth.data(), kFcTypeMgmt | kFcDeauth);
+    sta.rx_80211_frame(deauth.data(), deauth.size(), -42, now);
+    CHECK(sta.state == WifiState::kError);
+    run_ap(sta, mr, now, 10000, true);
+    CHECK(sta.state == WifiState::kConnected);
+    // the radio off and on, then nothing more once the user leaves the network or does not want it
+    CHECK(sta.set_radio_on(false) == 0);
+    run_ap(sta, mr, now, 10000, true);
+    CHECK(sta.state == WifiState::kIdle);
+    CHECK(sta.set_radio_on(true) == 0);
+    run_ap(sta, mr, now, 10000, true);
+    CHECK(sta.state == WifiState::kConnected);
+    sta.set_auto_reconnect(false);
+    sta.rx_80211_frame(deauth.data(), deauth.size(), -42, now);
+    run_ap(sta, mr, now, 70000, true);
+    CHECK(sta.state == WifiState::kError);
+    sta.set_auto_reconnect(true);
+    sta.disconnect();
+    run_ap(sta, mr, now, 70000, true);
+    CHECK(sta.state == WifiState::kIdle);
+}
+
 } // namespace
 
 int main() {
+    test_reconnect();
     test_frame_protection();
     test_open_ap();
     test_wep_shared_key();
