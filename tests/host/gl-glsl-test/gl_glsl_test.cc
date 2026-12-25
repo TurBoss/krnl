@@ -2295,6 +2295,17 @@ void test_geometry() {
     glFinish();
     CHECK(near(read_px(8, 24), 0xff800000u, 2) || near(read_px(8, 40), 0xff800000u, 2));
     CHECK(near(read_px(48, 32), 0xff000080u, 2));
+    // Modes the GS input type does not take, quads and polygons none (GL 3.2 compatibility section 2.12.2)
+    for (GLenum m : {GL_QUADS, GL_QUAD_STRIP, GL_POLYGON, GL_LINES, GL_POINTS, GL_TRIANGLES_ADJACENCY}) {
+        glDrawArrays(m, 0, 6);
+        CHECK(take_err() == GL_INVALID_OPERATION);
+    }
+    glDrawElements(GL_QUADS, 4, GL_UNSIGNED_INT, idx + 4);
+    CHECK(take_err() == GL_INVALID_OPERATION);
+    glBegin(GL_POLYGON);
+    CHECK(take_err() == GL_INVALID_OPERATION);
+    glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+    CHECK(take_err() == GL_NO_ERROR);
     // Adjacent vertices: with a shader as inputs, without one ignored
     const GLuint adj = gs_program(vs,
         "#version 150\nlayout(lines_adjacency) in; layout(points, max_vertices = 1) out; in vec4 vcol[4]; out vec4 col; out vec4 ends;\n"
