@@ -110,8 +110,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
             if (client_page && msg.len >= sizeof(abi::StatInfo)) {
-                auto* st = reinterpret_cast<abi::StatInfo*>(client_page + msg.shm_offset);
-                *st = abi::StatInfo{2, 0666, 0, 0};
+                const abi::StatInfo st{2, 0666, 0, 0};
+                __builtin_memcpy(client_page + msg.shm_offset, &st, sizeof(st));
                 status = static_cast<uint32_t>(abi::kErrOk);
             } else {
                 status = static_cast<uint32_t>(abi::kErrInval);

@@ -281,7 +281,8 @@ uint8_t* client_data(abi::IoRing& ring, const DrmClientCtx& cctx, const abi::Drm
     if (!client_can_use_shm(cctx, req.cs_shm_id)) return status = abi::kErrPerm, nullptr;
     char* base = map_client_shm(ring, req.cs_shm_id);
     const uint64_t size = base ? g_shm.entry(req.cs_shm_id)->size : 0u;
-    if (!base || req.cs_shm_off > size || need > size - req.cs_shm_off) return nullptr;
+    // Replies are written in words: an aligned window keeps strict-alignment CPUs from trapping on them.
+    if (!base || req.cs_shm_off > size || need > size - req.cs_shm_off || (req.cs_shm_off & 7u)) return nullptr;
     if (avail) *avail = size - req.cs_shm_off;
     status = 0;
     return reinterpret_cast<uint8_t*>(base) + req.cs_shm_off;
