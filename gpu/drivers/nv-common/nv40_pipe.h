@@ -857,7 +857,6 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         return refuse(why, "draw: stipple of polygon edges");
     if (rs.offset_clamp != 0.0f && (rs.flags & (abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint)))
         return refuse(why, "draw: polygon offset clamp");
-    if (st.ds.bounds) return refuse(why, "draw: depth bounds");
     // targets: one colour format, the smallest size of them all
     Targets& t = p.t;
     const bool r8b8 = trait_rt_r8_as_b8(d);
@@ -897,6 +896,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         p.stencil = st.ds.stencil && code == kRtZ24S8;
     }
     if (!st.ncolor && !t.has_zeta) return refuse(why, "draw: no target");
+    if (st.ds.bounds && t.has_zeta && !trait_depth_bounds(d)) return refuse(why, "draw: depth bounds test");
     if (ns > 1 && trait_gpu_big_endian(d) && t.has_zeta && t.zeta.fmt == kRtZ16 && st.ncolor && t.color[0].fmt != kRtR5G6B5)
         return refuse(why, "draw: Z16 with a colour target of another size"); // RSX: equal bytes per pixel
     t.width = p.rt_w, t.height = p.rt_h, t.samples = ns;
@@ -1349,10 +1349,16 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
     add(d, kPolygonOffsetLineEnable, (rs.flags & abi::kPipeRsOffsetLine) != 0);
     add(d, kPolygonOffsetFillEnable, (rs.flags & abi::kPipeRsOffsetFill) != 0);
     add(d, kPolygonOffsetFactor, fbits(rs.offset_factor)), add(d, kPolygonOffsetUnits, fbits(rs.offset_units * 2.0f));
-    // depth writes without the test: a test that always passes
+    // depth writes or bounds without the test: a test that always passes (UNVERIFIED whether the bounds read the
+    // depth buffer with the test off)
+    const bool zb = z && ds.bounds && trait_depth_bounds(d);
     add(d, kDepthFunc, z && !ds.depth_test ? kGlNever + 7 : gl_compare(ds.depth_func));
     add(d, kDepthWriteEnable, z && ds.depth_write ? 1u : 0u);
-    add(d, kDepthTestEnable, z && (ds.depth_test || ds.depth_write) ? 1u : 0u);
+    add(d, kDepthTestEnable, z && (ds.depth_test || ds.depth_write || zb) ? 1u : 0u);
+    if (trait_depth_bounds(d)) { // the stored depth in [zmin, zmax]; without a depth buffer every sample passes
+        add(d, kDepthBoundsTestEnable, zb ? 1u : 0u);
+        add(d, kDepthBoundsZmin, fbits(ds.zmin)), add(d, kDepthBoundsZmax, fbits(ds.zmax));
+    }
     add(d, kVpClipPlanesEnable, p.clip_planes);
     add(d, kPolygonModeFront, kGlFill - static_cast<uint32_t>(rs.poly_front)), add(d, kPolygonModeBack, kGlFill - static_cast<uint32_t>(rs.poly_back));
     add(d, kCullFace, rs.cull == abi::PipeCull::kFront ? kGlFront : rs.cull == abi::PipeCull::kBack ? kGlBack : kGlFrontAndBack);
@@ -2402,6 +2408,7 @@ template <typename D> struct PipeHooks {
         c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
         c.max_clip_distances = 6; // VP_CLIP_PLANES_ENABLE slots
         if (c40) c.features2 |= abi::kPipeFeat2MirrorClamp; // TEX_WRAP 6
+        if (trait_depth_bounds(dev3d<D>(b))) c.features2 |= abi::kPipeFeat2DepthBounds;
         // 2x and 4x (nv30_screen.c), resolved by drawing: 2x diagonal (UNVERIFIED which one), 4x the square grid
         // measured in g70-validation.md; x | y << 4 in 1/16 pixel, sample s at the s-th texel of its pixel's block
         c.sample_counts = 1 | 2 | 4;

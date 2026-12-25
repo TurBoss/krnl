@@ -7,6 +7,7 @@
 namespace fb::curie {
 
 bool curie(const CurieDev* d) { return is_nv40(d); }
+bool depth_bounds(const CurieDev* d) { return d->chipset >= 0x35; } // the NV35 class (0x0497) and NV4x
 uint32_t obj_3d(const CurieDev*) { return kHandle + kObj3d; }
 uint32_t dma_vram(const CurieDev*) { return kHandle + kObjDma3d; }
 uint32_t dma_gart(const CurieDev*) { return kHandle + kObjDma3d; } // the pipe's memory is all video memory

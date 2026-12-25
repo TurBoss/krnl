@@ -162,7 +162,7 @@ void open_dev(const DevCfg& c) {
     delete g_dev;
     delete g_m;
     nv40model::Config mc;
-    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be, mc.stipple_rsx = c.be, mc.depth_alias_faults = c.be, mc.identity_remap = c.be, mc.x16_unsigned = c.be, mc.rt_change_kick = c.curie && !c.be;
+    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be, mc.stipple_rsx = c.be, mc.depth_alias_faults = c.be, mc.identity_remap = c.be, mc.x16_unsigned = c.be, mc.depth_bounds = c.curie, mc.rt_change_kick = c.curie && !c.be;
     mc.obj_3d = 0x31337000, mc.dma_vram = 0xfeed0000, mc.dma_gart = 0xfeed0001, mc.dma_sem = 0x66626660;
     mc.dma_query = kDmaQuery, mc.query_base = kQueryArea, mc.query_bytes = kQueryBytes;
     mc.push_base = c.push_base, mc.push_in_gart = c.push_in_gart, mc.push_off = c.push_in_gart ? 0x8000 : kPushOff;
@@ -753,6 +753,59 @@ void case_depth_stencil(PipeFmt zfmt) {
     sc.st.rs.cull = abi::PipeCull::kBack;
     sc.draw(PipePrim::kTriangles, 48);
     compare(sc, zfmt == PipeFmt::kZ16Unorm ? "depth Z16" : "depth and stencil", 0);
+}
+
+// Depth bounds on the stored depth: random bounds over a drawn depth buffer, stencil counting the passing samples (no
+// updates where the bounds fail), with and without a depth test, and a pass that shows the stencil (Z24S8); declined
+// without the class's methods (NV30, NV34)
+void case_depth_bounds(PipeFmt zfmt) {
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, zfmt == PipeFmt::kZ16Unorm ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm);
+    Zs z = depth_target(zfmt, sc.w, sc.h);
+    sc.zs = &z;
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 3 * 40; ++i) {
+        pos.insert(pos.end(), {frand(-1, 1), frand(-1, 1), frand(-1, 1), 1.0f});
+        col.push_back(rnd() | 0xff000000u);
+    }
+    for (uint32_t i = 0; i < 6; ++i) // a full-screen quad of two triangles
+        pos.insert(pos.end(), {i == 1 || i >= 4 ? 3.0f : -1.0f, i == 2 || i == 5 ? 3.0f : -1.0f, 0.9f, 1.0f}), col.push_back(0xff40c0ffu);
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil, {0.2f, 0.2f, 0.2f, 1}, 0.75f, 0);
+    P::DepthStencil& ds = sc.st.ds;
+    sc.st.rs.cull = abi::PipeCull::kNone;
+    ds.depth_test = ds.depth_write = true, ds.depth_func = abi::PipeCompare::kLess;
+    sc.draw(PipePrim::kTriangles, 48);
+    const bool has = g_cfg->curie;
+    abi::PipeCaps pc{};
+    dev()->pipe_caps(dev(), pc);
+    check(has == ((pc.features2 & abi::kPipeFeat2DepthBounds) != 0), "depth bounds cap");
+    ds.bounds = true;
+    ds.stencil = true;
+    ds.front = ds.back = {abi::PipeCompare::kAlways, abi::PipeStencilOp::kKeep, abi::PipeStencilOp::kIncrSat, abi::PipeStencilOp::kIncrSat, 0, 0xff, 0xff};
+    for (uint32_t i = 0; i < 4; ++i) {
+        // off the depth values' grid: the bounds compare to the normalized stored depth, a tie either way
+        ds.zmin = frand(0.0f, 0.6f) + 1.3e-4f, ds.zmax = ds.zmin + frand(0.05f, 0.5f);
+        ds.depth_test = i & 1, ds.depth_write = i == 1;
+        ds.depth_func = abi::PipeCompare::kGreater;
+        if (!has) {
+            P::State a, b;
+            sc.states(a, b);
+            P::Draw dr;
+            dr.prim = PipePrim::kTriangles, dr.count = 24;
+            return void(check(!dev()->pipe_draw_supported(dev(), a, dr), "depth bounds declined without the methods"));
+        }
+        sc.draw(PipePrim::kTriangles, 24, 48 + 12 * i);
+    }
+    ds.bounds = false, ds.depth_test = false;
+    ds.front.func = ds.back.func = abi::PipeCompare::kLess, ds.front.ref = ds.back.ref = 0, ds.front.zpass = ds.back.zpass = abi::PipeStencilOp::kKeep;
+    if (zfmt != PipeFmt::kZ16Unorm) sc.draw(PipePrim::kTriangles, 6, 120); // where some bounds passed (Z24S8)
+    compare(sc, zfmt == PipeFmt::kZ16Unorm ? "depth bounds Z16" : "depth bounds", 0);
 }
 
 // Blend factors and equations with colour masks
@@ -2907,6 +2960,8 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("clip distances", case_clip_distances);
     run("depth", [] { case_depth_stencil(PipeFmt::kZ24UnormS8Uint); });
     run("depth Z16", [] { case_depth_stencil(PipeFmt::kZ16Unorm); });
+    run("depth bounds", [] { case_depth_bounds(PipeFmt::kZ24UnormS8Uint); });
+    run("depth bounds Z16", [] { case_depth_bounds(PipeFmt::kZ16Unorm); });
     run("blend", case_blend);
     run("logic op", [] { case_logic_op(PipeFmt::kB8G8R8A8Unorm); case_logic_op(PipeFmt::kB5G6R5Unorm); });
     run("textures", case_textures);

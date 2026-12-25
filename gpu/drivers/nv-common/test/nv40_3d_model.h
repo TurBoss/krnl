@@ -41,6 +41,7 @@ struct Config {
     bool identity_remap = false;  // 16-bit and float textures remap with identity inputs only (RSX)
     bool x16_unsigned = false;    // X16 ignores the SIGNED bits (RSX, rpcs3 Common/TextureUtils.cpp:1309)
     bool rt_change_kick = false;  // render targets change only in a new submission after drawing (desktop NV4x)
+    bool depth_bounds = true;     // DEPTH_BOUNDS_TEST_* (the NV35 and NV40 classes, rnndb)
     bool round_down = false;      // unorm stores truncate, FP16 texels and registers round toward zero (UNVERIFIED which)
     uint32_t obj_3d = 0, dma_vram = 0, dma_gart = 0, dma_sem = 0;
     uint32_t dma_query = 0, query_base = 0, query_bytes = 0; // the query DMA object: video memory at query_base
@@ -154,7 +155,7 @@ private:
     static bool known_state(uint32_t m) {
         static const uint32_t kRanges[][2] = {
             {0x0180, 0x01bc}, {0x0200, 0x0224}, {0x022c, 0x0230}, {0x023c, 0x0240}, {0x0280, 0x0290}, {0x02b8, 0x02c8},
-            {0x0300, 0x0348}, {0x0348, 0x0368}, {0x0368, 0x037c}, {0x0394, 0x039c}, {0x03b0, 0x03b4}, {0x03b8, 0x03c0},
+            {0x0300, 0x0348}, {0x0348, 0x0368}, {0x0368, 0x037c}, {0x0380, 0x038c}, {0x0394, 0x039c}, {0x03b0, 0x03b4}, {0x03b8, 0x03c0},
             {0x08c0, 0x08c8}, {0x08e4, 0x08e8}, {0x08fc, 0x0900}, {0x0a00, 0x0a08}, {0x0a20, 0x0a40}, {0x0a60, 0x0a80},
             {0x0b40, 0x0b44}, {0x142c, 0x1430}, {0x1450, 0x1458}, {0x1478, 0x1500}, {0x1680, 0x16c0}, {0x1710, 0x171c},
             {0x173c, 0x1780}, {0x17e0, 0x17ec}, {0x181c, 0x1824}, {0x1828, 0x1840}, {0x1840, 0x1880}, {0x1a00, 0x1c00},
@@ -257,6 +258,8 @@ private:
         if (!cfg.curie && (m == n::kZetaPitch || (m >= 0x0280 && m < 0x0290) || m == n::kVpAttribEn || m == n::kVpResultEn ||
                            (m >= n::kTexSize1 && m < n::kTexSize1 + 0x40) || m == n::kDmaColor2 || m == n::kDmaColor3))
             return fail("NV40 method on the NV30 class: " + hex(m));
+        if (!cfg.depth_bounds && m >= n::kDepthBoundsTestEnable && m <= n::kDepthBoundsZmax)
+            return fail("DEPTH_BOUNDS_TEST on a class without it: " + hex(m));
         st_[m / 4] = v;
         return true;
     }
@@ -1128,6 +1131,14 @@ private:
             const uint32_t ns = stencil_op(op, s, ref);
             zs = (zs & ~wmask) | (ns & wmask);
         };
+        // the stored depth in [zmin, zmax], before the stencil test and without its updates (EXT_depth_bounds_test;
+        // UNVERIFIED: the compare in float of the normalized value)
+        if (z.on && st_[n::kDepthBoundsTestEnable / 4]) {
+            float zmin, zmax;
+            std::memcpy(&zmin, &st_[n::kDepthBoundsZmin / 4], 4), std::memcpy(&zmax, &st_[n::kDepthBoundsZmax / 4], 4);
+            const float zb = float(z24 ? zs >> 8 : zs) / dmax;
+            if (!(zb >= zmin && zb <= zmax)) return true;
+        }
         if (stencil && !cmp(sf[2], float(ref & fmask), float(s & fmask))) {
             put_stencil(sf[5]);
             write_zs(z, uint32_t(x), uint32_t(y), zs, sm);

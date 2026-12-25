@@ -56,6 +56,7 @@ enum : uint32_t {
     kScissorHoriz = 0x08c0, kScissorVert = 0x08c4, kFpActiveProgram = 0x08e4, kRcEnable = 0x08fc,
     kViewportHoriz = 0x0a00, kViewportVert = 0x0a04, kViewportTranslate = 0x0a20, kViewportScale = 0x0a30,
     kPolygonOffsetPointEnable = 0x0a60, kPolygonOffsetLineEnable = 0x0a64, kPolygonOffsetFillEnable = 0x0a68,
+    kDepthBoundsTestEnable = 0x0380, kDepthBoundsZmin = 0x0384, kDepthBoundsZmax = 0x0388, // NV35, NV40 (rnndb)
     kDepthFunc = 0x0a6c, kDepthWriteEnable = 0x0a70, kDepthTestEnable = 0x0a74, kPolygonOffsetFactor = 0x0a78,
     kPolygonOffsetUnits = 0x0a7c, kUnk0b40 = 0x0b40, kVpUploadInst = 0x0b80,
     kVertexTwoSideEnable = 0x142c, kFpRegControl = 0x1450, kFlatshadeFirst = 0x1454, kVpClipPlanesEnable = 0x1478, kPolygonStippleEnable = 0x147c, kPolygonStipplePattern = 0x1480,
@@ -174,6 +175,11 @@ template <typename D> bool trait_identity_remap(const D* d) {
 template <typename D> bool trait_x16_unsigned(const D* d) {
     if constexpr (requires { x16_unsigned(d); }) return x16_unsigned(d);
     else return false;
+}
+// DEPTH_BOUNDS_TEST_* (NV35 and NV4x classes, rnndb nv30-40_3d.xml:266-268, nv30_screen.c PIPE_CAP_DEPTH_BOUNDS_TEST)
+template <typename D> bool trait_depth_bounds(const D* d) {
+    if constexpr (requires { depth_bounds(d); }) return depth_bounds(d);
+    else return curie(d);
 }
 template <typename D> bool trait_no_rt_broadcast(const D* d) {
     if constexpr (requires { no_rt_broadcast(d); }) return no_rt_broadcast(d);
