@@ -171,7 +171,7 @@ bool engine_init(R600Dev* d) {
     d->shader_at = 0;
     d->engine_end = 0, d->fixed_vs.clear(), d->fixed_ps.clear();
     if (!build_vs_rect(d) || !build_vs_clear(d) || !build_ps_fill(d) || !build_ps_copy_int(d) || !build_ps_mono(d) ||
-        !build_ps_resolve_zs(d))
+        !build_ps_resolve_zs(d) || !build_ps_copy_sample(d))
         return false;
     d->engine_end = d->shader_at, d->new_code = false;
     hdp_flush(d);
@@ -375,6 +375,12 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
         c.set(kCbTargetMask, r6 ? 0xffu : 0xfu);
         c.set(kCbShaderMask, r6 ? 0xffu : 0xfu);
         c.set(kCbShaderControl, 1u);
+    } else if (ps.expand) {
+        emit_target(c, dst);
+        c.set(kCbColorControl, 0xccu << 16 | 6u << 4);
+        c.set(kCbBlendControl, 0u);
+        c.set(kCbTargetMask, 0xfu);
+        c.set(kCbShaderMask, 0xfu);
     } else if (ps.zs_out) {
         c.set(kCbColor0Info, 0u);
         c.set(kCbTargetMask, 0u);
@@ -423,7 +429,8 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
     c.set(kSxAlphaTestControl, 0u);
     c.set(kPaSuScModeCntl, 0u);
     emit_scissor(c, 0, 0, dst.width, dst.height);
-    emit_msaa(c, ps.resolve ? ps.resolve->samples : 1, false, ~0u, false);
+    emit_msaa(c, ps.resolve ? ps.resolve->samples : ps.expand || ps.sample_mask ? dst.samples : 1, ps.sample_mask != 0,
+              ps.sample_mask ? ps.sample_mask : ~0u, false);
     emit_shaders(c, d->vs_rect, d->vs_rect_gprs, ps.off, ps.gprs, 1);
     if (ps.zs_out) c.set(kSqPgmExportsPs, 1u); // Z alone
     if (cb) c.const_buffer(true, 0, cb, ps.nconst);
@@ -446,6 +453,8 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
         c.sync(kCoherCbAction | (kCoherCb0DestBase << (ps.resolve ? 1 : 0)), dst.off, dst.bytes());
     }
     if (ps.zs) c.set(kDbRenderControl, kDbZpassIncrementDisable);
+    if (ps.expand) c.set(kCbColorControl, 0xccu << 16);
+    if (ps.expand || ps.sample_mask) emit_msaa(c, 1, false, ~0u, false);
     if (ps.resolve) {
         c.set(kCbTargetMask, 0xfu);
         c.set(kCbShaderMask, 0xfu);

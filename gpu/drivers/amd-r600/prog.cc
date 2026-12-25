@@ -118,7 +118,7 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatIndepEnable | abi::kPipeFeatTexOffset | abi::kPipeFeatCubeFaces |
                  abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexRgtc |
                  abi::kPipeFeatSrgb | abi::kPipeFeatShadow | abi::kPipeFeatDepthFloat | abi::kPipeFeatStreamOut |
-                 abi::kPipeFeatDepthClamp;
+                 abi::kPipeFeatDepthClamp | abi::kPipeFeatTexMs;
     c.features2 |= abi::kPipeFeat2SrgbRender;
     // CB_BLEND0-7_CONTROL with PER_MRT_BLEND; UNVERIFIED that the R600 itself lacks them (Mesa r600_state.c:331)
     if (d->family != Family::kR600) c.features |= abi::kPipeFeatIndepBlend;
@@ -150,15 +150,16 @@ uint32_t prog_fmt_caps(FbDev* self, PipeFmt f) {
     }
     uint32_t db, bpe;
     if (depth_fmt(f, db, bpe)) c |= abi::kFmtCapRender | abi::kFmtCapTexture | abi::kFmtCapFilter | abi::kFmtCapMultisample;
-    // resolves average the samples (CB_COLOR_CONTROL SPECIAL_RESOLVE_BOX): not of integers
-    else if ((c & abi::kFmtCapRender) && !integer_number(fd.number)) c |= abi::kFmtCapMultisample;
+    // integers resolve by sample 0 (copy_samples), not SPECIAL_RESOLVE_BOX
+    else if (c & abi::kFmtCapRender) c |= abi::kFmtCapMultisample;
     return c;
 }
 
-// Every target but buffers in tiles; 3D levels halve their slices; multisampled 2D render targets of one level
+// Every target but buffers in tiles; 3D levels halve their slices; multisampled 2D textures and arrays of one level
 uint64_t prog_tex_size(FbDev* self, const P::Texture& t) {
     using T = abi::PipeTexTarget;
-    if (t.samples > 1 && (t.target != T::k2D || t.levels != 1 || t.depth != 1 || !(prog_fmt_caps(self, t.fmt) & abi::kFmtCapMultisample)))
+    const bool ms_target = t.target == T::k2D || t.target == T::k2DArray || t.target == T::k2DMS || t.target == T::k2DMSArray;
+    if (t.samples > 1 && (!ms_target || t.levels != 1 || !(prog_fmt_caps(self, t.fmt) & abi::kFmtCapMultisample)))
         return 0;
     if (t.target == T::kBuffer || t.target == T::kCubeArray || t.width > kMaxDim ||
         t.height > kMaxDim || t.depth > kMaxDim || (t.target == T::kCube && t.depth != 6))
@@ -433,7 +434,9 @@ bool zs_copy(R600Dev* d, const P::Texture& t, const Surf& s, uint32_t db, uint64
 // r600_texture.c:974), Z24S8 and Z32F_S8X24 from their colour copies
 bool bind_image(R600Dev* d, const P::Texture& t, Image& img) {
     using T = abi::PipeTexTarget;
-    if (t.stencil || t.samples > 1 || t.first_layer || (t.layers && t.layers != t.depth) || (!t.driver_layout && !t.driver_zs)) return false;
+    const bool ms = t.target == T::k2DMS || t.target == T::k2DMSArray;
+    if (t.stencil || ms != (t.samples > 1) || t.first_layer || (t.layers && t.layers != t.depth) || (!t.driver_layout && !t.driver_zs))
+        return false;
     FmtDesc f;
     Surf s;
     uint32_t db, bpe;
@@ -446,7 +449,8 @@ bool bind_image(R600Dev* d, const P::Texture& t, Image& img) {
     }
     if ((!depth && !fmt_desc(t.fmt, f)) || !tex_surf(d, t, s)) return false;
     uint64_t at = t.mem.vram;
-    const bool copy = depth && (db == kDepth8_24 || db == kDepthX24_8_32Float) && !d->zs_direct;
+    // multisampled depth in place: no HTILE, so nothing the DB compressed (as resolve_zs reads it)
+    const bool copy = depth && (db == kDepth8_24 || db == kDepthX24_8_32Float) && !d->zs_direct && !ms;
     if (copy && !zs_copy(d, t, s, db, at)) return false;
     const SurfLevel& l = s.level[0];
     img.off = at, img.mode = l.mode, img.bpe = s.bpe, img.rows = l.height;
@@ -464,6 +468,14 @@ bool bind_image(R600Dev* d, const P::Texture& t, Image& img) {
     case T::kCube: img.dim = 3, img.depth = 1; break; // one cube of 6 faces
     case T::k1DArray: img.dim = 4, img.depth = t.depth; break;
     case T::k2DArray: img.dim = 5, img.depth = t.depth; break;
+    // DIM 2D_MSAA, 2D_ARRAY_MSAA; UNVERIFIED: LAST_LEVEL log2 samples (Mesa r600_state.c:803)
+    case T::k2DMS: case T::k2DMSArray: {
+        img.dim = t.target == T::k2DMS ? 6 : 7, img.depth = t.target == T::k2DMS ? 1 : t.depth;
+        uint8_t log2 = 0;
+        while ((1u << log2) < t.samples) ++log2;
+        img.base_level = 0, img.last_level = log2, img.mip_off = at, img.samples = t.samples;
+        return img.off + s.bytes <= t.mem.vram + t.mem.size;
+    }
     default: return false;
     }
     const uint32_t top = t.levels - 1;
@@ -518,6 +530,13 @@ bool prepare_units(R600Dev* d, const P::State& st, uint32_t stage, const ShaderI
             continue;
         }
         if (!bind_image(d, tb.tex, u[i].img)) return pipe_decline(d->base, "draw: texture", i);
+        if (tb.tex.samples > 1 && !u[i].img.tile_type) // colour drawn with compressed samples
+            for (uint32_t l = 0; l < u[i].img.depth; ++l) {
+                P::Texture t = tb.tex;
+                Image li;
+                t.target = abi::PipeTexTarget::k2DArray;
+                if (!tex_image(d, t, 0, l, false, li) || !ms_expand(d, li)) return pipe_decline(d->base, "draw: multisample texture", i);
+            }
         if (tb.samp.unnormalized) return pipe_decline(d->base, "draw: sampler", i);
         sampler_words(tb.samp, tb.tex.levels, u[i].samp);
         if (tb.tex.target == abi::PipeTexTarget::kCube) {

@@ -61,7 +61,7 @@ bool shadow(TexTarget t) {
 }
 bool layered(TexTarget t) {
     return t == TexTarget::k1DArray || t == TexTarget::k2DArray || t == TexTarget::kShadow2DArray ||
-           t == TexTarget::kShadow1DArray;
+           t == TexTarget::kShadow1DArray || t == TexTarget::k2DMSArray;
 }
 bool cube(TexTarget t) { return t == TexTarget::kCube || t == TexTarget::kShadowCube; }
 bool rect(TexTarget t) { return t == TexTarget::kRect || t == TexTarget::kShadowRect; }
@@ -978,7 +978,8 @@ private:
         const TexTarget tt = in.target;
         if (tt == TexTarget::kCubeArray || tt == TexTarget::kShadowCubeArray) return "cube map arrays are not supported";
         if (tt == TexTarget::kBuffer) return tex_buffer(in);
-        if (S::is_ms(tt)) return "multisample textures are not supported";
+        // multisampled: LD with the sample in W (R600 ISA TEX_INST_LD; DIM 2D_MSAA), the size by RESINFO
+        if (S::is_ms(tt) && in.op != Op::kTxf && in.op != Op::kTxs) return "multisample textures only take Txf and Txs";
         const bool sh = shadow(tt), arr = layered(tt), cb = cube(tt), rc = rect(tt);
         const uint32_t n = coords(tt), layer = n, ref = n + (arr ? 1 : 0);
         isa::Fetch f;
@@ -988,7 +989,7 @@ private:
         if (in.op == Op::kTxs) {
             f.inst = isa::kTexGetResinfo;
             const uint32_t g = scratch();
-            o1(isa::kMov, R{g, 0}, raw(0, 0));
+            o1(isa::kMov, R{g, 0}, S::is_ms(tt) ? isa::zero() : raw(0, 0));
             f.src = static_cast<uint8_t>(g);
             if (tt == TexTarget::k1DArray || tt == TexTarget::kShadow1DArray) f.dst_sel[1] = 2; // layers in the depth
             tex_fetch(in, f);

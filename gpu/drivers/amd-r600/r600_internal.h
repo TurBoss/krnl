@@ -152,7 +152,11 @@ struct R600Dev {
     gpu::Vec<QSlot> qorphans;   // free once their fence passed
     gpu::Vec<SoPos> so_pos;
     uint32_t so_serial = 0;
-    gpu::Vec<uint64_t> ms_ready;      // CMASK offsets of multisampled colour, initialized
+    struct MsReady {
+        uint64_t cmask;  // of a multisampled colour layer whose CMASK is initialized
+        bool compressed; // drawn since the last SPECIAL_EXPAND_SAMPLES
+    };
+    gpu::Vec<MsReady> ms_ready;
     uint64_t dummy_mask = 0, dummy_mask_bytes = 0; // CMASK and FMASK of R6xx resolve destinations
 
     // Shaders of the engine in the shader area, after them those of fixed-function state
@@ -162,8 +166,10 @@ struct R600Dev {
     gpu::Vec<FixedVs> fixed_vs;
     gpu::Vec<FixedPs> fixed_ps;
     uint32_t vs_rect = 0, vs_clear = 0, ps_fill = 0, ps_copy_int = 0, ps_mono = 0;
-    uint32_t ps_resolve_zs[3] = {}; // sample 0 of multisampled depth: Z16/Z32F, Z24S8, Z32F_S8X24 (msaa.cc)
+    uint32_t ps_resolve_zs[3] = {}; // a sample of multisampled depth: Z16/Z32F, Z24S8, Z32F_S8X24 (msaa.cc)
     uint8_t ps_resolve_zs_gprs[3] = {};
+    uint32_t ps_copy_sample = 0; // ps_copy_int with W from constant 0.x: the sample of a 2D_MSAA source (msaa.cc)
+    uint8_t ps_copy_sample_gprs = 0;
     uint8_t vs_rect_gprs = 0, vs_clear_gprs = 0, ps_fill_gprs = 0, ps_copy_int_gprs = 0, ps_mono_gprs = 0;
 
     // Cursor
@@ -237,6 +243,8 @@ struct RectShader {
     const Image* zs = nullptr;     // DEPTH_COPY and STENCIL_COPY of this DB surface instead of the PS colour
     uint32_t zs_format = 0;
     const Image* resolve = nullptr; // SPECIAL_RESOLVE_BOX of this multisampled image into dst
+    bool expand = false;            // SPECIAL_EXPAND_SAMPLES of the multisampled dst
+    uint32_t sample_mask = 0;       // nonzero: these samples of the multisampled dst alone (PA_SC_AA_MASK)
     const Image* tex2 = nullptr;    // resource 1
     // dst is the DB surface of this format: the PS exports Z (out_depth) and the stencil reference (out_stencil)
     uint32_t zs_out_format = 0;
@@ -303,8 +311,12 @@ void emit_so_flush(Commands& c);
 // PA_SC_AA_*: samples of the targets, MSAA_ENABLE, the sample mask, alpha to coverage
 void emit_msaa(Commands& c, uint32_t samples, bool enable, uint32_t mask, bool a2c);
 bool build_ps_resolve_zs(R600Dev* d);
-// The CMASK of a multisampled image in its initial state before the first draw (CPU, before hdp_flush)
-bool ms_prepare(R600Dev* d, const Image& img);
+bool build_ps_copy_sample(R600Dev* d);
+// The CMASK of a multisampled image in its initial state before the first draw (CPU, before hdp_flush); written:
+// the CB draws into it, which compresses its samples
+bool ms_prepare(R600Dev* d, const Image& img, bool written = true);
+// One sample per colour of a layer drawn into, for TEX_INST_LD (CB_COLOR_CONTROL SPECIAL_EXPAND_SAMPLES)
+bool ms_expand(R600Dev* d, const Image& img);
 void ms_forget(R600Dev* d, uint64_t off, uint64_t bytes);
 bool prog_blit_region(FbDev* self, const gpu::pipe::Surface& ds, const gpu::pipe::Surface& ss, const gpu::pipe::Blit& b);
 

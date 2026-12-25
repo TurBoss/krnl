@@ -32,6 +32,7 @@ struct Surf {
     uint32_t align = 256; // of the base
     // multisampled colour: FMASK and CMASK after the samples (ms_meta)
     uint32_t fmask_off = 0, fmask_tile_max = 0, cmask_off = 0, cmask_block_max = 0, cmask_bytes = 0;
+    uint32_t fmask_slice = 0; // bytes from the FMASK of one layer to the next; CMASK: cmask_bytes
 };
 
 inline uint32_t pow2_ceil(uint32_t v) {
@@ -113,7 +114,8 @@ inline bool surf_layout(Surf& s, uint32_t width, uint32_t height, reg::ArrayMode
 // FMASK: 8x8 tiles 2D tiled like a surface of 1 (8 samples: 4) byte elements, twice that against corruption on
 // R6xx/R7xx, pitch a multiple of 128 (UNVERIFIED: Mesa r600_texture.c:642-702, libdrm radeon_surface.c:375).
 // CMASK: 4 bits per 8x8 tile in macro tiles of sqrt(pipes * 16K) pixels rounded up (width) and down (height) to
-// powers of two (R6xx_3D_Registers CB_COLOR*_MASK); slices at pipes * group bytes (UNVERIFIED: Mesa r600_texture.c:716)
+// powers of two (R6xx_3D_Registers CB_COLOR*_MASK); slices at pipes * group bytes (UNVERIFIED: Mesa r600_texture.c:716).
+// Each layer has masks of its own, the FMASKs of all layers first
 inline bool ms_meta(Surf& s, uint32_t width, uint32_t height, const Tiling& t) {
     if (s.samples < 2) return true;
     const uint32_t fbpe = (s.samples <= 4 ? 1u : 4u) * 2u;
@@ -127,12 +129,14 @@ inline bool ms_meta(Surf& s, uint32_t width, uint32_t height, const Tiling& t) {
     const uint64_t cp = round_up(width, mtw), ch = round_up(height, mth);
     const uint64_t cbytes = (cp * ch / 128 + calign - 1) / calign * calign;
     if (cp * ch / 16384 > 4096 || fp * fh / 64 > (1u << 20)) return false;
+    const uint64_t fslice = (fp * fh * fbpe + fbase - 1) / fbase * fbase;
     uint64_t at = (s.bytes + fbase - 1) / fbase * fbase;
     s.fmask_off = static_cast<uint32_t>(at), s.fmask_tile_max = static_cast<uint32_t>(fp * fh / 64 - 1);
-    at = (at + fp * fh * fbpe + calign - 1) / calign * calign;
+    s.fmask_slice = static_cast<uint32_t>(fslice);
+    at = (at + fslice * s.layers + calign - 1) / calign * calign;
     s.cmask_off = static_cast<uint32_t>(at), s.cmask_block_max = static_cast<uint32_t>(cp * ch / 16384 - 1);
     s.cmask_bytes = static_cast<uint32_t>(cbytes);
-    at += cbytes;
+    at += cbytes * s.layers;
     if (at > 0xffffffffu) return false;
     const uint32_t align = s.align > fbase ? s.align : fbase;
     s.align = align > calign ? align : calign;

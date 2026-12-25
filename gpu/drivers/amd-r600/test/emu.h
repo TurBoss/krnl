@@ -749,6 +749,7 @@ private:
         s.bool_const = regs_[(kBoolConst + (pixel ? 0 : 4)) / 4];
         s.base_vtx = R(kCtlConst), s.start_inst = R(kCtlConst + 4);
         s.size_faults = true;
+        s.ms_compressed = [this](uint64_t b) { return ms_compressed_.count(b) != 0; };
         s.mem.at = [this](uint64_t a, uint64_t n) { return at(a, n); };
         s.mem.read = [this](Mem::Kind k, uint64_t a, uint64_t n, bool helper) {
             if (!helper) shader_read(k, a, n);
@@ -1213,6 +1214,7 @@ private:
             if (db_.ok || db_.copy) return fail("SPECIAL_RESOLVE_BOX with depth or stencil tests is not modelled");
             return resolve_pixel(x, y);
         }
+        if (special == 6) return; // the model keeps every sample: nothing to expand
         uint32_t m = o.smask;
         if (R(kDbAlphaToMask) & 1) m &= alpha_mask(x, y, o);
         if (db_.copy) {
@@ -1357,6 +1359,23 @@ private:
     }
 
     CbSurf cb_[8];
+
+    // Multisampled colour the CB drew into holds fragments by FMASK until SPECIAL_EXPAND_SAMPLES "expand[s] to a
+    // separate color per sample" (R6xx registers CB_COLOR_CONTROL); the model keeps samples, but tracks the state
+    std::set<uint64_t> ms_compressed_;
+    void ms_compression() {
+        const uint32_t special = R(mm::kCbColorControl) >> 4 & 7;
+        if (special == 6) {
+            if (ms_.n < 2 || !cb_[0].ok) return fail("SPECIAL_EXPAND_SAMPLES without a multisampled target 0");
+            for (uint32_t t = 1; t < 8; ++t)
+                if (cb_[t].ok) return fail("SPECIAL_EXPAND_SAMPLES of more than target 0 is not modelled");
+            ms_compressed_.erase(cb_[0].surf.base);
+            return;
+        }
+        if (special != 0 || ms_.n < 2) return;
+        for (const CbSurf& c : cb_)
+            if (c.ok) ms_compressed_.insert(c.surf.base);
+    }
 
     // CB_COLORn_* of the R6xx registers, checked at each draw
     bool cb_surface(uint32_t n, CbSurf& cs) {
@@ -1926,6 +1945,7 @@ private:
             ms_setup();
             for (uint32_t t = 0; t < 8; ++t) cb_surface(t, cb_[t]);
             db_surface();
+            ms_compression();
         }
         pa_setup();
         // VGT_MULTI_PRIM_IB_RESET_EN RESET_EN 0; the PA_SU_SC_MODE_CNTL MULTI_PRIM_IB_ENA copy is not needed

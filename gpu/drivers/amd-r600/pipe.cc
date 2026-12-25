@@ -140,7 +140,8 @@ bool tex_image(const R600Dev* d, const P::Texture& t, uint32_t level, uint32_t l
     img.off = t.mem.vram + l.offset + uint64_t{layer} * l.slice_bytes;
     img.pitch = l.pitch, img.rows = l.height, img.mode = l.mode, img.bpe = s.bpe, img.samples = s.samples;
     if (s.cmask_bytes) {
-        img.fmask = t.mem.vram + s.fmask_off, img.cmask = t.mem.vram + s.cmask_off, img.cmask_bytes = s.cmask_bytes;
+        img.fmask = t.mem.vram + s.fmask_off + uint64_t{layer} * s.fmask_slice;
+        img.cmask = t.mem.vram + s.cmask_off + uint64_t{layer} * s.cmask_bytes, img.cmask_bytes = s.cmask_bytes;
         img.mask_word = s.cmask_block_max | s.fmask_tile_max << 12;
         if (s.bytes > t.mem.size) return false;
     }

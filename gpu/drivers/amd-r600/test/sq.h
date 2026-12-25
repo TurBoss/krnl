@@ -73,6 +73,8 @@ struct Stage {
     std::function<void(uint32_t buffer, uint32_t dword, uint32_t lane, uint32_t value)> stream;
     // optional: the texels of every TEX instruction, in place of the resources
     std::function<bool(uint32_t res, uint32_t samp, uint32_t lane, float out[4])> tex_override;
+    // optional: whether the CB compressed the multisampled colour at this base since its last SPECIAL_EXPAND_SAMPLES
+    std::function<bool(uint64_t base)> ms_compressed;
     std::function<void(const std::string&)> error;
 };
 
@@ -2209,21 +2211,24 @@ private:
         return r;
     }
 
-    // DIM 2D_MSAA by TEX_INST_LD: XY the texel, W the sample (R600 ISA; Mesa sfn lower_txf_ms_direct). UNVERIFIED:
-    // LAST_LEVEL holds log2 samples (Mesa r600_state.c:803); elements of all samples of a pixel, 2D tiled, sample k
-    // at k * bytes (libdrm radeon_surface.c:337, as the CB and DB lay them out); beyond the surface or samples 0
+    // DIM 2D_MSAA, 2D_ARRAY_MSAA by TEX_INST_LD: XY the texel, Z the layer, W the sample (R600 ISA; Mesa sfn
+    // lower_txf_ms_direct). UNVERIFIED: LAST_LEVEL holds log2 samples (Mesa r600_state.c:803); elements of all samples
+    // of a pixel, 2D tiled, sample k at k * bytes (libdrm radeon_surface.c:337, as the CB and DB lay them out); beyond
+    // the surface or samples 0. Colour must be expanded first: the texture unit does not read FMASK
     template <class SrcOf, class Write>
     void ms_load(const TexRes& t, const Fmt& f, uint32_t op, const std::vector<uint8_t>& exec, SrcOf src_of, Write write)
     {
         if (op != 3)
             fatal("DIM 2D_MSAA by an instruction other than LD is not modeled");
-        if (f.bc || t.tile_mode != k2DTiledThin1 || t.base_level || !t.last_level || t.last_level > 3 || t.depth != 1)
+        if (f.bc || t.tile_mode != k2DTiledThin1 || t.base_level || !t.last_level || t.last_level > 3 || (t.dim == 6 && t.depth != 1))
             fatal("DIM 2D_MSAA: compressed, not 2D tiled, BASE_LEVEL, LAST_LEVEL or depth not modeled");
+        if (!t.tile_type && s.ms_compressed && s.ms_compressed(t.base))
+            err("multisampled colour read by LD without SPECIAL_EXPAND_SAMPLES since it was drawn (R6xx registers CB_COLOR_CONTROL)");
         const uint32_t ns = 1u << t.last_level;
         Fmt fm = f;
         fm.bytes = f.bytes * ns;
         TexRes t0 = t;
-        t0.last_level = 0;
+        t0.last_level = 0, t0.dim = t.dim == 6 ? 1 : 5;
         const Level lv = level(t0, fm, 0);
         std::string why;
         if (!surf_check(lv.surf, why))
@@ -2239,8 +2244,10 @@ private:
             for (int k = 0; k < 4; ++k)
                 raw[k] = int32_t(fu(c[k]));
             uint32_t v[4] = {0, 0, 0, one_for(t.conv)}, result[4] = {};
-            if (raw[0] >= 0 && raw[1] >= 0 && raw[3] >= 0 && uint32_t(raw[0]) < lv.w && uint32_t(raw[1]) < lv.h && uint32_t(raw[3]) < ns) {
-                const uint64_t a = surf_offset(lv.surf, uint32_t(raw[0]), uint32_t(raw[1]), 0) + uint64_t(raw[3]) * f.bytes;
+            const uint32_t z = t.dim == 7 ? uint32_t(raw[2]) : 0;
+            if (raw[0] >= 0 && raw[1] >= 0 && raw[3] >= 0 && uint32_t(raw[0]) < lv.w && uint32_t(raw[1]) < lv.h && uint32_t(raw[3]) < ns &&
+                z < t.depth) {
+                const uint64_t a = surf_offset(lv.surf, uint32_t(raw[0]), uint32_t(raw[1]), z) + uint64_t(raw[3]) * f.bytes;
                 if (const uint8_t* p = mem(a, f.bytes, "texture", kind)) {
                     std::vector<uint8_t> tmp(p, p + f.bytes);
                     byte_swap(tmp.data(), f.bytes, t.endian);
@@ -2527,12 +2534,10 @@ private:
         Fmt f = fmt_info(t.format);
         if (!f.bytes || f.nch == 0)
             fatal("texture DATA_FORMAT " + std::to_string(t.format) + " is not supported");
-        if (t.dim == 6) {
+        if (t.dim >= 6) {
             ms_load(t, f, op, exec, src_of, write);
             return;
         }
-        if (t.dim >= 6)
-            fatal("MSAA texture arrays are not modeled");
         if (t.tile_mode != kLinearGeneral && t.tile_mode != kLinearAligned && t.tile_mode != k1DTiledThin1 &&
             t.tile_mode != k2DTiledThin1)
             fatal("texture TILE_MODE " + std::to_string(t.tile_mode) + " is not modeled");

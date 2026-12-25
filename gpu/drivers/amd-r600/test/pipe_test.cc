@@ -282,7 +282,7 @@ struct Prog {
 bool program(Prog& pr, const char* vs, const char* fs) {
     G::Options opt;
     opt.max_version = 140, opt.instancing = true, opt.texture_array = true, opt.uniform_blocks = true;
-    opt.texture_lod = true, opt.max_uniform_vec4s = 247;
+    opt.texture_lod = true, opt.texture_ms = true, opt.max_uniform_vec4s = 247;
     G::Shader v, f;
     auto log = [](const auto& l) { return l.size() ? l.data() : "-"; };
     if (!check(G::compile(S::Stage::kVertex, vs, strlen(vs), opt, v), "GLSL vertex shader: %s", log(v.log)) ||
@@ -2003,6 +2003,145 @@ void case_msaa() {
     g_where = base;
 }
 
+// Storage of a multisampled texture: the card's in its layout, the reference a plane per layer and sample; the
+// surfaces of one layer
+struct MsTex {
+    Tex t;
+    P::Surface card, ref;
+};
+MsTex ms_tex(PipeFmt fmt, uint32_t w, uint32_t h, uint32_t layers, uint32_t layer, uint32_t ns) {
+    MsTex m;
+    P::Texture& c = m.t.card;
+    c.fmt = fmt, c.target = layers > 1 ? abi::PipeTexTarget::k2DArray : abi::PipeTexTarget::k2D;
+    c.width = w, c.height = h, c.depth = layers, c.samples = ns, c.driver_layout = true;
+    const uint64_t bytes = dev()->pipe_tex_size(dev(), c);
+    if (!check(bytes != 0, "multisampled texture size")) return m;
+    c.mem = {alloc(bytes, dev()->pipe_tex_align(dev(), c)), bytes};
+    const uint32_t bpe = P::fmt_info(fmt).bytes;
+    const uint64_t plane = uint64_t{w} * h * bpe;
+    m.t.ref = c, m.t.ref.driver_layout = false, m.t.ref.mem = {alloc(plane * ns * layers), plane * ns * layers};
+    m.card.fmt = m.ref.fmt = fmt, m.card.width = m.ref.width = w, m.card.height = m.ref.height = h;
+    m.card.samples = m.ref.samples = ns;
+    m.card.tex_width = w, m.card.tex_height = h, m.card.depth = layers, m.card.layer = layer, m.card.target = c.target;
+    m.card.mem = c.mem;
+    m.ref.pitch = w * bpe, m.ref.sample_stride = plane;
+    m.ref.mem = {m.t.ref.mem.vram + plane * ns * layer, plane * ns};
+    m.t.card.target = m.t.ref.target = layers > 1 ? abi::PipeTexTarget::k2DMSArray : abi::PipeTexTarget::k2DMS;
+    return m;
+}
+
+// A blit of all of src into dst, by the driver and the software pipe
+void blit_all(const P::Surface& dst, const P::Surface& dst_ref, const P::Surface& src, const P::Surface& src_ref, uint32_t mask,
+              const char* what) {
+    P::Blit b;
+    b.dst[2] = b.src[2] = static_cast<int32_t>(dst.width), b.dst[3] = b.src[3] = static_cast<int32_t>(dst.height);
+    b.clip = {0, 0, dst.width, dst.height}, b.mask = mask;
+    dev()->pipe_reason = nullptr;
+    check(dev()->pipe_blit_region(dev(), dst, src, b), "%s declined: %s", what, dev()->pipe_reason ? dev()->pipe_reason : "-");
+    check(gpu::sw::sw_pipe_blit_region(g_ref.data(), g_ref.size(), dst_ref, src_ref, b), "software %s", what);
+}
+
+// Multisampled textures (GL_ARB_texture_multisample): colour, integers and depth drawn with MSAA, then every sample
+// read by texelFetch, textureSize; a layer of an array; copies into multisampled textures, integer resolves. Colour
+// needs SPECIAL_EXPAND_SAMPLES before the reads
+void case_tex_ms() {
+    const std::string base = g_where;
+    for (const uint32_t ns : {2u, 4u, 8u})
+        for (uint32_t variant = 0; variant < 5; ++variant) {
+            g_where = base + ", multisample texture " + std::to_string(ns) + "x variant " + std::to_string(variant);
+            const uint32_t w = 40, h = 24, layers = variant == 3 ? 3 : 1, layer = variant == 3 ? 2 : 0;
+            const bool depth = variant == 2, ints = variant == 4;
+            const PipeFmt fmt = variant == 1 ? PipeFmt::kR16G16B16A16Float : depth ? PipeFmt::kZ24UnormS8Uint
+                                : ints   ? PipeFmt::kR8G8B8A8Uint : PipeFmt::kR8G8B8A8Unorm;
+            const MsTex a = ms_tex(fmt, w, h, layers, layer, ns);
+            if (!a.t.card.mem.size) return;
+            {
+                // flat colours: the CB stores one per covered sample, wherever the interpolation takes place
+                Prog pr;
+                if (!program(pr, "#version 130\nin vec4 pos; in vec4 col; flat out vec4 v;\nvoid main() { v = col; gl_Position = pos; }\n",
+                             ints ? "#version 130\nflat in vec4 v; out uvec4 c;\nvoid main() { c = uvec4(v * 255.0 + 0.5); }\n"
+                                  : "#version 130\nflat in vec4 v; out vec4 c;\nvoid main() { c = v; }\n"))
+                    return;
+                Scene sc(w, h);
+                sc.prog = &pr;
+                Zs z;
+                if (depth) {
+                    const MsSurf col = ms_target(PipeFmt::kR8G8B8A8Unorm, w, h, ns);
+                    z.card = a.card, z.ref = a.ref;
+                    sc.zs = &z;
+                    sc.st.color[0] = col.card, sc.ref_color[0] = col.ref, sc.st.ncolor = 1;
+                    sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
+                } else {
+                    sc.st.color[0] = a.card, sc.ref_color[0] = a.ref, sc.st.ncolor = 1;
+                }
+                sc.st.rs.flags |= abi::kPipeRsMultisample;
+                std::vector<float> pos;
+                std::vector<uint32_t> cl;
+                for (uint32_t k = 0; k < 3 * 16; ++k) {
+                    pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), frand(-0.9f, 0.9f), 1.0f});
+                    cl.push_back(rnd() | 0xff000000u);
+                }
+                sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(cl), 4);
+                sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+                const uint32_t bits[4] = {3, 70, 200, 255};
+                sc.clear(abi::kPipeClearColor | (depth ? abi::kPipeClearDepth : 0u), {0.125f, 0.25f, 0.75f, 1}, 1.0f, 0, ints ? bits : nullptr);
+                sc.draw(PipePrim::kTriangles, 3 * 16);
+            }
+            // every sample: the one of (x + y) % ns at each pixel, then the others by a uniform
+            auto fetch_all = [&](const Tex& t, const char* what) {
+                const bool arr = t.card.target == abi::PipeTexTarget::k2DMSArray;
+                char fs[640];
+                snprintf(fs, sizeof fs,
+                         "#version 140\n#extension GL_ARB_texture_multisample : require\nout vec4 c; uniform %ssampler2DMS%s s; uniform int k;\n"
+                         "void main() { ivec2 p = ivec2(gl_FragCoord.xy); int i = (p.x + p.y + k) %% %u;\n"
+                         "  c = vec4(texelFetch(s, %s, i)) * %s + (textureSize(s).xy == ivec2(%u, %u) ? vec4(0.0) : vec4(1e6)); }\n",
+                         ints ? "u" : "", arr ? "Array" : "", ns, arr ? "ivec3(p, 2)" : "p", ints ? "(1.0 / 255.0)" : "1.0", w, h);
+                Prog pr;
+                if (!program(pr, "#version 140\nin vec2 pos;\nvoid main() { gl_Position = vec4(pos, 0.0, 1.0); }\n", fs)) return;
+                for (uint32_t k = 0; k < 2; ++k) {
+                    Scene sc(w, h);
+                    sc.prog = &pr;
+                    sc.color(0, PipeFmt::kR32G32B32A32Float);
+                    sc.vbuf(0, buf(std::vector<float>{-1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, 1}), 8);
+                    sc.attrib("pos", 0, PipeFmt::kR32G32Float);
+                    P::Sampler s;
+                    s.min = s.mag = abi::PipeFilter::kNearest, s.mip = abi::PipeMipFilter::kNone;
+                    sc.sampler("s", t, s);
+                    set_i(pr, "k", {static_cast<int32_t>(k * (ns / 2 + 1))});
+                    sc.clear(abi::kPipeClearColor);
+                    sc.draw(PipePrim::kTriangles, 6);
+                    compare(sc, what, 0);
+                }
+            };
+            if (layers > 1) {
+                fetch_all(a.t, "multisample texture");
+                continue;
+            }
+            // before the reads, which expand: sample by sample into another multisampled texture, integer resolves
+            const MsTex b = ms_tex(fmt, w, h, 1, 0, ns);
+            blit_all(b.card, b.ref, a.card, a.ref, depth ? abi::kPipeBlitDepth | abi::kPipeBlitStencil : abi::kPipeBlitColor, "multisampled copy");
+            if (ints) { // integers resolve to sample 0
+                Scene out(w, h);
+                out.color(0, fmt);
+                blit_all(out.st.color[0], out.st.color[0], a.card, a.ref, abi::kPipeBlitColor, "integer resolve");
+                compare(out, "integer resolve", 0);
+            }
+            fetch_all(a.t, "multisample texture");
+            fetch_all(b.t, "multisampled copy");
+            if (depth) continue;
+            // single-sampled into every sample
+            Tex src = texture(fmt, abi::PipeTexTarget::k2D, w, h, 1, 1, [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
+                const uint32_t v = rnd();
+                memcpy(o, &v, 4);
+                if (variant == 1) memcpy(o + 4, &v, 4), o[1] &= 0x3b, o[3] &= 0x3b, o[5] &= 0x3b, o[7] &= 0x3b; // finite halves
+            });
+            const LevelSurf l = level_surf(src, 0, 0, fmt);
+            blit_all(b.card, b.ref, l.card, l.ref, abi::kPipeBlitColor, "copy into samples");
+            fetch_all(b.t, "copy into samples");
+        }
+    g_where = base;
+}
+
 // Integer and wide float targets: their clears and integer fragment outputs
 void case_targets() {
     g_where += ", integer targets";
@@ -2104,6 +2243,7 @@ int main(int argc, char** argv) {
             run(case_raster);
             run(case_targets);
             run(case_msaa);
+            run(case_tex_ms);
             g_where = card;
             finish();
             const auto& c = g_emu.count;

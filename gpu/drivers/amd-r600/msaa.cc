@@ -59,13 +59,27 @@ bool blit_area(const P::Blit& b, const P::Surface& ds, const P::Surface& ss, int
     return true;
 }
 
-// Sample 0 of multisampled depth into a single-sampled DB surface: the source read as a DIM 2D_MSAA texture by
-// TEX_INST_LD with the sample in W (R6xx registers SQ_TEX_RESOURCE, R600 ISA; UNVERIFIED LAST_LEVEL = log2 samples:
-// Mesa r600_state.c:803), Z and the stencil reference exported. Without HTILE nothing is compressed, so the DB's
-// depth decompression, which locks up with multisampling on R6xx (Mesa r600_blit.c:129), is not needed
+uint8_t log2_samples(uint32_t n) {
+    uint8_t l = 0;
+    while ((1u << l) < n) ++l;
+    return l;
+}
+
+// The rectangle of draw_rects for an unscaled blit area
+void blit_rect(int64_t x0, int64_t y0, int64_t x1, int64_t y1, int64_t dx, int64_t dy, uint32_t r[6]) {
+    r[0] = static_cast<uint32_t>(x0), r[1] = static_cast<uint32_t>(y0), r[2] = static_cast<uint32_t>(x1 - x0);
+    r[3] = static_cast<uint32_t>(y1 - y0), r[4] = static_cast<uint32_t>(x0 + dx), r[5] = static_cast<uint32_t>(y0 + dy);
+}
+
+// Sample 0 of multisampled depth into a single-sampled DB surface, or each sample into that of a multisampled one
+// (PA_SC_AA_MASK): the source read as a DIM 2D_MSAA texture by TEX_INST_LD with the sample in W (R6xx registers
+// SQ_TEX_RESOURCE, R600 ISA; UNVERIFIED LAST_LEVEL = log2 samples: Mesa r600_state.c:803), Z and the stencil
+// reference exported. Without HTILE nothing is compressed, so the DB's depth decompression, which locks up with
+// multisampling on R6xx (Mesa r600_blit.c:129), is not needed
 bool resolve_zs(R600Dev* d, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
     FbDev* self = &d->base;
     if (ds.fmt != ss.fmt || ds.layers != 1 || ss.layers != 1) return pipe_decline(*self, "resolve: depth format or layers");
+    if (ds.samples > 1 && ds.samples != ss.samples) return pipe_decline(*self, "copy: depth sample counts");
     int64_t x0, y0, x1, y1, dx, dy;
     if (!blit_area(b, ds, ss, x0, y0, x1, y1, dx, dy)) return pipe_decline(*self, "resolve: scaled or mirrored");
     Depth z;
@@ -77,10 +91,8 @@ bool resolve_zs(R600Dev* d, const P::Surface& ds, const P::Surface& ss, const P:
     const bool want_z = b.mask & abi::kPipeBlitDepth, want_s = z.stencil && (b.mask & abi::kPipeBlitStencil);
     if (!want_z && !want_s) return true;
     retire(d);
-    uint32_t log2 = 0;
-    while ((1u << log2) < src.samples) ++log2;
     Image zv = src;
-    zv.dim = 6, zv.depth = 1, zv.tile_type = 1, zv.base_level = 0, zv.last_level = static_cast<uint8_t>(log2), zv.mip_off = src.off;
+    zv.dim = 6, zv.depth = 1, zv.tile_type = 1, zv.base_level = 0, zv.last_level = log2_samples(src.samples), zv.mip_off = src.off;
     zv.swap = 0, zv.sel[0] = kSelX, zv.sel[1] = zv.sel[2] = kSel0, zv.sel[3] = kSel1;
     const uint32_t k = z.format == kDepth8_24 ? 1 : z.format == kDepthX24_8_32Float ? 2 : 0;
     zv.format = z.format == kDepth16 ? kFmt16 : k == 1 ? kFmt8_24 : k == 2 ? kFmtX24_8_32Float : kFmt32Float;
@@ -91,21 +103,64 @@ bool resolve_zs(R600Dev* d, const P::Surface& ds, const P::Surface& ss, const P:
     RectShader ps;
     ps.off = d->ps_resolve_zs[k], ps.gprs = d->ps_resolve_zs_gprs[k], ps.tex = &zv, ps.tex2 = k ? &sv : nullptr;
     ps.zs_out = true, ps.zs_out_format = z.format, ps.out_depth = want_z, ps.out_stencil = want_s;
-    const uint32_t rect[6] = {static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0),
-                              static_cast<uint32_t>(y1 - y0), static_cast<uint32_t>(x0 + dx), static_cast<uint32_t>(y0 + dy)};
-    return draw_rects(d, z.img, ps, rect, 1);
+    uint32_t rect[6];
+    blit_rect(x0, y0, x1, y1, dx, dy, rect);
+    for (uint32_t s = 0; s < (ds.samples > 1 ? ds.samples : 1u); ++s) {
+        const float k[4] = {static_cast<float>(s), 0, 0, 0};
+        ps.consts = k, ps.nconst = 1, ps.sample_mask = ds.samples > 1 ? 1u << s : 0u;
+        if (!draw_rects(d, z.img, ps, rect, 1)) return false;
+    }
+    return true;
+}
+
+// Colour of one format sample by sample, by TEX_INST_LD of the source (2D_MSAA after SPECIAL_EXPAND_SAMPLES, or
+// single-sampled at LOD 0) into the samples of PA_SC_AA_MASK: sample 0 of integers (resolves do not average them),
+// each sample of a multisampled destination, or a single-sampled source into all of them
+bool copy_samples(R600Dev* d, Image& dst, Image& src, int64_t x0, int64_t y0, int64_t x1, int64_t y1, int64_t dx, int64_t dy) {
+    if (src.samples > 1) {
+        if (!ms_prepare(d, src, false) || !ms_expand(d, src)) return false;
+        src.dim = 6, src.depth = 1, src.base_level = 0, src.last_level = log2_samples(src.samples), src.mip_off = src.off;
+    }
+    if (dst.samples > 1 && !ms_prepare(d, dst)) return false;
+    make_raw(src), make_raw(dst);
+    RectShader ps;
+    ps.off = d->ps_copy_sample, ps.gprs = d->ps_copy_sample_gprs, ps.tex = &src;
+    uint32_t rect[6];
+    blit_rect(x0, y0, x1, y1, dx, dy, rect);
+    const bool each = dst.samples > 1 && src.samples > 1;
+    for (uint32_t s = 0; s < (each ? dst.samples : 1u); ++s) {
+        const float k[4] = {static_cast<float>(s), 0, 0, 0};
+        ps.consts = k, ps.nconst = 1, ps.sample_mask = dst.samples < 2 ? 0u : each ? 1u << s : (1u << dst.samples) - 1u;
+        if (!draw_rects(d, dst, ps, rect, 1)) return false;
+    }
+    return true;
 }
 
 } // namespace
 
-// Sample 0 at the texel of R0.xy as Z, the stencil from the raw words of resource 1 as the reference: k 0 depth
-// alone, 1 Z24S8 (stencil in bits 31:24), 2 Z32F_S8X24 (bits 7:0 of the second word); UNVERIFIED layouts as the DB's
+// The texel of R0.xy at the sample of constant 0.x, as is
+bool build_ps_copy_sample(R600Dev* d) {
+    isa::Program p(chip(d));
+    p.op1(isa::kFltToInt, 1, 0, isa::gpr(0, 0));
+    p.op1(isa::kFltToInt, 1, 1, isa::gpr(0, 1));
+    p.mov(1, 2, isa::zero()), p.op1(isa::kFltToInt, 1, 3, isa::kconst(0, 0, 0));
+    isa::Fetch f;
+    f.inst = isa::kTexLd, f.src = 1, f.dst = 0;
+    for (bool& n : f.normalized) n = false;
+    p.fetch(f, false);
+    p.exp(isa::Export::kPixel, 0, 0);
+    return store_program(d, p, d->ps_copy_sample, d->ps_copy_sample_gprs);
+}
+
+// The sample of constant 0.x at the texel of R0.xy as Z, the stencil from the raw words of resource 1 as the
+// reference: k 0 depth alone, 1 Z24S8 (stencil in bits 31:24), 2 Z32F_S8X24 (bits 7:0 of the second word);
+// UNVERIFIED layouts as the DB's
 bool build_ps_resolve_zs(R600Dev* d) {
     for (uint32_t k = 0; k < 3; ++k) {
         isa::Program p(chip(d));
         p.op1(isa::kFltToInt, 1, 0, isa::gpr(0, 0));
         p.op1(isa::kFltToInt, 1, 1, isa::gpr(0, 1));
-        p.mov(1, 2, isa::zero()), p.mov(1, 3, isa::zero());
+        p.mov(1, 2, isa::zero()), p.op1(isa::kFltToInt, 1, 3, isa::kconst(0, 0, 0));
         isa::Fetch f;
         f.inst = isa::kTexLd, f.src = 1, f.dst = 0;
         for (bool& n : f.normalized) n = false;
@@ -153,18 +208,37 @@ void emit_msaa(Commands& c, uint32_t samples, bool enable, uint32_t mask, bool a
     c.set(kDbAlphaToMask, a2c && samples > 1 ? 1u | 0xaau << 8 : 0u);
 }
 
-bool ms_prepare(R600Dev* d, const Image& img) {
+bool ms_prepare(R600Dev* d, const Image& img, bool written) {
     if (img.samples < 2 || !img.cmask_bytes) return true;
-    for (uint64_t c : d->ms_ready)
-        if (c == img.cmask) return true;
-    if (!d->ms_ready.push(img.cmask)) return false;
+    for (R600Dev::MsReady& m : d->ms_ready)
+        if (m.cmask == img.cmask) {
+            m.compressed |= written;
+            return true;
+        }
+    if (!d->ms_ready.push({img.cmask, written})) return false;
     fill(d, img.cmask, img.cmask_bytes, kCmaskInit);
+    return true;
+}
+
+// "SPECIAL_EXPAND_SAMPLES: expand to a separate color per sample" (R6xx registers CB_COLOR_CONTROL): the texture
+// unit reads sample n at n elements into the pixel, it does not read FMASK
+bool ms_expand(R600Dev* d, const Image& img) {
+    R600Dev::MsReady* m = nullptr;
+    for (R600Dev::MsReady& r : d->ms_ready)
+        if (r.cmask == img.cmask) m = &r;
+    if (!m || !m->compressed) return true;
+    RectShader ps;
+    const float black[4] = {};
+    ps.off = d->ps_fill, ps.gprs = d->ps_fill_gprs, ps.consts = black, ps.nconst = 1, ps.expand = true;
+    const uint32_t rect[6] = {0, 0, img.width, img.height, 0, 0};
+    if (!draw_rects(d, img, ps, rect, 1)) return false;
+    m->compressed = false;
     return true;
 }
 
 void ms_forget(R600Dev* d, uint64_t off, uint64_t bytes) {
     for (uint32_t i = 0; i < d->ms_ready.size();) {
-        if (d->ms_ready[i] >= off && d->ms_ready[i] < off + bytes) {
+        if (d->ms_ready[i].cmask >= off && d->ms_ready[i].cmask < off + bytes) {
             d->ms_ready[i] = d->ms_ready.back();
             d->ms_ready.pop();
         } else {
@@ -174,12 +248,14 @@ void ms_forget(R600Dev* d, uint64_t off, uint64_t bytes) {
 }
 
 // Colour resolves of one format: SPECIAL_RESOLVE_BOX where source and destination pixels coincide on a tiled
-// destination, else into a tiled copy of the source's size first, then copied; depth and stencil by resolve_zs
+// destination, else into a tiled copy of the source's size first, then copied; integers and copies into
+// multisampled colour by copy_samples, depth and stencil by resolve_zs
 bool prog_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
     R600Dev* d = reinterpret_cast<R600Dev*>(self);
-    if (!d->ready || ss.samples < 2 || ds.samples != 1) return false;
+    if (!d->ready || (ss.samples < 2 && ds.samples < 2)) return false;
     if (b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil)) {
         if (b.mask & abi::kPipeBlitColor) return pipe_decline(*self, "resolve: colour with depth");
+        if (ss.samples < 2) return pipe_decline(*self, "copy: single-sampled depth into multisampled");
         return resolve_zs(d, ds, ss, b);
     }
     if (b.mask != abi::kPipeBlitColor || ds.fmt != ss.fmt || ds.layers != 1 || ss.layers != 1)
@@ -187,11 +263,11 @@ bool prog_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, c
     int64_t x0, y0, x1, y1, dx, dy;
     if (!blit_area(b, ds, ss, x0, y0, x1, y1, dx, dy)) return pipe_decline(*self, "resolve: scaled or mirrored");
     Image src, dst;
-    if (!target_image(d, ss, src) || !target_image(d, ds, dst) || integer_number(src.number))
-        return pipe_decline(*self, "resolve: layout or integer format");
+    if (!target_image(d, ss, src) || !target_image(d, ds, dst)) return pipe_decline(*self, "resolve: layout");
     if (x0 >= x1 || y0 >= y1) return true;
     retire(d);
-    if (!ms_prepare(d, src)) return false;
+    if (ds.samples > 1 || integer_number(src.number)) return copy_samples(d, dst, src, x0, y0, x1, y1, dx, dy);
+    if (!ms_prepare(d, src, false)) return false;
     RectShader ps;
     const float black[4] = {};
     ps.off = d->ps_fill, ps.gprs = d->ps_fill_gprs, ps.consts = black, ps.nconst = 1, ps.resolve = &src;
