@@ -89,6 +89,7 @@ bool rt_r8_as_b8(const Dev* d) { return d->c->be; }
 bool no_rt_broadcast(const Dev* d) { return d->c->no_broadcast; }
 bool vp_psize_params(const Dev* d) { return d->c->be; } // the RSX
 bool z16_reads_x16(const Dev* d) { return d->c->be; }
+bool stipple_rsx(const Dev* d) { return d->c->be; }
 bool identity_remap(const Dev* d) { return d->c->be; }
 bool query_area(const Dev*, uint32_t& dma, uint32_t& off, uint32_t& bytes) { return dma = kDmaQuery, off = kQueryArea, bytes = kQueryBytes, true; }
 
@@ -139,23 +140,28 @@ bool fence_passed(fb::FbDev* b, uint64_t t) {
     return t <= d->fence; // the model runs each kick to its end
 }
 void wait_idle(fb::FbDev* b) { fb::nv04::push_kick(reinterpret_cast<Dev*>(b)); }
-// gpu-srv's video memory for the driver: one range below the push buffer, taken once at a time
-bool g_scratch_taken;
+// gpu-srv's video memory for the driver: ranges below the push buffer, first fit
+std::vector<std::pair<uint64_t, uint64_t>> g_scratch; // taken ranges by offset: start, bytes
 bool vram_take(fb::FbDev*, uint64_t bytes, uint64_t align, uint64_t& off) {
     off = (kScratch + align - 1) & ~(align - 1);
-    if (g_scratch_taken || off + bytes > kScratchEnd) return false;
-    return g_scratch_taken = true;
+    size_t i = 0;
+    for (; i < g_scratch.size() && off + bytes > g_scratch[i].first; ++i)
+        off = std::max(off, (g_scratch[i].first + g_scratch[i].second + align - 1) & ~(align - 1));
+    if (off + bytes > kScratchEnd) return false;
+    g_scratch.insert(g_scratch.begin() + ptrdiff_t(i), {off, bytes});
+    return true;
 }
-void vram_give(fb::FbDev*, uint64_t off, uint64_t) {
-    check(g_scratch_taken && off >= kScratch, "vram_give of a range not taken");
-    g_scratch_taken = false;
+void vram_give(fb::FbDev*, uint64_t off, uint64_t bytes) {
+    for (size_t i = 0; i < g_scratch.size(); ++i)
+        if (g_scratch[i].first == off && g_scratch[i].second == bytes) return void(g_scratch.erase(g_scratch.begin() + ptrdiff_t(i)));
+    check(false, "vram_give of a range not taken");
 }
 
 void open_dev(const DevCfg& c) {
     delete g_dev;
     delete g_m;
     nv40model::Config mc;
-    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be, mc.depth_alias_faults = c.be, mc.identity_remap = c.be, mc.rt_change_kick = c.curie && !c.be;
+    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be, mc.stipple_rsx = c.be, mc.depth_alias_faults = c.be, mc.identity_remap = c.be, mc.rt_change_kick = c.curie && !c.be;
     mc.obj_3d = 0x31337000, mc.dma_vram = 0xfeed0000, mc.dma_gart = 0xfeed0001, mc.dma_sem = 0x66626660;
     mc.dma_query = kDmaQuery, mc.query_base = kQueryArea, mc.query_bytes = kQueryBytes;
     mc.push_base = c.push_base, mc.push_in_gart = c.push_in_gart, mc.push_off = c.push_in_gart ? 0x8000 : kPushOff;
@@ -166,7 +172,7 @@ void open_dev(const DevCfg& c) {
     d.c = g_cfg = &c, d.m = g_m;
     d.put = d.cur = d.get = fb::nv04::kPushSkips, d.free = ring_words(&d) - d.cur;
     d.base.hw_present = true, d.base.hw_fence = fence, d.base.hw_fence_passed = fence_passed, d.base.hw_wait_idle = wait_idle;
-    d.base.vram_take = vram_take, d.base.vram_give = vram_give, g_scratch_taken = false;
+    d.base.vram_take = vram_take, d.base.vram_give = vram_give, g_scratch.clear();
     n::PipeHooks<Dev>::attach(d.base);
     g_next = 0;
     std::fill(g_ref.begin(), g_ref.end(), 0);
@@ -1254,6 +1260,59 @@ void case_points_lines() {
 // Line stipple: lines (the counter restarts per segment), strips and loops (it goes on), widths 1-3, factors 1-256.
 // Allowance as case_points_lines (the line end shift): at most 6 over seeds 5-12, 2026, 7920 x 8 rounds, the same
 // lines without stipple too, plus one
+// Polygon stipple through the program's discard and through POLYGON_STIPPLE_PATTERN (set polystipple_hw, or a
+// program sampling all 16 units), both origins, heights not multiples of 32, a program sampling a texture of its own;
+// lines are not stippled
+void case_poly_stipple() {
+    std::string fs16 = "varying vec4 v;\n";
+    for (int u = 0; u < 16; ++u) fs16 += "uniform sampler2D s" + std::to_string(u) + ";\n";
+    fs16 += "void main() { vec4 t = vec4(0.0);\n";
+    for (int u = 0; u < 16; ++u) fs16 += "  t += texture2D(s" + std::to_string(u) + ", v.xy) * 0.0625;\n";
+    fs16 += "  gl_FragColor = v * t; }\n";
+    Prog pc, pt, pa;
+    if (!program(pc, kVsColor, kFsColor) ||
+        !program(pt, kVsColor, "uniform sampler2D s; varying vec4 v;\nvoid main() { gl_FragColor = v * texture2D(s, v.xy); }\n") ||
+        !program(pa, kVsColor, fs16.c_str()))
+        return;
+    const Tex t = texture(PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k2D, 8, 8, 1, 1, [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
+        for (int c = 0; c < 4; ++c) o[c] = uint8_t(rnd());
+    }, abi::kTexUseSampled);
+    fb::FbDev* b = dev();
+    for (uint32_t k = 0; k < 8; ++k) {
+        const bool lower = k & 1, tex = k / 2 == 1, all = k >= 6, hw = k / 2 == 2 || all;
+        Scene sc(17 + rnd() % 60, 33 + rnd() % 60);
+        if (sc.h % 32 == 0) ++sc.h;
+        // inside the view on the software pipe's grid (see case_query): clipped slivers fold apart (case_triangles)
+        std::vector<float> pos;
+        for (uint32_t i = 0; i < 24; ++i) {
+            const float x = std::round((frand(-1, 1) + 1) * 128 * sc.w) / (128 * sc.w) - 1, y = std::round((frand(-1, 1) + 1) * 128 * sc.h) / (128 * sc.h) - 1;
+            pos.insert(pos.end(), {x, y, frand(-0.9f, 0.9f), 1.0f, frand(0, 1), frand(0, 1), frand(0, 1), 1.0f});
+        }
+        sc.prog = all ? &pa : tex ? &pt : &pc;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        sc.vbuf(0, buf(pos, 4), 32);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 0, PipeFmt::kR32G32B32A32Float, 16);
+        P::Sampler smp;
+        smp.min = smp.mag = abi::PipeFilter::kNearest, smp.mip = abi::PipeMipFilter::kNone;
+        if (tex) sc.sampler("s", t, smp);
+        for (int u = 0; u < 16 && all; ++u) sc.sampler(("s" + std::to_string(u)).c_str(), t, smp);
+        sc.st.rs.flags |= abi::kPipeRsPolyStipple | (lower ? abi::kPipeRsFragCoordLowerLeft : 0u);
+        for (uint32_t& r : sc.st.rs.poly_stipple) r = rnd() & rnd();
+        check(b->hw_set && b->hw_set(b, "polystipple_hw", 14, hw && !all), "set polystipple_hw");
+        const uint64_t fp0 = g_dev->p3d.stipple_fp_draws, hw0 = g_dev->p3d.stipple_hw_draws;
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.draw(PipePrim::kTriangles, 12, 0);
+        sc.draw(PipePrim::kTriangleStrip, 8, 12);
+        sc.draw(PipePrim::kLineStrip, 4, 20);
+        const uint64_t fp = g_dev->p3d.stipple_fp_draws - fp0, hwd = g_dev->p3d.stipple_hw_draws - hw0;
+        check(hw ? hwd == 2 && !fp : fp == 2 && !hwd, "stipple draws: %llu program, %llu POLYGON_STIPPLE_PATTERN", (unsigned long long)fp, (unsigned long long)hwd);
+        char what[96];
+        std::snprintf(what, sizeof(what), "polygon stipple%s%s%s, %ux%u", all ? " 16 units" : hw ? " hw" : "", tex ? " textured" : "", lower ? " lower left" : "", sc.w, sc.h);
+        compare(sc, what, 0);
+    }
+    b->hw_set(b, "polystipple_hw", 14, 0);
+}
+
 void case_line_stipple() {
     std::vector<float> pos;
     for (uint32_t i = 0; i < 40; ++i) {
@@ -2599,6 +2658,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("depth blits", case_zs_blits);
     run("masked clears", case_masked_clears);
     run("line stipple", case_line_stipple);
+    run("polygon stipple", case_poly_stipple);
     run("wrap modes", case_wrap_modes);
     run("uniform index", case_uniform_index);
     run("derivatives", case_derivatives);

@@ -1336,7 +1336,8 @@ bool Isel::map_io() {
     for (uint32_t k = 0; k < m.inputs.size(); ++k) {
         const ir::Io& io = m.inputs[k];
         InputMap& im = inputs[k];
-        if (io.interp != ir::Interp::kSmooth && !(io.interp == ir::Interp::kFlat && io.sem == ir::Sem::kColor))
+        // FragCoord is the window position whatever its interpolation (poly_stipple_fs declares it noperspective)
+        if (io.sem != ir::Sem::kFragCoord && io.interp != ir::Interp::kSmooth && !(io.interp == ir::Interp::kFlat && io.sem == ir::Sem::kColor))
             return fail("flat or linear interpolation of a varying");
         switch (io.sem) {
         case ir::Sem::kFragCoord: im.hw = isa::kWpos; break;

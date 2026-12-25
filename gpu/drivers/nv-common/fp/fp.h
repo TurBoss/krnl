@@ -71,6 +71,7 @@ struct Key {
     ZRead zread[16] = {};     // depth buffers read without comparison, per unit
     TexSwz tswz[16] = {};     // view swizzles the texture unit cannot apply, per unit
     bool ddy_neg = false;     // NV4x ORIGIN_INVERTED: DDY runs against the inverted window y, its source negated
+    bool stipple = false;     // the driver's polygon stipple variant of the program (compiled from that module)
 };
 
 // Uniform component patched into the program: words[word] takes component comp of vec4 index of buffer buf

@@ -36,6 +36,7 @@ struct Config {
     bool gpu_be = false;          // memory read as big-endian words (RSX)
     bool vertex_fetch_be = false; // attributes and indices big-endian
     bool psize_params = false;    // the VP point size only with POINT_PARAMETERS_ENABLE (RSX)
+    bool stipple_rsx = false;     // POLYGON_STIPPLE_PATTERN rows and bit order of the RSX, else the G70's (stipple_word)
     bool depth_alias_faults = false; // A8L8 / A16L16 textures on a depth buffer raise STATE_INVALID (RSX)
     bool identity_remap = false;  // 16-bit and float textures remap with identity inputs only (RSX)
     bool rt_change_kick = false;  // render targets change only in a new submission after drawing (desktop NV4x)
@@ -152,7 +153,7 @@ private:
             {0x0180, 0x01bc}, {0x0200, 0x0224}, {0x022c, 0x0230}, {0x023c, 0x0240}, {0x0280, 0x0290}, {0x02b8, 0x02c8},
             {0x0300, 0x0348}, {0x0348, 0x0368}, {0x0368, 0x037c}, {0x0394, 0x039c}, {0x03b0, 0x03b4}, {0x03b8, 0x03c0},
             {0x08c0, 0x08c8}, {0x08e4, 0x08e8}, {0x08fc, 0x0900}, {0x0a00, 0x0a08}, {0x0a20, 0x0a40}, {0x0a60, 0x0a80},
-            {0x0b40, 0x0b44}, {0x142c, 0x1430}, {0x1450, 0x1458}, {0x1478, 0x1480}, {0x1680, 0x16c0}, {0x1710, 0x171c},
+            {0x0b40, 0x0b44}, {0x142c, 0x1430}, {0x1450, 0x1458}, {0x1478, 0x1500}, {0x1680, 0x16c0}, {0x1710, 0x171c},
             {0x173c, 0x1780}, {0x17e0, 0x17ec}, {0x181c, 0x1824}, {0x1828, 0x1840}, {0x1840, 0x1880}, {0x1a00, 0x1c00},
             {0x1d60, 0x1d68}, {0x1d64, 0x1d68}, {0x1d6c, 0x1d70}, {0x1d78, 0x1d80}, {0x1d80, 0x1d84}, {0x1d88, 0x1d94},
             {0x1da4, 0x1da8}, {0x1dac, 0x1dbc}, {0x1e98, 0x1e9c}, {0x1e94, 0x1e98}, {0x1ea0, 0x1ea4}, {0x1ea4, 0x1eb0},
@@ -966,6 +967,12 @@ private:
                         zs[l][sm] = f0 / area * a.z + f1 / area * b.z + f2 / area * c.z; // as the centre's z in shade()
                     }
                     cover[l] = uint8_t(cover[l] & smask);
+                    if (kind_ == kTri && st_[n::kPolygonStippleEnable / 4]) {
+                        // UNVERIFIED: the driver's stipple_word read back (word w: rows y % 32 == w G70, 31 - w RSX)
+                        const uint32_t yy = uint32_t(y) & 31, xx = uint32_t(x) & 31;
+                        const uint32_t wd = st_[n::kPolygonStipplePattern / 4 + (cfg.stipple_rsx ? 31 - yy : yy)];
+                        if (!(wd >> (cfg.stipple_rsx ? 8 * (3 - xx / 8) + xx % 8 : 8 * (xx / 8) + 7 - xx % 8) & 1)) cover[l] = 0;
+                    }
                     if (kind_ == kLine && st_[n::kLineStippleEnable / 4]) {
                         const uint32_t pat = st_[n::kLineStipplePattern / 4], fac = pat & 0xffff;
                         const uint32_t i = lcount_ + uint32_t(((lymajor_ ? y : x) - lfirst_) * lstep_);

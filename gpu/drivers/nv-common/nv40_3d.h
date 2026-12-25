@@ -24,6 +24,7 @@
 //   hosts). nv-curie leaves the GPU little-endian on every host (PMC BOOT_1 = 0)
 //   bool z16_reads_x16(const D*): Z16 depth buffers read without comparison through X16, filtered by the unit; the
 //   A8L8 alias raises STATE_INVALID (RSX, rsx-3d-features.md:22)
+//   bool stipple_rsx(const D*): POLYGON_STIPPLE_PATTERN in the RSX order (ps3 Mesa 35bad155e5a), else the G70's
 //   bool query_area(const D*, uint32_t& dma, uint32_t& off, uint32_t& bytes): the DMA object of occlusion query
 //   reports and the video memory it covers; without it no occlusion queries
 
@@ -57,7 +58,7 @@ enum : uint32_t {
     kPolygonOffsetPointEnable = 0x0a60, kPolygonOffsetLineEnable = 0x0a64, kPolygonOffsetFillEnable = 0x0a68,
     kDepthFunc = 0x0a6c, kDepthWriteEnable = 0x0a70, kDepthTestEnable = 0x0a74, kPolygonOffsetFactor = 0x0a78,
     kPolygonOffsetUnits = 0x0a7c, kUnk0b40 = 0x0b40, kVpUploadInst = 0x0b80,
-    kFpRegControl = 0x1450, kFlatshadeFirst = 0x1454, kVpClipPlanesEnable = 0x1478, kPolygonStippleEnable = 0x147c,
+    kFpRegControl = 0x1450, kFlatshadeFirst = 0x1454, kVpClipPlanesEnable = 0x1478, kPolygonStippleEnable = 0x147c, kPolygonStipplePattern = 0x1480,
     kVtxBuf = 0x1680, kVtxCacheInvalidate1710 = 0x1710, kVtxCacheInvalidate = 0x1714, kR1718 = 0x1718,
     kVbElementBase = 0x173c, kVtxFmt = 0x1740, kQueryReset = 0x17c8, kQueryEnable = 0x17cc, kQueryGet = 0x1800,
     kBeginEnd = 0x1808, kVbElementU16 = 0x180c, kVbElementU32 = 0x1810, kVbVertexBatch = 0x1814,
@@ -170,6 +171,10 @@ template <typename D> bool trait_identity_remap(const D* d) {
 }
 template <typename D> bool trait_no_rt_broadcast(const D* d) {
     if constexpr (requires { no_rt_broadcast(d); }) return no_rt_broadcast(d);
+    else return false;
+}
+template <typename D> bool trait_stipple_rsx(const D* d) {
+    if constexpr (requires { stipple_rsx(d); }) return stipple_rsx(d);
     else return false;
 }
 template <typename D> bool trait_vp_psize_params(const D* d) {

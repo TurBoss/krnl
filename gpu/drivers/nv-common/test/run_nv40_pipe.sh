@@ -11,7 +11,7 @@ export TMPDIR=$PWD/$out/tmp
 nice -n 10 sh scripts/host-rivr.sh || exit 1
 flags="-std=c++20 -O1 -g -Wall -Wextra -Werror -Wno-missing-field-initializers -ffp-contract=off -fno-rtti -Iinclude -Iuser -Igpu -I. -isystem rivr -isystem rivr/comp -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
 srcs="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc gpu/core/shader/webs.cc $(echo gpu/core/shader/glsl/*.cc)
-      gpu/core/util/sw_pipe.cc $(echo gpu/core/util/sw_pipe_*.cc) gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc gpu/core/util/sw_compute.cc gpu/core/pipe.cc
+      gpu/core/util/sw_pipe.cc $(echo gpu/core/util/sw_pipe_*.cc) gpu/core/util/sw_tess.cc gpu/core/util/prim_aa.cc gpu/core/util/sw_tex.cc gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc gpu/core/util/sw_compute.cc gpu/core/pipe.cc
       $d/fp/compile.cc $d/vp/compile.cc $d/vp/ra.cc $d/vp/emit.cc $d/test/nv40_pipe_test.cc"
 # a makefile with the header dependencies of each object: at most 4 compiles at a time, only what changed
 mk=$out/Makefile

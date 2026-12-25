@@ -15,6 +15,7 @@
 
 #include "core/mem.h"
 #include "core/pipe.h"
+#include "core/util/prim_aa.h"
 #include "core/util/sw_fmt.h"
 #include "drivers/fb_drv.h"
 #include "drivers/nv-common/fp/fp.h"
@@ -241,7 +242,17 @@ struct ShaderObj {
     vp::Program vp; // clip distances 0-5 in their slots
     gpu::Vec<FpVariant*> variants;
     gpu::Vec<VpVariant*> vps;
+    S::Module* stipple_ir = nullptr; // the program discarding by the polygon stipple texture at stipple_unit
+    uint8_t stipple_unit = 0;
+    bool stipple_tried = false;
 };
+// A polygon stipple pattern as a 32 x 32 R8 texture (prim_aa.h stipple_texels) in video memory, reused by LRU
+struct StippleTex {
+    uint32_t pattern[32] = {};
+    P::TexBinding tb;
+    uint64_t used = 0;
+};
+constexpr uint32_t kStippleTextures = 8;
 inline ShaderObj* obj(P::Shader* s) { return reinterpret_cast<ShaderObj*>(s); }
 // The driver's own draws (blits): their state, a vertex program passing position and texture coordinate, fragment
 // programs per key (meta_fs_module)
@@ -259,7 +270,7 @@ struct Meta {
 
 inline bool same_key(const fp::Key& a, const fp::Key& b) {
     if (a.targets != b.targets || a.pcoord_flip != b.pcoord_flip || a.fp32_out != b.fp32_out || a.unnorm != b.unnorm ||
-        a.ddy_neg != b.ddy_neg)
+        a.ddy_neg != b.ddy_neg || a.stipple != b.stipple)
         return false;
     for (int i = 0; i < 4; ++i)
         if (a.remap[i] != b.remap[i]) return false;
@@ -309,6 +320,10 @@ struct PipeCtx {
     uint64_t tall_mem = 0, tall_bytes = 0; // their scratch copies (vram_take), grown as needed, kept
     Meta* meta = nullptr;                // made on the first blit, kept
     uint64_t blit_draws = 0, clear_draws = 0; // meta draws: blits, masked clears
+    gpu::Vec<StippleTex*> stipples;
+    uint64_t stipple_clock = 0;
+    bool stipple_hw = false; // set polystipple_hw: POLYGON_STIPPLE_PATTERN rather than the program's discard
+    uint64_t stipple_fp_draws = 0, stipple_hw_draws = 0;
 };
 
 inline bool same_targets(const Targets& a, const Targets& b) {
@@ -370,6 +385,7 @@ struct DrawPlan {
     uint32_t idx_fmt = 0, idx_off = 0;
     uint32_t idx_bytes = 0;
     bool idx_cpu = false; // the driver reads the indices: 8-bit ones inline, restart on NV3x by splitting
+    bool fp_stipple = false, hw_stipple = false; // polygon stipple: the program's discard, POLYGON_STIPPLE_PATTERN
     bool zs_convert = false;    // the depth buffer goes into the layout of t.swizzled first
     uint32_t zs_swz = 0;        // units sampling a swizzled depth buffer
     uint32_t zs_linearize = 0;  // units whose swizzled depth buffer goes linear first (NV3x rectangle reads)
@@ -683,7 +699,20 @@ inline uint32_t ms_control(const P::State& st, uint32_t samples) {
     return m * 0x1111u << 16 | (st.ms.alpha_to_one ? 0x100u : 0u) | (st.ms.alpha_to_coverage ? 0x10u : 0u) | 1u;
 }
 
-template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Draw& dr, DrawPlan& p, const char*& why) {
+// The polygon stipple variant of fragment shader o (prim_aa.h poly_stipple_fs): false without a free unit
+inline bool stipple_program(ShaderObj* o, const S::Module& ir) {
+    if (!o->stipple_tried) {
+        o->stipple_tried = true;
+        S::Module* m = usr::make<S::Module>();
+        if (m && gpu::core::util::poly_stipple_fs(ir, *m, 16, &o->stipple_unit)) o->stipple_ir = m;
+        else usr::destroy(m);
+    }
+    return o->stipple_ir != nullptr;
+}
+
+// stb: the stipple texture of st's pattern, when the program's discard may draw it
+template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Draw& dr, DrawPlan& p, const char*& why,
+                                     const P::TexBinding* stb = nullptr) {
     const bool c40 = curie(d);
     p = DrawPlan{};
     if (!st.vs || !st.fs || !st.fs_ir) return refuse(why, "draw: shaders");
@@ -698,7 +727,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     if (dr.prim > abi::PipePrim::kPolygon) return refuse(why, "draw: primitive");
     p.prim = static_cast<uint32_t>(dr.prim) + 1; // BEGIN_END: GL order from 1
     const P::Raster& rs = st.rs;
-    constexpr uint32_t kRsRefused = abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp | abi::kPipeRsPolyStipple |
+    constexpr uint32_t kRsRefused = abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp |
                                     abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth;
     if (rs.flags & kRsRefused) return refuse(why, "draw: raster mode");
     if ((rs.flags & abi::kPipeRsTwoSide) && !c40) return refuse(why, "draw: two-sided colours");
@@ -827,7 +856,20 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     if (all && trait_no_rt_broadcast(d)) key.targets = static_cast<uint8_t>(st.ncolor);
     for (uint32_t i = 0; i < st.ncolor && r8b8; ++i)
         key.remap[i] = st.color[i].fmt == PipeFmt::kR8Unorm ? fp::Remap::kRtoB : st.color[i].fmt == PipeFmt::kR8G8Unorm ? fp::Remap::kRGtoGB : fp::Remap::kNone;
-    if (!(p.fv = fp_variant(d, fs, *st.fs_ir, key, why))) return false;
+    // polygon stipple of filled faces (GL 2.1 section 3.5.6): the program discards by the pattern texture at a free
+    // unit; POLYGON_STIPPLE_PATTERN without one or with set polystipple_hw
+    const bool fill_f = rs.poly_front == abi::PipePolyMode::kFill, fill_b = rs.poly_back == abi::PipePolyMode::kFill;
+    if ((rs.flags & abi::kPipeRsPolyStipple) && polys && (fill_f || fill_b)) {
+        if (!fill_f || !fill_b) return refuse(why, "draw: polygon stipple with line or point faces");
+        if (stb && !d->p3d.stipple_hw && stipple_program(fs, *st.fs_ir)) {
+            key.stipple = p.fp_stipple = true;
+            fp::TexSwz ts;
+            if (fp_remap(d, *stb, ts)) key.tswz[fs->stipple_unit] = ts;
+        } else {
+            p.hw_stipple = true;
+        }
+    }
+    if (!(p.fv = fp_variant(d, fs, key.stipple ? *fs->stipple_ir : *st.fs_ir, key, why))) return false;
     const fp::Program& fpr = p.fv->prog;
     t.broadcast = all && key.targets == 1;
     // sprites: the point coordinate replaces its texcoord across each point (nv30_state_validate.c point coord)
@@ -880,7 +922,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     // textures the fragment program samples
     for (uint32_t u = 0; u < 16; ++u) {
         if (!(fpr.units >> u & 1)) continue;
-        const P::TexBinding& tb = st.tex[1][u];
+        const P::TexBinding& tb = p.fp_stipple && u == fs->stipple_unit ? *stb : st.tex[1][u];
         if (!tb.bound()) return refuse(why, "draw: unbound texture");
         UnitPlan& up = p.units[p.nunits++];
         up.unit = u;
@@ -1095,6 +1137,18 @@ template <typename D> void add(D* d, uint32_t m, uint32_t v) {
     if (!d->p3d.state.push({m, v})) lockup(d, "out of memory");
 }
 
+// POLYGON_STIPPLE_PATTERN word w (UNVERIFIED): target rows y % 32 == w from the top on the G70, 31 - w on the RSX,
+// pixels of a byte from its high bit on the G70, its low bit on the RSX (ps3 Mesa nv30_state_validate.c, 1e79082611d
+// and 35bad155e5a, measured in lower left windows of heights 32 n: row[31 - w], row[w]); NV3x unmeasured, as the G70
+inline uint32_t stipple_word(const P::Raster& rs, uint32_t w, uint32_t height, bool rsx) {
+    const uint32_t y = rsx ? 31 - w : w, lower = rs.flags & abi::kPipeRsFragCoordLowerLeft;
+    const uint32_t row = rs.poly_stipple[(lower ? height - 1 - y : y) & 31];
+    uint32_t v = 0;
+    for (uint32_t x = 0; x < 32; ++x)
+        if (row >> (31 - x) & 1) v |= 1u << (rsx ? 8 * (3 - x / 8) + x % 8 : 8 * (x / 8) + 7 - x % 8);
+    return v;
+}
+
 template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan& p) {
     PipeCtx& c = d->p3d;
     const bool c40 = curie(d);
@@ -1165,6 +1219,8 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
     const bool ls = rs.flags & abi::kPipeRsLineStipple;
     add(d, kLineStippleEnable, ls);
     if (ls) add(d, kLineStipplePattern, uint32_t{rs.line_pattern} << 16 | (rs.line_factor ? rs.line_factor : 1u));
+    add(d, kPolygonStippleEnable, p.hw_stipple);
+    for (uint32_t w = 0; w < 32 && p.hw_stipple; ++w) add(d, kPolygonStipplePattern + 4 * w, stipple_word(rs, w, p.rt_h, trait_stipple_rsx(d)));
     nv40::send_state(d, c.state.data(), static_cast<uint32_t>(c.state.size()));
 }
 
@@ -1560,9 +1616,11 @@ template <typename D> bool zs_relayout(D* d, const P::Mem& m, PipeFmt f, uint32_
     return true;
 }
 
+template <typename D> const P::TexBinding* stipple_texture(D* d, const uint32_t (&pattern)[32]);
 template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, const char*& why) {
     DrawPlan p;
-    if (!plan_draw(d, st, dr, p, why)) return false;
+    const bool stip = (st.rs.flags & abi::kPipeRsPolyStipple) && !d->p3d.stipple_hw && dr.prim >= abi::PipePrim::kTriangles;
+    if (!plan_draw(d, st, dr, p, why, stip ? stipple_texture(d, st.rs.poly_stipple) : nullptr)) return false;
     if (d->dead) return refuse(why, "draw: engine lost");
     if (p.empty || !dr.count) return true;
     for (uint32_t u = 0; u < 16; ++u) {
@@ -1598,6 +1656,7 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
         draw_indexed(d, p.prim, p.idx_off, p.idx_fmt, dr.first, dr.count);
     } else draw_split(d, st, p, dr);
     drew(d);
+    c.stipple_fp_draws += p.fp_stipple, c.stipple_hw_draws += p.hw_stipple;
     if (!tall_end(d, p.tall, p.t)) return refuse(why, "draw: engine lost");
     note_writes(c, st);
     return !d->dead || refuse(why, "draw: engine lost");
@@ -1873,6 +1932,42 @@ template <typename D> bool zs_access(D* d, const P::Texture& t, uint32_t x, uint
             }
         }
     return true;
+}
+
+// The texture of a polygon stipple pattern: made on first use, the least recently used one rewritten beyond
+// kStippleTextures (tex_access idles the engine first)
+template <typename D> const P::TexBinding* stipple_texture(D* d, const uint32_t (&pattern)[32]) {
+    PipeCtx& c = d->p3d;
+    StippleTex* s = nullptr;
+    for (size_t i = 0; i < c.stipples.size(); ++i) {
+        StippleTex* e = c.stipples[i];
+        if (!__builtin_memcmp(e->pattern, pattern, sizeof(e->pattern))) return e->used = ++c.stipple_clock, &e->tb;
+        if (!s || e->used < s->used) s = e;
+    }
+    if (c.stipples.size() < kStippleTextures) {
+        FbDev* b = &d->base;
+        P::Texture t;
+        t.fmt = PipeFmt::kR8Unorm, t.target = abi::PipeTexTarget::k2D, t.width = t.height = 32, t.levels = 1, t.driver_layout = true;
+        TexLayout l;
+        uint64_t at = 0;
+        if (!tex_layout(t, curie(d), l) || !b->vram_take || !b->vram_take(b, l.bytes, 4096, at)) return nullptr;
+        if (at + l.bytes > 0x100000000ull || !(s = usr::make<StippleTex>()) || !c.stipples.push(s)) {
+            usr::destroy(s);
+            b->vram_give(b, at, l.bytes);
+            return nullptr;
+        }
+        t.mem = {at, l.bytes};
+        s->tb.tex = t;
+        s->tb.samp.min = s->tb.samp.mag = abi::PipeFilter::kNearest, s->tb.samp.mip = abi::PipeMipFilter::kNone;
+        for (auto& w : s->tb.samp.wrap) w = abi::PipeWrap::kRepeat;
+    }
+    uint8_t texels[32 * 32];
+    gpu::core::util::stipple_texels(pattern, texels);
+    __builtin_memset(s->pattern, 0, sizeof(s->pattern)); // no match while the texels change
+    if (!tex_access(d, s->tb.tex, 0, 0, 0, 0, 32, 32, texels, true)) return nullptr;
+    __builtin_memcpy(s->pattern, pattern, sizeof(s->pattern));
+    s->used = ++c.stipple_clock;
+    return &s->tb;
 }
 
 // ---- blits as draws (Mesa util_blitter) ----
@@ -2161,6 +2256,7 @@ template <typename D> struct PipeHooks {
     static void destroy_obj(ShaderObj* o) {
         for (size_t i = 0; i < o->variants.size(); ++i) usr::destroy(o->variants[i]);
         for (size_t i = 0; i < o->vps.size(); ++i) usr::destroy(o->vps[i]);
+        usr::destroy(o->stipple_ir);
         usr::destroy(o);
     }
     static P::Shader* shader_create(FbDev* b, const S::Module& ir) {
@@ -2316,6 +2412,13 @@ template <typename D> struct PipeHooks {
         b.pipe_tex_size = tex_size, b.pipe_tex_align = tex_align, b.pipe_tex_write = tex_write, b.pipe_tex_read = tex_read;
         b.pipe_zs_size = zs_size, b.pipe_zs_align = zs_align;
         b.pipe_blit_region = blit_region, b.pipe_blit = blit_hook;
+        if (!b.hw_set) b.hw_set = set_hook;
+    }
+    // set polystipple_hw 1: polygon stipple through POLYGON_STIPPLE_PATTERN, for comparing it with the program's
+    static bool set_hook(FbDev* b, const char* key, size_t len, uint32_t value) {
+        if (len != 14 || __builtin_memcmp(key, "polystipple_hw", 14)) return false;
+        dev3d<D>(b)->p3d.stipple_hw = value != 0;
+        return true;
     }
 };
 
