@@ -543,6 +543,31 @@ const ProgCase kProgCases[] = {
      abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 1.0f, true},
 };
 
+uint64_t g_run_seed = 1;
+
+// Each case draws from a stream of its own, so that new cases leave the pictures of the others alone, and the outer
+// stream goes on unchanged after it; R300_CASE="<where>=<seed>;..." replays the seeds failed cases printed
+struct CaseStream {
+    uint64_t outer = g_seed, seed;
+    int failed = g_fail;
+    explicit CaseStream(const std::string& where) {
+        seed = g_run_seed ^ 0xcbf29ce484222325ull; // FNV-1a of the name, then the murmur3 finaliser
+        for (const char c : where) seed = (seed ^ static_cast<uint8_t>(c)) * 0x100000001b3ull;
+        seed ^= seed >> 33, seed *= 0xff51afd7ed558ccdull, seed ^= seed >> 33;
+        if (const char* e = getenv("R300_CASE"))
+            for (std::string_view l = e; !l.empty();) {
+                const size_t end = std::min(l.find(';'), l.size()), eq = l.substr(0, end).rfind('=');
+                if (eq != std::string_view::npos && l.substr(0, eq) == where) seed = strtoull(std::string(l.substr(eq + 1, end - eq - 1)).c_str(), nullptr, 0);
+                l.remove_prefix(std::min(end + 1, l.size()));
+            }
+        g_seed = seed;
+    }
+    ~CaseStream() {
+        if (g_fail != failed) printf("%s: R300_CASE=\"%s=%#llx\"\n", g_where.c_str(), g_where.c_str(), static_cast<unsigned long long>(seed));
+        g_seed = outer;
+    }
+};
+
 void test_programs(CardKind kind, uint32_t rounds) {
     open_card(kind);
     fb::r300::r300_init_programmable(&g_r300);
@@ -581,6 +606,7 @@ void test_programs(CardKind kind, uint32_t rounds) {
     for (const ProgCase& pc : kProgCases) {
         if (pc.r500 && kind != kRv515 && kind != kR520) continue;
         g_where = std::string(kCard[kind].name) + ", program " + pc.name;
+        const CaseStream stream(g_where);
         const std::unique_ptr<soft::Prog> pr = soft::build(pc.vs, pc.fs);
         P::Shader* hw[2] = {dev()->pipe_shader_create(dev(), pr->p.vs), dev()->pipe_shader_create(dev(), pr->p.fs)};
         void* sw[2] = {gpusrv::g_sw_backend.shader_create(pr->p.vs), gpusrv::g_sw_backend.shader_create(pr->p.fs)};
@@ -1348,7 +1374,7 @@ int main(int argc, char** argv) {
         return dump_caps(out, argc > 1 ? argv[1] : "R300");
     }
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 200;
-    g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
+    g_seed = g_run_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     test_probe();
     for (const CardKind k : {kR300, kR420, kR520}) open_card(k), test_env(argc > 3 ? static_cast<uint32_t>(atoi(argv[3])) : 4);
