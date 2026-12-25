@@ -39,6 +39,7 @@ and i915 reference sources. Rebuild a Mesa library by removing its directory.
 | `vrtl_jit_test` | vrtl-test | vrtl's x86 JIT against its interpreter on random programs (`M32=1 build.sh`: the i386 code generator) |
 | `vrtl_video_test` | vrtl-test | vrtl's VGA and VBE modes: what INT 10h, the ports and the memory give as pictures |
 | `intel_ids` | intel-ids | every Intel PCI ID claimed by at most one driver |
+| `pvr_sgx` | pvr-sgx | PowerVR driver on a register model: SGX535 register writes and command memory against recorded traces (`sgx_test dump <dir>` writes them) |
 | `probe_scope` | probe-scope | gpu-srv instance arguments, an instance probes only its PCI device |
 | `init_gpu_plan` | init-gpu-plan | init: card 0 (never an add-on such as a Voodoo) and the gpu-srv instances of the other devices |
 | `fch_pm` | fch-pm | SMBus: the SB800/FCH PM registers a driver may read and write through the kernel (`kDevMapSmbusPm`), against Linux i2c-piix4 |

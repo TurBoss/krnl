@@ -146,6 +146,8 @@ built vote_jit_test tests/host/vote-jit-test/build.sh && check vote_jit_test $B/
 if built vrtl_test tests/host/vrtl-test/build.sh; then check vrtl_jit_test $B/vrtl_jit_test 3000; check vrtl_video_test $B/vrtl_video_test; fi
 # Intel: device IDs, EU encoder and instruction layer against Mesa, shader compilers, the DG1 and Gen6/7.5 batch tests
 built intel_ids tests/host/intel-ids/build.sh && check intel_ids objs/host/intel-ids/ids_test
+# pvr-sgx: register writes and command memory on a register model of the SGX535 and SGX540
+built pvr_sgx tests/host/pvr-sgx/build.sh && check pvr_sgx objs/host/pvr-sgx/sgx_test
 # gpu-srv instances: arguments, the PCI probe of one device
 built probe_scope tests/host/probe-scope/build.sh && check probe_scope objs/host/probe-scope/scope_test
 # init: card 0 and the gpu-srv instances
