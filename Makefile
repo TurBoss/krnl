@@ -560,6 +560,13 @@ USER_PIE_CXXFLAGS := $(filter-out --target=% -fno-c++-static-destructors,$(USER_
 USER_PIC_CXXFLAGS := $(filter-out --target=% -fno-c++-static-destructors,$(USER_PIC_CXXFLAGS)) -Wno-error
 endif
 
+# Header dependencies of the target objects, as .d files beside them
+DEPFLAGS := -MMD -MP
+CXXFLAGS += $(DEPFLAGS)
+USER_CXXFLAGS += $(DEPFLAGS)
+USER_PIE_CXXFLAGS += $(DEPFLAGS)
+USER_PIC_CXXFLAGS += $(DEPFLAGS)
+
 ifeq ($(INTERACTIVE),1)
 USER_CXXFLAGS += -DKRNL_INTERACTIVE=1
 endif
@@ -4509,3 +4516,5 @@ test: test-access test-calendar test-input test-gl-lists test-glgears
 
 clean:
 	rm -rf build
+
+-include $(shell find build/$(ARCH) $(BUILD_DIR) -name '*.d' 2>/dev/null)
