@@ -453,7 +453,9 @@ struct Card : Nv04_2d<Card> {
             if (mode != R::kWrapClamp) fail("wrap mode %x", mode);
             return std::clamp(v, 0, n - 1);
         };
-        const uint32_t tx = static_cast<uint32_t>(wrap(x, w, fmt >> 24 & 15)), ty = static_cast<uint32_t>(wrap(y, h, fmt >> 28 & 15)), cpp = tex_cpp(fmt);
+        // ADDRESSU/V 24-26 and 28-30, WRAPU/V (cylindrical) 27 and 31 (nv4_3d.xml FORMAT)
+        if (fmt & 0x88000000u) fail("cylindrical wrap %x", fmt);
+        const uint32_t tx = static_cast<uint32_t>(wrap(x, w, fmt >> 24 & 7)), ty = static_cast<uint32_t>(wrap(y, h, fmt >> 28 & 7)), cpp = tex_cpp(fmt);
         return decode(fmt, load(level_at(u, level) + swz(w, h, tx, ty) * cpp, cpp));
     }
     // Texel centres at half texels: the texture origins of the corner
