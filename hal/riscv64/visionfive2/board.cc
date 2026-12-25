@@ -261,6 +261,8 @@ void vf2_devices(hal::BootInfo& boot) {
     // GMAC0 / GMAC1 via StarFive DWMAC
     add_dev(0x16030000ULL, 0x10000u, 7u, abi::kPlatformStarFiveGmac, 0u, "starfive,jh7110-dwmac");
     add_dev(0x16040000ULL, 0x10000u, 78u, abi::kPlatformStarFiveGmac, 0u, "starfive,jh7110-dwmac");
+    // DC8200 display controller registers (VOUT); hw_set_scanout page flips
+    add_dev(0x29400000ULL, 0x3000u, 0u, abi::kPlatformStarFiveDc8200, 0u, "starfive,jh7110-dc8200");
 
 #if KRNL_VF2_I2C
     // DesignWare I2C buses enabled on the VisionFive 2 (i2c0, i2c2, i2c5, i2c6).
@@ -389,7 +391,26 @@ bool vf2_framebuffer(hal::MemMap& mem, riscv::BootFb& fb) {
         fb.height = vactive;
         fb.pitch = stride;
         fb.bpp = 32;
-        mem.reserve(fb.phys, static_cast<uint64_t>(stride) * vactive);
+        const uint64_t bytes = (uint64_t{stride} * vactive + 4095u) & ~4095ULL;
+        // GPU colour targets round the height up to 16-row tiles; the spare
+        // frames hold one such full target each so they can be flipped.
+        const uint32_t padded_h = (vactive + 15u) & ~15u;
+        const uint64_t frame_bytes = (uint64_t{stride} * padded_h + 4095u) & ~4095ULL;
+        mem.reserve(fb.phys, bytes);
+        // Reserve two page-rounded offscreen frames directly after the boot
+        // framebuffer for DC8200 double buffering.  They must fit below 4 GiB.
+        const uint64_t spare = (fb.phys + bytes + 4095u) & ~4095ULL;
+        bool contained = false;
+        for (auto& r : mem)
+            if (r.kind == hal::kMemUsable && spare >= r.base && spare + 2u * frame_bytes <= r.base + r.size) {
+                contained = true;
+                break;
+            }
+        if (spare >= fb.phys + bytes && spare + 2u * frame_bytes <= (1ULL << 32) && contained) {
+            mem.reserve(spare, 2u * frame_bytes);
+            fb.spares = spare;
+            fb.spare_bytes = static_cast<uint32_t>(frame_bytes);
+        }
     }
     return fb.phys != 0;
 }

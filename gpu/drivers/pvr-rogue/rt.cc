@@ -5,6 +5,7 @@
 #include "drivers/pvr-rogue/rt.h"
 #include "abi/endian.h"
 #include "common/klog.h"
+#include "abi/vdso.h"
 #include "common/ring_client.h"
 #include "core/vec.h"
 #include "drivers/pvr-rogue/fw_defs.h"
@@ -62,6 +63,13 @@ struct Runtime {
     uint32_t clears = 0;
     uint32_t clear_failures = 0;
     uint32_t clear_retries = 0;
+    bool clear_pending = false;
+    uint64_t pending_clear_gpu_va = 0;
+    uint32_t pending_clear_width = 0, pending_clear_height = 0;
+    uint32_t pending_clear_pitch = 0, pending_clear_word = 0;
+    uint32_t pending_clear_ufo = 0, pending_clear_ccb_end = 0;
+    uint32_t pending_clear_resets = 0, pending_clear_tq_off = 0, pending_clear_upd_off = 0;
+    uint64_t pending_clear_pds_after = 0;
     bool cdm_ctx_ready = false;
     uint32_t cdm_ufo_seq = 0;
     // Size-class BO recycling cache (avoids repeated SHM/DMA alloc + MMU flush).
@@ -525,7 +533,8 @@ bool sys_map(const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, u
     return true;
 }
 
-bool sys_map_phys(uint64_t bus, uint64_t bytes, uint8_t* cpu, uint64_t& off, uint64_t& gpu_va) {
+bool sys_map_phys(uint64_t bus, uint64_t bytes, uint8_t* cpu, uint64_t& off, uint64_t& gpu_va,
+                  bool resolvable) {
     if (!g_rt.ready || g_rt.hw_lost || !cpu || bus == 0 || bytes == 0 ||
         (bus & (mmu::kPageSize - 1u)) != 0) return false;
     const uint64_t size = (bytes + mmu::kPageSize - 1u) & ~uint64_t{mmu::kPageSize - 1u};
@@ -559,7 +568,7 @@ bool sys_map_phys(uint64_t bus, uint64_t bytes, uint8_t* cpu, uint64_t& off, uin
     m.pages = pages;
     m.shared = true;
     m.uncached = true;
-    m.hidden = true;
+    m.hidden = !resolvable; // scanout spares are addressed by host BO pointers
     if (!g_rt.maps.push(m)) {
         unmap_pages(first, pages);
         free_va(first, pages);
@@ -617,13 +626,27 @@ bool flush_gpu_range(uint64_t gpu_va, uint64_t bytes) {
     return false;
 }
 
-bool submit_clear_rgba8(uint64_t gpu_va, uint32_t width, uint32_t height,
-                        uint32_t pitch_bytes, uint32_t color_word) {
-    if (!g_rt.ready || g_rt.hw_lost) return false;
-    if (width == 0 || height == 0 || (pitch_bytes & 3u) != 0) return false;
-    const uint32_t stride_texels = pitch_bytes / 4u;
-    if (stride_texels < width) return false;
-    if ((gpu_va & 3u) != 0 || (gpu_va >> 40) != 0) return false;
+namespace {
+
+struct ClearJob {
+    uint64_t gpu_va = 0;
+    uint32_t width = 0, height = 0, pitch_bytes = 0, color_word = 0;
+};
+
+bool valid_clear_job(const ClearJob& j) {
+    if (j.width == 0 || j.height == 0 || (j.pitch_bytes & 3u) != 0) return false;
+    const uint32_t stride_texels = j.pitch_bytes / 4u;
+    if (stride_texels < j.width) return false;
+    if ((j.gpu_va & 3u) != 0 || (j.gpu_va >> 40) != 0) return false;
+    return true;
+}
+
+// Write one TQ_3D clear block into the client CCB and kick the TDM context,
+// without waiting for completion.  The caller either waits (synchronous API)
+// or records the returned completion state to wait later (clear overlap).
+bool issue_clear_job(const ClearJob& job, uint32_t& ufo_val, uint32_t& ccb_end,
+                     uint32_t& resets_before, uint32_t& tq_off, uint32_t& upd_off,
+                     uint64_t& pds_after) {
     const bool coherent = g_rt.dev && g_rt.dev->dev_info && g_rt.dev->dev_info->slc_coherent;
     if (!coherent && !slc_flush_inval()) {
         log_error("SLC flush/inval failed");
@@ -635,160 +658,251 @@ bool submit_clear_rgba8(uint64_t gpu_va, uint32_t width, uint32_t height,
     }
     const RogueDevice& d = *g_rt.dev;
     abi::IoRing& ring = *g_rt.ring;
+    const uint32_t stride_texels = job.pitch_bytes / 4u;
+
+    // PDS solid-clear program at kPdsPageVa (offset 0 in the PDS page).
+    uint32_t pds[fw::kTq3dClearPdsWordCount]{};
+    fw::tq3d_clear_pds_words(job.gpu_va, pds);
+    for (uint32_t i = 0; i < fw::kTq3dClearPdsWordCount; ++i)
+        wr32(d.pds, i * 4u, pds[i]);
+    (void)flush_range(ring, d.pds, fw::kTq3dClearPdsWordCount * 4u);
+
+    uint8_t* const ctl = d.client_ccb_ctl;
+    uint8_t* const ccb = d.client_ccb;
+    (void)flush_range(ring, ctl, fw::kFwCccbCtlSize);
+    tq_off = vrd32(ctl, fw::kFwCccbCtlReadOffset);
+    if ((tq_off & 7u) != 0u || tq_off >= fw::kAuxClientCcbBytes) {
+        log_error("bad client CCB read offset", tq_off);
+        return false;
+    }
+    // Keep at least one padding header of room at the end so the next command
+    // can always be placed or wrapped without splitting a header.
+    if (tq_off + 0xC8u + fw::kFwCcbHeaderSize > fw::kAuxClientCcbBytes) {
+        const uint32_t remain = fw::kAuxClientCcbBytes - tq_off;
+        if (remain < fw::kFwCcbHeaderSize) {
+            log_error("client CCB wrap without room", tq_off);
+            return false;
+        }
+        __builtin_memset(ccb + tq_off, 0, remain);
+        wr32(ccb, tq_off + fw::kFwCcbHeaderType, fw::kFwCcbCmdPadding);
+        wr32(ccb, tq_off + fw::kFwCcbHeaderSizeField, remain - fw::kFwCcbHeaderSize);
+        (void)flush_range(ring, ccb + tq_off, fw::kFwCcbHeaderSize);
+        tq_off = 0;
+    }
+    upd_off = tq_off + 0xB0u;
+    __builtin_memset(ccb + tq_off, 0, (upd_off + 0x18u) - tq_off);
+    wr32(ccb, tq_off + fw::kFwCcbHeaderType, fw::kFwCcbCmdTq3D);
+    wr32(ccb, tq_off + fw::kFwCcbHeaderSizeField, 160u);
+    wr32(ccb, tq_off + fw::kFwCcbHeaderExtJobRef, 0u);
+    wr32(ccb, tq_off + fw::kFwCcbHeaderIntJobRef, 0u);
+    uint32_t regs[fw::kTq3dRegsWords]{};
+    fw::tq3d_clear_regs(job.gpu_va, job.width, job.height, stride_texels, job.color_word, regs);
+    const uint32_t regs_off = tq_off + 0x18u;
+    for (uint32_t i = 0; i < fw::kTq3dRegsWords; ++i) wr32(ccb, regs_off + i * 4u, regs[i]);
+    // ui32Flags/pad are the last 8 bytes of the 160-byte payload.
+    wr32(ccb, tq_off + 0x10u + 0x98u, 0u);
+    wr32(ccb, tq_off + 0x10u + 0x9Cu, 0u);
+
+    ufo_val = 0x55AA1234u + (g_rt.ufo_seq++ & 0xFFFFu);
+    wr32(ccb, upd_off + fw::kFwCcbHeaderType, fw::kFwCcbCmdUpdate);
+    wr32(ccb, upd_off + fw::kFwCcbHeaderSizeField, 8u);
+    wr32(ccb, upd_off + fw::kFwCcbHeaderExtJobRef, 0u);
+    wr32(ccb, upd_off + fw::kFwCcbHeaderIntJobRef, 0u);
+    wr32(ccb, upd_off + 0x10u + fw::kFwUfoAddr, aux_fw(fw::kAuxClearUfo));
+    wr32(ccb, upd_off + 0x10u + fw::kFwUfoValue, ufo_val);
+    wr32(d.aux, fw::kAuxClearUfo, fw::kClearUfoSentinel);
+    (void)flush_range(ring, ccb + tq_off, (upd_off + 0x18u) - tq_off);
+    (void)flush_range(ring, ctl, fw::kFwCccbCtlSize);
+    (void)flush_range(ring, d.aux + fw::kAuxClearUfo, 4u);
+
+    if (!flush_gpu_range(job.gpu_va, uint64_t{job.pitch_bytes} * job.height)) {
+        log_error("target cache clean failed");
+        return false;
+    }
+    program_exec_bases(d);
+    pds_after = read_cr64(d, fw::kRegPdsExecBase);
+    resets_before = rogue_reset_count();
+    uint8_t cmd[fw::kKccbCmdSize]{};
+    wr32(cmd, 0, fw::kKccbCmdKick);
+    wr32(cmd, fw::kKccbKickContextOffset, aux_fw(fw::kAuxFwTdmCtx));
+    wr32(cmd, fw::kKccbKickCwOffOffset, upd_off + 0x18u);
+    wr32(cmd, fw::kKccbKickCwWrapOffset, fw::kAuxClientCcbBytes - 1u);
+    wr32(cmd, fw::kKccbKickNumCleanupOffset, 0u);
+    // Post the KICK without waiting for its KCCB completion: the TQ_3D job
+    // runs while the CPU continues preparing the following draw.  All callers
+    // wait before the next job that could reuse the PDS page or exec bases.
+    if (!rogue_kccb_post(ring, cmd, sizeof(cmd))) {
+        log_error("KICK post failed");
+        return false;
+    }
+    ++g_rt.submitted;
+    ++g_rt.ccb_jobs;
+    ccb_end = (tq_off + 0xC8u) & (fw::kAuxClientCcbBytes - 1u);
+    return true;
+}
+
+bool finish_clear_job(const ClearJob& job, uint32_t ufo_val, uint32_t ccb_end,
+                      uint32_t resets_before, uint32_t attempt, uint32_t tq_off,
+                      uint32_t upd_off, uint64_t pds_after, bool& retry) {
+    retry = false;
+    const RogueDevice& d = *g_rt.dev;
+    abi::IoRing& ring = *g_rt.ring;
+    uint8_t* const ctl = d.client_ccb_ctl;
     constexpr uint32_t kMaxAttempts = 4u;
-    for (uint32_t attempt = 0;; ++attempt) {
-        // PDS solid-clear program at kPdsPageVa (offset 0 in the PDS page).
-        uint32_t pds[fw::kTq3dClearPdsWordCount]{};
-        fw::tq3d_clear_pds_words(gpu_va, pds);
-        for (uint32_t i = 0; i < fw::kTq3dClearPdsWordCount; ++i)
-            wr32(d.pds, i * 4u, pds[i]);
-        (void)flush_range(ring, d.pds, fw::kTq3dClearPdsWordCount * 4u);
 
-        uint8_t* const ctl = d.client_ccb_ctl;
-        uint8_t* const ccb = d.client_ccb;
-        (void)flush_range(ring, ctl, fw::kFwCccbCtlSize);
-        uint32_t tq_off = vrd32(ctl, fw::kFwCccbCtlReadOffset);
-        if ((tq_off & 7u) != 0u || tq_off >= fw::kAuxClientCcbBytes) {
-            log_error("bad client CCB read offset", tq_off);
-            return false;
-        }
-        // Keep at least one padding header of room at the end so the next
-        // command can always be placed or wrapped without splitting a header.
-        if (tq_off + 0xC8u + fw::kFwCcbHeaderSize > fw::kAuxClientCcbBytes) {
-            const uint32_t remain = fw::kAuxClientCcbBytes - tq_off;
-            if (remain < fw::kFwCcbHeaderSize) {
-                log_error("client CCB wrap without room", tq_off);
-                return false;
-            }
-            __builtin_memset(ccb + tq_off, 0, remain);
-            wr32(ccb, tq_off + fw::kFwCcbHeaderType, fw::kFwCcbCmdPadding);
-            wr32(ccb, tq_off + fw::kFwCcbHeaderSizeField, remain - fw::kFwCcbHeaderSize);
-            (void)flush_range(ring, ccb + tq_off, fw::kFwCcbHeaderSize);
-            tq_off = 0;
-        }
-        const uint32_t upd_off = tq_off + 0xB0u;
-        __builtin_memset(ccb + tq_off, 0, (upd_off + 0x18u) - tq_off);
-        wr32(ccb, tq_off + fw::kFwCcbHeaderType, fw::kFwCcbCmdTq3D);
-        wr32(ccb, tq_off + fw::kFwCcbHeaderSizeField, 160u);
-        wr32(ccb, tq_off + fw::kFwCcbHeaderExtJobRef, 0u);
-        wr32(ccb, tq_off + fw::kFwCcbHeaderIntJobRef, 0u);
-        uint32_t regs[fw::kTq3dRegsWords]{};
-        fw::tq3d_clear_regs(gpu_va, width, height, stride_texels, color_word, regs);
-        const uint32_t regs_off = tq_off + 0x18u;
-        for (uint32_t i = 0; i < fw::kTq3dRegsWords; ++i) wr32(ccb, regs_off + i * 4u, regs[i]);
-        // ui32Flags/pad are the last 8 bytes of the 160-byte payload.
-        wr32(ccb, tq_off + 0x10u + 0x98u, 0u);
-        wr32(ccb, tq_off + 0x10u + 0x9Cu, 0u);
-
-        const uint32_t ufo_val = 0x55AA1234u + (g_rt.ufo_seq++ & 0xFFFFu);
-        wr32(ccb, upd_off + fw::kFwCcbHeaderType, fw::kFwCcbCmdUpdate);
-        wr32(ccb, upd_off + fw::kFwCcbHeaderSizeField, 8u);
-        wr32(ccb, upd_off + fw::kFwCcbHeaderExtJobRef, 0u);
-        wr32(ccb, upd_off + fw::kFwCcbHeaderIntJobRef, 0u);
-        wr32(ccb, upd_off + 0x10u + fw::kFwUfoAddr, aux_fw(fw::kAuxClearUfo));
-        wr32(ccb, upd_off + 0x10u + fw::kFwUfoValue, ufo_val);
-        wr32(d.aux, fw::kAuxClearUfo, fw::kClearUfoSentinel);
-        (void)flush_range(ring, ccb + tq_off, (upd_off + 0x18u) - tq_off);
-        (void)flush_range(ring, ctl, fw::kFwCccbCtlSize);
-        (void)flush_range(ring, d.aux + fw::kAuxClearUfo, 4u);
-
-        if (!flush_gpu_range(gpu_va, uint64_t{pitch_bytes} * height)) {
-            log_error("target cache clean failed");
-            return false;
-        }
-        program_exec_bases(d);
-        const uint64_t pds_after = read_cr64(d, fw::kRegPdsExecBase);
-        const uint32_t resets_before = rogue_reset_count();
-        uint8_t cmd[fw::kKccbCmdSize]{};
-        wr32(cmd, 0, fw::kKccbCmdKick);
-        wr32(cmd, fw::kKccbKickContextOffset, aux_fw(fw::kAuxFwTdmCtx));
-        wr32(cmd, fw::kKccbKickCwOffOffset, upd_off + 0x18u);
-        wr32(cmd, fw::kKccbKickCwWrapOffset, fw::kAuxClientCcbBytes - 1u);
-        wr32(cmd, fw::kKccbKickNumCleanupOffset, 0u);
-        uint32_t slot = 0, rtn = 0;
-        if (!rogue_kccb_submit(ring, cmd, sizeof(cmd), 500u, &slot, &rtn)) {
-            log_error("KICK submit failed", slot, rtn);
-            return false;
-        }
-        ++g_rt.submitted;
-        ++g_rt.ccb_jobs;
-
-        uint32_t ufo = 0;
-        uint32_t elapsed = 0;
+    uint32_t ufo = 0;
+    uint32_t elapsed = 0;
+    {
+        uint64_t t0 = 0, now = 0, last = 0;
+        (void)abi::vdso_monotonic_us(&t0);
         for (;;) {
             (void)flush_range(ring, d.aux + fw::kAuxClearUfo, 4u);
             ufo = vrd32(d.aux, fw::kAuxClearUfo);
-            if (ufo == ufo_val || elapsed >= 1000u) break;
-            if ((elapsed % 100u) == 99u) usr::still_working(ring);
-            usr::sleep_ms(ring, 1u);
-            ++elapsed;
+            if (ufo == ufo_val) break;
+            (void)abi::vdso_monotonic_us(&now);
+            if (now - t0 >= 1000000u) { elapsed = 1000u; break; }
+            if (now - last >= 100000u) { last = now; usr::still_working(ring); }
         }
-        rogue_fwccb_drain(ring);
-        const uint32_t resets_after = rogue_reset_count();
-        if (resets_after != resets_before) {
-            // The firmware's post-job context restore can race the exec-base
-            // reprogramming and reset the TDM context before the job starts.
-            // The failed block was consumed without touching the target, so
-            // resubmitting the same clear after the restore settles is safe.
-            if (attempt + 1u < kMaxAttempts) {
-                ++g_rt.clear_retries;
-                usr::sleep_ms(ring, 5u);
-                continue;
-            }
-            const uint64_t pds_now = read_cr64(d, fw::kRegPdsExecBase);
-            log_error("context reset", resets_after - resets_before, elapsed);
-            usr::KlogLine(ring).s("[pvr-rogue] rt clear fail w=").u(width)
-                .s(" h=").u(height).s(" pitch=").u(pitch_bytes)
-                .s(" va=0x").x(static_cast<uint32_t>(gpu_va >> 32)).x(static_cast<uint32_t>(gpu_va))
-                .s(" ccb=").u(tq_off).s(" clears=").u(g_rt.clears);
-            log_error("reset ccb", tq_off, upd_off);
-            log_error("reset pds", static_cast<uint32_t>(pds_after >> 32), static_cast<uint32_t>(pds_now >> 32));
-            uint8_t* const hwr = d.aux + fw::kAuxHwrInfoBuf;
-            (void)flush_range(ring, hwr, fw::kHwrInfoBufSize);
-            usr::KlogLine(ring).s("[pvr-rogue] rt hwr")
-                .s(" wridx=").u(vrd32(hwr, 2180u)).s(" cnt=").u(vrd32(hwr, 2176u));
-            for (uint32_t i = 0; i < 16u; ++i) {
-                const uint32_t base = i * 136u;
-                const uint32_t type = vrd32(hwr, base + 72u);
-                const uint32_t dm = vrd32(hwr, base + 76u);
-                const uint32_t num = vrd32(hwr, base + 60u);
-                if (type == 0u && dm == 0u && num == 0u) continue;
-                usr::KlogLine(ring).s("[pvr-rogue] rt hwr[").u(i).s("]")
-                    .s(" num=").u(num).s(" dm=").u(dm).s(" type=").u(type)
-                    .s(" event=0x").x(vrd32(hwr, base + 64u))
-                    .s(" rec=0x").x(vrd32(hwr, base + 68u))
-                    .s(" d0=0x").x(vrd32(hwr, base + 4u)).x(vrd32(hwr, base + 0u))
-                    .s(" d1=0x").x(vrd32(hwr, base + 12u)).x(vrd32(hwr, base + 8u));
-            }
-            if (d.kccb_ctl) {
-                log_error("kccb rd/wr", vrd32(d.kccb_ctl, 4u), vrd32(d.kccb_ctl, 0u));
-                log_error("ccb rd/dep", vrd32(d.client_ccb_ctl, 4u), vrd32(d.client_ccb_ctl, 8u));
-            }
-            ++g_rt.clear_failures;
+    }
+    rogue_fwccb_drain(ring);
+    const uint32_t resets_after = rogue_reset_count();
+    if (resets_after != resets_before) {
+        // The firmware's post-job context restore can race the exec-base
+        // reprogramming and reset the TDM context before the job starts.
+        // The failed block was consumed without touching the target, so
+        // resubmitting the same clear after the restore settles is safe.
+        if (attempt + 1u < kMaxAttempts) {
+            ++g_rt.clear_retries;
+            usr::sleep_ms(ring, 5u);
+            retry = true;
             return false;
         }
-        if (ufo != ufo_val || elapsed >= 1000u) {
-            log_error("UFO timeout", elapsed, ufo);
-            ++g_rt.clear_failures;
-            return false;
+        const uint64_t pds_now = read_cr64(d, fw::kRegPdsExecBase);
+        log_error("context reset", resets_after - resets_before, elapsed);
+        usr::KlogLine(ring).s("[pvr-rogue] rt clear fail w=").u(job.width)
+            .s(" h=").u(job.height).s(" pitch=").u(job.pitch_bytes)
+            .s(" va=0x").x(static_cast<uint32_t>(job.gpu_va >> 32)).x(static_cast<uint32_t>(job.gpu_va))
+            .s(" ccb=").u(tq_off).s(" clears=").u(g_rt.clears);
+        log_error("reset ccb", tq_off, upd_off);
+        log_error("reset pds", static_cast<uint32_t>(pds_after >> 32), static_cast<uint32_t>(pds_now >> 32));
+        uint8_t* const hwr = d.aux + fw::kAuxHwrInfoBuf;
+        (void)flush_range(ring, hwr, fw::kHwrInfoBufSize);
+        usr::KlogLine(ring).s("[pvr-rogue] rt hwr")
+            .s(" wridx=").u(vrd32(hwr, 2180u)).s(" cnt=").u(vrd32(hwr, 2176u));
+        for (uint32_t i = 0; i < 16u; ++i) {
+            const uint32_t base = i * 136u;
+            const uint32_t type = vrd32(hwr, base + 72u);
+            const uint32_t dm = vrd32(hwr, base + 76u);
+            const uint32_t num = vrd32(hwr, base + 60u);
+            if (type == 0u && dm == 0u && num == 0u) continue;
+            usr::KlogLine(ring).s("[pvr-rogue] rt hwr[").u(i).s("]")
+                .s(" num=").u(num).s(" dm=").u(dm).s(" type=").u(type)
+                .s(" event=0x").x(vrd32(hwr, base + 64u))
+                .s(" rec=0x").x(vrd32(hwr, base + 68u))
+                .s(" d0=0x").x(vrd32(hwr, base + 4u)).x(vrd32(hwr, base + 0u))
+                .s(" d1=0x").x(vrd32(hwr, base + 12u)).x(vrd32(hwr, base + 8u));
         }
-        // The UFO is written while the UPDATE command is consumed; the firmware
-        // still has to finish the job and restore context state (which clears the
-        // PDS/USC execution base registers).  Wait until the client CCB read and
-        // dependency offsets reach the end of our block before the next kick.
-        const uint32_t ccb_end = (tq_off + 0xC8u) & (fw::kAuxClientCcbBytes - 1u);
-        for (uint32_t ms = 0; ms <= 100u; ++ms) {
+        if (d.kccb_ctl) {
+            log_error("kccb rd/wr", vrd32(d.kccb_ctl, 4u), vrd32(d.kccb_ctl, 0u));
+            log_error("ccb rd/dep", vrd32(d.client_ccb_ctl, 4u), vrd32(d.client_ccb_ctl, 8u));
+        }
+        ++g_rt.clear_failures;
+        return false;
+    }
+    if (ufo != ufo_val || elapsed >= 1000u) {
+        log_error("UFO timeout", elapsed, ufo);
+        ++g_rt.clear_failures;
+        return false;
+    }
+    // The UFO is written while the UPDATE command is consumed; the firmware
+    // still has to finish the job and restore context state (which clears the
+    // PDS/USC execution base registers).  Wait until the client CCB read and
+    // dependency offsets reach the end of our block before the next kick.
+    {
+        uint64_t t0 = 0, now = 0;
+        (void)abi::vdso_monotonic_us(&t0);
+        for (;;) {
             (void)flush_range(ring, ctl, fw::kFwCccbCtlSize);
             if (vrd32(ctl, fw::kFwCccbCtlReadOffset) == ccb_end &&
                 vrd32(ctl, fw::kFwCccbCtlDepOffset) == ccb_end)
                 break;
-            usr::sleep_ms(ring, 1u);
+            (void)abi::vdso_monotonic_us(&now);
+            if (now - t0 >= 100000u) break;
         }
-        (void)flush_gpu_range(gpu_va, uint64_t{pitch_bytes} * height);
-        ++g_rt.clears;
-        ++g_rt.completed;
-        return true;
     }
+    (void)flush_gpu_range(job.gpu_va, uint64_t{job.pitch_bytes} * job.height);
+    ++g_rt.clears;
+    ++g_rt.completed;
+    return true;
+}
+
+} // namespace
+
+bool submit_clear_rgba8(uint64_t gpu_va, uint32_t width, uint32_t height,
+                        uint32_t pitch_bytes, uint32_t color_word) {
+    if (!g_rt.ready || g_rt.hw_lost) return false;
+    const ClearJob job{gpu_va, width, height, pitch_bytes, color_word};
+    if (!valid_clear_job(job)) return false;
+    if (g_rt.clear_pending && !wait_pending_clear()) return false;
+    constexpr uint32_t kMaxAttempts = 4u;
+    for (uint32_t attempt = 0;; ++attempt) {
+        uint32_t ufo_val = 0, ccb_end = 0, resets_before = 0, tq_off = 0, upd_off = 0;
+        uint64_t pds_after = 0;
+        if (!issue_clear_job(job, ufo_val, ccb_end, resets_before, tq_off, upd_off, pds_after))
+            return false;
+        bool retry = false;
+        if (finish_clear_job(job, ufo_val, ccb_end, resets_before, attempt, tq_off, upd_off, pds_after, retry))
+            return true;
+        if (!retry || attempt + 1u >= kMaxAttempts) return false;
+    }
+}
+
+bool submit_clear_rgba8_async(uint64_t gpu_va, uint32_t width, uint32_t height,
+                              uint32_t pitch_bytes, uint32_t color_word) {
+    if (!g_rt.ready || g_rt.hw_lost) return false;
+    const ClearJob job{gpu_va, width, height, pitch_bytes, color_word};
+    if (!valid_clear_job(job)) return false;
+    if (g_rt.clear_pending && !wait_pending_clear()) return false;
+    uint32_t ufo_val = 0, ccb_end = 0, resets_before = 0, tq_off = 0, upd_off = 0;
+    uint64_t pds_after = 0;
+    if (!issue_clear_job(job, ufo_val, ccb_end, resets_before, tq_off, upd_off, pds_after))
+        return false;
+    g_rt.clear_pending = true;
+    g_rt.pending_clear_gpu_va = job.gpu_va;
+    g_rt.pending_clear_width = job.width;
+    g_rt.pending_clear_height = job.height;
+    g_rt.pending_clear_pitch = job.pitch_bytes;
+    g_rt.pending_clear_word = job.color_word;
+    g_rt.pending_clear_ufo = ufo_val;
+    g_rt.pending_clear_ccb_end = ccb_end;
+    g_rt.pending_clear_resets = resets_before;
+    g_rt.pending_clear_tq_off = tq_off;
+    g_rt.pending_clear_upd_off = upd_off;
+    g_rt.pending_clear_pds_after = pds_after;
+    return true;
+}
+
+bool pending_clear_overlaps(uint64_t gpu_va, uint64_t bytes) {
+    if (!g_rt.clear_pending || bytes == 0) return false;
+    const uint64_t pend = g_rt.pending_clear_gpu_va;
+    const uint64_t size = uint64_t{g_rt.pending_clear_pitch} * g_rt.pending_clear_height;
+    return gpu_va < pend + size && pend < gpu_va + bytes;
+}
+
+bool wait_pending_clear() {
+    if (!g_rt.clear_pending) return true;
+    g_rt.clear_pending = false;
+    const ClearJob job{g_rt.pending_clear_gpu_va, g_rt.pending_clear_width,
+                       g_rt.pending_clear_height, g_rt.pending_clear_pitch,
+                       g_rt.pending_clear_word};
+    bool retry = false;
+    if (finish_clear_job(job, g_rt.pending_clear_ufo, g_rt.pending_clear_ccb_end,
+                         g_rt.pending_clear_resets, 0, g_rt.pending_clear_tq_off,
+                         g_rt.pending_clear_upd_off, g_rt.pending_clear_pds_after, retry))
+        return true;
+    if (retry)
+        return submit_clear_rgba8(job.gpu_va, job.width, job.height, job.pitch_bytes, job.color_word);
+    return false;
 }
 
 uint32_t clear_count() { return g_rt.clears; }
@@ -920,7 +1034,7 @@ bool submit_cdm(uint64_t ctrl_stream_va, uint32_t flags) {
 }
 uint64_t fence() { return g_rt.submitted; }
 bool fence_passed(uint64_t token) { return token <= g_rt.completed; }
-void wait_idle() {}
+void wait_idle() { (void)wait_pending_clear(); }
 bool lost() { return g_rt.hw_lost || !g_rt.ready; }
 
 } // namespace pvr::rogue::rt

@@ -1500,3 +1500,30 @@ refuses the operation with the driver's reason.  Scanout remains
 The remaining frame time is dominated by the per-draw TA/3D job execution and
 the full-screen GPU present/clear passes; further speedups need batching or a
 more direct present path rather than per-frame full-target draws.
+
+## VisionFive 2 scanout page flips and 60 fps `glgears`
+
+On the VisionFive 2 the DC8200 display controller scans out the padded
+double-buffered spare frames directly.  `gpu/drivers/boot-fb/dc8200.h`
+validates the active plane and installs `hw_set_scanout`; each flip updates
+`DC_FRAMEBUFFER_ADDRESS` with the shadow-register toggle sequence and waits
+for the next `AQ_INTR_ACKNOWLEDGE` vertical-blank edge before returning, so
+the next frame renders into a buffer that is no longer displayed.  The
+PVR runtime maps the spare frames into the GPU MMU and the raster presenter
+keeps small non-scanout BOs in system memory (`pipe_bo_sys`).
+
+Full-screen `TQ_3D` colour and depth clears are posted asynchronously and
+overlapped with software vertex/geometry preparation instead of blocking
+before the draw.  `pipe_raster_present_sync` and `hook_resolve` complete a
+pending clear only at presentation or when host code actually touches the
+cleared target; unrelated vertex/uniform resolves keep the overlap.  The
+depth clear is still deferred behind the colour clear because both share the
+PDS page, and is submitted at the start of `flush_pending` so `raster::submit`
+waits for it just before its TA/3D kick.
+
+On the board (`gpu-srv` hot-loaded from the final build), `glgears --verify`
+passes with `verify=PASS frames=3` (same hash `467d5bb7`, 9 tolerance
+pixels), and `glgears 30/120/400` renders at 56-59.7 fps (`400` frames in
+6.70 s, 59.7 fps, 16.75 ms/frame) with vsync enabled.  Counters over 400
+frames show `flips` advancing by 401, `copies=0`, `pvr_rt_clear_fail=0`,
+`pvr_raster_retry=0` and `timeout=0`.

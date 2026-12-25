@@ -20,7 +20,8 @@ uint64_t sys_size_for(uint64_t off);
 bool sys_take(uint64_t bytes, uint64_t& off, uint8_t*& cpu);
 void sys_give(uint64_t off);
 bool sys_map(const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off);
-bool sys_map_phys(uint64_t bus, uint64_t bytes, uint8_t* cpu, uint64_t& off, uint64_t& gpu_va);
+bool sys_map_phys(uint64_t bus, uint64_t bytes, uint8_t* cpu, uint64_t& off, uint64_t& gpu_va,
+                  bool resolvable = false);
 void sys_unmap(uint64_t off);
 
 // Translate a host pointer inside a mapped BO to its GPU device VA.
@@ -35,6 +36,12 @@ void program_bases();
 // Submit a TQ_3D solid clear to a mapped RGBA8 linear target.
 bool submit_clear_rgba8(uint64_t gpu_va, uint32_t width, uint32_t height,
                         uint32_t pitch_bytes, uint32_t color_word);
+// Start a clear without waiting; complete it with wait_pending_clear() (or
+// before the next clear / idle wait).  Only one async clear is pending.
+bool submit_clear_rgba8_async(uint64_t gpu_va, uint32_t width, uint32_t height,
+                              uint32_t pitch_bytes, uint32_t color_word);
+bool wait_pending_clear();
+bool pending_clear_overlaps(uint64_t gpu_va, uint64_t bytes);
 
 // Submit a CDM compute control stream via the CDM FWCOMMONCONTEXT & KCCB.
 bool submit_cdm(uint64_t ctrl_stream_va, uint32_t flags = 0u);

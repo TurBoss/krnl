@@ -3601,7 +3601,7 @@ $(USER_DIR)/gpu_fallback_geom.o: gpu/core/util/fallback_geom.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_boot.o: gpu/drivers/boot-fb/driver.cc gpu/drivers/boot-fb/de2.h user/common/klog.h $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/fb_boot.o: gpu/drivers/boot-fb/driver.cc gpu/drivers/boot-fb/de2.h gpu/drivers/boot-fb/dc8200.h user/common/klog.h $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

@@ -169,9 +169,47 @@ bool shrink_target(pvr::rogue::raster::Target& tgt, uint32_t& sx, uint32_t& sy) 
     return true;
 }
 
+// Depth clear deferred from hook_clear so its TQ_3D job can overlap the
+// following software vertex/geometry preparation.  The color clear uses the
+// same PDS page and is submitted first; submit_pending_depth_clear() waits for
+// that color clear to finish before kicking the depth job.
+struct PendingDepthClear {
+    bool active = false;
+    uint64_t gva = 0;
+    uint32_t width = 0, height = 0, pitch = 0, word = 0;
+};
+static PendingDepthClear g_depth_clear{};
+
+static bool submit_pending_depth_clear() {
+    if (!g_depth_clear.active) return true;
+    const PendingDepthClear d = g_depth_clear;
+    g_depth_clear.active = false;
+    return pvr::rogue::rt::submit_clear_rgba8_async(d.gva, d.width, d.height, d.pitch, d.word);
+}
+
+// Complete an async/deferred clear at a command-stream sync point.  When a
+// draw batch follows, flush_pending() submits the depth clear early instead
+// and lets raster::submit() overlap it with CPU-side draw setup.
+static bool finish_pending_clears(fb::FbDev* self) {
+    const bool ok = submit_pending_depth_clear() && pvr::rogue::rt::wait_pending_clear();
+    if (!ok) {
+        if (self) self->pipe_reason = "raster clear failed";
+        return false;
+    }
+    return true;
+}
+
 // Submit the accumulated batch as one TA + one 3D kick (split above kMaxVertices).
 Result flush_pending(fb::FbDev* self) {
     if (!g_pending.active) return Result::kSubmitted;
+    if (!submit_pending_depth_clear()) {
+        g_pending.active = false;
+        g_pending.count = 0u;
+        g_pending.verts.clear();
+        g_pending.extra.clear();
+        if (self) self->pipe_reason = "raster clear failed";
+        return Result::kFailed;
+    }
     const uint32_t count = g_pending.count;
     pvr::rogue::raster::Target tgt = g_pending.target;
     const gpu::sw::RasterVertex* verts = g_pending.verts.data();
@@ -1007,6 +1045,7 @@ const pvr::rogue::usc::FragProgram* clear_program(uint8_t mask, const pvr::rogue
 Result hook_present(fb::FbDev* self, uintptr_t start, uint32_t pitch, const P::Rect& r) {
     // End any pending draw batch: a present uses a different target/shader.
     if (flush_pending(self) == Result::kFailed) return Result::kFailed;
+    if (!finish_pending_clears(self)) return Result::kFailed;
     if (!g_screen.ready || !self || !pvr::rogue::raster::ready()) return Result::kDeclined;
     if (r.x != 0u || r.y != 0u || r.w != g_screen.width || r.h != g_screen.height ||
         pitch != g_screen.pitch) return Result::kDeclined;
@@ -1212,9 +1251,10 @@ bool hook_tex_write(fb::FbDev*, const P::Texture& t, uint32_t level, uint32_t la
     return tw_copy(t, level, layer, x, y, w, h, const_cast<uint8_t*>(static_cast<const uint8_t*>(data)), true);
 }
 
-bool hook_tex_read(fb::FbDev*, const P::Texture& t, uint32_t level, uint32_t layer,
+bool hook_tex_read(fb::FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer,
                    uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* data) {
     if (!tex_uses_twiddled_layout(t) || !data || !t.mem.vram) return false;
+    if (!finish_pending_clears(self)) return false;
     pvr::rogue::rt::wait_idle();
     return tw_copy(t, level, layer, x, y, w, h, static_cast<uint8_t*>(data), false);
 }
@@ -1642,6 +1682,7 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
     const bool nomask = (c.mask & abi::kPipeClearNoMasks) != 0u;
     // End any pending draw batch: a clear cannot share a TA/3D submit.
     if (flush_pending(self) == Result::kFailed) return Result::kFailed;
+    if (!finish_pending_clears(self)) return Result::kFailed;
     if (bits & abi::kPipeClearColor) {
         if (!pvr::rogue::rt::ready()) return decline("runtime not ready");
         if (st.ncolor != 1u) return decline("multiple render targets");
@@ -1730,7 +1771,8 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
                 if (csl.mem.vram == g_scanout_host_va) gva = g_scanout_gpu_va;
                 else if (!pvr::rogue::rt::host_to_gpu(csl.mem.vram, bytes, gva))
                     return decline("clear target mapping");
-                if (!pvr::rogue::rt::submit_clear_rgba8(gva, csl.width, csl.height, csl.pitch, word)) {
+                const bool tcok = pvr::rogue::rt::submit_clear_rgba8_async(gva, csl.width, csl.height, csl.pitch, word);
+                if (!tcok) {
                     self->pipe_reason = "TQ_3D colour clear failed";
                     return Result::kFailed;
                 }
@@ -1742,7 +1784,20 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
                 const float dc = d <= 0.0f ? 0.0f : d >= 1.0f ? 1.0f : d;
                 const uint32_t bits24 =
                     static_cast<uint32_t>(static_cast<double>(dc) * 16777215.0 + 0.5) & 0xffffffu;
-                if (!pvr::rogue::rt::submit_clear_rgba8(zgva, z.width, z.height, z.pitch, bits24)) {
+                bool tdok = true;
+                if (want_color) {
+                    // Color and depth clears share the PDS page.  Let the color
+                    // job run during vertex preparation and submit depth when
+                    // the draw is about to be rasterized.
+                    if (g_depth_clear.active)
+                        tdok = submit_pending_depth_clear() && pvr::rogue::rt::wait_pending_clear();
+                    if (tdok) {
+                        g_depth_clear = {true, zgva, z.width, z.height, z.pitch, bits24};
+                    }
+                } else {
+                    tdok = pvr::rogue::rt::submit_clear_rgba8_async(zgva, z.width, z.height, z.pitch, bits24);
+                }
+                if (!tdok) {
                     self->pipe_reason = "TQ_3D depth clear failed";
                     return Result::kFailed;
                 }
@@ -1936,6 +1991,7 @@ bool hook_blit(fb::FbDev* self, const P::Surface& dst, const P::Rect& dr,
     if (!pvr::rogue::raster::ready()) return false;
     if (dr.w == 0u || dr.h == 0u || sr.w == 0u || sr.h == 0u) return true;
     if (flush_pending(self) == Result::kFailed) return false;
+    if (!finish_pending_clears(self)) return false;
     // Decline potentially overlapping in-place blits (fall back to CPU).
     if (dst.mem.vram == src.mem.vram) return false;
     uint64_t dst_gva = 0u;
@@ -2001,9 +2057,24 @@ bool hook_flush(fb::FbDev* self, bool slice_end) {
     return true;
 }
 
+bool hook_present_sync(fb::FbDev* self) {
+    return finish_pending_clears(self);
+}
+
+static bool clear_overlaps(uint64_t gva, uint64_t bytes) {
+    if (pvr::rogue::rt::pending_clear_overlaps(gva, bytes)) return true;
+    if (g_depth_clear.active) {
+        const uint64_t zb = uint64_t{g_depth_clear.pitch} * g_depth_clear.height;
+        if (gva < g_depth_clear.gva + zb && g_depth_clear.gva < gva + bytes) return true;
+    }
+    return false;
+}
+
 bool hook_resolve(fb::FbDev* self, uintptr_t start, uint64_t bytes) {
     uint64_t gva = 0;
     const bool known = bytes && pvr::rogue::rt::host_to_gpu(start, bytes, gva);
+    bool clear_touch = !known;
+    if (known) clear_touch = clear_overlaps(gva, bytes);
     if (g_pending.active) {
         // Only the pending targets need the batch flushed; resolving vertex or
         // uniform BOs must not break batching between consecutive draws.
@@ -2023,13 +2094,15 @@ bool hook_resolve(fb::FbDev* self, uintptr_t start, uint64_t bytes) {
         }
         if (overlaps && flush_pending(self) == Result::kFailed) return false;
     }
-    pvr::rogue::rt::wait_idle();
+    if (clear_touch && !finish_pending_clears(self)) return false;
+    if (!known) pvr::rogue::rt::wait_idle();
     if (known) (void)pvr::rogue::rt::flush_gpu_range(gva, bytes);
     return true;
 }
 
 void hook_discard(fb::FbDev* self, uintptr_t start, uint64_t bytes) {
     if (flush_pending(self) == Result::kFailed) return;
+    if (!finish_pending_clears(self)) return;
     pvr::rogue::rt::wait_idle();
     uint64_t gva = 0;
     if (bytes && pvr::rogue::rt::host_to_gpu(start, bytes, gva))
@@ -2038,11 +2111,13 @@ void hook_discard(fb::FbDev* self, uintptr_t start, uint64_t bytes) {
 
 void hook_wait_idle(fb::FbDev* self) {
     if (flush_pending(self) == Result::kFailed) return;
+    if (!finish_pending_clears(self)) return;
     pvr::rogue::rt::wait_idle();
 }
 
 void hook_stop(fb::FbDev* self) {
     if (flush_pending(self) == Result::kFailed) return;
+    if (!finish_pending_clears(self)) return;
     pvr::rogue::rt::wait_idle();
 }
 
@@ -2205,6 +2280,7 @@ bool hook_dispatch_supported(fb::FbDev* self, const P::State& st, const P::Dispa
 
 bool hook_dispatch(fb::FbDev* self, P::State& st, const P::Dispatch& d) {
     if (flush_pending(self) == Result::kFailed) return false;
+    if (!finish_pending_clears(self)) return false;
     pvr::rogue::cdm::Binding bind{};
     uint64_t ind_va = 0u;
     const char* why = nullptr;
@@ -2269,6 +2345,7 @@ void pipe_attach(fb::FbDev& display) {
     display.pipe_raster        = hook_raster;
     display.pipe_raster_clear  = hook_clear;
     display.pipe_raster_flush  = hook_flush;
+    display.pipe_raster_present_sync = hook_present_sync;
     display.pipe_blit          = hook_blit;
     display.pipe_resolve_host  = hook_resolve;
     display.pipe_discard_host  = hook_discard;
@@ -2283,6 +2360,7 @@ void pipe_attach(fb::FbDev& display) {
     display.pipe_tex_size      = hook_tex_size;
     display.pipe_tex_write     = hook_tex_write;
     display.pipe_tex_read      = hook_tex_read;
+    display.pipe_bo_sys        = true;
     display.hw_sys_take        = hook_sys_take;
     display.hw_sys_give        = hook_sys_give;
     display.hw_sys_map         = hook_sys_map;
@@ -2308,7 +2386,21 @@ void pipe_attach(fb::FbDev& display) {
             g_screen.pitch = display.pitch;
         }
     }
-    display.pipe_raster_present = kEnableGpuPresent && g_screen.ready ? hook_present : nullptr;
+    // Hardware page flips (DC8200 on VF2, DE2 on A64) can show the spare
+    // frames directly; map them for the GPU and do not install the single-
+    // buffer copy-present hook in that case.
+    const bool hw_flips = display.hw_set_scanout != nullptr;
+    if (display.scanout_dma && display.scanout_span && display.scanout_count >= 2u && display.pixels &&
+        display.fb_bytes <= display.vram_bytes) {
+        const uint64_t spare_bytes = uint64_t{display.scanout_span} * display.scanout_count;
+        uint64_t off = 0, gva = 0;
+        if (spare_bytes <= display.vram_bytes - display.fb_bytes &&
+            rt::sys_map_phys(display.scanout_dma, spare_bytes,
+                             reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(display.pixels)) + display.fb_bytes,
+                             off, gva, true))
+            (void)rt::mmu_sync_cache();
+    }
+    display.pipe_raster_present = kEnableGpuPresent && g_screen.ready && !hw_flips ? hook_present : nullptr;
     if (g_screen.ready && !display.hw_set_scanout) display.hw_set_scanout = scanout_alias_show;
     display.sys_used           = 0;
     display.sys_max_addr       = uint64_t{1} << 40;

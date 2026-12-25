@@ -313,6 +313,9 @@ struct FbDev {
     // attachments if it copied all inputs. Resolve it before overlapping BO
     // accesses, release, software drawing or presentation.
     bool (*pipe_raster_flush)(FbDev*, bool slice_end) = nullptr;
+    // Complete deferred raster work (e.g. an asynchronous clear whose draws
+    // were already flushed) before presenting a hardware scanout buffer.
+    bool (*pipe_raster_present_sync)(FbDev*) = nullptr;
     // A retained linear back buffer may still be on the GPU at present.
     // Copy this rectangle to the same coordinates on the fixed scanout.
     RasterResult (*pipe_raster_present)(FbDev*, uintptr_t start, uint32_t pitch, const gpu::pipe::Rect&) = nullptr;
@@ -368,6 +371,7 @@ struct FbDev {
     bool pipe_native_only = false; // reject unsupported operations instead of running them in software
     bool pipe_cpu_upload = false; // CPU writes to VRAM without queued users reach the next draw, no pipe_write needed
     bool pipe_buf_sys = false;    // driver reads kGemFlagBuffer on the CPU; keep buffers in cached system memory
+    bool pipe_bo_sys = false;     // non-scanout BOs live in system memory via hw_sys_take even with scanout VRAM
     bool pipe_2d_host = false;    // the GPU renders only front and back buffer, other surfaces are current for the CPU only
     // Optional: the CPU changed this range of an offscreen surface the driver may hold a copy of.
     void (*pipe_cpu_wrote)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;

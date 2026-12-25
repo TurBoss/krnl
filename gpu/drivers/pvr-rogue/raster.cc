@@ -1157,6 +1157,14 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
             g_r.hw_lost = true;
             return false;
         }
+        // Complete a deferred TQ_3D clear (e.g. the frame's depth clear) after
+        // the CPU-side resource preparation above and before TA/3D overwrite
+        // the clear program's PDS/USC execution bases.
+        if (!rt::wait_pending_clear()) {
+            log_rt("pending clear failed");
+            ++g_r.failures;
+            return false;
+        }
         if (!rt::slc_flush_inval()) {
             log_rt("SLC flush/inval failed");
             ++g_r.failures;

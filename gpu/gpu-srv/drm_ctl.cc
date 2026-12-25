@@ -351,16 +351,6 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     bo.tex_fmt = tex_fmt, bo.fmt = fmt, bo.mip_levels = mip_levels, bo.tex = tex, bo.use = hinted ? req.x : 0u;
     for (uint32_t k = 0; k + 1u < mip_levels; ++k) bo.mip_rel[k] = mip_rel[k];
     const uint64_t aligned = (bytes + 4095u) & ~uint64_t{4095};
-    // Without spare scanout frames the second colour BO of a direct-scanout
-    // window cannot be flipped. Decline it so the client keeps the first
-    // (screen-aliasing) buffer and renders directly into the scanout instead
-    // of copying every frame through a private back buffer.
-    if (dev->pipe_raster && !dev->scanout_dma && !(req.flags & abi::kGemFlagScanout) &&
-        (req.flags & abi::kGemFlagVram) && !(req.flags & (abi::kGemFlagDepth | abi::kGemFlagDepth24S8)) &&
-        (req.x & abi::kTexUseScanout) &&
-        (req.flags & abi::kGemFlagTexture) == 0u &&
-        w == dev->width && h >= dev->height)
-        return;
     // Fixed-function cards sample their own VRAM, the server reads vertices and indices.
     const bool fixed = pipe_bo && gpusrv::pipe_is_fixed(cctx.pipe);
     const bool cpu_buf = (fixed || dev->pipe_buf_sys) && (req.flags & abi::kGemFlagBuffer);
@@ -512,7 +502,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         } else if (uint8_t* cpu = nullptr;
                    // Drivers without a VRAM heap (e.g. pvr-rogue) place GPU surfaces in
                    // system memory via hw_sys_take so the GPU MMU can reach them.
-                   !dev->vram_bytes && !(req.flags & abi::kGemFlagScanout) &&
+                   (!dev->vram_bytes || dev->pipe_bo_sys) && !(req.flags & abi::kGemFlagScanout) &&
                    (want_vram || (req.flags & abi::kGemFlagTexture) || (req.flags & abi::kGemFlagBuffer)) &&
                    sys_take(ring, dev, aligned, off, cpu) &&
                    (!(off & (layout_align - 1u)) || (dev->hw_sys_give(dev, off), false))) {

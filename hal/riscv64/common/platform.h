@@ -84,6 +84,8 @@ struct BootFb {
     hal::PhysAddr phys = 0;
     hal::PhysAddr uncached_phys = 0; // optional uncached alias for CPU mappings
     uint32_t width = 0, height = 0, pitch = 0, bpp = 0;
+    hal::PhysAddr spares = 0;     // reserved offscreen scanout frames (2 * spare_bytes)
+    uint32_t spare_bytes = 0;     // page-rounded bytes per frame
     bool reconfigured = false;
     const char* note = nullptr;
 };

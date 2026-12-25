@@ -76,6 +76,70 @@ void Ctx::shade(const int32_t* slots, const uint32_t* vids, uint32_t n) {
     for (const VsIn& in : vins) {
         ip::Reg* const r = vm.in(in.reg);
         if (in.kind == kInFetch && !in.divisor && in.base) {
+            // Specialized fetch of the common fixed-function attribute formats:
+            // straight buffer loads instead of a per-batch JIT call.
+            const uint8_t* const base = in.base;
+            const uint64_t size = in.size;
+            const uint32_t off0 = in.offset, stride = in.stride;
+            auto addr = [&](uint32_t l, uint64_t bytes) -> const uint8_t* {
+                const uint64_t o = off0 + uint64_t{vids[l]} * stride;
+                return o <= size && bytes <= size - o ? base + o : nullptr;
+            };
+            auto put = [&](uint32_t l, uint32_t c, uint32_t bits) {
+                r[l >> 2].v[c][l & 3u] = bits;
+            };
+            constexpr uint32_t kOne = 0x3f800000u;
+            bool handled = true;
+            switch (in.fmt) {
+            case pipe::PipeFmt::kR32G32B32A32Float:
+                for (uint32_t l = 0; l < n; ++l) {
+                    const uint8_t* p = addr(l, 16);
+                    for (uint32_t c = 0; c < 4; ++c) put(l, c, p ? ld32(p + c * 4) : (c == 3 ? kOne : 0u));
+                }
+                break;
+            case pipe::PipeFmt::kR32G32B32Float:
+                for (uint32_t l = 0; l < n; ++l) {
+                    const uint8_t* p = addr(l, 12);
+                    for (uint32_t c = 0; c < 3; ++c) put(l, c, p ? ld32(p + c * 4) : 0u);
+                    put(l, 3, kOne);
+                }
+                break;
+            case pipe::PipeFmt::kR32G32Float:
+                for (uint32_t l = 0; l < n; ++l) {
+                    const uint8_t* p = addr(l, 8);
+                    put(l, 0, p ? ld32(p) : 0u), put(l, 1, p ? ld32(p + 4) : 0u);
+                    put(l, 2, 0u), put(l, 3, kOne);
+                }
+                break;
+            case pipe::PipeFmt::kR32Float:
+                for (uint32_t l = 0; l < n; ++l) {
+                    const uint8_t* p = addr(l, 4);
+                    put(l, 0, p ? ld32(p) : 0u);
+                    put(l, 1, 0u), put(l, 2, 0u), put(l, 3, kOne);
+                }
+                break;
+            case pipe::PipeFmt::kR8G8B8A8Unorm:
+            case pipe::PipeFmt::kB8G8R8A8Unorm: {
+                const bool bgr = in.fmt == pipe::PipeFmt::kB8G8R8A8Unorm;
+                const int shifts[4] = {bgr ? 16 : 0, 8, bgr ? 0 : 16, 24};
+                constexpr float kInv255Hi = 0x1.01p-8f, kInv255Lo = 0x1.010102p-24f;
+                for (uint32_t l = 0; l < n; ++l) {
+                    const uint8_t* p = addr(l, 4);
+                    if (!p) {
+                        put(l, 0, 0u), put(l, 1, 0u), put(l, 2, 0u), put(l, 3, kOne);
+                        continue;
+                    }
+                    const uint32_t w = ld32(p);
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        const float fv = static_cast<float>((w >> shifts[c]) & 0xffu);
+                        put(l, c, u(fv * kInv255Hi + fv * kInv255Lo));
+                    }
+                }
+                break;
+            }
+            default: handled = false; break;
+            }
+            if (handled) continue;
             if (jit_rop::VFetchFn vfn = jit_rop::lookup_vfetch(in.fmt)) {
                 jit_rop::VFetchArgs va{in.base, in.size, vids, in.offset, in.stride, n, r};
                 vfn(&va);
@@ -682,6 +746,33 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
     stat(abi::PipeQueryType::kClipInvocations);
     Vtx* v[3] = {vtx(i0), vtx(i1), vtx(i2)};
     if (!prov) prov = flat_first ? v[0] : v[2];
+    if (batch && !geom && !gsp && ncull == 0u && st->so.nbuf == 0u &&
+        !(st->rs.flags & abi::kPipeRsOffsetFill) &&
+        v[0]->view == prov->view && v[1]->view == prov->view && v[2]->view == prov->view &&
+        (v[0]->code | v[1]->code | v[2]->code) == 0u) {
+        if (!select(prov, v, 3)) return;
+        int32_t X[3], Y[3];
+        const uint32_t bits = grid_bits();
+        for (int k = 0; k < 3; ++k) {
+            X[k] = bits && bits < kSubBits ? gr::snap(v[k]->win[0], bits) : gr::snap(v[k]->win[0]);
+            Y[k] = bits && bits < kSubBits ? gr::snap(v[k]->win[1], bits) : gr::snap(v[k]->win[1]);
+        }
+        const int64_t area = int64_t{X[1] - X[0]} * (Y[2] - Y[0]) - int64_t{X[2] - X[0]} * (Y[1] - Y[0]);
+        if (!area) return;
+        const bool front = (area < 0) == front_ccw;
+        const abi::PipeCull cull = st->rs.cull;
+        if (cull == abi::PipeCull::kFrontAndBack || (cull == abi::PipeCull::kFront && front) ||
+            (cull == abi::PipeCull::kBack && !front))
+            return;
+        stat(abi::PipeQueryType::kClipPrims);
+        if (batch_failed || batch->vertices.size() + 3 > batch->limit) return void(batch_failed = true);
+        const float* const flat = attr(prov);
+        for (int k = 0; k < 3; ++k) {
+            const Corner c{v[k]->win[0], v[k]->win[1], v[k], v[k], 0.0f, {}, {}};
+            batch_vertex(c, 0.0f, front, flat);
+        }
+        return;
+    }
     if (geom) {
         if (!select(prov, v, 3) || culled(v, 3)) return;
         const uint64_t co = v[0]->code | v[1]->code | v[2]->code, ca = v[0]->code & v[1]->code & v[2]->code;

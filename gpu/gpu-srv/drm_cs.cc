@@ -351,6 +351,7 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
         } else if (gpusrv::is_2d_op(op)) {
             if (const int32_t r = gpusrv::exec_2d(dev, cctx.file, cmd, words)) return r;
         } else if (op == abi::GpuCmdOp::kPresent && words >= 6u) {
+            if (dev->pipe_raster_present_sync && !dev->pipe_raster_present_sync(dev)) return abi::kErrInval;
             SurfaceView dst{}, src{};
             bool perm_denied = false;
             if (!resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.file, &perm_denied)) {

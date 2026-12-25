@@ -4,6 +4,7 @@
 
 #include "drivers/fb_drv.h"
 #include "drivers/boot-fb/de2.h"
+#include "drivers/boot-fb/dc8200.h"
 
 namespace fb {
 namespace {
@@ -36,8 +37,13 @@ FbDev* probe_boot_fb(abi::IoRing& ring) {
     g_boot_fb.fb_bytes = info.mapped_bytes;
     g_boot_fb.fb_dma = info.fb_dma;
     g_boot_fb.vram_bus = info.fb_dma;
-    if (info.scanout_dma) de2::attach(ring, g_boot_fb, info.scanout_dma, info.scanout_span,
-                                      info.scanout_count ? info.scanout_count : 2);
+    if (info.scanout_dma) {
+        de2::attach(ring, g_boot_fb, info.scanout_dma, info.scanout_span,
+                    info.scanout_count ? info.scanout_count : 2);
+        if (!g_boot_fb.scanout_dma)
+            dc8200::attach(ring, g_boot_fb, info.scanout_dma, info.scanout_span,
+                           info.scanout_count ? info.scanout_count : 2);
+    }
     return &g_boot_fb;
 }
 
