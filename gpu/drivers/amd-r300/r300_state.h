@@ -138,7 +138,7 @@ inline uint64_t zs_bytes(PipeFmt f, uint32_t h, uint32_t pitch) {
 enum RegId : uint32_t {
     // targets, unpipelined: they change with idle caches
     kColorOffset, kColorPitch = kColorOffset + kTargets, kDepthOffset = kColorPitch + kTargets, kDepthPitch, kZbFormat, kZbBwCntl, kZPeqConfig, kZmaskPitch, kHizPitch, kTargetRegs,
-    kScissor0 = kTargetRegs, kScissor1,
+    kScissor0 = kTargetRegs, kScissor1, kScEdgeRule,
     kVapCntl, kVapStatus, kVteCntl, kClipCntl, kCullMode, kVport0, // VAP mode, viewport scale and offset of x, y, z
     kGaPointS0 = kVport0 + 6, kGaPointSize = kGaPointS0 + 4, kGaPointMinmax, kGaLineCntl, kGaLineStipple, kGaColorCntl, kGaColorPs3, kTexToColor, kGaPolyMode,
     kSuOffsetEnable, kSuOffset0, kGbEnable = kSuOffset0 + 4, // points, lines, shading, polygon mode, offset, coordinate stuffing
@@ -180,6 +180,7 @@ inline uint32_t reg_addr(uint32_t i, bool r500, bool us_format) {
     case kHizPitch: return kRegZbHizPitch;
     case kScissor0: return kRegScScissor0;
     case kScissor1: return kRegScScissor1;
+    case kScEdgeRule: return kRegScEdgeRule;
     case kVapCntl: return kRegVapCntl;
     case kVapStatus: return kRegVapCntlStatus;
     case kVteCntl: return kRegVapVteCntl;
@@ -229,6 +230,9 @@ inline uint32_t reg_addr(uint32_t i, bool r500, bool us_format) {
     default: return 0u;
     }
 }
+
+// The width of a point: sprites as given, others rounded (GL 2.1 3.4.1)
+inline float point_width(uint32_t flags, float s) { return fm::clamp(flags & abi::kPipeRsPointSprite ? s : fm::round_even(s), 1.0f, kMaxPointSize); }
 
 struct Regs {
     uint32_t v[kStateRegs] = {};

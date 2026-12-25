@@ -27,7 +27,7 @@ struct Variant {
 
 // A PVS program of a vertex shader: with a copy of the position for gl_FragCoord, depth clamp, linear outputs
 struct CardVs {
-    bool wpos = false, depth_clamp = false, psize = false; // psize: the point size copied to tcl::kPsizeTex
+    bool wpos = false, depth_clamp = false, psize = false, grid = false; // psize: the point size copied to tcl::kPsizeTex
     gpu::Vec<uint32_t> linear;
     tcl::Vs* vs = nullptr;
 };
@@ -51,18 +51,19 @@ bool linear_outputs(const pipe::State& st, gpu::Vec<uint32_t>& o) {
 
 // The shader's PVS program for the draw, made on first use
 tcl::Vs* card_vs(R300Dev* d, const pipe::State& st, Shader* vs, bool wpos, bool clamp, bool psize) {
+    const bool grid = (st.rs.flags & abi::kPipeRsProgPointSize) && !(st.rs.flags & abi::kPipeRsPointSprite);
     gpu::Vec<uint32_t>& lin = d->pipe->linear;
     if (!linear_outputs(st, lin)) return nullptr;
     for (CardVs* c : vs->card) {
-        bool same = c->wpos == wpos && c->depth_clamp == clamp && c->psize == psize && c->linear.size() == lin.size();
+        bool same = c->wpos == wpos && c->depth_clamp == clamp && c->psize == psize && c->grid == grid && c->linear.size() == lin.size();
         for (uint32_t i = 0; same && i < lin.size(); ++i) same = c->linear[i] == lin[i];
         if (same) return c->vs;
     }
     CardVs* c = usr::make<CardVs>();
     if (!c) return nullptr;
-    c->wpos = wpos, c->depth_clamp = clamp, c->psize = psize;
+    c->wpos = wpos, c->depth_clamp = clamp, c->psize = psize, c->grid = grid;
     if (!c->linear.copy_from(lin) || !vs->card.push(c)) return usr::destroy(c), nullptr;
-    return c->vs = tcl::create(*st.vs_ir, d->is_r500, wpos, clamp, psize, lin);
+    return c->vs = tcl::create(*st.vs_ir, d->is_r500, wpos, clamp, psize, grid, lin);
 }
 
 Shader* obj(pipe::Shader* s) { return reinterpret_cast<Shader*>(s); }
@@ -226,7 +227,7 @@ void fill_consts(const pipe::State& st, const pipe::Rect& fb, fs::Program& p, co
         case fs::ConstKind::kWposOffset: k[0] = pl.tx, k[1] = cr.scale * pl.ty + cr.offset, k[2] = pl.tz; break;
         case fs::ConstKind::kFbufXy: k[0] = 1.0f, k[1] = cr.scale, k[2] = 0.5f, k[3] = cr.scale * 0.5f + cr.offset; break;
         case fs::ConstKind::kPointXy: { // as r300_tcl.cc's GA_POINT_SIZE, T down with GA_POINT_T0 1 at the lower left
-            const uint32_t hp = static_cast<uint32_t>(fm::clamp(st.rs.point_size, 1.0f, kMaxPointSize) * (kSubpixels / 2u) + 0.5f);
+            const uint32_t hp = static_cast<uint32_t>(point_width(st.rs.flags, st.rs.point_size) * (kSubpixels / 2u) + 0.5f);
             const bool lower = st.rs.flags & abi::kPipeRsPointSpriteLowerLeft;
             k[0] = static_cast<float>(2u * hp) / static_cast<float>(kSubpixels), k[1] = lower ? -cr.scale : cr.scale;
             k[2] = static_cast<float>(kSubpixels / 2u), k[3] = kMaxPointSize * static_cast<float>(kSubpixels / 2u);
@@ -447,15 +448,21 @@ bool line(R300Pipe& g, const pipe::State& st, const Plan& pl, const uint32_t* a,
     return true;
 }
 
-// Points (GL 2.1 3.3) as squares of their size around the centre. The edges lie between the pixel centres the square
-// covers and those it does not, so that snapping to subpixels cannot change the coverage; the sprite coordinates are
-// those of the square at the edges
+// Points as squares of their size around the centre: sprites (GL 4.6 14.4.1) cover the pixel centres in the square,
+// others the pixels of their integer width on GL's grid (GL 2.1 3.4.1), whose y may run against the rows. The edges lie
+// between pixel centres, so that snapping to subpixels cannot change the coverage; the sprite coordinates are those of
+// the square at the edges
 bool point(R300Pipe& g, const pipe::State& st, const Plan& pl, const uint32_t* v) {
     const Win c = window(pl, v);
-    const bool lower = st.rs.flags & abi::kPipeRsPointSpriteLowerLeft;
-    const float size = fm::clamp(pl.psize != ~0u ? fw(v[pl.psize]) : st.rs.point_size, 1.0f, kMaxPointSize);
+    const uint32_t f = st.rs.flags;
+    const bool lower = f & abi::kPipeRsPointSpriteLowerLeft;
+    const float size = point_width(f, pl.psize != ~0u ? fw(v[pl.psize]) : st.rs.point_size);
     const float x0 = c.x - size * 0.5f, y0 = c.y - size * 0.5f;
-    const float ex[2] = {fm::ceil(x0 - 0.5f), fm::ceil(x0 + size - 0.5f)}, ey[2] = {fm::ceil(y0 - 0.5f), fm::ceil(y0 + size - 0.5f)};
+    float ex[2] = {fm::ceil(x0 - 0.5f), fm::ceil(x0 + size - 0.5f)}, ey[2] = {fm::ceil(y0 - 0.5f), fm::ceil(y0 + size - 0.5f)};
+    if (!(f & abi::kPipeRsPointSprite)) {
+        ex[0] = fm::floor(x0 + 0.5f), ey[0] = f & abi::kPipeRsWindowLowerLeft ? fm::ceil(y0 - 0.5f) : fm::floor(y0 + 0.5f);
+        ex[1] = ex[0] + size, ey[1] = ey[0] + size;
+    }
     if (!(ex[1] > ex[0] && ey[1] > ey[0])) return true;
     constexpr uint8_t kOrder[6] = {0, 1, 2, 0, 2, 3};
     for (uint8_t k : kOrder) {

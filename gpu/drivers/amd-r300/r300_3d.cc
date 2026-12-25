@@ -253,7 +253,7 @@ void bypass_regs(const R300Dev* d, Regs& r) {
     r[kVapCntl] = vap_cntl(10, 5, fpus, 5); // UNVERIFIED for TCL bypass: Mesa r300_context.c:334-337
     r[kVapStatus] = kVapPvsBypass, r[kVteCntl] = kVteXyFmt | kVteZFmt, r[kClipCntl] = kVapClipDisable, r[kCullMode] = 0u;
     for (uint32_t i = kGaPointS0; i < kVtxSize; ++i) r[i] = 0u;
-    r[kGaColorCntl] = kGouraud, r[kGaColorPs3] = kGouraudPs3;
+    r[kGaColorCntl] = kGouraud, r[kGaColorPs3] = kGouraudPs3, r[kScEdgeRule] = kEdgeRules;
 }
 
 // --- Occlusion queries: per-pipe counts of ZB_ZPASS_DATA written to the reserved VRAM (r3xx ZB_ZPASS_ADDR) ---
@@ -1002,9 +1002,7 @@ bool r300_init_pipe(R300Dev* d) {
     r300_emit_reg(d, kRegSuDepthOffset, 0u);
     r300_emit_reg(d, kRegSuCullMode, 0u);
     r300_emit_reg(d, kRegSuPolyOffsetEnable, 0u);
-    // top-left for triangles and points; lines half-open at the end, sides vertical or horizontal top-left: LR 5,
-    // RL 26 (T-in B-out VL-out VR-in), TB 5, BT 6 (HT-out HB-in)
-    r300_emit_reg(d, kRegScEdgeRule, 0x0c5d14a5u);
+    r300_emit_reg(d, kRegScEdgeRule, kEdgeRules);
     r300_emit_reg(d, kRegScHyperzEn, 0u);
     r300_emit_reg(d, kRegScClipRule, 0xffffu);
     r300_emit_reg(d, kRegScScreenDoor, 0xffffffu);

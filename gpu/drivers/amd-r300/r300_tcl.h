@@ -13,9 +13,9 @@ struct Vs; // a vertex shader compiled for the PVS
 
 // nullptr without memory; a shader the PVS cannot run gives Vs with its reason in why(); wpos: with a copy of the
 // position for gl_FragCoord; depth_clamp: the position's z 0, the position in texcoord kDepthTex
-// psize: the point size also in texcoord kPsizeTex; linear: outputs feeding noperspective inputs, written times the
-// position's w (the program divides by 1 / w)
-Vs* create(const gpu::shader::Module& vs, bool r500, bool wpos, bool depth_clamp, bool psize, const gpu::Vec<uint32_t>& linear);
+// psize: the point size also in texcoord kPsizeTex; grid: the point size rounded (GL 2.1 3.4.1 without sprites);
+// linear: outputs feeding noperspective inputs, written times the position's w (the program divides by 1 / w)
+Vs* create(const gpu::shader::Module& vs, bool r500, bool wpos, bool depth_clamp, bool psize, bool grid, const gpu::Vec<uint32_t>& linear);
 constexpr uint8_t kDepthTex = 0xfb, kPsizeTex = 0xfa;
 void destroy(Vs* v);
 const char* why(const Vs* v); // nullptr: the PVS runs it

@@ -25,8 +25,8 @@ namespace {
 // position goes to the fragment program, which writes its clamped depth
 // The position through a temporary: with depth clamp its z 0 and the position copied to kDepthTex; outputs of
 // noperspective inputs times its w, which perspective-correct interpolation and the program's 1 / w undo; the point
-// size copied to kPsizeTex with psize
-bool transformed(const S::Module& m, bool depth_clamp, bool psize, const gpu::Vec<uint32_t>& linear, S::Module& o, const char*& why) {
+// size copied to kPsizeTex with psize, rounded to an integer with grid
+bool transformed(const S::Module& m, bool depth_clamp, bool psize, bool grid, const gpu::Vec<uint32_t>& linear, S::Module& o, const char*& why) {
     o.stage = m.stage, o.temps = m.temps;
     if (!o.inputs.copy_from(m.inputs) || !o.outputs.copy_from(m.outputs) || !o.cbufs.copy_from(m.cbufs) || !o.samplers.copy_from(m.samplers) ||
         !o.arrays.copy_from(m.arrays) || !o.imm.copy_from(m.imm) || !o.sbufs.copy_from(m.sbufs) || !o.images.copy_from(m.images))
@@ -34,7 +34,7 @@ bool transformed(const S::Module& m, bool depth_clamp, bool psize, const gpu::Ve
     uint32_t pos = ~0u, ps = ~0u;
     for (uint32_t i = 0; i < m.outputs.size(); ++i) {
         if (m.outputs[i].sem == S::Sem::kPosition) pos = i;
-        if (m.outputs[i].sem == S::Sem::kPointSize && psize) ps = i;
+        if (m.outputs[i].sem == S::Sem::kPointSize && (psize || grid)) ps = i;
     }
     if (pos == ~0u) return why = "vertex transform without a position", false;
     gpu::Vec<uint32_t> tmp, mask; // per output: its temporary (~0u: written directly) and the components written
@@ -65,9 +65,9 @@ bool transformed(const S::Module& m, bool depth_clamp, bool psize, const gpu::Ve
     for (uint32_t i = 0; i < tmp.size(); ++i)
         if (i != pos && i != ps && tmp[i] != ~0u && mask[i]) op(S::Op::kMul, S::odst(i, static_cast<uint8_t>(mask[i])), S::rsrc(tmp[i]), S::rsrc(t, S::swz(3, 3, 3, 3)));
     if (ps != ~0u) {
-        const uint32_t copy = o.output(S::Sem::kTexCoord, kPsizeTex);
+        if (grid) op(S::Op::kRound, S::rdst(tmp[ps], 1), S::rsrc(tmp[ps]), S::Src{}); // half to even, as tnl and sw_pipe
         op(S::Op::kMov, S::odst(ps, static_cast<uint8_t>(mask[ps])), S::rsrc(tmp[ps]), S::Src{});
-        op(S::Op::kMov, S::odst(copy), S::rsrc(tmp[ps], S::swz(0, 0, 0, 0)), S::Src{});
+        if (psize) op(S::Op::kMov, S::odst(o.output(S::Sem::kTexCoord, kPsizeTex)), S::rsrc(tmp[ps], S::swz(0, 0, 0, 0)), S::Src{});
     }
     if (depth_clamp) {
         const uint32_t zero = o.imm_f(0.0f, 0.0f, 0.0f, 0.0f), copy = o.output(S::Sem::kTexCoord, kDepthTex);
@@ -81,14 +81,14 @@ bool transformed(const S::Module& m, bool depth_clamp, bool psize, const gpu::Ve
 
 } // namespace
 
-Vs* create(const S::Module& vs, bool r500, bool wpos, bool depth_clamp, bool psize, const gpu::Vec<uint32_t>& linear) {
+Vs* create(const S::Module& vs, bool r500, bool wpos, bool depth_clamp, bool psize, bool grid, const gpu::Vec<uint32_t>& linear) {
     Vs* v = usr::make<Vs>();
     if (!v) return v;
     pvs::Options o;
     o.want_wpos = wpos && !depth_clamp; // the copy in kDepthTex serves gl_FragCoord
     S::Module t;
-    const bool tr = depth_clamp || psize || !linear.empty();
-    if (tr && !transformed(vs, depth_clamp, psize, linear, t, v->why)) return v;
+    const bool tr = depth_clamp || psize || grid || !linear.empty();
+    if (tr && !transformed(vs, depth_clamp, psize, grid, linear, t, v->why)) return v;
     v->ok = pvs::compile(tr ? t : vs, r500, v->p, v->why, o);
     return v;
 }
@@ -449,12 +449,16 @@ void vap_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, co
     r[kVsmVtxAssm] = assm; // VAP_VSM_VTX_ASSM of the outputs as Mesa r300_state_derived.c:334-397, UNVERIFIED
     r[kOutVtxFmt0] = o.fmt0, r[kOutVtxFmt1] = o.fmt1;
     // points and lines in subpixels (GB_TILE_CONFIG SUBPIXEL): half sizes; aliased widths rounded (GL 2.1 3.4.2)
-    const uint32_t hp = static_cast<uint32_t>(fm::clamp(st.rs.point_size, 1.0f, kMaxPointSize) * (kSubpixels / 2u) + 0.5f);
+    const uint32_t hp = static_cast<uint32_t>(point_width(st.rs.flags, st.rs.point_size) * (kSubpixels / 2u) + 0.5f);
     const uint32_t lo = kSubpixels / 2u, hi = static_cast<uint32_t>(kMaxPointSize) * (kSubpixels / 2u);
     r[kGaPointSize] = hp | hp << 16;
     r[kGaPointMinmax] = p.psize && (st.rs.flags & abi::kPipeRsProgPointSize) ? lo | hi << 16 : hp | hp << 16;
     const float lw = fm::clamp(fm::round_even(st.rs.line_width), 1.0f, kMaxPointSize);
     r[kGaLineCntl] = static_cast<uint32_t>(lw) * (kSubpixels / 2u) | kGaLineEndSquare;
+    if (!(st.rs.flags & abi::kPipeRsPointSprite)) {
+        const uint32_t er = st.rs.flags & abi::kPipeRsWindowLowerLeft ? kEdgePointGridLower : kEdgePointGrid;
+        r[kScEdgeRule] = (kEdgeRules & ~(31u << kEdgePointShift)) | er << kEdgePointShift;
+    }
     const abi::PipePolyMode pf = st.rs.poly_front, pb = st.rs.poly_back;
     r[kGaPolyMode] = pf != abi::PipePolyMode::kFill || pb != abi::PipePolyMode::kFill ? kGaPolyDual | ptype(pf) << 4 | ptype(pb) << 7 : 0u;
     // offset in the SU's 0..2^24-1 depth after the slope per subpixel (SU_POLY_OFFSET_*); a unit is two depth steps

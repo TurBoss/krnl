@@ -370,7 +370,7 @@ struct ProgCase {
 // draws through tnl and draw_tris with identity transforms, the program is the reference; kDrawNpot: t0 an NPOT 2D
 // texture, with or without levels, clamped
 constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2, kDrawStencil = 4, kDrawVolume = 8, kDrawShadow = 16, kDrawDepthPass = 32,
-                   kDrawFixed = 64, kDrawNpot = 128;
+                   kDrawFixed = 64, kDrawNpot = 128, kDrawTies = 256; // kDrawTies: points centred on pixel corners or centres, every edge a tie
 const char* const kProgVs =
     "#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1; uniform vec4 vk[2]; varying vec4 v0, v1;\n"
     "void main() { gl_Position = a_pos; gl_FrontColor = a_col; gl_TexCoord[0] = a_tc0; gl_TexCoord[1] = a_tc1;\n"
@@ -422,6 +422,7 @@ const ProgCase kProgCases[] = {
     {"fragcoord", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 16.0), gl_FragCoord.z, 1.0); }", PipePrim::kTriangles, 0},
     {"lines", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kLines, 0},
     {"points", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kPoints, 0},
+    {"points on ties", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kPoints, 0, false, 0, kDrawTies},
     {"sprites", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = vec4(gl_PointCoord, v1.z, 1.0); }", PipePrim::kPoints, 0, false,
      abi::kPipeRsPointSprite},
     {"sprites ll", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = vec4(gl_PointCoord, v1.z, 1.0); }", PipePrim::kPoints, 0, false,
@@ -468,9 +469,13 @@ const ProgCase kProgCases[] = {
     {"fragcoord points 4", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 8.0), gl_FragCoord.z, 1.0); }",
      PipePrim::kPoints, 0, false, 0, 0, abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 4.0f},
     {"fragcoord points 5", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 8.0), gl_PointCoord); }",
-     PipePrim::kPoints, 0, false, abi::kPipeRsFragCoordLowerLeft, 0, abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 5.0f},
+     PipePrim::kPoints, 0, false, abi::kPipeRsPointSprite | abi::kPipeRsFragCoordLowerLeft, 0, abi::PipePolyMode::kFill, abi::PipePolyMode::kFill,
+     abi::PipeCull::kNone, 5.0f}, // gl_PointCoord: sprites (GLSL 1.20 7.6)
     {"fragcoord points 6.5", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 8.0), gl_PointCoord); }",
-     PipePrim::kPoints, 0, false, abi::kPipeRsPointSpriteLowerLeft, 0, abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 6.5f},
+     PipePrim::kPoints, 0, false, abi::kPipeRsPointSprite | abi::kPipeRsPointSpriteLowerLeft, 0, abi::PipePolyMode::kFill, abi::PipePolyMode::kFill,
+     abi::PipeCull::kNone, 6.5f},
+    {"fragcoord points 5.5", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 8.0), gl_FragCoord.z, 1.0); }",
+     PipePrim::kPoints, 0, false, 0, 0, abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 5.5f}, // width 6
     {"fragcoord points ll", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 8.0), gl_FragCoord.z, 1.0); }",
      PipePrim::kPoints, 0, false, abi::kPipeRsProgPointSize | abi::kPipeRsFragCoordLowerLeft},
     {"fragcoord lines (fbufxy 0)", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 16.0), gl_FragCoord.z, 1.0); }",
@@ -622,6 +627,8 @@ void test_programs(CardKind kind, uint32_t rounds) {
         st->vp = {0, 0, 512, 256, 0, 1}; // larger than the target: normalized coordinates of grid positions are exact
         // no depth test: overlapping triangles in the order of the draw, without ties of their depths
         st->rs.flags |= ((pc.prim == PipePrim::kPoints && pc.line_width != 1.0f) || (pc.draw & kDrawFixed) ? 0u : abi::kPipeRsProgPointSize) | pc.rs;
+        // GL's y against the rows in half the cases, from a bit of the seed so that the stream stays as it was
+        if (stream.seed >> 40 & 1) st->rs.flags |= abi::kPipeRsWindowLowerLeft;
         st->rs.clip_mask = pc.clip;
         st->rs.poly_front = pc.front, st->rs.poly_back = pc.back, st->rs.cull = pc.cull, st->rs.line_width = st->rs.point_size = pc.line_width;
         st->rs.line_factor = static_cast<uint16_t>(1u + rnd(3)), st->rs.line_pattern = static_cast<uint16_t>(rnd(0x10000) | 1u);
@@ -749,6 +756,7 @@ void test_programs(CardKind kind, uint32_t rounds) {
             }
             // points of tnl a quarter pixel off the centres: no ties of their squares, which tnl rounds as GL does
             if (pc.draw & kDrawFixed) xw = std::floor(xw) + 0.75f, yw = std::floor(yw) + 0.75f;
+            if (pc.draw & kDrawTies) xw = std::floor(xw) + (rnd(2) ? 0.5f : 0.0f), yw = std::floor(yw) + (rnd(2) ? 0.5f : 0.0f);
             o[0] = (xw / 256.0f - 1.0f) * w, o[1] = (yw / 128.0f - 1.0f) * w, o[2] = frnd(-0.9f, 0.9f) * w, o[3] = w;
             for (int k = 4; k < 8; ++k) o[k] = frnd(0.0f, 1.0f);
             for (int k = 8; k < 16; ++k) o[k] = frnd(-1.0f, 2.0f);
@@ -956,6 +964,8 @@ void test_programs(CardKind kind, uint32_t rounds) {
         // fb::fallback cuts stippled lines into dashes whose ends land off the line on the card's 1/16 subpixels: 8%
         const bool dashes = (pc.rs & abi::kPipeRsLineStipple) && !tcl;
         check(moved * (dashes ? 12u : thin ? 25u : 50u) <= drawn, "%s: %u of %u pixels on moved edges", g_where.c_str(), moved, drawn);
+        // the edge rule of GL's grid decides every tie: none may move (UNVERIFIED: the card's ER_POINT top and bottom)
+        if (pc.draw & kDrawTies) check(moved == 0 && drawn > 0, "%s: %u of %u pixels on ties moved", g_where.c_str(), moved, drawn);
         for (P::Shader* h : hw) dev()->pipe_shader_destroy(dev(), h);
         for (void* p : sw) gpusrv::g_sw_backend.shader_destroy(p);
     }
