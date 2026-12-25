@@ -328,7 +328,7 @@ void emit_so_flush(Commands& c);
 
 // msaa.cc: sample locations and counts, CMASK and FMASK of multisampled colour, resolves
 // PA_SC_AA_*: samples of the targets, MSAA_ENABLE, the sample mask, alpha to coverage
-void emit_msaa(Commands& c, uint32_t samples, bool enable, uint32_t mask, bool a2c);
+void emit_msaa(Commands& c, uint32_t samples, bool enable, uint32_t mask, bool a2c, bool line_stipple = false);
 bool build_ps_resolve_zs(R600Dev* d);
 bool build_ps_copy_sample(R600Dev* d);
 // The CMASK of a multisampled image in its initial state before the first draw (CPU, before hdp_flush); written:

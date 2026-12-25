@@ -1315,8 +1315,17 @@ bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw)
     for (uint32_t i = 0; i < st.so.ndecl; ++i)
         if (st.so.decl[i].stream || st.so.decl[i].buffer >= st.so.nbuf) return pipe_decline(*self, "draw: vertex stream");
     if (st.views > 1) return pipe_decline(*self, "draw: viewport arrays");
-    const uint32_t odd = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsLineStipple | abi::kPipeRsPolyStipple;
+    const uint32_t odd = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsPolyStipple;
     if (st.rs.flags & odd) return pipe_decline(*self, "draw: smooth or stippled primitives");
+    // the documents leave open where PA_SC_LINE_STIPPLE resets its counter but per line and per packet
+    if (st.rs.flags & abi::kPipeRsLineStipple) {
+        const bool edges = filled(draw.prim) && (st.rs.poly_front == abi::PipePolyMode::kLine || st.rs.poly_back == abi::PipePolyMode::kLine);
+        if (edges) return pipe_decline(*self, "draw: line stipple of polygon edges");
+        if (st.gs) return pipe_decline(*self, "draw: line stipple after a geometry shader");
+        if (draw.instances > 1) return pipe_decline(*self, "draw: line stipple of several instances");
+        if (restarts(st, draw) && draw.prim != Pr::kLines && draw.prim != Pr::kLinesAdj)
+            return pipe_decline(*self, "draw: line stipple across primitive restarts");
+    }
     if (st.ds.bounds) return pipe_decline(*self, "draw: depth bounds");
     if (st.edge.on) return pipe_decline(*self, "draw: edge flags");
     // one target with dual source factors (MAX_DUAL_SOURCE_DRAW_BUFFERS), libGL refuses others
@@ -1562,7 +1571,11 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     const abi::PipePrim rp = raster_prim(st, draw.prim);
     emit_viewport(c, st, !filled(rp) && rp != abi::PipePrim::kPoints);
     emit_raster(c, st, draw, f, *out, grid);
-    emit_msaa(c, f.samples, st.rs.flags & abi::kPipeRsMultisample, st.ms.mask, st.ms.alpha_to_coverage);
+    const bool stipple = (st.rs.flags & abi::kPipeRsLineStipple) && !filled(rp) && rp != abi::PipePrim::kPoints;
+    if (stipple) // LINE_PATTERN bit 0 first, REPEAT_COUNT minus 1; AUTO_RESET_CNTL at each line of lists, else per packet
+        c.set(kPaScLineStipple, uint32_t{st.rs.line_pattern} | uint32_t{st.rs.line_factor - 1u} << 16 |
+                                    (draw.prim == abi::PipePrim::kLines || draw.prim == abi::PipePrim::kLinesAdj ? 1u : 2u) << 29);
+    emit_msaa(c, f.samples, st.rs.flags & abi::kPipeRsMultisample, st.ms.mask, st.ms.alpha_to_coverage, stipple);
     emit_programs(c, d, *out, *fs, written);
     if (gp) emit_geometry(c, d, *vs, *gp, st.gs_ir->gs_out, es_dwords, gs_dwords);
     if (vs->prim_id) { // GS_SCENARIO_A, VS invocations of one primitive each (UNVERIFIED: Mesa r600_state.c:1944, 2376)

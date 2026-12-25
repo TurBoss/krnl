@@ -875,6 +875,43 @@ void case_primitives() {
     g_where = base;
 }
 
+// Line stipple: lists (the counter restarts per line), strips and loops (it goes on), the adjacency kinds as their
+// main vertices, widths 1-3, factors 1-256; inside the viewport, off the pixel grid
+void case_line_stipple() {
+    g_where += ", line stipple";
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 48; ++i) {
+        float x, y;
+        ndc(frand(2.0f, 62.0f), frand(2.0f, 46.0f), 64, 48, x, y);
+        pos.insert(pos.end(), {x, y, frand(-0.5f, 0.5f), 1.0f});
+        col.push_back(rnd() | 0xff000000u);
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.st.rs.flags |= abi::kPipeRsLineStipple;
+    for (uint32_t k = 0; k < 3; ++k) {
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.st.rs.line_pattern = static_cast<uint16_t>(rnd() | 1);
+        sc.st.rs.line_factor = static_cast<uint16_t>(k == 2 ? 1 + rnd() % 256 : 1 + rnd() % 4);
+        sc.st.rs.line_width = static_cast<float>(1 + (k == 1 ? 1 + rnd() % 2 : 0));
+        sc.draw(PipePrim::kLines, 10, 0);
+        sc.draw(PipePrim::kLineStrip, 8, 10);
+        sc.draw(PipePrim::kLineLoop, 6, 18);
+        sc.draw(PipePrim::kLinesAdj, 8, 24);
+        sc.draw(PipePrim::kLineStripAdj, 8, 32);
+        char what[96];
+        snprintf(what, sizeof(what), "line stipple 0x%04x x%u, width %g", sc.st.rs.line_pattern, sc.st.rs.line_factor,
+                 static_cast<double>(sc.st.rs.line_width));
+        compare(sc, what);
+    }
+}
+
 // Per-instance attributes with divisors, gl_InstanceID, gl_VertexID, base instance
 void case_instancing() {
     g_where += ", instancing";
@@ -3158,6 +3195,7 @@ int main(int argc, char** argv) {
             run(case_primitives);
             run(case_point_grid);
             run(case_line_params);
+            run(case_line_stipple);
             run(case_instancing);
             run(case_uniforms);
             run(case_textures);

@@ -95,7 +95,7 @@ constexpr uint32_t kSqPgmStartGs = 0x2886c, kSqPgmResourcesGs = 0x2887c, kSqPgmS
 constexpr uint32_t kSqEsgsRingItemsize = 0x288a8, kSqGsvsRingItemsize = 0x288ac, kSqGsVertItemsize = 0x288c8;
 constexpr uint32_t kVgtGsOutPrimType = 0x28a6c, kVgtPrimitiveIdEn = 0x28a84, kVgtGsMaxVertOut = 0x28b38;
 constexpr uint32_t kVgtReuseOff = 0x28ab4;
-constexpr uint32_t kVgtGsMode = 0x28a40, kPaScModeCntl = 0x28a4c;
+constexpr uint32_t kVgtGsMode = 0x28a40, kPaScModeCntl = 0x28a4c, kPaScLineStipple = 0x28a0c;
 constexpr uint32_t kDbRenderControl = 0x28d0c, kDbRenderOverride = 0x28d10;
 constexpr uint32_t kPaScAaConfig = 0x28c04, kPaSuVtxCntl = 0x28c08, kCbClrcmpControl = 0x28c30,
                    kCbClrcmpSrc = 0x28c34, kCbClrcmpDst = 0x28c38, kCbClrcmpMsk = 0x28c3c, kPaScAaMask = 0x28c48;
@@ -998,6 +998,7 @@ private:
             // and polygons are not drawn, nor the edges along clip planes, which GL draws (GL 4.6 section 13.7)
             for (uint32_t e = 0; e < 3; ++e)
                 if (edges >> e & 1) {
+                    if (type && R(mm::kPaScModeCntl) >> 2 & 1) fail("line stipple of polygon edges is not modelled");
                     if (type) line(in[e], in[(e + 1) % 3], provoking, front, offset ? &dz : nullptr);
                     else point(in[e], provoking, front, offset ? &dz : nullptr);
                 }
@@ -1049,6 +1050,10 @@ private:
         // the samples covered: at their locations with MSAA_ENABLE, else all from the pixel centre
         auto covered = [&](int32_t x, int32_t y) -> uint8_t {
             if (x < x0 || x > x1 || y < y0 || y > y1) return 0;
+            if (stip_.on) { // the counter steps along the major axis, a pattern bit per REPEAT_COUNT + 1 pixels
+                const uint64_t i = stip_count_ + static_cast<uint64_t>(((line_dir_[0] ? x : y) - stip_.first) * stip_.step);
+                if (!(stip_.pattern >> (i / stip_.factor & 15) & 1)) return 0;
+            }
             const uint32_t m = aa >> (8 * ((y & 1) * 2 + (x & 1))) & all;
             const int64_t px = int64_t{x} * 256 + 128, py = int64_t{y} * 256 + 128;
             if (!m || !ms_.on) return static_cast<uint8_t>(m && inside(px, py) ? m : 0);
@@ -2082,6 +2087,14 @@ private:
         }
         ends.push_back(ids.size());
         const uint32_t scenario = R(kVgtGsMode) & 3;
+        // PA_SC_LINE_STIPPLE AUTO_RESET_CNTL 2: the counter restarts with the packet (UNVERIFIED with restarts,
+        // instances and GS strips, which the documents leave open)
+        stip_count_ = 0;
+        if (R(kPaScModeCntl) >> 2 & 1) {
+            if (ends.size() > 1 && (R(kPaScLineStipple) >> 29 & 3) == 2) fail("line stipple across primitive restarts is not modelled");
+            if (num_instances_ > 1) fail("line stipple of several instances is not modelled");
+            if (scenario == 3) fail("line stipple after a GS is not modelled");
+        }
         const bool gs = scenario == 3, vs_pid = scenario == 1;
         if (vs_pid && (!(R(kVgtPrimitiveIdEn) & 1) || !(R(kVgtReuseOff) & 1)))
             return fail("GS_SCENARIO_A is modelled only for the primitive id, with VGT_PRIMITIVEID_EN and VGT_REUSE_OFF");
@@ -2637,6 +2650,12 @@ private:
 
     // Two triangles (0, 1, 2), (0, 2, 3) of a point square or line parallelogram, in the fill rule of triangles
     int64_t line_dir_[2] = {0, 0}; // major direction of the line being drawn
+    struct Stipple {
+        bool on = false;
+        int64_t first = 0, step = 1; // major axis pixel of count stip_count_, direction
+        uint32_t pattern = 0, factor = 1;
+    } stip_;
+    uint64_t stip_count_ = 0; // PA_SC_LINE_STIPPLE's pixel counter
 
     void quad_raster(const SVtx* q, bool front, const Vtx* provoking) {
         static const int kTri[2][3] = {{0, 1, 2}, {0, 2, 3}};
@@ -2661,7 +2680,11 @@ private:
         const Vtx* const ends[2] = {a, b};
         prim_rtai(ends, 2, provoking);
         const uint32_t lc = R(kPaScLineCntl);
-        if (R(kPaScModeCntl) >> 2 & 1) fail("PA_SC_MODE_CNTL LINE_STIPPLE_ENABLE is not modelled");
+        const bool stip = R(kPaScModeCntl) >> 2 & 1;
+        const uint32_t ls = R(kPaScLineStipple);
+        if (stip && ls >> 28 & 1) fail("PA_SC_LINE_STIPPLE PATTERN_BIT_ORDER big is not modelled");
+        if (stip && !(ls >> 29 & 3)) fail("PA_SC_LINE_STIPPLE AUTO_RESET_CNTL 0 (never) is not modelled");
+        if (stip && (ls >> 29 & 3) == 1) stip_count_ = 0; // at each primitive
         if (lc >> 8 & 1 || lc >> 10 & 1) fail("PA_SC_LINE_CNTL USE_BRES_CNTL and LAST_PIXEL are not modelled");
         if (ms_.on) fail("multisampled lines are not modelled");
         if ((R(kClipRectRule) & 0xffff) != 0xffff) fail("PA_SC_CLIPRECT_RULE: clip rectangles are not modelled");
@@ -2710,8 +2733,19 @@ private:
         prim_ = PrimCtx{PrimCtx::kLine};
         const bool xmajor = std::llabs(dx) >= std::llabs(dy);
         line_dir_[0] = xmajor ? (dx > 0 ? 1 : -1) : 0, line_dir_[1] = xmajor ? 0 : (dy > 0 ? 1 : -1);
+        // stipple: major axis pixel centres from the start in to the end out, as the diamond exit rule lights them
+        // (UNVERIFIED: the counter of a clipped line starts at its clipped end)
+        int64_t span = 0;
+        if (stip) {
+            const int64_t a0 = (xmajor ? X0 : Y0) - 128, a1 = (xmajor ? X1 : Y1) - 128;
+            const bool up = a1 > a0;
+            const int64_t f = up ? (a0 + 255) >> 8 : a0 >> 8, e = up ? (a1 + 255) >> 8 : a1 >> 8;
+            stip_ = {true, f, up ? 1 : -1, ls & 0xffff, (ls >> 16 & 0xff) + 1};
+            span = up ? e - f : f - e;
+        }
         quad_raster(q, front, provoking);
         line_dir_[0] = line_dir_[1] = 0;
+        stip_.on = false, stip_count_ += static_cast<uint64_t>(span);
     }
 
     // A point: dropped when its vertex is outside a plane (no clipping). Square of PA_SU_POINT_SIZE HEIGHT 15:0,
