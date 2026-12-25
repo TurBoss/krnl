@@ -991,8 +991,8 @@ private:
             return fail(std::string("PA_SU_SC_MODE_CNTL POLYMODE_") + (front ? "FRONT" : "BACK") + "_PTYPE " +
                         std::to_string(type) + " is reserved");
         if (type < 2) {
-            // UNVERIFIED, GL rule: the outline of the unclipped polygon; edges made by clipping and the inner
-            // edges of quads and polygons are not drawn, points only at its vertices
+            // UNVERIFIED: the outline of the unclipped polygon, points only at its vertices; the inner edges of quads
+            // and polygons are not drawn, nor the edges along clip planes, which GL draws (GL 4.6 section 13.7)
             for (uint32_t e = 0; e < 3; ++e)
                 if (edges >> e & 1) {
                     if (type) line(in[e], in[(e + 1) % 3], provoking, front, offset ? &dz : nullptr);

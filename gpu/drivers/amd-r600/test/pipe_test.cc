@@ -1993,7 +1993,9 @@ void case_raster() {
         const uint32_t n = r.sprite ? 30 : 3 * 12;
         for (uint32_t k = 0; k < n; ++k) {
             const float w = frand(0.6f, 1.8f);
-            pos.insert(pos.end(), {frand(-1.1f, 1.1f) * w, frand(-1.1f, 1.1f) * w, frand(-0.9f, 0.9f) * w, w});
+            // polygon modes inside the view volume: the model does not draw the edges along clip planes (emu.h triangle())
+            const float e = r.front != abi::PipePolyMode::kFill ? 0.95f : 1.1f;
+            pos.insert(pos.end(), {frand(-e, e) * w, frand(-e, e) * w, frand(-0.9f, 0.9f) * w, w});
             col.push_back(rnd() | 0xff000000u);
         }
         sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
