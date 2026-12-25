@@ -13,11 +13,16 @@ namespace vrtl {
 
 class Lowering {
 public:
-    struct Calls { // functions of the module
-        uint32_t load, store, condition, step, rep_string, sys_flow, invlpg, port_out, chain_sig;
+    enum class Helper : uint8_t { kLoad, kStore, kCondition, kStep, kRepString, kSysFlow, kInvlpg, kPortOut, kCount };
+    struct Calls { // lazy external helper resolver + indirect tail-call signature
+        uint32_t (*resolve)(void*, Helper) = nullptr;
+        void* ctx = nullptr;
+        uint32_t chain_sig = 0;
     };
     Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr)
-        : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _calls(calls), _jit(jit), _fast_tier(fast_tier) {}
+        : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _calls(calls), _jit(jit), _fast_tier(fast_tier) {
+        for (uint32_t& id : _helper_id) id = ~0u;
+    }
     void run();
 
 private:
@@ -70,6 +75,17 @@ private:
     // State
     void keep(uint32_t bytes, size_t offset, Value v) { _b.store(bytes, _b.at(_state, static_cast<uint32_t>(offset)), v); }
     Value kept(uint32_t bytes, size_t offset) { return _b.load(bytes, _b.at(_state, static_cast<uint32_t>(offset))); }
+    uint32_t helper(Helper h) {
+        uint32_t& id = _helper_id[static_cast<size_t>(h)];
+        if (id == ~0u) id = _calls.resolve(_calls.ctx, h);
+        return id;
+    }
+    Value load_gpr_slot(uint32_t i);
+    void store_gpr_slot(uint32_t i, Value v);
+    Value load_flag_slot(uint32_t i);
+    void store_flag_slot(uint32_t i, Value v);
+    Value load_budget() { return _fast_tier ? kept(4, offsetof(JitState, budget)) : _b.load(4, _budget_slot); }
+    void store_budget(Value v) { _fast_tier ? keep(4, offsetof(JitState, budget), v) : _b.store(4, _budget_slot, v); }
     void flush(bool keep_flags = true);
     void flush_flags();
     void flush_x87();
@@ -141,6 +157,7 @@ private:
     const Region& _region;
     const JitShape _shape;
     const Calls _calls;
+    uint32_t _helper_id[static_cast<size_t>(Helper::kCount)]{};
     Jit* _jit = nullptr;
     const JitInsn* _insn = nullptr;
     Value _state = nullptr;
@@ -154,7 +171,6 @@ private:
     HoistedBase _hoisted[kMaxHoisted]{};
     uint32_t _num_hoisted = 0;
     Block *_retry_bb = nullptr, *_chain_bb = nullptr;
-    Value _chain_rip_slot = nullptr;
     std::vector<uint8_t> _live_flags{}, _block_in_live{};
     Env _env{};
     std::vector<Block*> _blocks{};

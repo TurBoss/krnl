@@ -20,7 +20,7 @@ struct Region;
 enum class FlagOp : uint8_t { kNone, kAdd, kSub, kLogic, kInc, kDec, kShl, kShr, kSar, kShld, kShrd, kProduct };
 
 struct JitState {
-    static constexpr uint32_t kPageShift = 12, kLines = 2048, kNoPage = 0xFFFFFFFFu, kDispatchSize = 8192;
+    static constexpr uint32_t kPageShift = 12, kLines = 2048, kNoPage = 0xFFFFFFFFu, kDispatchShift = 15, kDispatchSize = 1u << kDispatchShift;
     static constexpr uint32_t line_index(uint32_t tag) { return (tag >> kPageShift) & (kLines - 1u); }
 
     // Offsets below the ends need no more checks for accesses of up to 4 bytes.

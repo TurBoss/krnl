@@ -144,7 +144,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         return true;
     }
     case 0xEE: case 0xEF: {
-        const Value ok = _b.call(_calls.port_out, {_state, reg(kDx, 2), reg(kAx, bytes), _b.c(bytes)}, true);
+        const Value ok = _b.call(helper(Helper::kPortOut), {_state, reg(kDx, 2), reg(kAx, bytes), _b.c(bytes)}, true);
         Block *const next = _b.block(), *const fail = _b.block();
         _b.br(ok, next, fail, RirBuilder::kLikely);
         _b.bb = fail;
@@ -248,7 +248,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         else keep(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rax), gpr(kAx));
         keep(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi), gpr(kDi));
         if (in.rep) keep(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx), gpr(kCx));
-        const Value ok = _b.call(_calls.rep_string, {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
+        const Value ok = _b.call(helper(Helper::kRepString), {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
         set_reg(kDi, 4, kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi)));
         if (from) set_reg(kSi, 4, kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi)));
         if (in.rep) set_reg(kCx, 4, kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx)));
@@ -400,7 +400,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         Block* const ring0 = _b.block();
         _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kLikely);
         _b.bb = ring0;
-        const Value ok = _b.call(_calls.invlpg, {_state, _b.c(in.seg), offset(in)}, true);
+        const Value ok = _b.call(helper(Helper::kInvlpg), {_state, _b.c(in.seg), offset(in)}, true);
         Block* const cont = _b.block();
         _b.br(ok, cont, leaving(_b.c(n.rip + in.len), false), RirBuilder::kLikely);
         _b.bb = cont;

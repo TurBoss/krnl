@@ -110,7 +110,7 @@ public:
     const uint8_t* code_map(uint64_t ram_size);
     const uint8_t* page_map(uint64_t ram_size);
     JitState::Dispatch* dispatch_table() { return _dispatch; }
-    static uint32_t dispatch_index(uint32_t rip) { return (rip ^ (rip >> 13)) & (JitState::kDispatchSize - 1u); }
+    static uint32_t dispatch_index(uint32_t rip) { return (rip ^ (rip >> JitState::kDispatchShift)) & (JitState::kDispatchSize - 1u); }
     void clear_dispatch();
     void (**alloc_link(uint32_t target_rip))(JitState*);
     void unlink_rip(uint32_t rip);

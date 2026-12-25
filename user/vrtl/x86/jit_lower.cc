@@ -22,13 +22,20 @@ static constexpr size_t kGprOffset[] = {offsetof(abi::x86::VmRegs, rax), offseto
                                         offsetof(abi::x86::VmRegs, rsp), offsetof(abi::x86::VmRegs, rbp), offsetof(abi::x86::VmRegs, rsi), offsetof(abi::x86::VmRegs, rdi)};
 static constexpr size_t kRegs = offsetof(JitState, g);
 
+static constexpr size_t kFlagOffset[4] = {offsetof(JitState, flags), offsetof(JitState, a), offsetof(JitState, b), offsetof(JitState, c)};
+
+Value Lowering::load_gpr_slot(uint32_t i) { return _fast_tier ? kept(4, kRegs + kGprOffset[i]) : _b.load(4, _gpr_slot[i]); }
+void Lowering::store_gpr_slot(uint32_t i, Value v) { _fast_tier ? keep(4, kRegs + kGprOffset[i], v) : _b.store(4, _gpr_slot[i], v); }
+Value Lowering::load_flag_slot(uint32_t i) { return _fast_tier ? kept(4, kFlagOffset[i]) : _b.load(4, _flag_slot[i]); }
+void Lowering::store_flag_slot(uint32_t i, Value v) { _fast_tier ? keep(4, kFlagOffset[i], v) : _b.store(4, _flag_slot[i], v); }
+
 void Lowering::flush_flags() {
     const Flags& f = _env.flags;
     if (!_env.flags_dirty) return;
-    _b.store(4, _flag_slot[0], _b.c(static_cast<uint32_t>(f.op) | static_cast<uint32_t>(f.size) << 8));
-    if (f.a) _b.store(4, _flag_slot[1], f.a);
-    if (f.b) _b.store(4, _flag_slot[2], f.b);
-    if (f.op == FlagOp::kAdd || f.op == FlagOp::kSub || f.c) _b.store(4, _flag_slot[3], f.c ? f.c : _b.c(0));
+    store_flag_slot(0, _b.c(static_cast<uint32_t>(f.op) | static_cast<uint32_t>(f.size) << 8));
+    if (f.a) store_flag_slot(1, f.a);
+    if (f.b) store_flag_slot(2, f.b);
+    if (f.op == FlagOp::kAdd || f.op == FlagOp::kSub || f.c) store_flag_slot(3, f.c ? f.c : _b.c(0));
     _env.flags_dirty = false;
 }
 
@@ -46,7 +53,7 @@ void Lowering::flush_x87() {
 
 void Lowering::flush(bool keep_flags) {
     for (uint32_t i = 0; i < kGprs; ++i)
-        if (_env.dirty >> i & 1u) _b.store(4, _gpr_slot[i], _env.gpr[i]);
+        if (_env.dirty >> i & 1u) store_gpr_slot(i, _env.gpr[i]);
     _env.dirty = 0;
     if (keep_flags) flush_flags();
     else _env.flags_dirty = false;
@@ -56,7 +63,7 @@ void Lowering::flush(bool keep_flags) {
 void Lowering::sync_flags() {
     if (!_writes_flags && !_uses_flags) return;
     flush_flags();
-    if (!_writes_flags) return;
+    if (!_writes_flags || _fast_tier) return;
     keep(4, offsetof(JitState, flags), _b.load(4, _flag_slot[0]));
     keep(4, offsetof(JitState, a), _b.load(4, _flag_slot[1]));
     keep(4, offsetof(JitState, b), _b.load(4, _flag_slot[2]));
@@ -73,11 +80,13 @@ void Lowering::sync_x87_top() {
 }
 
 void Lowering::sync_slots_to_state() {
-    for (uint32_t i = 0; i < kGprs; ++i)
-        if (_written_gprs >> i & 1u) keep(4, kRegs + kGprOffset[i], _b.load(4, _gpr_slot[i]));
-    if (_budget_slot) keep(4, offsetof(JitState, budget), _b.load(4, _budget_slot));
+    if (!_fast_tier) {
+        for (uint32_t i = 0; i < kGprs; ++i)
+            if (_written_gprs >> i & 1u) keep(4, kRegs + kGprOffset[i], _b.load(4, _gpr_slot[i]));
+        if (_budget_slot) keep(4, offsetof(JitState, budget), _b.load(4, _budget_slot));
+    }
     sync_x87_top();
-    if (_writes_flags) {
+    if (_writes_flags && !_fast_tier) {
         keep(4, offsetof(JitState, flags), _b.load(4, _flag_slot[0]));
         keep(4, offsetof(JitState, a), _b.load(4, _flag_slot[1]));
         keep(4, offsetof(JitState, b), _b.load(4, _flag_slot[2]));
@@ -86,6 +95,11 @@ void Lowering::sync_slots_to_state() {
 }
 
 void Lowering::sync_state() {
+    if (_fast_tier) {
+        flush();
+        sync_x87_top();
+        return;
+    }
     for (uint32_t i = 0; i < kGprs; ++i)
         if (_written_gprs >> i & 1u) keep(4, kRegs + kGprOffset[i], _env.gpr[i] ? _env.gpr[i] : _b.load(4, _gpr_slot[i]));
     if (_budget_slot) keep(4, offsetof(JitState, budget), _b.load(4, _budget_slot));
@@ -112,13 +126,13 @@ Block* Lowering::shared_chain() {
         _chain_bb = _b.block();
         _b.bb = _chain_bb;
         sync_slots_to_state();
-        const Value rip = _b.load(4, _chain_rip_slot);
-        const Value rem = _b.sext(_b.load(4, _budget_slot), 4);
+        const Value rip = kept(4, kRegs + offsetof(abi::x86::VmRegs, rip));
+        const Value rem = _b.sext(load_budget(), 4);
         Block *const check = _b.block(), *const hit = _b.block(), *const miss = _b.block();
         _b.br(is(::Op::LtS, _b.c(0), rem), check, miss, RirBuilder::kLikely);
         _b.bb = check;
         const Value disp = kept(sizeof(uintptr_t), offsetof(JitState, dispatch));
-        const Value idx = _b.op(::Op::And, _b.op(::Op::Xor, rip, _b.op(::Op::ShrL, rip, _b.c(13))), _b.c(JitState::kDispatchSize - 1u));
+        const Value idx = _b.op(::Op::And, _b.op(::Op::Xor, rip, _b.op(::Op::ShrL, rip, _b.c(JitState::kDispatchShift))), _b.c(JitState::kDispatchSize - 1u));
         const Value entry = _b.op(::Op::Add, disp, _b.op(::Op::Shl, idx, _b.c(_b.wide ? 4u : 3u)));
         const Value tag = _b.load(sizeof(uintptr_t), entry);
         const Value want = _b.wide ? _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag))) : rip;
@@ -127,7 +141,6 @@ Block* Lowering::shared_chain() {
         const Value fn = _b.load(sizeof(uintptr_t), _b.at(entry, static_cast<uint32_t>(offsetof(JitState::Dispatch, code))));
         _b.tail_call_ind(_calls.chain_sig, fn, _state);
         _b.bb = miss;
-        keep(4, kRegs + offsetof(abi::x86::VmRegs, rip), rip);
         _b.ret();
         _b.bb = here;
     }
@@ -165,11 +178,11 @@ Block* Lowering::leaving(Value rip, bool retry, uint32_t chain_cost) {
 }
 
 void Lowering::leave(Value rip, uint32_t chain_cost) {
-    const Value rem = _b.op(::Op::Sub, _b.sext(_b.load(4, _budget_slot), 4), _b.c(chain_cost));
-    _b.store(4, _budget_slot, rem);
+    const Value rem = _b.op(::Op::Sub, _b.sext(load_budget(), 4), _b.c(chain_cost));
+    store_budget(rem);
     if (_fast_tier) {
         flush();
-        _b.store(4, _chain_rip_slot, rip);
+        keep(4, kRegs + offsetof(abi::x86::VmRegs, rip), rip);
         _b.br(shared_chain());
         return;
     }
@@ -199,7 +212,7 @@ void Lowering::leave(Value rip, uint32_t chain_cost) {
             const uint32_t idx = Jit::dispatch_index(static_cast<uint32_t>(rip->imm));
             entry = _b.at(disp, idx * static_cast<uint32_t>(sizeof(JitState::Dispatch)));
         } else {
-            const Value idx = _b.op(::Op::And, _b.op(::Op::Xor, rip, _b.op(::Op::ShrL, rip, _b.c(13))), _b.c(JitState::kDispatchSize - 1u));
+            const Value idx = _b.op(::Op::And, _b.op(::Op::Xor, rip, _b.op(::Op::ShrL, rip, _b.c(JitState::kDispatchShift))), _b.c(JitState::kDispatchSize - 1u));
             entry = _b.op(::Op::Add, disp, _b.op(::Op::Shl, idx, _b.c(_b.wide ? 4u : 3u)));
         }
         const Value tag = _b.load(sizeof(uintptr_t), entry);
@@ -216,7 +229,7 @@ void Lowering::leave(Value rip, uint32_t chain_cost) {
 }
 
 Value Lowering::gpr(uint32_t n) {
-    if (!_env.gpr[n]) _env.gpr[n] = _b.load(4, _gpr_slot[n]);
+    if (!_env.gpr[n]) _env.gpr[n] = load_gpr_slot(n);
     return _env.gpr[n];
 }
 
@@ -240,17 +253,19 @@ void Lowering::set_reg(uint32_t n, uint32_t bytes, Value v) {
 void Lowering::step(const JitInsn& n) {
     sync_state();
     keep(4, kRegs + offsetof(abi::x86::VmRegs, rip), _b.c(n.rip));
-    const Value ok = _b.call(_calls.step, {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
+    const Value ok = _b.call(helper(Helper::kStep), {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
     Block *const next = _b.block(), *const leave = _b.block();
     _b.br(ok, next, leave, RirBuilder::kLikely);
     _b.bb = leave;
     _b.ret();
     _b.bb = next;
-    for (uint32_t i = 0; i < kGprs; ++i) _b.store(4, _gpr_slot[i], kept(4, kRegs + kGprOffset[i]));
-    _b.store(4, _flag_slot[0], kept(4, offsetof(JitState, flags)));
-    _b.store(4, _flag_slot[1], kept(4, offsetof(JitState, a)));
-    _b.store(4, _flag_slot[2], kept(4, offsetof(JitState, b)));
-    _b.store(4, _flag_slot[3], kept(4, offsetof(JitState, c)));
+    if (!_fast_tier) {
+        for (uint32_t i = 0; i < kGprs; ++i) _b.store(4, _gpr_slot[i], kept(4, kRegs + kGprOffset[i]));
+        _b.store(4, _flag_slot[0], kept(4, offsetof(JitState, flags)));
+        _b.store(4, _flag_slot[1], kept(4, offsetof(JitState, a)));
+        _b.store(4, _flag_slot[2], kept(4, offsetof(JitState, b)));
+        _b.store(4, _flag_slot[3], kept(4, offsetof(JitState, c)));
+    }
     if (_x87_top_slot) {
         const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw);
         _b.store(4, _x87_top_slot, _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, sw_off), _b.c(11)), _b.c(7)));
@@ -319,11 +334,11 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
             return leave(to, cost);
         }
         if (in.op == 0xCD || in.op == 0xCF) {
-            const Value rem = _b.op(::Op::Sub, _b.sext(_b.load(4, _budget_slot), 4), _b.c(cost));
-            _b.store(4, _budget_slot, rem);
+            const Value rem = _b.op(::Op::Sub, _b.sext(load_budget(), 4), _b.c(cost));
+            store_budget(rem);
             sync_state();
             keep(4, kRegs + offsetof(abi::x86::VmRegs, rip), _b.c(n.rip));
-            const Value ok = _b.call(_calls.sys_flow, {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
+            const Value ok = _b.call(helper(Helper::kSysFlow), {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
             Block *const cont = _b.block(), *const done = _b.block();
             _b.br(ok, cont, done, RirBuilder::kLikely);
             _b.bb = done;
@@ -334,7 +349,7 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
             _b.br(is(::Op::LtS, _b.c(0), rem), check, miss, RirBuilder::kLikely);
             _b.bb = check;
             const Value disp = kept(sizeof(uintptr_t), offsetof(JitState, dispatch));
-            const Value idx = _b.op(::Op::And, _b.op(::Op::Xor, to, _b.op(::Op::ShrL, to, _b.c(13))), _b.c(JitState::kDispatchSize - 1u));
+            const Value idx = _b.op(::Op::And, _b.op(::Op::Xor, to, _b.op(::Op::ShrL, to, _b.c(JitState::kDispatchShift))), _b.c(JitState::kDispatchSize - 1u));
             const Value entry = _b.op(::Op::Add, disp, _b.op(::Op::Shl, idx, _b.c(_b.wide ? 4u : 3u)));
             const Value tag = _b.load(sizeof(uintptr_t), entry);
             const Value want = _b.wide ? _b.op(::Op::Or, to, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag))) : to;
@@ -773,8 +788,8 @@ void Lowering::analyze() {
 void Lowering::block(uint32_t i) {
     const JitBlock& b = _region.blocks[i];
     if (b.loop) {
-        const Value budget = _b.op(::Op::Sub, _b.sext(_b.load(4, _budget_slot), 4), _b.c(b.loop));
-        _b.store(4, _budget_slot, budget);
+        const Value budget = _b.op(::Op::Sub, _b.sext(load_budget(), 4), _b.c(b.loop));
+        store_budget(budget);
         Block* const on = _b.block();
         _b.br(is(::Op::LtS, budget, _b.c(0)), leaving(_b.c(_region.insns[b.first].rip), false), on, 1);
         _b.bb = on;
@@ -824,27 +839,28 @@ void Lowering::run() {
     _b.bb = _b.block();
     _state = _b.add(_b.f->newInst(::Op::Arg, IT_W, _b.bb));
     _state->imm = 0;
-    for (uint32_t i = 0; i < kGprs; ++i) {
-        if (!(_used_gprs >> i & 1u)) continue;
-        _gpr_slot[i] = _b.slot(4, 4);
-        const Value init = kept(4, kRegs + kGprOffset[i]);
-        _b.store(4, _gpr_slot[i], init);
-        _env.gpr[i] = init;
+    if (!_fast_tier) {
+        for (uint32_t i = 0; i < kGprs; ++i) {
+            if (!(_used_gprs >> i & 1u)) continue;
+            _gpr_slot[i] = _b.slot(4, 4);
+            const Value init = kept(4, kRegs + kGprOffset[i]);
+            _b.store(4, _gpr_slot[i], init);
+            _env.gpr[i] = init;
+        }
+        _budget_slot = _b.slot(4, 4);
+        _b.store(4, _budget_slot, kept(4, offsetof(JitState, budget)));
+        if (_uses_flags || _writes_flags) {
+            _flag_slot[0] = _b.slot(4, 4);
+            _b.store(4, _flag_slot[0], kept(4, offsetof(JitState, flags)));
+            _flag_slot[1] = _b.slot(4, 4);
+            _b.store(4, _flag_slot[1], kept(4, offsetof(JitState, a)));
+            _flag_slot[2] = _b.slot(4, 4);
+            _b.store(4, _flag_slot[2], kept(4, offsetof(JitState, b)));
+            _flag_slot[3] = _b.slot(4, 4);
+            _b.store(4, _flag_slot[3], kept(4, offsetof(JitState, c)));
+        }
     }
-    _budget_slot = _b.slot(4, 4);
-    _b.store(4, _budget_slot, kept(4, offsetof(JitState, budget)));
-    if (_fast_tier) _chain_rip_slot = _b.slot(4, 4);
     if (_uses_mem) keep(sizeof(uintptr_t), offsetof(JitState, region), _b.word(reinterpret_cast<intptr_t>(&_region)));
-    if (_uses_flags || _writes_flags) {
-        _flag_slot[0] = _b.slot(4, 4);
-        _b.store(4, _flag_slot[0], kept(4, offsetof(JitState, flags)));
-        _flag_slot[1] = _b.slot(4, 4);
-        _b.store(4, _flag_slot[1], kept(4, offsetof(JitState, a)));
-        _flag_slot[2] = _b.slot(4, 4);
-        _b.store(4, _flag_slot[2], kept(4, offsetof(JitState, b)));
-        _flag_slot[3] = _b.slot(4, 4);
-        _b.store(4, _flag_slot[3], kept(4, offsetof(JitState, c)));
-    }
     if (_uses_x87) {
         const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw);
         _x87_top_slot = _b.slot(4, 4);
@@ -1019,9 +1035,31 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
     m.wordBits = t->wordBits();
     m.cc = t->cc;
     ::Vec<JitSym> symbols;
-    auto call = [&](const char* name, u8 result, uint32_t params, void* address) {
-        symbols.push(JitSym{name, address});
-        return function(m, name, result, params)->index;
+    struct HelperCtx {
+        IRModule* m;
+        ::Vec<JitSym>* symbols;
+    } hctx{&m, &symbols};
+    auto resolve = [](void* raw, Lowering::Helper h) -> uint32_t {
+        struct Spec {
+            const char* name;
+            u8 ret;
+            uint32_t params;
+            void* addr;
+        };
+        static const Spec kSpecs[] = {
+            {"vrtl_load", IT_W, 4, reinterpret_cast<void*>(&JitCalls::load)},
+            {"vrtl_store", IT_VOID, 5, reinterpret_cast<void*>(&JitCalls::store)},
+            {"vrtl_condition", IT_W, 2, reinterpret_cast<void*>(&JitCalls::condition)},
+            {"vrtl_step", IT_W, 2, reinterpret_cast<void*>(&JitCalls::step)},
+            {"vrtl_rep_string", IT_W, 2, reinterpret_cast<void*>(&JitCalls::rep_string)},
+            {"vrtl_sys_flow", IT_W, 2, reinterpret_cast<void*>(&JitCalls::sys_flow)},
+            {"vrtl_invlpg", IT_W, 3, reinterpret_cast<void*>(&JitCalls::invlpg)},
+            {"vrtl_port_out", IT_W, 4, reinterpret_cast<void*>(&JitCalls::port_out)},
+        };
+        auto& c = *static_cast<HelperCtx*>(raw);
+        const Spec& s = kSpecs[static_cast<size_t>(h)];
+        c.symbols->push(JitSym{s.name, s.addr});
+        return function(*c.m, s.name, s.ret, s.params)->index;
     };
     Vec<AbiArg> cparams;
     cparams.resize(1);
@@ -1035,12 +1073,7 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
     csig.argStack = asig.argStack, csig.pop = asig.pop;
     const uint32_t chain_sig = m.sigs.n;
     m.sigs.push(std::move(csig));
-    const Lowering::Calls calls{call("vrtl_load", IT_W, 4, reinterpret_cast<void*>(&JitCalls::load)), call("vrtl_store", IT_VOID, 5, reinterpret_cast<void*>(&JitCalls::store)),
-                                call("vrtl_condition", IT_W, 2, reinterpret_cast<void*>(&JitCalls::condition)), call("vrtl_step", IT_W, 2, reinterpret_cast<void*>(&JitCalls::step)),
-                                call("vrtl_rep_string", IT_W, 2, reinterpret_cast<void*>(&JitCalls::rep_string)),
-                                call("vrtl_sys_flow", IT_W, 2, reinterpret_cast<void*>(&JitCalls::sys_flow)),
-                                call("vrtl_invlpg", IT_W, 3, reinterpret_cast<void*>(&JitCalls::invlpg)),
-                                call("vrtl_port_out", IT_W, 4, reinterpret_cast<void*>(&JitCalls::port_out)), chain_sig};
+    const Lowering::Calls calls{resolve, &hctx, chain_sig};
     constexpr const char* kEntry = "vrtl_region";
     IRFunc* const f = function(m, kEntry, IT_VOID, 1);
     f->exported = true;

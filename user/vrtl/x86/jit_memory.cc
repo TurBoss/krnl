@@ -79,7 +79,7 @@ Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
     const Value fast = _b.load(bytes, access(seg, offset, bytes, false, slow));
     _b.br(join);
     _b.bb = slow;
-    const Value called = _b.call(_calls.load, {_state, _b.c(seg), offset, _b.c(bytes)}, true);
+    const Value called = _b.call(helper(Helper::kLoad), {_state, _b.c(seg), offset, _b.c(bytes)}, true);
     _b.br(kept(4, offsetof(JitState, failed)), retry(), join, 1);
     _b.bb = join;
     const Value v = _b.f->newInst(::Op::Phi, IT_W, join);
@@ -114,7 +114,7 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
         }
         _b.bb = call_slow;
     }
-    _b.call(_calls.store, {_state, _b.c(seg), offset, _b.c(bytes), v}, false);
+    _b.call(helper(Helper::kStore), {_state, _b.c(seg), offset, _b.c(bytes), v}, false);
     _b.br(kept(4, offsetof(JitState, failed)), retry(), join, 1);
     _b.bb = join;
 }
@@ -125,11 +125,11 @@ Value Lowering::load_f64(Seg seg, Value offset) {
     const Value fast = _b.fload(8, access(seg, offset, 8, false, slow));
     _b.br(join);
     _b.bb = slow;
-    const Value lo = _b.call(_calls.load, {_state, _b.c(seg), offset, _b.c(4)}, true);
+    const Value lo = _b.call(helper(Helper::kLoad), {_state, _b.c(seg), offset, _b.c(4)}, true);
     Block* const hi_bb = _b.block();
     _b.br(kept(4, offsetof(JitState, failed)), retry(), hi_bb, 1);
     _b.bb = hi_bb;
-    const Value hi = _b.call(_calls.load, {_state, _b.c(seg), _b.sum(offset, _b.c(4)), _b.c(4)}, true);
+    const Value hi = _b.call(helper(Helper::kLoad), {_state, _b.c(seg), _b.sum(offset, _b.c(4)), _b.c(4)}, true);
     Block* const ok_bb = _b.block();
     _b.br(kept(4, offsetof(JitState, failed)), retry(), ok_bb, 1);
     _b.bb = ok_bb;
@@ -152,11 +152,11 @@ void Lowering::store_f64(Seg seg, Value offset, Value v) {
     _b.fstore(8, _x87_tmp_slot, v);
     const Value lo = _b.load(4, _x87_tmp_slot);
     const Value hi = _b.load(4, _b.at(_x87_tmp_slot, 4));
-    _b.call(_calls.store, {_state, _b.c(seg), offset, _b.c(4), lo}, false);
+    _b.call(helper(Helper::kStore), {_state, _b.c(seg), offset, _b.c(4), lo}, false);
     Block* const hi_bb = _b.block();
     _b.br(kept(4, offsetof(JitState, failed)), retry(), hi_bb, 1);
     _b.bb = hi_bb;
-    _b.call(_calls.store, {_state, _b.c(seg), _b.sum(offset, _b.c(4)), _b.c(4), hi}, false);
+    _b.call(helper(Helper::kStore), {_state, _b.c(seg), _b.sum(offset, _b.c(4)), _b.c(4), hi}, false);
     _b.br(kept(4, offsetof(JitState, failed)), retry(), join, 1);
     _b.bb = join;
 }

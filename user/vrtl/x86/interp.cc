@@ -913,7 +913,7 @@ bool Interpreter::step(const Insn& in) {
         const bool ring0 = !(_g.cr0 & kCr0Pe) || (_g.ss.attrib >> 5 & 3u) == 0;
         const uint64_t may = Alu::kAll | kEflagsTf | kEflagsIf | kEflagsDf | kEflagsNt | 0x240000u | (ring0 ? kEflagsIopl : 0u), v = pop(n);
         _g.rflags = (_g.rflags & ~may) | (v & may);
-        _last = v & kEflagsIf;
+        if ((v & kEflagsIf) && (_machine.firmware() || !(_g.cr0 & kCr0Pe) || _machine.irq_pending() || _cpu.lapic().pending() >= 0)) _last = true;
         break;
     }
     case 0xA0: case 0xA1: case 0xA2: case 0xA3: {
@@ -1296,7 +1296,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
         }
         if (r) {
             any |= run_region(*r, n);
-            probe_jit = true, backedge = false;
+            probe_jit = true, backedge = !_state.retry && _state.budget > 0;
             if (_state.retry && kernel_pm && (_g.cr0 & kCr0Pe) && _pf_fault) {
                 if (_state.flags) _state.settle();
                 _cr2 = _pf_va;
@@ -1329,7 +1329,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
             alone = false, backedge = false;
             if (r) {
                 any |= run_region(*r, n);
-                probe_jit = true;
+                probe_jit = true, backedge = !_state.retry && _state.budget > 0;
                 if (_state.retry && kernel_pm && (_g.cr0 & kCr0Pe) && _pf_fault) {
                     if (_state.flags) _state.settle();
                     _cr2 = _pf_va;
