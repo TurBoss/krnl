@@ -6,6 +6,7 @@
 
 #include "hal/hal.h"
 #include "../../common/aspace_registry.h"
+#include "../../common/percpu.h"
 #include "../../common/usercopy.h"
 
 extern "C" {
@@ -63,16 +64,14 @@ inline void dccmvac(uintptr_t va) {
     asm volatile("mcr p15, 0, %0, c7, c10, 1" : : "r"(va) : "memory");
 }
 
+// Clean and invalidate to memory
+inline void dccimvac(uintptr_t va) {
+    asm volatile("mcr p15, 0, %0, c7, c14, 1" : : "r"(va) : "memory");
+}
+
 inline void iciallu() {
     uint32_t zero = 0;
     asm volatile("mcr p15, 0, %0, c7, c5, 0" : : "r"(zero) : "memory");
-}
-
-inline void tlbiall() {
-    uint32_t zero = 0;
-    asm volatile("mcr p15, 0, %0, c8, c7, 0" : : "r"(zero) : "memory");
-    dsb();
-    isb();
 }
 
 inline void tlbiasid(uint32_t asid) {
@@ -98,26 +97,48 @@ struct PlatformHooks {
     void (*on_irq)();
 };
 
+constexpr uint32_t kMaxAsid = 255u; // 0 is used while TTBR0 changes
+
+struct AspaceRec {
+    hal::PhysAddr l1_pa; // 4 KiB (1024 entries covering [0, 1 GiB))
+    uint32_t birth;      // unique number of this address space
+    uint32_t gen;        // unique number of the last change that can leave stale TLB entries
+};
+
+// What a CPU has in its TLB under an ASID
+struct AsidUse {
+    uint32_t birth, gen;
+};
+
+struct alignas(64) Cpu {
+    AsidUse asids[kMaxAsid + 1u];
+    TrapFrame32* current_task;
+    hal::TaskContext* current_ctx;
+    hal::AspaceId aspace;
+    uint32_t scratch[4]; // hal_mode_scratch of the CPUs after the first
+};
+
 struct State {
     PlatformHooks hooks{};
     const hal::KernelCallbacks* callbacks = nullptr;
-
-    struct AspaceRec {
-        hal::PhysAddr l1_pa = 0; // 4 KiB (1024 entries covering [0, 1 GiB))
-        uint8_t asid = 0;
-    };
     hal::AspaceRegistry<AspaceRec> aspaces;
-    uint8_t next_asid = 1;
-
-    TrapFrame32*      current_task   = nullptr;
-    hal::TaskContext* current_ctx    = nullptr;
-    hal::AspaceId     current_aspace = 0;
-
+    uint32_t last_change = 0; // of the numbers in AspaceRec
+    uint32_t page_share = 0;  // S bit of small pages, with more than one CPU
     bool has_vfp = false;
     alignas(16) uint8_t zero_fpu[544]{};
 };
 
 inline State g_state{};
+inline hal::PerCpu<Cpu> g_cpus;
+alignas(4096) inline uint32_t g_no_l1[1024]{}; // no user addresses
+
+// TPIDRPRW has the CPU number.
+inline hal::CpuId current_cpu_id() {
+    uint32_t id = 0;
+    asm volatile("mrc p15, 0, %0, c13, c0, 4" : "=r"(id));
+    return id;
+}
+inline Cpu& this_cpu() { return g_cpus[current_cpu_id()]; }
 
 inline uintptr_t phys_to_virt(hal::PhysAddr pa) {
     return static_cast<uintptr_t>(kKernVirtBase + (static_cast<uint32_t>(pa) - g_state.hooks.ram_phys_base));
@@ -127,7 +148,9 @@ inline uint32_t virt_to_phys(uintptr_t va) {
     return g_state.hooks.ram_phys_base + (static_cast<uint32_t>(va) - kKernVirtBase);
 }
 
-inline void enable_vfp() {
+// Registers that every CPU has for itself
+inline void init_cpu(hal::CpuId cpu) {
+    asm volatile("mcr p15, 0, %0, c13, c0, 4" : : "r"(cpu));
     uint32_t cpacr = 0;
     asm volatile("mrc p15, 0, %0, c1, c0, 2" : "=r"(cpacr));
     cpacr |= (0xFu << 20); // CP10 & CP11 full access (EL0 + EL1)
@@ -172,6 +195,23 @@ inline void register_callbacks(const hal::KernelCallbacks* cb) {
     g_state.aspaces.init(cb, phys_to_virt, 256u);
 }
 
+inline uint32_t next_change() { return __atomic_add_fetch(&g_state.last_change, 1u, __ATOMIC_ACQ_REL); }
+inline uint32_t asid_of(hal::AspaceId id) { return (id - 1u) % kMaxAsid + 1u; }
+
+inline void set_ttbr0(hal::PhysAddr l1_pa) {
+    const uint32_t zero = 0;
+    dsb();
+    asm volatile("mcr p15, 0, %0, c13, c0, 1" : : "r"(zero) : "memory"); // no walk may mix the old ASID and the new table
+    isb();
+    asm volatile("mcr p15, 0, %0, c2, c0, 0" : : "r"(static_cast<uint32_t>(l1_pa)) : "memory");
+    isb();
+}
+
+inline void aspace_unload() {
+    this_cpu().aspace = hal::kInvalidAspace;
+    set_ttbr0(virt_to_phys(reinterpret_cast<uintptr_t>(g_no_l1)));
+}
+
 inline hal::AspaceId aspace_create() {
     if (!g_state.callbacks || !g_state.callbacks->alloc_pt_page) return hal::kInvalidAspace;
     const hal::AspaceId id = g_state.aspaces.alloc();
@@ -186,19 +226,15 @@ inline hal::AspaceId aspace_create() {
     for (size_t off = 0; off < 4096; off += 32) dccmvac(reinterpret_cast<uintptr_t>(l1) + off);
     dsb();
 
-    if (g_state.next_asid == 0) {
-        tlbiall();
-        g_state.next_asid = 1;
-    }
-    State::AspaceRec* r = g_state.aspaces.get(id);
-    r->l1_pa = l1_pa;
-    r->asid = g_state.next_asid++;
+    const uint32_t birth = next_change();
+    *g_state.aspaces.get(id) = AspaceRec{l1_pa, birth, birth};
     return id;
 }
 
 inline void aspace_destroy(hal::AspaceId id) {
-    State::AspaceRec* r = g_state.aspaces.get(id);
+    AspaceRec* r = g_state.aspaces.get(id);
     if (!r || !r->l1_pa) return;
+    if (this_cpu().aspace == id) aspace_unload();
     auto* l1 = reinterpret_cast<uint32_t*>(phys_to_virt(r->l1_pa));
     for (size_t i = 0; i < 1024; ++i) {
         if ((l1[i] & 0x3u) == 0x1u) {
@@ -206,14 +242,13 @@ inline void aspace_destroy(hal::AspaceId id) {
             if (g_state.callbacks && g_state.callbacks->free_pt_page) g_state.callbacks->free_pt_page(l2_pa);
         }
     }
-    tlbiasid(r->asid);
     if (g_state.callbacks && g_state.callbacks->free_pt_page) g_state.callbacks->free_pt_page(r->l1_pa);
     r->l1_pa = 0;
     g_state.aspaces.release(id);
 }
 
 inline bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    State::AspaceRec* r = g_state.aspaces.get(id);
+    AspaceRec* r = g_state.aspaces.get(id);
     if (!r || !r->l1_pa) return false;
     const uint32_t v = static_cast<uint32_t>(va);
     if (v >= 0x40000000u) return false; // Must live in TTBR0 [0, 1 GiB)
@@ -222,42 +257,51 @@ inline bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa
     const uint32_t l1_idx = v >> 20;
     const uint32_t l2_idx = (v >> 12) & 0xFFu;
 
-    uint32_t* l2 = nullptr;
-    if ((l1[l1_idx] & 0x3u) != 0x1u) {
+    uint32_t l1e = __atomic_load_n(&l1[l1_idx], __ATOMIC_ACQUIRE);
+    if ((l1e & 0x3u) != 0x1u) {
         if (flags == 0) return true;
         if (!g_state.callbacks || !g_state.callbacks->alloc_pt_page) return false;
         const hal::PhysAddr l2_pa = g_state.callbacks->alloc_pt_page();
         if (!l2_pa) return false;
-        l2 = reinterpret_cast<uint32_t*>(phys_to_virt(l2_pa));
-        for (size_t i = 0; i < 256; ++i) l2[i] = 0;
-        for (size_t off = 0; off < 1024; off += 32) dccmvac(reinterpret_cast<uintptr_t>(l2) + off);
+        auto* fresh = reinterpret_cast<uint32_t*>(phys_to_virt(l2_pa));
+        for (size_t i = 0; i < 256; ++i) fresh[i] = 0;
+        for (size_t off = 0; off < 1024; off += 32) dccmvac(reinterpret_cast<uintptr_t>(fresh) + off);
         dsb();
-        l1[l1_idx] = (static_cast<uint32_t>(l2_pa) & ~0x3FFu) | 0x1u;
-        dccmvac(reinterpret_cast<uintptr_t>(&l1[l1_idx]));
-        dsb();
-    } else {
-        l2 = reinterpret_cast<uint32_t*>(phys_to_virt(l1[l1_idx] & ~0xFFFu));
+        const uint32_t entry = (static_cast<uint32_t>(l2_pa) & ~0x3FFu) | 0x1u;
+        if (__atomic_compare_exchange_n(&l1[l1_idx], &l1e, entry, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            l1e = entry;
+            dccmvac(reinterpret_cast<uintptr_t>(&l1[l1_idx]));
+            dsb();
+        } else {
+            g_state.callbacks->free_pt_page(l2_pa); // another CPU was first
+        }
     }
+    auto* l2 = reinterpret_cast<uint32_t*>(phys_to_virt(l1e & ~0xFFFu));
 
-    if (flags == 0) {
-        l2[l2_idx] = 0;
-    } else {
+    uint32_t desc = 0;
+    if (flags != 0) {
         // ARMv6/v7 small page with SCTLR.XP=1:
-        // bit 0: XN, bit 1: 1, bits 3:2: C,B, bits 5:4: AP[1:0], bit 11: nG
-        uint32_t desc = (static_cast<uint32_t>(pa) & ~0xFFFu) | 0x2u | (1u << 11);
-        desc |= (flags & hal::kMapDevice) ? 0x4u : 0xCu; // Device (B=1) vs WB (C=1,B=1)
-        desc |= (flags & hal::kMapWrite) ? (3u << 4) : (2u << 4); // AP=011 (URW) vs AP=010 (URO)
-        if (!(flags & hal::kMapExec)) desc |= 1u; // XN=1
-        l2[l2_idx] = desc;
+        // bit 0: XN, bit 1: 1, bits 3:2: C,B, bits 5:4: AP[1:0], bits 8:6: TEX, bit 10: S, bit 11: nG
+        desc = (static_cast<uint32_t>(pa) & ~0xFFFu) | 0x2u | (1u << 11);
+        if (!(flags & hal::kMapDevice)) desc |= 0xCu | g_state.page_share;       // write back
+        else desc |= flags & hal::kMapWriteCombine ? 0x40u : 0x4u;              // Normal uncached or Device
+        desc |= (flags & hal::kMapWrite) ? (3u << 4) : (2u << 4);                // AP=011 (URW) vs AP=010 (URO)
+        if (!(flags & hal::kMapExec)) desc |= 1u;                                // XN=1
     }
+    const uint32_t old = __atomic_exchange_n(&l2[l2_idx], desc, __ATOMIC_ACQ_REL), asid = asid_of(id);
     dccmvac(reinterpret_cast<uintptr_t>(&l2[l2_idx]));
     dsb();
-    tlbimva(v, r->asid);
+    if (!(old & 0x2u)) return true; // the TLB keeps no entries that fault
+    AsidUse& use = this_cpu().asids[asid];
+    const uint32_t gen = next_change(), prev = __atomic_exchange_n(&r->gen, gen, __ATOMIC_ACQ_REL);
+    if (use.birth != r->birth) return true;
+    tlbimva(v, asid);
+    if (use.gen == prev) use.gen = gen;
     return true;
 }
 
 inline bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
-    const State::AspaceRec* r = g_state.aspaces.get(id);
+    const AspaceRec* r = g_state.aspaces.get(id);
     if (!r || !r->l1_pa || va >= 0x40000000u) return false;
     const auto* l1 = reinterpret_cast<const uint32_t*>(phys_to_virt(r->l1_pa));
     const uint32_t l1e = l1[va >> 20];
@@ -270,25 +314,25 @@ inline bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr*
         uint32_t f = hal::kMapRead;
         if (((l2e >> 4) & 3u) == 3u) f |= hal::kMapWrite;
         if ((l2e & 1u) == 0) f |= hal::kMapExec;
-        if ((l2e & 0xCu) == 0x4u) f |= hal::kMapDevice;
+        if ((l2e & 0xCu) != 0xCu) f |= hal::kMapDevice;
         *out_flags = f;
     }
     return true;
 }
 
 inline void aspace_switch(hal::AspaceId id) {
-    const State::AspaceRec* r = g_state.aspaces.get(id);
-    if (!r || !r->l1_pa) return;
-    g_state.current_aspace = id;
-    const uint32_t zero = 0;
-    const uint32_t ttbr0 = static_cast<uint32_t>(r->l1_pa);
-    const uint32_t asid = r->asid;
-    // ARMv6/v7 safe ASID + TTBR0 switch: set ASID=0, switch TTBR0, set new ASID.
-    dsb();
-    asm volatile("mcr p15, 0, %0, c13, c0, 1" : : "r"(zero) : "memory");
-    isb();
-    asm volatile("mcr p15, 0, %0, c2, c0, 0" : : "r"(ttbr0) : "memory");
-    isb();
+    const AspaceRec* r = g_state.aspaces.get(id);
+    if (!r || !r->l1_pa) return aspace_unload();
+    const uint32_t asid = asid_of(id), gen = __atomic_load_n(&r->gen, __ATOMIC_ACQUIRE);
+    Cpu& me = this_cpu();
+    AsidUse& use = me.asids[asid];
+    if (me.aspace == id && use.gen == gen) return;
+    me.aspace = id;
+    set_ttbr0(r->l1_pa);
+    if (use.gen != gen) {
+        tlbiasid(asid);
+        use = AsidUse{r->birth, gen};
+    }
     asm volatile("mcr p15, 0, %0, c13, c0, 1" : : "r"(asid) : "memory");
     isb();
 }
@@ -306,14 +350,22 @@ inline void icache_sync(hal::PhysAddr pa, size_t len) {
     const uintptr_t end = phys_to_virt(pa) + len;
     for (uintptr_t p = start; p < end; p += 32) dccmvac(p);
     dsb();
-    iciallu();
+    if (g_state.page_share) asm volatile("mcr p15, 0, %0, c7, c1, 0" : : "r"(0) : "memory"); // ICIALLUIS
+    else iciallu();
     dsb();
     isb();
 }
 
+// For devices that do not see the caches: the lines go to memory and are dropped.
+inline void cache_clean(hal::PhysAddr pa, size_t len) {
+    const uintptr_t start = phys_to_virt(pa) & ~uintptr_t{31}, end = phys_to_virt(pa) + len;
+    for (uintptr_t p = start; p < end; p += 32) dccimvac(p);
+    dsb();
+}
+
 inline bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     uint32_t flags = 0;
-    return aspace_query_page(g_state.current_aspace, va, out_pa, &flags) && (!write || (flags & hal::kMapWrite));
+    return aspace_query_page(this_cpu().aspace, va, out_pa, &flags) && (!write || (flags & hal::kMapWrite));
 }
 
 inline bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
@@ -344,7 +396,7 @@ inline void ctx_set_retval(hal::TaskContext* ctx, hal::Word val) {
 }
 inline void ctx_set_tls(hal::TaskContext* ctx, hal::Word tp) {
     ctx->tls = tp;
-    if (ctx == g_state.current_ctx) set_tpidruro(static_cast<uint32_t>(tp));
+    if (ctx == this_cpu().current_ctx) set_tpidruro(static_cast<uint32_t>(tp));
 }
 inline hal::Word ctx_get_tls(const hal::TaskContext* ctx) { return ctx->tls; }
 
@@ -378,79 +430,87 @@ inline void ctx_set_step(hal::TaskContext* ctx, bool on) { ctx->step = on; }
 inline void task_grant_io(hal::TaskContext*) {}
 
 inline void ctx_store(hal::TaskContext* ctx) {
-    if (!ctx || g_state.current_ctx != ctx) return;
+    if (!ctx || this_cpu().current_ctx != ctx) return;
     fpu_save(ctx->fpu);
     ctx->fpu_valid = 1;
 }
 
 inline void ctx_load(const hal::TaskContext* ctx) {
-    if (!ctx || g_state.current_ctx != ctx) return;
+    if (!ctx || this_cpu().current_ctx != ctx) return;
     fpu_restore(ctx->fpu_valid ? ctx->fpu : g_state.zero_fpu);
     set_tpidruro(static_cast<uint32_t>(ctx->tls));
 }
 
 inline void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    const bool changed = g_state.current_ctx != ctx;
-    if (changed) ctx_store(g_state.current_ctx);
-    g_state.current_ctx = ctx;
-    if (changed) ctx_load(ctx);
-    g_state.current_task = ctx ? reinterpret_cast<TrapFrame32*>(ctx) : nullptr;
-    g_state.current_aspace = aspace;
+    Cpu& me = this_cpu();
+    if (me.current_ctx != ctx) {
+        ctx_store(me.current_ctx);
+        me.current_ctx = ctx;
+        ctx_load(ctx);
+    }
+    me.current_task = ctx ? reinterpret_cast<TrapFrame32*>(ctx) : nullptr;
     aspace_switch(aspace);
 }
 
 [[noreturn]] inline void task_run_current() {
-    aspace_switch(g_state.current_aspace);
-    hal_enter_user_mode_asm(g_state.current_task->pc, g_state.current_task->sp,
-                            g_state.current_task->r[0], g_state.current_task->cpsr);
+    const TrapFrame32& task = *this_cpu().current_task;
+    hal_enter_user_mode_asm(task.pc, task.sp, task.r[0], task.cpsr);
 }
 
-// ARMv7 defines only the WFI instruction, ARMv6 the CP15 operation
-#if __ARM_ARCH >= 7
-#define KRNL_ARM_WFI "dsb\n wfi\n"
-#else
-#define KRNL_ARM_WFI "mcr p15, 0, %0, c7, c0, 4\n"
+// ARMv7 has only the WFI instruction, ARMv6 the CP15 operation and takes the instruction as a no-op.
+inline void wfi() {
+    dsb();
+#if __ARM_ARCH < 7
+    asm volatile("mcr p15, 0, %0, c7, c0, 4" : : "r"(0) : "memory");
 #endif
+    asm volatile("wfi" ::: "memory");
+}
 
+// A pending interrupt ends the wait also while masked, so none is missed before it.
 inline void wait_for_interrupt() {
-    uint32_t zero = 0;
-    asm volatile("cpsie i\n" KRNL_ARM_WFI "cpsid i\n" : : "r"(zero) : "memory");
+    wfi();
+    asm volatile("cpsie i\n nop" ::: "memory");
+    isb();
+    asm volatile("cpsid i" ::: "memory");
 }
 
 [[noreturn]] inline void halt() {
-    uint32_t zero = 0;
     asm volatile("cpsid if" ::: "memory");
-    for (;;) asm volatile(KRNL_ARM_WFI : : "r"(zero) : "memory");
+    for (;;) wfi();
 }
 
-inline hal::CpuId cpu_id() { return 0; }
+[[noreturn]] inline void cpu_idle() {
+    for (;;) wait_for_interrupt();
+}
+
+// For platforms with one CPU
 inline const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "single CPU platform"; }
 inline void ipi_send(hal::CpuId) {}
-[[noreturn]] inline void cpu_idle() { halt(); }
 inline void shutdown() { halt(); }
 inline uint32_t pci_read32(uint8_t, uint8_t, uint8_t, uint16_t) { return 0xFFFFFFFFu; }
 inline void pci_write32(uint8_t, uint8_t, uint8_t, uint16_t, uint32_t) {}
 
 inline void trap_dispatch(TrapFrame32* frame) {
     const bool from_user = (frame->cpsr & 0x1Fu) == 0x10u;
-    if (from_user && g_state.current_task) *g_state.current_task = *frame;
-    TrapFrame32* caller = from_user ? g_state.current_task : nullptr;
+    Cpu& me = this_cpu();
+    if (from_user && me.current_task) *me.current_task = *frame;
+    TrapFrame32* caller = from_user ? me.current_task : nullptr;
 
     if (frame->vector == 4u) { // IRQ
         if (g_state.hooks.on_irq) g_state.hooks.on_irq();
-        if (from_user && g_state.current_task) *frame = *g_state.current_task;
+        if (from_user && me.current_task) *frame = *me.current_task;
         return;
     }
 
     if (frame->vector == 1u) { // SVC (syscall)
         if (g_state.callbacks && g_state.callbacks->on_syscall) {
             const intptr_t res = g_state.callbacks->on_syscall(frame->r[7], frame->r[0], frame->r[1], frame->r[2]);
-            if (caller && g_state.current_task == caller) caller->r[0] = static_cast<uint32_t>(res);
+            if (caller && me.current_task == caller) caller->r[0] = static_cast<uint32_t>(res);
             else if (!caller) frame->r[0] = static_cast<uint32_t>(res);
-        } else if (caller && g_state.current_task == caller) {
+        } else if (caller && me.current_task == caller) {
             caller->r[0] = static_cast<uint32_t>(-1);
         }
-        if (from_user && g_state.current_task) *frame = *g_state.current_task;
+        if (from_user && me.current_task) *frame = *me.current_task;
         return;
     }
 
@@ -459,15 +519,15 @@ inline void trap_dispatch(TrapFrame32* frame) {
     // Prefetch abort with IFSR status == 0x2 (debug event / bkpt #0)
     if (frame->vector == 2u && (frame->fsr & 0x40Fu) == 2u && caller && g_state.callbacks &&
         g_state.callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
-        *frame = *g_state.current_task;
+        *frame = *me.current_task;
         return;
     }
 
     if (g_state.callbacks && g_state.callbacks->on_user_fault) {
         const hal::VirtAddr fault_addr = (frame->vector == 2u) ? frame->pc : frame->far;
         g_state.callbacks->on_user_fault(frame->vector, frame->pc, fault_addr);
-        if (g_state.current_task) {
-            *frame = *g_state.current_task;
+        if (me.current_task) {
+            *frame = *me.current_task;
             return;
         }
     }

@@ -158,7 +158,7 @@ void reboot() {
 
 extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
     hal::arm::g_state.hooks = {kRamPhysBase, on_irq};
-    hal::arm::enable_vfp();
+    hal::arm::init_cpu(0);
     uart_init();
     bcm_irq_init();
 
@@ -209,6 +209,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .phys_write = hal::arm::phys_write,
         .phys_zero = hal::arm::phys_zero,
         .icache_sync = hal::arm::icache_sync,
+        .cache_clean = hal::arm::cache_clean,
         .copy_from_user = hal::arm::copy_from_user,
         .copy_to_user = hal::arm::copy_to_user,
         .task_init_context = hal::arm::task_init_context,
@@ -226,7 +227,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .task_run_current = hal::arm::task_run_current,
         .pci_read32 = hal::arm::pci_read32,
         .pci_write32 = hal::arm::pci_write32,
-        .cpu_id = hal::arm::cpu_id,
+        .cpu_id = hal::arm::current_cpu_id,
         .cpu_start = hal::arm::cpu_start,
         .ipi_send = hal::arm::ipi_send,
         .cpu_idle = hal::arm::cpu_idle,
