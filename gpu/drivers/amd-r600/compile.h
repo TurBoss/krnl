@@ -58,6 +58,7 @@ struct CompileOptions {
     uint32_t nes_ring = 0;
     uint8_t ring_resource = 0;      // GS: RESOURCE_ID of the ESGS ring
     bool copy_shader = false;       // VS: R0.x is a GSVS ring dword offset with the stream in bits 31:30
+    bool prim_id = false;           // VS of GS_SCENARIO_A: R0.z, the primitive id, as parameter 0x63
 };
 
 // SPI_PS_INPUT_CNTL_n and the GPR n of a fragment shader input slot

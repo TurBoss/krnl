@@ -298,9 +298,9 @@ struct Prog {
     }
 };
 
-bool program(Prog& pr, const char* vs, const char* fs, const char* gs = nullptr) {
+bool program(Prog& pr, const char* vs, const char* fs, const char* gs = nullptr, uint32_t version = 0) {
     G::Options opt;
-    opt.max_version = gs ? 150 : 140, opt.instancing = true, opt.texture_array = true, opt.uniform_blocks = true;
+    opt.max_version = version ? version : gs ? 150 : 140, opt.instancing = true, opt.texture_array = true, opt.uniform_blocks = true;
     opt.texture_lod = true, opt.texture_ms = true, opt.max_uniform_vec4s = 247;
     opt.max_geometry_vertices = 1024, opt.max_geometry_components = 4096, opt.gpu_shader5 = gs != nullptr;
     G::Shader v, f, g;
@@ -2274,6 +2274,58 @@ void case_layers() {
     g_where = base;
 }
 
+// gl_PrimitiveID of the fragment shader: without a geometry shader the VGT's count (lists, strips and fans with
+// restarts, instances), with one the value it writes
+void case_prim_id() {
+    const std::string base = g_where;
+    const char* fs = "#version 150\nin vec4 v; out vec4 c;\n"
+                     "void main() { c = vec4(float(gl_PrimitiveID & 7) / 7.0, float(gl_PrimitiveID >> 3 & 7) / 7.0, v.b, 1.0); }\n";
+    Prog pv, pg;
+    if (!program(pv, "#version 150\nin vec4 pos; in vec4 col; out vec4 v;\nvoid main() { v = col; gl_Position = pos; }\n", fs, nullptr, 150))
+        return;
+    if (!program(pg, kVsGs, fs,
+                 "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out;\n"
+                 "in vec4 vc[]; out vec4 v;\n"
+                 "void main() { for (int i = 0; i < 3; ++i) {\n"
+                 "  v = vc[i]; gl_PrimitiveID = gl_PrimitiveIDIn * 3 + 5; gl_Position = gl_in[i].gl_Position; EmitVertex(); } }\n"))
+        return;
+    std::vector<float> pos;
+    std::vector<uint32_t> cl;
+    for (uint32_t k = 0; k < 40; ++k) {
+        pos.insert(pos.end(), {frand(-1.1f, 1.1f), frand(-1.1f, 1.1f), 0, 1});
+        cl.push_back(rnd());
+    }
+    std::vector<uint16_t> idx;
+    for (uint32_t k = 0; k < 30; ++k) idx.push_back(k % 9 == 8 ? 0xffff : static_cast<uint16_t>(rnd() % 40));
+    struct Var {
+        const char* what;
+        PipePrim prim;
+        uint32_t count, instances, allowed; // lines: the PA's and the software's diamond exits differ at ties
+        bool indexed, gs;
+    };
+    static const Var kVars[] = {
+        {"primitive id, triangles", PipePrim::kTriangles, 36, 1, 0, false, false},
+        {"primitive id, strip", PipePrim::kTriangleStrip, 20, 2, 0, false, false},
+        {"primitive id, fan", PipePrim::kTriangleFan, 14, 1, 0, false, false},
+        {"primitive id, indexed strip with restarts", PipePrim::kTriangleStrip, 30, 1, 0, true, false},
+        {"primitive id, lines", PipePrim::kLineStrip, 24, 1, 10, false, false},
+        {"primitive id of a geometry shader", PipePrim::kTriangleStrip, 20, 2, 0, false, true},
+    };
+    for (const Var& va : kVars) {
+        g_where = base + ", " + va.what;
+        Scene sc;
+        sc.prog = va.gs ? &pg : &pv;
+        sc.color(0, PipeFmt::kR8G8B8A8Unorm);
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(cl), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        if (va.indexed) sc.st.ib.mem = buf(idx), sc.st.ib.index_bytes = 2, sc.st.ib.restart = true, sc.st.ib.restart_index = 0xffff;
+        sc.clear(abi::kPipeClearColor, {0.2f, 0.2f, 0.2f, 1});
+        sc.draw(va.prim, va.count, 0, va.instances, va.indexed);
+        compare(sc, va.what, va.allowed);
+    }
+    g_where = base;
+}
+
 // GL_ARB_copy_image and GL_ARB_clear_texture as libGL does them: raw view formats of the texel size, levels and layers of
 // tiled array textures (gl_image.cc copy_texels, glsl_clear_rect)
 void case_images() {
@@ -2765,6 +2817,7 @@ int main(int argc, char** argv) {
             run(case_tex_ms);
             run(case_geometry);
             run(case_layers);
+            run(case_prim_id);
 #undef run
             // Scenes of the old single stream kept as cases of their own: the old stream's state at the case. xfail:
             // an expected failure, reported and not counted; passing fails (XPASS), the fix removes the mark

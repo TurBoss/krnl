@@ -94,6 +94,7 @@ constexpr uint32_t kSqPgmStartGs = 0x2886c, kSqPgmResourcesGs = 0x2887c, kSqPgmS
                    kSqPgmResourcesEs = 0x28890, kSqPgmCfOffsetGs = 0x288d4, kSqPgmCfOffsetEs = 0x288d8;
 constexpr uint32_t kSqEsgsRingItemsize = 0x288a8, kSqGsvsRingItemsize = 0x288ac, kSqGsVertItemsize = 0x288c8;
 constexpr uint32_t kVgtGsOutPrimType = 0x28a6c, kVgtPrimitiveIdEn = 0x28a84, kVgtGsMaxVertOut = 0x28b38;
+constexpr uint32_t kVgtReuseOff = 0x28ab4;
 constexpr uint32_t kVgtGsMode = 0x28a40, kPaScModeCntl = 0x28a4c;
 constexpr uint32_t kDbRenderControl = 0x28d0c, kDbRenderOverride = 0x28d10;
 constexpr uint32_t kPaScAaConfig = 0x28c04, kPaSuVtxCntl = 0x28c08, kCbClrcmpControl = 0x28c30,
@@ -820,7 +821,7 @@ private:
     }
 
     // ids: vertex indices after VGT_INDX_OFFSET and the VGT_MIN/MAX_VTX_INDX clamp
-    void run_vs(std::vector<Vtx>& v, uint32_t inst, const std::vector<uint32_t>& ids) {
+    void run_vs(std::vector<Vtx>& v, uint32_t inst, const std::vector<uint32_t>& ids, const uint32_t* pid = nullptr) {
         using namespace mm;
         Stage s = stage(false);
         const uint32_t exports = (R(kSpiVsOutConfig) >> 1 & 31) + 1;
@@ -833,6 +834,7 @@ private:
             for (uint32_t i = 0; i < n; ++i) {
                 l.reg(i, 0)[0] = ids[first + i]; // 3D guide 2.5.3: R0 holds the vertex ID
                 l.reg(i, 0)[3] = inst; // UNVERIFIED: mesa sfn_shader_vs.cpp:520 instance ID in R0.w
+                if (pid) l.reg(i, 0)[2] = pid[first + i];
             }
             s.exp = [&](uint32_t type, uint32_t base, uint32_t lane, const uint32_t c[4], uint32_t mask) {
                 Vtx& x = v[first + lane];
@@ -1925,8 +1927,9 @@ private:
         if (!index_type_ || !instances_)
             fail("draw before INDEX_TYPE and NUM_INSTANCES (3D guide 5.3.2.2, 5.3.2.6)");
         const uint32_t gs = R(kVgtGsMode);
-        if ((gs & 3) == 1 || (gs & 3) == 2) return fail("VGT_GS_MODE scenarios A and B are not modelled"), false;
-        if ((gs & 3) && gs >> 2 & 1) return fail("VGT_GS_MODE ES_PASSTHRU is not modelled"), false;
+        if ((gs & 3) == 2) return fail("VGT_GS_MODE scenario B is not modelled"), false;
+        if ((gs & 3) == 1 && gs >> 2) return fail("VGT_GS_MODE scenario A with more than the primitive id is not modelled"), false;
+        if ((gs & 3) == 3 && gs >> 2 & 1) return fail("VGT_GS_MODE ES_PASSTHRU is not modelled"), false;
         if ((gs & 3) && rings_changed_)
             return fail("GS ring registers changed without a VGT_FLUSH event before the draw (R6xx registers "
                         "VGT_EVENT_INITIATOR 36: \"used when GS ring buffer sizes are changed\")"), false;
@@ -2043,15 +2046,29 @@ private:
             ids.push_back(std::min(std::max(r + offset, lo), hi));
         }
         ends.push_back(ids.size());
-        const bool gs = (R(kVgtGsMode) & 3) == 3;
+        const uint32_t scenario = R(kVgtGsMode) & 3;
+        const bool gs = scenario == 3, vs_pid = scenario == 1;
         if (gs && so) return fail("stream out with a geometry shader is not modelled");
+        if (vs_pid && (!(R(kVgtPrimitiveIdEn) & 1) || !(R(kVgtReuseOff) & 1)))
+            return fail("GS_SCENARIO_A is modelled only for the primitive id, with VGT_PRIMITIVEID_EN and VGT_REUSE_OFF");
+        // Scenario A: R0.z of a vertex is the id of the primitive it provokes, counted per instance across
+        // restarts as the software does (UNVERIFIED: Mesa sfn_shader_vs.cpp:524; other vertices hold a marker)
+        std::vector<uint32_t> pid;
+        if (vs_pid) {
+            pid.assign(ids.size(), 0xdead0000u);
+            std::vector<Vtx> none(ids.size());
+            pid_out_ = &pid, pid_next_ = 0;
+            size_t first = 0;
+            for (size_t e : ends) assemble(prim, none, first, e), first = e;
+            pid_out_ = nullptr;
+        }
         for (uint32_t inst = 0; inst < num_instances_; ++inst) {
             if (gs) {
                 if (!kill) geometry(prim, ids, ends, inst);
                 continue;
             }
             std::vector<Vtx> v(ids.size());
-            run_vs(v, inst, ids);
+            run_vs(v, inst, ids, vs_pid ? pid.data() : nullptr);
             if (so) {
                 size_t first = 0;
                 for (size_t e : ends) stream_out(prim, v, first, e), first = e;
@@ -2348,27 +2365,35 @@ private:
     // Primitives of the vertices [first, end) as GL assembles them. Provoking vertices (PROVOKING_VTX_LAST)
     // UNVERIFIED: GL 4.6 compatibility table 13.2; the R6xx registers (VGT_GROUP_PRIM_TYPE PRIM_ORDER) only say
     // that the VGT reorders strips, fans, loops and polygons for the correct provoking vertex
+    // With pid_out_ set the primitives only number their provoking vertices
+    std::vector<uint32_t>* pid_out_ = nullptr;
+    uint32_t pid_next_ = 0;
     void assemble(uint32_t prim, const std::vector<Vtx>& v, size_t first, size_t end) {
         const size_t n = end - first;
         const bool last = R(mm::kPaSuScModeCntl) >> 19 & 1;
         auto V = [&](size_t i) { return &v[first + i]; };
+        auto numbered = [&](size_t pv) { return pid_out_ && ((*pid_out_)[first + pv] = pid_next_++, true); };
         auto tri = [&](size_t a, size_t b, size_t c, size_t pv, uint8_t edges) {
+            if (numbered(pv)) return;
             const Vtx* t[3] = {V(a), V(b), V(c)};
             triangle(t, V(pv), edges);
         };
+        auto ln = [&](size_t a, size_t b, size_t pv) { numbered(pv) || (line(V(a), V(b), V(pv)), true); };
         // RETAIN_QUADS 0 "Decompose quads into triangles"; UNVERIFIED which diagonal
-        auto quad = [&](size_t a, size_t b, size_t c, size_t d, size_t pv) { tri(a, b, c, pv, 3), tri(a, c, d, pv, 6); };
+        auto quad = [&](size_t a, size_t b, size_t c, size_t d, size_t pv) {
+            numbered(pv) || (tri(a, b, c, pv, 3), tri(a, c, d, pv, 6), true);
+        };
         switch (prim) {
         case 1:
-            for (size_t i = 0; i < n; ++i) point(V(i), V(i));
+            for (size_t i = 0; i < n; ++i) numbered(i) || (point(V(i), V(i)), true);
             break;
         case 2:
-            for (size_t i = 0; i + 2 <= n; i += 2) line(V(i), V(i + 1), V(last ? i + 1 : i));
+            for (size_t i = 0; i + 2 <= n; i += 2) ln(i, i + 1, last ? i + 1 : i);
             break;
         case 3:
         case 18:
-            for (size_t i = 0; i + 1 < n; ++i) line(V(i), V(i + 1), V(last ? i + 1 : i));
-            if (prim == 18 && n >= 2) line(V(n - 1), V(0), V(last ? 0 : n - 1));
+            for (size_t i = 0; i + 1 < n; ++i) ln(i, i + 1, last ? i + 1 : i);
+            if (prim == 18 && n >= 2) ln(n - 1, 0, last ? 0 : n - 1);
             break;
         case 4:
             for (size_t i = 0; i + 3 <= n; i += 3) tri(i, i + 1, i + 2, last ? i + 2 : i, 7);
@@ -2386,6 +2411,10 @@ private:
             for (size_t i = 0; i + 4 <= n; i += 2) quad(i, i + 1, i + 3, i + 2, last ? i + 3 : i);
             break;
         case 21: // a fan around vertex 0, which is the provoking vertex in both conventions
+            if (pid_out_) { // one primitive (UNVERIFIED whether the VGT counts its triangles)
+                if (n >= 3) numbered(0);
+                break;
+            }
             for (size_t i = 1; i + 2 <= n; ++i) tri(0, i, i + 1, 0, (i == 1 ? 1 : 0) | 2 | (i + 2 == n ? 4 : 0));
             break;
         }

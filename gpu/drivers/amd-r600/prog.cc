@@ -39,6 +39,7 @@ struct Program {
     gpu::Vec<StreamOut> so;
     gpu::Vec<RingSlot> ring;
     bool es = false;
+    bool prim_id = false;         // VS key: the primitive id for the fragment shader (scenario A)
     uint32_t key = 0;             // FS key
 };
 
@@ -363,18 +364,26 @@ Program* es_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* la
 }
 
 Program* vs_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* layout, const gpu::Vec<StreamOut>& so,
-                    const char*& why) {
+                    bool prim_id, const char*& why) {
     for (Program* p : sh->variants)
-        if (!p->es && same_layout(p->attrs, layout) && same_so(p->so, so)) return p;
+        if (!p->es && p->prim_id == prim_id && same_layout(p->attrs, layout) && same_so(p->so, so)) return p;
     CompileOptions o;
+    o.prim_id = prim_id;
     o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
     o.cbuf_resource_base = kVsCbufBase, o.so = so.data(), o.nso = static_cast<uint32_t>(so.size());
     Program* p = build(d, m, o, why);
     if (!p) return nullptr;
     __builtin_memcpy(p->attrs, layout, sizeof(p->attrs));
     if (!p->so.copy_from(so)) return why = "out of memory", free_program(d, p), nullptr;
+    p->prim_id = prim_id;
     if (!sh->variants.push(p)) return why = "out of memory", free_program(d, p), nullptr;
     return p;
+}
+
+bool reads_prim_id(const S::Module& fs) {
+    for (const S::Io& io : fs.inputs)
+        if (io.sem == S::Sem::kPrimitiveId) return true;
+    return false;
 }
 
 Program* fs_program(R600Dev* d, Shader* sh, const S::Module& m, uint32_t key, const char*& why) {
@@ -867,6 +876,7 @@ void emit_viewport(Commands& c, const P::State& st) {
 void restore_engine(Commands& c) {
     c.set(kVgtGsMode, 0u);
     c.set(kVgtPrimitiveIdEn, 0u);
+    c.set(kVgtReuseOff, 0u);
     c.set(kVgtVtxCntEn, 0u);
     c.set(kPaClVteCntl, 1u << 8 | 1u << 9);
     c.set(kPaClClipCntl, 1u << 16);
@@ -1315,7 +1325,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         gp = gsh->variants[0];
         out = vs ? copy_program(d, gsh, decls, why) : nullptr;
     } else {
-        vs = out = vs_program(d, vsh, *st.vs_ir, layout, decls, why);
+        vs = out = vs_program(d, vsh, *st.vs_ir, layout, decls, reads_prim_id(*st.fs_ir), why);
     }
     Program* fs = out ? fs_program(d, fsh, *st.fs_ir, key, why) : nullptr;
     if (!out || !fs) return pipe_decline(*self, why ? why : "draw: shader");
@@ -1464,6 +1474,11 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     emit_msaa(c, f.samples, st.rs.flags & abi::kPipeRsMultisample, st.ms.mask, st.ms.alpha_to_coverage);
     emit_programs(c, d, *out, *fs, written);
     if (gp) emit_geometry(c, d, *vs, *gp, st.gs_ir->gs_out, es_dwords, gs_dwords);
+    if (vs->prim_id) { // GS_SCENARIO_A, VS invocations of one primitive each (UNVERIFIED: Mesa r600_state.c:1944, 2376)
+        c.set(kVgtGsMode, 1u);
+        c.set(kVgtPrimitiveIdEn, 1u);
+        c.set(kVgtReuseOff, 1u);
+    }
     emit_link(c, st, *out, *fs);
     c.set(kSxAlphaTestControl, 0u);
     emit_consts(c, 0, fs->info, fcb);

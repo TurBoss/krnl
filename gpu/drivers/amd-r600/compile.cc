@@ -143,7 +143,7 @@ private:
     gpu::Vec<uint8_t> gs_pv_;     // GS: input i holds nv_ GPRs, one per vertex
     const S::Inst* in_ = nullptr;
     gpu::Vec<uint8_t> in_gpr_;
-    uint32_t temp_base_ = 0, out_base_ = 0, flag_ = 0, scratch_base_ = 0, scratch_top_ = 0;
+    uint32_t temp_base_ = 0, out_base_ = 0, flag_ = 0, pid_ = 0, scratch_base_ = 0, scratch_top_ = 0;
     int32_t pre_[3] = {-1, -1, -1};
     bool wrap_ = false, flag_used_ = false;
     gpu::Vec<Flow> flow_;
@@ -240,6 +240,7 @@ private:
                     face_slot_ = info_.face_gpr = static_cast<int32_t>(info_.inputs.size());
                     break;
                 case Sem::kPointCoord: pi.sprite = true; break;
+                case Sem::kPrimitiveId: pi.semantic = spi_semantic(io.sem, 0), pi.flat = true; break;
                 case Sem::kGeneric: case Sem::kColor: case Sem::kBackColor: case Sem::kTexCoord: case Sem::kFog:
                 case Sem::kClipDist:
                     pi.semantic = spi_semantic(io.sem, io.index);
@@ -271,7 +272,8 @@ private:
         out_base_ = temp_base_ + m_.temps;
         flag_ = out_base_ + static_cast<uint32_t>(m_.outputs.size());
         ebase_ = flag_ + (flag_used_ ? 1u : 0u);
-        scratch_base_ = scratch_top_ = ebase_ + (gs_ ? 1u : 0u);
+        pid_ = ebase_ + (gs_ ? 1u : 0u);
+        scratch_base_ = scratch_top_ = pid_ + (vs_ && o_.prim_id ? 1u : 0u);
         if (scratch_base_ > o_.max_gprs) return "too many registers";
         for (const S::ConstBuf& c : m_.cbufs) {
             ConstPlace cp;
@@ -571,6 +573,8 @@ private:
             if (o_.chip == isa::Chip::kR600) p_.cf(isa::kCfCutVertex);
         } else if (vs_) {
             if (o_.copy_shader) o2(isa::kAndInt, R{0, 0}, isa::gpr(0, 0), imm(0x3fffffff));
+            // UNVERIFIED: the VS of scenario A finds the primitive id in R0.z (Mesa sfn_shader_vs.cpp:524)
+            if (o_.prim_id) o1(isa::kMov, R{pid_, 0}, isa::gpr(0, 2));
             for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
                 const S::Io& io = m_.inputs[i];
                 const uint32_t g = in_gpr_[i];
@@ -1323,6 +1327,11 @@ private:
                 if (!sem) continue;
                 add_export(isa::Export::kParam, static_cast<uint32_t>(info_.params.size()), out_base_ + o);
                 info_.params.push(sem);
+            }
+            if (o_.prim_id) {
+                static constexpr uint8_t kId[4] = {0, 4, 4, 4};
+                add_export(isa::Export::kParam, static_cast<uint32_t>(info_.params.size()), pid_, kId);
+                info_.params.push(spi_semantic(Sem::kPrimitiveId, 0));
             }
             if (info_.params.empty()) { // the SPI takes at least one parameter
                 add_export(isa::Export::kParam, 0, 0, kZero1);
