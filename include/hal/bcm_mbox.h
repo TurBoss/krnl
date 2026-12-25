@@ -36,6 +36,7 @@ inline constexpr uint32_t kTagGetEdidBlock    = 0x00030020u;
 inline constexpr uint32_t kTagNotifyXhciReset = 0x00030058u;
 inline constexpr uint32_t kTagSetClockState   = 0x00038001u;
 inline constexpr uint32_t kTagSetClockRate    = 0x00038002u;
+inline constexpr uint32_t kTagSetGpioState    = 0x00038041u;
 inline constexpr uint32_t kTagAllocFb         = 0x00040001u;
 inline constexpr uint32_t kTagGetPitch        = 0x00040008u;
 inline constexpr uint32_t kTagGetPhysWh       = 0x00040003u;
@@ -47,8 +48,11 @@ inline constexpr uint32_t kTagSetVirtOffset   = 0x00048009u;
 inline constexpr uint32_t kTagSetCursorInfo   = 0x00008010u;
 inline constexpr uint32_t kTagSetCursorState  = 0x00008011u;
 
+inline constexpr uint32_t kClockEmmc          = 1u;
 inline constexpr uint32_t kClockUart          = 2u;
 inline constexpr uint32_t kClockArm           = 3u;
+inline constexpr uint32_t kClockCore          = 4u;
+inline constexpr uint32_t kClockEmmc2         = 12u;
 inline constexpr uint32_t kPowerUsb           = 3u;
 
 struct MboxFb {

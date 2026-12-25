@@ -158,7 +158,7 @@ struct PlatformDevice {
     IrqId irq;
     uint32_t kind;
     uint8_t mac[6] = {};
-    uint16_t clock_khz = 0;
+    uint32_t clock_khz = 0;
     bool (*media_present)() = nullptr;
     char compat[32] = {};
     uint32_t fdt_node = 0; // Devicetree node: structure block offset + 1, 0 without one

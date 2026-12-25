@@ -303,6 +303,7 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"rockchip,rk3326-usb",           abi::kPlatformDwc2},
     {"rockchip,rk3066-usb",           abi::kPlatformDwc2},
     {"brcm,bcm2835-usb",              abi::kPlatformDwc2},
+    {"brcm,bcm2708-usb",              abi::kPlatformDwc2}, // in the trees of the firmware
     {"snps,dwc2",                     abi::kPlatformDwc2},
 
     // MMC / SDHCI / DW-MMC
@@ -522,7 +523,7 @@ inline size_t discover_platform_devices(const FdtView& fdt, hal::PlatformDevice*
         dev.kind = kind;
         (void)n.copy_mac_address(dev.mac);
         const uint32_t hz = n.prop_u32("clock-frequency", 0u);
-        dev.clock_khz = static_cast<uint16_t>((hz / 1000u) > 0xFFFFu ? 0xFFFFu : (hz / 1000u));
+        dev.clock_khz = hz / 1000u;
         copy_compat_str(dev.compat, matched);
         dev.fdt_node = n.offset + 1u;
 
