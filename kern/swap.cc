@@ -205,11 +205,14 @@ bool task_is_swappable(const Task& p) {
 
 bool page_is_ring_pinned(const Task& p, hal::VirtAddr page_va, uint32_t page_sz) {
     const hal::VirtAddr mask = ~static_cast<hal::VirtAddr>(page_sz - 1u);
-    if (p.pinned_ring_va != 0 && (p.pinned_ring_va & mask) == page_va) return true;
+    const auto entered = [&](const Task& th) {
+        return th.entered_ring_va != 0 && th.entered_ring_va < page_va + page_sz && page_va < th.entered_ring_va + sizeof(abi::IoRing);
+    };
+    if ((p.pinned_ring_va != 0 && (p.pinned_ring_va & mask) == page_va) || entered(p)) return true;
     for (uint32_t at = p.thread_first; at != 0;) {
         const Task& th = g_tasks[at - 1u];
         at = th.thread_next;
-        if (th.pinned_ring_va != 0 && (th.pinned_ring_va & mask) == page_va) return true;
+        if ((th.pinned_ring_va != 0 && (th.pinned_ring_va & mask) == page_va) || entered(th)) return true;
     }
     return false;
 }

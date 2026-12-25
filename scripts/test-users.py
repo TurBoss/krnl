@@ -261,6 +261,8 @@ def test_files(g):
     g.user("ann", "cat /proc/0/status", False)
     no_wait("usertest status 0 1000")
     g.user("ann", "usertest family", True, "family: parent=OK sibling=OK")
+    # completions that cannot be written: the calls of the ring do not run, not twice
+    g.check("usertest ringro /tmp/ringro", True, "the write ran 0 times")
     g.user("ann", "dbg -c c /bin/env", True, "ended, code 0")
     g.user("ann", "cat /dev/drivers > /dev/null", True)
     g.user("ann", "echo stop ext2-srv > /proc/svc", False)

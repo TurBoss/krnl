@@ -100,6 +100,35 @@ extern "C" int main(int argc, char** argv) {
         const int32_t r = fd < 0 ? fd : usr::ring_call(ring, wr);
         return printf("write: %d\n", r), r < 0;
     }
+    if (argc == 3 && !strcmp(argv[1], "ringro")) { // <file>: a ring whose completions fall on a read-only page
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        const uint32_t page = static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
+        uint64_t va = 0;
+        abi::Sqe map = usr::make_sqe(abi::OpCode::kMap, 0, 0, 2u * page, abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 1);
+        map.aux[0] = reinterpret_cast<uintptr_t>(&va);
+        if (usr::ring_call(ring, map) != 0 || !va) return printf("ringro: no map\n"), 1;
+        abi::Sqe unmap = usr::make_sqe(abi::OpCode::kUnmap, 0, va + page, page, 0, 2);
+        abi::Sqe ro = usr::make_sqe(abi::OpCode::kMap, 0, va + page, page, abi::kProtRead | abi::kMapLazy, 3);
+        uint64_t ro_va = 0;
+        ro.aux[0] = reinterpret_cast<uintptr_t>(&ro_va);
+        if (usr::ring_call(ring, unmap) != 0 || usr::ring_call(ring, ro) != 0 || ro_va != va + page) return printf("ringro: no read-only page\n"), 1;
+        auto* odd = reinterpret_cast<abi::IoRing*>(va + page - offsetof(abi::IoRing, cq));
+        usr::ring_init(*odd);
+        const int fd = ::open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) return printf("ringro: no file\n"), 1;
+        abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>("x"), 1, 0, 4);
+        wr.flags = abi::kSqeFlagWaitReply;
+        usr::ring_push(*odd, wr);
+        intptr_t res[3]{};
+        for (intptr_t& r : res) r = abi::sys_ring_enter(odd, 0); // a call that blocks for the server is entered twice
+        ::close(fd);
+        struct stat st {};
+        const bool there = ::stat(argv[2], &st) == 0;
+        printf("ringro: enter %d %d %d, the write ran %lld times\n", static_cast<int>(res[0]), static_cast<int>(res[1]), static_cast<int>(res[2]),
+               there ? static_cast<long long>(st.st_size) : -1ll);
+        return !there || st.st_size != 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "caps")) { // its own caps, as /proc shows them
         char path[32], text[512];
         snprintf(path, sizeof(path), "/proc/%d/status", static_cast<int>(getpid()));

@@ -891,28 +891,47 @@ int32_t read_ring_batch(hal::VirtAddr addr, abi::IoRing& ring, uint32_t& pending
 }
 
 bool write_ring_batch(hal::VirtAddr addr, const abi::IoRing& ring, uint32_t processed) {
+    bool cq_ok = true;
     if (processed > 0) {
         const hal::VirtAddr base = addr + offsetof(abi::IoRing, cq);
         const uint32_t start = ring.cq_tail & ring.mask;
         const uint32_t first = processed <= abi::kRingCapacity - start ? processed : abi::kRingCapacity - start;
-        if (!copy_to_user(base + start * sizeof(abi::Cqe), ring.cq, first * sizeof(abi::Cqe))) {
-            return false;
-        }
-        if (processed > first && !copy_to_user(base, &ring.cq[first], (processed - first) * sizeof(abi::Cqe))) {
-            return false;
-        }
+        cq_ok = copy_to_user(base + start * sizeof(abi::Cqe), ring.cq, first * sizeof(abi::Cqe)) &&
+                (processed <= first || copy_to_user(base, &ring.cq[first], (processed - first) * sizeof(abi::Cqe)));
     }
-    // Publish only kernel-owned indices, after the completions are visible.
+    // Publish only kernel-owned indices, after the completions are visible. The calls ran: sq_head passes them also
+    // when their completions are lost, as a call made again could write, rename or unlink twice.
     const uint32_t sq_head = ring.sq_head + processed, cq_tail = ring.cq_tail + processed;
-    return copy_to_user(addr + offsetof(abi::IoRing, sq_head), &sq_head, sizeof(sq_head)) &&
-           copy_to_user(addr + offsetof(abi::IoRing, cq_tail), &cq_tail, sizeof(cq_tail));
+    const bool head_ok = copy_to_user(addr + offsetof(abi::IoRing, sq_head), &sq_head, sizeof(sq_head));
+    if (!cq_ok) {
+        const Task* t = current_task();
+        klog_fmt_unlocked_kern("[kern] ring of task #%u: completions of %u calls lost, they are not made again\n",
+                               t ? static_cast<unsigned>(t->id) : 0u, static_cast<unsigned>(processed));
+        return false;
+    }
+    return head_ok && copy_to_user(addr + offsetof(abi::IoRing, cq_tail), &cq_tail, sizeof(cq_tail));
 }
 
 intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     Task* t = current_task();
 
+    // The completions are written after the calls ran: a ring that cannot take them would have its calls made again.
+    // So it is made present and writable first (a page swapped out, copy-on-write or read-only), nothing run before.
+    abi::IoRing* k_ring = resolve_pinned_ring(t, ring_user_addr);
+    if (!k_ring) {
+        t->copy_miss = CopyMiss::kNone;
+        if (!fault_user_range(t, ring_user_addr, sizeof(abi::IoRing), true)) {
+            int32_t res = abi::kErrPerm;
+            if (!swap_repeat_call(t, res)) return res;
+            if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(&t->ctx, 0);
+            schedule_next(); // enters again once the page is there
+            return 0;
+        }
+        k_ring = resolve_pinned_ring(t, ring_user_addr);
+    }
+
     // Zero-copy kernel-pinned IoRing fast path: read/write SQEs & CQEs directly in kernel RAM.
-    if (abi::IoRing* k_ring = resolve_pinned_ring(t, ring_user_addr)) {
+    if (k_ring) {
         if (k_ring->capacity != abi::kRingCapacity || k_ring->mask != abi::kRingMask) {
             return abi::kErrInval;
         }
@@ -1084,6 +1103,12 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         return static_cast<intptr_t>(processed);
     }
 
+    // A ring across two pages: not swapped out until its completions are written
+    struct Entered {
+        Task* t;
+        ~Entered() { t->entered_ring_va = 0; }
+    } entered{t};
+    t->entered_ring_va = ring_user_addr;
     abi::IoRing ring;
     uint32_t pending = 0;
     const int32_t err = read_ring_batch(ring_user_addr, ring, pending);

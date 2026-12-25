@@ -593,6 +593,7 @@ struct Task {
     uint32_t ns; // entry of g_namespaces, 0 = only the global binds
     kern::PageArray owned;
     hal::VirtAddr pinned_ring_va;
+    hal::VirtAddr entered_ring_va; // of an unpinned ring while its calls run: not swapped out
     abi::IoRing* pinned_ring_ptr;
     char name[16];
     // Runtime-sized per-task strings (released by release_task_strings()):
