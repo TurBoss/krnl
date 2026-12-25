@@ -487,6 +487,19 @@ hal::PhysAddr Pmm::alloc_page_below(hal::PhysAddr max_pa, size_t& from, PageUse 
     return 0;
 }
 
+bool Pmm::claim(hal::PhysAddr pa, size_t num_pages) {
+    if (!bitmap_ || num_pages == 0) return false;
+    lock();
+    bool all = true;
+    for (size_t i = 0; i < num_pages && all; ++i) {
+        const size_t idx = index_of(pa + static_cast<hal::PhysAddr>(i) * kPageSize);
+        all = idx != kNone && is_free(idx) && (i == 0 || idx == index_of(pa) + i);
+    }
+    if (all) take_run(index_of(pa), num_pages, PageUse::kKernel);
+    unlock();
+    return all;
+}
+
 void Pmm::free_contiguous(hal::PhysAddr pa, size_t num_pages) {
     for (size_t i = 0; i < num_pages; ++i) {
         free_page(pa + static_cast<hal::PhysAddr>(i) * kPageSize);

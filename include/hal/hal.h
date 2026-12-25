@@ -22,7 +22,7 @@ using CpuId = uint32_t;
 using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 15;
+inline constexpr uint32_t kAbiVersion = 16;
 inline constexpr size_t kMaxBootModules = 128;
 inline constexpr AspaceId kInvalidAspace = 0;
 
@@ -167,7 +167,8 @@ struct PlatformDevice {
     uint32_t region_count = 0;
 };
 
-// Platform-normalized boot information passed from the pre-loaded HAL to the microkernel.
+// Platform-normalized boot information passed from the pre-loaded HAL to the microkernel. HAL and kernel are linked
+// into one image (kexec loads a new image with its own HAL); new fields go at the end and bump kAbiVersion.
 struct BootInfo {
     uint32_t abi_version;
     uint32_t word_bits;
@@ -239,6 +240,8 @@ struct BootInfo {
     PhysAddr isa_dma_end = 0; // Usable pages below this address are kept for requests that name an address limit.
     PhysAddr uncached_ram_base = 0; // Base of optional uncached DRAM alias window
     uint64_t uncached_ram_size = 0; // Size of optional uncached DRAM alias window
+    const MemRegion* held_ram = nullptr; // part of mem_regions that starting the other CPUs needs: free after that
+    uint32_t held_ram_count = 0;
 };
 
 // Topology of one CPU as decoded by the arch HAL (x86: CPUID/APIC ID, Linux-compatible ids).

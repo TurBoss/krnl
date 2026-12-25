@@ -1451,6 +1451,22 @@ void link_smt_siblings() {
 }
 
 // Starts the CPUs one after another; each must answer an IPI before the scheduler may use it.
+// A CPU that did not come up may still run the start code: then its memory stays taken.
+void release_held_ram(const hal::BootInfo& boot, const kern::Vec<uint8_t>& held) {
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < held.size(); ++i) if (held[i]) bytes += boot.held_ram[i].size;
+    if (bytes == 0) return;
+    if (g_online_cpu_count != g_cpu_limit) {
+        kwrite("[kern] memory: %llu KiB of the CPU start code stay taken, %u of %u CPUs run\n",
+               static_cast<unsigned long long>(bytes >> 10), g_online_cpu_count, g_cpu_limit);
+        return;
+    }
+    for (size_t i = 0; i < held.size(); ++i)
+        if (held[i]) g_pmm.free_contiguous(boot.held_ram[i].base, boot.held_ram[i].size / kern::Pmm::kPageSize);
+    kwrite("[kern] memory: +%llu KiB after the CPUs started, %zu pages free\n", static_cast<unsigned long long>(bytes >> 10),
+           g_pmm.free_pages());
+}
+
 void start_secondary_cpus(const hal::HalOps& ops, const hal::BootInfo& boot) {
     bool ipi_all_ok = true;
     uint32_t failed = 0;
@@ -1771,6 +1787,9 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     kern::PageHeap::high_mem = boot.high_mem;
     g_pmm.set_cpu_id_fn(ops.cpu_id);
     kern::PageHeap::pmm = &g_pmm;
+    kern::Vec<uint8_t> held; // which held_ram regions are claimed until the CPUs run
+    for (uint32_t i = 0; i < boot.held_ram_count; ++i)
+        if (!held.push_back(g_pmm.claim(boot.held_ram[i].base, boot.held_ram[i].size / kern::Pmm::kPageSize) ? 1u : 0u)) break;
     init_per_cpu(boot.cpu_count);
     init_limits(g_cpu_limit);
     enumerate_pci_bus();
@@ -1809,6 +1828,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         // More devices than the boot CPU has vectors.
         for (PciDevice& d : g_pci_devs) if (!d.msi_enabled) (void)pci_configure_msi(d);
     }
+    release_held_ram(boot, held);
 #if defined(__aarch64__) || defined(__x86_64__)
     check_cpu_features();
     const uint32_t features = __atomic_load_n(&g_cpu_features, __ATOMIC_ACQUIRE);

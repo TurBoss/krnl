@@ -186,8 +186,15 @@ hal::MemMap g_mem{1ULL << 32};
 // Conventional memory above the AP trampoline: the RAM the 8237 reaches when the image covers the first 16 MiB.
 constexpr uint64_t kIsaRamBase = 0x10000u, kIsaRamEnd = 0xA0000u;
 uint64_t g_isa_ram = 0, g_isa_ram_end = 0;
+// Pages 1..15 below it: the AP start code (0x8000) and its mailbox are there; page 0 holds the IVT and BDA.
+constexpr uint64_t kLowRamBase = 0x1000u;
+uint64_t g_low_ram = 0, g_low_ram_end = 0;
+hal::MemRegion g_held_low{};
 
 void note_isa_ram(uint64_t base, uint64_t end) {
+    const uint64_t lo = ((base > kLowRamBase ? base : kLowRamBase) + 4095u) & ~4095ULL;
+    const uint64_t hi = (end < kIsaRamBase ? end : kIsaRamBase) & ~4095ULL;
+    if (lo < hi && hi - lo > g_low_ram_end - g_low_ram) g_low_ram = lo, g_low_ram_end = hi;
     base = ((base > kIsaRamBase ? base : kIsaRamBase) + 4095u) & ~4095ULL;
     end = (end < kIsaRamEnd ? end : kIsaRamEnd) & ~4095ULL;
     if (end <= base || end - base <= g_isa_ram_end - g_isa_ram) return;
@@ -2876,6 +2883,14 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     halt();
 }
 
+// Pages 1..15 join the ISA reserve once the other CPUs run (BootInfo::held_ram), after all allocations of the HAL.
+// lowmem=off leaves them unused, as Linux does since f1d4d47c5851, for firmware that writes there.
+void hold_low_ram() {
+    if (g_low_ram_end <= g_low_ram || g_isa_ram_end <= g_isa_ram || hal::cmdline_has(g_cmdline, "lowmem=off")) return;
+    g_mem.add(g_low_ram, g_low_ram_end - g_low_ram);
+    g_held_low = hal::MemRegion{.base = g_low_ram, .size = g_low_ram_end - g_low_ram, .kind = hal::kMemUsable, .reserved = 0};
+}
+
 [[noreturn]] void boot_common(const char* platform_name, hal::PhysAddr platform_blob) {
     asm volatile("cli");
 
@@ -3033,6 +3048,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .random = hal::x86::random_op,
     };
 
+    hold_low_ram();
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
         .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
@@ -3092,6 +3108,8 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .console_flags = g_vga_console ? abi::kConsoleScreenKeyboard : 0u,
 #endif
         .isa_dma_end = g_isa_ram_end,
+        .held_ram = &g_held_low,
+        .held_ram_count = g_held_low.size ? 1u : 0u,
     };
 
     kern_main(ops, boot);

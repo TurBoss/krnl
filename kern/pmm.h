@@ -41,6 +41,8 @@ public:
     // One page that ends at or below max_pa. Searches on from where the last call left `from`, 0 at first.
     hal::PhysAddr alloc_page_below(hal::PhysAddr max_pa, size_t& from, PageUse use = PageUse::kKernel);
     void free_contiguous(hal::PhysAddr pa, size_t num_pages);
+    // Takes these pages if all are free (kernel use), else none
+    bool claim(hal::PhysAddr pa, size_t num_pages);
     bool retain_page(hal::PhysAddr pa);
     uint32_t ref_count(hal::PhysAddr pa) const;
     void free_page(hal::PhysAddr pa);

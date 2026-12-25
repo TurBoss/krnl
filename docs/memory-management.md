@@ -251,6 +251,12 @@ overwrites slots while pages are out (`swaptest <dev> lose`).
   below 640 KiB (0x10000 – 0x9f000 in QEMU). It is the only RAM below 16 MiB when the kernel image, which a boot loader
   places at 1 MiB, is larger than 15 MiB, and `kDmaAlloc` with `kDmaIsa` (below 16 MiB, inside one 64 KiB page, for the
   8237) gets its buffers there. The memory joins the map after the loader's tables have been read, as they can be in it.
+  On x86_64 the free pages from 4 KiB to 64 KiB join the reserve too, once the other CPUs run: their start code and
+  mailbox are at 0x8000 (`BootInfo::held_ram`; there is no CPU hotplug or S3 resume that needs it again; a CPU that did
+  not come up keeps them taken). Page 0 (IVT, BDA), the EBDA and all that E820 or UEFI does not call free stay unused.
+  The boot log tells it once: `[kern] memory: +60 KiB after the CPUs started`. Linux leaves the whole first MiB alone
+  since f1d4d47c5851 ("x86/setup: Always reserve the first 1M of RAM"), as some firmware writes there; for such a
+  machine the boot option `lowmem=off` keeps these pages unused.
 - The firmware's memory map (`hal::MemMap`) has no maximum number of entries.
 - Startup takes 146 ms for 1 TiB and 223 ms for 2 TiB (host test). One page
   takes about 20 ns, 8 pages between holes about 1.1 us.
