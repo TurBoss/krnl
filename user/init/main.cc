@@ -661,7 +661,7 @@ int32_t unmount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, cons
     return abi::kErrOk;
 }
 
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
 // init owns the image so that losing the requesting terminal or NIC cannot interrupt the handoff.
 int32_t stage_kernel(abi::IoRing& ring, const char* path) {
     if (*path != '/' || str_eq(path, "/proc/svc")) return abi::kErrInval;
@@ -1148,7 +1148,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 error = abi::kErrPerm;
                 failed = true;
             } else if (starts_with(cmd, "kexec ")) {
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
                 // Also a posted write, as of echo: its failure goes to the log only
                 if (msg.len < sizeof(cmd) && usr::cstr_len(cmd) == clen) error = kexec(ring, cmd + 6, svcs, daemons, gpus, volumes);
                 usr::KlogLine(ring).s("[init] ").s(cmd).s(" failed (").s(error < 0 ? "-" : "").u(static_cast<uint32_t>(error < 0 ? -error : error)).s(")");

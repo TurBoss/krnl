@@ -16,7 +16,7 @@
 #include "abi/utf8.h"
 #include "abi/vdso.h"
 #include "abi/syscall.h"
-#ifdef __x86_64__
+#if defined(__i386__) || defined(__x86_64__)
 #include "bzimage.h"
 #elif defined(__aarch64__)
 #include "adler32.h"
@@ -1156,7 +1156,7 @@ void pci_resize_bars();
 uint32_t pci_decode_bits(const PciDevice& d);
 bool pci_is_bridge(const PciDevice& d);
 void pci_stop_dma(PciDevice& d);
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
 bool kexec_dma_ready();
 #endif
 uint32_t pci_command_for_driver(const PciDevice& d, uint32_t cmd);
@@ -1515,7 +1515,7 @@ void release_pci_bindings(uint32_t pid);
 int32_t agp_gart_op(Task* t, const abi::Sqe& sqe);
 void agp_gart_unbound(const PciDevice& d);
 bool agp_aperture_closed(uint32_t pid, uint64_t pa, uint64_t bytes);
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
 int32_t handle_kexec(Task* t, const abi::Sqe& sqe);
 #endif
 void release_task_resources(Task& child);

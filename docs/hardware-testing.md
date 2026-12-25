@@ -143,6 +143,14 @@ initial UEFI boot. Add `--q35` for four CPUs, AHCI and xHCI. The test
 uses a temporary ext2 disk and QEMU with
 `-no-reboot` so that a machine reset fails the test.
 
+### kexec on 32-bit x86
+
+Works the same with `build/x86-pc-bios/krnl.bzImage`. That kernel runs only at 1 MiB, so the handoff copies the
+staged image over the old kernel and passes the memory map, command line and framebuffer of the first loader on as
+Multiboot information below 32 KiB. Without a loader's memory map it is refused. A kernel for the other word size
+is refused as well. Build with `ARCH=x86 INTERACTIVE=1` and without `GUI=1`, then run `scripts/test-kexec.py --x86`,
+also with `--q35` (four CPUs, AHCI and xHCI) or `--old` (one CPU without APIC, ACPI and HPET).
+
 ### kexec from Linux on x86_64
 
 Linux can start krnl with the `kexec_load` system call (`-c`):

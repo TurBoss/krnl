@@ -340,7 +340,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kGetId:
             return static_cast<int32_t>(sqe.op_flags == 0 ? t->pid : t->id);
         case abi::OpCode::kKexec:
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
             return handle_kexec(t, sqe);
 #else
             return abi::kErrNotImpl;

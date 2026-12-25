@@ -404,7 +404,7 @@ void pci_stop_dma(PciDevice& d) {
     g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, d.cmd);
 }
 
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
 // The new PMM cannot honour a previous driver's retained DMA allocations.
 // Check under the kernel lock after init has stopped the device servers.
 // The HAL fences bus masters left by firmware before replacing the image.

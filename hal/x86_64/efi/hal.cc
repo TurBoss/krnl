@@ -2464,27 +2464,9 @@ void keep_boot_services_range(uint64_t pa, uint64_t len) {
 }
 
 // Devices may go on with DMA into buffers of the firmware, such as the receive ring after a start over the network.
-// Bridges, interrupt controllers and displays stay as they are. False if a device may be out of reach.
 bool stop_firmware_dma() {
-    constexpr uint32_t kBusMaster = 1u << 2;
-    if (g_acpi.pci_segments) return false;
-    bool any = false;
-    for (uint32_t at = 0; at < 0x10000u; ++at) { // every bus, slot and function
-        const uint8_t bus = static_cast<uint8_t>(at >> 8), slot = (at >> 3) & 31u, func = at & 7u;
-        const bool there = (pci_read32(bus, slot, func, 0x00) & 0xFFFFu) != 0xFFFFu;
-        const uint32_t header = there ? pci_read32(bus, slot, func, 0x0C) >> 16 & 0xFFu : 0u;
-        if (there) {
-            any = true;
-            const uint32_t cls = pci_read32(bus, slot, func, 0x08) >> 16, cmd = pci_read32(bus, slot, func, 0x04) & 0xFFFFu;
-            if ((header & 0x7Fu) == 0 && cls >> 8 != 0x03u && cls >> 8 != 0x06u && cls != 0x0800u && (cmd & kBusMaster)) {
-                pci_write32(bus, slot, func, 0x04, cmd & ~kBusMaster);
-                if (pci_read32(bus, slot, func, 0x04) & kBusMaster) return false;
-                g_dma_stopped[at / 32] |= 1u << at % 32;
-            }
-        }
-        if (func == 0 && !(header & 0x80u)) at += 7u;
-    }
-    return any;
+    return !g_acpi.pci_segments &&
+           hal::x86::pci_stop_masters(pci_read32, pci_write32, [](uint32_t at) { g_dma_stopped[at / 32] |= 1u << at % 32; }) > 0;
 }
 
 // A device in ACPI mode that could go on with DMA, or nullptr. Its registers are known only after running AML.
@@ -2880,7 +2862,6 @@ bool early_fb_escape(volatile uint8_t* fb, char c) {
     return true;
 }
 
-    if (g_screen_released) return;
 void early_fb_cell(volatile uint8_t* fb, uint8_t code) {
     const uint32_t fg = 0x00E0F0FFu, bg = 0x00101820u;
     const uint8_t* const glyph = g_mod_font8x8_start + 4u + code * 8u; // PSF1 with 256 glyphs
@@ -2899,6 +2880,7 @@ void early_fb_cell(volatile uint8_t* fb, uint8_t code) {
 }
 
 void early_fb_putc(char c) {
+    if (g_screen_released) return;
     if (g_vga_console) {
         g_vga.putc(c);
         g_vga.update_cursor(outb);
@@ -3178,9 +3160,6 @@ void hold_low_ram() {
     init_pat();
     g_gs_base_ready = true;
     init_cpu_records();
-#ifdef KRNL_GUI // else the shell is on this screen
-        .console_release_screen = [] { g_screen_released = true; },
-#endif
     init_ioapic();
     probe_atom_alarm();
     take_boot_services_memory();
@@ -3199,6 +3178,9 @@ void hold_low_ram() {
         .console_putc = console_putc,
         .console_write = console_write,
         .console_write_screen = console_write_screen,
+#ifdef KRNL_GUI // else the shell is on this screen
+        .console_release_screen = [] { g_screen_released = true; },
+#endif
         .timer_now = timer_now,
         .clock_source = []() -> const char* { return g_hpet.active ? g_clock.source() : g_clock_from_pit ? "pit" : "tsc, no hpet"; },
         .timer_set_next = timer_set_next,

@@ -457,13 +457,27 @@ void note_isa_ram(uint64_t base, uint64_t end) {
     g_isa_ram_end = end;
 }
 
+// Low memory that the allocator never gets, for what the next kernel reads: the information of a Multiboot loader.
+// The memory map of our loader stays there from the start.
+constexpr uint32_t kNextInfo = 0x5000u, kNextCmdline = 0x5080u, kNextMap = 0x5200u, kNextMapEnd = 0x7C00u;
+uint32_t g_next_map_len = 0; // 0: unknown, or too long
+
+void keep_memory_map(uint32_t pa, uint32_t len) {
+    if (len > kNextMapEnd - kNextMap) return;
+    __builtin_memmove(reinterpret_cast<void*>(phys_ptr(kNextMap)), reinterpret_cast<const void*>(phys_ptr(pa)), len);
+    g_next_map_len = len;
+}
+
 void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
+    uint32_t map_pa = 0, map_len = 0;
     g_mem.clear();
     const uint64_t resv_end = reserved_end();
 
     if (magic == hw::kMultibootEax && mb_addr != 0 && phys_ptr(mb_addr) != 0) {
         const auto* mb = reinterpret_cast<const hw::MultibootInfo*>(phys_ptr(mb_addr));
         if ((mb->flags & hw::kMultibootMmap) != 0 && mb->mmap_addr != 0 && mb->mmap_length > 0 && phys_ptr(mb->mmap_addr) != 0) {
+            map_pa = mb->mmap_addr;
+            map_len = mb->mmap_length;
             uint32_t off = 0;
             while (off < mb->mmap_length) {
                 const auto* e = reinterpret_cast<const hw::MultibootMmapEntry*>(phys_ptr(mb->mmap_addr + off));
@@ -511,6 +525,8 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
             }
         }
     }
+
+    keep_memory_map(map_pa, map_len); // overwrites tables that a loader left there
 
     if (g_mem.count() == 0) {
         g_mem.add(resv_end, 64 * 1024 * 1024);
@@ -1327,15 +1343,19 @@ void delay_us(uint32_t us) {
 }
 
 // Resets all secondary CPUs into wait-for-SIPI at once, so the 10 ms INIT delay is spent only once.
-void init_secondary_cpus() {
-    static bool done = false;
-    if (done) return;
-    done = true;
+void reset_secondary_cpus() {
     for (uint32_t c = 1; c < g_cpu.count(); ++c) {
         g_lapic.init_assert(g_cpu[c].hw_id);
         g_lapic.init_deassert(g_cpu[c].hw_id);
     }
     delay_us(10000);
+}
+
+void init_secondary_cpus() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    reset_secondary_cpus();
 }
 
 bool mmio_pde(size_t i) { return i < 1024 && (g_mmio_pdes[i >> 5] >> (i & 31u) & 1u); }
@@ -2334,12 +2354,93 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     return ok;
 }
 
+// VMX root blocks INIT on the other CPUs, which can be waiting for the kernel lock with interrupts off: an NMI ends it.
+bool g_kexec_stop_vmx = false;
+
+void stop_vmx_for_kexec() {
+    __atomic_store_n(&g_kexec_stop_vmx, true, __ATOMIC_RELEASE);
+    for (uint32_t c = 1; c < g_cpu.count(); ++c)
+        if (__atomic_load_n(&g_cpu[c].vmx_active, __ATOMIC_ACQUIRE)) g_lapic.nmi(g_cpu[c].hw_id);
+    hal::x86::Stopwatch watch(g_hpet);
+    for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+        while (__atomic_load_n(&g_cpu[c].vmx_active, __ATOMIC_ACQUIRE)) {
+            if (watch.us() >= 1000000u) reboot();
+            asm volatile("pause");
+        }
+    }
+    leave_vmx_this_cpu();
+}
+
+// The range is memory in the map of the loader.
+bool ram_at(uint32_t base, uint32_t end) {
+    for (uint32_t off = 0; off < g_next_map_len;) {
+        const auto* e = reinterpret_cast<const hw::MultibootMmapEntry*>(phys_ptr(kNextMap + off));
+        if (e->type == hw::kE820Ram && e->addr <= base && e->addr + e->len >= end) return true;
+        off += e->size + sizeof(e->size);
+    }
+    return false;
+}
+
+extern "C" uint8_t hal_reboot_start[], hal_reboot_end[];
+
+// image: the payload of a checked bzImage (kern/bzimage.h), which the trampoline moves over this kernel
+bool kexec(uint32_t image, hal::PhysAddr scratch, bool execute) {
+    auto word = [image](int32_t at) { return *reinterpret_cast<const uint32_t*>(phys_ptr(image) + at); };
+    const uint32_t end = word(0x88), bytes = word(0x8C), entry = word(0x214 - 0x600);
+    const auto length = static_cast<size_t>(hal_reboot_end - hal_reboot_start);
+    if (g_unreachable_cpus || g_acpi.pci_segments || (g_cpu.count() > 1 && !g_lapic.active())) return false;
+    if (image < 0x100000u || scratch < end || length > 2048u || !ram_at(0x100000u, end)) return false;
+    if (!execute) return true;
+    if (this_cpu().id != 0) return false;
+
+    auto* mb = reinterpret_cast<hw::MultibootInfo*>(phys_ptr(kNextInfo));
+    static_assert(sizeof(*mb) <= kNextCmdline - kNextInfo && sizeof(g_cmdline) <= kNextMap - kNextCmdline);
+    *mb = {};
+    mb->flags = hw::kMultibootCmdline | hw::kMultibootMmap;
+    mb->cmdline = kNextCmdline;
+    fast_copy(reinterpret_cast<void*>(phys_ptr(kNextCmdline)), g_cmdline, sizeof(g_cmdline));
+    mb->mmap_addr = kNextMap;
+    mb->mmap_length = g_next_map_len;
+    if (g_vbe_fb_phys) {
+        mb->flags |= hw::kMultibootFramebuffer;
+        mb->framebuffer_type = 1;
+        mb->framebuffer_addr = g_vbe_fb_phys;
+        mb->framebuffer_width = g_vbe_fb_w;
+        mb->framebuffer_height = g_vbe_fb_h;
+        mb->framebuffer_pitch = g_vbe_fb_pitch;
+        mb->framebuffer_bpp = static_cast<uint8_t>(g_vbe_fb_bpp);
+    }
+    const auto at = static_cast<uint32_t>(scratch);
+    fast_copy(reinterpret_cast<void*>(phys_ptr(at)), hal_reboot_start, length);
+
+    asm volatile("cli" ::: "memory");
+    if (hal::x86::pci_stop_masters(pci_read32, pci_write32, [](uint32_t) {}) < 0) reboot();
+    stop_vmx_for_kexec();
+    crumbs_clear();
+    outb(kPic1Data, 0xFF);
+    outb(kPic2Data, 0xFF);
+    if (g_ioapic.active())
+        for (uint32_t irq = 0; irq < hal::x86::g_msi_first_irq; ++irq) g_ioapic.mask(irq);
+    if (g_lapic.active()) {
+        g_lapic.timer_masked(0);
+        reset_secondary_cpus();
+    }
+    // Paging can only be left from a page mapped at its physical address.
+    g_kern_pd[at >> 22] = (at & 0xFFC00000u) | 0x83u; // P | RW | 4 MiB
+    asm volatile("mov %0, %%cr3\n\tjmp *%%ebx" : : "r"(virt_to_phys(&g_kern_pd[0])), "b"(at), "S"(image), "c"(bytes), "d"(entry), "D"(kNextInfo) : "memory");
+    __builtin_unreachable();
+}
+
 extern "C" void hal_trap_handler(TrapFrame* frame) {
     Cpu& me = this_cpu();
     if (frame->vector == hal::x86::kVecNmi || frame->vector == hal::x86::kVecMachineCheck) {
         if (me.vm86_host_esp != 0u) {
             me.vm86_host_esp = 0u;
             asm volatile("mov %0, %%cr3" : : "r"(me.vm86_host_cr3) : "memory");
+        }
+        if (frame->vector == hal::x86::kVecNmi && me.id != 0 && __atomic_load_n(&g_kexec_stop_vmx, __ATOMIC_ACQUIRE)) {
+            leave_vmx_this_cpu();
+            halt();
         }
         report_kernel_fault(*frame, me.id);
         halt();
@@ -2636,6 +2737,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .halt = halt,
         .shutdown = shutdown,
         .reboot = reboot,
+        .kexec = kexec,
         .reboot_poll = vmx_poll_cpu,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = []() -> uint64_t {
