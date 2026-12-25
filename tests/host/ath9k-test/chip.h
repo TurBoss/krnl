@@ -22,7 +22,7 @@ struct Chip {
     std::vector<uint16_t> eeprom = std::vector<uint16_t>(0x100 + sizeof(EepromData) / 2);
     uint32_t eeprom_data = 0;
     uint64_t time_us = 0, writes = 0;
-    bool nf_busy = false, cal_hangs = false;
+    bool nf_busy = false, cal_hangs = false, measured = false; // the last: enough frames for the receiver calibration
 
     virtual ~Chip() = default;
     virtual uint32_t read(uint32_t r) {
@@ -36,6 +36,7 @@ struct Chip {
         case 0x407C: return eeprom_data;
         case 0x7044: return 2;                        // awake
         case 0x9860: return at(r) & ~((nf_busy ? 0u : 2u) | (cal_hangs ? 0u : 1u)); // calibrations end at once
+        case 0x9920: if (measured) at(r) &= ~0x10000u; break;
         case 0x9C20: return 1;
         case 0x0008: case 0x0840: return 0;
         }
@@ -86,7 +87,7 @@ inline void make_eeprom(Chip& c, unsigned seed, unsigned minor, bool open_loop, 
         m.pd_gain_overlap = r(4, 8);
         static constexpr uint8_t kMasks[] = {1, 8, 9, 5, 3, 7, 6};
         m.xpd_gain = kMasks[r(0, 6)];
-        for (unsigned i = 0; i < 5; ++i) set16(m.spur[i].chan, i < seed % 6 ? r(10, 190) * 10 % 2000 : 0x8000);
+        for (unsigned i = 0; i < 5; ++i) set16(m.spur[i].chan, i < seed % 6 ? (band ? r(10, 190) * 10 % 2000 : 2500 + 10 * (r(0, 255) * 3)) : 0x8000);
         // a rising curve for each detector gain, the next one begins below the end of the one before
         for (unsigned chain = 0; chain < 3; ++chain)
             for (unsigned pier = 0; pier < (band ? 4 : 8); ++pier) {

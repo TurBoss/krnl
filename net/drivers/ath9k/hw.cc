@@ -11,9 +11,9 @@ namespace net::ath9k {
 namespace {
 
 constexpr uintptr_t kChain = 0x1000; // from the registers of one chain to those of the next
-constexpr int kClock = 44;           // MHz in both bands, 5 GHz runs with the fast clock
 constexpr int kPowerLimit = 40;      // 20 dBm, allowed everywhere on the channels that are used
 constexpr int16_t kNfNominal = -112;
+constexpr uintptr_t kNfReg[4] = {kArPhyCca, kArPhyCh1Cca, kArPhyExtCca, kArPhyCh1ExtCca};
 
 uint32_t rates(int a, int b, int c, int d) {
     auto f = [](int v) { return static_cast<uint32_t>(v & 0x3F); };
@@ -126,6 +126,8 @@ void Hw::init_tables(bool is_2g) {
     }
     table(kAr9280Common);
     if (!is_2g) table(kAr9280FastClock5g);
+    if (secondary && is_2g) table(kAr9280Ht40At2g);
+    if (secondary && !is_2g) table(kAr9280Ht40At5g);
 }
 
 void Hw::set_chain_masks() const {
@@ -137,7 +139,7 @@ void Hw::set_chain_masks() const {
 void Hw::set_power(bool is_2g) {
     const EepModal& m = eep.modal(is_2g);
     const unsigned chains = tx_chainmask == 3 ? 2 : 1;
-    RatePower p = eep.rate_power(freq, chains, kPowerLimit);
+    RatePower p = eep.rate_power(freq, secondary, chains, kPowerLimit);
 
     uint8_t which[kPdGains]{};
     const unsigned gains = eep.pd_gains(is_2g, which);
@@ -158,7 +160,7 @@ void Hw::set_power(bool is_2g) {
         uint32_t bounds32;
         if (open_loop) {
             uint8_t pwr, want, step = 0;
-            eep.open_loop_pier(freq, chain, &pwr, &want);
+            eep.open_loop_pier(center(), chain, &pwr, &want);
             while (step < kGainSteps - 1 && want > gain[step]) ++step;
             field(kArPhyTxPwrCtrl6, 0x03000000u, 3);
             field(kArPhyTxPwrCtrl6 + kChain, 0x03000000u, 3);
@@ -168,7 +170,7 @@ void Hw::set_power(bool is_2g) {
             bounds32 = 6u | 0x38u << 4 | 0x38u << 10 | 0x38u << 16 | 0x38u << 22;
         } else {
             uint16_t b[kPdGains];
-            eep.pdadc(freq, chain, curve, b);
+            eep.pdadc(center(), chain, curve, b);
             bounds32 = (m.pd_gain_overlap & 0xFu) | (b[0] & 0x3Fu) << 4 | (b[1] & 0x3Fu) << 10 | (b[2] & 0x3Fu) << 16 | (b[3] & 0x3Fu) << 22;
         }
         wr(kArPhyTpcrg5 + chain * kChain, bounds32);
@@ -185,6 +187,15 @@ void Hw::set_power(bool is_2g) {
     for (int& v : p.ofdm) finish(v, 0);
     for (int& v : p.ht20) finish(v, 0);
     for (int& v : p.cck) finish(v, open_loop ? 2 : 0);
+    if (secondary) {
+        for (int& v : p.ht40) finish(v, 0);
+        finish(p.ext_ofdm, 0);
+        const int less = open_loop && is_2g ? 2 : 0, more = eep.minor() >= 2 ? m.ht40_power_inc : 2;
+        finish(p.ext_cck, less);
+        wr(kArPhyPowerRate7, rates(p.ht40[0] + more, p.ht40[1] + more, p.ht40[2] + more, p.ht40[3] + more));
+        wr(kArPhyPowerRate8, rates(p.ht40[4] + more, p.ht40[5] + more, p.ht40[6] + more, p.ht40[7] + more));
+        wr(kArPhyPowerRate9, rates(p.ht40[0] - less, p.ht40[0], p.ext_cck, p.ext_ofdm));
+    }
     wr(kArPhyPowerRate1, rates(p.ofdm[0], p.ofdm[0], p.ofdm[0], p.ofdm[0]));
     wr(kArPhyPowerRate2, rates(p.ofdm[0], p.ofdm[1], p.ofdm[2], p.ofdm[3]));
     if (is_2g) {
@@ -204,7 +215,7 @@ void Hw::set_delta_slope() const {
         *exp = static_cast<uint32_t>(e - 16);
     };
     uint32_t man, exp;
-    const uint32_t coef = 0x64000000u / freq;
+    const uint32_t coef = 0x64000000u / center();
     split(coef, &man, &exp);
     field(kArPhyTiming3, 0xFFFE0000u, man);
     field(kArPhyTiming3, 0x0001E000u, exp);
@@ -215,21 +226,23 @@ void Hw::set_delta_slope() const {
 
 void Hw::mitigate_spur(bool is_2g) const {
     rmw(kArPhyForceClkenCck, 0x40u, 0);
+    const int reach = secondary ? 19 : 10;
     int spur = 0;
     bool found = false;
     for (const auto& s : eep.modal(is_2g).spur) {
         if (s.chan.get() == kNoSpur) break;
-        spur = s.chan.get() / 10 + (is_2g ? 2300 : 4900) - freq;
-        if ((found = spur > -10 && spur < 10)) break;
+        spur = s.chan.get() / 10 + (is_2g ? 2300 : 4900) - center();
+        if ((found = spur > -reach && spur < reach)) break;
     }
     if (!found) return;
 
     rmw(kArPhyTimingCtrl4, 0, 0xF0000000u); // spur RSSI and filter, channel and pilot mask
     wr(kArPhySpurReg, 0xFFu << 18 | 0x20000u | 0xFFu << 9 | 0x100u | 40u);
-    const uint32_t phase = static_cast<uint32_t>(spur * 524288 / 10) & 0xFFFFFu;
-    const uint32_t step = static_cast<uint32_t>(spur * 2048 / kClock) & 0x3FFu;
+    const uint32_t phase = static_cast<uint32_t>(spur * (secondary ? 262144 : 524288) / 10) & 0xFFFFFu;
+    const int offset = !secondary ? spur : spur < 0 ? spur + 10 : spur - 10; // from the center of its 20 MHz
+    const uint32_t step = static_cast<uint32_t>(offset * 2048 / (is_2g ? 44 : 40)) & 0x3FFu;
     wr(kArPhyTiming11, 0x40000000u | step << 20 | phase);
-    wr(kArPhySfcorrExt, 0);
+    wr(kArPhySfcorrExt, secondary && spur < 0 ? 1u << 28 : 0u);
 
     // Carriers within one bin of the spur are masked, positions in 1/100 carrier.
     const int bin = spur * 320;
@@ -302,7 +315,7 @@ void Hw::set_board(bool is_2g) const {
     analog(kArAnTop2, kArAnTop2LocalBias, m.lna_ctl >> 5 & 1);
     field(kArPhyXpaCfg, 1u, m.lna_ctl >> 6 & 1);
 
-    field(kArPhySettling, 0x00003F80u, m.switch_settling);
+    field(kArPhySettling, 0x00003F80u, secondary && minor >= 3 ? m.settle_ht40 : m.switch_settling);
     field(kArPhyDesiredSz, 0x000000FFu, m.adc_desired);
     wr(kArPhyRfCtl4, m.tx_end_to_xpa_off * 0x01010000u | m.tx_frame_to_xpa_on * 0x00000101u);
     field(kArPhyRfCtl3, 0x00FF0000u, m.tx_end_to_rx_on);
@@ -323,20 +336,21 @@ void Hw::set_board(bool is_2g) const {
 }
 
 void Hw::set_synth(bool is_2g) const {
+    const uint32_t mhz = center();
     uint32_t v = rd(kArPhySynthCtrl) & 0xC0000000u;
     if (is_2g) {
         const uint32_t cck = rd(kArPhyCckTxCtrl) & ~0x10u;
-        wr(kArPhyCckTxCtrl, freq == 2484 ? cck | 0x10u : cck);
-        v |= kArPhySynthBmode | kArPhySynthFrac | (static_cast<uint32_t>(freq) << 16) / 15u;
+        wr(kArPhyCckTxCtrl, mhz == 2484 ? cck | 0x10u : cck);
+        v |= kArPhySynthBmode | kArPhySynthFrac | (mhz << 16) / 15u;
     } else {
-        const uint32_t sel = eep.frac_n_5g() ? 0 : freq % 20 == 0 ? 3 : freq % 10 == 0 ? 2 : 0;
+        const uint32_t sel = eep.frac_n_5g() ? 0 : mhz % 20 == 0 ? 3 : mhz % 10 == 0 ? 2 : 0;
         uint32_t ref_div = 1;
         if (sel) {
             ref_div = 24;
-            const uint32_t ndiv = freq * (ref_div >> sel) / 60u;
+            const uint32_t ndiv = mhz * (ref_div >> sel) / 60u;
             v |= sel << 26 | (ndiv & 0x1FFu) << 17 | (ndiv & ~0x1FFu) * 2;
         } else {
-            v |= kArPhySynthFrac | (static_cast<uint32_t>(freq) << 15) / 15u;
+            v |= kArPhySynthFrac | (mhz << 15) / 15u;
         }
         analog(kArAnSynth9, kArAnSynth9RefdivaMask, ref_div);
     }
@@ -379,16 +393,16 @@ void Hw::init_mac(bool is_2g) const {
 
     // SIFS, slot and timeouts in clocks; 64 us for the acknowledge at 2.4 GHz avoids early timeouts
     rmw(kArPcuMisc, 0, kArPcuMicNewLoc);
-    const uint32_t eifs = rd(kArDGblIfsEifs) / kClock, slot = 9, sifs = is_2g ? 10 : 16;
+    const uint32_t mhz = static_cast<uint32_t>(clock()), eifs = rd(kArDGblIfsEifs) / mhz, slot = 9, sifs = is_2g ? 10 : 16;
     const uint32_t ack = is_2g ? 64 : slot + sifs, cts = is_2g ? 48 : slot + sifs;
-    wr(kArDGblIfsSifs, (sifs - 2) * kClock);
-    wr(kArDGblIfsSlot, slot * kClock);
-    wr(kArDGblIfsEifs, eifs * kClock);
-    wr(kArTimeOut, cts * kClock << 16 | ack * kClock);
-    rmw(kArUsec, 0x7Fu, kClock - 1);
+    wr(kArDGblIfsSifs, (sifs - 2) * mhz);
+    wr(kArDGblIfsSlot, slot * mhz);
+    wr(kArDGblIfsEifs, eifs * mhz);
+    wr(kArTimeOut, cts * mhz << 16 | ack * mhz);
+    rmw(kArUsec, 0x7Fu, mhz - 1);
 
     rmw(kArAhbMode, 0, kArAhbPrefetchRd);
-    rmw(kArTxcfg, 0x3F7u, kArDmaSz128B | kArFtrig512B);
+    rmw(kArTxcfg, 0x3F7u, kArDmaSz128B | static_cast<uint32_t>(tx_trigger) << 4);
     rmw(kArRxcfg, 7u, kArDmaSz128B);
     wr(kArRxFifoCfg, 0x200u);
     wr(kArPcuTxbufCtrl, 0x700u);
@@ -396,16 +410,16 @@ void Hw::init_mac(bool is_2g) const {
     if (abi::is_big_endian()) wr(kArCfg, kArCfgSwtd | kArCfgSwtb | kArCfgSwrd | kArCfgSwrb);
 }
 
-void Hw::load_nf(const int16_t (&value)[2]) const {
-    auto put = [&](int a, int b) {
-        if (rx_chainmask & 1) rmw(kArPhyCca, 0x1FFu, static_cast<uint32_t>(a * 2) & 0x1FFu);
-        if (rx_chainmask & 2) rmw(kArPhyCh1Cca, 0x1FFu, static_cast<uint32_t>(b * 2) & 0x1FFu);
+void Hw::load_nf(const int16_t (&value)[4]) const {
+    auto put = [&](const int16_t* v) {
+        for (unsigned i = 0; i < (secondary ? 4u : 2u); ++i)
+            if (rx_chainmask >> (i & 1) & 1) rmw(kNfReg[i], 0x1FFu, static_cast<uint32_t>((v ? v[i] : -50) * 2) & 0x1FFu);
     };
-    put(value[0], value[1]);
+    put(value);
     if (rd(kArPhyAgcCtrl) & kArPhyAgcNf) rmw(kArPhyAgcCtrl, kArPhyAgcNf, 0);
     rmw(kArPhyAgcCtrl, kArPhyAgcEnableNf | kArPhyAgcNoUpdNf, kArPhyAgcNf);
     // Writing the limit while the load runs makes the receiver deaf: keep the loaded one then.
-    if (wait(kArPhyAgcCtrl, kArPhyAgcNf, 0, 25000u)) put(-50, -50);
+    if (wait(kArPhyAgcCtrl, kArPhyAgcNf, 0, 25000u)) put(nullptr);
 }
 
 void Hw::start_nf(bool update) const {
@@ -413,9 +427,10 @@ void Hw::start_nf(bool update) const {
     rmw(kArPhyAgcCtrl, 0, kArPhyAgcNf);
 }
 
-bool Hw::set_channel(uint16_t freq_mhz) {
+bool Hw::set_channel(uint16_t freq_mhz, int second) {
     const bool is_2g = freq_mhz < 4800;
     freq = freq_mhz;
+    secondary = static_cast<int8_t>(second);
     wr(kArIer, kArIerDisable);
     wr(kArPhyActive, 0);
     delay_us(10);
@@ -429,8 +444,8 @@ bool Hw::set_channel(uint16_t freq_mhz) {
     // No reception before the DMA runs, or the first descriptors get a wrong status
     rmw(kArDiagSw, 0, kArDiagRxDis | kArDiagRxAbort);
     rmw(kArPcuMiscMode2, kArPcuAdhocMcastKeyId | kArPcuHwWar1, kArPcuCfpIgnore);
-    wr(kArPhyTurbo, kArPhyFcHt20);
-    wr(kArMac2040Mode, 0);
+    wr(kArPhyTurbo, kArPhyFcHt20 | (second ? kArPhyFcHt40 : 0u) | (second > 0 ? kArPhyFcHt40Plus : 0u));
+    wr(kArMac2040Mode, second ? 1u : 0u); // busy if one of both channels is
     wr(kArGtxto, 25u << 16);
     wr(kArCst, 0xFu << 16);
     set_chain_masks();
@@ -455,7 +470,7 @@ bool Hw::set_channel(uint16_t freq_mhz) {
     rmw(kArPhyAdcCtl, 0, kArPhyAdcOffPwdAdc);
     rmw(kArPhyAgcCtrl, kArPhyAgcFltrCal, 0);
 
-    for (unsigned c = 0; c < 2; ++c) {
+    for (unsigned c = 0; c < 4; ++c) {
         nf[c] = kNfNominal;
         for (int16_t& v : nf_history[c]) v = kNfNominal;
     }
@@ -463,18 +478,21 @@ bool Hw::set_channel(uint16_t freq_mhz) {
     nf_ignore = 3;
     load_nf(nf);
     start_nf(true);
+    nf_pending = true;
+    start_calibration();
     set_chain_masks();
     wr(kArCfgLed, kArCfgSclk32Khz);
     return !cal_failed;
 }
 
-void Hw::calibrate() {
-    if (rd(kArPhyAgcCtrl) & kArPhyAgcNf) return; // still measuring
+// Loads what was measured since the last start_nf().
+void Hw::take_nf() {
+    nf_pending = false;
     const bool is_2g = freq < 4800;
     const int most = is_2g ? -97 : -102, least = is_2g ? -127 : -122;
-    for (unsigned c = 0; c < 2; ++c) {
-        if (!(rx_chainmask >> c & 1)) continue;
-        int v = static_cast<int32_t>(rd(c ? kArPhyCh1Cca : kArPhyCca) << 3) >> 23;
+    for (unsigned c = 0; c < (secondary ? 4u : 2u); ++c) {
+        if (!(rx_chainmask >> (c & 1) & 1)) continue;
+        int v = static_cast<int32_t>(rd(kNfReg[c]) << (c < 2 ? 3 : 7)) >> 23;
         v = v > most ? most : v < least ? kNfNominal : v;
         nf_history[c][nf_next] = static_cast<int16_t>(v);
         int16_t sorted[kNfHistory];
@@ -488,6 +506,11 @@ void Hw::calibrate() {
     nf_next = static_cast<uint8_t>((nf_next + 1) % kNfHistory);
     if (nf_ignore) --nf_ignore;
     load_nf(nf);
+}
+
+void Hw::calibrate() {
+    if (rd(kArPhyAgcCtrl) & kArPhyAgcNf) return; // still measuring
+    take_nf();
     start_nf(false);
 
     if (!eep.open_loop()) return;
@@ -498,6 +521,73 @@ void Hw::calibrate() {
     pdadc_delta = delta;
     for (unsigned i = 1; i < kGainSteps; ++i)
         field(kArPhyTxGainTbl + i * 4, 0x0007F000u, static_cast<uint32_t>(gain[i] > delta ? gain[i] - delta : 0));
+}
+
+void Hw::start_cal(Cal kind) {
+    cal = kind;
+    cal_waits = 0;
+    if (kind == Cal::Done) return;
+    field(kArPhyTimingCtrl4, kArPhyCalLogCount, 10); // 2^15 samples
+    wr(kArPhyCalMode, static_cast<uint32_t>(kind));
+    rmw(kArPhyTimingCtrl4, 0, kArPhyDoCal);
+}
+
+bool Hw::run_calibration() {
+    if (cal == Cal::Done) return true;
+    if (rd(kArPhyAgcCtrl) & kArPhyAgcNf) return false; // one measurement at a time
+    if (rd(kArPhyTimingCtrl4) & kArPhyDoCal) {
+        if (++cal_waits < 30) return false;
+        rmw(kArPhyTimingCtrl4, kArPhyDoCal, 0);
+        start_cal(cal);
+        return false;
+    }
+    for (unsigned c = 0; c < 2; ++c) {
+        if (!(rx_chainmask >> c & 1)) continue;
+        uint32_t m[4];
+        for (unsigned i = 0; i < 4; ++i) m[i] = rd(kArPhyCalMeas + c * kChain + i * 4);
+        if (cal == Cal::Iq) correct_iq(c, m);
+        else if (cal == Cal::AdcGain) correct_adc_gain(c, m);
+        else correct_adc_dc(c, m);
+    }
+    if (cal == Cal::Iq) rmw(kArPhyTimingCtrl4, 0, kArPhyIqCorrEnable);
+    else rmw(kArPhyAdcCorr, 0, cal == Cal::AdcGain ? kArPhyAdcGainCorr : kArPhyAdcDcCorr);
+    start_cal(cal == Cal::AdcGain ? Cal::AdcDc : cal == Cal::AdcDc ? Cal::Iq : Cal::Done);
+    if (cal != Cal::Done) return false;
+    if (nf_pending) take_nf();
+    return true;
+}
+
+void Hw::correct_iq(unsigned chain, const uint32_t (&m)[4]) const {
+    const uint32_t power_i = m[0], power_q = m[1];
+    const bool negative = m[2] > 0x80000000u;
+    const uint32_t corr = negative ? 0u - m[2] : m[2];
+    const uint32_t div_i = (power_i / 2 + power_q / 2) / 128, div_q = power_q / 64;
+    if (!div_i || !div_q) return;
+    uint32_t i = corr / div_i & 0x3Fu;
+    if (!negative) i = 0x40u - i;
+    int q = static_cast<int>(power_i / div_q) - 64;
+    q = q > 15 ? 15 : q < -16 ? -16 : q;
+    field(kArPhyTimingCtrl4 + chain * kChain, 0x7E0u, i);
+    field(kArPhyTimingCtrl4 + chain * kChain, 0x01Fu, static_cast<uint32_t>(q));
+}
+
+// The converters work in pairs, the measured values are of the odd and the even samples of I, then of Q.
+void Hw::correct_adc_gain(unsigned chain, const uint32_t (&m)[4]) const {
+    if (!m[0] || !m[3]) return;
+    const uint32_t i = m[1] * 32u / m[0] & 0x3Fu, q = m[2] * 32u / m[3] & 0x3Fu;
+    rmw(kArPhyAdcCorr + chain * kChain, 0xFFFu, q | i << 6);
+}
+
+void Hw::correct_adc_dc(unsigned chain, const uint32_t (&m)[4]) const {
+    const uint32_t i = (m[1] - m[0]) * 2u >> 15 & 0x1FFu, q = (m[2] - m[3]) * 2u >> 15 & 0x1FFu;
+    rmw(kArPhyAdcCorr + chain * kChain, 0x3FFFF000u, q << 12 | i << 21);
+}
+
+bool Hw::raise_tx_trigger() {
+    if (tx_trigger >= 63) return false;
+    ++tx_trigger;
+    field(kArTxcfg, kArFtrig, tx_trigger);
+    return true;
 }
 
 } // namespace net::ath9k

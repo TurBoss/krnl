@@ -35,7 +35,7 @@ fi
 grep -v GOLDEN "$B/log"
 {
     sed '/^constexpr/q' $T/golden.h
-    sed -n 's/^GOLDEN //p' "$B/log" | paste -d' ' - - - - - - - - - - - | sed 's/^/    /'
+    sed -n 's/^GOLDEN //p' "$B/log" | paste -d' ' - - - | sed 's/^/    /'
     echo '};'
 } > "$B/golden.h"
 mv "$B/golden.h" $T/golden.h

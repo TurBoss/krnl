@@ -28,7 +28,7 @@ constexpr uint32_t  kArIerEnable       = 0x00000001u;
 
 constexpr uintptr_t kArTxcfg           = 0x0030; // TX DMA Config
 constexpr uint32_t  kArDmaSz128B       = 0x00000005u;
-constexpr uint32_t  kArFtrig512B       = 0x00000080u; // bytes in the FIFO before a frame starts
+constexpr uint32_t  kArFtrig           = 0x000003F0u; // 64 byte units in the FIFO before a frame starts
 
 constexpr uintptr_t kArRxcfg           = 0x0034; // RX DMA Config
 constexpr uintptr_t kArGtxto           = 0x0064; // Global TX timeout
@@ -152,6 +152,7 @@ constexpr uint32_t  kArRxFilterBeacon  = 1u << 4;
 constexpr uint32_t  kArRxFilterProm    = 1u << 5;
 constexpr uint32_t  kArRxFilterProbeReq = 1u << 7;
 constexpr uint32_t  kArRxFilterMyBeacon = 1u << 9; // bit 9 on AR5416/AR9280
+constexpr uint32_t  kArRxFilterBar     = 1u << 10; // compressed Block Ack requests
 constexpr uintptr_t kArMcastFil0       = 0x8040;
 constexpr uintptr_t kArMcastFil1       = 0x8044;
 constexpr uintptr_t kArDiagSw          = 0x8048; // Diagnostics / Crypto Bypass
@@ -163,6 +164,7 @@ constexpr uint32_t  kArDiagEncryptDis  = 1u << 3;
 constexpr uint32_t  kArDiagDecryptDis  = 1u << 4;
 constexpr uint32_t  kArDiagRxDis       = 1u << 5;
 constexpr uint32_t  kArDiagRxAbort     = 1u << 25;
+constexpr uintptr_t kArTsf             = 0x804C; // us, low half
 constexpr uintptr_t kArDefAntenna      = 0x8058;
 constexpr uintptr_t kArAesMuteMask1    = 0x8060;
 constexpr uintptr_t kArQosNoAck        = 0x8108;
@@ -204,6 +206,8 @@ constexpr uint32_t  kArAnTop2LocalBias = 1u << 21;
 constexpr uintptr_t kArPhyTest         = 0x9800;
 constexpr uintptr_t kArPhyTurbo        = 0x9804;
 constexpr uint32_t  kArPhyFcHt20       = 0x000003C0u; // HT_EN|SHORT_GI_40|WALSH|SINGLE_HT_LTF1 (AR9280)
+constexpr uint32_t  kArPhyFcHt40       = 1u << 2;
+constexpr uint32_t  kArPhyFcHt40Plus   = 1u << 4; // the secondary channel is the upper one
 constexpr uintptr_t kArPhyTiming3      = 0x9814;
 constexpr uintptr_t kArPhyActive       = 0x981C;
 constexpr uint32_t  kArPhyActiveEn     = 0x00000001u;
@@ -255,7 +259,17 @@ constexpr uintptr_t kArPhyFrameCtl     = 0x9944;
 constexpr uintptr_t kArPhySpurReg      = 0x994C;
 constexpr uintptr_t kArPhyTiming11     = 0x99A0;
 constexpr uintptr_t kArPhyExtCca0      = 0x99B8;
+constexpr uintptr_t kArPhyExtCca       = 0x99BC;
+constexpr uintptr_t kArPhyCh1ExtCca    = 0xA9BC;
 constexpr uintptr_t kArPhySfcorrExt    = 0x99C0;
+constexpr uintptr_t kArPhyAdcCorr      = 0x99B4;
+constexpr uint32_t  kArPhyAdcGainCorr  = 1u << 30;
+constexpr uint32_t  kArPhyAdcDcCorr    = 1u << 31;
+constexpr uintptr_t kArPhyCalMode      = 0x99F0; // 0: IQ, 1: ADC gain, 2: ADC offset
+constexpr uintptr_t kArPhyCalMeas      = 0x9C10; // 4 words
+constexpr uint32_t  kArPhyIqCorrEnable = 1u << 11; // of timing control 4
+constexpr uint32_t  kArPhyCalLogCount  = 0xF000u;
+constexpr uint32_t  kArPhyDoCal        = 1u << 16;
 constexpr uintptr_t kArPhyCckTxCtrl    = 0xA204;
 constexpr uintptr_t kArPhyGain2Ghz     = 0xA20C;
 constexpr uintptr_t kArPhyForceClkenCck = 0xA22C;
@@ -272,6 +286,9 @@ constexpr uintptr_t kArPhyTxGainTbl    = 0xA300;
 constexpr uintptr_t kArPhyPowerRate5   = 0xA38C;
 constexpr uintptr_t kArPhyPowerRate6   = 0xA390;
 constexpr uintptr_t kArPhyPowerSub     = 0xA3C8;
+constexpr uintptr_t kArPhyPowerRate7   = 0xA3CC;
+constexpr uintptr_t kArPhyPowerRate8   = 0xA3D0;
+constexpr uintptr_t kArPhyPowerRate9   = 0xA3D4;
 constexpr uintptr_t kArPhyXpaCfg       = 0xA3D8;
 
 // --- Hardware Rate Codes (AR5416 / AR9280) ---
@@ -291,8 +308,9 @@ struct alignas(16) Ar5416TxDesc {
     uint32_t ds_data;
     uint32_t ds_ctl[12];
     uint32_t ds_txstatus[10];
+    uint32_t pad[8]; // the 96 bytes of the chip must not cross a page
 };
-static_assert(sizeof(Ar5416TxDesc) == 96, "AR5416 TX descriptor must be 96 bytes");
+static_assert(sizeof(Ar5416TxDesc) == 128);
 
 struct alignas(16) Ar5416RxDesc {
     uint32_t ds_link;
@@ -306,8 +324,14 @@ static_assert(sizeof(Ar5416RxDesc) == 64, "AR5416 RX descriptor must be 64 bytes
 // TX descriptor bits
 constexpr uint32_t kTxCtl0ClrDestMask = 1u << 24;
 constexpr uint32_t kTxCtl0IntrReq     = 1u << 29;
+constexpr uint32_t kTxCtl0Rts         = 1u << 22;
 constexpr uint32_t kTxCtl1NoAck    = 1u << 24;
+constexpr uint32_t kTxCtl1MoreAggr = 1u << 29;
+constexpr uint32_t kTxCtl1Aggr     = 1u << 30;
+constexpr uint32_t kTxCtl2Duration = 1u << 15; // the chip fills in the duration field
+constexpr uint32_t kTxSt0BlockAck  = 1u << 30; // status 3 and 4 hold the bitmap
 constexpr uint32_t kTxSt1Ok        = 1u << 0;
+constexpr uint32_t kTxSt1Underrun  = 1u << 2 | 1u << 16 | 1u << 17;
 constexpr uint32_t kTxSt9Done      = 1u << 0;
 
 // RX descriptor bits
@@ -318,5 +342,6 @@ constexpr uint32_t kRxSt8FrameOk   = 1u << 1;
 constexpr uint32_t kRxSt8CrcErr    = 1u << 2;
 constexpr uint32_t kRxSt8DecCrcErr = 1u << 3;
 constexpr uint32_t kRxSt8PhyErr    = 1u << 4;
+constexpr uint32_t kRxSt8MoreAggr  = 1u << 16; // without a signal level
 
 } // namespace net::ath9k

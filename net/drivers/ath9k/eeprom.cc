@@ -87,16 +87,27 @@ void Eeprom::swap_fields() {
     }
 }
 
-RatePower Eeprom::rate_power(uint16_t freq, unsigned chains, int limit) const {
+RatePower Eeprom::rate_power(uint16_t freq, int secondary, unsigned chains, int limit) const {
     const bool is_2g = freq < 4800;
+    const auto center = static_cast<uint16_t>(freq + 10 * secondary), ext = static_cast<uint16_t>(freq + 20 * secondary);
     RatePower p{};
+    int ext_ofdm[4]{}, ext_cck[4]{};
     if (is_2g) {
         target_power(d.target_cck, freq, true, p.cck);
         target_power(d.target_2g, freq, true, p.ofdm);
         target_power(d.target_2g_ht20, freq, true, p.ht20);
+        if (secondary) {
+            target_power(d.target_2g_ht40, center, true, p.ht40);
+            target_power(d.target_cck, ext, true, ext_cck);
+            target_power(d.target_2g, ext, true, ext_ofdm);
+        }
     } else {
         target_power(d.target_5g, freq, false, p.ofdm);
         target_power(d.target_5g_ht20, freq, false, p.ht20);
+        if (secondary) {
+            target_power(d.target_5g_ht40, center, false, p.ht40);
+            target_power(d.target_5g, ext, false, ext_ofdm);
+        }
     }
     int antenna = 0;
     for (uint8_t g : modal(is_2g).antenna_gain) antenna = max(antenna, g);
@@ -106,15 +117,22 @@ RatePower Eeprom::rate_power(uint16_t freq, unsigned chains, int limit) const {
     limit = min(max(limit, 0), kMaxRatePower);
 
     // Without a country the strictest band edge of all regulatory groups applies.
-    auto cap = [&](uint8_t mode, int* v, unsigned n) {
+    auto cap = [&](uint8_t mode, uint16_t at, int* v, unsigned n) {
         int most = limit;
         for (unsigned i = 0; i < kCtls && d.ctl_index[i]; ++i)
-            if ((d.ctl_index[i] & 0x0F) == mode) most = min(most, edge_power(d.ctl[i][chains - 1], freq, is_2g));
+            if ((d.ctl_index[i] & 0x0F) == mode) most = min(most, edge_power(d.ctl[i][chains - 1], at, is_2g));
         for (unsigned i = 0; i < n; ++i) v[i] = min(v[i], most);
     };
-    if (is_2g) cap(1, p.cck, 4);
-    cap(is_2g ? 2 : 0, p.ofdm, 4);
-    cap(is_2g ? 5 : 6, p.ht20, 8);
+    if (is_2g) cap(1, freq, p.cck, 4);
+    cap(is_2g ? 2 : 0, freq, p.ofdm, 4);
+    cap(is_2g ? 5 : 6, freq, p.ht20, 8);
+    if (secondary) {
+        if (is_2g) cap(1, ext, ext_cck, 1);
+        cap(is_2g ? 2 : 0, ext, ext_ofdm, 1);
+        cap(is_2g ? 7 : 8, center, p.ht40, 8);
+        p.ext_ofdm = ext_ofdm[0];
+        p.ext_cck = ext_cck[0];
+    }
     return p;
 }
 

@@ -354,16 +354,25 @@ up to a minute, until `disconnect`; `auto_reconnect off` stops that.
 
 ### Atheros AR9280
 
-`ath9k` drives the PCI Express card `168c:002a` without firmware, at 2.4 and 5 GHz, with the rates of 802.11a/b/g
-(data at 24 Mb/s and below). Each channel starts with a full reset, the board values and transmit power of the EEPROM;
-a card whose EEPROM has a wrong checksum is refused. The noise floor is measured again every 30 seconds. 802.11n, the
-adaptive noise immunity and the I/Q calibration are not implemented.
+`ath9k` drives the PCI Express card `168c:002a` without firmware, at 2.4 and 5 GHz, with the rates of 802.11a/b/g/n.
+Each channel starts with a full reset, the board values and transmit power of the EEPROM; a card whose EEPROM has a
+wrong checksum is refused. The noise floor is measured again every 30 seconds, the I/Q and ADC mismatch of the receiver
+once enough frames have arrived and again every 20 minutes. The adaptive noise immunity is not implemented.
 
-`hw_diag` in the status file has frames received and dropped (checksum, PHY and other errors), frames sent,
-acknowledged and failed, resets, and the noise floor of both chains in dBm. It also says when the radio switch is off.
+802.11n needs an open or a WPA2 network with CCMP. The driver uses 40 MHz if the access point offers it, two streams if
+the board has two chains, and the short guard interval at 40 MHz: up to 130 Mb/s at 20 MHz and 300 Mb/s at 40 MHz. An
+802.11ac access point is joined the same way. Under a Block Ack agreement up to eight frames go out as one aggregate.
+Those that the access point did not get are sent again, after ten times it is told not to wait for them. The driver
+keeps the share of frames that arrive for each rate and tries another one every 50 ms.
 
-`tests/host/ath9k-test` compares the registers after a channel change with those that Linux 7.3 sets, and runs the
-rings on a model of the DMA engines. `linux_ref.sh` there renews the comparison from a Linux source tree.
+`hw_diag` in the status file starts with the mode, such as `HT40 nss=2`, the state of the agreements (`ba=TR`), the
+aggregates sent and answered. Then come the frames received and dropped (checksum, PHY and other errors), frames sent,
+acknowledged, sent again and failed, resets, and the noise floor of both chains in dBm. It also says when the radio
+switch is off.
+
+`tests/host/ath9k-test` compares the registers after a channel change and after the calibration, and the transmit
+descriptors, with those of Linux 7.3. It also runs the rings on a model of the DMA engines with an access point that
+loses frames. `linux_ref.sh` there renews the comparison from a Linux source tree.
 
 ### Intel Wireless-AC 8265
 

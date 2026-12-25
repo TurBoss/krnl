@@ -77,6 +77,8 @@ struct RatePower {
     int ofdm[4];  // 6..24, 36, 48, 54 Mbit/s
     int cck[4];   // 1, 2, 5.5, 11 Mbit/s
     int ht20[8];
+    int ht40[8];  // the following only with a secondary channel
+    int ext_ofdm, ext_cck; // lowest rate on the secondary channel
 };
 
 struct Eeprom {
@@ -113,8 +115,9 @@ struct Eeprom {
         return nullptr;
     }
 
-    // `limit` is the radiated power in half dB, `chains` the number of transmitting chains.
-    RatePower rate_power(uint16_t freq, unsigned chains, int limit) const;
+    // `limit` is the radiated power in half dB, `chains` the number of transmitting chains, `secondary` the
+    // direction of the second 20 MHz channel or 0. The functions below take the center of both channels.
+    RatePower rate_power(uint16_t freq, int secondary, unsigned chains, int limit) const;
     // PDADC table and gain boundaries of the power detector for one chain
     void pdadc(uint16_t freq, unsigned chain, uint8_t out[kPdadcValues], uint16_t bounds[kPdGains]) const;
     // Open loop control: power in half dB and the wanted gain of the nearest calibrated channel

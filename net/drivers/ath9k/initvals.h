@@ -1,4 +1,4 @@
-// Atheros AR9280 v2.0 (Merlin 2.0) hardware initialization tables (2.4 GHz & 5 GHz 20 MHz)
+// Atheros AR9280 v2.0 (Merlin 2.0) hardware initialization tables (2.4 GHz & 5 GHz)
 // Derived from Linux ath9k ar9002_initvals.h (Copyright (c) 2010-2011 Atheros Communications Inc., ISC)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
@@ -297,6 +297,21 @@ constexpr RegVal kAr9280FastClock5g[] = {
     {0x801c, 0x148ec02bu}, {0x8318, 0x000044c0u}, {0x9820, 0x02020200u}, {0x9824, 0x01000f0fu},
     {0x9828, 0x0b020001u}, {0x9834, 0x00000f0fu}, {0x9844, 0x03721821u}, {0x9914, 0x00000898u},
     {0x9918, 0x0000000bu},
+};
+
+// 2G_HT40 column of ar9280Modes_9280_2, where it differs from 2G_HT20
+constexpr RegVal kAr9280Ht40At2g[] = {
+    {0x1030, 0x000002c0u}, {0x1070, 0x00000318u}, {0x10b0, 0x00007c70u}, {0x8014, 0x10801600u},
+    {0x801c, 0x12e00057u}, {0x8318, 0x00006880u}, {0x9804, 0x000003c4u}, {0x9850, 0x6d4000e2u},
+    {0x985c, 0x3139605eu}, {0x9914, 0x00001130u}, {0x9918, 0x00000268u}, {0xa230, 0x00000210u},
+    {0xa23c, 0x13c88001u}, {0xa388, 0x08000000u},
+};
+
+// 5G_HT40 column of ar9280Modes_9280_2 with ar9280Modes_fast_clock_9280_2, where it differs from 5G_HT20
+constexpr RegVal kAr9280Ht40At5g[] = {
+    {0x1030, 0x000004d0u}, {0x1070, 0x00000318u}, {0x10b0, 0x00001fa0u}, {0x8014, 0x08980898u},
+    {0x801c, 0x148ec057u}, {0x8318, 0x00008980u}, {0x9804, 0x000003c4u}, {0x9850, 0x6d4000e2u},
+    {0x985c, 0x3139605eu}, {0x9914, 0x00001130u}, {0x9918, 0x00000016u},
 };
 
 // ar9280Modes_backoff_13db_rxgain_9280_2
