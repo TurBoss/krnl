@@ -1,13 +1,14 @@
 #!/bin/sh
-# mk-usb-image.sh KERNEL ROOT_DIR OUT [SIZE_MIB] [NETWORK_FILE]: disk image that a PC BIOS boots from a USB stick
+# mk-usb-image.sh KERNEL ROOT_DIR OUT [SIZE_MIB] [NETWORK_FILE] [DOS_DIR...]: disk image that a PC BIOS boots from a USB stick
 #
 # MBR and GRUB in the gap before the only partition, ext2 with the kernel and the programs of ROOT_DIR.
-# NETWORK_FILE becomes /etc/network, only readable by root.
+# NETWORK_FILE (or "") becomes /etc/network, only readable by root. Each DOS_DIR goes to /dos, in small letters.
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 set -eu
 [ $# -ge 3 ] || { sed -n '2s/^# //p' "$0" >&2; exit 2; }
 kernel=$1 root=$2 out=$3 mib=${4:-256} network=${5:-}
+shift $(($# < 5 ? $# : 5)) # the rest are DOS directories
 export PATH="$PATH:/sbin:/usr/sbin"
 for g in /usr/lib64/grub/i386-pc /usr/lib/grub/i386-pc; do [ -f "$g/boot.img" ] && break; done
 [ -f "$g/boot.img" ] || { echo "GRUB for i386-pc is missing" >&2; exit 1; }
@@ -57,6 +58,12 @@ menuentry "krnl, VGA text" {
 }
 EOF
 [ -z "$network" ] || cp "$network" "$work/root/etc/network"
+for dir; do
+    name=$(basename "$dir" | tr 'A-Z' 'a-z')
+    mkdir -p "$work/root/dos"
+    [ ! -e "$work/root/dos/$name" ] || { echo "/dos/$name is there twice" >&2; exit 1; }
+    cp -r "$dir" "$work/root/dos/$name"
+done
 
 mke2fs -q -t ext2 -b 4096 -O none,filetype -L krnl -U "$uuid" -E root_owner=0:0 -F -d "$work/root" "$work/ext2.img" $((mib - 1))M
 # The files belong to the user who built them, secrets must not.
