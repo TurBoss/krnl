@@ -960,7 +960,9 @@ void case_wrap_modes() {
             const float tc[4][2] = {{-1.3f, -1.2f}, {2.3f, -1.2f}, {2.3f, 2.2f}, {-1.3f, 2.2f}};
             for (int k = 0; k < 4; ++k) {
                 pos.insert(pos.end(), {qd[k][0], qd[k][1], 0, 1});
-                col.insert(col.end(), {tc[k][0] + 0.013f, tc[k][1] + 0.007f, frand(-0.6f, 1.6f), 1});
+                // r below 0.5 at two corners, above at the others: the 3D texture's interior is always crossed (all
+                // corners beyond 1 drew only the border colour: round seed 7920 once line stipple shifted the numbers)
+                col.insert(col.end(), {tc[k][0] + 0.013f, tc[k][1] + 0.007f, k & 1 ? frand(0.5f, 1.6f) : frand(-0.6f, 0.5f), 1});
             }
             sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 16);
             sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR32G32B32A32Float);
