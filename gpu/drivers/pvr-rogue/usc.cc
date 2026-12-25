@@ -1120,7 +1120,12 @@ struct Compiler {
     uint8_t input_temp[4][4]{};
     uint32_t next_temp = 4;
     uint32_t num_targets = 1;
-    uint32_t out_written[kMaxColorTargets]{};
+    // output slots: colour targets 0..3 and the second colour of dual-source blending (Sem::kColor1)
+    static constexpr uint32_t kMaxOutputs = kMaxColorTargets + 1u;
+    uint32_t out_written[kMaxOutputs]{};
+    uint8_t out_tbase[kMaxOutputs]{}; // first of the slot's four temps
+    int8_t target_slot[kMaxColorTargets] = {-1, -1, -1, -1};
+    int32_t src1_slot = -1;
     uint8_t out_reg[kMaxColorTargets]{};
     bool failed = false;
     uint8_t one_tmp = 0xffu, zero_tmp = 0xffu;
@@ -1562,12 +1567,12 @@ struct Compiler {
                 }
             } else {
                 const uint32_t oidx = in.dst.index;
-                if (oidx >= num_targets) {
+                if (oidx >= ir.outputs.size()) {
                     fail("output index out of range");
                     return false;
                 }
                 uint8_t ins3[16]{};
-                const uint32_t mn = enc_mov(ins3, temp(static_cast<uint16_t>(4u * oidx + c)),
+                const uint32_t mn = enc_mov(ins3, temp(static_cast<uint16_t>(out_tbase[oidx] + c)),
                                             temp(res_base + c));
                 if (!emit(ins3, mn)) return false;
                 out_written[oidx] |= 1u << c;
@@ -1848,7 +1853,7 @@ struct Compiler {
             return false;
         }
         const bool dst_temp = in.dst.file == gpu::shader::File::kTemp;
-        const bool dst_out = in.dst.file == gpu::shader::File::kOutput && in.dst.index < num_targets;
+        const bool dst_out = in.dst.file == gpu::shader::File::kOutput && in.dst.index < ir.outputs.size();
         if ((!dst_temp && !dst_out) || in.dst.mask == 0u ||
             in.dst.rel != gpu::shader::kNoRel ||
             (dst_temp && in.dst.index >= kMaxIrTemps)) {
@@ -1920,7 +1925,7 @@ struct Compiler {
             return true;
         }
         if (d.file == gpu::shader::File::kOutput) {
-            if (d.index >= num_targets) {
+            if (d.index >= ir.outputs.size()) {
                 fail("output index out of range");
                 return false;
             }
@@ -1931,7 +1936,7 @@ struct Compiler {
                 to_internal = true;
                 return true;
             }
-            result = temp(static_cast<uint16_t>(4u * d.index + comp));
+            result = temp(static_cast<uint16_t>(out_tbase[d.index] + comp));
             return true;
         }
         fail("unsupported destination file");
@@ -1948,7 +1953,7 @@ struct Compiler {
             n = enc_min(ins, result, result, c1);
             if (!emit(ins, n)) return false;
             if (to_internal) {
-                n = enc_mov(ins, temp(static_cast<uint16_t>(4u * d.index + comp)), result);
+                n = enc_mov(ins, temp(static_cast<uint16_t>(out_tbase[d.index] + comp)), result);
                 if (!emit(ins, n)) return false;
             } else if (d.file == gpu::shader::File::kTemp && !hazard_) {
                 uint8_t& slot = temp_map[d.index][comp];
@@ -1960,7 +1965,7 @@ struct Compiler {
                 }
             }
         }
-        if (d.file == gpu::shader::File::kOutput && d.index < num_targets && (d.mask & (1u << comp)))
+        if (d.file == gpu::shader::File::kOutput && d.index < ir.outputs.size() && (d.mask & (1u << comp)))
             out_written[d.index] |= 1u << comp;
         return true;
     }
@@ -2203,6 +2208,7 @@ struct Compiler {
                       uint8_t one_t, uint8_t& out_t) {
         const uint8_t src_c = static_cast<uint8_t>(src_base + c), src_a = static_cast<uint8_t>(src_base + 3u);
         const uint8_t dst_c = static_cast<uint8_t>(dst_base + c);
+        const uint8_t s1_c = static_cast<uint8_t>(4u * num_targets + c), s1_a = static_cast<uint8_t>(4u * num_targets + 3u);
         switch (factor) {
         case 0: out_t = zero_tmp; return true;                   // Zero
         case 1: out_t = one_t; return true;                      // One
@@ -2239,6 +2245,10 @@ struct Compiler {
             out_t = v;
             return true;
         }
+        case 15: out_t = s1_c; return true;                          // Src1Color (one target: temps 4..7)
+        case 16: return blend_one_minus(s1_c, one_t, out_t);         // OneMinusSrc1Color
+        case 17: out_t = s1_a; return true;                          // Src1Alpha
+        case 18: return blend_one_minus(s1_a, one_t, out_t);         // OneMinusSrc1Alpha
         default:
             fail("unsupported blend factor");
             return false;
@@ -2335,8 +2345,9 @@ struct Compiler {
         uint8_t one_t = 0xffu, zero_t = 0xffu;
         if (!const_temp(0x3f800000u, one_t) || !const_temp(0u, zero_t)) return false;
         zero_tmp = zero_t;
-        // fixed point targets blend the colour clamped to [0, 1] (GL 4.6 section 17.3.6.1)
-        for (uint32_t c = 0; blend.enable && blend.out.norm && c < 4u; ++c) {
+        // fixed point targets blend the colours clamped to [0, 1], the second colour too (GL 4.6 section 17.3.6.1)
+        const uint32_t nclamp = blend.dual_source() ? 8u : 4u;
+        for (uint32_t c = 0; blend.enable && blend.out.norm && c < nclamp; ++c) {
             uint8_t ins[16];
             const Reg r = temp(static_cast<uint16_t>(src + c));
             if (!emit(ins, enc_mul(ins, r, r, temp(one_t), true))) return false;
@@ -2419,21 +2430,37 @@ struct Compiler {
             fail("not a fragment shader");
             return false;
         }
-        if (ir.outputs.empty() || ir.outputs.size() > kMaxColorTargets) {
+        if (ir.outputs.empty() || ir.outputs.size() > kMaxOutputs) {
             fail("unsupported fragment output count");
             return false;
         }
         out.shared_units = 0u;
         for (const auto& sm : ir.samplers)
             if (sm.unit < kMaxTextureUnits && sm.unit + 1u > out.shared_units) out.shared_units = sm.unit + 1u;
+        // targets by the semantic index, whatever the order of the declarations
         num_targets = 0;
-        for (const auto& o : ir.outputs) {
-            if (o.sem != gpu::shader::Sem::kColor || o.index >= kMaxColorTargets || o.mask != 0xfu) {
-                fail("fragment output must be kColor0..3 vec4");
+        for (uint32_t s = 0; s < ir.outputs.size(); ++s) {
+            const auto& o = ir.outputs[s];
+            const bool color = o.sem == gpu::shader::Sem::kColor && o.index < kMaxColorTargets && target_slot[o.index] < 0;
+            const bool color1 = o.sem == gpu::shader::Sem::kColor1 && o.index == 0u && src1_slot < 0;
+            if ((!color && !color1) || o.mask != 0xfu) {
+                fail("fragment output must be kColor0..3 or kColor1 vec4");
                 return false;
             }
+            if (color1) {
+                src1_slot = static_cast<int32_t>(s);
+                continue;
+            }
+            target_slot[o.index] = static_cast<int8_t>(s);
             if (o.index + 1u > num_targets) num_targets = o.index + 1u;
         }
+        if (!num_targets) {
+            fail("fragment output must be kColor0..3 or kColor1 vec4");
+            return false;
+        }
+        for (uint32_t t = 0; t < num_targets; ++t)
+            if (target_slot[t] >= 0) out_tbase[target_slot[t]] = static_cast<uint8_t>(4u * t);
+        if (src1_slot >= 0) out_tbase[src1_slot] = static_cast<uint8_t>(4u * num_targets);
         out.num_targets = num_targets;
         FragOut outs[kMaxColorTargets];
         for (uint32_t t = 0; t < num_targets; ++t) outs[t] = blends[t].out;
@@ -2441,7 +2468,7 @@ struct Compiler {
             fail("colour targets beyond the output registers");
             return false;
         }
-        next_temp = 4u * num_targets;
+        next_temp = 4u * num_targets + (src1_slot >= 0 ? 4u : 0u);
         if (ir.inputs.size() > 4u) {
             fail("unsupported number of fragment inputs");
             return false;
@@ -2650,11 +2677,15 @@ struct Compiler {
         }
         out.target_mask = 0u;
         for (uint32_t t = 0; t < num_targets; ++t) {
-            if (out_written[t] != 0xfu) {
+            if (target_slot[t] < 0 || out_written[target_slot[t]] != 0xfu) {
                 fail("fragment output components not all written");
                 return false;
             }
             out.target_mask |= 1u << t;
+        }
+        if (blends[0].dual_source() && (num_targets != 1u || src1_slot < 0 || out_written[src1_slot] != 0xfu)) {
+            fail("dual-source blending without one target and a written second colour");
+            return false;
         }
         for (uint32_t t = 0; t < num_targets; ++t) {
             if (!emit_blend(t)) return false;

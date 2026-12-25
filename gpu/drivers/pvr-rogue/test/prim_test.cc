@@ -148,12 +148,24 @@ Sh* vs_shader(bool psize, bool clip = false) {
 
 // kTex2: the product of units 0 and 1 at generic 0; kTexU1: unit 1 alone times the colour; kAllUnits: samplers declared on
 // every unit of the driver; kMrt: targets colour, colour.zxyw, generic 0, colour times generic 0
-enum class Fs { kColor, kPointCoord, kMixed, kFragCoord, kFrontFace, kTex2, kTexU1, kAllUnits, kMrt };
+// kDual: colour and the second colour generic 0; kMrtRev: kMrt with the outputs declared from the last target down
+enum class Fs { kColor, kPointCoord, kMixed, kFragCoord, kFrontFace, kTex2, kTexU1, kAllUnits, kMrt, kDual, kMrtRev };
 Sh* fs_shader(Fs k, S::Interp gen = S::Interp::kSmooth, bool early = false, uint32_t targets = 1) {
     Sh* s = new Sh;
     S::Module& m = s->m;
     m.stage = S::Stage::kFragment;
     m.early_depth = early;
+    if (k == Fs::kMrtRev) {
+        const uint32_t col = m.input(S::Sem::kColor, 0), g = m.input(S::Sem::kGeneric, 0, gen);
+        for (uint32_t t = targets; t-- > 0;) {
+            const uint32_t o = m.output(S::Sem::kColor, t);
+            if (t == 0) m.emit(S::Op::kMov, S::odst(o), S::isrc(col));
+            if (t == 1) m.emit(S::Op::kMov, S::odst(o), S::isrc(col, S::swz(2, 0, 1, 3)));
+            if (t == 2) m.emit(S::Op::kMov, S::odst(o), S::isrc(g));
+            if (t == 3) m.emit(S::Op::kMul, S::odst(o), S::isrc(col), S::isrc(g));
+        }
+        return finish(s);
+    }
     const uint32_t out = m.output(S::Sem::kColor, 0);
     const uint32_t col = m.input(S::Sem::kColor, 0);
     switch (k) {
@@ -202,6 +214,13 @@ Sh* fs_shader(Fs k, S::Interp gen = S::Interp::kSmooth, bool early = false, uint
         if (targets > 3) m.emit(S::Op::kMul, S::odst(m.output(S::Sem::kColor, 3)), S::isrc(col), S::isrc(g));
         break;
     }
+    case Fs::kDual: {
+        const uint32_t g = m.input(S::Sem::kGeneric, 0, gen);
+        m.emit(S::Op::kMov, S::odst(out), S::isrc(col));
+        m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kColor1, 0)), S::isrc(g));
+        break;
+    }
+    case Fs::kMrtRev: break;
     case Fs::kAllUnits:
         for (uint8_t u = 0; u < R::usc::kMaxTextureUnits; ++u) m.sampler(u, S::TexTarget::k2D);
         m.emit(S::Op::kMov, S::odst(out), S::isrc(col));
@@ -242,7 +261,7 @@ struct Case {
     bool early = false;            // early fragment tests
     uint32_t pitch_pad = 0;        // pixels past the width in a row
     uint32_t targets = 1;          // colour targets of kMrt, each with a blend kind (0 none, 1 alpha, 2 add, 3 modulate,
-                                   // 4 constant colour, 5 destination alpha)
+                                   // 4 constant colour, 5 destination alpha, 6 and 7 second colour)
     uint8_t kinds[4]{}, masks[4] = {0xf, 0xf, 0xf, 0xf};
     abi::PipeFmt fmts[4] = {abi::PipeFmt::kNone, abi::PipeFmt::kNone, abi::PipeFmt::kNone, abi::PipeFmt::kNone}; // kNone: fmt
     float blend_color[4] = {};
@@ -253,9 +272,11 @@ struct Case {
 // Blending of a colour target of kind k (Case::kinds)
 void target_blend(P::Blend& b, uint32_t k) {
     using F = abi::PipeBlendFactor;
-    static const F kSrc[6] = {F::kOne, F::kSrcAlpha, F::kOne, F::kDstColor, F::kConstColor, F::kOneMinusDstAlpha},
-                   kDst[6] = {F::kZero, F::kOneMinusSrcAlpha, F::kOne, F::kZero, F::kOneMinusConstAlpha, F::kDstAlpha};
-    b.enable = k != 0, b.src_rgb = b.src_a = kSrc[k % 6], b.dst_rgb = b.dst_a = kDst[k % 6];
+    static const F kSrc[8] = {F::kOne, F::kSrcAlpha, F::kOne, F::kDstColor, F::kConstColor, F::kOneMinusDstAlpha,
+                              F::kSrc1Color, F::kSrc1Alpha},
+                   kDst[8] = {F::kZero, F::kOneMinusSrcAlpha, F::kOne, F::kZero, F::kOneMinusConstAlpha, F::kDstAlpha,
+                              F::kOneMinusSrc1Alpha, F::kOneMinusSrc1Color};
+    b.enable = k != 0, b.src_rgb = b.src_a = kSrc[k % 8], b.dst_rgb = b.dst_a = kDst[k % 8];
 }
 
 // Linear RGBA8 8x8 textures of the kTex2 program on units 0 and 1, nearest and repeating, in the model's memory
@@ -917,6 +938,30 @@ void formats() {
     run_clear(abi::PipeFmt::kB5G6R5Unorm, 1, "clear target layout or format");
 }
 
+// Dual-source blending: the second colour (generic 0, beyond [0, 1]) in the factors of target 0 in every format; with
+// two targets declined
+void dual_source() {
+    for (const abi::PipeFmt f : kTargetFmts)
+        for (uint8_t k = 6; k < 8; ++k) {
+            Case c("dual-source blending");
+            c.fmt = f, c.fs = Fs::kDual, c.count = 3 * (1 + rnd(4)), c.kinds[0] = k;
+            std::vector<float> v = random_verts(c.count, true, 1.0f, 1, 1);
+            for (size_t i = 0; i < v.size(); i += 12)
+                for (size_t j = 8; j < 12; ++j) v[i + j] = v[i + j] * 2.0f - 0.5f;
+            run_case(c, k == 6 ? wide_colours(v) : v);
+        }
+    Case n("dual-source blending into two targets");
+    n.fs = Fs::kMrt, n.targets = 2, n.count = 3, n.kinds[0] = 6, n.decline = "blending or colour mask";
+    run_case(n, random_verts(3, true, 1.0f, 1, 1));
+    // outputs declared from the last target down
+    for (int i = 0; i < 8; ++i) {
+        Case r("colour targets declared in reverse");
+        r.fs = Fs::kMrtRev, r.targets = 2 + rnd(3), r.count = 3 * (1 + rnd(4));
+        for (uint32_t t = 0; t < r.targets; ++t) r.kinds[t] = static_cast<uint8_t>(rnd(6));
+        run_case(r, random_verts(r.count, true, 1.0f, 1, 1));
+    }
+}
+
 // The compiled program cache: one shader through draws that differ in a single key field each (colour mask, blending,
 // logic op, its operation, the target's output format), every draw against the software pipe
 void program_cache() {
@@ -1051,6 +1096,7 @@ int main(int argc, char** argv) {
     if (!targets_first) formats();
     stipple_units();
     if (!targets_first) color_targets();
+    dual_source();
     program_cache();
     clear_cache();
     blit_targets();

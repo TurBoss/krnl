@@ -726,10 +726,28 @@ the preserved destination, computes each component with scalar `mul`/`fma`
 for masked-off channels.  Supported blend factors are Zero, One, SrcColor,
 OneMinusSrcColor, DstColor, OneMinusDstColor, SrcAlpha, OneMinusSrcAlpha,
 DstAlpha, OneMinusDstAlpha, ConstColor, OneMinusConstColor, ConstAlpha,
-OneMinusConstAlpha and SrcAlphaSaturate with Add, Subtract, ReverseSubtract,
-Min and Max equations and separate RGB/alpha factors/equations; blend
-constants are materialized as immediates.  Logic ops, dual-source factors and
-additional blend slots/render targets are declined before submission.
+OneMinusConstAlpha, SrcAlphaSaturate and the second colour factors
+Src1Color, OneMinusSrc1Color, Src1Alpha and OneMinusSrc1Alpha with Add,
+Subtract, ReverseSubtract, Min and Max equations and separate RGB/alpha
+factors/equations; blend constants are materialized as immediates.
+
+Dual-source blending (round 4) needs no hardware state: blending runs in
+the epilogue, so the second colour (`Sem::kColor1`) is one more vec4 of
+temps after the colour targets, read by the factors 15..18 and clamped
+to [0, 1] with the source colour on fixed point targets (GL 4.6
+17.3.6.1). `kPipeFeatDualSrc` is advertised with one dual-source draw
+buffer (GL_MAX_DUAL_SOURCE_DRAW_BUFFERS 1); a second colour factor with
+more than one target is declined ("blending or colour mask"), and the
+compiler refuses a dual-source blend without one target and a written
+second colour. Mesa sets dualSrcBlend false, so nothing of the hardware
+is involved beyond the plain epilogue.
+
+The compiler places the colour outputs by their semantic index, not by
+the order of the declarations: before round 4, colour 0 declared after
+colour 1 drew each into the other's target (prim_test "colour targets
+declared in reverse" draws two to four targets declared from the last
+down). A repeated declaration of a target or of the second colour is
+refused.
 
 The render context, HWRTDATA, HWRTDATA_COMMON, freelists and context-switch
 state are initialized once and persist across draws; only the per-draw CCB
@@ -1228,7 +1246,8 @@ pipe notices, never silently. Refused today, with the reason given:
   primitives").
 - Draws with an active primitive or statistics query ("primitive or
   statistics queries").
-- Dual-source blending ("blending or colour mask"), depth bounds,
+- Dual-source blending into more than one target ("blending or colour
+  mask"), depth bounds,
   separate stencil surfaces
   (the ISP has two-sided stencil state; only a Z24S8 surface is drawn),
   minimum sample shading (no multisampling).
@@ -1340,7 +1359,7 @@ result, and a compute dispatch with code at `+0x8000` of the arena.
 
 Blending and colour mask stay on hardware for the supported factors and
 equations; logic ops run in the fragment program, per colour target as
-blending; dual-source factors are refused.  Texture support is limited to float samplers of 1D,
+blending; dual-source factors with one colour target.  Texture support is limited to float samplers of 1D,
 2D, rectangle, 3D, cube, 1D array and 2D array targets, with texel
 offsets except on cube maps; gather is refused and not advertised.
 The layered twiddled layout, array sampling, cube and layer views and the

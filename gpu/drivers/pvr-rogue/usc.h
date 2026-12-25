@@ -168,6 +168,8 @@ struct FragBlend {
     uint8_t logic_op = 3u; // abi::PipeLogicOp
     FragOut out{};
     bool active() const { return enable || logic || color_mask != 0xfu; }
+    // a factor of the second colour (Src1Color .. OneMinusSrc1Alpha, 15..18)
+    bool dual_source() const { return enable && (src_rgb >= 15u || dst_rgb >= 15u || src_a >= 15u || dst_a >= 15u); }
 };
 
 constexpr uint32_t kMaxTextureUnits = 8u;

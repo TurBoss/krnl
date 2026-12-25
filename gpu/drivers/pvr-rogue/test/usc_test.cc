@@ -736,6 +736,35 @@ void test_modern_usc_and_compute() {
         b[0].logic = true;
         assert(!usc::compile_fragment(m, p, false, b));
     }
+    // Dual-source blending: the second colour with one target; refused without it, with two targets, for a second
+    // kColor1 or a repeated target
+    {
+        namespace S = gpu::shader;
+        auto make = [](S::Module& m, bool c1, bool c1_twice, bool two, bool rep) {
+            m.stage = S::Stage::kFragment;
+            const uint32_t in = m.input(S::Sem::kColor, 0);
+            m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kColor, 0)), S::isrc(in));
+            if (c1) m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kColor1, 0)), S::isrc(in, S::swz(3, 2, 1, 0)));
+            if (two) m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kColor, 1)), S::isrc(in));
+            // a repeated declaration, written through its own slot
+            if (c1_twice || rep) {
+                m.outputs.push(m.outputs[c1_twice ? 1u : 0u]);
+                m.emit(S::Op::kMov, S::odst(static_cast<uint32_t>(m.outputs.size() - 1u)), S::isrc(in));
+            }
+        };
+        usc::FragBlend b[usc::kMaxColorTargets]{};
+        b[0].enable = true, b[0].src_rgb = b[0].src_a = 15u, b[0].dst_rgb = b[0].dst_a = 18u;
+        b[0].eq_rgb = b[0].eq_a = 0u, b[0].color_mask = 0xfu;
+        usc::FragProgram p{};
+        S::Module ok, none, twice, two, rep;
+        make(ok, true, false, false, false), make(none, false, false, false, false), make(twice, true, true, false, false);
+        make(two, true, false, true, false), make(rep, false, false, false, true);
+        assert(usc::compile_fragment(ok, p, false, b) && p.num_targets == 1u);
+        assert(!usc::compile_fragment(none, p, false, b) && !usc::compile_fragment(two, p, false, b));
+        assert(!usc::compile_fragment(twice, p, false, b) && !usc::compile_fragment(rep, p));
+        b[0].src_rgb = b[0].src_a = 1u, b[0].dst_rgb = b[0].dst_a = 0u;
+        assert(usc::compile_fragment(ok, p, false, b) && !b[0].dual_source());
+    }
     // Register recycling keeps temp count bounded across a long chain of dead temps.
     {
         gpu::shader::Module m;

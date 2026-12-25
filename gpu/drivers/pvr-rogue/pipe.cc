@@ -991,9 +991,11 @@ const char* frag_blend(const P::State& st, uint32_t t, pvr::rogue::RtFmt fmt, pv
         if (!no_logic) fb.logic = true, fb.logic_op = static_cast<uint8_t>(b.logic_op);
     } else if (b.enable) {
         const auto factor_ok = [](abi::PipeBlendFactor f) {
-            return static_cast<uint32_t>(f) <= static_cast<uint32_t>(abi::PipeBlendFactor::kSrcAlphaSaturate);
+            return static_cast<uint32_t>(f) <= static_cast<uint32_t>(abi::PipeBlendFactor::kOneMinusSrc1Alpha);
         };
-        if (b.dual_source() || !factor_ok(b.src_rgb) || !factor_ok(b.dst_rgb) || !factor_ok(b.src_a) || !factor_ok(b.dst_a) ||
+        // the second colour blends into target 0 alone (one dual-source draw buffer)
+        if ((b.dual_source() && (t != 0u || st.ncolor != 1u)) || !factor_ok(b.src_rgb) || !factor_ok(b.dst_rgb) ||
+            !factor_ok(b.src_a) || !factor_ok(b.dst_a) ||
             static_cast<uint32_t>(b.eq_rgb) > static_cast<uint32_t>(abi::PipeBlendEq::kMax) ||
             static_cast<uint32_t>(b.eq_a) > static_cast<uint32_t>(abi::PipeBlendEq::kMax))
             return "blending or colour mask";
@@ -1568,7 +1570,7 @@ void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
     c.hw_level       = c.level;
     // no stream output, multisampling or compute until the hardware paths exist (docs/pvr-rogue.md)
     c.features       = abi::kPipeFeatHw |
-                       abi::kPipeFeatFlowControl | abi::kPipeFeatInteger |
+                       abi::kPipeFeatFlowControl | abi::kPipeFeatInteger | abi::kPipeFeatDualSrc |
                        abi::kPipeFeatNpot | abi::kPipeFeatTex3d |
                        abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                        abi::kPipeFeatTexFloat | abi::kPipeFeatTexCompressed |
