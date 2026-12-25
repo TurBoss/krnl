@@ -3,10 +3,13 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "core/util/line_vs.h"
-#include "core/util/sw_pipe.h"
 #include "core/shader/interp.h"
+#include "core/util/line_vs.h"
+#include "core/util/sw_fmt.h"
+#include "core/util/sw_pipe.h"
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +21,7 @@ namespace {
 namespace S = gpu::shader;
 namespace P = gpu::pipe;
 namespace U = gpu::core::util;
+namespace ip = gpu::shader::interp;
 using F = abi::PipeFmt;
 
 int g_fails = 0, g_checks = 0;
@@ -27,7 +31,8 @@ void check(bool ok, const char* what, uint32_t a = 0, uint32_t b = 0) {
 }
 
 constexpr uint32_t kW = 128, kH = 64;
-constexpr uint64_t kVb = 0, kCorner = 0x4000, kIds = 0x4100, kInst = 0x4200, kColor = 0x10000, kDepth = 0x30000, kVram = 0x50000;
+constexpr uint64_t kVb = 0, kCorner = 0x4000, kIds = 0x4100, kInst = 0x4200, kIb = 0x4400, kColor = 0x10000, kDepth = 0x30000;
+constexpr uint64_t kVram = 0x50000;
 
 struct Vtx {
     float pos[4], col[4];
@@ -35,6 +40,7 @@ struct Vtx {
 
 struct Stats {
     uint32_t scenes = 0, smooth = 0, stipple = 0, both = 0, clipped = 0, pixels = 0, differ = 0, worst = 0, declined = 0, instanced = 0;
+    uint32_t indexed = 0, restarts = 0;
 };
 
 // VS: position from attribute 0, colour from attribute 1 scaled by a uniform and a branch; FS: the colour, a flat
@@ -191,6 +197,22 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     dr.prim = prim, dr.count = nv, dr.instances = ninst, dr.base_instance = binst;
     // some draws start further into the buffer
     if (ids && rnd(2)) dr.first = 1 + rnd(4), dr.count = nv > dr.first ? nv - dr.first : 0;
+    // indexed draws: 8, 16 or 32-bit indices from a base vertex, restarted strips, the ends' values read from memory
+    const bool indexed = !dir && rnd(3) == 0;
+    const uint32_t nb = indexed ? 1u << rnd(3) : 0;
+    if (indexed) {
+        const uint32_t bv = rnd(std::min(nv, 3u)), ni = (prim == abi::PipePrim::kLineLoop ? 3 : 2) + rnd(14);
+        dr.indexed = true, dr.base_vertex = static_cast<int32_t>(bv), dr.first = rnd(3), dr.count = ni;
+        st.ib.mem = {kIb, uint64_t{dr.first + ni} * nb}, st.ib.index_bytes = nb;
+        st.ib.restart = prim == abi::PipePrim::kLineStrip && rnd(2);
+        st.ib.restart_index = nb == 4 && rnd(2) ? 0xffffffffu : nb == 4 ? rnd(nv - bv) : (1u << 8 * nb) - 1;
+        for (uint32_t i = 0; i < dr.first + ni; ++i) {
+            uint32_t x = rnd(nv - bv);
+            if (st.ib.restart && rnd(5) == 0) x = st.ib.restart_index;
+            std::memcpy(ref.data() + kIb + i * nb, &x, nb), std::memcpy(got.data() + kIb + i * nb, &x, nb);
+        }
+        ++stats.indexed, stats.restarts += st.ib.restart;
+    }
 
     P::Clear cl;
     cl.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
@@ -209,6 +231,13 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     lo.zclamped = true;
     lo.flat = flat ? 1u << 2 : 0u; // the VS's third output, generic 1
     lo.same = divisor ? 1u << 1 : 0u; // the second input, generic 1
+    if (indexed) {
+        lo.pull.index_bytes = static_cast<uint8_t>(nb), lo.pull.index_unit = 0, lo.pull.restart = st.ib.restart;
+        lo.pull.attribs = divisor ? 1u : 3u, lo.pull.unit[0] = lo.pull.unit[1] = 1;
+        lo.pull.fmt[0] = lo.pull.fmt[1] = F::kR32G32B32A32Float;
+        // the indices' buffer in whole dwords
+        xs.gfx_sbuf[0][0] = {kIb, (st.ib.mem.size + 3) & ~uint64_t{3}}, xs.gfx_sbuf[0][1] = st.vb[0].mem;
+    }
     S::Module xvs, xfs;
     uint16_t fb = 0;
     if (!U::line_vs(vs, lo, xvs) || !U::line_fs(fs, smooth, stipple, xfs, &fb)) {
@@ -216,11 +245,17 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
         return;
     }
     check(S::validate(xvs) && S::validate(xfs), "line modules validate");
-    uint32_t vp[U::kLineVsVec4s * 4], fp[20];
+    std::vector<uint32_t> vpv(U::line_vs_vec4s(lo) * 4);
+    uint32_t* vp = vpv.data();
+    uint32_t fp[20];
     U::line_vs_params(st.vp, st.rs.line_width, vp);
+    if (indexed) {
+        vp[8] = 0, vp[9] = static_cast<uint32_t>(dr.base_vertex), vp[10] = st.ib.restart_index;
+        for (uint32_t j = 0; j < (divisor ? 1u : 2u); ++j) vp[12 + 4 * j] = 16 * j, vp[13 + 4 * j] = stride, vp[14 + 4 * j] = nv - 1;
+    }
     U::line_fs_params(st.rs.line_factor, st.rs.line_pattern, st.rs.line_width, fp);
     xs.vs_ir = &xvs, xs.fs_ir = &xfs;
-    xs.cb[0][1].cpu = reinterpret_cast<const uint8_t*>(vp), xs.cb[0][1].bytes = sizeof(vp);
+    xs.cb[0][1].cpu = reinterpret_cast<const uint8_t*>(vp), xs.cb[0][1].bytes = vpv.size() * 4;
     xs.cb[P::kStageFs][fb].cpu = reinterpret_cast<const uint8_t*>(fp), xs.cb[P::kStageFs][fb].bytes = sizeof(fp);
     xs.rs.flags &= ~(abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple);
     if (smooth) xs.rs.flags |= abi::kPipeRsDepthClamp;
@@ -248,6 +283,12 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     xs.attrib[5] = {U::kLineVidLoc, 3, F::kR32Float, 0}, xs.attrib[6] = {U::kLineVidLoc | U::kLineEndLoc, 4, F::kR32Float, 0};
     xs.nattrib = 7;
     if (divisor) xs.attrib[1] = {1, 5, F::kR32G32B32A32Float, 0}, xs.attrib[3] = xs.attrib[6], --xs.nattrib;
+    // pulled: the corner, the positions, the instance's colour
+    if (indexed) {
+        xs.attrib[0] = xs.attrib[4], xs.attrib[2] = xs.attrib[5], xs.attrib[3] = xs.attrib[6], xs.nattrib = 4;
+        if (!divisor) xs.attrib[1] = xs.attrib[2], xs.attrib[2] = xs.attrib[3], xs.nattrib = 3;
+    }
+    xs.ib = {};
     P::Draw xd;
     xd.prim = smooth ? abi::PipePrim::kTriangleStrip : abi::PipePrim::kLines, xd.count = smooth ? 4 : 2;
     const uint32_t f0 = dr.first;
@@ -285,9 +326,9 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     ++stats.scenes, stats.pixels += kW * kH, stats.differ += bad, stats.worst = std::max(stats.worst, bad);
     check(bad <= 4, "instances match the lines", bad, first);
     if (bad > 4 && g_fails <= 20)
-        std::printf("  scene %u: prim %u smooth %u stipple %u width %g factor %u pattern 0x%x flat %u flags 0x%x, first (%u, %u)"
+        std::printf("  scene %u: prim %u smooth %u stipple %u indexed %u/%u width %g factor %u pattern 0x%x flat %u flags 0x%x, first (%u, %u)"
                     " got 0x%08x want 0x%08x\n",
-                    stats.scenes, static_cast<uint32_t>(prim), smooth, stipple, st.rs.line_width, st.rs.line_factor,
+                    stats.scenes, static_cast<uint32_t>(prim), smooth, stipple, nb, st.ib.restart, st.rs.line_width, st.rs.line_factor,
                     st.rs.line_pattern, flat, st.rs.flags, first % kW, first / kW,
                     *reinterpret_cast<const uint32_t*>(&got[kColor + 4 * first]),
                     *reinterpret_cast<const uint32_t*>(&ref[kColor + 4 * first]));
@@ -458,6 +499,156 @@ void zcut_corners() {
     }
 }
 
+// Memory of the pulls: storage buffer unit u at mem[u]
+struct PullMem {
+    std::vector<uint8_t> mem[8];
+    uint32_t loads = 0;
+};
+
+void pull_load(void* user, const ip::MemReq& q) {
+    PullMem& pm = *static_cast<PullMem*>(user);
+    check(q.op == S::Op::kLdG && q.unit < 8, "only storage buffer loads");
+    if (q.op != S::Op::kLdG || q.unit >= 8) return;
+    const std::vector<uint8_t>& b = pm.mem[q.unit];
+    for (uint32_t l = 0; l < ip::kLanes; ++l) {
+        if (!(q.lanes >> l & 1)) continue;
+        const uint32_t a = q.src[0]->v[0][l];
+        check(a % 4 == 0, "aligned loads", a);
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(q.mask >> c & 1)) continue;
+            uint32_t v = 0xdeadbeef;
+            if (uint64_t{a} + 4 * c + 4 <= b.size()) std::memcpy(&v, &b[a + 4 * c], 4);
+            else check(false, "load within the buffer", a + 4 * c);
+            q.dst->v[c][l] = v;
+            ++pm.loads;
+        }
+    }
+}
+
+// The pulled attribute of each vertex format against the software pipe's fetch, the index of each end read at
+// its position (8, 16 and 32 bits, a base vertex), restart indices rejecting the segment; the PA's lines pass both
+// ends' values through unchanged
+void pulls(std::mt19937& rng) {
+    auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
+    uint32_t formats = 0;
+    for (uint32_t fi = 1; fi < static_cast<uint32_t>(F::kCount); ++fi) {
+        const F f = static_cast<F>(fi);
+        if (!U::line_pull_format(f)) continue;
+        ++formats;
+        const P::FmtInfo& inf = P::fmt_info(f);
+        for (uint32_t rep = 0; rep < 8; ++rep) {
+            S::Module vs, xvs;
+            vs.stage = S::Stage::kVertex;
+            const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1);
+            const uint32_t po = vs.output(S::Sem::kPosition), co = vs.output(S::Sem::kGeneric, 0);
+            vs.emit(S::Op::kMov, S::odst(po), S::isrc(a0));
+            vs.emit(S::Op::kMov, S::odst(co), S::isrc(a1));
+            U::LineVs lo;
+            lo.binding = 1;
+            const uint8_t ib[3] = {1, 2, 4};
+            lo.pull.index_bytes = rep ? ib[rnd(3)] : 0;
+            lo.pull.index_unit = 2, lo.pull.restart = lo.pull.index_bytes && rnd(2);
+            lo.pull.attribs = 2, lo.pull.fmt[1] = f, lo.pull.unit[1] = 5;
+            if (!U::line_vs(vs, lo, xvs)) {
+                check(false, "pulled line module", fi);
+                continue;
+            }
+            check(S::validate(xvs), "pulled module validates", fi);
+            // 9 vertices of random bytes, infinities and NaNs of 16-bit floats among them
+            const uint32_t stride = (inf.bytes + 3) / 4 * 4 + 4 * rnd(3), off = 4 * rnd(3), nv = 9;
+            PullMem pm;
+            pm.mem[5].resize(off + nv * stride + 4);
+            for (uint8_t& x : pm.mem[5]) x = static_cast<uint8_t>(rng());
+            // 16-bit floats: a quarter subnormal, an eighth infinite or NaN
+            if (inf.kind == P::kFloat && inf.bytes / inf.comps == 2)
+                for (uint32_t i = 0; i < nv * stride / 2; ++i) {
+                    uint8_t& hi = pm.mem[5][off + 2 * i + 1];
+                    const uint32_t k = rnd(8);
+                    if (k < 2) hi &= 0x83;
+                    else if (k == 2) hi |= 0x7c;
+                }
+            if (inf.kind == P::kFloat && inf.bytes / inf.comps == 4)
+                for (uint32_t i = 0; i < nv * stride / 4; ++i) {
+                    const float x = static_cast<float>(rnd(2001)) / 1000.0f - 1.0f;
+                    std::memcpy(&pm.mem[5][off + 4 * i], &x, 4);
+                }
+            // indices: the two ends at positions k0 and k1 of a buffer starting `ioff` bytes into its dwords
+            const uint32_t nb = lo.pull.index_bytes, k0 = rnd(7), k1 = rnd(7), ioff = nb ? nb * rnd(4 / nb + 1) : 0;
+            const int32_t base = static_cast<int32_t>(rnd(3)) - 1;
+            const uint32_t restart = nb == 1 ? 0xff : nb == 2 ? 0xffff : rnd(2) ? 0xffffffffu : 3;
+            uint32_t idx[8];
+            for (uint32_t& x : idx) x = 1 + rnd(8);
+            if (lo.pull.restart && rnd(2)) idx[rnd(2) ? k0 : k1] = restart;
+            pm.mem[2].assign(ioff + 8 * nb + 4, 0);
+            for (uint32_t i = 0; nb && i < 8; ++i) std::memcpy(&pm.mem[2][ioff + i * nb], &idx[i], nb);
+            uint32_t cb[(3 + 1) * 4] = {};
+            P::Viewport vp{0, 0, 64, 64, 0, 1};
+            U::line_vs_params(vp, 1.0f, cb);
+            cb[8] = ioff, cb[9] = static_cast<uint32_t>(base), cb[10] = restart, cb[12] = off, cb[13] = stride, cb[14] = nv - 1;
+            check(U::line_vs_vec4s(lo) == 4, "constants of a pull");
+            ip::Program* pr = ip::create(xvs);
+            ip::Machine mach;
+            mach.bind(pr);
+            mach.set_cbuf(1, reinterpret_cast<const uint8_t*>(cb), sizeof(cb));
+            mach.set_mem(pull_load, &pm);
+            // lanes 0 and 2 the start (corner 0), 1 and 3 the end; positions of the draw in the id inputs
+            const float pos0[4] = {-0.5f, 0.25f, 0.0f, 1.0f}, pos1[4] = {0.5f, -0.25f, 0.0f, 1.0f};
+            for (uint32_t i = 0; i < xvs.inputs.size(); ++i) {
+                const S::Io& io = xvs.inputs[i];
+                for (uint32_t l = 0; l < 4; ++l)
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        float x = 0.0f;
+                        if (io.index == U::kLineCornerLoc) x = static_cast<float>(l & 1);
+                        else if (io.index == U::kLineVidLoc) x = static_cast<float>(k0);
+                        else if (io.index == (U::kLineVidLoc | U::kLineEndLoc)) x = static_cast<float>(k1);
+                        else if (io.index == 0) x = pos0[c];
+                        else if (io.index == U::kLineEndLoc) x = pos1[c];
+                        else check(false, "inputs of the pulled module", io.index);
+                        std::memcpy(&mach.in(i)->v[c][l], &x, 4);
+                    }
+            }
+            mach.run(0xf, false);
+            uint32_t pout = ~0u, cout = ~0u;
+            for (uint32_t o = 0; o < xvs.outputs.size(); ++o) {
+                if (xvs.outputs[o].sem == S::Sem::kPosition) pout = o;
+                if (xvs.outputs[o].sem == S::Sem::kGeneric && xvs.outputs[o].index == 0) cout = o;
+            }
+            const bool rej = lo.pull.restart && (idx[k0] == restart || idx[k1] == restart);
+            for (uint32_t l = 0; l < 4; ++l) {
+                const uint32_t k = l & 1 ? k1 : k0;
+                const uint32_t vtx = std::min(nb ? static_cast<uint32_t>(static_cast<int32_t>(idx[k]) + base) : k, nv - 1);
+                uint32_t want[4];
+                gpu::sw::fetch_attr(f, &pm.mem[5][off + vtx * stride], want);
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const uint32_t got = mach.out(cout)->v[c][l];
+                    float g, w;
+                    std::memcpy(&g, &got, 4), std::memcpy(&w, &want[c], 4);
+                    // normalized formats within an ulp: a product with the reciprocal in place of the quotient
+                    const bool norm = inf.kind == P::kUnorm || inf.kind == P::kSnorm;
+                    check(norm ? std::fabs(g - w) <= 0x1p-22f * std::fabs(w) : got == want[c], "pulled attribute", fi, c);
+                }
+                float pw;
+                std::memcpy(&pw, &mach.out(pout)->v[3][l], 4);
+                check(rej ? pw < 0.0f : pw == 1.0f, "restart index rejects", rej);
+            }
+            ip::destroy(pr);
+        }
+    }
+    check(formats >= 20, "pulled formats", formats);
+    // what the pulls refuse: packed formats, 32-bit normalized, other index sizes, locations past the attributes
+    S::Module vs, fs;
+    build(vs, fs, false, false);
+    S::Module out;
+    U::LineVs lo;
+    lo.binding = 1, lo.pull.attribs = 2;
+    for (const F f : {F::kR10G10B10A2Unorm, F::kR11G11B10Float, F::kB5G6R5Unorm, F::kR32G32B32A32Uint})
+        lo.pull.fmt[1] = f, check(U::line_vs(vs, lo, out) == (f == F::kR32G32B32A32Uint), "pulled formats declined", static_cast<uint32_t>(f));
+    lo.pull.fmt[1] = F::kR8G8B8A8Unorm, lo.pull.index_bytes = 3;
+    check(!U::line_vs(vs, lo, out), "3-byte indices declined");
+    lo.pull.index_bytes = 2, lo.pull.attribs = 1u << P::kMaxAttribs;
+    check(!U::line_vs(vs, lo, out), "pulls past the attributes declined");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -466,10 +657,11 @@ int main(int argc, char** argv) {
     Stats st;
     declines();
     zcut_corners();
+    pulls(rng);
     for (uint32_t i = 0; i < n; ++i) scene(rng, st);
     directed(rng, st);
-    std::printf("scenes %u (smooth %u, stippled %u, both %u, beyond the view %u, instanced %u): %u of %u pixels apart, at most %u\n",
-                st.scenes, st.smooth, st.stipple, st.both, st.clipped, st.instanced, st.differ, st.pixels, st.worst);
+    std::printf("scenes %u (smooth %u, stippled %u, both %u, beyond the view %u, instanced %u, indexed %u, restarted %u): %u of %u pixels apart, at most %u\n",
+                st.scenes, st.smooth, st.stipple, st.both, st.clipped, st.instanced, st.indexed, st.restarts, st.differ, st.pixels, st.worst);
     std::printf("%s: %d checks, %d failed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

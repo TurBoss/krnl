@@ -218,10 +218,27 @@ same plan. A draw:
   Instanced draws are a draw of the segments per instance: the instance id a uniform of line_vs_params (kInstanceId),
   per-instance attributes one stream at stride 0 moved to the instance's element (base instance plus instance / divisor),
   read by both ends. kVertexId comes from two id buffer streams at the start's and end's vertex (HALTI2, integers).
-  Declined: indexed draws (no index pass), vertex and instance ids before HALTI2, stippled strips and loops (their counter runs on over the window lengths of the segments
-  before, a prefix sum no stage before HALTI5's stream output gives), more than 8 vertex inputs or 8 vertex buffers
+  Indexed draws (HALTI2): the id streams give the ends' positions in the draw, the VS loads the index of each with
+  LOAD (8 and 16-bit ones from their dword, a storage buffer of the index buffer in whole dwords) and the per-vertex
+  attributes at index + base vertex (U::LinePull: float, half, 8/16-bit normalized, integer and scaled formats decoded
+  in the shader; offsets and strides multiples of 4, vertices past a buffer's last one read the last). Strips with
+  restart reject segments with an end at the restart index (position w = -1). Per-instance attributes stay streams.
+  Declined: indexed draws before HALTI2, restarted lists and loops (restarts re-pair a list's vertices and close each
+  part of a loop), unaligned vertex data, packed formats, vertex and instance ids before HALTI2, stippled strips and loops (below), more than 8 vertex inputs or 8 vertex buffers
   (two streams each and the corner's: single-stream cores decline all), and multisample rasterization; wide aliased
   lines without WIDE_LINE stay declined (max_line_width 1 there, which also clamps smooth widths);
+  Stippled strips and loops stay declined, no CPU pass (decision of round 7): GL carries the counter along a strip
+  (GL 4.6 compatibility section 14.5.2.2), so segment s starts at the sum of the clipped, snapped window spans (major
+  axis pixels; lengths for smooth lines) of the segments before it, a prefix sum over the user's transformed vertices.
+  No stage the driver drives gives one: no compute, stream output only on cores with HWTFB (TFB_* states from 0x1c000,
+  Mesa etnaviv_screen.c:303), which the driver does not program, and the PA's own stipple counter is not documented
+  (no stipple state in the rnndb headers). On HALTI2 the
+  VS could loop over the segments before with LOAD and the user's code inlined, but that is quadratic in the strip
+  length; a VS STORE of each segment's span (opcode 0x33, UNVERIFIED) with a second pass summing them needs memory
+  ordering between draws that nothing documents. The shared design for drivers that have a prefix sum (apple-agx
+  compute, HWTFB stream output): line_vs takes each segment's counter start as one more per-instance input next to
+  the corner, the driver computes it from the same clipped, snapped ends in a pass of its own, and line_fs adds it to
+  the counter it already derives along the segment, so the FS and the segment instances stay as they are;
 - the GL_VARYING_COMPONENT_USE words are at 0x3828, 0x382c, 0x3838 and 0x3854 (Mesa etnaviv_emit.c:234-238);
 - two-sided colour: the varyings of the back colours follow the others (the front colour where the VS writes none),
   and the FS prologue selects by the front face;
@@ -305,6 +322,12 @@ uniform (CgOptions::tex for unnormalized samplers). Driver uniforms sit between 
 (Shader::drv, filled per draw).
 Declined: gather, LOD queries, texel offsets, integer and cube map array targets, TXF of cube maps.
 
+Storage buffer loads (LdG, HALTI2) become LOAD (opcode 0x32, Mesa's load_ubo, etnaviv_compiler_nir.c; operands per
+the newer etnaviv.xml): src0.x the byte offset, src1.x the buffer's address (a driver uniform per binding,
+Shader::kDrvSbufAddr), type u32, the dwords x up to the highest one the mask takes, written through a scratch
+register where the mask has holes. Stores, atomics and images stay declined; the pipe reports no storage buffers to
+GL, so only the driver's own shaders load (indexed expanded lines).
+
 The vertex id input (HALTI2 and later) holds the float the FE fetched; the prologue converts it with F2I.
 The front face comes from internal register 0, 1.0 on the PA's CW faces (Mesa etnaviv_compiler_nir.c,
 etnaviv_nir.c); the prologue compares it into a boolean of the variant's winding (CgOptions::front_ccw). With
@@ -312,7 +335,7 @@ CgOptions::two_side it selects each colour input between its varying and that of
 
 Not yet compiled (declined with a reason): relative addressing, integer division, system values other than
 vertex id, instance id, FragCoord, front face and point coordinate, colour outputs past the core's render targets,
-doubles, memory, the other stages.
+doubles, stores and atomics, images, the other stages.
 
 ## Host tests
 
@@ -348,7 +371,7 @@ front face input (also on points and lines), depth written by the FS, depth clam
 vertices beyond the clip range), polygon stipple (rows from the top or the bottom), all varyings of the core, points (sizes from the PA or the VS, sprites
 with t from the top or the bottom, smooth), lines, line strips and loops (widths with WIDE_LINE; smooth of any width,
 stippled GL_LINES, both; the predicted declines of expanded lines checked; draws of 0 to 2 vertices; instanced with
-per-instance colours, the vertex and instance ids), blending, constant
+per-instance colours, the vertex and instance ids; indexed, restarted strips, by the vertex id), blending, constant
 colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
 depth formats (none, D16, D24S8), the targets target BOs or images of levels of textures in the driver's layout
@@ -534,6 +557,9 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
   - POINTCOORD over a point grown by 2 for smooth points, its derivative 1 / size.
   - instances drawn one by one: stream base writes between draws taking effect for the next draw only, streams of
     stride 0.
+  - LOAD: the operand layout (src0 offset, src1 base, as the newer etnaviv.xml and Mesa's UBO loads), dword c of the
+    mask at address + 4c, 4-byte alignment, no bounds and no fault on unmapped addresses being needed by the driver
+    (it binds whole buffers and clamps vertices), the VS reading memory the FE also reads in the same draw.
 - Not implemented:
   - the BLT engine (GC7000 copies and clears; these cores have no RS and are not attached yet);
   - the PPU flop reset of some cores;

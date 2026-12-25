@@ -19,6 +19,18 @@ inline constexpr uint8_t kLineEndLoc = 0x80, kLineCornerLoc = 0x7f, kLineVidLoc 
 inline constexpr uint8_t kLineSegVarying = 0xfe;
 inline constexpr uint32_t kLineVsVec4s = 2, kLineFsVec4s = 5;
 
+// Indexed draws and vertex data the vertex stage reads from memory (LdG, offsets and strides multiples of 4): the
+// kLineVidLoc inputs are then the positions of the ends in the draw, each end's index read from storage buffer
+// index_unit at index byte offset + position * index_bytes, its vertex the index plus the base vertex
+struct LinePull {
+    uint8_t index_bytes = 0; // 1, 2 or 4; 0: the positions are the vertices
+    uint8_t index_unit = 0;
+    bool restart = false;    // segments with an end at the restart index are rejected (strips)
+    uint32_t attribs = 0;    // generic input locations (< pipe::kMaxAttribs) both ends read from memory
+    abi::PipeFmt fmt[pipe::kMaxAttribs] = {};
+    uint8_t unit[pipe::kMaxAttribs] = {}; // storage buffer of each location's vertex buffer
+};
+
 struct LineVs {
     // Quads: corners 0 to 3 are a triangle strip (start and end on one side, then on the other) of the window
     // rectangle half the width plus one pixel to each side and one pixel beyond the ends, with the values at their t
@@ -34,14 +46,23 @@ struct LineVs {
     bool first = false;               // the provoking end is the start
     uint16_t binding = 0;             // constant buffer of line_vs_params()
     uint64_t same = 0;                // inputs (bit per input of the user's module) the end reads at the start's location
+    LinePull pull;
 };
+
+// Formats of LinePull::fmt: vertex formats of 8, 16 and 32-bit components, no packed formats
+bool line_pull_format(abi::PipeFmt f);
+// Constant vec4s of line_vs(o): with a pull, vec4 2 = (index byte offset, base vertex, restart index, 0) as integers,
+// vec4 3 + j = (byte offset, stride, last vertex) of the j-th location of attribs: vertices past the last one (restart
+// indices among them) read the last
+uint32_t line_vs_vec4s(const LineVs& o);
 
 // vec4 0 = (viewport scale x, y, centre x, y), vec4 1 = (1 / scale x, 1 / scale y, half width, instance id as an
 // integer); width at least 1
 void line_vs_params(const pipe::Viewport& vp, float width, uint32_t* w, uint32_t instance = 0);
 
 // Vertex module for the segments of module vs. Clips each segment as GL clips lines (view volume, w > 0), the
-// near and far planes with zclip. kInstanceId reads line_vs_params()'s instance, kVertexId the floats of kLineVidLoc.
+// near and far planes with zclip. kInstanceId reads line_vs_params()'s instance, kVertexId the floats of kLineVidLoc
+// (indexed: the vertex of the index).
 // False for other system value inputs, outputs of layers, viewports, clip or cull distances, memory operations,
 // relative input or output addressing, returns inside loops.
 bool line_vs(const gpu::shader::Module& vs, const LineVs& o, gpu::shader::Module& out);

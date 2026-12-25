@@ -81,7 +81,98 @@ void round_away(S::Module& m, uint32_t dst, uint32_t v, uint32_t tmp, S::Src hal
     m.emit(Op::kSel, S::rdst(dst), S::rsrc(tmp), S::neg(S::rsrc(dst)), S::rsrc(dst));
 }
 
+// dst.c = the half float in the low 16 bits of h.c as a float: zero and subnormals by U2F, normals rebiased,
+// infinities and NaNs with all exponent bits
+void half_float(S::Module& m, uint32_t dst, uint8_t c, uint32_t h, uint32_t t) {
+    const uint8_t mk = static_cast<uint8_t>(1u << c);
+    const uint32_t k = m.imm_u(0x7fff, 0x8000, 0x38000000, 0x7f800000), k2 = m.imm_u(13, 16, 0x400, 0x7c00);
+    const S::Src hc = rs(h, c);
+    m.emit(Op::kAnd, S::rdst(t, 0x1), hc, S::msrc(k, S::swz_rep(0)));                 // t.x magnitude
+    m.emit(Op::kAnd, S::rdst(t, 0x2), hc, S::msrc(k, S::swz_rep(1)));
+    m.emit(Op::kShl, S::rdst(t, 0x2), rs(t, 1), S::msrc(k2, S::swz_rep(1)));          // t.y sign
+    m.emit(Op::kShl, S::rdst(t, 0x4), rs(t, 0), S::msrc(k2, S::swz_rep(0)));
+    m.emit(Op::kOr, S::rdst(t, 0x8), rs(t, 2), S::msrc(k, S::swz_rep(3)));            // t.w infinity or NaN
+    m.emit(Op::kIAdd, S::rdst(t, 0x4), rs(t, 2), S::msrc(k, S::swz_rep(2)));          // t.z normal
+    m.emit(Op::kUGe, S::rdst(dst, mk), rs(t, 0), S::msrc(k2, S::swz_rep(3)));
+    m.emit(Op::kSel, S::rdst(t, 0x4), rs(dst, c), rs(t, 3), rs(t, 2));
+    m.emit(Op::kU2F, S::rdst(t, 0x8), rs(t, 0));
+    m.emit(Op::kMul, S::rdst(t, 0x8), rs(t, 3), S::msrc(m.imm_f(0x1p-24f, 0.0f, 0.0f, 0.0f), S::swz_rep(0)));
+    m.emit(Op::kULt, S::rdst(dst, mk), rs(t, 0), S::msrc(k2, S::swz_rep(2)));
+    m.emit(Op::kSel, S::rdst(t, 0x4), rs(dst, c), rs(t, 3), rs(t, 2));
+    m.emit(Op::kOr, S::rdst(dst, mk), rs(t, 2), rs(t, 1));
+}
+
+// dst = the attribute of format f at the vertex in vtx (integer, at most c.z) from storage buffer unit, at byte
+// offset c.x + vertex * stride c.y, (0, 0, 0, 1) filling up
+bool pull_attr(S::Module& m, abi::PipeFmt f, uint8_t unit, S::Src vtx, S::Src c, uint32_t dst) {
+    const pipe::FmtInfo& fi = pipe::fmt_info(f);
+    const uint32_t sz = fi.bytes / fi.comps;
+    const bool ints = fi.kind == pipe::kUint || fi.kind == pipe::kSint;
+    const uint32_t a = m.temp(), raw = m.temp(), u = m.temp(), t = m.temp();
+    m.emit(Op::kUMin, S::rdst(a, 0x1), vtx, S::swizzled(c, S::swz_rep(2)));
+    m.emit(Op::kIMul, S::rdst(a, 0x1), rs(a, 0), S::swizzled(c, S::swz_rep(1)));
+    m.emit(Op::kIAdd, S::rdst(a, 0x1), rs(a, 0), S::swizzled(c, S::swz_rep(0)));
+    m.emit(Op::kLdG, S::rdst(raw, static_cast<uint8_t>((1u << (fi.bytes + 3) / 4) - 1)), rs(a, 0)).unit = unit;
+    m.emit(Op::kMov, S::rdst(dst), S::msrc(ints ? m.imm_u(0, 0, 0, 1) : m.imm_f(0.0f, 0.0f, 0.0f, 1.0f)));
+    const uint32_t ks = m.imm_u(32 - 8 * sz, sz == 1 ? 0xff : 0xffff, 0, 0);
+    const float inv = sz == 1 ? 1.0f / 255.0f : 1.0f / 65535.0f, sinv = sz == 1 ? 1.0f / 127.0f : 1.0f / 32767.0f;
+    const uint32_t kf = m.imm_f(inv, sinv, -1.0f, 0.0f);
+    for (uint32_t c = 0; c < fi.comps; ++c) {
+        const uint8_t dc = static_cast<uint8_t>(fi.bgra && c != 1 && c != 3 ? 2 - c : c), mk = static_cast<uint8_t>(1u << dc);
+        const uint32_t byte = c * sz;
+        // u.c = the component's bits, sign extended for snorm, sint and sscaled
+        if (sz == 4) {
+            m.emit(Op::kMov, S::rdst(u, mk), rs(raw, static_cast<uint8_t>(byte / 4)));
+        } else {
+            m.emit(Op::kUShr, S::rdst(u, mk), rs(raw, static_cast<uint8_t>(byte / 4)), S::msrc(m.imm_u(byte % 4 * 8, 0, 0, 0), S::swz_rep(0)));
+            if (fi.kind == pipe::kSnorm || fi.kind == pipe::kSint || fi.kind == pipe::kSscaled) {
+                m.emit(Op::kShl, S::rdst(u, mk), rs(u, dc), S::msrc(ks, S::swz_rep(0)));
+                m.emit(Op::kIShr, S::rdst(u, mk), rs(u, dc), S::msrc(ks, S::swz_rep(0)));
+            } else {
+                m.emit(Op::kAnd, S::rdst(u, mk), rs(u, dc), S::msrc(ks, S::swz_rep(1)));
+            }
+        }
+        switch (fi.kind) {
+        case pipe::kUnorm:
+            if (sz == 4) return false;
+            m.emit(Op::kU2F, S::rdst(dst, mk), rs(u, dc));
+            m.emit(Op::kMul, S::rdst(dst, mk), rs(dst, dc), S::msrc(kf, S::swz_rep(0)));
+            break;
+        case pipe::kSnorm:
+            if (sz == 4) return false;
+            m.emit(Op::kI2F, S::rdst(dst, mk), rs(u, dc));
+            m.emit(Op::kMul, S::rdst(dst, mk), rs(dst, dc), S::msrc(kf, S::swz_rep(1)));
+            m.emit(Op::kMax, S::rdst(dst, mk), rs(dst, dc), S::msrc(kf, S::swz_rep(2)));
+            break;
+        case pipe::kUint:
+        case pipe::kSint: m.emit(Op::kMov, S::rdst(dst, mk), rs(u, dc)); break;
+        case pipe::kUscaled: m.emit(Op::kU2F, S::rdst(dst, mk), rs(u, dc)); break;
+        case pipe::kSscaled: m.emit(Op::kI2F, S::rdst(dst, mk), rs(u, dc)); break;
+        case pipe::kFloat:
+            if (sz == 4) m.emit(Op::kMov, S::rdst(dst, mk), rs(u, dc));
+            else if (sz == 2) half_float(m, dst, dc, u, t);
+            else return false;
+            break;
+        default: return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
+
+bool line_pull_format(abi::PipeFmt f) {
+    if (!pipe::fmt_is_vertex(f) || f == abi::PipeFmt::kR10G10B10A2Unorm || f == abi::PipeFmt::kR11G11B10Float) return false;
+    const pipe::FmtInfo& fi = pipe::fmt_info(f);
+    if (!fi.comps || fi.bytes % fi.comps) return false;
+    const uint32_t sz = fi.bytes / fi.comps;
+    return sz == 1 || sz == 2 || sz == 4;
+}
+
+uint32_t line_vs_vec4s(const LineVs& o) {
+    if (!o.pull.index_bytes && !o.pull.attribs) return kLineVsVec4s;
+    return kLineVsVec4s + 1 + static_cast<uint32_t>(__builtin_popcount(o.pull.attribs));
+}
 
 void line_vs_params(const pipe::Viewport& vp, float width, uint32_t* w, uint32_t instance) {
     const float sx = vp.w * 0.5f, sy = vp.h * 0.5f;
@@ -97,6 +188,12 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
             return false;
     for (const S::ConstBuf& cb : vs.cbufs)
         if (cb.binding == o.binding) return false;
+    const LinePull& pl = o.pull;
+    const bool pull = pl.index_bytes || pl.attribs;
+    if ((pl.index_bytes && pl.index_bytes != 1 && pl.index_bytes != 2 && pl.index_bytes != 4) || (pl.attribs >> pipe::kMaxAttribs))
+        return false;
+    for (uint32_t l = 0; l < pipe::kMaxAttribs; ++l)
+        if ((pl.attribs >> l & 1) && !line_pull_format(pl.fmt[l])) return false;
     uint32_t pos = S::kNoRel;
     for (uint32_t i = 0; i < vs.outputs.size(); ++i) {
         const S::Sem s = vs.outputs[i].sem;
@@ -113,31 +210,87 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
     gpu::Vec<S::Src> amap, bmap;
     gpu::Vec<uint32_t> oa, ob;
     uint32_t vid[2] = {S::kNoRel, S::kNoRel};
+    auto add_vid = [&] {
+        for (uint32_t e = 0; e < 2; ++e)
+            if (vid[e] == S::kNoRel) vid[e] = m.input(S::Sem::kGeneric, static_cast<uint8_t>(kLineVidLoc | (e ? kLineEndLoc : 0)), S::Interp::kSmooth, 0x1);
+    };
     m.inputs.clear();
+    if (pull) add_vid();
     for (uint32_t i = 0; i < vs.inputs.size(); ++i) {
         const S::Io& io = vs.inputs[i];
         S::Src a, b;
         if (io.sem == S::Sem::kInstanceId) {
             a = b = S::csrc(o.binding, 1, S::swz_rep(3));
         } else if (io.sem == S::Sem::kVertexId) {
-            for (uint32_t e = 0; e < 2; ++e)
-                if (vid[e] == S::kNoRel) vid[e] = m.input(S::Sem::kGeneric, static_cast<uint8_t>(kLineVidLoc | (e ? kLineEndLoc : 0)), S::Interp::kSmooth, 0x1);
+            add_vid();
+        } else if (io.index < pipe::kMaxAttribs && (pl.attribs >> io.index & 1)) {
+            // read from memory below
         } else {
             a = S::isrc(m.input(S::Sem::kGeneric, io.index, S::Interp::kSmooth, io.mask));
             b = i < 64 && (o.same >> i & 1) ? a : S::isrc(m.input(S::Sem::kGeneric, static_cast<uint8_t>(io.index | kLineEndLoc), S::Interp::kSmooth, io.mask));
         }
         if (!amap.push(a) || !bmap.push(b)) return false;
     }
-    // the ids as integers
+    // the ids as integers; indexed: t = the indices' vertices, rr.x = 1.0 where an end is at the restart index
+    const uint32_t rr = pl.restart && pl.index_bytes ? m.temp() : S::kNoRel;
+    if (pull) m.cbuf(o.binding, line_vs_vec4s(o));
     if (vid[0] != S::kNoRel) {
         const uint32_t t = m.temp();
         for (uint32_t e = 0; e < 2; ++e) m.emit(Op::kF2I, S::rdst(t, static_cast<uint8_t>(1u << e)), S::isrc(vid[e], S::swz_rep(0)));
+        if (pl.index_bytes) {
+            const S::Src c2 = S::csrc(o.binding, kLineVsVec4s);
+            const uint32_t a = m.temp(), sh = m.temp(), d = m.temp();
+            const uint32_t k = m.imm_u(pl.index_bytes == 4 ? 2 : pl.index_bytes - 1, ~3u, 3, pl.index_bytes == 1 ? 0xff : 0xffff);
+            m.emit(Op::kShl, S::rdst(a, 0x3), S::rsrc(t), S::msrc(k, S::swz_rep(0)));
+            m.emit(Op::kIAdd, S::rdst(a, 0x3), S::rsrc(a), S::swizzled(c2, S::swz_rep(0)));
+            if (pl.index_bytes != 4) {
+                m.emit(Op::kAnd, S::rdst(sh, 0x3), S::rsrc(a), S::msrc(k, S::swz_rep(2)));
+                m.emit(Op::kShl, S::rdst(sh, 0x3), S::rsrc(sh), S::msrc(m.imm_u(3, 3, 3, 3)));
+                m.emit(Op::kAnd, S::rdst(a, 0x3), S::rsrc(a), S::msrc(k, S::swz_rep(1)));
+            }
+            m.sbuf(pl.index_unit, false);
+            for (uint32_t e = 0; e < 2; ++e) {
+                m.emit(Op::kLdG, S::rdst(d, 0x1), rs(a, static_cast<uint8_t>(e))).unit = pl.index_unit;
+                m.emit(Op::kMov, S::rdst(t, static_cast<uint8_t>(1u << e)), rs(d, 0));
+            }
+            if (pl.index_bytes != 4) {
+                m.emit(Op::kUShr, S::rdst(t, 0x3), S::rsrc(t), S::rsrc(sh));
+                m.emit(Op::kAnd, S::rdst(t, 0x3), S::rsrc(t), S::msrc(k, S::swz_rep(3)));
+            }
+            if (rr != S::kNoRel) {
+                m.emit(Op::kIEq, S::rdst(d, 0x3), S::rsrc(t), S::swizzled(c2, S::swz_rep(2)));
+                m.emit(Op::kOr, S::rdst(d, 0x1), rs(d, 0), rs(d, 1));
+                const uint32_t k01 = m.imm_f(1.0f, 0.0f, 0.0f, 0.0f);
+                m.emit(Op::kSel, S::rdst(rr, 0x1), rs(d, 0), S::msrc(k01, S::swz_rep(0)), S::msrc(k01, S::swz_rep(1)));
+            }
+            m.emit(Op::kIAdd, S::rdst(t, 0x3), S::rsrc(t), S::swizzled(c2, S::swz_rep(1)));
+        }
         for (uint32_t i = 0; i < vs.inputs.size(); ++i)
             if (vs.inputs[i].sem == S::Sem::kVertexId) amap[i] = S::rsrc(t, S::swz_rep(0)), bmap[i] = S::rsrc(t, S::swz_rep(1));
+        // the pulled attributes of both ends
+        uint32_t j = 0;
+        for (uint32_t l = 0; l < pipe::kMaxAttribs; ++l) {
+            if (!(pl.attribs >> l & 1)) continue;
+            const S::Src c = S::csrc(o.binding, kLineVsVec4s + 1 + j++);
+            uint32_t at[2] = {S::kNoRel, S::kNoRel};
+            for (uint32_t i = 0; i < vs.inputs.size(); ++i) {
+                const S::Io& io = vs.inputs[i];
+                if (io.sem != S::Sem::kGeneric || io.index != l) continue;
+                if (at[0] == S::kNoRel) {
+                    m.sbuf(pl.unit[l], false);
+                    for (uint32_t e = 0; e < 2; ++e) {
+                        at[e] = m.temp();
+                        if (!pull_attr(m, pl.fmt[l], pl.unit[l], rs(t, static_cast<uint8_t>(e)), c, at[e]))
+                            return false;
+                    }
+                }
+                amap[i] = S::rsrc(at[0]), bmap[i] = S::rsrc(at[1]);
+            }
+        }
     }
     const uint32_t corner = m.input(S::Sem::kGeneric, kLineCornerLoc, S::Interp::kSmooth, 0x1);
     const uint32_t seg = m.output(S::Sem::kGeneric, kLineSegVarying);
-    m.cbuf(o.binding, kLineVsVec4s);
+    if (!pull) m.cbuf(o.binding, kLineVsVec4s);
     for (uint32_t i = 0; i < vs.outputs.size(); ++i)
         if (!oa.push(m.temp()) || !ob.push(m.temp())) return false;
     if (!inline_run(vs, m, 0, amap, oa) || !inline_run(vs, m, T, bmap, ob)) return false;
@@ -307,8 +460,12 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
         m.emit(Op::kMul, S::rdst(p, 0x3), S::rsrc(p), rs(k, 3));
         m.emit(Op::kMul, S::rdst(p, 0x4), rs(iw, 2), rs(k, 3));
         m.emit(Op::kMov, S::rdst(p, 0x8), rs(k, 3));
+        if (rr != S::kNoRel) m.emit(Op::kMax, S::rdst(rj, 0x1), rs(rj, 0), rs(rr, 0));
         m.emit(Op::kSlt, S::rdst(x, 0x1), zero, rs(rj, 0));
         m.emit(Op::kSel, S::odst(pos), rs(x, 0), S::msrc(k01, S::swz(0, 0, 0, 3)), S::rsrc(p));
+    } else if (rr != S::kNoRel) {
+        m.emit(Op::kSel, S::rdst(x), end, pb, pa);
+        m.emit(Op::kSel, S::odst(pos), rs(rr, 0), S::msrc(k01, S::swz(0, 0, 0, 3)), S::rsrc(x));
     } else {
         m.emit(Op::kSel, S::odst(pos), end, pb, pa);
     }

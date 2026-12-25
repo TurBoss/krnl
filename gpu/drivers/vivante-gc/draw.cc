@@ -746,6 +746,16 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p, bool line
         if (!p.streams[i].gpu && !p.streams[i].ident && !reachable(p.streams[i].off, p.streams[i].bytes))
             return decline(self, "display memory not mapped");
     if (dr.indexed && !reachable(st.ib.mem.vram, st.ib.mem.size)) return decline(self, "display memory not mapped");
+    // storage buffers the shaders load from (LOAD has no bounds, UNVERIFIED)
+    for (uint32_t g = 0; g < 2; ++g) {
+        const Shader& sh = g ? p.fs->sh : p.vs->sh;
+        for (uint32_t i = 0; i < sh.drv.size(); ++i) {
+            if (sh.drv[i].kind != Shader::kDrvSbufAddr) continue;
+            const P::Mem& m = st.gfx_sbuf[g][sh.drv[i].unit];
+            if (!m.size) return decline(self, "storage buffer unbound", sh.drv[i].unit);
+            if (!reachable(m.vram, m.size)) return decline(self, "display memory not mapped");
+        }
+    }
     for (uint32_t k = 0; k < p.ncolor; ++k) {
         const Target& x = (p.detours >> k & 1) ? p.img[k] : p.color[k];
         if (!reachable(x.off, x.bytes)) return decline(self, "display memory not mapped");
@@ -815,8 +825,12 @@ bool uniforms(const P::State& st, const S::Module& ir, const Shader& sh, uint32_
     for (uint32_t i = 0; i < sh.imm.size() && uint64_t{sh.imm_base} * 4 + i < u.size(); ++i) u[uint64_t{sh.imm_base} * 4 + i] = sh.imm[i];
     // The texture of each driver uniform's unit: the TXS sizes at the base level, or the scale of unnormalized coordinates
     for (uint32_t i = 0; i < sh.drv.size(); ++i) {
-        const P::TexBinding& b = st.tex[stage][sh.drv[i].unit];
         uint32_t* w = &u[(uint64_t{sh.drv_base} + i) * 4];
+        if (sh.drv[i].kind == Shader::kDrvSbufAddr) {
+            w[0] = gpu_addr(st.gfx_sbuf[stage][sh.drv[i].unit].vram);
+            continue;
+        }
+        const P::TexBinding& b = st.tex[stage][sh.drv[i].unit];
         const P::Texture& t = b.tex;
         using T = abi::PipeTexTarget;
         const uint32_t base = t.base_level < t.levels ? t.base_level : t.levels - 1;
@@ -1122,7 +1136,7 @@ struct LineDraw {
     P::Draw dr;
     uint32_t nseg = 0, seg = 1; // instances; vertices from one segment's start to the next's
     bool loop = false;          // one more segment from the last vertex to the first
-    uint32_t vp[U::kLineVsVec4s * 4] = {}, fp[U::kLineFsVec4s * 4] = {};
+    uint32_t vp[(U::kLineVsVec4s + 1 + P::kMaxAttribs) * 4] = {}, fp[U::kLineFsVec4s * 4] = {};
     // Buffers of the segments: a user buffer read at the start or the end of each, or per instance at stride 0
     enum : uint8_t { kStart, kEnd, kInstance };
     struct Buf {
@@ -1139,6 +1153,11 @@ bool expands(const P::State& st, const P::Draw& dr) {
 }
 
 bool same(const U::LineVs& a, const U::LineVs& b) {
+    const U::LinePull &p = a.pull, &q = b.pull;
+    if (p.index_bytes != q.index_bytes || p.index_unit != q.index_unit || p.restart != q.restart || p.attribs != q.attribs)
+        return false;
+    for (uint32_t l = 0; l < P::kMaxAttribs; ++l)
+        if ((p.attribs >> l & 1) && (p.fmt[l] != q.fmt[l] || p.unit[l] != q.unit[l])) return false;
     return a.quad == b.quad && a.halfz == b.halfz && a.zclip == b.zclip && a.zclamped == b.zclamped &&
            a.subpixel_bits == b.subpixel_bits && a.flat == b.flat && a.first == b.first && a.binding == b.binding &&
            a.same == b.same;
@@ -1175,8 +1194,13 @@ void line_bind(LineDraw& L, const P::State& st, const P::Draw& dr, uint32_t a, u
 bool line_setup(FbDev* self, const P::State& st, const P::Draw& dr, LineDraw& L) {
     const bool smooth = st.rs.flags & abi::kPipeRsLineSmooth, stipple = st.rs.flags & abi::kPipeRsLineStipple;
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir || st.gs || st.tcs || st.tes || st.ff) return decline(self, "shader stages");
-    // no CPU pass over the indices; the segments are the instances
-    if (dr.indexed) return decline(self, "indexed smooth or stippled lines");
+    // no CPU pass over the indices: the VS reads them and the per-vertex attributes with LOAD (HALTI2); restarts
+    // re-pair the vertices of lists and close the loops of each part
+    if (dr.indexed && !g_lim.ints()) return decline(self, "indexed smooth or stippled lines before HALTI2 (LOAD)");
+    if (dr.indexed && st.ib.restart && dr.prim != abi::PipePrim::kLineStrip) return decline(self, "restarted line lists and loops");
+    const uint32_t ib_bytes = st.ib.index_bytes;
+    if (dr.indexed && ib_bytes != 1 && ib_bytes != 2 && ib_bytes != 4) return decline(self, "index size", ib_bytes);
+    if (dr.indexed && (uint64_t{dr.first} + dr.count) * ib_bytes > st.ib.mem.size) return decline(self, "indices beyond the index buffer");
     // the counter of strips and loops runs on over the window lengths of the segments before
     if (stipple && dr.prim != abi::PipePrim::kLines) return decline(self, "stippled line strips and loops");
     const S::Module &vs = *st.vs_ir, &fs = *st.fs_ir;
@@ -1206,6 +1230,33 @@ bool line_setup(FbDev* self, const P::State& st, const P::Draw& dr, LineDraw& L)
         if (attr_of[i]->slot >= P::kMaxVertexBuffers) return decline(self, "vertex buffer", attr_of[i]->slot);
         if (st.vb[attr_of[i]->slot].divisor) o.same |= uint64_t{1} << i;
     }
+    // Indexed: storage buffer 0 the indices, then one per vertex buffer of the per-vertex inputs, in whole dwords;
+    // (offset, stride, last vertex) of each pulled location
+    uint32_t pull_off[P::kMaxAttribs] = {}, pull_stride[P::kMaxAttribs] = {}, pull_last[P::kMaxAttribs] = {};
+    uint8_t unit_of[P::kMaxVertexBuffers];
+    uint32_t nunit = 1;
+    for (uint8_t& u : unit_of) u = 0xff;
+    auto words = [](const P::Mem& m) { return P::Mem{m.vram & ~uint64_t{3}, (m.size + (m.vram & 3) + 3) & ~uint64_t{3}}; };
+    for (uint32_t i = 0; dr.indexed && i < vs.inputs.size() && i < S::kMaxIo; ++i) {
+        if (!attr_of[i] || (o.same >> i & 1)) continue;
+        const P::Attrib& at = *attr_of[i];
+        const P::VertexBuffer& vb = st.vb[at.slot];
+        const uint32_t loc = at.location, bytes = P::fmt_info(at.fmt).bytes;
+        if (loc >= P::kMaxAttribs) return decline(self, "vertex input location", loc);
+        if (!U::line_pull_format(at.fmt)) return decline(self, "vertex format of indexed smooth or stippled lines", static_cast<uint32_t>(at.fmt));
+        const uint64_t off = (vb.mem.vram & 3) + at.offset;
+        if (off % 4 || vb.stride % 4) return decline(self, "unaligned vertex data of indexed smooth or stippled lines");
+        if (uint64_t{at.offset} + bytes > vb.mem.size) return decline(self, "vertex buffer size");
+        if (unit_of[at.slot] == 0xff) {
+            if (nunit >= P::kMaxGfxStorageBufs) return decline(self, "vertex buffers of indexed smooth or stippled lines");
+            unit_of[at.slot] = static_cast<uint8_t>(nunit++);
+        }
+        const uint64_t last = vb.stride ? (vb.mem.size - at.offset - bytes) / vb.stride : 0;
+        o.pull.attribs |= 1u << loc, o.pull.fmt[loc] = at.fmt, o.pull.unit[loc] = unit_of[at.slot];
+        pull_off[loc] = static_cast<uint32_t>(off), pull_stride[loc] = vb.stride;
+        pull_last[loc] = last < 0xffffffffu ? static_cast<uint32_t>(last) : 0xffffffffu;
+    }
+    if (dr.indexed) o.pull.index_bytes = static_cast<uint8_t>(ib_bytes), o.pull.index_unit = 0, o.pull.restart = st.ib.restart;
     LineShader* lv = line_shader(*obj(st.vs), vs, &o, false, false);
     LineShader* lf = lv ? line_shader(*obj(st.fs), fs, nullptr, smooth, stipple) : nullptr;
     if (!lv || !lf) return decline(self, "out of memory");
@@ -1226,7 +1277,7 @@ bool line_setup(FbDev* self, const P::State& st, const P::Draw& dr, LineDraw& L)
         return true;
     };
     for (uint32_t i = 0; i < vs.inputs.size() && i < S::kMaxIo; ++i) {
-        if (!attr_of[i]) continue;
+        if (!attr_of[i] || (attr_of[i]->location < P::kMaxAttribs && (o.pull.attribs >> attr_of[i]->location & 1))) continue;
         const uint8_t s = attr_of[i]->slot;
         const bool inst = o.same >> i & 1;
         if (nattr + (inst ? 1 : 2) > P::kMaxAttribs) return decline(self, "vertex inputs of smooth or stippled lines", nattr + 1);
@@ -1246,8 +1297,17 @@ bool line_setup(FbDev* self, const P::State& st, const P::Draw& dr, LineDraw& L)
     if (!reads_frag_coord(fs)) x.rs.flags &= ~abi::kPipeRsFragCoordLowerLeft, x.rs.coord_row = abi::kPipeNone;
     const float width = st.rs.line_width < kMaxPointSize ? st.rs.line_width : kMaxPointSize;
     U::line_vs_params(st.vp, width, L.vp), U::line_fs_params(st.rs.line_factor, st.rs.line_pattern, width, L.fp);
+    if (dr.indexed) {
+        uint32_t* w = L.vp + U::kLineVsVec4s * 4;
+        w[0] = static_cast<uint32_t>(st.ib.mem.vram & 3), w[1] = static_cast<uint32_t>(dr.base_vertex), w[2] = st.ib.restart_index;
+        x.gfx_sbuf[0][0] = words(st.ib.mem);
+        for (uint32_t k = 0; k < P::kMaxVertexBuffers; ++k)
+            if (unit_of[k] != 0xff) x.gfx_sbuf[0][unit_of[k]] = words(st.vb[k].mem);
+        for (uint32_t l = 0, j = 0; l < P::kMaxAttribs; ++l)
+            if (o.pull.attribs >> l & 1) w[4 + 4 * j] = pull_off[l], w[5 + 4 * j] = pull_stride[l], w[6 + 4 * j] = pull_last[l], ++j;
+    }
     x.cb[0][o.binding] = P::CBuf{}, x.cb[0][o.binding].cpu = reinterpret_cast<const uint8_t*>(L.vp);
-    x.cb[0][o.binding].bytes = sizeof(L.vp);
+    x.cb[0][o.binding].bytes = U::line_vs_vec4s(o) * 16;
     x.cb[P::kStageFs][lf->binding] = P::CBuf{}, x.cb[P::kStageFs][lf->binding].cpu = reinterpret_cast<const uint8_t*>(L.fp);
     x.cb[P::kStageFs][lf->binding].bytes = sizeof(L.fp);
     for (uint32_t a = 0; a < nattr; ++a) x.attrib[a] = attr[a];
@@ -1350,6 +1410,11 @@ bool draw_one(FbDev* self, P::State& st, const P::Draw& dr, bool line) {
         for (uint32_t i = 0; i < p.nstream; ++i)
             if (!p.streams[i].gpu) batch_uses(p.streams[i].off, p.streams[i].bytes);
         if (dr.indexed) batch_uses(st.ib.mem.vram, st.ib.mem.size);
+        for (uint32_t g = 0; g < 2; ++g) {
+            const Shader& sh = g ? p.fs->sh : p.vs->sh;
+            for (uint32_t i = 0; i < sh.drv.size(); ++i)
+                if (sh.drv[i].kind == Shader::kDrvSbufAddr) batch_uses(st.gfx_sbuf[g][sh.drv[i].unit].vram, st.gfx_sbuf[g][sh.drv[i].unit].size);
+        }
         for (uint32_t k = 0; k < p.ncolor; ++k) batch_uses(p.color[k].off, p.color[k].bytes);
         if (p.has_zs) batch_uses(p.zs.off, p.zs.bytes);
         for (uint32_t i = 0; i < p.ntex; ++i) batch_uses(p.tex[i].off, p.tex[i].bytes);
