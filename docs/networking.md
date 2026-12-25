@@ -75,6 +75,9 @@ big, and fragments IPv4 without the DF bit. Rules for what may pass are describe
 | `/net/tcp/clone`, `/net/tcp/N/{ctl,data,listen,local,remote}` | TCP connections |
 | `/net/udp/clone`, `/net/udp/N/*`, `/net/udp/datagram` | UDP conversations and datagram sockets |
 
+`ping HOST` asks `/net/ping`, `ping -6 HOST` asks `/net/ping6`, which looks up the IPv6 address of a name and refuses an
+IPv4 address. Without a host both ask the gateway. The exit status is 0 only after an answer.
+
 `irq <line> wakeups <n> missed <m>` in the interface state: how often an interrupt ended a wait of `net-srv`, and how
 often a wait of at least 50 ms timed out although a frame was there. After three missed ones without an interrupt between
 them the card is polled every 10 ms, which `polled` behind the counters shows. The next interrupt that comes with a frame
