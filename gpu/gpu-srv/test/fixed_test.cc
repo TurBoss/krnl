@@ -730,6 +730,7 @@ struct Scene {
     std::vector<uint32_t> idx;
     uint32_t index_bytes = 0; // 0: no indices
     bool restart = false, edges = false, depth = false;
+    bool blend = false; // source alpha over the target
     std::vector<uint8_t> edge;
     PipePrim prim = PipePrim::kTriangles;
 };
@@ -784,9 +785,12 @@ static void emit_scene(Client& c, const Objects& o, const Scene& s, bool fixed, 
             }
     }
     c.cmd(GpuCmdOp::kPipeClear).u(abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil).f(0.1f).f(0.2f).f(0.3f).f(1).f(1).u(0);
+    using BF = abi::PipeBlendFactor;
+    if (s.blend) c.cmd(GpuCmdOp::kPipeSetBlend).u(0).u(1).u(static_cast<uint32_t>(BF::kSrcAlpha)).u(static_cast<uint32_t>(BF::kOneMinusSrcAlpha)).u(0).u(1).u(0).u(0).u(0xf);
     if (s.index_bytes) c.cmd(GpuCmdOp::kPipeDrawIndexed).u(static_cast<uint32_t>(s.prim)).u(0).u(static_cast<uint32_t>(s.idx.size())).u(0).u(1).u(0);
     else c.cmd(GpuCmdOp::kPipeDraw).u(static_cast<uint32_t>(s.prim)).u(0).u(static_cast<uint32_t>(s.v.size())).u(1).u(0);
     if (!fixed) c.cmd(GpuCmdOp::kPipeBindShaders).u(0).u(0), c.cmd(GpuCmdOp::kPipeShaderDestroy).u(1), c.cmd(GpuCmdOp::kPipeShaderDestroy).u(2);
+    if (s.blend) c.cmd(GpuCmdOp::kPipeSetBlend).u(0).u(0).u(1).u(0).u(0).u(1).u(0).u(0).u(0xf);
 }
 
 enum class Kind { kFill, kClip, kStyle, kLine, kPoint, kLight, kTexture, kFragment, kCount };
@@ -911,6 +915,50 @@ static Diff compare(const uint8_t* a, const uint8_t* b, int tolerance) {
     }
     return d;
 }
+// Smooth lines and points of tnl, alpha ramps over one pixel at their edges (drawn by every fixed card that blends),
+// against the software pipe's coverage of each pixel by a box filter (GL 2.1 sections 3.3.2, 3.4.2): white over the
+// clear colour, the error of the coverage in green
+static void test_smooth(const Objects& fo, const Objects& ro, uint32_t rounds) {
+    constexpr double kBg = 0.2 * 255.0;
+    double worst[2] = {}, sum_err = 0, ink[2] = {};
+    uint64_t covered = 0;
+    for (uint32_t r = 0; r < rounds; ++r) {
+        Scene s;
+        plain_env(s.ff);
+        const bool points = r & 1;
+        s.prim = points ? PipePrim::kPoints : static_cast<PipePrim>(1 + rnd(3)), s.blend = true;
+        s.rs.flags = points ? abi::kPipeRsPointSmooth : abi::kPipeRsLineSmooth;
+        s.rs.line_width = frnd(0.5f, 6), s.rs.point_size = frnd(0.5f, 12);
+        for (uint32_t i = 0; i < 6; ++i) {
+            Vtx x{};
+            rand4(x.pos, -0.8f, 0.8f), x.pos[2] = 0, x.pos[3] = 1;
+            x.col[0] = x.col[1] = x.col[2] = x.col[3] = 1;
+            s.v.push_back(x);
+        }
+        const auto prog = build(vertex_glsl(s.ff, s.rs, 0), fragment_glsl(s.ff, 0));
+        emit_scene(g_fix, fo, s, true, nullptr), emit_scene(g_ref, ro, s, false, prog.get());
+        if (!check(!g_fix.submit() && !g_ref.submit(), "smooth %u", r)) continue;
+        gpusrv::BoView fv, rv;
+        const uint8_t *fp = g_fix.peek(fo.color, fv), *rp = g_ref.peek(ro.color, rv);
+        double scene_worst = 0;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            const double a = (fp[i * 4 + 1] - kBg) / (255.0 - kBg), b = (rp[i * 4 + 1] - kBg) / (255.0 - kBg), e = std::fabs(a - b);
+            ink[0] += a, ink[1] += b, scene_worst = std::max(scene_worst, e);
+            if (a > 0.004 || b > 0.004) ++covered, sum_err += e;
+        }
+        worst[points] = std::max(worst[points], scene_worst);
+        // the ramp's corners against the box filter's product of the coverage along and across a segment, the errors
+        // of two segments added where a strip turns sharply (thin lines): 97 of 204 steps measured over 400 scenes
+        const int steps = static_cast<int>(std::lround(scene_worst * (255.0 - kBg)));
+        check(steps <= 98, "smooth %s %u: coverage differs by %d of 204 steps, primitive %u, width %.2f", points ? "points" : "lines", r, steps,
+              static_cast<uint32_t>(s.prim), s.rs.line_width);
+    }
+    const double ratio = ink[1] > 0 ? ink[0] / ink[1] : 1;
+    check(ratio > 0.9 && ratio < 1.1, "smooth: %.3f of the software pipe's coverage", ratio);
+    printf("smooth: %u scenes, coverage error up to %.3f (lines) and %.3f (points), %.4f on average over %llu pixels, %.3f of the coverage\n", rounds, worst[0], worst[1],
+           covered ? sum_err / static_cast<double>(covered) : 0, static_cast<unsigned long long>(covered), ratio);
+}
+
 static void dump(const char* name, const uint8_t* p) {
     FILE* f = fopen(name, "wb");
     if (!f) return;
@@ -1885,6 +1933,10 @@ int main(int argc, char** argv) {
     if (!g_fail) {
         test_vertices(fo, rounds * 2);
         test_images(fo, ro, rounds, out);
+        {
+            const uint64_t seed = g_seed; // the tests after keep their own scenes
+            test_smooth(fo, ro, std::max(rounds / 2, 20u)), g_seed = seed;
+        }
         test_stipple(fo, rounds), test_offset(fo, rounds), test_range(fo, std::max(rounds * 20, 4000u));
         test_slices(fo, rounds), test_restart(), test_point_grid(fo), test_line_ends(fo, ro);
         test_copies(fo), test_kept(fo);
