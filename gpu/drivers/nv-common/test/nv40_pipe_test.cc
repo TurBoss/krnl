@@ -514,7 +514,7 @@ void compare(const Scene& sc, const char* what, uint32_t allowed = 0, double tol
                 if (std::memcmp(r, &g_ref[s.mem.vram], fi.bytes)) ++changed;
                 ++g_pixels;
                 if (same) continue;
-                if (++bad > allowed && shown++ < (std::getenv("NV3D_SHOW") ? 200u : 4u)) {
+                if ((++bad > allowed || std::getenv("NV3D_SHOW")) && shown++ < (std::getenv("NV3D_SHOW") ? 200u : 4u)) {
                     std::string cs, rs;
                     for (uint32_t k = 0; k < comps; ++k) {
                         double tol;
@@ -538,7 +538,8 @@ const char* kFsColor = "varying vec4 v;\nvoid main() { gl_FragColor = v; }\n";
 // ---------------------------------------------------------------- cases
 
 // Random triangles in and beyond the view volume, perspective, RGBA8 colours: clipping and interpolation. Allowance:
-// one pixel of a triangle clipped at the far plane (seed 7920 round 5, NV-CURIE.md open item), else exact
+// one pixel (seed 7920 round 5): a clipped sliver folds when its vertices snap to the grid; the reference fills the
+// polygon by all its edges, the model by a fan of triangles as the hardware takes them. Else exact.
 void case_triangles(PipeFmt fmt) {
     Prog pr;
     if (!program(pr, kVsColor, kFsColor)) return;
