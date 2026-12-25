@@ -50,11 +50,14 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
         d.gtt_max_entries = static_cast<uint32_t>(pinfo.bar[3].map_size / 4u);
     }
 
+    const uint32_t stolen = psb_map_stolen(d, abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func));
+
     size_t vram_bytes = static_cast<size_t>(pinfo.bar[2].map_size);
     if (vram_bytes > kPsbMaxVramBytes) vram_bytes = kPsbMaxVramBytes;
     if (d.gtt_enabled && d.gtt_va != 0) {
         const uint32_t max_pages = static_cast<uint32_t>(vram_bytes >> 12);
-        d.gtt_valid_pages  = intel_disp::count_valid_gtt_pages(d.gtt_va, d.gtt_max_entries, max_pages);
+        d.gtt_valid_pages  = stolen ? (stolen < max_pages ? stolen : max_pages)
+                                    : intel_disp::count_valid_gtt_pages(d.gtt_va, d.gtt_max_entries, max_pages);
         d.gtt_stolen_pages = d.gtt_valid_pages;
 
         // Expand GTT VRAM up to min(BAR2, 32 MiB) so fullscreen double/triple-buffered BOs fit in VRAM
@@ -172,12 +175,14 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
             .u(binfo.width).s("x").u(binfo.height)
             .s(" pitch=").u(binfo.pitch)
             .s(" pipe=").s(d.active_pipe == Pipe::kB ? "B" : "A");
+        psb_log_display(d, "running");
         return &d.base;
     }
 
     if (d.panel.hdisplay && psb_hw_set_mode(&d.base, d.panel.hdisplay, d.panel.vdisplay, 32u)) {
         d.native_w = d.base.width, d.native_h = d.base.height, d.native_pitch = d.base.pitch;
         usr::KlogLine(ring).s("[poulsbo] panel set to ").u(d.base.width).s("x").u(d.base.height);
+        psb_log_display(d, "running");
         return &d.base;
     }
 

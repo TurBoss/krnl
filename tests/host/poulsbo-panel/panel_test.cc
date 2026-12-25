@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "drivers/intel-poulsbo/gtt.h"
 #include "drivers/intel-poulsbo/panel.h"
 #include "gpu/drivers/nvidia-tegra/test/host_alloc.h"
 #include "tests/host/edid_build.h"
@@ -175,6 +176,22 @@ int main() {
                     CHECK(!panel_set(io, p, false, p.hdisplay + 1u, p.vdisplay, 8192) && !panel_set(io, p, false, 0, 0, 0));
                     CHECK(regs == io.r);
                 }
+    CHECK(stolen_pages(0x3f800000u, 0x3ffc0001u) == 0x7bfu && stolen_pages(0x3f800000u, 0x3ffc0000u) == 0x7bfu);
+    CHECK(!stolen_pages(0, 0x3ffc0001u) && !stolen_pages(0x3f800010u, 0x3ffc0001u) && !stolen_pages(0x3ffc0000u, 0x3ffc0001u));
+    CHECK(!stolen_pages(0x3f800000u, 1u) && !stolen_pages(0x10000000u, 0x3ffc0001u) && !stolen_pages(0xfffff000u, 0x3ffc0001u));
+    for (int start = 0; start < 4; ++start) { // correct, empty, one repeated page, random entries
+        std::vector<uint32_t> table(0x800);
+        for (uint32_t i = 0; i < table.size(); ++i)
+            table[i] = start == 0 ? (0x3f800000u + i * 4096u) | 1u : start == 1 ? 0u : start == 2 ? 0x3f7ff001u : uint32_t(rnd());
+        const std::vector<uint32_t> was = table;
+        auto rd = [&](uint32_t i) { return table[i]; };
+        auto wr = [&](uint32_t i, uint32_t v) { table[i] = v; };
+        const uint32_t fixed = map_stolen(rd, wr, 0x3f800000u, 0x7bfu);
+        CHECK(start == 0 ? fixed == 0 : fixed >= 0x7beu);
+        bool ok = true;
+        for (uint32_t i = 0; i < table.size(); ++i) ok &= i < 0x7bfu ? table[i] == ((0x3f800000u + i * 4096u) | 1u) : table[i] == was[i];
+        CHECK(ok);
+    }
     std::printf("panel_test: %u passed, %u failed\n", g_passed, g_failed);
     return g_failed != 0;
 }

@@ -6,12 +6,14 @@
 #include "abi/acpi.h"
 #include "abi/drm.h"
 #include "common/klog.h"
+#include "common/pci_client.h"
 #include "common/shm_map.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
 #include "drivers/fb_drv.h"
 #include "drivers/intel-common/display_i915.h"
 #include "drivers/pvr-sgx/ring_host.h"
+#include "gtt.h"
 #include "panel.h"
 
 
@@ -89,6 +91,8 @@ void psb_wait_idle(FbDev* self);
 void psb_flush(FbDev* self);
 void psb_stop(FbDev* self);
 bool psb_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
+uint32_t psb_map_stolen(PoulsboDev& d, uint32_t bdf);
+void psb_log_display(PoulsboDev& d, const char* when);
 void psb_find_panel(PoulsboDev& d);
 void psb_get_modes(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out);
 bool psb_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp);

@@ -45,6 +45,38 @@ bool psb_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     return true;
 }
 
+// Stolen memory at the start of the table, whatever the BIOS left there. Pages, 0: its place is unknown
+uint32_t psb_map_stolen(PoulsboDev& d, uint32_t bdf) {
+    uint32_t base = 0;
+    const uint32_t ctl = disp_r32(d.mmio, kRegPgetblCtl);
+    const bool known = usr::pci_cfg_read32(*d.ring, bdf, kPciStolenBase, &base);
+    uint32_t pages = known && d.gtt_va ? stolen_pages(base, ctl) : 0u, fixed = 0;
+    if (pages > d.gtt_max_entries) pages = d.gtt_max_entries;
+    if (pages) {
+        fixed = map_stolen([&](uint32_t i) { return mmio_r32(d.gtt_va, uintptr_t{i} * 4u); },
+                           [&](uint32_t i, uint32_t v) { mmio_w32(d.gtt_va, uintptr_t{i} * 4u, v); }, base, pages);
+        (void)mmio_r32(d.gtt_va, uintptr_t{pages - 1u} * 4u);
+        (void)usr::pci_cfg_write_masked(*d.ring, bdf, kPciGmchCtrl, kGmchEnabled, kGmchEnabled);
+        disp_w32(d.mmio, kRegPgetblCtl, ctl | kPgetblEnabled); // also drops cached entries
+        (void)disp_r32(d.mmio, kRegPgetblCtl);
+        d.gtt_enabled = true;
+    }
+    usr::KlogLine(*d.ring).s("[poulsbo] stolen memory 0x").x(base, 8).s(" table 0x").x(ctl, 8).s(": ").u(pages).s(" pages, ")
+        .u(fixed).s(" entries of the BIOS corrected");
+    return pages;
+}
+
+void psb_log_display(PoulsboDev& d, const char* when) {
+    PsbIo io{d.mmio, d.ring};
+    usr::KlogLine(*d.ring).s("[poulsbo] ").s(when).s(": pipeconf=0x").x(io.rd(kRegPipeBConf), 8).s(" stat=0x").x(io.rd(pipe_stat_reg(Pipe::kB)), 8)
+        .s(" src=0x").x(io.rd(kRegPipeBSrc), 8).s(" plane=0x").x(io.rd(kRegDspBCntr), 8).s(" base=0x").x(io.rd(kRegDspBAddr), 8)
+        .s(" stride=").u(io.rd(kRegDspBStride)).s(" vga=0x").x(io.rd(kRegVgaCntrl), 8);
+    usr::KlogLine(*d.ring).s("[poulsbo] ").s(when).s(": dpll=0x").x(io.rd(kRegDpllB), 8).s(" fp=0x").x(io.rd(kRegFpb0), 8)
+        .s(" lvds=0x").x(io.rd(kRegLvds), 8).s(" pfit=0x").x(io.rd(kRegPfitCtrl), 8).s(" pp=0x").x(io.rd(kRegPpStatus), 8);
+    usr::KlogLine(*d.ring).s("[poulsbo] ").s(when).s(": h=0x").x(io.rd(kRegHTotalB), 8).s(",0x").x(io.rd(kRegHSyncB), 8)
+        .s(" v=0x").x(io.rd(kRegVTotalB), 8).s(",0x").x(io.rd(kRegVSyncB), 8);
+}
+
 // The panel tells its timing (EDID) or the video BIOS knows it; what the pipe runs at is the last resort.
 void psb_find_panel(PoulsboDev& d) {
     PsbIo io{d.mmio, d.ring};
@@ -80,13 +112,7 @@ void psb_find_panel(PoulsboDev& d) {
         if (panel_mode_ok(live) && panel_running(io, live)) d.panel = live;
     }
 
-    usr::KlogLine(*d.ring).s("[poulsbo] firmware: pipeconf=0x").x(io.rd(kRegPipeBConf), 8).s(" src=0x").x(io.rd(kRegPipeBSrc), 8)
-        .s(" plane=0x").x(io.rd(kRegDspBCntr), 8).s(" base=0x").x(io.rd(kRegDspBAddr), 8).s(" stride=").u(io.rd(kRegDspBStride))
-        .s(" vga=0x").x(io.rd(kRegVgaCntrl), 8);
-    usr::KlogLine(*d.ring).s("[poulsbo] firmware: dpll=0x").x(io.rd(kRegDpllB), 8).s(" fp=0x").x(io.rd(kRegFpb0), 8)
-        .s(" lvds=0x").x(io.rd(kRegLvds), 8).s(" pfit=0x").x(io.rd(kRegPfitCtrl), 8).s(" pp=0x").x(io.rd(kRegPpStatus), 8);
-    usr::KlogLine(*d.ring).s("[poulsbo] firmware: h=0x").x(io.rd(kRegHTotalB), 8).s(",0x").x(io.rd(kRegHSyncB), 8)
-        .s(" v=0x").x(io.rd(kRegVTotalB), 8).s(",0x").x(io.rd(kRegVSyncB), 8);
+    psb_log_display(d, "firmware");
     const ModeTiming& m = d.panel;
     if (!m.hdisplay) {
         usr::KlogLine(*d.ring).s("[poulsbo] no timing for the panel");
