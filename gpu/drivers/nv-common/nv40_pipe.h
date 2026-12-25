@@ -272,6 +272,8 @@ struct PipeCtx {
     uint32_t rt_put = 0;                 // PUT after the last draw or clear: unchanged, it has not been submitted
     bool rt_drawn = false;
     uint64_t rt_kicks = 0;               // submissions before a target change
+    uint64_t tall_copies = 0;            // draws and clears into swizzled levels 1 pixel wide
+    uint64_t tall_mem = 0, tall_bytes = 0; // their scratch copies (vram_take), grown as needed, kept
 };
 
 inline bool same_targets(const Targets& a, const Targets& b) {
@@ -299,6 +301,13 @@ template <typename D> void drew(D* d) {
 
 // ---- the draw plan: everything checked and translated before anything is sent ----
 
+// Colour targets that are swizzled levels 1 pixel wide: drawn into linear scratch copies, copied back after
+constexpr uint32_t kTallPitch = 64; // linear rows of one 32-bit or 16-bit texel
+struct TallRt {
+    uint32_t mask = 0, h = 0;
+    uint32_t level_off[4] = {};
+};
+
 struct UnitPlan {
     uint32_t unit = 0;
     TexUnit t;
@@ -325,6 +334,7 @@ struct DrawPlan {
     uint32_t zs_swz = 0;        // units sampling a swizzled depth buffer
     uint32_t zs_linearize = 0;  // units whose swizzled depth buffer goes linear first (NV3x rectangle reads)
     uint32_t ms_ctrl = 0xffff0000u; // MULTISAMPLE_CONTROL
+    TallRt tall;
 };
 
 template <typename D> D* dev3d(FbDev* b) { return reinterpret_cast<D*>(b); }
@@ -380,8 +390,13 @@ inline bool refuse(const char*& why, const char* w) { return why = w, false; }
 
 // A colour target: linear rows, or a level and layer of a texture in the driver layout (gpu-srv gives the whole BO
 // and the texture's description), swizzled or linear; its size in w, h
-template <typename D> bool colour_target(const D* d, const P::Surface& s, Surf& o, bool& swizzled, uint32_t& w, uint32_t& h, const char*& why) {
+// tall: a swizzled level 1 pixel wide drawn into a linear scratch copy (TallRt; o.off then is the level's, any
+// alignment): NV4x ones taller (DATA_ERROR RT_FORMAT on the RSX and the G70, g70-validation.md, ps3 Mesa
+// f787071cc6c), and those whose offset is no multiple of 64 bytes
+template <typename D> bool colour_target(const D* d, const P::Surface& s, Surf& o, bool& swizzled, uint32_t& w, uint32_t& h, bool& tall,
+                                         const char*& why) {
     const bool c40 = curie(d);
+    tall = false;
     const uint32_t code = rt_color(s.fmt, trait_rt_r8_as_b8(d), c40);
     if (!code || s.tiling || (s.samples > 1 && !s.tex_width) || s.layers > 1) return refuse(why, "colour target");
     uint64_t off = s.mem.vram;
@@ -398,13 +413,15 @@ template <typename D> bool colour_target(const D* d, const P::Surface& s, Surf& 
         if (P::stored_target(t) == abi::PipeTexTarget::k3D) return refuse(why, "colour target in a 3D texture");
         off += l.layer * s.layer + l.level_off[s.level];
         w = mip(t.width, s.level), h = mip(t.height, s.level), swizzled = l.swizzled, pitch = l.pitch;
-        // g70-validation.md, ps3 Mesa nv30_miptree.c: swizzled targets 1 pixel wide and taller raise DATA_ERROR (RSX,
-        // G70); swizzled float, B8 and G8B8 targets STATE_INVALID (RSX), float ones kept linear on all NV40 class
-        if (swizzled && w == 1 && h > 1) return refuse(why, "swizzled colour target 1 pixel wide");
+        // swizzled float, B8 and G8B8 targets STATE_INVALID (RSX), float ones kept linear on all NV40 class
         if (swizzled && rt_float(code)) return refuse(why, "swizzled float colour target");
         if (swizzled && trait_gpu_big_endian(d) && (code == kRtB8 || code == kRtG8B8)) return refuse(why, "swizzled B8 or G8B8 colour target (RSX)");
+        if (swizzled && w == 1 && ((c40 && h > 1) || (off & 63))) {
+            if (code != kRtA8R8G8B8 && code != kRtR5G6B5) return refuse(why, "swizzled colour target 1 pixel wide");
+            tall = true, swizzled = false, pitch = kTallPitch;
+        }
     }
-    if ((pitch & 63) || (off & 63) || off > 0xffffffffu) return refuse(why, "colour target alignment");
+    if ((pitch & 63) || (!tall && (off & 63)) || off > 0xffffffffu) return refuse(why, "colour target alignment");
     o = {static_cast<uint32_t>(off), pitch, code};
     return true;
 }
@@ -630,9 +647,11 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         const P::Surface& s = st.color[i];
         if (!s.valid()) return refuse(why, "draw: unbound colour target");
-        bool swz;
+        bool swz, tall;
         uint32_t w, h;
-        if (!colour_target(d, s, t.color[i], swz, w, h, why)) return false;
+        if (!colour_target(d, s, t.color[i], swz, w, h, tall, why)) return false;
+        if (tall && p.tall.mask && p.tall.h != h) return refuse(why, "draw: swizzled targets 1 pixel wide of different heights");
+        if (tall) p.tall.mask |= 1u << i, p.tall.level_off[i] = t.color[i].off, p.tall.h = h;
         if (i && t.color[i].fmt != t.color[0].fmt) return refuse(why, "draw: colour targets of different formats");
         if (s.samples != ns) return refuse(why, "draw: colour targets of different sample counts");
         // swizzled: one size for all (RT_FORMAT log2 sizes)
@@ -1062,13 +1081,20 @@ struct CopyImg {
     uint32_t off = 0, pitch = 0;
     bool swizzled = false;
 };
-constexpr uint32_t kCopyFpWords = 32;
+constexpr uint32_t kCopyFpWords = 64;
+// The texel coordinates of a copy between a level 1 x h and its bytes seen as linear rows of k texels at
+// a 64-byte boundary, the level from texel x0 of row 0: from (to the level's scratch) or into the rows
+struct CopyMap {
+    uint32_t k = 0, x0 = 0;
+    bool into = false;
+};
 // The copy's fragment program: the texel at the fragment's position (WPOS, half-integer centres), its channels as
 // integers (FLR of t * max + 0.5) and back at a quarter LSB above: truncating and rounding ROPs both store the
 // same bits, also from an FP16 texel and an FP16 export. b16: R5G6B5 fields, else A8R8G8B8 bytes. normalize: NV3x
 // swizzled sources take normalized coordinates. Texel components in hardware order (identity remap), x the lowest
 // bits, so the program reads them as zyxw.
-inline uint32_t copy_fp(bool nv40, bool b16, bool normalize, uint32_t w, uint32_t h, uint32_t words[kCopyFpWords]) {
+inline uint32_t copy_fp(bool nv40, bool b16, bool normalize, uint32_t w, uint32_t h, uint32_t words[kCopyFpWords],
+                        const CopyMap* map = nullptr) {
     namespace I = fp::isa;
     uint32_t n = 0;
     auto put = [&](const I::Insn& in, const float* c) {
@@ -1083,9 +1109,48 @@ inline uint32_t copy_fp(bool nv40, bool b16, bool normalize, uint32_t w, uint32_
         const float c[4] = {1.0f / float(w), 1.0f / float(h), 0, 0};
         put(in, c);
     }
+    if (map) {
+        const float k = float(map->k), x0 = float(map->x0);
+        in = I::Insn{};
+        in.op = I::kFlr, in.dst = 1, in.mask = 0x3, in.input = I::kWpos;
+        put(in, nullptr);
+        auto temp = [](I::Insn& i, uint32_t n, uint8_t swz) { i.s[n].type = I::kTemp, i.s[n].reg = 1, i.s[n].swz = swz; };
+        if (map->into) {
+            in = I::Insn{}; // R1.y = y k + x
+            in.op = I::kMad, in.dst = 1, in.mask = 0x2;
+            temp(in, 0, 0x55), in.s[1].type = I::kConst, temp(in, 2, 0x00);
+            const float kk[4] = {k, k, k, k};
+            put(in, kk);
+            in = I::Insn{}; // (0.5, y k + x - x0 + 0.5)
+            in.op = I::kMad, in.dst = 1, in.mask = 0x3;
+            temp(in, 0, 0x55), in.s[1].type = I::kConst, in.s[1].swz = 0x54, in.s[2].type = I::kConst, in.s[2].swz = 0xfe;
+            const float c[4] = {0, 1, 0.5f, 0.5f - x0};
+            put(in, c);
+        } else {
+            in = I::Insn{}; // R1.z = floor(y / k)
+            in.op = I::kMul, in.dst = 1, in.mask = 0x4;
+            temp(in, 0, 0x55), in.s[1].type = I::kConst;
+            const float rk[4] = {1 / k, 1 / k, 1 / k, 1 / k};
+            put(in, rk);
+            in = I::Insn{};
+            in.op = I::kFlr, in.dst = 1, in.mask = 0x4;
+            temp(in, 0, 0xaa);
+            put(in, nullptr);
+            in = I::Insn{}; // R1.x = y - k floor(y / k)
+            in.op = I::kMad, in.dst = 1, in.mask = 0x1;
+            temp(in, 0, 0xaa), in.s[1].type = I::kConst, in.s[1].neg = true, temp(in, 2, 0x55);
+            const float kk[4] = {k, k, k, k};
+            put(in, kk);
+            in = I::Insn{}; // (x0 + x + 0.5, floor(y / k) + 0.5)
+            in.op = I::kMad, in.dst = 1, in.mask = 0x3;
+            temp(in, 0, 0xa8), in.s[1].type = I::kConst, in.s[1].swz = 0x55, in.s[2].type = I::kConst, in.s[2].swz = 0xfe;
+            const float c[4] = {0, 1, x0 + 0.5f, 0.5f};
+            put(in, c);
+        }
+    }
     in = I::Insn{};
     in.op = I::kTex, in.dst = 1, in.mask = 0xf, in.unit = 0, in.input = I::kWpos;
-    if (normalize) in.s[0].type = I::kTemp, in.s[0].reg = 1;
+    if (normalize || map) in.s[0].type = I::kTemp, in.s[0].reg = 1;
     put(in, nullptr);
     in = I::Insn{};
     in.op = I::kMad, in.dst = 1, in.mask = 0xf;
@@ -1197,6 +1262,67 @@ template <typename D> bool copy_draw(D* d, bool b16, uint32_t w, uint32_t h, con
     return rect_draw(d, fw, n, copy_fp_control(c40), t, 0, 0, w, h, copy_source(d, b16, w, h, src));
 }
 
+// A level 1 x h of a swizzled texture holds texel y at y bytes: linear rows of pitch 64 at its 64-byte boundary, k
+// texels each, the level from texel x0 of row 0 (levels under 64 bytes lie within one row, larger ones are aligned)
+struct TallView {
+    uint32_t base, k, x0, rows, cols;
+};
+inline TallView tall_view(uint32_t off, uint32_t h, uint32_t bpp) {
+    const uint32_t k = 64 / bpp;
+    return {off & ~63u, k, (off & 63) / bpp, (h + k - 1) / k, h < k ? h : k};
+}
+// The levels' texels copied into the scratch, t's colours pointed at it
+template <typename D> bool tall_begin(D* d, const TallRt& r, Targets& t) {
+    if (!r.mask) return true;
+    PipeCtx& c = d->p3d;
+    FbDev* b = &d->base;
+    const uint64_t one = uint64_t{kTallPitch} * r.h, bytes = one * static_cast<uint32_t>(__builtin_popcount(r.mask));
+    if (bytes > c.tall_bytes) {
+        if (!b->vram_take || !b->vram_give) return false;
+        idle(d); // the old scratch may still be read
+        if (c.tall_bytes) b->vram_give(b, c.tall_mem, c.tall_bytes);
+        c.tall_bytes = 0;
+        uint64_t at = 0;
+        if (!b->vram_take(b, bytes, 4096, at)) return false;
+        if (at + bytes > 0x100000000ull) return b->vram_give(b, at, bytes), false;
+        c.tall_mem = at, c.tall_bytes = bytes;
+    }
+    const bool c40 = curie(d), b16 = t.color[0].fmt == kRtR5G6B5;
+    uint64_t at = c.tall_mem;
+    for (uint32_t i = 0; i < t.colors; ++i) {
+        if (!(r.mask >> i & 1)) continue;
+        const TallView v = tall_view(r.level_off[i], r.h, b16 ? 2 : 4);
+        const CopyMap map{v.k, v.x0, false};
+        uint32_t fw[kCopyFpWords];
+        const uint32_t n = copy_fp(c40, b16, false, v.k, v.rows, fw, &map);
+        Targets o;
+        o.color[0] = {static_cast<uint32_t>(at), kTallPitch, t.color[0].fmt};
+        o.colors = 1, o.width = 1, o.height = r.h;
+        if (!rect_draw(d, fw, n, copy_fp_control(c40), o, 0, 0, 1, r.h, copy_source(d, b16, v.k, v.rows, {v.base, 64, false}))) return false;
+        t.color[i].off = static_cast<uint32_t>(at), at += one;
+    }
+    return true;
+}
+// The scratch copies back into their levels: rows over the level's bytes, scissored to them
+template <typename D> bool tall_end(D* d, const TallRt& r, const Targets& t) {
+    if (!r.mask) return true;
+    const bool c40 = curie(d), b16 = t.color[0].fmt == kRtR5G6B5;
+    for (uint32_t i = 0; i < t.colors; ++i) {
+        if (!(r.mask >> i & 1)) continue;
+        const TallView v = tall_view(r.level_off[i], r.h, b16 ? 2 : 4);
+        const CopyMap map{v.k, v.x0, true};
+        uint32_t fw[kCopyFpWords];
+        const uint32_t n = copy_fp(c40, b16, false, 1, r.h, fw, &map);
+        Targets o;
+        o.color[0] = {v.base, 64, t.color[0].fmt};
+        o.colors = 1, o.width = v.k, o.height = v.rows;
+        if (!rect_draw(d, fw, n, copy_fp_control(c40), o, v.x0, 0, v.cols, v.rows, copy_source(d, b16, 1, r.h, {t.color[i].off, kTallPitch, false})))
+            return false;
+    }
+    ++d->p3d.tall_copies;
+    return true;
+}
+
 // The resolve's fragment program: the samples' texels from co.xy * WPOS + co.zw on (2x: one, 4x: two rows of two),
 // each as integers (FLR of t * max + 0.5, see copy_fp), their mean rounded half up, stored at a quarter LSB above:
 // a box filter whose bits do not depend on the ROP's rounding
@@ -1286,9 +1412,10 @@ template <typename D> bool resolve(D* d, const P::Surface& ds, const P::Surface&
         ss.mem.vram > 0xffffffffu)
         return refuse(why, "blit: resolve source");
     Targets t;
-    bool swz;
+    bool swz, tall;
     uint32_t w, h;
-    if (!colour_target(d, ds, t.color[0], swz, w, h, why)) return false;
+    if (!colour_target(d, ds, t.color[0], swz, w, h, tall, why)) return false;
+    if (tall) return refuse(why, "blit: swizzled destination 1 pixel wide");
     t.colors = 1, t.swizzled = swz, t.width = w, t.height = h;
     const P::BlitSpan x = P::blit_span(b, 0, w, ss.width), y = P::blit_span(b, 1, h, ss.height);
     if (x.empty() || y.empty()) return true;
@@ -1335,6 +1462,7 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
         if (p.zs_linearize >> u & 1 && !zs_relayout(d, zt.mem, zt.fmt, zt.width, zt.height, false)) return refuse(why, "draw: depth texture layout");
     }
     if (p.zs_convert && !zs_relayout(d, st.zs.mem, st.zs.fmt, st.zs.width, st.zs.height, p.t.swizzled)) return refuse(why, "draw: depth buffer layout");
+    if (!tall_begin(d, p.tall, p.t)) return refuse(why, "draw: scratch memory");
     PipeCtx& c = d->p3d;
     const bool c40 = curie(d);
     const P::Viewport& vp = st.vp;
@@ -1362,6 +1490,7 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
         draw_indexed(d, p.prim, p.idx_off, p.idx_fmt, dr.first, dr.count);
     } else draw_split(d, st, p, dr);
     drew(d);
+    if (!tall_end(d, p.tall, p.t)) return refuse(why, "draw: engine lost");
     note_writes(c, st);
     return !d->dead || refuse(why, "draw: engine lost");
 }
@@ -1438,6 +1567,7 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
     uint32_t w = kMaxTexSize, h = kMaxTexSize, buffers = 0, color = 0, zs = 0;
     uint8_t drawn = 0; // float colour channels, drawn
     bool zs_convert = false, zs_whole = false;
+    TallRt tr;
     const bool zs_cleared = cl.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil);
     const uint32_t ns = (cl.mask & abi::kPipeClearColor) && st.ncolor ? st.color[0].samples : zs_cleared && st.zs.valid() ? st.zs.samples : 1u;
     if (cl.mask & abi::kPipeClearColor) {
@@ -1446,9 +1576,11 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
         for (uint32_t i = 0; i < st.ncolor; ++i) {
             const P::Surface& s = st.color[i];
             if (!s.valid()) return refuse(why, "clear: unbound colour target");
-            bool swz;
+            bool swz, tall;
             uint32_t sw, sh;
-            if (!colour_target(d, s, t.color[i], swz, sw, sh, why)) return false;
+            if (!colour_target(d, s, t.color[i], swz, sw, sh, tall, why)) return false;
+            if (tall && tr.mask && tr.h != sh) return refuse(why, "clear: swizzled targets 1 pixel wide of different heights");
+            if (tall) tr.mask |= 1u << i, tr.level_off[i] = t.color[i].off, tr.h = sh;
             if (s.samples != ns) return refuse(why, "clear: colour targets of different sample counts");
             const uint32_t code = t.color[i].fmt;
             if (i && code != t.color[0].fmt) return refuse(why, "clear: colour targets of different formats");
@@ -1503,12 +1635,14 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
     if (zs_convert && zs_whole) zs_mark(d, st.zs.mem, st.zs.fmt, st.zs.width, st.zs.height, t.swizzled);
     else if (zs_convert && !zs_relayout(d, st.zs.mem, st.zs.fmt, st.zs.width, st.zs.height, t.swizzled)) return refuse(why, "clear: depth buffer layout");
     t.width = w, t.height = h, t.samples = ns;
+    if (!tall_begin(d, tr, t)) return refuse(why, "clear: scratch memory");
     change_targets(d, t);
     send_scissor(d, st, w, h);
     if (ns > 1) m1(d, kMultisampleControl, 0xffff0000u); // every sample (UNVERIFIED whether clears follow the mask)
     if (buffers) nv40::clear(d, buffers, color, zs);
     if (drawn && !clear_draw(d, t, cl.color, drawn)) return refuse(why, "clear: program memory");
     drew(d);
+    if (!tall_end(d, tr, t)) return refuse(why, "clear: engine lost");
     note_writes(d->p3d, st);
     return !d->dead || refuse(why, "clear: engine lost");
 }

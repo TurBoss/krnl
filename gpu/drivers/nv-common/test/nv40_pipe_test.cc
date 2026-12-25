@@ -843,35 +843,42 @@ void case_target_switch() {
 }
 
 void compare_tex(const Scene& sc, uint32_t i, const Tex& t, uint32_t level, uint32_t layer, const char* what, uint32_t allowed);
-// Levels of a swizzled 4x16 texture as targets: 2x8 draws, 1x4 is declined (RSX, G70: DATA_ERROR RT_FORMAT; the
-// model fails such a target on NV4x)
+// Levels of swizzled 4x16 and 2x64 textures as targets, a draw and a partial clear each: 2x8 directly, those 1 pixel
+// wide and taller (DATA_ERROR RT_FORMAT on the RSX and the G70, the model fails them on NV4x) and those off 64-byte
+// offsets through scratch copies, levels under 64 bytes within one row of 64, larger ones over several
 void case_tall_levels() {
     Prog pr;
     if (!program(pr, kVsColor, kFsColor)) return;
-    Tex t = texture(PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k2D, 4, 16, 1, 3,
-                    [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) { for (uint32_t k = 0; k < 4; ++k) o[k] = uint8_t(rnd()); });
-    std::vector<float> pos = {-1, -1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1, -1, -1, 0, 1, 1, 1, 0, 1, -1, 1, 0, 1};
-    std::vector<uint32_t> col;
-    for (uint32_t k = 0; k < 6; ++k) col.push_back(rnd());
-    for (uint32_t level = 1; level < 3; ++level) {
-        Scene sc(4 >> level, 16 >> level);
-        sc.prog = &pr;
-        sc.color_tex(0, t, level, 0);
-        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
-        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
-        if (level == 1) {
-            sc.draw(PipePrim::kTriangles, 6);
-            compare_tex(sc, 0, t, 1, 0, "level 1 of a tall texture", 0);
-            continue;
+    for (const uint32_t w0 : {4u, 2u})
+        for (const PipeFmt fmt : {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm}) {
+            const uint32_t bpe = P::fmt_info(fmt).bytes, h0 = w0 == 4 ? 16u : 64u, levels = fb::nv40::ilog2(h0) + 1;
+            Tex t = texture(fmt, abi::PipeTexTarget::k2D, w0, h0, 1, levels,
+                            [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) { for (uint32_t k = 0; k < bpe; ++k) o[k] = uint8_t(rnd()); });
+            std::vector<float> pos = {-1, -1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1, -1, -1, 0, 1, 1, 1, 0, 1, -1, 1, 0, 1};
+            std::vector<uint32_t> col;
+            for (uint32_t k = 0; k < 6; ++k) col.push_back(rnd());
+            const uint64_t start = g_dev->p3d.tall_copies;
+            unsigned long long want = 0;
+            uint32_t off = w0 * h0 * bpe;
+            for (uint32_t level = 1; level < levels; ++level) {
+                const uint32_t w = std::max(1u, w0 >> level), h = h0 >> level;
+                want += w == 1 && ((curie(g_dev) && h > 1) || (off & 63)) ? 2 : 0; // the draw and the clear
+                off += w * h * bpe;
+                Scene sc(w, h);
+                sc.prog = &pr;
+                sc.color_tex(0, t, level, 0);
+                sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
+                sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+                sc.draw(PipePrim::kTriangles, 6);
+                sc.st.scissor = {0, h / 2, 1, std::max(1u, h / 4)};
+                sc.clear(abi::kPipeClearColor, {0.25f, 0.5f, 0.75f, 1}, 1, 0, true);
+                char what[64];
+                std::snprintf(what, sizeof(what), "level %u of a %ux%u texture", level, w0, h0);
+                compare_tex(sc, 0, t, level, 0, what, 0);
+            }
+            const unsigned long long n = g_dev->p3d.tall_copies - start;
+            check(n == want, "tall levels: %llu scratch copies, %llu expected", n, want);
         }
-        P::State a, b;
-        sc.states(a, b);
-        P::Draw dr;
-        dr.prim = PipePrim::kTriangles, dr.count = 6;
-        const bool ok = dev()->pipe_draw_supported(dev(), a, dr);
-        check(!ok, "swizzled target 1 pixel wide declined");
-        if (ok) sc.draw(PipePrim::kTriangles, 6), finish(); // the model's check then
-    }
 }
 
 // Two targets with their own colours, and gl_FragColor to both (hardware broadcast or a program copy)
@@ -1565,11 +1572,18 @@ void compare_tex(const Scene& sc, uint32_t i, const Tex& t, uint32_t level, uint
             }
             changed += std::memcmp(f, &g_ref[r.mem.vram], fi.bytes) != 0;
             ++g_pixels;
-            if (!same && ++bad <= allowed + 4 && bad > allowed)
-                std::printf("  %s (%u,%u): card %02x%02x%02x%02x, software %02x%02x%02x%02x\n", what, x, y, c[0], c[1], c[2], c[3], f[0], f[1], f[2], f[3]);
+            if (!same && ++bad <= allowed + 4 && bad > allowed) {
+                std::string cs, fs; // the pixel's bytes only
+                for (uint32_t k = 0; k < fi.bytes; ++k) {
+                    char b[8];
+                    std::snprintf(b, sizeof(b), "%02x", c[k]), cs += b;
+                    std::snprintf(b, sizeof(b), "%02x", f[k]), fs += b;
+                }
+                std::printf("  %s (%u,%u): card %s, software %s\n", what, x, y, cs.c_str(), fs.c_str());
+            }
         }
     check(bad <= allowed, "%s: %u pixels differ (%u allowed)", what, bad, allowed);
-    check(changed > 0, "%s: nothing drawn", what);
+    check(changed > 0 || r.width * r.height == 1, "%s: nothing drawn", what); // one pixel: no second colour
 }
 
 void case_rt_texture() {
