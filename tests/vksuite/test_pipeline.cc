@@ -354,6 +354,69 @@ void test_blit() {
     free_image(tex);
 }
 
+// 3D blits take the source slice of each destination slice centre, rounded down also when a range is reversed
+// (Vulkan 1.3 section 20.5: w = floor((k + 1/2 - dstOffset[0].z) * scale_w + srcOffset[0].z) of NEAREST)
+void test_blit_3d() {
+    g_test = "blit-3d";
+    constexpr uint32_t E = 4, D = 4;
+    if (C.props.limits.maxImageDimension3D < D) return;
+    auto make3d = [] {
+        Img r;
+        r.fmt = kColorFmt, r.w = E, r.h = E;
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_3D, ci.format = kColorFmt, ci.extent = {E, E, D}, ci.mipLevels = 1, ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (!check_vk(vkCreateImage(C.dev, &ci, nullptr, &r.img), "vkCreateImage 3D")) return r;
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(C.dev, r.img, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size, ai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        vkAllocateMemory(C.dev, &ai, nullptr, &r.mem);
+        vkBindImageMemory(C.dev, r.img, r.mem, 0);
+        return r;
+    };
+    Img src = make3d(), dst = make3d();
+    Buf up = make_buffer(E * E * D * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT), back = make_buffer(E * E * D * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    for (uint32_t i = 0; i < E * E * D; ++i) reinterpret_cast<Rgba*>(up.map)[i] = {uint8_t(40 + 50 * (i / (E * E))), 0, 0, 255};
+    VkBufferImageCopy r{};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {E, E, D};
+    begin();
+    barrier(src, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(C.cmd, up.buf, src.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    barrier(src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    barrier(dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    submit();
+    // source z range, destination z range
+    static const int32_t kCases[][4] = {{0, 4, 0, 4}, {4, 0, 0, 4}, {0, 4, 4, 0}, {4, 0, 4, 0}, {2, 0, 0, 4}, {0, 2, 4, 0}, {3, 1, 1, 3}, {4, 0, 0, 2}};
+    for (const auto& k : kCases) {
+        VkImageBlit b{};
+        b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[0] = {0, 0, k[0]}, b.srcOffsets[1] = {int32_t(E), int32_t(E), k[1]};
+        b.dstOffsets[0] = {0, 0, k[2]}, b.dstOffsets[1] = {int32_t(E), int32_t(E), k[3]};
+        memset(back.map, 0, E * E * D * 4);
+        begin();
+        vkCmdBlitImage(C.cmd, src.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
+                       VK_FILTER_NEAREST);
+        barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        vkCmdCopyImageToBuffer(C.cmd, dst.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back.buf, 1, &r);
+        barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        submit();
+        const int32_t lo = k[2] < k[3] ? k[2] : k[3], hi = k[2] < k[3] ? k[3] : k[2];
+        for (int32_t z = lo; z < hi; ++z) {
+            const double w = (z + 0.5 - k[2]) * double(k[1] - k[0]) / double(k[3] - k[2]) + k[0];
+            const int32_t sz = static_cast<int32_t>(w); // w >= 0: truncation rounds down
+            const Rgba p = reinterpret_cast<const Rgba*>(back.map)[uint32_t(z) * E * E + E + 1];
+            char msg[128];
+            snprintf(msg, sizeof(msg), "source z %d..%d, destination %d..%d: slice %d red %u, expected slice %d (%u)", k[0], k[1], k[2], k[3], z,
+                     p.r, sz, 40 + 50 * sz);
+            check(sz >= 0 && sz < int32_t(D) && p.r == 40 + 50 * sz, msg);
+        }
+    }
+    free_buffer(up), free_buffer(back);
+    free_image(src), free_image(dst);
+}
+
 void test_clear_attachments() {
     g_test = "clear-attachments";
     Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);

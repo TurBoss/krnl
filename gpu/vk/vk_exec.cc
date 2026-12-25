@@ -1435,8 +1435,10 @@ struct Exec {
             const int32_t sz0 = s3 ? b.srcOffsets[0].z : 0, sz1 = s3 ? b.srcOffsets[1].z : static_cast<int32_t>(b.srcSubresource.layerCount);
             const int32_t lo = dz0 < dz1 ? dz0 : dz1, hi = dz0 < dz1 ? dz1 : dz0;
             for (int32_t z = lo; z < hi; ++z) {
-                // source slice: nearest along z, unscaled for array layers
-                const int32_t sz = sz0 + (2 * (z - dz0) + 1) * (sz1 - sz0) / (2 * (dz1 - dz0));
+                // source slice of the slice centre, rounded down also for reversed ranges (Vulkan 1.3 section 20.5)
+                int64_t num = int64_t{2 * (z - dz0) + 1} * (sz1 - sz0), den = 2 * int64_t{dz1 - dz0};
+                if (den < 0) num = -num, den = -den;
+                const int32_t sz = sz0 + static_cast<int32_t>(num >= 0 ? num / den : -((-num + den - 1) / den));
                 const uint32_t tl = d3 ? static_cast<uint32_t>(z) : b.dstSubresource.baseArrayLayer + static_cast<uint32_t>(z);
                 const uint32_t sl2 = s3 ? static_cast<uint32_t>(sz) : b.srcSubresource.baseArrayLayer + static_cast<uint32_t>(sz);
                 const uint32_t w[21] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBlitRegion, 21), t.gem, dl, tl, s.gem, sl, sl2,

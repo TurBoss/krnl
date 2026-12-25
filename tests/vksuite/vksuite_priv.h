@@ -199,6 +199,7 @@ void test_anisotropy();
 void test_formats();
 void test_bc_formats();
 void test_blit();
+void test_blit_3d();
 void test_clear_attachments();
 void test_indirect_indexed();
 void test_subpasses_mrt();

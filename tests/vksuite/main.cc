@@ -535,6 +535,7 @@ extern "C" int main() { // krnl libc entry
         RUN(test_texel_buffer());
         RUN(test_varyings());
         RUN(test_blit());
+        RUN(test_blit_3d());
         RUN(test_clear_attachments());
         RUN(test_indirect_indexed());
         RUN(test_subpasses_mrt());
