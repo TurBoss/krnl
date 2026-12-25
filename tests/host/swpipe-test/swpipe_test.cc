@@ -807,6 +807,21 @@ static void test_blend() {
 }
 
 // Every render target format: clear, solid draw, exact packing of known values
+// sRGB encoding of 8-bit targets: each decision point of srgb_encode8 against the exact transfer function in double
+// (rounded to nearest, GL 4.6 section 17.3.9), so that every float between them encodes alike; out of range clamps
+static void test_srgb_encode8() {
+    auto f = [](double c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055; };
+    int bad = 0;
+    for (uint32_t k = 1; k < 256; ++k) {
+        const float t = sw::kSrgb8Up[k], below = std::nextafter(t, 0.0f);
+        bad += !(255.0 * f(t) >= k - 0.5 && 255.0 * f(below) < k - 0.5);
+        bad += sw::srgb_encode8(t) != k || sw::srgb_encode8(below) != k - 1;
+    }
+    CHECKM(bad == 0, "sRGB encode: %d of 255 decision points off", bad);
+    CHECK(sw::srgb_encode8(1.0f) == 255 && sw::srgb_encode8(2.0f) == 255 && sw::srgb_encode8(INFINITY) == 255);
+    CHECK(sw::srgb_encode8(0.0f) == 0 && sw::srgb_encode8(-0.0f) == 0 && sw::srgb_encode8(-1.0f) == 0 && sw::srgb_encode8(NAN) == 0);
+}
+
 static void test_formats() {
     const PipeFmt fmts[] = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB4G4R4A4Unorm,
                             PipeFmt::kB5G5R5A1Unorm, PipeFmt::kR8Unorm, PipeFmt::kR8G8Unorm, PipeFmt::kR16G16B16A16Float,
@@ -3088,6 +3103,7 @@ int main(int argc, char** argv) {
     test_stencil(PipeFmt::kZ32FloatS8X24Uint);
     test_blend();
     test_formats();
+    test_srgb_encode8();
     test_mrt();
     test_points_lines();
     test_poly_mode_clip();
