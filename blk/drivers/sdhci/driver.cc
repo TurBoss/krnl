@@ -335,7 +335,9 @@ BlkDev* probe_sdhci_platform(abi::IoRing& ring, const abi::PlatformDevInfo& dev)
 
 BlkDev* probe_sdhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pci) {
     if (!abi::pci_bar_is_mem(pci, 0) || !abi::pci_bar_va(pci, 0)) return nullptr;
-    return attach_sdhci(ring, static_cast<uintptr_t>(abi::pci_bar_va(pci, 0)));
+    SdhciDev* sd = attach_sdhci(ring, static_cast<uintptr_t>(abi::pci_bar_va(pci, 0)));
+    if (sd) usr::pci_dma_on(ring, pci); // sectors only: the identification above needs no DMA
+    return sd;
 }
 
 } // namespace blk

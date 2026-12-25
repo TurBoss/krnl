@@ -1086,6 +1086,20 @@ uint32_t platform_cap(uint32_t kind) {
     return kCapConsole;
 }
 
+// Whether a task with these capabilities may drive the device before it owns it
+bool pci_class_allowed(const PciDevice& d, uint32_t caps) {
+    uint32_t want = 0;
+    if (d.cls == abi::kPciClassStorage) want = kCapBlk;
+    else if (d.cls == abi::kPciClassNetwork) want = kCapNet;
+    else if (d.cls == abi::kPciClassDisplay || d.cls == abi::kPciClassMultimedia) want = kCapConsole;
+    else if (d.cls == 0x08u && d.sub == 0x05u) want = kCapBlk; // SD host
+    else if (d.cls == abi::kPciClassSerial && (d.sub == 0x00u || d.sub == 0x04u)) want = kCapBlk; // FireWire, Fibre Channel
+    else if (d.cls == abi::kPciClassSerial && d.sub == 0x03u) want = kCapConsole | kCapBlk | kCapNet; // USB
+    if (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern) want |= kCapConsole;
+    if (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u)) want |= kCapBlk; // 9P
+    return (caps & (want | abi::kCapSuper)) != 0;
+}
+
 bool task_owns_pci_dev(uint32_t tid, uint32_t match_irq) {
     if (tid == 0) return false;
     for (size_t i = 0; i < g_pci_devs.size(); ++i) {

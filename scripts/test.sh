@@ -585,12 +585,16 @@ x86_64 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 8G
 ROWS
 fi
 
-echo "=== Testing NVMe PCIe Storage + ext2 (x86, zero-BootInfo) ==="
+# Root on other disks than virtio; the size of an SD card is a power of two
+while read -r disk opts; do
+echo "=== Testing ${disk} + ext2 (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-nvme_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+[[ $disk != sdhci ]] || truncate -s 128M build/test-disk.img
+# shellcheck disable=SC2086
+disk_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
-    -device nvme,drive=hd0,serial=krnl-nvme \
+    $opts \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-legacy=on \
     -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 # The NIC is a virtio 1.0 device without legacy registers
@@ -601,13 +605,17 @@ for pat in \
     '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
     '\[sh\] exit 0'
 do
-    if ! grep -Eq "${pat}" <<<"${nvme_out}"; then
-        echo "FAIL (nvme): missing expected pattern: ${pat}"
-        echo "${nvme_out}"
+    if ! grep -Eq "${pat}" <<<"${disk_out}"; then
+        echo "FAIL (${disk}): missing expected pattern: ${pat}"
+        echo "${disk_out}"
         exit 1
     fi
 done
-echo "PASS (nvme)"
+echo "PASS (${disk})"
+done <<'ROWS'
+nvme -device nvme,drive=hd0,serial=krnl-nvme
+sdhci -device sdhci-pci -device sd-card,drive=hd0
+ROWS
 
 # One USB controller serves a keyboard, a mouse, a disk, an Ethernet adapter and a sound card at once
 while read -r hc speed opts; do

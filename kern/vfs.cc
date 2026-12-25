@@ -1705,18 +1705,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             PciDevice& d = g_pci_devs[i];
             if (d.bus == bus && d.slot == slot && d.func == func) {
                 const bool dev_allowed =
-                    ((t->caps & abi::kCapSuper) != 0) ||
-                    ((t->caps & (kCapServer | kCapSpawn)) == (kCapServer | kCapSpawn)) ||
-                    (d.owner_pid != 0 && d.owner_pid == t->pid) ||
-                    (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
-                    (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
-                    (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
-                    (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
-                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk | kCapNet)) != 0) ||
-                    (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
-                     (t->caps & kCapConsole) != 0) ||
-                    (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u) &&
-                     (t->caps & kCapBlk) != 0);
+                    pci_class_allowed(d, t->caps) || (d.owner_pid != 0 && d.owner_pid == t->pid) ||
+                    ((t->caps & (kCapServer | kCapSpawn)) == (kCapServer | kCapSpawn));
                 if (!dev_allowed) return abi::kErrPerm;
                 if (is_bind && d.owner_pid != 0 && d.owner_pid != t->pid && (t->caps & abi::kCapSuper) == 0) {
                     return abi::kErrPerm;

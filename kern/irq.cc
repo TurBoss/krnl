@@ -104,13 +104,7 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             const PciDevice& d = g_pci_devs[i];
             if (d.irq != irq) continue;
-            if ((d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
-                (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
-                (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
-                (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
-                (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & kCapConsole) != 0) ||
-                (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
-                 (t->caps & kCapConsole) != 0)) {
+            if (pci_class_allowed(d, t->caps)) {
                 irq_allowed = true;
                 break;
             }
