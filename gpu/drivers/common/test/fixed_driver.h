@@ -1488,6 +1488,7 @@ void test_levels() {
                 for (uint32_t layer = 0; layer < (cube ? 6 : std::max(k.d >> level, 1u)); ++layer) {
                     P::TexBinding b;
                     b.tex = t, b.tex.base_level = level, b.samp.cube_faces = true, b.samp.mip = abi::PipeMipFilter::kNone, b.samp.mag = b.samp.min = abi::PipeFilter::kNearest;
+                    if ((k.w & (k.w - 1)) || (k.h & (k.h - 1))) b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kClampToEdge; // cards that repeat powers of two only
                     g_where = g_rig.name + ", levels";
                     const uint32_t bad = quad_differs(b, level, layer, static_cast<float>(std::max(k.w >> level, 1u)), static_cast<float>(std::max(k.h >> level, 1u)), 1);
                     const bool none = g_notes == std::set<std::string>{g_rig.level_note};

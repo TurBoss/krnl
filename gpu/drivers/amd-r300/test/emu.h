@@ -1064,6 +1064,10 @@ struct Card {
         if ((f0 >> 17 & 15) || (f0 >> 15 & 3)) return fail("unit %u: TX_FILTER0 %x", u, f0), false;
         if (t.pitched && (t.levels > 1 || t.block > 1 || t.depth > 1)) return fail("unit %u: a pitch with levels, blocks or layers", u), false;
         if (t.depth > 1 && (t.w & (t.w - 1) || t.h & (t.h - 1))) return fail("unit %u: a volume %u texels wide or high", u, t.w & (t.w - 1) ? t.w : t.h), false;
+        // "When wrapping or mirroring, must be a power of 2" (TX_FORMAT0.TXWIDTH, TXHEIGHT): CLAMP_S/T other than 2, 4, 6
+        auto wraps = [](uint32_t m) { return m != 2 && m != 4 && m != 6; };
+        if ((t.w & (t.w - 1) && wraps(f0 & 7)) || (t.h & (t.h - 1) && wraps(f0 >> 3 & 7)))
+            return fail("unit %u: wrap modes %x of an NPOT texture", u, f0 & 63), false;
         if (chip == kR520) {
             const uint32_t us = R(0x4640 + 4 * u);
             if ((us & 0x3fffff) != ((t.w - 1) | (t.h - 1) << 11)) fail("unit %u: US_FORMAT %x", u, us);
@@ -1074,12 +1078,14 @@ struct Card {
             const uint32_t w = std::max(t.w >> l, 1u), h = std::max(t.h >> l, 1u), tw = (t.micro ? 128 : 256) / t.cpp, th = t.micro ? 16 : 8;
             t.macro[l] = macro && t.block == 1 && (r300_rule ? w > tw && h > th : w >= tw && h >= th);
             if (t.micro && !t.macro[l]) return fail("unit %u: micro tiles without macro tiles in level %u", u, l), false;
-            const uint32_t bw = (w + t.block - 1) / t.block;
+            // levels "padded to a power of 2 in memory" (TX_FORMAT0.TXWIDTH; UNVERIFIED: each level's own next power of two)
+            const bool padded = t.levels > 1 || t.faces > 1 || t.depth > 1;
+            const uint32_t bw = ((padded ? pow2_ceil(w) : w) + t.block - 1) / t.block;
             if (t.pitched) t.pitch[l] = ((fm2 & 0x3fff) + 1) * t.cpp;
             else if (t.macro[l]) t.pitch[l] = (bw * t.cpp + tw * t.cpp - 1) / (tw * t.cpp) * tw * t.cpp;
             else t.pitch[l] = (bw * t.cpp + 31) & ~31u;
             if (t.macro[l] && t.pitch[l] % (tw * t.cpp * (t.pitched ? 2 : 1))) return fail("unit %u: pitch %u of macro tiles", u, t.pitch[l]), false;
-            uint32_t rows = t.levels > 1 || t.faces > 1 || t.depth > 1 ? pow2_ceil(h) : h;
+            uint32_t rows = padded ? pow2_ceil(h) : h;
             rows = (rows + t.block - 1) / t.block;
             if (t.macro[l]) rows = (rows + th - 1) / th * th;
             t.off[l] = at, t.face[l] = uint64_t{t.pitch[l]} * rows, at += t.face[l] * t.faces * std::max(t.depth >> l, 1u);

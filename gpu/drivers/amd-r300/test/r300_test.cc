@@ -367,9 +367,10 @@ struct ProgCase {
 // kDrawStencil: two-sided, the stencil compared; kDrawVolume: t0 a mipmapped volume; kDrawShadow: t0 a Z24S8 depth
 // texture (1D for sampler1DShadow) with a compare function of shadow samplers and a depth mode; kDrawDepthPass: t0 drawn
 // as depth buffer first, after a clear through the zmask, then sampled by a draw without depth buffer; kDrawFixed: the card
-// draws through tnl and draw_tris with identity transforms, the program is the reference
+// draws through tnl and draw_tris with identity transforms, the program is the reference; kDrawNpot: t0 an NPOT 2D
+// texture, with or without levels, clamped
 constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2, kDrawStencil = 4, kDrawVolume = 8, kDrawShadow = 16, kDrawDepthPass = 32,
-                   kDrawFixed = 64;
+                   kDrawFixed = 64, kDrawNpot = 128;
 const char* const kProgVs =
     "#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1; uniform vec4 vk[2]; varying vec4 v0, v1;\n"
     "void main() { gl_Position = a_pos; gl_FrontColor = a_col; gl_TexCoord[0] = a_tc0; gl_TexCoord[1] = a_tc1;\n"
@@ -412,6 +413,10 @@ const ProgCase kProgCases[] = {
      PipePrim::kTriangles, 1, false, 0, kDrawVolume},
     {"volume projective", kProgVs, "uniform sampler3D t0;\nvoid main() { gl_FragColor = texture3DProj(t0, gl_TexCoord[0]); }",
      PipePrim::kTriangles, 1, false, 0, kDrawVolume},
+    {"NPOT", kProgVs, "uniform sampler2D t0;\nvoid main() { gl_FragColor = texture2D(t0, gl_TexCoord[0].xy) * gl_Color; }",
+     PipePrim::kTriangles, 1, false, 0, kDrawNpot},
+    {"NPOT minified", kProgVs, "uniform sampler2D t0;\nvoid main() { gl_FragColor = texture2D(t0, gl_TexCoord[0].xy, 3.0); }",
+     PipePrim::kTriangles, 1, false, 0, kDrawNpot},
     {"projective", kProgVs, "uniform sampler2D t0;\nvoid main() { gl_FragColor = texture2DProj(t0, gl_TexCoord[0].xyw) * gl_Color; }",
      PipePrim::kTriangles, 1},
     {"fragcoord", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 16.0), gl_FragCoord.z, 1.0); }", PipePrim::kTriangles, 0},
@@ -665,6 +670,18 @@ void test_programs(CardKind kind, uint32_t rounds) {
                     constexpr uint8_t kModes[4][4] = {{0, 0, 0, 5}, {0, 0, 0, 0}, {4, 4, 4, 0}, {0, 4, 4, 5}};
                     memcpy(b.tex.swizzle, kModes[rnd(4)], 4);
                     if (pc.draw & kDrawDepthPass) depth_pass(b.tex);
+                    continue;
+                }
+                if (u == 0 && (pc.draw & kDrawNpot)) {
+                    constexpr uint32_t kSizes[5][2] = {{45, 70}, {33, 18}, {100, 7}, {21, 64}, {64, 21}};
+                    const uint32_t* sz = kSizes[rnd(5)];
+                    const uint32_t full = fb::fixed::log2_floor(std::max(sz[0], sz[1])) + 1u, levels = rnd(4) ? full : 1u;
+                    b.tex = make_texture(PipeTexTarget::k2D, sz[0], sz[1], rnd(2) ? PipeFmt::kB8G8R8A8Unorm : PipeFmt::kB5G6R5Unorm, levels, kTexAt);
+                    // a level of a pyramid alone through the pitch; linear levels, as nearest ones have ties of fp24
+                    if (levels > 1u && rnd(3) == 0) b.tex.base_level = 1u + rnd(2);
+                    b.samp.mip = rnd(3) ? abi::PipeMipFilter::kLinear : abi::PipeMipFilter::kNone;
+                    constexpr abi::PipeWrap kWraps[3] = {abi::PipeWrap::kClampToEdge, abi::PipeWrap::kClampToBorder, abi::PipeWrap::kClamp};
+                    for (abi::PipeWrap& w : b.samp.wrap) w = kWraps[rnd(3)];
                     continue;
                 }
                 if (u == 0 && (pc.draw & kDrawVolume)) {

@@ -568,7 +568,7 @@ bool prepare(R300Dev* d, const pipe::State& st, const tnl::Batch& b, Draw& dr, b
     for (uint32_t u = 0; u < kUnits; ++u) {
         if (!(units >> u & 1u)) continue;
         const pipe::TexBinding& tb = st.tex[1][u];
-        if (!texture_ok(tb.tex, max_dim(d))) {
+        if (!texture_ok(tb, max_dim(d), d->pipe->npot_mips)) {
             note(&d->base, "texture of this size or format"), units &= ~(1u << u);
             continue;
         }
@@ -782,7 +782,8 @@ uint64_t pipe_tex_size(FbDev* self, const pipe::Texture& t) {
                         pow2(t.width) && pow2(t.height);
     if (!(flat && t.depth == 1) && !(cube && t.depth == 6 && !depth) && !volume) return 0;
     if (t.samples > 1 || t.width > max_dim(d) || t.height > max_dim(d) || !(sampled_fmt(t.fmt) || (depth && t.levels == 1u))) return 0;
-    if ((!pow2(t.width) || !pow2(t.height)) && (t.levels > 1 || cube || pipe::fmt_info(t.fmt).compressed)) return 0;
+    // NPOT levels padded to powers of two (TX_FORMAT0.TXWIDTH, TXHEIGHT)
+    if ((!pow2(t.width) || !pow2(t.height)) && ((t.levels > 1 && !d->pipe->npot_mips) || cube || pipe::fmt_info(t.fmt).compressed)) return 0;
     return layout_of(d, t).size();
 }
 
@@ -959,6 +960,7 @@ void vram_free(FbDev* self, uint64_t at, uint64_t bytes) {
 bool hw_set(FbDev* self, const char* key, size_t len, uint32_t value) {
     auto* d = reinterpret_cast<R300Dev*>(self);
     if (len == 6 && !__builtin_memcmp(key, "fbufxy", 6)) return d->pipe->fbuf_xy = value != 0, true;
+    if (len == 7 && !__builtin_memcmp(key, "npotmip", 7)) return d->pipe->npot_mips = value != 0, true;
     if (len != 6 || __builtin_memcmp(key, "hyperz", 6)) return false;
     zmask_resolve(d);
     d->pipe->hiz_live = false, d->pipe->hyperz = value != 0;

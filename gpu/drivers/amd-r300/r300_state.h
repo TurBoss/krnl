@@ -80,6 +80,7 @@ struct Layout {
     bool micro;          // micro tiles in macro tiled levels: single-level buffers of 16 and 32 bits
     bool rv350;          // the macro switch of the RV350 and later (TX_FILTER1.MACRO_SWITCH)
     bool stride;         // TXPITCH_EN addressing: rows of an even number of macro tiles (Mesa r300_texture_desc.c:137-143)
+    bool padded;         // levels in memory as those of the next powers of two (TX_FORMAT0.TXWIDTH with mipmaps)
     uint32_t zs_pitch;   // driver_zs: the pitch of the window
 
     // the layout of the target the texture was created with, also for views of another target
@@ -88,11 +89,14 @@ struct Layout {
           faces(pipe::stored_target(t) == PipeTexTarget::kCube ? 6u : 1u),
           depth(pipe::stored_target(t) == PipeTexTarget::k3D && t.depth ? t.depth : 1u),
           cpp(pipe::fmt_info(t.fmt).bytes), block(pipe::fmt_info(t.fmt).compressed ? 4u : 1u), rv350(rv350_mode),
-          stride(pipe::stored_target(t) == PipeTexTarget::kRect), zs_pitch(t.driver_zs ? zs_row(t.pitch) : 0u) {
+          stride(pipe::stored_target(t) == PipeTexTarget::kRect || (levels == 1u && faces == 1u && depth == 1u && !pow2(width))),
+          padded(levels > 1u || faces > 1u || depth > 1u), zs_pitch(t.driver_zs ? zs_row(t.pitch) : 0u) {
         micro = levels == 1u && block == 1u && depth == 1u && (cpp == 2u || cpp == 4u);
     }
 
     static uint32_t dim(uint32_t d, uint32_t l) { return d >> l ? d >> l : 1u; }
+    // the size level l takes in memory (UNVERIFIED for NPOT mipmaps: the next power of two of floor(d >> l))
+    uint32_t span(uint32_t d, uint32_t l) const { return padded ? 1u << log2_floor(dim(d, l) * 2u - 1u) : dim(d, l); }
     // A macro tile in texels: 2 KiB, micro tiles of 32 bytes in 8 x 8
     uint32_t tile_w() const { return (micro ? 128u : 256u) / cpp; }
     uint32_t tile_h() const { return micro ? 16u : 8u; }
@@ -105,13 +109,11 @@ struct Layout {
     bool tiled_micro(uint32_t l) const { return micro && macro(l); }
     uint32_t pitch(uint32_t l) const {
         if (zs_pitch) return zs_pitch;
-        const uint32_t w = (dim(width, l) + block - 1u) / block;
+        const uint32_t w = (span(width, l) + block - 1u) / block;
         return macro(l) ? align_to(w, tile_w() * (stride ? 2u : 1u)) * cpp : align_to(w * cpp, 32u);
     }
     uint32_t rows(uint32_t l) const {
-        uint32_t h = dim(height, l);
-        if (levels > 1u || faces > 1u || depth > 1u) h = 1u << log2_floor(h * 2u - 1u); // mipmapped heights are powers of two
-        h = (h + block - 1u) / block;
+        const uint32_t h = (span(height, l) + block - 1u) / block;
         return macro(l) ? align_to(h, tile_h()) : h;
     }
     uint32_t face_size(uint32_t l) const { return pitch(l) * rows(l); }
@@ -316,12 +318,19 @@ inline void tx_levels(const pipe::TexBinding& b, uint32_t& first, uint32_t& last
     last = last < end ? last : end, last = last > first ? last : first;
 }
 
-inline bool texture_ok(const pipe::Texture& t, uint32_t max_dim) {
-    const bool rect = t.target == PipeTexTarget::kRect, volume = t.target == PipeTexTarget::k3D;
-    if (t.stencil || (depth_fmt(t.fmt) && (volume || t.target == PipeTexTarget::kCube))) return false;
+// npot_mips: NPOT textures with levels (`set npotmip`)
+inline bool texture_ok(const pipe::TexBinding& b, uint32_t max_dim, bool npot_mips) {
+    const pipe::Texture& t = b.tex;
+    const bool rect = t.target == PipeTexTarget::kRect, volume = t.target == PipeTexTarget::k3D, cube = t.target == PipeTexTarget::kCube;
+    if (t.stencil || (depth_fmt(t.fmt) && (volume || cube))) return false;
     if (!sampled_fmt(t.fmt) || t.width > max_dim || t.height > max_dim || (volume && (t.depth > max_dim || !pow2(t.depth)))) return false;
     if (t.tiling) return t.tiling == kTilingMacroMicro && !volume;
-    return t.driver_layout && (rect || (pow2(t.width) && pow2(t.height)));
+    if (!t.driver_layout) return false;
+    if (rect || (pow2(t.width) && pow2(t.height))) return true;
+    // "When wrapping or mirroring, must be a power of 2" (TX_FORMAT0.TXWIDTH, TXHEIGHT); cube maps and volumes always
+    if (cube || volume || pipe::fmt_info(t.fmt).compressed || (t.levels > 1u && !npot_mips)) return false;
+    auto clamped = [](abi::PipeWrap w) { return w == abi::PipeWrap::kClamp || w == abi::PipeWrap::kClampToEdge || w == abi::PipeWrap::kClampToBorder; };
+    return (pow2(t.width) || clamped(b.samp.wrap[0])) && (pow2(t.height) || clamped(b.samp.wrap[1]));
 }
 
 struct TexRegs {
@@ -333,7 +342,7 @@ struct TexRegs {
 inline TexRegs texture_regs(const pipe::TexBinding& b, uint32_t unit, uint32_t base, bool rv350, bool r400_up, bool r500, bool raw = false) {
     const pipe::Texture& t = b.tex;
     const pipe::Sampler& s = b.samp;
-    const bool cube = t.target == PipeTexTarget::kCube, rect = t.target == PipeTexTarget::kRect, volume = t.target == PipeTexTarget::k3D;
+    const bool cube = t.target == PipeTexTarget::kCube, volume = t.target == PipeTexTarget::k3D;
     uint32_t first, last;
     tx_levels(b, first, last);
     pipe::Texture lt = t;
@@ -351,7 +360,8 @@ inline TexRegs texture_regs(const pipe::TexBinding& b, uint32_t unit, uint32_t b
     r.filter1 = (static_cast<uint32_t>(bias) & 0x3ffu) << 3;
     if (r400_up && pipe::fmt_info(t.fmt).compressed) r.filter1 |= 1u << 21; // DXTC_SWIZZLE_ENABLE, UNVERIFIED: Mesa r300_reg.h:1497
     const uint32_t pitch_texels = t.tiling ? t.pitch / layout.cpp : layout.pitch(first) / layout.cpp * layout.block;
-    const bool pitched = rect || t.tiling;
+    // a single NPOT level of padded levels: the TU's own pitch of it would not be padded
+    const bool pitched = layout.stride || t.tiling || (layout.padded && !mip && !pow2(w));
     const uint32_t txdepth = volume ? log2_floor(Layout::dim(layout.depth, first)) << 22 : 0u; // TX_FORMAT0.TXDEPTH
     r.format0 = ((w - 1u) & 0x7ffu) | ((h - 1u) & 0x7ffu) << 11 | txdepth | (last - first) << 26 | (pitched ? kTxPitchEn : 0u);
     const uint32_t dc = tx_depth_comp(t.fmt, r500);
