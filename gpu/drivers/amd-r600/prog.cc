@@ -1099,6 +1099,54 @@ uint64_t widen_indices(R600Dev* d, const P::State& st, const P::Draw& draw) {
     return at;
 }
 
+// Draws the VGT does not hand to a GS as GL orders them: line loops, and strips and fans with the first vertex
+// provoking (the VGT's order for those is undocumented); list is the primitive type of their vertex lists
+bool gs_listed(const P::State& st, const P::Draw& draw, abi::PipePrim& list) {
+    using Pr = abi::PipePrim;
+    if (!st.gs) return false;
+    if (draw.prim == Pr::kLineLoop) return list = Pr::kLines, true;
+    if ((st.rs.flags & abi::kPipeRsFlatFirst) && (draw.prim == Pr::kTriangleStrip || draw.prim == Pr::kTriangleFan))
+        return list = Pr::kTriangles, true;
+    return false;
+}
+
+struct IndexList {
+    volatile uint8_t* at = nullptr; // null: only counted
+    uint32_t n = 0;
+    void put(uint32_t v) {
+        if (at) reinterpret_cast<volatile uint32_t*>(at)[n] = abi::cpu_to_le32(v);
+        ++n;
+    }
+};
+
+// The primitives of a gs_listed() draw as a 32-bit index list in GS input order (that of the software pipe);
+// restarts end primitives, and the primitive ids count on as the VGT counts them across restarts
+void gs_list(const R600Dev* d, const P::State& st, const P::Draw& draw, IndexList& o) {
+    using Pr = abi::PipePrim;
+    const uint32_t ib = draw.indexed ? st.ib.index_bytes : 0u;
+    const uint32_t cut = ib == 1 ? st.ib.restart_index & 0xff : ib == 2 ? st.ib.restart_index & 0xffff : st.ib.restart_index;
+    const bool restarts = draw.indexed && st.ib.restart;
+    uint32_t an = 0, v0 = 0, v1 = 0, vf = 0; // vertices since the last restart, the two before, the first
+    for (uint32_t i = 0; i <= draw.count; ++i) {
+        uint32_t v = i;
+        if (ib && i < draw.count) {
+            const uint64_t at = st.ib.mem.vram + uint64_t{draw.first + i} * ib;
+            v = 0;
+            for (uint32_t k = ib; k--;) v = v << 8 | d->vram[at + k];
+        }
+        if (i == draw.count || (restarts && v == cut)) {
+            if (draw.prim == Pr::kLineLoop && an >= 2) o.put(v1), o.put(vf);
+            an = 0;
+            continue;
+        }
+        if (!an) vf = v;
+        else if (draw.prim == Pr::kLineLoop) o.put(v1), o.put(v);
+        else if (an >= 2 && draw.prim == Pr::kTriangleFan) o.put(v1), o.put(v), o.put(vf);
+        else if (an >= 2) o.put(v0), o.put(an & 1 ? v : v1), o.put(an & 1 ? v1 : v);
+        v0 = v1, v1 = v, ++an;
+    }
+}
+
 bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw) {
     if (!vgt_prim(draw.prim)) return pipe_decline(*self, "draw: primitive type", static_cast<uint32_t>(draw.prim));
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir) return pipe_decline(*self, "draw: shaders");
@@ -1110,13 +1158,10 @@ bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw)
         if (st.so.nbuf || st.count_prims) return pipe_decline(*self, "draw: stream output or primitive count with a geometry shader");
         const S::GsPrim in = st.gs_ir->gs_in;
         const bool ok = draw.prim == Pr::kPoints ? in == S::GsPrim::kPoints
-                        : draw.prim == Pr::kLines || draw.prim == Pr::kLineStrip ? in == S::GsPrim::kLines
+                        : draw.prim == Pr::kLines || draw.prim == Pr::kLineStrip || draw.prim == Pr::kLineLoop ? in == S::GsPrim::kLines
                         : draw.prim == Pr::kTriangles || draw.prim == Pr::kTriangleStrip || draw.prim == Pr::kTriangleFan
                             ? in == S::GsPrim::kTriangles : false;
         if (!ok) return pipe_decline(*self, "draw: primitive type with a geometry shader", static_cast<uint32_t>(draw.prim));
-        // the order in which the VGT hands strips and fans to the GS with the first vertex provoking is undocumented
-        if ((st.rs.flags & abi::kPipeRsFlatFirst) && (draw.prim == Pr::kTriangleStrip || draw.prim == Pr::kTriangleFan))
-            return pipe_decline(*self, "draw: geometry shader on strips and fans with the first vertex provoking");
     }
     if ((st.so.nbuf || st.count_prims) && (draw.prim == Pr::kQuads || draw.prim == Pr::kQuadStrip || draw.prim == Pr::kPolygon))
         return pipe_decline(*self, "draw: stream output or primitive count of quads or polygons");
@@ -1244,9 +1289,33 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         for (uint32_t i = 0; i < P::kMaxAttribs; ++i)
             for (uint32_t c = 0; c < 4; ++c) w[i * 4 + c] = abi::cpu_to_le32(st.attrib_value[i][c]);
     }
+    // a list in VRAM of its own goes when the draw is done or declined, after the commands (declared later)
+    struct Own {
+        R600Dev* d;
+        uint64_t off = 0, bytes = 0;
+        ~Own() { if (bytes) retire_later(d, off, bytes); }
+    } own{d};
     uint64_t ib = 0;
-    uint32_t index_bytes = 0;
-    if (draw.indexed) {
+    uint32_t index_bytes = 0, count = draw.count;
+    abi::PipePrim prim = draw.prim;
+    const bool listed = gs_listed(st, draw, prim);
+    if (listed) {
+        if (draw.indexed && (uint64_t{draw.first} + draw.count) * st.ib.index_bytes > st.ib.mem.size)
+            return pipe_decline(*self, "draw: index buffer");
+        IndexList l;
+        gs_list(d, st, draw, l);
+        if (!l.n) return true;
+        // short lists in the vertex area, long ones in VRAM of their own until the draw is done
+        const uint64_t bytes = uint64_t{l.n} * 4;
+        if (bytes <= kVertexBytes / 4) {
+            ib = vertices(d, static_cast<uint32_t>(bytes), l.at);
+        } else if (d->base.vram_take && d->base.vram_take(&d->base, (bytes + 4095) & ~uint64_t{4095}, 256, own.off)) {
+            own.bytes = (bytes + 4095) & ~uint64_t{4095}, ib = mc(d, own.off), l.at = d->vram + own.off;
+        }
+        if (!ib) return pipe_decline(*self, "draw: index list room");
+        count = l.n, l.n = 0, index_bytes = 4;
+        gs_list(d, st, draw, l);
+    } else if (draw.indexed) {
         index_bytes = st.ib.index_bytes;
         if (index_bytes == 1) {
             ib = widen_indices(d, st, draw), index_bytes = 2;
@@ -1345,11 +1414,11 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (defaults) emit_vtx_resource(c, kResDefaults, defaults_at, P::kMaxAttribs * 16, 0);
 
     // VGT: R0.x is the index plus VGT_INDX_OFFSET (base vertex, or the first vertex of an array draw)
-    c.set(kVgtPrimitiveType, vgt_prim(draw.prim));
+    c.set(kVgtPrimitiveType, vgt_prim(prim));
     c.set(kVgtIndxOffset, static_cast<uint32_t>(draw.indexed ? draw.base_vertex : static_cast<int32_t>(draw.first)));
     c.set(kVgtMinVtxIndx, 0u);
     c.set(kVgtMaxVtxIndx, 0xffffffu);
-    const bool restart = draw.indexed && st.ib.restart;
+    const bool restart = draw.indexed && st.ib.restart && !listed;
     c.set(kVgtMultiPrimIbResetEn, restart ? 1u : 0u);
     if (restart)
         c.set(kVgtMultiPrimIbResetIndx, st.ib.index_bytes == 1 ? 0xffffu : st.ib.index_bytes == 2 ? st.ib.restart_index & 0xffff
@@ -1360,11 +1429,11 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     c.emit(index_bytes == 4 ? 1u : 0u);
     c.packet(kPm4NumInstances, 1);
     c.emit(draw.instances);
-    if (draw.indexed) {
+    if (draw.indexed || listed) {
         c.packet(kPm4DrawIndex, 4);
         c.emit(static_cast<uint32_t>(ib));
         c.emit(static_cast<uint32_t>(ib >> 32 & 0xff));
-        c.emit(draw.count);
+        c.emit(count);
         c.emit(0u); // DI_SRC_SEL_DMA
     } else {
         c.packet(kPm4DrawIndexAuto, 2);

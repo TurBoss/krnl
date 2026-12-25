@@ -73,8 +73,8 @@ bool check(bool ok, const char* fmt, ...) {
 // ---------------------------------------------------------------- the card and its memory
 
 constexpr uint64_t kMcBase = 0xa0000000;
-constexpr size_t kVramBytes = 32u << 20;
-constexpr uint64_t kBufEnd = 20u << 20; // test buffers below, programs above
+constexpr size_t kVramBytes = 48u << 20;
+constexpr uint64_t kBufEnd = 32u << 20; // test buffers below, programs above
 
 enum CardKind { kRv670, kRv730, kCards };
 const struct {
@@ -177,6 +177,18 @@ template <class T> P::Mem buf(const std::vector<T>& v) {
     const size_t n = v.size() * sizeof(T);
     return {buffer(v.data(), n), n};
 }
+
+// Large data in memory of the card's heap, given back at the end of the scope
+struct HeapBuf {
+    P::Mem mem{};
+    template <class T> explicit HeapBuf(const std::vector<T>& v) {
+        const size_t n = v.size() * sizeof(T);
+        if (!check(vram_take(nullptr, n, 256, mem.vram), "test heap full")) return;
+        memcpy(g_emu.vram.data() + mem.vram, v.data(), n), memcpy(g_ref.data() + mem.vram, v.data(), n);
+        mem.size = n;
+    }
+    ~HeapBuf() { if (mem.size) vram_give(nullptr, mem.vram, mem.size); }
+};
 
 // ---------------------------------------------------------------- textures and targets
 
@@ -1722,28 +1734,44 @@ void case_geometry() {
                      "  for (int i = 0; i < 3; ++i) { v = vc[i]; gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
                      "  EndPrimitive();\n"
                      "  vec4 m = (gl_in[0].gl_Position + gl_in[1].gl_Position + gl_in[2].gl_Position) / 3.0;\n"
-                     "  for (int i = 0; i < 3; ++i) { v = c + vc[i] * k; gl_Position = mix(m, gl_in[i].gl_Position, 0.5); EmitVertex(); } }\n"))
+                     "  for (int i = 0; i < 3; ++i) { v = c + (vc[i] + vc[0]) * k; gl_Position = mix(m, gl_in[i].gl_Position, 0.5); EmitVertex(); } }\n"))
             return;
+        // strips and fans with the first vertex provoking reach the GS as lists in GL's order
         const struct {
             PipePrim prim;
             const char* name;
-            bool restart;
-        } kDraws[] = {{PipePrim::kTriangles, ", triangle list", false}, {PipePrim::kTriangleStrip, ", triangle strip", false},
-                      {PipePrim::kTriangleFan, ", triangle fan", false}, {PipePrim::kTriangleStrip, ", strips with restart", true}};
+            uint32_t index_bytes, count;
+            bool first;
+        } kDraws[] = {{PipePrim::kTriangles, ", triangle list", 0, 30, false}, {PipePrim::kTriangleStrip, ", triangle strip", 0, 12, false},
+                      {PipePrim::kTriangleFan, ", triangle fan", 0, 12, false}, {PipePrim::kTriangleStrip, ", strips with restart", 2, 30, false},
+                      {PipePrim::kTriangleStrip, ", strip, first vertex", 0, 12, true}, {PipePrim::kTriangleFan, ", fan, first vertex", 0, 12, true},
+                      {PipePrim::kTriangleStrip, ", strips with restart, first vertex", 1, 30, true},
+                      {PipePrim::kTriangleFan, ", fans with restart, first vertex", 4, 30, true},
+                      {PipePrim::kTriangleStrip, ", long strip, first vertex", 4, 24000, true}};
         for (const auto& dr : kDraws) {
             g_where = base + dr.name;
             Scene sc;
             scene(sc, pr);
             set_f(pr, "k", {0.3f});
-            if (dr.restart) {
-                std::vector<uint16_t> idx;
-                for (uint32_t i = 0; i < 30; ++i) idx.push_back(i % 8 == 7 ? 0xffff : static_cast<uint16_t>(rnd() % 40));
-                sc.st.ib.mem = buf(idx), sc.st.ib.index_bytes = 2, sc.st.ib.restart = true, sc.st.ib.restart_index = 0xffff;
-                sc.draw(dr.prim, 30, 0, 1, true);
+            if (dr.first) sc.st.rs.flags |= abi::kPipeRsFlatFirst;
+            if (dr.index_bytes) {
+                // a long strip of degenerate triangles but for its last ones, which show the primitive ids
+                const uint32_t cut = dr.index_bytes == 1 ? 0xff : dr.index_bytes == 2 ? 0xffff : 0xffffffffu;
+                std::vector<uint32_t> idx;
+                for (uint32_t i = 0; i < dr.count; ++i)
+                    idx.push_back(dr.count > 30 && i + 12 < dr.count ? 0u : i % 8 == 7 ? cut : rnd() % 40);
+                std::vector<uint8_t> bytes;
+                for (uint32_t v : idx)
+                    for (uint32_t b = 0; b < dr.index_bytes; ++b) bytes.push_back(static_cast<uint8_t>(v >> 8 * b));
+                const HeapBuf ib(bytes);
+                sc.st.ib.mem = ib.mem, sc.st.ib.index_bytes = static_cast<uint8_t>(dr.index_bytes);
+                sc.st.ib.restart = true, sc.st.ib.restart_index = cut;
+                sc.draw(dr.prim, dr.count, 0, 1, true);
+                compare(sc, "triangles", 12);
             } else {
-                sc.draw(dr.prim, dr.prim == PipePrim::kTriangles ? 30 : 12, 3, 2);
+                sc.draw(dr.prim, dr.count, 3, 2);
+                compare(sc, "triangles", 12);
             }
-            compare(sc, "triangles", 12);
         }
     }
     {
@@ -1761,6 +1789,16 @@ void case_geometry() {
         sc.draw(PipePrim::kLines, 20);
         sc.draw(PipePrim::kLineStrip, 10, 20);
         compare(sc, "lines to line strips", 12);
+        // line loops as lists with the closing line, also across restarts
+        g_where = base + ", line loops";
+        Scene lp;
+        scene(lp, pr);
+        set_i(pr, "first", {0});
+        lp.draw(PipePrim::kLineLoop, 7, 30, 2);
+        const std::vector<uint16_t> idx = {3, 9, 14, 0xffff, 20, 25, 2, 33, 0xffff, 5, 0xffff, 7, 8};
+        lp.st.ib.mem = buf(idx), lp.st.ib.index_bytes = 2, lp.st.ib.restart = true, lp.st.ib.restart_index = 0xffff;
+        lp.draw(PipePrim::kLineLoop, static_cast<uint32_t>(idx.size()), 0, 1, true);
+        compare(lp, "line loops", 12);
     }
     {
         g_where = base + ", texels, vertex limit, invocations";

@@ -2098,9 +2098,14 @@ private:
         const uint64_t es_cap = es_bytes / 4 / es_item, gs_cap = gs_bytes / 4 / gs_item;
         const size_t batch = static_cast<size_t>(std::min<uint64_t>(es_cap / nv, gs_cap));
         if (!batch) return fail("GS rings too small for one primitive");
+        // the rings stay coherent with the VC across the batches of a draw, which no command can invalidate between
+        // (UNVERIFIED: Mesa has nothing for it)
         auto ring_put = [&](uint64_t base, uint64_t dword, const uint32_t* v, uint32_t mask) {
             for (uint32_t c = 0; c < 4; ++c)
                 if (mask >> c & 1) abi::wr_le32(at(base + (dword + c) * 4, 4), v[c]);
+            const uint64_t l = (base + dword * 4 - mc_base_) / kLine;
+            if (auto it = vc_.find(l); it != vc_.end())
+                std::copy(vram.data() + l * kLine, vram.data() + (l + 1) * kLine, it->second.begin());
         };
         const uint32_t wave = chip_info(chip_).wave;
         for (size_t p0 = 0; p0 < prims.size(); p0 += batch) {
