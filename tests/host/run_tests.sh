@@ -150,6 +150,7 @@ run ulp_test -O2 tests/host/fmath-test/ulp_test.cc
 # Display/driver tests with their own build scripts (mock MMIO, reference sources).
 for t in nvdisp nvt rsx; do built ${t}_test tests/host/$t-test/build.sh && check ${t}_test objs/host/$t-test/${t}_test; done
 # Ingenic JZ4780: display driver, DesignWare HDMI and the pixel clock of the CI20 HAL against a register model
+built poulsbo_panel tests/host/poulsbo-panel/build.sh && check poulsbo_panel objs/host/poulsbo-panel/panel_test
 built ingenic_lcdc tests/host/ingenic-lcdc/build.sh && check ingenic_lcdc objs/host/ingenic-lcdc/lcdc_test
 # and its sound: audio PLL and pins of the CI20 HAL, AIC, codec, DMA and the choice between jack and HDMI
 built ingenic_aic tests/host/ingenic-aic/build.sh && check ingenic_aic objs/host/ingenic-aic/aic_test

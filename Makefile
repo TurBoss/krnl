@@ -4191,7 +4191,7 @@ $(USER_DIR)/fb_ingenic_sgx.o: gpu/drivers/ingenic-sgx/driver.cc $(PVR_SGX_HOST_H
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-POULSBO_HDRS := gpu/drivers/pvr-sgx/ring_host.h $(wildcard gpu/drivers/intel-poulsbo/*.h) gpu/drivers/intel-common/display_i915.h $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h
+POULSBO_HDRS := gpu/drivers/common/mode.h gpu/drivers/pvr-sgx/ring_host.h $(wildcard gpu/drivers/intel-poulsbo/*.h) gpu/drivers/intel-common/display_i915.h $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_poulsbo.o: gpu/drivers/intel-poulsbo/driver.cc $(POULSBO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@

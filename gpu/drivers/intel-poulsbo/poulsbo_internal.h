@@ -3,6 +3,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/acpi.h"
 #include "abi/drm.h"
 #include "common/klog.h"
 #include "common/shm_map.h"
@@ -11,6 +12,7 @@
 #include "drivers/fb_drv.h"
 #include "drivers/intel-common/display_i915.h"
 #include "drivers/pvr-sgx/ring_host.h"
+#include "panel.h"
 
 
 #pragma once
@@ -52,6 +54,9 @@ struct PoulsboDev {
     uint32_t        native_w = 0;
     uint32_t        native_h = 0;
     uint32_t        native_pitch = 0;
+    ModeTiming      panel{};          // fixed timing of the LVDS panel, hdisplay 0: unknown
+    bool            panel_dither = false;
+    gpu::Vec<uint8_t> edid;
     uint32_t        scanout_vram_off = 0;
 
     // Hardware 64x64 ARGB8888 cursor (Poulsbo requires physical address in CUR*BASE)
@@ -71,11 +76,21 @@ struct PoulsboDev {
 
 extern PoulsboDev g_psb;
 
+struct PsbIo {
+    uintptr_t mmio;
+    abi::IoRing* ring;
+    uint32_t rd(uintptr_t reg) { return disp_r32(mmio, reg); }
+    void wr(uintptr_t reg, uint32_t v) { disp_w32(mmio, reg, v); }
+    void delay_us(uint32_t us) { usr::sleep_ms(*ring, (us + 999u) / 1000u); }
+};
+
 void psb_sgx_delay_us(void* ctx, uint32_t us);
 void psb_wait_idle(FbDev* self);
 void psb_flush(FbDev* self);
 void psb_stop(FbDev* self);
 bool psb_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
+void psb_find_panel(PoulsboDev& d);
+void psb_get_modes(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out);
 bool psb_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp);
 bool psb_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y);
 bool psb_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible);

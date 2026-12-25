@@ -142,15 +142,23 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
         }
     }
 
+    if (d.lvds_active) {
+        psb_find_panel(d);
+        d.base.hw_get_modes = psb_get_modes;
+    }
+
     // Bring up PowerVR SGX535 core (safe fallback to display-only if init fails).
     psb_init_sgx(d);
 
     // 1. Adopt firmware/bootloader 32bpp VBE/GOP mode if provided.
+    PsbIo io{d.mmio, d.ring};
     abi::FbBootInfo binfo{};
     if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
                                            reinterpret_cast<uintptr_t>(&binfo),
                                            sizeof(binfo), 6, 111)) == 0 &&
-        binfo.present && binfo.width > 0 && binfo.height > 0 && binfo.bpp == 32u) {
+        binfo.present && binfo.width > 0 && binfo.height > 0 && binfo.bpp == 32u &&
+        (!d.panel.hdisplay || (binfo.width == d.panel.hdisplay && binfo.height == d.panel.vdisplay && pipe_b.plane_enabled &&
+                               pipe_b.surf_off == 0 && pipe_b.stride == binfo.pitch && panel_running(io, d.panel)))) {
         d.base.width    = binfo.width;
         d.base.height   = binfo.height;
         d.base.pitch    = binfo.pitch;
@@ -164,6 +172,12 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
             .u(binfo.width).s("x").u(binfo.height)
             .s(" pitch=").u(binfo.pitch)
             .s(" pipe=").s(d.active_pipe == Pipe::kB ? "B" : "A");
+        return &d.base;
+    }
+
+    if (d.panel.hdisplay && psb_hw_set_mode(&d.base, d.panel.hdisplay, d.panel.vdisplay, 32u)) {
+        d.native_w = d.base.width, d.native_h = d.base.height, d.native_pitch = d.base.pitch;
+        usr::KlogLine(ring).s("[poulsbo] panel set to ").u(d.base.width).s("x").u(d.base.height);
         return &d.base;
     }
 
