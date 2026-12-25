@@ -74,7 +74,7 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
 }
 
 Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
-    if (!(_shape.direct & 3u)) return _b.load(bytes, access(seg, offset, bytes, false, retry()));
+    if (!(_shape.direct & 3u) || (_shape.direct & 3u) == 3u) return _b.load(bytes, access(seg, offset, bytes, false, retry()));
     Block *const slow = _b.block(), *const join = _b.block();
     const Value fast = _b.load(bytes, access(seg, offset, bytes, false, slow));
     _b.br(join);
@@ -88,16 +88,18 @@ Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
 }
 
 void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
-    if (!(_shape.direct & 3u)) return _b.store(bytes, access(seg, offset, bytes, true, retry()), v);
+    const bool bail = !(_shape.direct & 3u) || (_shape.direct & 3u) == 3u;
+    const bool vga = (_shape.direct & 4u) && (_shape.flat >> seg & 1u) && (bytes == 1 || bytes == 2 || bytes == 4);
+    if (bail && !vga) return _b.store(bytes, access(seg, offset, bytes, true, retry()), v);
     Block *const slow = _b.block(), *const join = _b.block();
     _b.store(bytes, access(seg, offset, bytes, true, slow), v);
     _b.br(join);
     _b.bb = slow;
-    if ((_shape.direct & 4u) && (_shape.flat >> seg & 1u) && (bytes == 1 || bytes == 2 || bytes == 4)) {
+    if (vga) {
         const uint32_t lim_idx = bytes == 1 ? 0 : bytes == 2 ? 1 : 2;
         const Value ofs = _b.zext(_b.op(::Op::Sub, offset, _b.c(Vga::kWindow)), 4);
         const Value lim = _b.load(4, _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, limit) + lim_idx * 4u)));
-        Block *const vga_fast = _b.block(), *const call_slow = _b.block();
+        Block *const vga_fast = _b.block(), *const call_slow = bail ? retry() : _b.block();
         _b.br(is(::Op::LtU, ofs, lim), vga_fast, call_slow, RirBuilder::kLikely);
         _b.bb = vga_fast;
         const Value base = _b.load(sizeof(uintptr_t), _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, base))));
@@ -106,6 +108,10 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
             _b.store(1, _b.at(dst, b * 4u), b ? _b.op(::Op::ShrL, v, _b.c(b * 8u)) : v);
         _b.store(4, _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, dirty))), _b.c(1));
         _b.br(join);
+        if (bail) {
+            _b.bb = join;
+            return;
+        }
         _b.bb = call_slow;
     }
     _b.call(_calls.store, {_state, _b.c(seg), offset, _b.c(bytes), v}, false);
@@ -114,7 +120,7 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
 }
 
 Value Lowering::load_f64(Seg seg, Value offset) {
-    if (!(_shape.direct & 3u)) return _b.fload(8, access(seg, offset, 8, false, retry()));
+    if (!(_shape.direct & 3u) || (_shape.direct & 3u) == 3u) return _b.fload(8, access(seg, offset, 8, false, retry()));
     Block *const slow = _b.block(), *const join = _b.block();
     const Value fast = _b.fload(8, access(seg, offset, 8, false, slow));
     _b.br(join);
@@ -138,7 +144,7 @@ Value Lowering::load_f64(Seg seg, Value offset) {
 }
 
 void Lowering::store_f64(Seg seg, Value offset, Value v) {
-    if (!(_shape.direct & 3u)) return _b.fstore(8, access(seg, offset, 8, true, retry()), v);
+    if (!(_shape.direct & 3u) || (_shape.direct & 3u) == 3u) return _b.fstore(8, access(seg, offset, 8, true, retry()), v);
     Block *const slow = _b.block(), *const join = _b.block();
     _b.fstore(8, access(seg, offset, 8, true, slow), v);
     _b.br(join);
@@ -172,11 +178,43 @@ Value Lowering::offset(const Insn& in) {
     return _b.zext(a, in.address);
 }
 
+static uint32_t max_u8(Value v) {
+    if (!v) return 0xFFFFFFFFu;
+    if (v->op == ::Op::And && v->args[1]->op == ::Op::Const && static_cast<uint64_t>(v->args[1]->imm) <= 255u) return static_cast<uint32_t>(v->args[1]->imm);
+    if (v->op == ::Op::Load && v->size == 1) return 255u;
+    if (v->op == ::Op::ShrL && v->args[1]->op == ::Op::Const && v->args[1]->imm >= 24) return 255u;
+    return 0xFFFFFFFFu;
+}
+
 Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
     if ((_shape.direct & 3u) || in.mod == 3 || (_insn && _insn->patched && in.disp_bytes)) return nullptr;
     const Value bv = in.base != kNoReg ? gpr(in.base) : nullptr;
     const Value iv = in.index != kNoReg ? gpr(in.index) : nullptr;
     const int32_t disp = static_cast<int32_t>(in.disp);
+    if (!write && _num_hoisted && in.base != kNoReg && (in.seg == kDs || in.seg == kSs)) {
+        const uint32_t idx_max = in.index == kNoReg ? 0u : max_u8(iv);
+        if (idx_max <= 255u && in.scale <= 2) {
+            const uint32_t need = (idx_max << in.scale) + bytes - 1u;
+            for (uint32_t h = 0; h < _num_hoisted; ++h) {
+                const HoistedBase& hb = _hoisted[h];
+                if (hb.host && hb.base_reg == in.base && hb.disp == disp && need <= hb.span) {
+                    Block *const fast = _b.block(), *const slow = _b.block(), *const join = _b.block();
+                    _b.br(is(::Op::Ne, hb.host, _b.word(0)), fast, slow, RirBuilder::kLikely);
+                    _b.bb = fast;
+                    const Value scaled = in.index == kNoReg ? nullptr : (in.scale ? _b.op(::Op::Shl, iv, _b.c(in.scale)) : iv);
+                    const Value faddr = scaled ? _b.op(::Op::Add, hb.host, scaled) : hb.host;
+                    _b.br(join);
+                    _b.bb = slow;
+                    const Value saddr = access(in.seg, offset(in), bytes, false, retry());
+                    _b.br(join);
+                    _b.bb = join;
+                    const Value res = _b.f->newInst(::Op::Phi, IT_W, join);
+                    addArg(res, faddr), addArg(res, saddr);
+                    return _b.add(res);
+                }
+            }
+        }
+    }
     for (const AddrCache& c : _env.addrs) {
         if (c.addr && c.seg == in.seg && c.base == bv && c.index == iv && c.scale == in.scale && c.disp == disp && bytes <= c.bytes && (!write || c.write)) return c.addr;
     }

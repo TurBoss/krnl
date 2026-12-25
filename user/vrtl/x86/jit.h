@@ -8,6 +8,7 @@
 #include "x86_decode.h"
 
 #include <array>
+#include <deque>
 #include <memory>
 #include <stdint.h>
 #include <unordered_map>
@@ -93,8 +94,9 @@ struct CodeArena {
     void reset();
 };
 
+class Jit;
 // Sets the region's code; false if it cannot be compiled.
-bool compile(Region& r, uint32_t opt_level = 2, CodeArena* arena = nullptr);
+bool compile(Region& r, uint32_t opt_level = 2, CodeArena* arena = nullptr, Jit* jit = nullptr);
 
 class Jit {
 public:
@@ -109,10 +111,16 @@ public:
     JitState::Dispatch* dispatch_table() { return _dispatch; }
     static uint32_t dispatch_index(uint32_t rip) { return (rip ^ (rip >> 13)) & (JitState::kDispatchSize - 1u); }
     void clear_dispatch();
+    void (**alloc_link(uint32_t target_rip))(JitState*);
+    void unlink_rip(uint32_t rip);
     uintptr_t dispatch_tag_for(uint32_t base, uint32_t limit, const JitShape& shape);
     void register_dispatch(const Region& r, uint32_t cs_limit);
 
     // The region at RIP, if there is one that is translated for the present shape
+    bool maybe_has_va(uint32_t va) const {
+        const uint32_t b = bloom_bit(va);
+        return (_va_bloom[b >> 6] >> (b & 63u)) & 1u;
+    }
     Region* find(uint32_t va);
     inline Region* enter_fast(uint32_t va, uint32_t base, const JitShape& shape, uint32_t cr3, uint32_t cs_limit, int32_t budget_val, JitState& state) {
         const CacheEntry& e = _cache[cache_index(va, base)];
@@ -188,10 +196,6 @@ private:
     void changed(Region& r);
 
     static uint32_t bloom_bit(uint32_t va) { return (va ^ (va >> 12)) & 4095u; }
-    bool maybe_has_va(uint32_t va) const {
-        const uint32_t b = bloom_bit(va);
-        return (_va_bloom[b >> 6] >> (b & 63u)) & 1u;
-    }
     void mark_va(uint32_t va) {
         const uint32_t b = bloom_bit(va);
         _va_bloom[b >> 6] |= uint64_t{1} << (b & 63u);
@@ -217,6 +221,8 @@ private:
     std::vector<uint8_t> _code_map{};        // 64-byte code map for direct RAM
     std::unordered_map<uint32_t, std::array<uint8_t, kPage / 8u>> _page_bits{}; // exact 1-bit-per-byte immutable code map
     std::unordered_map<uint32_t, std::vector<Region*>> _page_regions{};         // regions touching each physical page
+    std::deque<void (*)(JitState*)> _link_pool{};
+    std::unordered_map<uint32_t, std::vector<void (**)(JitState*)>> _links_by_rip{};
     CodeArena _cold_arena{}, _hot_arena{};
 };
 

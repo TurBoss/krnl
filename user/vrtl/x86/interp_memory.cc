@@ -41,7 +41,11 @@ bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa) {
         if (write && !pointer && !(e & kPageWrite) && (user || (_g.cr0 & kCr0Wp))) return pf(true);
         const bool may_be_large = shift == 21 || (shift == 22 && (_g.cr4 & kCr4Pse)) || (shift == 30 && long_mode), leaf = shift == 12 || (may_be_large && (e & kPageLarge));
         const uint64_t used = e | (pointer ? 0 : kPageAccessed) | (leaf && write ? kPageDirty : 0);
-        if (used != e) __atomic_or_fetch(vm.at(at, 1), static_cast<uint8_t>(used), __ATOMIC_SEQ_CST);
+        if (used != e) {
+            uint8_t* const pte = vm.at(at, 1);
+            if (_machine.cpus() == 1) *pte |= static_cast<uint8_t>(used);
+            else __atomic_or_fetch(pte, static_cast<uint8_t>(used), __ATOMIC_SEQ_CST);
+        }
         if (leaf) {
             const uint64_t within = (1ull << shift) - 1u;
             gpa = (e & kPaeAddress & ~within) | (va & within);

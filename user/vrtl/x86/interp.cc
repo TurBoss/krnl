@@ -1189,7 +1189,7 @@ void Interpreter::set_shape() {
 }
 
 // The translated region at a decoded instruction, or nullptr
-Region* Interpreter::region(Cached& c) {
+Region* Interpreter::region(Cached& c, bool backedge) {
     if (_mode == 8 || !_hot || (_g.rflags & kEflagsTf)) return nullptr;
     const uint32_t va = static_cast<uint32_t>(c.va);
     const uint32_t cr3 = (_g.cr0 & kCr0Pg) ? static_cast<uint32_t>(_g.cr3) : 0u;
@@ -1200,10 +1200,14 @@ Region* Interpreter::region(Cached& c) {
         c.region = _jit.find(va);
         if (c.region) c.shape = _shape, c.cr3 = cr3;
     }
-    if (!c.region && ++c.hits % _hot == 0) {
-        c.region = _jit.translate(va);
-        c.checked_gen = _jit.translate_gen();
-        if (c.region) c.shape = _shape, c.cr3 = cr3;
+    if (!c.region) {
+        c.hits += backedge ? 8u : 1u;
+        if (c.hits >= _hot) {
+            c.hits = 0;
+            c.region = _jit.translate(va);
+            c.checked_gen = _jit.translate_gen();
+            if (c.region) c.shape = _shape, c.cr3 = cr3;
+        }
     }
     return c.region && _jit.enter(*c.region) ? c.region : (c.region = nullptr);
 }
@@ -1239,7 +1243,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
     update_cpl();
     set_shape();
 
-    bool any = false, alone = false; // alone: the next instruction is one that its region could not carry out
+    bool any = false, alone = false, probe_jit = true, backedge = false; // alone: the next instruction is one that its region could not carry out
     const bool shared = _machine.cpus() > 1, continuous = _machine.vm().software(), kernel_pm = continuous && !_machine.firmware();
     const int32_t jit_budget = _jit.budget();
     const uint32_t clock_limit = continuous ? kSoftClock : kClock;
@@ -1247,13 +1251,15 @@ bool Interpreter::run(uint64_t until, bool masked) {
         uint32_t n = 1;
         _device = false;
         Region* r = nullptr;
-        if (!alone && _mode != 8 && _hot && !(_g.rflags & kEflagsTf) && _g.rip <= _g.cs.limit) {
-            const uint32_t cs_base = static_cast<uint32_t>(_g.cs.base);
+        const uint32_t cs_base = static_cast<uint32_t>(_g.cs.base);
+        const uint32_t cur_va = static_cast<uint32_t>(cs_base + _g.rip);
+        if (!alone && _mode != 8 && _hot && !(_g.rflags & kEflagsTf) && _g.rip <= _g.cs.limit && (probe_jit || _jit.maybe_has_va(cur_va))) {
             const uint32_t cr3 = (_g.cr0 & kCr0Pg) ? static_cast<uint32_t>(_g.cr3) : 0u;
-            r = _jit.enter_fast(static_cast<uint32_t>(cs_base + _g.rip), cs_base, _shape, cr3, _g.cs.limit, jit_budget, _state);
+            r = _jit.enter_fast(cur_va, cs_base, _shape, cr3, _g.cs.limit, jit_budget, _state);
         }
         if (r) {
             any |= run_region(*r, n);
+            probe_jit = true, backedge = false;
             if (_state.retry && kernel_pm && (_g.cr0 & kCr0Pe) && _pf_fault) {
                 if (_state.flags) _state.settle();
                 _cr2 = _pf_va;
@@ -1274,16 +1280,19 @@ bool Interpreter::run(uint64_t until, bool masked) {
                     const uint32_t err = _pf_err | 0x10u; // instruction fetch
                     _pf_fault = false;
                     if (deliver_pm(kVecPf, true, err, _g.rip)) {
-                        any = true;
+                        any = true, probe_jit = true, backedge = false;
                         continue;
                     }
                 }
                 break;
             }
-            r = alone ? nullptr : region(*c);
-            alone = false;
+            const bool do_probe = !alone && (probe_jit || _jit.maybe_has_va(static_cast<uint32_t>(c->va)));
+            const bool was_alone = alone;
+            r = do_probe ? region(*c, backedge) : nullptr;
+            alone = false, backedge = false;
             if (r) {
                 any |= run_region(*r, n);
+                probe_jit = true;
                 if (_state.retry && kernel_pm && (_g.cr0 & kCr0Pe) && _pf_fault) {
                     if (_state.flags) _state.settle();
                     _cr2 = _pf_va;
@@ -1298,6 +1307,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
             } else {
                 if (_state.flags) _state.settle();
                 const Insn& ci = c->insn;
+                const uint64_t prev_rip = _g.rip;
                 const bool no_trap = ci.op == 0xCC || ci.op == 0xCD || ci.op == 0xCE || ci.op == 0x17 ||
                                      (ci.op == 0x8E && (ci.reg & 7u) == 2) || ci.op == (kOp0F | 0xB2);
                 const bool trap = continuous && !(_g.cr0 & kCr0Pe) && (_g.rflags & kEflagsTf) && !no_trap;
@@ -1309,7 +1319,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
                             const uint32_t err = _pf_err;
                             _pf_fault = false;
                             if (deliver_pm(kVecPf, true, err, _g.rip)) {
-                                any = true;
+                                any = true, probe_jit = true;
                                 continue;
                             }
                         } else if (_fault) {
@@ -1317,7 +1327,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
                             const bool has_err = _fault_has_err;
                             _fault = false;
                             if (deliver_pm(vec, has_err, err, _g.rip)) {
-                                any = true;
+                                any = true, probe_jit = true;
                                 continue;
                             }
                         }
@@ -1325,6 +1335,9 @@ bool Interpreter::run(uint64_t until, bool masked) {
                     break;
                 }
                 any = true;
+                const bool jumped = _g.rip != prev_rip + ci.len;
+                probe_jit = was_alone || jumped || flow(ci) != Flow::kPlain;
+                backedge = jumped && _g.rip <= prev_rip && flow(ci) == Flow::kBranch;
                 if (trap) {
                     const uint16_t to_ip = static_cast<uint16_t>(load(4u, 2));
                     const uint16_t to_cs = static_cast<uint16_t>(load(6u, 2));

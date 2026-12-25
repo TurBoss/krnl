@@ -14,10 +14,10 @@ namespace vrtl {
 class Lowering {
 public:
     struct Calls { // functions of the module
-        uint32_t load, store, condition, step, rep_string, sys_flow, chain_sig;
+        uint32_t load, store, condition, step, rep_string, sys_flow, invlpg, chain_sig;
     };
-    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false)
-        : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _calls(calls), _fast_tier(fast_tier) {}
+    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr)
+        : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _calls(calls), _jit(jit), _fast_tier(fast_tier) {}
     void run();
 
 private:
@@ -30,6 +30,13 @@ private:
         Value a = nullptr, b = nullptr, c = nullptr; // as in JitState
         Value r = nullptr;                           // the result
     };
+    struct HoistedBase {
+        uint8_t base_reg = 0;
+        int32_t disp = 0;
+        uint32_t span = 0; // max byte offset from base+disp
+        Value host = nullptr; // verified host pointer to base+disp, or 0 if miss/cross-page
+    };
+    static constexpr uint32_t kMaxHoisted = 4;
     struct AddrCache {
         Value base = nullptr, index = nullptr, addr = nullptr;
         int32_t disp = 0;
@@ -134,6 +141,7 @@ private:
     const Region& _region;
     const JitShape _shape;
     const Calls _calls;
+    Jit* _jit = nullptr;
     const JitInsn* _insn = nullptr;
     Value _state = nullptr;
     Value _gpr_slot[kGprs]{};
@@ -142,7 +150,9 @@ private:
     Value _direct_ram = nullptr, _direct_end = nullptr, _high_end = nullptr, _code_map = nullptr, _page_map = nullptr, _vga_direct = nullptr, _lines_base = nullptr;
     Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
     uint8_t _used_gprs = 0xFF, _written_gprs = 0xFF;
-    bool _uses_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _fast_tier = false;
+    bool _uses_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _has_loop = false, _pure_leaf = false, _fast_tier = false;
+    HoistedBase _hoisted[kMaxHoisted]{};
+    uint32_t _num_hoisted = 0;
     Block *_retry_bb = nullptr, *_chain_bb = nullptr;
     Value _chain_rip_slot = nullptr;
     std::vector<uint8_t> _live_flags{};

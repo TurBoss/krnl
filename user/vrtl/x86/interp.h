@@ -43,7 +43,7 @@ private:
 
     // About as many instructions as an exit costs time
     static constexpr uint32_t kLinger = 256, kClock = 1024, kSoftClock = 65536;
-    static constexpr size_t kPages = 2048, kInsns = 4096;
+    static constexpr size_t kPages = 2048, kInsns = 16384;
 
     struct Page {
         uint64_t va = ~0ull, gpa = 0;
@@ -81,7 +81,7 @@ private:
     size_t code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxInsn]); // bytes of code at p, or 0
     Cached* fetch();
     void set_shape();
-    Region* region(Cached& c);
+    Region* region(Cached& c, bool backedge = false);
     bool run_region(Region& r, uint32_t& instructions);
 
     bool attempt(const Insn& in); // changes nothing if it fails
@@ -123,7 +123,8 @@ private:
     bool _ok = true, _device = false, _last = false, _supervisor = false;
     bool _pf_fault = false, _fault = false, _fault_has_err = false;
     uint32_t _pf_err = 0, _fault_vec = 0, _fault_err = 0;
-    uint64_t _pf_va = 0, _cr2 = 0, _dr[8]{};
+    uint64_t _pf_va = 0, _dr[8]{};
+    uint64_t& _cr2 = _state.cr2;
     bool _region_changed = false; // by an instruction that the interpreter carries out for translated code
     uint64_t _tlb_cr0 = 0, _tlb_cr3 = 0, _tlb_cr4 = 0, _tlb_efer = 0;
     uint32_t _tlb_map_gen = 0, _tlb_gen = 1;

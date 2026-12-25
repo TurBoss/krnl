@@ -40,6 +40,7 @@ struct JitState {
     static_assert(sizeof(Dispatch) == 2 * sizeof(uintptr_t));
 
     abi::x86::VmRegs g{};
+    uint64_t cr2 = 0;
     uint32_t flags = 0; // FlagOp, and the bytes of its operands from bit 8 on
     uint32_t a = 0, b = 0, c = 0;
     int32_t budget = 0;  // instructions until the code returns, counted in loops
@@ -73,6 +74,7 @@ struct JitCalls {
     static uintptr_t step(JitState* s, const void* insn); // 0: the code has to return
     static uintptr_t rep_string(JitState* s, const void* insn);
     static uintptr_t sys_flow(JitState* s, const void* insn);
+    static uintptr_t invlpg(JitState* s, uintptr_t seg, uintptr_t off);
 };
 
 } // namespace vrtl

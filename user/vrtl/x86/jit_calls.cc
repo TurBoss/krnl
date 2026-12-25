@@ -143,4 +143,20 @@ uintptr_t JitCalls::sys_flow(JitState* s, const void* insn) {
     return 1;
 }
 
+uintptr_t JitCalls::invlpg(JitState* s, uintptr_t seg, uintptr_t off) {
+    Interpreter& i = *s->interpreter;
+    const uint64_t va = i.linear(static_cast<Seg>(seg), off, 1, false) & ~0xFFFull;
+    i._ok = true;
+    const uint32_t idx = JitState::line_index(static_cast<uint32_t>(va));
+    if (i._pages[0][idx].va == va) i._pages[0][idx] = Interpreter::Page{};
+    if (i._pages[1][idx].va == va) i._pages[1][idx] = Interpreter::Page{};
+    s->tlb[0][idx] = JitState::Line{};
+    s->tlb[1][idx] = JitState::Line{};
+    if (i._jit.has_code_va(static_cast<uint32_t>(va))) {
+        i._jit.invalidate_code();
+        return 0;
+    }
+    return 1;
+}
+
 } // namespace vrtl

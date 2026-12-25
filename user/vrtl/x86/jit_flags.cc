@@ -112,29 +112,55 @@ Value Lowering::condition(uint32_t cc) {
     }
     _b.br(join);
     _b.bb = not_settled;
-    Value fast_lazy = nullptr, fast_sub = nullptr;
+    Value fast_lazy = nullptr, fast_sub = nullptr, fast_extra = nullptr;
+    const Value fop = _b.op(::Op::And, pending, _b.c(0xFFu));
     if (cc == 0x4) {
-        const Value fop = _b.op(::Op::And, pending, _b.c(0xFFu));
-        Block *const is_logic = _b.block(), *const chk_sub = _b.block(), *const is_sub = _b.block();
+        Block *const is_logic = _b.block(), *const chk_sub = _b.block(), *const is_sub = _b.block(), *const chk_dec = _b.block(), *const is_dec = _b.block();
         _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kLogic))), is_logic, chk_sub, RirBuilder::kLikely);
         _b.bb = is_logic;
         fast_lazy = is(::Op::Eq, _b.load(4, _flag_slot[1]), _b.c(0));
         _b.br(join);
         _b.bb = chk_sub;
         const Value sub_noc = _b.op(::Op::And, is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kSub))), is(::Op::Eq, _b.load(4, _flag_slot[3]), _b.c(0)));
-        _b.br(sub_noc, is_sub, slow, RirBuilder::kLikely);
+        _b.br(sub_noc, is_sub, chk_dec, RirBuilder::kLikely);
         _b.bb = is_sub;
         fast_sub = is(::Op::Eq, _b.load(4, _flag_slot[1]), _b.load(4, _flag_slot[2]));
         _b.br(join);
-    } else if (cc == 0x2 || cc == 0x6 || cc == 0xC || cc == 0xE) {
+        _b.bb = chk_dec;
+        _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kDec))), is_dec, slow, RirBuilder::kLikely);
+        _b.bb = is_dec;
+        fast_extra = is(::Op::Eq, _b.load(4, _flag_slot[1]), _b.c(1));
+        _b.br(join);
+    } else if (cc == 0x2 || cc == 0x6) {
+        Block* const is_sub = _b.block();
+        const Value sub_noc = _b.op(::Op::And, is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kSub))), is(::Op::Eq, _b.load(4, _flag_slot[3]), _b.c(0)));
+        _b.br(sub_noc, is_sub, slow, RirBuilder::kLikely);
+        _b.bb = is_sub;
+        const Value a = _b.load(4, _flag_slot[1]), b = _b.load(4, _flag_slot[2]);
+        fast_sub = cc == 0x2 ? is(::Op::LtU, a, b) : is(::Op::LeU, a, b);
+        _b.br(join);
+    } else if (cc == 0xC || cc == 0xE) {
         constexpr uint32_t kSub32 = static_cast<uint32_t>(FlagOp::kSub) | (4u << 8);
         Block* const is_sub = _b.block();
         const Value sub_noc = _b.op(::Op::And, is(::Op::Eq, pending, _b.c(kSub32)), is(::Op::Eq, _b.load(4, _flag_slot[3]), _b.c(0)));
         _b.br(sub_noc, is_sub, slow, RirBuilder::kLikely);
         _b.bb = is_sub;
         const Value a = _b.load(4, _flag_slot[1]), b = _b.load(4, _flag_slot[2]);
-        fast_sub = cc == 0x2 ? is(::Op::LtU, a, b) : cc == 0x6 ? is(::Op::LeU, a, b)
-                   : is(cc == 0xC ? ::Op::LtS : ::Op::LeS, _b.sext(a, 4), _b.sext(b, 4));
+        fast_sub = is(cc == 0xC ? ::Op::LtS : ::Op::LeS, _b.sext(a, 4), _b.sext(b, 4));
+        _b.br(join);
+    } else if (cc == 0x8) {
+        constexpr uint32_t kLogic32 = static_cast<uint32_t>(FlagOp::kLogic) | (4u << 8);
+        constexpr uint32_t kSub32 = static_cast<uint32_t>(FlagOp::kSub) | (4u << 8);
+        Block *const is_logic = _b.block(), *const chk_sub = _b.block(), *const is_sub = _b.block();
+        _b.br(is(::Op::Eq, pending, _b.c(kLogic32)), is_logic, chk_sub, RirBuilder::kLikely);
+        _b.bb = is_logic;
+        fast_lazy = top(_b.load(4, _flag_slot[1]), 4);
+        _b.br(join);
+        _b.bb = chk_sub;
+        const Value sub_noc = _b.op(::Op::And, is(::Op::Eq, pending, _b.c(kSub32)), is(::Op::Eq, _b.load(4, _flag_slot[3]), _b.c(0)));
+        _b.br(sub_noc, is_sub, slow, RirBuilder::kLikely);
+        _b.bb = is_sub;
+        fast_sub = top(_b.zext(_b.op(::Op::Sub, _b.load(4, _flag_slot[1]), _b.load(4, _flag_slot[2])), 4), 4);
         _b.br(join);
     } else {
         _b.br(slow);
@@ -149,6 +175,7 @@ Value Lowering::condition(uint32_t cc) {
     addArg(v, fast);
     if (fast_lazy) addArg(v, fast_lazy);
     if (fast_sub) addArg(v, fast_sub);
+    if (fast_extra) addArg(v, fast_extra);
     addArg(v, called);
     return _b.add(v);
 }

@@ -72,8 +72,21 @@ const uint8_t* Jit::page_map(uint64_t ram_size) {
 
 void Jit::clear_dispatch() {
     for (JitState::Dispatch& d : _dispatch) d = JitState::Dispatch{};
+    for (auto& slot : _link_pool) slot = nullptr;
     _dispatch_ctxs.clear();
     _next_dispatch_id = 1;
+}
+
+void (**Jit::alloc_link(uint32_t target_rip))(JitState*) {
+    _link_pool.push_back(nullptr);
+    auto* const slot = &_link_pool.back();
+    _links_by_rip[target_rip].push_back(slot);
+    return slot;
+}
+
+void Jit::unlink_rip(uint32_t rip) {
+    if (const auto it = _links_by_rip.find(rip); it != _links_by_rip.end())
+        for (auto* const slot : it->second) *slot = nullptr;
 }
 
 uintptr_t Jit::dispatch_tag_for(uint32_t base, uint32_t limit, const JitShape& shape) {
@@ -112,6 +125,8 @@ void Jit::clear() {
     _code_vas.clear();
     _page_bits.clear();
     _page_regions.clear();
+    _links_by_rip.clear();
+    _link_pool.clear();
     _cold_arena.reset();
     _hot_arena.reset();
     if (!_code_pages.empty()) memset(_code_pages.data(), 0, _code_pages.size());
@@ -148,7 +163,7 @@ Region* Jit::translate(uint32_t va) {
         }
         keep_code(r);
         const uint32_t level = _i._machine.vm().software() ? 0u : 2u;
-        const bool ok = compile(r, level, level == 2u ? &_hot_arena : &_cold_arena);
+        const bool ok = compile(r, level, level == 2u ? &_hot_arena : &_cold_arena, this);
         ++(ok ? _counts.translated : _counts.failed);
         if (!ok) {
             if (_i._insns[k.va % Interpreter::kInsns].region == &r) _i._insns[k.va % Interpreter::kInsns].region = nullptr;
@@ -166,7 +181,7 @@ Region* Jit::translate(uint32_t va) {
     const uint32_t level = _i._machine.vm().software() ? 0u : 2u;
     if (!explore(*r, level == 2u ? kRegionInsns : kTier1Insns)) return nullptr;
     keep_code(*r);
-    const bool ok = compile(*r, level, level == 2u ? &_hot_arena : &_cold_arena);
+    const bool ok = compile(*r, level, level == 2u ? &_hot_arena : &_cold_arena, this);
     ++(ok ? _counts.translated : _counts.failed);
     if (!ok) return nullptr;
     r->tier = level == 2u ? 2 : 1, r->entries = 0, r->executed = 0;
@@ -192,6 +207,8 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
             if ((in.op == 0xCD && (in.imm & 0xFF) == 0x80) || in.op == 0xCF) return Flow::kLeave;
             if (in.op == 0xFA || in.op == 0xFB || in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9)) return Flow::kPlain;
             if (in.op == 0x8E && (in.reg & 7u) < 6 && (in.reg & 7u) != 1 && (in.reg & 7u) != 2) return Flow::kPlain;
+            if (in.op == (kOp0F | 0x20) && in.mod == 3 && (in.reg & 7u) == 2) return Flow::kPlain;
+            if (in.op == (kOp0F | 0x01) && in.mod != 3 && (in.reg & 7u) == 7) return Flow::kPlain;
         }
         return flow(in);
     };
@@ -384,6 +401,7 @@ void Jit::invalidate_page(uint64_t gpa) {
         if (e.region == r) e.gen = 0, e.region = nullptr;
         JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
         if (d.code == r->code) d = JitState::Dispatch{};
+        unlink_rip(r->rip);
     }
     _page_regions.erase(it);
 }
@@ -448,6 +466,7 @@ void Jit::changed(Region& r) {
     if (e.region == &r) e.gen = 0, e.region = nullptr;
     JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
     if (d.code == r.code) d = JitState::Dispatch{};
+    unlink_rip(r.rip);
     std::vector<uint32_t> pages;
     for (const Region::Chunk& c : r.chunks)
         if (c.host) {
@@ -467,8 +486,9 @@ bool Jit::enter(Region& r) {
         r.tier = 2;
         if (explore(r, kRegionInsns)) {
             keep_code(r);
-            if (compile(r, 2, &_hot_arena)) {
+            if (compile(r, 2, &_hot_arena, this)) {
                 ++_counts.translated;
+                unlink_rip(r.rip);
                 r.verified_gen = 0;
                 if (r.last > _i._g.cs.limit) return false;
             } else {
