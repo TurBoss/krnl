@@ -968,6 +968,10 @@ extern uint8_t g_gl_storage[];
 inline GlContext& ctx() { return *reinterpret_cast<GlContext*>(g_gl_storage); }
 
 // Cards without shaders take the fixed-function state itself (gl_fixed.cc)
+// User clip planes (clip distances) of the device, at most kMaxClipPlanes
+inline uint32_t clip_planes(const abi::PipeCaps& c) {
+    return c.max_clip_distances && c.max_clip_distances < kMaxClipPlanes ? c.max_clip_distances : kMaxClipPlanes;
+}
 inline GLint stencil_bits(const GlContext& g) { return g.pipe_caps.stencil_bits ? static_cast<GLint>(g.pipe_caps.stencil_bits) : 8; }
 inline bool hw_fixed(const GlContext& g) { return g.glsl && g.pipe_caps.level == static_cast<uint32_t>(abi::PipeLevel::kFixed); }
 inline bool has_glsl(const GlContext& g) { return g.glsl && !hw_fixed(g); }

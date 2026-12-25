@@ -583,8 +583,9 @@ struct PipeCaps {
     // PipeLevel::kFixed: the PipeFmt (a 16 bit one) RGB textures of up to 8 bits are stored in, as the hardware
     // samples them without a copy; 0 = kB8G8R8A8Unorm
     uint32_t fixed_tex_rgb;
+    uint32_t max_clip_distances; // clip distances (user clip planes) a draw may enable, at least 6; 0 = 8
 };
-static_assert(sizeof(PipeCaps) == 304);
+static_assert(sizeof(PipeCaps) == 308);
 
 constexpr uint32_t kPipeCapsFixed = 1u << 0; // DrmOp::kPipeCaps: the client can drive PipeLevel::kFixed
 

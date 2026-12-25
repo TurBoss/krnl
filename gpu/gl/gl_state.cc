@@ -15,7 +15,7 @@ static uint32_t cap_groups(GLenum cap) {
     if (cap == GL_ALPHA_TEST || cap == GL_FOG || cap == GL_COLOR_SUM || cap == GL_NORMALIZE || cap == GL_RESCALE_NORMAL ||
         (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + kMaxGlLights))
         return kSgFf;
-    if (cap == GL_LIGHTING || (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + kMaxClipPlanes)) return kSgRaster | kSgFf;
+    if (cap == GL_LIGHTING || (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + clip_planes(ctx().pipe_caps))) return kSgRaster | kSgFf;
     if (cap == GL_COLOR_MATERIAL) return kSgFf | kSgBuiltin;
     if (cap == GL_VERTEX_ARRAY || cap == GL_COLOR_ARRAY || cap == GL_NORMAL_ARRAY || cap == GL_TEXTURE_COORD_ARRAY ||
         cap == GL_SECONDARY_COLOR_ARRAY || cap == GL_FOG_COORD_ARRAY || cap == GL_EDGE_FLAG_ARRAY || cap == GL_INDEX_ARRAY)
@@ -61,7 +61,7 @@ void glint::set_gl_cap(GLenum cap, bool en, const char* where) {
     else if (cap == GL_POLYGON_OFFSET_FILL)    apply(g.poly_offset_fill);
     else if (cap == GL_POLYGON_OFFSET_LINE)    apply(g.poly_offset_line);
     else if (cap == GL_POLYGON_OFFSET_POINT)   apply(g.poly_offset_point);
-    else if (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + kMaxClipPlanes) {
+    else if (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + clip_planes(ctx().pipe_caps)) {
         const uint8_t bit = static_cast<uint8_t>(1u << (cap - GL_CLIP_PLANE0));
         if (en) g.clip_plane_mask |= bit;
         else    g.clip_plane_mask &= static_cast<uint8_t>(~bit);
@@ -116,7 +116,7 @@ static int cap_state(GLenum cap) {
     if (cap == GL_POLYGON_OFFSET_FILL)        return g.poly_offset_fill ? 1 : 0;
     if (cap == GL_POLYGON_OFFSET_LINE)        return g.poly_offset_line ? 1 : 0;
     if (cap == GL_POLYGON_OFFSET_POINT)       return g.poly_offset_point ? 1 : 0;
-    if (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + kMaxClipPlanes)
+    if (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + clip_planes(ctx().pipe_caps))
         return ((g.clip_plane_mask >> (cap - GL_CLIP_PLANE0)) & 1u) ? 1 : 0;
     if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + kMaxGlLights) return g.lights[cap - GL_LIGHT0].enabled ? 1 : 0;
     if (cap == GL_COLOR_SUM)                  return g.color_sum_en ? 1 : 0;
@@ -298,7 +298,7 @@ void glClipPlane(GLenum plane, const GLdouble* equation) {
     if (core_rejects()) return;
     state_changed(kSgBuiltin);
     if (gl_compile_data(equation, 4u * sizeof(GLdouble), [=](const void* d_) { glClipPlane(plane, static_cast<const GLdouble*>(d_)); })) return;
-    if (plane < GL_CLIP_PLANE0 || plane >= GL_CLIP_PLANE0 + kMaxClipPlanes) { set_err(GL_INVALID_ENUM); return; }
+    if (plane < GL_CLIP_PLANE0 || plane >= GL_CLIP_PLANE0 + clip_planes(ctx().pipe_caps)) { set_err(GL_INVALID_ENUM); return; }
     if (!equation) return;
     GlContext& g = ctx();
     // Stored in eye space: the plane row vector times the inverse of the current modelview
@@ -314,7 +314,7 @@ void glClipPlane(GLenum plane, const GLdouble* equation) {
 void glGetClipPlane(GLenum plane, GLdouble* equation) {
     if (core_rejects()) return;
     if (begin_reject()) return;
-    if (plane < GL_CLIP_PLANE0 || plane >= GL_CLIP_PLANE0 + kMaxClipPlanes) { set_err(GL_INVALID_ENUM); return; }
+    if (plane < GL_CLIP_PLANE0 || plane >= GL_CLIP_PLANE0 + clip_planes(ctx().pipe_caps)) { set_err(GL_INVALID_ENUM); return; }
     if (!equation) return;
     for (int i = 0; i < 4; ++i) equation[i] = ctx().clip_planes[plane - GL_CLIP_PLANE0][i];
 }
@@ -1143,7 +1143,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_UNPACK_ALIGNMENT) {
         params[0] = static_cast<GLint>(g.unpack_align);
     } else if (pname == GL_MAX_CLIP_PLANES) {
-        params[0] = static_cast<GLint>(kMaxClipPlanes);
+        params[0] = static_cast<GLint>(clip_planes(g.pipe_caps));
     } else if ((pname == GL_MAX_CULL_DISTANCES || pname == GL_MAX_COMBINED_CLIP_AND_CULL_DISTANCES) && cull_distance_ok()) {
         params[0] = static_cast<GLint>(kMaxClipPlanes);
     } else if (pname == GL_MAX_LIGHTS) {

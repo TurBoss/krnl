@@ -1716,7 +1716,7 @@ bool glsl_init() {
     o.max_uniform_vec4s = lim(caps.max_cbuf_vec4s, 4096) - 1u; // one is kept for the alpha test reference
     if (caps.features & abi::kPipeFeatInteger) o.max_uniform_vec4s -= kMaxClipPlanes; // see vs_variant_id
     // gl_MaxTextureUnits is at least 2 (GLSL 1.10 section 7.4)
-    o.max_lights = 8, o.max_clip_planes = kMaxClipPlanes, o.max_texture_units = ff_units > 2u ? ff_units : 2u, o.max_texture_coords = kMaxTexCoords;
+    o.max_lights = 8, o.max_clip_planes = clip_planes(caps), o.max_texture_units = ff_units > 2u ? ff_units : 2u, o.max_texture_coords = kMaxTexCoords;
     o.max_vertex_attribs = lim(caps.max_attribs, kMaxAttribs);
     o.max_varying_vec4s = lim(caps.max_varyings, sl::kMaxVaryingVec4s);
     o.max_texture_image_units = lim(caps.max_fs_units, kMaxStageTexUnits);

@@ -28,6 +28,24 @@ void test_versions() {
     using C = abi::PipeCaps;
     CHECK(version_with(&C::sample_counts, 1u) == 21u);
     CHECK(version_with(&C::sample_counts, 3u) == 21u);
+    { // the device's user clip planes: GL_MAX_CLIP_PLANES, planes beyond it are no enum (GL 2.1 section 2.12)
+        const uint32_t keep = g.pipe_caps.max_clip_distances;
+        g.pipe_caps.max_clip_distances = 6;
+        GLint n = 0;
+        glGetIntegerv(GL_MAX_CLIP_PLANES, &n);
+        CHECK(n == 6);
+        glEnable(GL_CLIP_PLANE0 + 5), glDisable(GL_CLIP_PLANE0 + 5);
+        CHECK(take_err() == GL_NO_ERROR);
+        glEnable(GL_CLIP_PLANE0 + 6);
+        CHECK(take_err() == GL_INVALID_ENUM);
+        const GLdouble eq[4] = {1, 0, 0, 0};
+        glClipPlane(GL_CLIP_PLANE0 + 6, eq);
+        CHECK(take_err() == GL_INVALID_ENUM);
+        g.pipe_caps.max_clip_distances = 0;
+        glGetIntegerv(GL_MAX_CLIP_PLANES, &n);
+        CHECK(n == 8);
+        g.pipe_caps.max_clip_distances = keep;
+    }
     if (g_fmt_caps) {
         CHECK(version_with(&C::max_tex_size, 8192u) == 40u);
         CHECK(version_with(&C::max_tex_size, 16384u) == 46u);

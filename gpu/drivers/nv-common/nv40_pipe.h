@@ -1825,6 +1825,7 @@ template <typename D> struct PipeHooks {
         c.max_fs_insts = (c40 ? fp::kNv40.slots : fp::kNv30.slots) / 2; // an inline constant takes a slot
         c.max_temps = c40 ? vp::kNv40.temps : vp::kNv30.temps;
         c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
+        c.max_clip_distances = 6; // VP_CLIP_PLANES_ENABLE slots
         // 2x and 4x (nv30_screen.c), resolved by drawing: 2x diagonal (UNVERIFIED which one), 4x the square grid
         // measured in g70-validation.md; x | y << 4 in 1/16 pixel, sample s at the s-th texel of its pixel's block
         c.sample_counts = 1 | 2 | 4;
