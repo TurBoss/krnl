@@ -333,5 +333,6 @@ To move device register I/O completely out of the HAL into standalone user-space
 - Tests: in `scripts/test-ext4-journal.cc` the volumes `ext4-blk-srv-ends`, `ext4-4k-blk-srv-ends` and `ext2-blk-srv-ends` end blk-srv after
   random requests, also in the flush after a commit block, in other flushes and again during the replay, and lose the writes since the last
   flush, all of them or the newer ones; the files, the states the requests allow, and `e2fsck` must agree. Without the replay these fail.
-  In QEMU, `blkload` (`tests/blkload.cc`, test image) writes and checks a pattern in files or, through `BlockDev`, on a device while blk-srv is
-  restarted, also twice at once and during an `fsync` of every 4 KiB; the files are checked again after a reboot, and `e2fsck` on the host.
+  `scripts/test-blk-restart.sh` (x86_64, `INTERACTIVE=1` test image) kills blk-srv with `echo kill blk-srv > /proc/svc` while `blkload`
+  (`tests/blkload.cc`) writes and checks a pattern in files or, through `BlockDev`, on a second disk, also twice at once and during an
+  `fsync` of every 4 KiB; the files are checked again after a reboot, and `e2fsck` on the host. Without the replay `/b1` and the disk differ.
