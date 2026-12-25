@@ -363,8 +363,6 @@ struct Scene {
     uint64_t ref_samples = 0; // the software pipe's count of draws with State::count_samples
     explicit Scene(uint32_t width = 64, uint32_t height = 48) : w(width), h(height) {
         st.vp = {0, 0, float(w), float(h), 0, 1};
-        // interim until the NV driver snaps points without sprite rules itself: the card draws sprite squares (UNVERIFIED)
-        st.rs.flags = abi::kPipeRsPointSprite;
     }
     void color(uint32_t i, PipeFmt f) {
         st.color[i] = target(f, w, h);
@@ -1377,6 +1375,48 @@ void case_points_lines() {
     }
 }
 
+// Points without sprite rules on GL 2.1's grid (section 3.4.1): centres exactly on pixel edges and centres, and between,
+// at W 1 and 2, fixed sizes and the program's with ties of the rounding (2.5, 3.5) and below 1, with GL's y along and
+// against the rows. The viewport's scale is a power of two, so that the ties stay exact in the window transform
+void case_point_grid() {
+    std::vector<float> pos;
+    const uint32_t n = 48;
+    for (uint32_t i = 0; i < n; ++i) {
+        const float t[3] = {float(1 + rnd() % 62), float(1 + rnd() % 62) + 0.5f, frand(1.0f, 63.0f)}; // edge, centre, other
+        const float x = t[i % 3], y = t[(i / 3) % 3] - (i % 7 == 0 ? 0.5f : 0.0f), w = i & 1 ? 2.0f : 1.0f;
+        static const float kSize[8] = {0.3f, 1.0f, 2.0f, 2.5f, 3.0f, 3.5f, 4.6f, 5.4f};
+        pos.insert(pos.end(), {(x - 32.0f) / 32.0f * w, (y - 32.0f) / 32.0f * w, 0.0f, w, frand(0, 1), frand(0, 1), frand(0, 1), 1.0f,
+                               kSize[rnd() % 8]});
+    }
+    const P::Mem vb = buf(pos, 4);
+    Prog pf, pv;
+    const char* vs = "attribute vec4 pos; attribute vec4 col; attribute float psz; varying vec4 v;\n"
+                     "void main() { gl_PointSize = psz; gl_Position = pos; v = col; }\n";
+    if (!program(pf, kVsColor, kFsColor) || !program(pv, vs, kFsColor)) return;
+    for (uint32_t lower = 0; lower < 2; ++lower) {
+        Scene sc(64, 64);
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        sc.vbuf(0, vb, 36);
+        sc.st.rs.flags = lower ? abi::kPipeRsWindowLowerLeft : 0u;
+        sc.prog = &pf;
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 0, PipeFmt::kR32G32B32A32Float, 16);
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        static const float kFixed[4] = {0.4f, 2.5f, 3.5f, 5.0f};
+        for (uint32_t k = 0; k < 4; ++k) sc.st.rs.point_size = kFixed[k], sc.draw(PipePrim::kPoints, n / 4, k * n / 4);
+        compare(sc, lower ? "grid points, fixed sizes, GL y against the rows" : "grid points, fixed sizes", 0);
+        Scene sv(64, 64);
+        sv.color(0, PipeFmt::kB8G8R8A8Unorm);
+        sv.vbuf(0, vb, 36);
+        sv.st.rs.flags = abi::kPipeRsProgPointSize | (lower ? abi::kPipeRsWindowLowerLeft : 0u);
+        sv.prog = &pv;
+        sv.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sv.attrib("col", 0, PipeFmt::kR32G32B32A32Float, 16);
+        sv.attrib("psz", 0, PipeFmt::kR32Float, 32);
+        sv.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sv.draw(PipePrim::kPoints, n);
+        compare(sv, lower ? "grid points, program sizes, GL y against the rows" : "grid points, program sizes", 0);
+    }
+}
+
 // Polygon stipple through the program's discard and through POLYGON_STIPPLE_PATTERN (set polystipple_hw, or a
 // program sampling all 16 units), both origins, heights not multiples of 32, a program sampling a texture of its own;
 // lines are not stippled
@@ -1447,7 +1487,7 @@ void case_smooth() {
         sc.vbuf(0, buf(pos, 4), 32);
         sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 0, PipeFmt::kR32G32B32A32Float, 16);
         sc.clear(abi::kPipeClearColor, {0.2f, 0.1f, 0.4f, 1});
-        sc.st.rs.flags = (sc.st.rs.flags & ~abi::kPipeRsPointSprite) | abi::kPipeRsPointSmooth; // GL's smooth points are no sprites
+        sc.st.rs.flags |= abi::kPipeRsPointSmooth;
         sc.st.rs.point_size = frand(1.0f, 12.0f);
         P::Blend& b = sc.st.blend[0];
         b.enable = k > 0;
@@ -1727,7 +1767,8 @@ void case_polygon(PipeFmt zfmt) {
     rs.offset_factor = 1.5f, rs.offset_units = 4.0f;
     sc.draw(PipePrim::kTriangles, 15);
     compare(sc, "polygon offset", 0);
-    // polygon modes, line and point faces offset towards the viewer over the filled copies
+    // polygon modes, line and point faces offset towards the viewer over the filled copies; points with sprite rules:
+    // the driver does not snap the vertices of polygon mode POINT to GL 2.1's grid (deviation, as amd-r600)
     sc.vbuf(1, buf(col[1], 1), 4);
     rs.flags = abi::kPipeRsPointSprite | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint, rs.offset_factor = -1.0f, rs.offset_units = -2.0f;
     rs.poly_front = abi::PipePolyMode::kLine, rs.poly_back = abi::PipePolyMode::kPoint;
@@ -1741,12 +1782,12 @@ void case_polygon(PipeFmt zfmt) {
     sc.draw(PipePrim::kTriangleFan, 6, 40);
     compare(sc, "polygon modes", 7);
     // hidden lines: the filled faces pushed back, the edges of the same faces on top
-    rs.flags = abi::kPipeRsPointSprite | abi::kPipeRsOffsetFill, rs.offset_factor = 1.0f, rs.offset_units = 1.0f, rs.line_width = 1.0f;
+    rs.flags = abi::kPipeRsOffsetFill, rs.offset_factor = 1.0f, rs.offset_units = 1.0f, rs.line_width = 1.0f;
     rs.poly_front = rs.poly_back = abi::PipePolyMode::kFill;
     sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0, 0, 0, 1}, 1.0f);
     sc.vbuf(1, buf(col[0], 1), 4);
     sc.draw(PipePrim::kQuads, 16, 16);
-    rs.flags = abi::kPipeRsPointSprite, rs.poly_front = rs.poly_back = abi::PipePolyMode::kLine;
+    rs.flags = 0, rs.poly_front = rs.poly_back = abi::PipePolyMode::kLine;
     ds.depth_func = abi::PipeCompare::kLessEqual;
     sc.vbuf(1, buf(col[2], 1), 4);
     sc.draw(PipePrim::kQuads, 16, 16);
@@ -3024,6 +3065,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("mrt", case_mrt);
     run("misc", case_misc);
     run("points and lines", case_points_lines);
+    run("points on ties", case_point_grid);
     run("indices", case_indices);
     run("polygon", [] { case_polygon(PipeFmt::kZ24UnormS8Uint); });
     run("polygon Z16", [] { case_polygon(PipeFmt::kZ16Unorm); });

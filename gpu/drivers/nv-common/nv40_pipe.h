@@ -285,6 +285,7 @@ struct VpVariant {
     uint8_t keep = 0;
     uint32_t fixes = 0; // vp::kFix* per attribute
     bool no_psize = false; // NV3x: the point size writes stripped
+    uint8_t grid = 0;      // point_grid(): 1 the driver's size, 2 the program's
     uint32_t id = 0;
     vp::Program vp;
     bool ok = false;
@@ -427,6 +428,7 @@ struct DrawPlan {
     const ShaderObj* vs = nullptr;
     const vp::Program* vp = nullptr; // the vertex program variant, and its id
     uint32_t vp_id = 0;
+    uint8_t grid = 0; // points without sprite rules: VpVariant::grid
     uint32_t clip_planes = 0; // VP_CLIP_PLANES_ENABLE
     FpVariant* fv = nullptr;
     uint32_t prim = 0;
@@ -756,17 +758,96 @@ inline bool strip_psize(const S::Module& in, S::Module& out) {
     return !out.failed();
 }
 
+// Driver constants of point_grid(): vec4 0 {scale x, y, translate x, y} of the viewport, 1 {1 / scale x, y, the row sign,
+// the rounded fixed size}
+constexpr uint16_t kPointGridBuf = 0xfff0;
+inline float round_even(float v) {
+    const float f = __builtin_floorf(v), r = v - f;
+    return r > 0.5f || (r == 0.5f && __builtin_fmodf(f, 2.0f) != 0.0f) ? f + 1.0f : f;
+}
+inline float grid_size(float s) { return round_even(s < 1.0f ? 1.0f : s > kMaxPointSize ? kMaxPointSize : s); }
+// Points without sprite rules (GL 2.1 section 3.4.1), which the hardware draws as squares of any size around the exact
+// centre: the size rounded half to even within [1, max], the centre on GL's pixel grid in window coordinates (odd sizes
+// floor(u) + 1/2, even ones floor(u + 1/2); rows against GL's y by the sign) and back to clip space, before each return.
+// Outside the view volume in x or y the position stays for the clipper. grid 1: the program's size writes go to a temp
+inline bool point_grid(const S::Module& in, uint8_t grid, S::Module& out) {
+    out = S::Module{};
+    if (!out.copy_header(in)) return false;
+    uint32_t pos = ~0u, psz = ~0u;
+    for (uint32_t o = 0; o < in.outputs.size(); ++o) {
+        if (in.outputs[o].sem == S::Sem::kPosition) pos = o;
+        if (in.outputs[o].sem == S::Sem::kPointSize) psz = o;
+    }
+    if (pos == ~0u || (grid == 2 && psz == ~0u)) return false;
+    const uint32_t tp = out.temp(), ts = out.temp(), k = out.temp(), u = out.temp(), c = out.temp();
+    const uint32_t im = out.imm_f(0.5f, 1.0f, kMaxPointSize, 0.0f);
+    const S::Src g0 = S::csrc(kPointGridBuf, 0), g1 = S::csrc(kPointGridBuf, 1);
+    const S::Src half = S::msrc(im, S::swz_rep(0)), tz = S::swizzled(g0, S::swz(2, 3, 2, 3)), sign = S::swizzled(g1, S::swz_rep(2));
+    auto rx = [](uint32_t r, uint8_t cc) { return S::rsrc(r, S::swz_rep(cc)); };
+    auto e = [&](S::Op op, S::Dst d, S::Src a, S::Src b = {}, S::Src cc = {}) { out.emit(op, d, a, b, cc); };
+    auto snap = [&] {
+        S::Src size = S::swizzled(g1, S::swz_rep(3));
+        if (grid == 2) {
+            e(S::Op::kMax, S::rdst(ts, 1), rx(ts, 0), S::msrc(im, S::swz_rep(1)));
+            e(S::Op::kMin, S::rdst(ts, 1), rx(ts, 0), S::msrc(im, S::swz_rep(2)));
+            e(S::Op::kRound, S::rdst(ts, 1), rx(ts, 0));
+            e(S::Op::kMov, S::odst(psz, 1), rx(ts, 0));
+            size = rx(ts, 0);
+        }
+        e(S::Op::kMul, S::rdst(k, 1), size, half); // k.x 1/2 after the floor for odd sizes, k.y before it for even ones
+        e(S::Op::kFract, S::rdst(k, 1), rx(k, 0));
+        e(S::Op::kAdd, S::rdst(k, 2), half, S::neg(rx(k, 0)));
+        e(S::Op::kRcp, S::rdst(k, 4), rx(tp, 3));
+        e(S::Op::kAdd, S::rdst(c, 1), rx(tp, 3), S::neg(S::abs(rx(tp, 0))));
+        e(S::Op::kAdd, S::rdst(c, 2), rx(tp, 3), S::neg(S::abs(rx(tp, 1))));
+        e(S::Op::kMin, S::rdst(c, 1), rx(c, 0), rx(c, 1));
+        e(S::Op::kSge, S::rdst(c, 1), rx(c, 0), S::msrc(im, S::swz_rep(3)));
+        e(S::Op::kMul, S::rdst(u, 3), S::rsrc(tp), rx(k, 2)); // window = clip / w * scale + translate
+        e(S::Op::kMul, S::rdst(u, 3), S::rsrc(u), g0);
+        e(S::Op::kAdd, S::rdst(u, 3), S::rsrc(u), tz);
+        e(S::Op::kMul, S::rdst(u, 2), S::rsrc(u), sign);
+        e(S::Op::kAdd, S::rdst(u, 3), S::rsrc(u), rx(k, 1));
+        e(S::Op::kFloor, S::rdst(u, 3), S::rsrc(u));
+        e(S::Op::kAdd, S::rdst(u, 3), S::rsrc(u), rx(k, 0));
+        e(S::Op::kMul, S::rdst(u, 2), S::rsrc(u), sign);
+        e(S::Op::kAdd, S::rdst(u, 3), S::rsrc(u), S::neg(tz));
+        e(S::Op::kMul, S::rdst(u, 3), S::rsrc(u), g1);
+        e(S::Op::kMul, S::rdst(u, 3), S::rsrc(u), rx(tp, 3));
+        e(S::Op::kSel, S::odst(pos, 3), rx(c, 0), S::rsrc(u), S::rsrc(tp));
+        e(S::Op::kMov, S::odst(pos, 0xc), S::rsrc(tp));
+    };
+    e(S::Op::kMov, S::rdst(tp), S::msrc(im, S::swz_rep(3)));
+    e(S::Op::kMov, S::rdst(ts), S::msrc(im, S::swz_rep(1)));
+    auto moved = [&](S::File f, uint32_t idx) { return f == S::File::kOutput && (idx == pos || idx == psz); };
+    for (S::Inst i : in.code) {
+        if (i.op == S::Op::kRet) snap();
+        if (moved(i.dst.file, i.dst.index)) {
+            if (i.dst.rel != S::kNoRel) return false;
+            i.dst.file = S::File::kTemp, i.dst.index = i.dst.index == pos ? tp : ts;
+        }
+        for (S::Src& s : i.src)
+            if (moved(s.file, s.index)) {
+                if (s.rel != S::kNoRel) return false;
+                s.file = S::File::kTemp, s.index = s.index == pos ? tp : ts, s.buf = 0;
+            }
+        if (!out.code.push(i)) return false;
+    }
+    snap();
+    return !out.failed();
+}
+
 template <typename D> VpVariant* vp_variant(const D* d, ShaderObj* o, const S::Module& ir, uint8_t keep, uint32_t fixes, bool no_psize,
-                                            const char*& why) {
+                                            uint8_t grid, const char*& why) {
     for (size_t i = 0; i < o->vps.size(); ++i)
-        if (o->vps[i]->keep == keep && o->vps[i]->fixes == fixes && o->vps[i]->no_psize == no_psize)
+        if (o->vps[i]->keep == keep && o->vps[i]->fixes == fixes && o->vps[i]->no_psize == no_psize && o->vps[i]->grid == grid)
             return o->vps[i]->ok ? o->vps[i] : (why = o->vps[i]->why, nullptr);
     if (o->vps.size() >= 255) return refuse(why, "draw: vertex program variants"), nullptr;
     VpVariant* v = usr::make<VpVariant>();
     if (!v) return refuse(why, "draw: out of memory"), nullptr;
-    v->keep = keep, v->fixes = fixes, v->no_psize = no_psize, v->id = static_cast<uint32_t>(o->vps.size() + 1) << 24 | o->id;
-    S::Module* sm = no_psize ? usr::make<S::Module>() : nullptr;
-    if (no_psize && (!sm || !strip_psize(ir, *sm))) v->why = "vertex program without point size";
+    v->keep = keep, v->fixes = fixes, v->no_psize = no_psize, v->grid = grid, v->id = static_cast<uint32_t>(o->vps.size() + 1) << 24 | o->id;
+    S::Module* sm = no_psize || grid ? usr::make<S::Module>() : nullptr;
+    if (grid && (!sm || !point_grid(ir, grid, *sm))) v->why = "vertex program of points on the pixel grid";
+    else if (!grid && no_psize && (!sm || !strip_psize(ir, *sm))) v->why = "vertex program without point size";
     else v->ok = vp::compile(sm ? *sm : ir, curie(d) ? vp::kNv40 : vp::kNv30, v->vp, &v->why, keep, fixes);
     usr::destroy(sm);
     if (!v->ok && !v->why) v->why = "vertex program";
@@ -926,8 +1007,14 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     uint8_t keep = vs->vp.clip_keep;
     // NV3x: POINT_SIZE unless the program's size is asked for, its writes stripped then (strip_psize)
     const bool no_psize = !c40 && vs->vp.writes_psize && !(rs.flags & abi::kPipeRsProgPointSize);
-    if ((cm & ~keep) || fixes || no_psize) {
-        const VpVariant* v = vp_variant(d, obj(st.vs), *st.vs_ir, cm & ~keep ? cm : keep, fixes, no_psize, why);
+    // points without sprite rules on GL's grid (point_grid); the vertices of polygon mode POINT stay sprites (facing and
+    // offset come from the unsnapped triangle), multisampled ones would be round (GL 2.1 3.3.3)
+    if (dr.prim == abi::PipePrim::kPoints && !(rs.flags & (abi::kPipeRsPointSprite | abi::kPipeRsPointSmooth))) {
+        if (ns > 1 && (rs.flags & abi::kPipeRsMultisample)) return refuse(why, "draw: multisampled points without sprite rules");
+        p.grid = vs->vp.writes_psize && (rs.flags & abi::kPipeRsProgPointSize) ? 2 : 1;
+    }
+    if ((cm & ~keep) || fixes || no_psize || p.grid) {
+        const VpVariant* v = vp_variant(d, obj(st.vs), *st.vs_ir, cm & ~keep ? cm : keep, fixes, no_psize, p.grid, why);
         if (!v) return false;
         p.vp = &v->vp, p.vp_id = v->id, keep = v->keep;
     }
@@ -1205,6 +1292,14 @@ template <typename D> uint32_t cbuf_word(D* d, const P::CBuf& cb, uint32_t word)
     return trait_gpu_big_endian(d) ? abi::be32_to_cpu(*p) : abi::le32_to_cpu(*p);
 }
 
+// Word w of the kPointGridBuf constants: the viewport transform as sent (send_draw), the row sign, the fixed size
+inline float point_grid_const(const P::State& st, uint32_t w) {
+    const P::Viewport& vp = st.vp;
+    const float sx = vp.w * 0.5f, sy = vp.h * 0.5f;
+    const float v[8] = {sx, sy, vp.x + sx, vp.y + sy, 1.0f / sx, 1.0f / sy,
+                        st.rs.flags & abi::kPipeRsWindowLowerLeft ? -1.0f : 1.0f, grid_size(st.rs.point_size)};
+    return w < 8 ? v[w] : 0.0f;
+}
 template <typename D> bool send_vp(D* d, const P::State& st, const vp::Program& v, uint32_t id, uint32_t fp_texcoords) {
     PipeCtx& c = d->p3d;
     if (c.vp_id != id) {
@@ -1217,7 +1312,9 @@ template <typename D> bool send_vp(D* d, const P::State& st, const vp::Program& 
         const vp::Const& k = v.consts[i];
         for (uint32_t cc = 0; cc < 4; ++cc) {
             uint32_t bits = k.value[cc];
-            if (k.kind == vp::ConstKind::kUniform) {
+            if (k.kind == vp::ConstKind::kUniform && k.buf == kPointGridBuf) {
+                bits = fbits(point_grid_const(st, k.index * 4 + cc));
+            } else if (k.kind == vp::ConstKind::kUniform) {
                 bits = k.buf < P::kMaxCbufs ? cbuf_word(d, st.cb[0][k.buf], k.index * 4 + cc) : 0u;
                 if (k.to_float >> cc & 1) {
                     const float f = static_cast<float>(static_cast<int32_t>(bits));
@@ -1369,7 +1466,8 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
     // near/far clipping, or the depth clamped to the range without it (nv30_state.c:191, rpcs3 rsx_decode.h:634)
     add(d, kDepthControl, rs.flags & abi::kPipeRsDepthClamp ? 0x10u : 1u);
     // aliased points and lines: sizes in the hardware's limits (nv30_screen.c), the width in 1/8 pixel (nv30_state.c)
-    const float ps = rs.point_size < 1.0f ? 1.0f : rs.point_size > kMaxPointSize ? kMaxPointSize : rs.point_size;
+    // points on GL's grid: the size rounded (point_grid)
+    const float ps = p.grid ? grid_size(rs.point_size) : rs.point_size < 1.0f ? 1.0f : rs.point_size > kMaxPointSize ? kMaxPointSize : rs.point_size;
     const float lw = rs.line_width < 1.0f ? 1.0f : rs.line_width > kMaxLineWidth ? kMaxLineWidth : rs.line_width;
     add(d, kPointSize, fbits(ps));
     // the RSX takes the program's point size only with POINT_PARAMETERS_ENABLE (mesa 545f6881ea8, ps3 rsx tree)
