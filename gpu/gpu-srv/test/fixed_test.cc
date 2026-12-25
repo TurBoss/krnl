@@ -1125,6 +1125,45 @@ static void hold_poll() {
     mock::g_kernel.hold_poll = true;
 }
 
+// Points without sprite rules on GL's pixel grid (GL 2.1 3.4.1) at its ties: odd widths centre at floor(x) + 1/2, even
+// ones at floor(x + 1/2), in GL's y, which runs against the rows with kPipeRsWindowLowerLeft. The centre in rows is that
+// of the same point as a sprite
+static void test_point_grid(const Objects& o) {
+    g_raster = false, g_record = true;
+    auto quad = [&](const Scene& s, float& x0, float& y0) {
+        g_verts.clear(), emit_scene(g_fix, o, s, true, nullptr);
+        if (!check(!g_fix.submit() && g_stride && g_verts.size() == 6u * g_stride, "point grid: %zu floats", g_verts.size())) return false;
+        x0 = y0 = 1e30f;
+        for (size_t i = 0; i < g_verts.size(); i += g_stride) x0 = std::min(x0, g_verts[i]), y0 = std::min(y0, g_verts[i + 1]);
+        return true;
+    };
+    uint32_t n = 0;
+    for (const bool lower : {false, true})
+        for (uint32_t size = 1; size <= 4; ++size)
+            for (const float fx : {0.0f, 0.25f, 0.5f, 0.75f})
+                for (const float fy : {0.0f, 0.5f, 0.375f}) {
+                    Scene s;
+                    plain_env(s.ff);
+                    s.prim = PipePrim::kPoints, s.rs.point_size = static_cast<float>(size);
+                    Vtx v{};
+                    v.pos[0] = (40.0f + fx) / (kW * 0.5f) - 1.0f, v.pos[1] = (30.0f + fy) / (kH * 0.5f) - 1.0f, v.pos[3] = 1, v.col[3] = 1;
+                    s.v.push_back(v);
+                    float sx, sy, x, y;
+                    s.rs.flags = abi::kPipeRsPointSprite | (lower ? abi::kPipeRsWindowLowerLeft : 0u);
+                    if (!quad(s, sx, sy)) continue;
+                    s.rs.flags &= ~abi::kPipeRsPointSprite;
+                    if (!quad(s, x, y)) continue;
+                    const float h = static_cast<float>(size) * 0.5f, cx = sx + h, cy = sy + h;
+                    const bool odd = size & 1;
+                    const float wx = (odd ? std::floor(cx) + 0.5f : std::floor(cx + 0.5f)) - h;
+                    const float wy = (lower ? (odd ? std::ceil(cy) - 0.5f : std::ceil(cy - 0.5f)) : (odd ? std::floor(cy) + 0.5f : std::floor(cy + 0.5f))) - h;
+                    n += check(x == wx && y == wy, "point grid: width %u at %g, %g (rows %s): corner %g, %g, not %g, %g", size, cx, cy,
+                               lower ? "against GL's y" : "along GL's y", x, y, wx, wy);
+                }
+    g_raster = true, g_record = false;
+    check(n == 96, "point grid: %u of 96 points", n);
+}
+
 static void test_slices(const Objects& o, uint32_t rounds) {
     uint64_t parts = 0;
     for (uint32_t r = 0; r < rounds; ++r) {
@@ -1800,7 +1839,7 @@ int main(int argc, char** argv) {
         test_vertices(fo, rounds * 2);
         test_images(fo, ro, rounds, out);
         test_stipple(fo, rounds), test_offset(fo, rounds), test_range(fo, std::max(rounds * 20, 4000u));
-        test_slices(fo, rounds), test_restart();
+        test_slices(fo, rounds), test_restart(), test_point_grid(fo);
         test_copies(fo), test_kept(fo);
         const uint64_t seed = g_seed; // the same scenes with views within a tile; the tests after keep their own
         test_tiles(fo, std::max(rounds / 10, 3u));

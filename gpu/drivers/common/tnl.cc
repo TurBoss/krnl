@@ -1253,7 +1253,8 @@ void Engine::point_prim(uint32_t a) {
 void Engine::point(TV* v, uint32_t face, float offset, TV* flat) {
     const float size = sprites ? v->psize : fm::max(fm::round_even(v->psize), 1.0f);
     float x = v->win[0] - size * 0.5f, y = v->win[1] - size * 0.5f;
-    if (!sprites) x = fm::floor(x + 0.5f), y = fm::floor(y + 0.5f);
+    // GL 2.1 3.4.1 centres on GL's pixel grid, whose y may run against the rows: ties go to the other row then
+    if (!sprites) x = fm::floor(x + 0.5f), y = flags & abi::kPipeRsWindowLowerLeft ? fm::ceil(y - 0.5f) : fm::floor(y + 0.5f);
     float corner[4][kMaxOut];
     for (uint32_t k = 0; k < 4; ++k) {
         float* o = corner[k];
