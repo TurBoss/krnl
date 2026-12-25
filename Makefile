@@ -910,6 +910,17 @@ HAL_OBJS += $(BUILD_DIR)/hal/board.o
 $(BUILD_DIR)/hal/board.o: $(BOARD_DIR)/board.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h) $(I2C_PLATFORM_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(I2C_PLATFORM_FLAGS) -c $< -o $@
+ifeq ($(PLATFORM),visionfive2)
+HAL_OBJS += $(BUILD_DIR)/hal/boot_logo.o
+
+$(BUILD_DIR)/hal/boot_logo.o: assets/jauria_logo_splash.png scripts/mk_boot_logo.py
+	@mkdir -p $(dir $@)
+	python3 scripts/mk_boot_logo.py $< $(BUILD_DIR)/hal/boot_logo.bin
+	llvm-objcopy -I binary -O elf64-littleriscv -B riscv64 \
+		--redefine-sym _binary_build_riscv64_visionfive2_hal_boot_logo_bin_start=g_boot_logo_start \
+		--redefine-sym _binary_build_riscv64_visionfive2_hal_boot_logo_bin_end=g_boot_logo_end \
+		$(BUILD_DIR)/hal/boot_logo.bin $@
+endif
 endif
 
 ifeq ($(ARCH):$(PLATFORM),ppc:mac99)

@@ -37,7 +37,7 @@ struct RasterPending {
 };
 RasterPending g_pending{};
 
-bool flush_pending(fb::FbDev* self) {
+Result flush_pending(fb::FbDev* self) {
     if (!g_pending.active) return Result::kSubmitted;
     const uint32_t count = g_pending.count;
     const bool ok = count == 0u ||
@@ -697,9 +697,11 @@ bool build_clear_program(uint8_t color_mask, pvr::rogue::usc::FragProgram& out) 
            out.input_count == 1u;
 }
 
-Result hook_present(fb::FbDev* self, uintptr_t start, uint32_t pitch, const P::Rect& r) {
+Result hook_present(fb::FbDev* self, uintptr_t start, uint32_t pitch, const P::Rect& r,
+                    uint32_t src_width, uint32_t src_height) {
     if (!g_screen.ready || !self || !pvr::rogue::raster::ready()) return Result::kDeclined;
     if (r.x != 0u || r.y != 0u || r.w != g_screen.width || r.h != g_screen.height ||
+        src_width != g_screen.width || src_height != g_screen.height ||
         pitch != g_screen.pitch) return Result::kDeclined;
     const uint64_t bytes = uint64_t{pitch} * g_screen.height;
     uint64_t src_gva = 0;

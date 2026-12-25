@@ -51,7 +51,7 @@ int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const Surfa
     if (src.raster_present &&
         x == sx && y == sy && w && h && x < src.width && w <= src.width - x && y < src.height && h <= src.height - y &&
         x < dev->width && w <= dev->width - x && y < dev->height && h <= dev->height - y) {
-        const auto r = dev->pipe_raster_present(dev, reinterpret_cast<uintptr_t>(src.pixels), src.stride * 4u, {x, y, w, h});
+        const auto r = dev->pipe_raster_present(dev, reinterpret_cast<uintptr_t>(src.pixels), src.stride * 4u, {x, y, w, h}, w, h);
         if (r == fb::FbDev::RasterResult::kSubmitted) return ++g_raster_copies, 0;
         if (r == fb::FbDev::RasterResult::kFailed) return abi::kErrInval;
     }
