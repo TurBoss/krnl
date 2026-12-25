@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 import std;
+import std.errno;
 import std.fs;
 
 fn isize main(isize argc, **u8 argv) {
@@ -23,9 +24,9 @@ fn isize main(isize argc, **u8 argv) {
     }
     i64 rc = write(fd, &request[0], n as i64);
     close(fd);
-    if (rc == KRNL_ERR_PERM)
+    if (rc == -EPERM)
         fprintf(stderr, "kexec: needs kCapSuper (run from the shell: echo kexec %s > /proc/svc)\n", argv[1]);
     else
-        fprintf(stderr, "kexec failed (%d)\n", rc);
+        fprintf(stderr, "kexec: %s\n", strerror(rc));
     1
 }

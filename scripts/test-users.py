@@ -265,6 +265,9 @@ def test_files(g):
     svc = lambda: re.search(r"tmpfs-srv:#(\d+)", g.run("cat /proc/svc")[0])
     before = svc()
     g.check("echo kill tmpfs-srv | cat > /proc/svc", False)
+    # The echo builtin of a subshell (no kCapSuper) reports the refusal: status 1 and EPERM, not EINTR of the raw code
+    g.check("(echo kill tmpfs-srv > /proc/svc)", False, "sh: echo: write error: Operation not permitted")
+    g.check("echo kill tmpfs-srv | cat > /proc/svc", False, "Operation not permitted")
     time.sleep(1)
     after = svc()
     good = bool(before and after and before.group(1) == after.group(1))
