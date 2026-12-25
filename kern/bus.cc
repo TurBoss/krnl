@@ -776,6 +776,9 @@ void enumerate_device_tree() {
                            : p.kind == abi::kPlatformJh7110I2c ? "jh7110-i2c"
                            : p.kind == abi::kPlatformIngenicMmc ? "ingenic-mmc"
                            : p.kind == abi::kPlatformDavicomDm9000 ? "davicom-dm9000"
+                           : p.kind == abi::kPlatformIngenicLcdc ? "ingenic-lcdc"
+                           : p.kind == abi::kPlatformPvrSgx ? "pvr-sgx"
+                           : p.kind == abi::kPlatformIngenicNand ? "ingenic-nand"
                                                                  : "platform";
         const char* bname = compat;
         for (const char* q = compat; *q; ++q) {
@@ -1067,7 +1070,8 @@ uint32_t platform_cap(uint32_t kind) {
         return kCapNet;
     if (kind == abi::kPlatformSunxiMmc || kind == abi::kPlatformSdhci || kind == abi::kPlatformDwMmc ||
         kind == abi::kPlatformEspScsi || kind == abi::kPlatformMagicst2Scsi || kind == abi::kPlatformMagicst2Dma ||
-        kind == abi::kPlatformMagicst2Fdc || kind == abi::kPlatformIngenicMmc)
+        kind == abi::kPlatformMagicst2Fdc || kind == abi::kPlatformIngenicMmc ||
+        kind == abi::kPlatformIngenicNand)
         return kCapBlk;
     if (kind == abi::kPlatformBcmI2c || kind == abi::kPlatformSunxiTwi ||
         kind == abi::kPlatformJh7110I2c)
