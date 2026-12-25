@@ -8,7 +8,7 @@
 
 namespace ci20 {
 
-constexpr uint32_t kGpuBase = 0x13040000u, kGpuSize = 0x4000u, kGpuIrq = 63u; // jz4780.dtsi has no node; vendor DDK sgx_jz4780
+constexpr uint32_t kGpuBase = 0x13040000u, kGpuSize = 0x4000u, kGpuIrq = 63u; // vendor DDK sgx_jz4780; upstream jz4780.dtsi has no node
 
 // Divider and gate: drivers/clk/ingenic/jz4780-cgu.c:45,512-519
 constexpr uint32_t kGpuCdr = 0x88u, kGpuCdrCe = 1u << 29, kGpuCdrBusy = 1u << 28, kGpuCdrStop = 1u << 27, kGpuCdrDivMask = 0xFu;

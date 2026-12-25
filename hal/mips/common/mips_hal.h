@@ -292,20 +292,26 @@ inline void icache_sync_cpu() {
     icache_invalidate_all();
     asm volatile("sync" ::: "memory");
 }
+inline void l2_flush_all() {
+    MIPS_CACHE_RANGE(0x03, g_state.cache.sline, kKseg0Base, kKseg0Base + g_state.cache.ssize); // Index_Writeback_Inv_SD
+}
 inline void cache_wb_cpu() {
     dcache_flush_all();
     asm volatile("sync" ::: "memory");
-    MIPS_CACHE_RANGE(0x03, g_state.cache.sline, kKseg0Base, kKseg0Base + g_state.cache.ssize); // Index_Writeback_Inv_SD
+    l2_flush_all();
     asm volatile("sync" ::: "memory");
 }
 
 // For devices that do not see the caches: the lines go to memory and are dropped.
+// From the size of a cache on all of it goes, in fewer steps.
 inline void cache_clean(hal::PhysAddr pa, size_t len) {
     const uintptr_t start = direct_ptr(pa), end = start + len;
     if (!start || !len) return;
-    MIPS_CACHE_RANGE(0x15, g_state.cache.dline, start, end); // Hit_Writeback_Inv_D
+    if (len >= g_state.cache.dsize) dcache_flush_all();
+    else MIPS_CACHE_RANGE(0x15, g_state.cache.dline, start, end); // Hit_Writeback_Inv_D
     asm volatile("sync" ::: "memory");
-    MIPS_CACHE_RANGE(0x17, g_state.cache.sline, start, end); // Hit_Writeback_Inv_SD
+    if (len >= g_state.cache.ssize) l2_flush_all();
+    else MIPS_CACHE_RANGE(0x17, g_state.cache.sline, start, end); // Hit_Writeback_Inv_SD
     asm volatile("sync" ::: "memory");
 }
 
