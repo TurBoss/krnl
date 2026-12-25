@@ -392,6 +392,9 @@ bool irq_enable(hal::IrqId irq) {
 #endif
     if (irq >= g_gic.lines()) return false;
     g_gic.enable(irq, g_cpu[0].gic);
+#ifdef KRNL_RASPI
+    g_raspi.unmask(irq);
+#endif
     return true;
 }
 
@@ -1934,6 +1937,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
 #endif
 #ifdef KRNL_RASPI
     if (have_dtb && raspi::in_tree(fdt, "brcm,bcm2711-pcie")) (void)g_raspi_pcie.init(kDirectBase, g_raspi_mbox, timer_now, timer_freq());
+    if (have_dtb && raspi::is(raspi::Soc::kBcm2712) && raspi::in_tree(fdt, "brcm,bcm2712-pcie") && !g_raspi.start_rp1(kDirectBase)) {
+        constexpr char kMsg[] = "raspi5: no answer from the RP1, so no USB and Ethernet\n";
+        console_write(kMsg, sizeof(kMsg) - 1);
+    }
     g_raspi.console = g_uart_base - kDirectBase;
     g_raspi.discover(have_dtb && raspi::in_tree(fdt, "simple-bus") ? &fdt : nullptr, kDirectBase, g_raspi_mbox, g_mem, g_ram_end);
 #endif
@@ -1998,6 +2005,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
 #endif
     (void)init_cpu_irqs(g_cpu[0]);
     if (gic) g_gic.init_distributor(g_cpu[0].gic);
+#ifdef KRNL_RASPI
+    for (uint32_t irq = 0; g_raspi.rp1.base && irq < g_gic.lines(); ++irq)
+        if (g_raspi.of_rp1(irq)) g_gic.set_edge(irq);
+#endif
 
     asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
 

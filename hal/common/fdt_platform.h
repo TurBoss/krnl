@@ -313,6 +313,7 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"allwinner,sun5i-a13-mmc",       abi::kPlatformSunxiMmc},
     {"brcm,bcm2711-emmc2",            abi::kPlatformSdhci},
     {"brcm,bcm2835-sdhci",            abi::kPlatformSdhci},
+    {"brcm,bcm2712-sdhci",            abi::kPlatformSdhci},
     {"brcm,bcm2835-sdhost",           abi::kPlatformBcmSdhost},
     {"arasan,sdhci-8.9a",             abi::kPlatformSdhci},
     {"fsl,esdhc",                     abi::kPlatformSdhci},
@@ -325,6 +326,8 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"allwinner,sun20i-d1-emac",      abi::kPlatformSun8iEmac},
     {"allwinner,sun8i-h3-emac",       abi::kPlatformSun8iEmac},
     {"brcm,bcm2711-genet-v5",         abi::kPlatformBcmGenet},
+    {"raspberrypi,rp1-gem",           abi::kPlatformCadenceGem},
+    {"cdns,macb",                     abi::kPlatformCadenceGem},
 
     // Display & 3D GPU
     {"brcm,bcm2835-mbox",             abi::kPlatformBcmVc4Disp},

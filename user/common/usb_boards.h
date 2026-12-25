@@ -14,7 +14,7 @@ inline constexpr const char* kBoardUsbHosts[] = {
     "allwinner,sun20i-d1-ehci", "allwinner,sun20i-d1-ohci", "allwinner,sun50i-a64-ehci", "allwinner,sun50i-a64-ohci",
     "brcm,bcm2708-usb", "brcm,bcm2835-usb", "generic-ehci", "generic-ohci",
     "ingenic,jz4780-ehci", "ingenic,jz4780-ohci", "ingenic,jz4780-otg", "rockchip,rk3066-usb", "rockchip,rk3326-usb",
-    "snps,dwc2", "usb-dwc2", "usb-ehci", "usb-ohci",
+    "snps,dwc2", "snps,dwc3", "usb-dwc2", "usb-ehci", "usb-ohci",
 };
 
 inline bool board_has_usb(abi::IoRing& ring) {

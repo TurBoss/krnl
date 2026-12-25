@@ -758,6 +758,7 @@ void enumerate_device_tree() {
                            : p.kind == abi::kPlatformEhci        ? "usb-ehci"
                            : p.kind == abi::kPlatformOhci        ? "usb-ohci"
                            : p.kind == abi::kPlatformBcmGenet    ? "bcm-genet"
+                           : p.kind == abi::kPlatformCadenceGem  ? "cadence-gem"
                            : p.kind == abi::kPlatformBcmPwmAudio ? "bcm-pwm-audio"
                            : p.kind == abi::kPlatformBcmAudioDma ? "bcm-audio-dma"
                            : p.kind == abi::kPlatformBcmHdmiAudio ? "bcm-hdmi-audio"
@@ -1071,7 +1072,7 @@ int32_t set_pci_routes(const abi::Sqe& sqe) {
 uint32_t platform_cap(uint32_t kind) {
     if (kind == abi::kPlatformSun8iEmac || kind == abi::kPlatformBcmGenet || kind == abi::kPlatformBcmSdioWifi ||
         kind == abi::kPlatformStarFiveGmac || kind == abi::kPlatformMagicst2Lan ||
-        kind == abi::kPlatformDavicomDm9000)
+        kind == abi::kPlatformDavicomDm9000 || kind == abi::kPlatformCadenceGem)
         return kCapNet;
     if (kind == abi::kPlatformSunxiMmc || kind == abi::kPlatformSdhci || kind == abi::kPlatformDwMmc ||
         kind == abi::kPlatformEspScsi || kind == abi::kPlatformMagicst2Scsi || kind == abi::kPlatformMagicst2Dma ||

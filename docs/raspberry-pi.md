@@ -32,11 +32,12 @@ mapping ends where the memory of the VideoCore starts.
 
 QEMU: `make ARCH=arm PLATFORM=raspi0|raspi1|raspi2 run`. QEMU passes no device tree unless told to with `-dtb`.
 
-## 64 bit: Raspberry Pi 3 and 4 (and Pi 2 revision 1.2, Zero 2 W, 3A+, 3B+)
+## 64 bit: Raspberry Pi 3, 4 and 5 (and Pi 2 revision 1.2, Zero 2 W, 3A+, 3B+)
 
 `make ARCH=aarch64 PLATFORM=raspi3b INTERACTIVE=1` builds one kernel for all of them. It tells the chips apart by the CPU:
-Cortex-A53 is a BCM2837, Cortex-A72 a BCM2711. `PLATFORM=raspi4b` builds the same kernel, only `make run` starts another QEMU
-machine. A single image is possible as everything else comes from the device tree, and a card then works in each board.
+Cortex-A53 is a BCM2837, Cortex-A72 a BCM2711, Cortex-A76 a BCM2712. `PLATFORM=raspi4b` and `raspi5` build the same kernel,
+only `make run` starts another QEMU machine; QEMU has none for the Pi 5. A single image is possible as everything else comes
+from the device tree, and a card then works in each board.
 
 Boot partition (FAT), next to `bootcode.bin`, `start*.elf`, `fixup*.dat`, the device trees and `overlays/` of the firmware:
 
@@ -82,6 +83,35 @@ only in a device tree, so `make run` passes the minimal `qemu.dtb`; `RASPI_DTB=`
 console is the second serial port of QEMU, and the card of a Raspberry Pi 3 moves from the SDHCI to the SDHOST, because the
 kernel then applies the pin functions of the tree.
 
+### Raspberry Pi 5
+
+Nothing of this has run on a board yet: QEMU has no BCM2712 and no RP1. `tests/host/rp1-test` and `tests/host/gem-test` have
+models of their registers.
+
+The firmware takes `kernel_2712.img` if there is one, else `kernel8.img`: both can be the file from `build/aarch64-raspi5/`.
+It wants a device tree for the board on the partition, `bcm2712-rpi-5-b.dtb`, or `os_check=0` in `config.txt`. The console is
+the UART of the 3-pin connector between the HDMI ports, 115200 baud, unless the device tree names another one.
+
+| | |
+|---|---|
+| Registers of the BCM2712 | 0x1000000000, 2 GiB, uncached |
+| Debug UART (PL011, 9.216 MHz) | 0x107D001000, shared interrupt 121 |
+| GIC-400 | 0x107FFF9000 and 0x107FFFA000 |
+| SD card, wireless chip (SDHCI, 200 MHz) | 0x1000FFF000, 0x1001100000 |
+| PCI Express to the RP1 | 0x1000120000 |
+| Peripherals of the RP1 | 0x1F00000000, 4 MiB, on its own bus at 0x40000000 |
+
+- `hal/aarch64/raspi/bcm2712.h` resets the PCI Express root port, trains the link, gives the RP1 its addresses and starts its
+  clocks for Ethernet. Without an answer the kernel prints `raspi5: no answer from the RP1` and goes on without USB and
+  Ethernet.
+- Bus masters in the RP1 find the RAM 0x1000000000 higher than the CPU. Drivers add `dma_offset` of the platform device.
+- Interrupt n of the RP1 is a message that the BCM2712 turns into an edge of shared interrupt 128 + n. The RP1 sends one per
+  change, so the kernel makes it send a level that is still active again each time it unmasks the interrupt.
+- The slot of the SD card has a switched supply. The kernel turns it off and on again, as the boot loader may have changed the
+  card to 1.8 V, and runs it at 3.3 V and up to 50 MHz.
+- USB: two DWC3 with xHCI in the RP1, polled. Ethernet: Cadence GEM with a BCM54213PE (`net/drivers/cadence-gem`), which
+  computes checksums for TCP and UDP in both directions.
+
 ## Sound, sensors, random numbers and USB Ethernet
 
 **Headphone jack** (`snd/drivers/bcm-pwm`, Pi 1 to 4): two channels of a PWM block, fed by a DMA channel from a ring of
@@ -110,7 +140,7 @@ runs the driver against models of the blocks. QEMU has no PWM block: `snd-srv` f
 Both drivers share the ring and the DMA channel (`snd/drivers/bcm-common/ring_player.h`): the DMA plays the ring without end
 and the driver writes silence behind it. `tests/host/bcm-hdmi` has a model of the transmitter.
 
-**Temperature and CPU clock** (`hwmon/drivers/bcm-temp`, all but the Pi 5): asks the firmware through the mailbox. `sensors`
+**Temperature and CPU clock** (`hwmon/drivers/bcm-temp`): asks the firmware through the mailbox. `sensors`
 shows the temperature and the limit where the firmware slows the cores down. `/dev/cpufreq` has the clock of the cores and
 its range; writing one, such as `600M`, asks the firmware for it.
 

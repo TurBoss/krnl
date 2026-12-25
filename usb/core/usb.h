@@ -327,7 +327,7 @@ UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 UsbHcd* probe_ehci_mmio(abi::IoRing& ring, uintptr_t mmio, uint64_t size, const abi::PciDevInfo* pci = nullptr);
 UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 UsbHcd* probe_xhci_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint64_t mmio_phys, uint32_t irq,
-                        const char* name = "xhci-usb", uint64_t mmio_size = 0x10000u);
+                        const char* name = "xhci-usb", uint64_t mmio_size = 0x10000u, uint64_t dma_offset = 0);
 UsbHcd* probe_dwc3_mmio(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 
 } // namespace usb

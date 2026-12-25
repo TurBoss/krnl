@@ -162,6 +162,9 @@ built brcm_sdio tests/host/brcm-sdio-test/build.sh && check brcm_sdio objs/host/
 built sdhci tests/host/sdhci-test/build.sh && check sdhci objs/host/sdhci-test/sdhci_test
 # Bluetooth of the Raspberry Pi against models of the UARTs and the chip
 built bt_uart tests/host/bt-uart-test/build.sh && check bt_uart objs/host/bt-uart-test/bt_uart_test
+# Raspberry Pi 5: the RP1 behind PCI Express and its Ethernet against register models
+built rp1 tests/host/rp1-test/build.sh && check rp1 objs/host/rp1-test/rp1_test
+built cadence_gem tests/host/gem-test/build.sh && check cadence_gem objs/host/gem-test/gem_test
 # USB Ethernet of the LAN95xx and LAN78xx against models of the chips
 built usb_lan tests/host/usb-lan/build.sh && check usb_lan objs/host/usb-lan/usb_lan_test
 # Headphone jack and random numbers of the Raspberry Pi against register models

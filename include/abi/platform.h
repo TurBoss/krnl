@@ -123,6 +123,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformBcmSdhost = 102,   // Broadcom BCM2835 to BCM2837 SDHOST SD card controller; clock_hz: the fastest its core clock gets
     kPlatformBcmAudioDma = 105, // DMA channel of the BCM2835 to BCM2711 for the headphone jack
     kPlatformBcmHdmiAudio = 106, // Sound of the HDMI transmitter of the BCM2835 to BCM2711; clock_hz: of its FIFO, region 1: the FIFO, region 2: DMA channel
+    kPlatformCadenceGem = 107,  // Cadence GEM Gigabit Ethernet, as in the RP1 of the Raspberry Pi 5; clock_hz: of its registers
 };
 
 // Compat of kPlatformBcmPwmAudio: left side on its first channel, or the right one
