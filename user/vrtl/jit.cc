@@ -103,6 +103,7 @@ void Jit::register_dispatch(const Region& r, uint32_t cs_limit) {
 
 void Jit::clear() {
     ++_code_gen;
+    memset(_va_bloom, 0, sizeof(_va_bloom));
     for (CacheEntry& e : _cache) e = CacheEntry{};
     clear_dispatch();
     for (Interpreter::Cached& c : _i._insns) c.region = nullptr;
@@ -119,6 +120,7 @@ void Jit::clear() {
 }
 
 Region* Jit::find(uint32_t va) {
+    if (!maybe_has_va(va)) return nullptr;
     const Key k = key(va);
     const uint32_t cr3 = active_cr3();
     CacheEntry& e = _cache[cache_index(k)];
@@ -171,6 +173,7 @@ Region* Jit::translate(uint32_t va) {
     ++_translate_gen;
     Region* const ptr = r.get();
     _regions.emplace(k, std::move(r));
+    mark_va(va);
     _cache[cache_index(k)] = {k, cr3, ptr, _code_gen};
     return ptr;
 }
@@ -178,22 +181,31 @@ Region* Jit::translate(uint32_t va) {
 // Follows hot traces first (fallthrough, jumps, backward loop edges), then forward branches.
 bool Jit::explore(Region& r, uint32_t max_insns) {
     constexpr uint32_t kInlineMax = 24;
+    const bool fast_sys = !(r.shape.direct & 3u) && r.shape.mode == 4 && _i._machine.vm().software() && !_i._machine.firmware();
     r.insns.clear();
     std::unordered_map<uint32_t, uint32_t> at{}, inlined_calls{}, inlined_rets{};
     std::vector<uint32_t> hot{r.rip}, cold{}, all_leads{r.rip};
     auto add_hot = [&](uint32_t target) { hot.push_back(target), all_leads.push_back(target); };
     auto add_cold = [&](uint32_t target) { cold.push_back(target), all_leads.push_back(target); };
+    auto insn_flow = [&](const Insn& in) {
+        if (fast_sys) {
+            if ((in.op == 0xCD && (in.imm & 0xFF) == 0x80) || in.op == 0xCF) return Flow::kLeave;
+            if (in.op == 0xFA || in.op == 0xFB || in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9)) return Flow::kPlain;
+            if (in.op == 0x8E && (in.reg & 7u) < 6 && (in.reg & 7u) != 1 && (in.reg & 7u) != 2) return Flow::kPlain;
+        }
+        return flow(in);
+    };
     auto decode_at = [&](uint32_t rip, JitInsn& n) -> bool {
         n = {rip, _patched.count(r.base + rip) != 0};
         uint8_t joined[kMaxInsn];
         const uint8_t* code = nullptr;
         const size_t bytes = _i.code(r.base + rip, code, joined);
         if (!bytes || !decode(code, bytes, r.shape.mode, n.in) || uint64_t{rip} + n.in.len - 1u > _i._g.cs.limit) return false;
-        const Flow f = flow(n.in);
+        const Flow f = insn_flow(n.in);
         const bool direct = f == Flow::kBranch || f == Flow::kJump || n.in.op == 0xE8;
         const uint32_t end = r.base + rip + n.in.len; // a patched field is read at once
         if (n.patched && (end - n.in.imm_bytes - n.in.disp_bytes) / kPage != (end - 1u) / kPage) return false;
-        if (f == Flow::kStop || (direct && (n.patched || branch_target(n.in, rip) > _i._g.cs.limit)) || (n.patched && n.in.op == 0xC2)) return false;
+        if (f == Flow::kStop || (direct && (n.patched || branch_target(n.in, rip) > _i._g.cs.limit)) || (n.patched && (n.in.op == 0xC2 || n.in.op == 0xCD))) return false;
         return true;
     };
     auto try_inline = [&](uint32_t call_rip, uint32_t callee, uint32_t ret_rip) {
@@ -208,7 +220,7 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
                 if (at.count(crip) || crip == ret_rip || cinsns.size() >= cap) return;
                 JitInsn cn{};
                 if (!decode_at(crip, cn)) return;
-                const Flow cf = flow(cn.in);
+                const Flow cf = insn_flow(cn.in);
                 if (cf == Flow::kLeave) {
                     if (cn.in.op != 0xC3 && cn.in.op != 0xC2) return;
                     has_ret = true;
@@ -237,7 +249,7 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
         for (uint32_t rip = start; r.insns.size() < max_insns && !at.count(rip);) {
             JitInsn n{};
             if (!decode_at(rip, n)) break;
-            const Flow f = flow(n.in);
+            const Flow f = insn_flow(n.in);
             at[rip] = static_cast<uint32_t>(r.insns.size());
             r.insns.push_back(n);
             const uint32_t next = rip + n.in.len;
@@ -262,7 +274,7 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
     r.blocks.clear();
     for (uint32_t i = 0; i < r.insns.size(); ++i) {
         const JitInsn* const before = i ? &r.insns[i - 1u] : nullptr;
-        if (leads[i] || flow(before->in) != Flow::kPlain || before->rip + before->in.len != r.insns[i].rip) r.blocks.push_back({.first = i});
+        if (leads[i] || insn_flow(before->in) != Flow::kPlain || before->rip + before->in.len != r.insns[i].rip) r.blocks.push_back({.first = i});
         ++r.blocks.back().count;
     }
     connect(r, at, inlined_calls, inlined_rets);

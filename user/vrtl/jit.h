@@ -187,10 +187,21 @@ private:
     void rebuild_page_bits(uint32_t pg);
     void changed(Region& r);
 
+    static uint32_t bloom_bit(uint32_t va) { return (va ^ (va >> 12)) & 4095u; }
+    bool maybe_has_va(uint32_t va) const {
+        const uint32_t b = bloom_bit(va);
+        return (_va_bloom[b >> 6] >> (b & 63u)) & 1u;
+    }
+    void mark_va(uint32_t va) {
+        const uint32_t b = bloom_bit(va);
+        _va_bloom[b >> 6] |= uint64_t{1} << (b & 63u);
+    }
+
     Interpreter& _i;
     Counts _counts{};
     uint64_t _code_gen = 1;
     uint32_t _translate_gen = 1;
+    uint64_t _va_bloom[64]{};
     CacheEntry _cache[kCacheSize]{};
     struct DispatchCtx {
         uint32_t base, limit, id;

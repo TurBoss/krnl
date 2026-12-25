@@ -173,24 +173,30 @@ void Lowering::leave(Value rip, uint32_t chain_cost) {
         return;
     }
     sync_state();
-    Block *const check = _b.block(), *const hit = _b.block(), *const miss = _b.block();
+    Block *const check = _b.block(), *const miss = _b.block();
     _b.br(is(::Op::LtS, _b.c(0), rem), check, miss, RirBuilder::kLikely);
     _b.bb = check;
-    const Value disp = kept(sizeof(uintptr_t), offsetof(JitState, dispatch));
-    Value entry = nullptr;
-    if (rip->op == ::Op::Const) {
-        const uint32_t idx = Jit::dispatch_index(static_cast<uint32_t>(rip->imm));
-        entry = _b.at(disp, idx * static_cast<uint32_t>(sizeof(JitState::Dispatch)));
+    if (rip->op == ::Op::Const && static_cast<uint32_t>(rip->imm) == _region.rip) {
+        _b.call(_b.f->index, {_state}, false);
+        _b.ret();
     } else {
-        const Value idx = _b.op(::Op::And, _b.op(::Op::Xor, rip, _b.op(::Op::ShrL, rip, _b.c(13))), _b.c(JitState::kDispatchSize - 1u));
-        entry = _b.op(::Op::Add, disp, _b.op(::Op::Shl, idx, _b.c(_b.wide ? 4u : 3u)));
+        Block* const hit = _b.block();
+        const Value disp = kept(sizeof(uintptr_t), offsetof(JitState, dispatch));
+        Value entry = nullptr;
+        if (rip->op == ::Op::Const) {
+            const uint32_t idx = Jit::dispatch_index(static_cast<uint32_t>(rip->imm));
+            entry = _b.at(disp, idx * static_cast<uint32_t>(sizeof(JitState::Dispatch)));
+        } else {
+            const Value idx = _b.op(::Op::And, _b.op(::Op::Xor, rip, _b.op(::Op::ShrL, rip, _b.c(13))), _b.c(JitState::kDispatchSize - 1u));
+            entry = _b.op(::Op::Add, disp, _b.op(::Op::Shl, idx, _b.c(_b.wide ? 4u : 3u)));
+        }
+        const Value tag = _b.load(sizeof(uintptr_t), entry);
+        const Value want = _b.wide ? _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag))) : rip;
+        _b.br(is(::Op::Eq, tag, want), hit, miss, RirBuilder::kLikely);
+        _b.bb = hit;
+        const Value fn = _b.load(sizeof(uintptr_t), _b.at(entry, static_cast<uint32_t>(offsetof(JitState::Dispatch, code))));
+        _b.tail_call_ind(_calls.chain_sig, fn, _state);
     }
-    const Value tag = _b.load(sizeof(uintptr_t), entry);
-    const Value want = _b.wide ? _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag))) : rip;
-    _b.br(is(::Op::Eq, tag, want), hit, miss, RirBuilder::kLikely);
-    _b.bb = hit;
-    const Value fn = _b.load(sizeof(uintptr_t), _b.at(entry, static_cast<uint32_t>(offsetof(JitState::Dispatch, code))));
-    _b.tail_call_ind(_calls.chain_sig, fn, _state);
     _b.bb = miss;
     keep(4, kRegs + offsetof(abi::x86::VmRegs, rip), rip);
     _b.ret();
@@ -259,6 +265,12 @@ Value Lowering::checked(Value rip, uint32_t bytes) {
     return rip;
 }
 
+static Flow region_flow(const Insn& in) {
+    if (in.op == 0xCD || in.op == 0xCF) return Flow::kLeave;
+    if (in.op == 0xFA || in.op == 0xFB || in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9) || in.op == 0x8E) return Flow::kPlain;
+    return flow(in);
+}
+
 // The last instruction of a block
 void Lowering::end(const JitBlock& b, const JitInsn& n) {
     constexpr uint8_t kCx = 1, kSp = 4;
@@ -267,7 +279,7 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
     Value k = nullptr;
     bool flip = false;
     const uint32_t cost = b.count ? b.count : 1u;
-    switch (flow(in)) {
+    switch (region_flow(in)) {
     case Flow::kJump:
     case Flow::kPlain: {
         const bool jump = flow(in) == Flow::kJump;
@@ -290,6 +302,34 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
             const Value to = checked(get(place(in), in.size), in.size);
             if (which == 2) push(in.size, _b.c(b.next_rip));
             return leave(to, cost);
+        }
+        if (in.op == 0xCD || in.op == 0xCF) {
+            const Value rem = _b.op(::Op::Sub, _b.sext(_b.load(4, _budget_slot), 4), _b.c(cost));
+            _b.store(4, _budget_slot, rem);
+            sync_state();
+            keep(4, kRegs + offsetof(abi::x86::VmRegs, rip), _b.c(n.rip));
+            const Value ok = _b.call(_calls.sys_flow, {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
+            Block *const cont = _b.block(), *const done = _b.block();
+            _b.br(ok, cont, done, RirBuilder::kLikely);
+            _b.bb = done;
+            _b.ret();
+            _b.bb = cont;
+            const Value to = kept(4, kRegs + offsetof(abi::x86::VmRegs, rip));
+            Block *const check = _b.block(), *const hit = _b.block(), *const miss = _b.block();
+            _b.br(is(::Op::LtS, _b.c(0), rem), check, miss, RirBuilder::kLikely);
+            _b.bb = check;
+            const Value disp = kept(sizeof(uintptr_t), offsetof(JitState, dispatch));
+            const Value idx = _b.op(::Op::And, _b.op(::Op::Xor, to, _b.op(::Op::ShrL, to, _b.c(13))), _b.c(JitState::kDispatchSize - 1u));
+            const Value entry = _b.op(::Op::Add, disp, _b.op(::Op::Shl, idx, _b.c(_b.wide ? 4u : 3u)));
+            const Value tag = _b.load(sizeof(uintptr_t), entry);
+            const Value want = _b.wide ? _b.op(::Op::Or, to, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag))) : to;
+            _b.br(is(::Op::Eq, tag, want), hit, miss, RirBuilder::kLikely);
+            _b.bb = hit;
+            const Value fn = _b.load(sizeof(uintptr_t), _b.at(entry, static_cast<uint32_t>(offsetof(JitState::Dispatch, code))));
+            _b.tail_call_ind(_calls.chain_sig, fn, _state);
+            _b.bb = miss;
+            _b.ret();
+            return;
         }
         const Value sp = stack(0), to = checked(load(kSs, sp, in.size), in.size);
         const uint32_t freed = in.size + (static_cast<uint32_t>(in.imm) & 0xFFFFu);
@@ -349,7 +389,7 @@ void Lowering::analyze() {
         const JitInsn& jn = _region.insns[k];
         const Insn& in = jn.in;
         const uint32_t op = in.op, bytes = in.size, which = in.reg & 7u;
-        const Flow fl = flow(in);
+        const Flow fl = region_flow(in);
         Info& inf = info[k];
 
         if (in.base != kNoReg) used |= static_cast<uint8_t>(1u << in.base);
@@ -378,6 +418,8 @@ void Lowering::analyze() {
         if (fl == Flow::kLeave) {
             if (op == 0xE8 || op == 0xC2 || op == 0xC3) {
                 used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
+            } else if (op == 0xCD || op == 0xCF) {
+                uses_mem = true, uses_flags = true, inf.reads = kAllFlags, inf.retry = true;
             } else if (op == 0xFF) {
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes);
                 if (which == 2) used |= 1u << 4, written |= 1u << 4;
@@ -415,6 +457,8 @@ void Lowering::analyze() {
                     fallback();
                 }
             } else if (op2 == 0xA0 || op2 == 0xA8) { // PUSH FS / GS
+                used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
+            } else if (op2 == 0xA1 || op2 == 0xA9) { // POP FS / GS (same-selector fast path)
                 used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
             } else if (op2 == 0xAF) { // IMUL
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes);
@@ -454,6 +498,16 @@ void Lowering::analyze() {
         switch (op) {
         case 0x06: case 0x0E: case 0x16: case 0x1E:
             used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
+            break;
+        case 0x07: case 0x1F:
+            used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
+            break;
+        case 0x8E:
+            if (in.mod == 3) used |= gpr_bit(in.rm, 2);
+            inf.retry = true;
+            break;
+        case 0xFA: case 0xFB:
+            inf.retry = true;
             break;
         case 0xFC: case 0xFD:
             break;
@@ -611,7 +665,7 @@ void Lowering::analyze() {
         changed = false;
         for (size_t bi = nblocks; bi-- > 0;) {
             const JitBlock& b = _region.blocks[bi];
-            const Flow fl = flow(_region.insns[b.first + b.count - 1u].in);
+            const Flow fl = region_flow(_region.insns[b.first + b.count - 1u].in);
             uint8_t live = 0;
             if (fl == Flow::kLeave) {
                 live = b.taken >= 0 ? in_live[static_cast<size_t>(b.taken)] : kAllFlags;
@@ -664,7 +718,7 @@ void Lowering::block(uint32_t i) {
         _insn = &n;
         const bool last = k + 1u == b.first + b.count;
         const uint8_t live = _live_flags[k];
-        if (flow(n.in) == Flow::kPlain && !(n.in.op & kOp0F ? plain_0f(n, live) : plain(n, live))) step(n);
+        if (region_flow(n.in) == Flow::kPlain && !(n.in.op & kOp0F ? plain_0f(n, live) : plain(n, live))) step(n);
         if (last) end(b, n);
     }
 }
@@ -872,7 +926,8 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena) {
     m.sigs.push(std::move(csig));
     const Lowering::Calls calls{call("vrtl_load", IT_W, 4, reinterpret_cast<void*>(&JitCalls::load)), call("vrtl_store", IT_VOID, 5, reinterpret_cast<void*>(&JitCalls::store)),
                                 call("vrtl_condition", IT_W, 2, reinterpret_cast<void*>(&JitCalls::condition)), call("vrtl_step", IT_W, 2, reinterpret_cast<void*>(&JitCalls::step)),
-                                call("vrtl_rep_string", IT_W, 2, reinterpret_cast<void*>(&JitCalls::rep_string)), chain_sig};
+                                call("vrtl_rep_string", IT_W, 2, reinterpret_cast<void*>(&JitCalls::rep_string)),
+                                call("vrtl_sys_flow", IT_W, 2, reinterpret_cast<void*>(&JitCalls::sys_flow)), chain_sig};
     constexpr const char* kEntry = "vrtl_region";
     IRFunc* const f = function(m, kEntry, IT_VOID, 1);
     f->exported = true;

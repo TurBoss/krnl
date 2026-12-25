@@ -56,8 +56,20 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
     const uint64_t exact_va = va;
     va &= ~(kPageBytes - 1u);
     const uint32_t ring = _supervisor ? 0u : _cpl;
-    Page& p = _pages[ring][JitState::line_index(static_cast<uint32_t>(va))];
-    if (p.gen == _tlb_gen && p.va == va && (p.write || !write)) return &p;
+    const uint32_t idx = JitState::line_index(static_cast<uint32_t>(va));
+    Page& p = _pages[ring][idx];
+    if (p.gen == _tlb_gen && p.va == va && (p.write || !write)) {
+        if (p.host && _mode != 8) {
+            const uint32_t tag = static_cast<uint32_t>(va);
+            JitState::Line& l = _state.tlb[ring][idx];
+            if (write ? l.store != tag : l.load != tag) {
+                l.load = tag;
+                l.store = p.write && !_jit.code_page(p.gpa) ? tag : JitState::kNoPage;
+                l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
+            }
+        }
+        return &p;
+    }
     uint64_t gpa = 0;
     if (!translate(exact_va, write, gpa)) {
         _ok = false;
@@ -65,6 +77,13 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
     }
     gpa &= ~(kPageBytes - 1u);
     p = Page{va, gpa, _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes), _tlb_gen, write, _machine.planes(gpa)};
+    if (p.host && _mode != 8) {
+        const uint32_t tag = static_cast<uint32_t>(va);
+        JitState::Line& l = _state.tlb[ring][idx];
+        l.load = tag;
+        l.store = write && !_jit.code_page(gpa) ? tag : JitState::kNoPage;
+        l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
+    }
     return &p;
 }
 

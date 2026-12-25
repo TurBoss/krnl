@@ -74,6 +74,7 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
 }
 
 Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
+    if (!(_shape.direct & 3u)) return _b.load(bytes, access(seg, offset, bytes, false, retry()));
     Block *const slow = _b.block(), *const join = _b.block();
     const Value fast = _b.load(bytes, access(seg, offset, bytes, false, slow));
     _b.br(join);
@@ -87,6 +88,7 @@ Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
 }
 
 void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
+    if (!(_shape.direct & 3u)) return _b.store(bytes, access(seg, offset, bytes, true, retry()), v);
     Block *const slow = _b.block(), *const join = _b.block();
     _b.store(bytes, access(seg, offset, bytes, true, slow), v);
     _b.br(join);
@@ -112,6 +114,7 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
 }
 
 Value Lowering::load_f64(Seg seg, Value offset) {
+    if (!(_shape.direct & 3u)) return _b.fload(8, access(seg, offset, 8, false, retry()));
     Block *const slow = _b.block(), *const join = _b.block();
     const Value fast = _b.fload(8, access(seg, offset, 8, false, slow));
     _b.br(join);
@@ -135,6 +138,7 @@ Value Lowering::load_f64(Seg seg, Value offset) {
 }
 
 void Lowering::store_f64(Seg seg, Value offset, Value v) {
+    if (!(_shape.direct & 3u)) return _b.fstore(8, access(seg, offset, 8, true, retry()), v);
     Block *const slow = _b.block(), *const join = _b.block();
     _b.fstore(8, access(seg, offset, 8, true, slow), v);
     _b.br(join);
@@ -168,9 +172,23 @@ Value Lowering::offset(const Insn& in) {
     return _b.zext(a, in.address);
 }
 
-Lowering::Place Lowering::place(const Insn& in) {
-    if (in.mod == 3) return {false, in.rm, kDs, nullptr};
-    return {true, 0, in.seg, offset(in)};
+Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
+    if ((_shape.direct & 3u) || in.mod == 3 || (_insn && _insn->patched && in.disp_bytes)) return nullptr;
+    const Value bv = in.base != kNoReg ? gpr(in.base) : nullptr;
+    const Value iv = in.index != kNoReg ? gpr(in.index) : nullptr;
+    const int32_t disp = static_cast<int32_t>(in.disp);
+    for (const AddrCache& c : _env.addrs) {
+        if (c.addr && c.seg == in.seg && c.base == bv && c.index == iv && c.scale == in.scale && c.disp == disp && bytes <= c.bytes && (!write || c.write)) return c.addr;
+    }
+    const Value addr = access(in.seg, offset(in), bytes, write, retry());
+    _env.addrs[_env.addr_next++ & (kAddrCache - 1u)] = {bv, iv, addr, disp, static_cast<uint8_t>(in.seg), in.scale, static_cast<uint8_t>(bytes), static_cast<uint8_t>(write)};
+    return addr;
+}
+
+Lowering::Place Lowering::place(const Insn& in, uint32_t rmw_bytes) {
+    if (in.mod == 3) return {false, in.rm, kDs, nullptr, nullptr};
+    if (rmw_bytes && !(_shape.direct & 3u)) return {true, 0, in.seg, nullptr, cached_addr(in, rmw_bytes, true)};
+    return {true, 0, in.seg, offset(in), nullptr};
 }
 
 Value Lowering::stack(int32_t offset) {

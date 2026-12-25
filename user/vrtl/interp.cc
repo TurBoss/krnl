@@ -1010,7 +1010,8 @@ bool Interpreter::step(const Insn& in) {
         const uint64_t mask = Alu::kAll | kEflagsTf | kEflagsDf | kEflagsNt | 0x240000u | (old_cpl == 0 ? (kEflagsIf | kEflagsIopl) : 0u);
         _g.rflags = ((_g.rflags & ~mask) | (f & mask) | kEflagsFixed) & ~kEflagsVm;
         _g.rip = to_ip & low(n);
-        if (!(_g.cr0 & kCr0Pe) || _machine.firmware() || (!(old_flags & kEflagsIf) && (_g.rflags & kEflagsIf))) _last = true;
+        if (!(_g.cr0 & kCr0Pe) || _machine.firmware()) _last = true;
+        else if (!(old_flags & kEflagsIf) && (_g.rflags & kEflagsIf) && (_machine.irq_pending() || _cpu.lapic().pending() >= 0)) _last = true;
         return true;
     }
     case 0xD4: {
@@ -1058,7 +1059,7 @@ bool Interpreter::step(const Insn& in) {
     case 0xFA: case 0xFB:
         if (!ports_allowed()) return false; // needs the same rights
         _g.rflags = op == 0xFA ? _g.rflags & ~kEflagsIf : _g.rflags | kEflagsIf;
-        _last = op == 0xFB; // an interrupt may wait
+        if (op == 0xFB && (_machine.firmware() || !(_g.cr0 & kCr0Pe) || _machine.irq_pending() || _cpu.lapic().pending() >= 0)) _last = true;
         break;
     case 0xFC: _g.rflags &= ~kEflagsDf; break;
     case 0xFD: _g.rflags |= kEflagsDf; break;
@@ -1102,7 +1103,24 @@ bool Interpreter::step(const Insn& in) {
     return _ok;
 }
 
+static bool pure_reg_insn(const Insn& in) {
+    const uint32_t op = in.op;
+    if (op & kOp0F) {
+        const uint32_t o2 = op & 0xFFu;
+        return in.mod == 3 && ((o2 & 0xF0u) == 0x40 || (o2 & 0xF0u) == 0x90 || o2 == 0xB6 || o2 == 0xB7 || o2 == 0xBE || o2 == 0xBF);
+    }
+    if (op < 0x40 && (op & 7u) < 6) return (op & 4u) || in.mod == 3;
+    if ((op >= 0x40 && op <= 0x4F) || (op >= 0x90 && op <= 0x99) || (op >= 0xA8 && op <= 0xBF)) return true;
+    if (op == 0x8D) return in.mod != 3;
+    if (op == 0xF5 || op == 0xF8 || op == 0xF9 || op == 0xFC || op == 0xFD) return true;
+    if (in.mod != 3) return false;
+    return op == 0x80 || op == 0x81 || op == 0x83 || op == 0x84 || op == 0x85 || (op >= 0x86 && op <= 0x8B) ||
+           ((op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1 || op == 0xD2 || op == 0xD3) && (in.reg & 7u) != 6) ||
+           ((op == 0xC6 || op == 0xC7) && (in.reg & 7u) == 0);
+}
+
 bool Interpreter::attempt(const Insn& in) {
+    if (pure_reg_insn(in)) return step(in) && _ok;
     struct Saved {
         uint64_t gprs[16], rip, rflags;
     } saved;

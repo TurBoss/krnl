@@ -109,7 +109,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             const Value r = arithmetic(kind, reg(kAx, bytes), immediate(n, bytes), bytes, flags);
             if (!keeps) set_reg(kAx, bytes, r);
         } else {
-            const Place p = place(in);
+            const Place p = place(in, (!keeps && !to_reg) ? bytes : 0u);
             const Value m = get(p, bytes), v = reg(in.reg, bytes), r = to_reg ? arithmetic(kind, v, m, bytes, flags) : arithmetic(kind, m, v, bytes, flags);
             if (!keeps) to_reg ? set_reg(in.reg, bytes, r) : put(p, bytes, r);
         }
@@ -120,6 +120,35 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     case 0x06: case 0x0E: case 0x16: case 0x1E: {
         constexpr size_t kSegOff[] = {offsetof(abi::x86::VmRegs, es), offsetof(abi::x86::VmRegs, cs), offsetof(abi::x86::VmRegs, ss), offsetof(abi::x86::VmRegs, ds)};
         push(bytes, kept(2, offsetof(JitState, g) + kSegOff[op >> 3 & 3u]));
+        return true;
+    }
+    case 0x07: case 0x1F: {
+        const size_t seg_off = op == 0x07 ? offsetof(abi::x86::VmRegs, es) : offsetof(abi::x86::VmRegs, ds);
+        const Value sp = stack(0), sel = _b.zext(load(kSs, sp, bytes), 2);
+        Block* const same = _b.block();
+        _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + seg_off)), same, retry(), RirBuilder::kLikely);
+        _b.bb = same;
+        set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)));
+        return true;
+    }
+    case 0x8E: {
+        constexpr size_t kSegOff[] = {offsetof(abi::x86::VmRegs, es), offsetof(abi::x86::VmRegs, cs), offsetof(abi::x86::VmRegs, ss),
+                                      offsetof(abi::x86::VmRegs, ds), offsetof(abi::x86::VmRegs, fs), offsetof(abi::x86::VmRegs, gs)};
+        if (which >= 6 || which == 1 || which == 2) return false;
+        const Value sel = get(place(in), 2);
+        Block* const same = _b.block();
+        _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + kSegOff[which])), same, retry(), RirBuilder::kLikely);
+        _b.bb = same;
+        return true;
+    }
+    case 0xFA: case 0xFB: {
+        const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
+        Block* const ring0 = _b.block();
+        _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kLikely);
+        _b.bb = ring0;
+        const size_t rf = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+        const Value f = kept(4, rf);
+        keep(4, rf, op == 0xFA ? _b.op(::Op::And, f, _b.c(~static_cast<uint32_t>(hw::kEflagsIf))) : _b.op(::Op::Or, f, _b.c(static_cast<uint32_t>(hw::kEflagsIf))));
         return true;
     }
     case 0xFC: case 0xFD: {
@@ -156,7 +185,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     case 0x68: case 0x6A: push(bytes, immediate(n, bytes)); return true;
     case 0x69: case 0x6B: multiply_low(in, get(place(in), bytes), immediate(n, bytes), live_flags); return true;
     case 0x80: case 0x81: case 0x83: {
-        const Place p = place(in);
+        const Place p = place(in, which != 7 ? bytes : 0u);
         const Value r = arithmetic(which, get(p, bytes), immediate(n, bytes), bytes, flags);
         if (which != 7) put(p, bytes, r);
         if (live_flags) set_flags(flags);
@@ -167,14 +196,22 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         if (live_flags) set_flags(flags);
         return true;
     case 0x86: case 0x87: {
-        const Place p = place(in);
+        const Place p = place(in, bytes);
         const Value v = get(p, bytes);
         put(p, bytes, reg(in.reg, bytes));
         set_reg(in.reg, bytes, v);
         return true;
     }
-    case 0x88: case 0x89: put(place(in), bytes, reg(in.reg, bytes)); return true;
-    case 0x8A: case 0x8B: set_reg(in.reg, bytes, get(place(in), bytes)); return true;
+    case 0x88: case 0x89: {
+        if (const Value a = cached_addr(in, bytes, true)) _b.store(bytes, a, reg(in.reg, bytes));
+        else put(place(in), bytes, reg(in.reg, bytes));
+        return true;
+    }
+    case 0x8A: case 0x8B: {
+        if (const Value a = cached_addr(in, bytes, false)) set_reg(in.reg, bytes, _b.load(bytes, a));
+        else set_reg(in.reg, bytes, get(place(in), bytes));
+        return true;
+    }
     case 0x8D:
         if (in.mod == 3) return false;
         set_reg(in.reg, bytes, _b.zext(offset(in), bytes));
@@ -209,6 +246,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         _b.bb = fail;
         _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(_b.c(n.rip + in.len), false), RirBuilder::kLikely);
         _b.bb = next;
+        for (AddrCache& c : _env.addrs) c = AddrCache{};
         return true;
     }
     case 0xA8: case 0xA9:
@@ -247,7 +285,8 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     }
     case 0xC6: case 0xC7:
         if (which) return false;
-        put(place(in), bytes, immediate(n, bytes));
+        if (const Value a = cached_addr(in, bytes, true)) _b.store(bytes, a, immediate(n, bytes));
+        else put(place(in), bytes, immediate(n, bytes));
         return true;
     case 0xC9: {
         const Value sp = _b.zext(gpr(kBp), _shape.stack), v = load(kSs, sp, bytes);
@@ -262,7 +301,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             return true;
         }
         if (which < 4) {
-            const Place p = place(in);
+            const Place p = place(in, bytes);
             const Value v = get(p, bytes);
             if (which == 2) {
                 put(p, bytes, _b.zext(_b.op(::Op::Not, v), bytes));
@@ -312,7 +351,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
         return (_shape.direct & 8u) && plain_x87(n);
     case 0xFE: case 0xFF: {
-        const Place p = place(in);
+        const Place p = place(in, which < 2 ? bytes : 0u);
         if (which < 2) {
             put(p, bytes, count(get(p, bytes), bytes, which == 1, flags, (live_flags & kCf) != 0));
             if (live_flags) set_flags(flags);
@@ -347,6 +386,15 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
     case 0xA0: case 0xA8: {
         const size_t off = op == 0xA0 ? offsetof(abi::x86::VmRegs, fs) : offsetof(abi::x86::VmRegs, gs);
         push(bytes, kept(2, offsetof(JitState, g) + off));
+        return true;
+    }
+    case 0xA1: case 0xA9: {
+        const size_t off = op == 0xA1 ? offsetof(abi::x86::VmRegs, fs) : offsetof(abi::x86::VmRegs, gs);
+        const Value sp = stack(0), sel = _b.zext(load(kSs, sp, bytes), 2);
+        Block* const same = _b.block();
+        _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + off)), same, retry(), RirBuilder::kLikely);
+        _b.bb = same;
+        set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)));
         return true;
     }
     case 0xA4: case 0xAC:

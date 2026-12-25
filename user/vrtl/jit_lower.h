@@ -14,7 +14,7 @@ namespace vrtl {
 class Lowering {
 public:
     struct Calls { // functions of the module
-        uint32_t load, store, condition, step, rep_string, chain_sig;
+        uint32_t load, store, condition, step, rep_string, sys_flow, chain_sig;
     };
     Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false)
         : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _calls(calls), _fast_tier(fast_tier) {}
@@ -30,6 +30,12 @@ private:
         Value a = nullptr, b = nullptr, c = nullptr; // as in JitState
         Value r = nullptr;                           // the result
     };
+    struct AddrCache {
+        Value base = nullptr, index = nullptr, addr = nullptr;
+        int32_t disp = 0;
+        uint8_t seg = 0, scale = 0, bytes = 0, write = 0;
+    };
+    static constexpr uint32_t kAddrCache = 4;
     // Values of the registers that differ from the state or that code has read
     struct Env {
         Value gpr[kGprs]{};
@@ -39,12 +45,15 @@ private:
         Value x87[8]{};
         uint8_t x87_dirty = 0;
         uint8_t x87_delta = 0;
+        AddrCache addrs[kAddrCache]{};
+        uint8_t addr_next = 0;
     };
     struct Place { // of an operand
         bool memory;
         uint8_t reg;
         Seg seg;
         Value offset;
+        Value addr = nullptr;
     };
     struct Todo {
         uint32_t block;
@@ -75,9 +84,10 @@ private:
     Value load_f64(Seg seg, Value offset);
     void store_f64(Seg seg, Value offset, Value v);
     Value offset(const Insn& in);
-    Place place(const Insn& in);
-    Value get(const Place& p, uint32_t bytes) { return p.memory ? load(p.seg, p.offset, bytes) : reg(p.reg, bytes); }
-    void put(const Place& p, uint32_t bytes, Value v) { p.memory ? store(p.seg, p.offset, bytes, v) : set_reg(p.reg, bytes, v); }
+    Place place(const Insn& in, uint32_t rmw_bytes = 0);
+    Value cached_addr(const Insn& in, uint32_t bytes, bool write);
+    Value get(const Place& p, uint32_t bytes) { return p.memory ? (p.addr ? _b.load(bytes, p.addr) : load(p.seg, p.offset, bytes)) : reg(p.reg, bytes); }
+    void put(const Place& p, uint32_t bytes, Value v) { p.memory ? (p.addr ? _b.store(bytes, p.addr, v) : store(p.seg, p.offset, bytes, v)) : set_reg(p.reg, bytes, v); }
     Value stack(int32_t offset);
     void push(uint32_t bytes, Value v);
 
