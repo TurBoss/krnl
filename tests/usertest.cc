@@ -108,6 +108,36 @@ extern "C" int main(int argc, char** argv) {
         const char* caps = n > 0 ? (text[n] = '\0', strstr(text, " caps=")) : nullptr;
         return caps ? printf("%.*s\n", static_cast<int>(strcspn(caps + 1, " ")), caps + 1), 0 : 1;
     }
+    if (argc >= 3 && !strcmp(argv[1], "noswap")) { // <program> <arguments>...: that program, its pages never swapped out
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        struct stat st{};
+        const int efd = open(argv[2], O_RDONLY);
+        if (efd < 0 || fstat(efd, &st) != 0) return 1;
+        char* elf = static_cast<char*>(malloc(static_cast<size_t>(st.st_size)));
+        for (off_t at = 0; elf && at < st.st_size;) {
+            const ssize_t got = read(efd, elf + at, static_cast<size_t>(st.st_size - at));
+            if (got <= 0) return 1;
+            at += got;
+        }
+        close(efd);
+        size_t len = 0;
+        for (int i = 2; i < argc; ++i) len += strlen(argv[i]) + 1;
+        char* args = static_cast<char*>(malloc(len));
+        if (!elf || !args) return 1;
+        for (int i = 2, at = 0; i < argc; ++i) {
+            const size_t n = strlen(argv[i]) + 1;
+            memcpy(args + at, argv[i], n);
+            at += static_cast<int>(n);
+        }
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, ~0u, reinterpret_cast<uintptr_t>(elf), static_cast<uint32_t>(st.st_size),
+                                    abi::kSpawnElfBuf | abi::kSpawnArgv | abi::kSpawnNoSwap, 2);
+        sp.aux[0] = reinterpret_cast<uintptr_t>(args), sp.aux[1] = len;
+        sp.aux[2] = abi::spawn_stdio(0, 1, 2);
+        const int32_t pid = usr::ring_call(ring, sp);
+        int status = 0;
+        return pid < 0 ? (printf("spawn: %d\n", pid), 1) : waitpid(pid, &status, 0) == pid ? WEXITSTATUS(status) : 1;
+    }
     if (argc >= 4 && !strcmp(argv[1], "mask")) { // <caps> <command of usertest>...: that in a child with at most these caps
         static abi::IoRing ring;
         usr::ring_init(ring);
