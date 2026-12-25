@@ -294,6 +294,7 @@ struct Hw {
     uint32_t alphatest = 0, blendconst = 0, blendfunc = 0, fogcolor = 0;
     uint64_t scissor = 0;
     bool sum = false; // the secondary colour added to the vertex colours
+    bool sum_pass = false; // the secondary colour drawn first, each triangle added to it with blend ONE/ONE
     bool stipple = false; // polygon stipple spans of flat triangles
     bool stencil_stipple = false; // polygon stipple as the stencil test against the pattern (IRIX GLCRMSTIPPLEOPT)
     bool lower = false;   // stipple rows counted from the bottom row `rows` - 1
@@ -369,6 +370,9 @@ bool texture(const CrimeDev* d, const pipe::State& st, Tex& t) {
 
 // False: nothing to draw, with `failed` nothing the RE can draw
 bool stencil_free(const pipe::State& st, const Hw& h) { return h.has_zs && !st.ds.stencil; }
+// The secondary colour pass adds what passes the same depth and stencil tests: without blending, logic op and alpha test;
+// without fog, which GL applies to the sum after its clamp
+bool sum_pass_free(const Hw& h) { return !(h.drawmode & (kDmBlend | kDmLogicOp | kDmAlphaTest | kDmFog)); }
 
 bool prepare(const CrimeDev* d, const pipe::State& st, Hw& h, bool& failed) {
     const FbDev* dev = &d->base;
@@ -395,8 +399,7 @@ bool prepare(const CrimeDev* d, const pipe::State& st, Hw& h, bool& failed) {
     h.colormask = (cm & 1 ? 0xff000000u : 0u) | (cm & 2 ? 0xff0000u : 0u) | (cm & 4 ? 0xff00u : 0u) | (cm & 8 ? 0xffu : 0u);
     if (texture(d, st, h.tex)) h.drawmode |= kDmTexture;
     h.drawmode |= kDmShade;
-    h.sum = pipe::color_sum(f);
-    if (h.sum && (h.drawmode & kDmTexture)) note(dev, "secondary colour with a texture"), h.sum = false;
+    h.sum = pipe::color_sum(f) && h.has_color;
     // IRIX draws flat stippled polygons as spans; shaded ones are checked per batch. Others test the pattern written to
     // the stencil bytes, which a draw without stencil test leaves free
     if (st.rs.flags & abi::kPipeRsPolyStipple) {
@@ -446,6 +449,11 @@ bool prepare(const CrimeDev* d, const pipe::State& st, Hw& h, bool& failed) {
     if (f.fog != abi::PipeFog::kOff) {
         h.drawmode |= kDmFog;
         h.fogcolor = fixed::unorm8(f.fog_color[0]) << 24 | fixed::unorm8(f.fog_color[1]) << 16 | fixed::unorm8(f.fog_color[2]) << 8;
+    }
+    // the RE adds the secondary colour before the texture environment, GL after it
+    if (h.sum && (h.drawmode & kDmTexture)) {
+        if (sum_pass_free(h)) h.sum = false, h.sum_pass = true;
+        else note(dev, "secondary colour with a texture"), h.sum = false;
     }
     return true;
 }
@@ -733,9 +741,19 @@ bool emit_state(CrimeDev* d, const Hw& h) {
     return true;
 }
 
-Vtx vertex(const Hw& h, const tnl::Batch& b, uint32_t i) {
+// The registers that differ between the secondary colour pass and the primary one
+bool sum_pass_state(CrimeDev* d, const Hw& h) {
+    if (!re_fifo(d, 3)) return false;
+    put32(d, kPpDrawMode, h.drawmode), d->drawmode = h.drawmode;
+    put32(d, kPpStencilMode, h.stencilmode);
+    put32(d, kPpBlendFunc, h.blendfunc);
+    return true;
+}
+
+// spec: the secondary colour with alpha 0, for the pass before the primary one
+Vtx vertex(const Hw& h, const tnl::Batch& b, uint32_t i, bool spec = false) {
     const tnl::Vertex& v = b.vertex(i);
-    const uint32_t c = h.sum ? tnl::color_with_spec(v) : v.argb;
+    const uint32_t c = spec ? v.spec & 0xffffffu : h.sum ? tnl::color_with_spec(v) : v.argb;
     Vtx o;
     // GL samples pixel centres, the RE integer points
     o.fx = fix6(static_cast<double>(v.x) - 0.5), o.fy = fix6(static_cast<double>(v.y) - 0.5);
@@ -812,7 +830,10 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     if (!d->re_ok || self->hw_lost) return pipe_decline(*self, "draw: rendering engine down");
     if (!prepare(d, st, h, failed)) return !failed;
     if (b.verts < 3) return true;
-    if (h.sum && sum_saturates(b)) note(self, kSumNote);
+    if (h.sum && sum_saturates(b)) {
+        if (sum_pass_free(h)) h.sum = false, h.sum_pass = true;
+        else note(self, kSumNote);
+    }
     if (h.stipple && shaded(h, b)) {
         if (stencil_free(st, h)) h.stipple = false, h.stencil_stipple = true;
         else note(self, kShadedStippleNote);
@@ -825,10 +846,23 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
         h.stencilmode = 0xffu << 24 | 0xffu << 16 | static_cast<uint32_t>(PipeCompare::kEqual) << 12;
         h.stencilmask = 0;
     }
+    // the secondary colour pass: untextured, no depth or stencil writes; then the primary one added
+    Hw hs = h;
+    if (h.sum_pass) {
+        hs.drawmode &= ~(kDmTexture | kDmDepthMask), hs.stencilmode &= ~0xfffu;
+        h.drawmode |= kDmBlend;
+        h.blendfunc = static_cast<uint32_t>(blend_eq(abi::PipeBlendEq::kAdd)) << 8 | static_cast<uint32_t>(blend_factor(PipeBlendFactor::kOne, true)) << 4 |
+                      static_cast<uint32_t>(blend_factor(PipeBlendFactor::kOne, false));
+    }
     bool ok = emit_state(d, h);
     for (uint32_t i = 0; ok && i + 3 <= b.verts; i += 3) {
+        if (h.sum_pass) {
+            const Vtx s0 = vertex(h, b, i, true), s1 = vertex(h, b, i + 1, true), s2 = vertex(h, b, i + 2, true);
+            ok = sum_pass_state(d, hs) && triangle(d, hs, s0, s1, s2) && sum_pass_state(d, h);
+            ++d->sum_passes;
+        }
         const Vtx v0 = vertex(h, b, i), v1 = vertex(h, b, i + 1), v2 = vertex(h, b, i + 2);
-        ok = triangle(d, h, v0, v1, v2);
+        ok = ok && triangle(d, h, v0, v1, v2);
     }
     ++d->seq, ++d->draws;
     if (h.stencil_stipple) { // the GL stencil back, also after a failed draw
@@ -853,7 +887,7 @@ bool fixed_batch_exact(FbDev* self, const pipe::State& st, const tnl::Batch& b) 
     Hw h;
     bool failed, on = false;
     fixed_exact_by_notes(*self, [&] { on = prepare(dev_of(self), st, h, failed); });
-    if (on && h.sum && sum_saturates(b)) return pipe_decline(*self, kSumNote);
+    if (on && h.sum && sum_saturates(b) && !sum_pass_free(h)) return pipe_decline(*self, kSumNote);
     return !on || !h.stipple || !shaded(h, b) || stencil_free(st, h) || pipe_decline(*self, kShadedStippleNote);
 }
 

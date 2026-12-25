@@ -221,6 +221,73 @@ void test_stencil_stipple() {
            static_cast<unsigned long>(g_crime.stencil_stipple_px));
 }
 
+// The secondary colour drawn first and the primary colour added: overlapping textured triangles without depth test, a
+// saturating sum behind and in front with stencil operations, a stencil test over a value per pixel
+void test_sum_pass() {
+    open_card();
+    const P::Texture t = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
+    for (int kind = 0; kind < 3; ++kind) {
+        g_where = kind == 0 ? "sum pass, overlapping textured" : kind == 1 ? "sum pass, saturating with depth and stencil" : "sum pass, stencil test";
+        auto f = std::make_unique<P::Fixed>();
+        std::unique_ptr<P::State> st(new_state(*f));
+        st->ncolor = 1, st->color[0] = window(PipeFmt::kR8G8B8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
+        plain_env(f->unit[0].env), f->frag_flags |= abi::kPipeFragColorSum;
+        const bool tex = kind != 1;
+        if (tex) {
+            f->unit[0].flags = abi::kPipeEnvEnable, st->tex[1][0].tex = t;
+            P::Sampler& m = st->tex[1][0].samp;
+            m.mip = abi::PipeMipFilter::kNone, m.min = m.mag = abi::PipeFilter::kNearest;
+        }
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks, c.depth = 0.75f, c.stencil = 0x10;
+        c.color[0] = 0.2f, c.color[1] = 0.4f, c.color[2] = 0.6f, c.color[3] = 0.8f;
+        check(clear_both(*st, c), "%s: clear", g_where.c_str());
+        g_rig.finish();
+        if (kind == 1) {
+            st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = PipeCompare::kLess;
+            st->ds.stencil = true;
+            for (P::Stencil* sp : {&st->ds.front, &st->ds.back})
+                sp->func = PipeCompare::kAlways, sp->zpass = abi::PipeStencilOp::kIncrSat, sp->zfail = abi::PipeStencilOp::kZero, sp->writemask = 0xff, sp->mask = 0xff;
+        }
+        if (kind == 2) {
+            std::vector<uint32_t> z = pixels(st->zs, true);
+            for (uint32_t i = 0; i < z.size(); ++i) z[i] = (z[i] & 0xffffffu) | (i % 3 + i / kW % 2) << 24;
+            P::Texture zt;
+            zt.fmt = st->zs.fmt, zt.width = st->zs.width, zt.height = st->zs.height, zt.mem = st->zs.mem, zt.driver_zs = true;
+            check(dev()->pipe_zs_words(dev(), zt, 0, 0, kW, kH, z.data(), true), "%s: stencil values", g_where.c_str());
+            memcpy(g_mem + soft::texels_at(st->zs.mem.vram), z.data(), z.size() * 4); // the reference's depth buffer
+            st->ds.stencil = true;
+            for (P::Stencil* sp : {&st->ds.front, &st->ds.back}) sp->func = PipeCompare::kEqual, sp->ref = 1, sp->mask = 0xff;
+        }
+        // two overlapping quads, the second behind the first; 4 pixels a texel, no pixel centre on a texel edge
+        std::vector<float> d;
+        const float tc[4][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}};
+        quad(d, tex ? 1 : 0, 16, 144, 128, 0.5f, 0xffc0a080u, tc);
+        quad(d, tex ? 1 : 0, 80, 208, 128, 0.6f, 0xc0c0c0c0u, tc);
+        fb::tnl::Batch b;
+        b.stride = tex ? 10 : 6, b.data = d.data(), b.verts = 12, b.units = tex ? 1 : 0, b.fill = true;
+        for (uint32_t i = 0; i < 12; ++i) {
+            fb::tnl::Vertex* v = reinterpret_cast<fb::tnl::Vertex*>(&d[size_t{i} * b.stride]);
+            v->spec = 0xff000000u | (i < 6 ? 0x00406080u : 0x00805020u) + (i % 3) * 0x00101010u;
+        }
+        g_notes.clear();
+        const uint64_t passes = g_crime.sum_passes;
+        check(dev()->draw_tris(dev(), *st, b) && g_notes.empty() && g_crime.sum_passes == passes + 4, "%s: drawn with the secondary colour pass", g_where.c_str());
+        on_reference(*st, nullptr, &b);
+        g_rig.finish();
+        const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false), hz = pixels(st->zs, true), sz = pixels(st->zs, false);
+        uint32_t bad = 0, zbad = 0, worst = 0, at = 0;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            const uint32_t dd = distance(st->color[0].fmt, hw[i], sw[i]);
+            if (dd > 2) ++bad, at = i;
+            worst = std::max(worst, dd);
+            zbad += hz[i] >> 24 != sz[i] >> 24 || distance(st->zs.fmt, hz[i], sz[i]) > 2;
+        }
+        check(!bad && !zbad, "%s: %u pixels differ (up to %u at %u, %u: %08x %08x), %u depth or stencil words", g_where.c_str(), bad, worst, at % kW, at / kW,
+              hw[at], sw[at], zbad);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -234,11 +301,13 @@ int main(int argc, char** argv) {
     test_levels(), test_pictures(rounds);
     printf("hardware draws: %lu with a logic op, %lu with a colour mask, %lu stippled (%lu of flat triangles)\n", static_cast<unsigned long>(g_opened.logic),
            static_cast<unsigned long>(g_opened.mask), static_cast<unsigned long>(g_opened.stipple), static_cast<unsigned long>(g_opened.flat));
+    printf("secondary colour passes: %lu triangles\n", static_cast<unsigned long>(g_crime.sum_passes));
     printf("stippled through the stencil: %lu draws, %lu pixels in their boxes\n", static_cast<unsigned long>(g_crime.stencil_stipples),
            static_cast<unsigned long>(g_crime.stencil_stipple_px));
     printf("CPU views of tiled targets: %lu in place, %lu refused\n", static_cast<unsigned long>(g_tile_views), static_cast<unsigned long>(g_tile_refused));
     // FIXED_CLOSEST draws the noted states on the card and opens no views
     check(!g_tile_refused && (g_tile_views || !gpusrv::g_fixed_exact_sw), "CPU views within the tiles");
+    test_sum_pass(); // after the pictures, whose scenes its texture would move
     printf("CRIME 3D TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);
