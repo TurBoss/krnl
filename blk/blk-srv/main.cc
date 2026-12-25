@@ -1416,8 +1416,9 @@ uint64_t next_volume_work(uint64_t now) {
 [[noreturn]] void run(int32_t ep_ctl) {
     (void)usr::take_stop_requests(g_ring);
     // Where the disks at boot did not need the USB service it may still come.
-    constexpr uint32_t kAttachMs = 500, kAttachTries = 40, kPollMs = 100;
-    uint32_t tries = blk::usb_disks_event() ? 0u : kAttachTries * (g_slots.empty() ? 1u : kAttachMs / kPollMs);
+    constexpr uint32_t kAttachMs = 500, kAttachForMs = 20000, kPollMs = 100;
+    const uint64_t attach_end = usr::clock_us(g_ring) + kAttachForMs * 1000u;
+    bool attach = !blk::usb_disks_event();
     // Volumes resynchronize while there are no requests, and a bit of it is done under continuous traffic, too.
     constexpr uint64_t kSyncEveryUs = 100000, kSyncForUs = 8000;
     uint64_t next_poll = 0, next_sync = 0;
@@ -1474,7 +1475,7 @@ uint64_t next_volume_work(uint64_t now) {
             recv.op_flags |= abi::kIpcRecvTimeout;
             recv.aux[1] = (next_poll - now + 999u) / 1000u;
         }
-        if (tries && blk::usb_disks_attach(g_ring, 0)) tries = 0;
+        if (attach && (blk::usb_disks_attach(g_ring, 0) || usr::clock_us(g_ring) >= attach_end)) attach = false;
         if (const uint32_t* event = blk::usb_disks_event()) {
             recv.op_flags |= abi::kIpcRecvWakeFutex;
             recv.offset = blk::usb_disks_arm();
@@ -1484,11 +1485,11 @@ uint64_t next_volume_work(uint64_t now) {
                 (void)update_disks(false);
                 continue;
             }
-        } else if (tries && g_slots.empty()) {
+        } else if (attach && g_slots.empty()) {
             recv.op_flags |= abi::kIpcRecvTimeout;
             recv.aux[1] = kAttachMs;
         }
-        bool volumes = false, waits_for_volume = false;
+        bool volumes = false;
         for (const Disk* d : g_disks) volumes |= blk::is_lvm_dev(d->dev);
         if (volumes) {
             uint64_t now = usr::clock_us(g_ring), wait = next_volume_work(now);
@@ -1506,7 +1507,6 @@ uint64_t next_volume_work(uint64_t now) {
             if (wait != ~uint64_t{0} && (!(recv.op_flags & abi::kIpcRecvTimeout) || ms < recv.aux[1])) {
                 recv.op_flags |= abi::kIpcRecvTimeout;
                 recv.aux[1] = ms;
-                waits_for_volume = true;
             }
         }
         if (!(recv.op_flags & abi::kIpcRecvWakeFutex)) usr::stop_ends_wait(recv);
@@ -1529,10 +1529,7 @@ uint64_t next_volume_work(uint64_t now) {
             }
         }
         idle = r0 <= 0;
-        if (r0 <= 0) {
-            if (tries && r0 == abi::kErrAgain && !waits_for_volume) --tries;
-            continue;
-        }
+        if (r0 <= 0) continue;
 
         // Drain queued IPC requests only when the kernel signaled kCqeFlagMore (zero extra traps on QD=1).
         size_t nmsgs = 1u;
