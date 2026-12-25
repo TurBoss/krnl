@@ -2130,6 +2130,7 @@ void caps(FbDev* self, abi::PipeCaps& c) {
     c.sample_counts = d.gb.px ? px(d).ms_counts : 1u, c.max_aniso = 16;
     c.samples_bits = 64; // OCCLUSION64 (query.cc)
     c.max_texel_buffer = 1u << 27; // D3D10_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP
+    c.max_clip_distances = 8; // D3D10_CLIP_OR_CULL_DISTANCE_COUNT; SVGA3D_DEVCAP_MAX_CLIP_PLANES is of the SM3 path
     c.max_xfb_components = 64; // D3D10's 64 stream output entries of up to four components, GL 3.0's 64 interleaved
     // D3D10: 1024 vertices and 1024 scalars of GS output, 16 input registers (32 with SM4.1) and 32 output ones
     c.max_gs_vertices = 1024, c.max_gs_vec4s = 256, c.max_gs_inputs = sm41 ? 32u : 16u, c.max_gs_outputs = 32;

@@ -2291,6 +2291,7 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
     check(caps.sample_counts == (msaa ? 7u : 1u), "sample counts 0x%x", caps.sample_counts);
     check(!(caps.features & abi::kPipeFeatTexMs) == !msaa, "multisampled textures in the caps");
     if (msaa) ds.ms_counts = caps.sample_counts;
+    check(caps.max_clip_distances == 8, "%u clip distances, D3D10's 8", caps.max_clip_distances);
     // SVGA_CAPS_OUT=file: the caps of the SM4.1 device for gl_glsl_test caps
     if (const char* out = getenv("SVGA_CAPS_OUT"); out && msaa)
         check(write_caps_file(out, caps, [b](abi::PipeFmt f) { return b->pipe_fmt_caps(b, f); }), "caps written to %s", out);

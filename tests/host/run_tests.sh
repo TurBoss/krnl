@@ -93,7 +93,7 @@ fi
 # libGL on vmware-svga's SM4.1 caps from its host test: the GL version step reached and the 3.x features it has
 if [ -x $B/gl_glsl_test ] && { [ -z "$SEL" ] || echo " $SEL " | grep -qE ' (gl_glsl_test|svga_caps) '; }; then
     if SVGA_CAPS_OUT=$PWD/$B/svga.caps sh gpu/drivers/vmware-svga/test/run_svga.sh 64 1 > $B/svga_caps_test.log 2>&1 && \
-        $B/gl_glsl_test caps $B/svga.caps -v33 GL_EXT_transform_feedback GL_NV_conditional_render GL_ARB_occlusion_query2 GL_ARB_timer_query \
+        $B/gl_glsl_test caps $B/svga.caps -v33 -c8 GL_EXT_transform_feedback GL_NV_conditional_render GL_ARB_occlusion_query2 GL_ARB_timer_query \
         GL_EXT_texture_integer GL_EXT_packed_float GL_EXT_texture_shared_exponent GL_EXT_gpu_shader4 \
         GL_ARB_texture_buffer_object GL_EXT_texture_snorm GL_ARB_seamless_cube_map > $B/gl_glsl_test.svga_caps.log 2>&1
     then echo "gl_glsl_test vmware-svga caps: $(head -1 $B/gl_glsl_test.svga_caps.log | cut -c 12-), $(tail -1 $B/gl_glsl_test.svga_caps.log)"

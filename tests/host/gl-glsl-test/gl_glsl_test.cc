@@ -11379,6 +11379,12 @@ int caps_main(int argc, char** argv) {
             if (have < want) std::printf("caps: GL %d.%d below %d.%d\n", have / 10, have % 10, want / 10, want % 10), ++missing;
             continue;
         }
+        if (argv[i][0] == '-' && argv[i][1] == 'c') { // -cN: GL_MAX_CLIP_DISTANCES is N
+            GLint v = 0;
+            glGetIntegerv(GL_MAX_CLIP_DISTANCES, &v);
+            if (v != std::atoi(argv[i] + 2)) std::printf("caps: GL_MAX_CLIP_DISTANCES %d, not %s\n", v, argv[i] + 2), ++missing;
+            continue;
+        }
         bool found = false;
         for (const char* p = ext; p && (p = std::strstr(p, argv[i])); p += std::strlen(argv[i])) {
             const char e = p[std::strlen(argv[i])];
