@@ -305,7 +305,9 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
         else if (x) acc = 2u;
         l3[i3] = srmmu_pte(static_cast<uint32_t>(pa), acc, (flags & hal::kMapDevice) == 0);
     }
+    // The page flush acts on the current context; the TLB is tagged by context, so another aspace needs a full flush
     if (g_current_aspace == id) srmmu_flush_page(v);
+    else srmmu_flush_all();
     return true;
 }
 

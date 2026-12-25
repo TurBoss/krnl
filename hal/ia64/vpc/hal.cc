@@ -358,8 +358,20 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
     auto* l3 = reinterpret_cast<uint64_t*>(l2[i2]);
     l3[i3] = (flags == 0u) ? 0ULL : make_ia64_pte(pa, flags);
 
+    // ptc.ga purges the page under the region ID in rr0, on every CPU: an aspace not loaded here lends its ID
     const uint32_t cpu = hw_cpu_id();
-    if (g_current_aspace[cpu] == id) tlb_purge_page(va);
+    const hal::AspaceId cur = g_current_aspace[cpu];
+    if (cur == id) {
+        tlb_purge_page(va);
+    } else {
+        const AspaceRec* now = cur ? g_aspaces.get(cur) : nullptr;
+        uint64_t psr;
+        asm volatile("mov %0 = psr;; rsm psr.i;; srlz.d" : "=r"(psr) : : "memory");
+        write_rr0(rec->rid);
+        tlb_purge_page(va);
+        write_rr0(now ? now->rid : 0u);
+        if (psr & (1ULL << 14)) asm volatile("ssm psr.i;; srlz.d" : : : "memory");
+    }
     return true;
 }
 
