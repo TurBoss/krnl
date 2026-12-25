@@ -34,7 +34,9 @@ Program pixel_event(uint32_t eot_usc_offset, uint64_t target_va);
 
 // Multi-target pixel event/EOT program carrying one PBE_STATE_WORD0/1
 // pair per active color attachment.
-Program pixel_event_mrt(uint32_t eot_usc_offset, const uint64_t* target_vas, uint32_t num_targets);
+// word1: PBE state word 1 per target (default: U8U8U8U8 at source position 0)
+Program pixel_event_mrt(uint32_t eot_usc_offset, const uint64_t* target_vas, uint32_t num_targets,
+                        const uint32_t* word1 = nullptr);
 
 // Coefficient loading program for one 4D flat varying iterator (captured
 // vendor fixture).

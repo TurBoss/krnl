@@ -111,10 +111,40 @@ inline ColorTarget target_color(const Target& tgt, uint32_t t) {
     return t ? tgt.extra_targets[t - 1u] : ColorTarget{tgt.gpu_va, tgt.pitch, tgt.fmt};
 }
 
+inline uint32_t target_count(const Target& tgt) {
+    return tgt.num_targets >= 1u && tgt.num_targets <= usc::kMaxColorTargets ? tgt.num_targets : 1u;
+}
+// Formats and output registers of the draw's targets; false when they do not fit the pixel output buffer
+inline bool target_out_regs(const Target& tgt, uint8_t (&reg)[usc::kMaxColorTargets]) {
+    const uint32_t n = target_count(tgt);
+    RtFmt fmts[usc::kMaxColorTargets]{};
+    for (uint32_t t = 0; t < n; ++t) fmts[t] = target_color(tgt, t).fmt;
+    return rt_out_regs(fmts, n, reg);
+}
+// The program's output of target t (usc::FragOut): pack format, channels, register, clamping
+inline usc::FragOut target_output(const Target& tgt, uint32_t t, uint8_t reg) {
+    const RtFormat f = rt_format(target_color(tgt, t).fmt);
+    usc::FragOut o;
+    o.fmt = f.src == RtSrc::kF16 ? usc::OutFmt::kF16 : f.src == RtSrc::kF32 ? usc::OutFmt::kF32 : usc::OutFmt::kU8;
+    o.chans = f.chans, o.reg = reg, o.norm = f.norm, o.clamp = f.gamma; // sRGB clamped before F16 (pco_nir_pvfio.c:89-92)
+    return o;
+}
+inline bool target_outputs(const Target& tgt, usc::FragOut (&out)[usc::kMaxColorTargets]) {
+    uint8_t reg[usc::kMaxColorTargets]{};
+    if (!target_out_regs(tgt, reg)) return false;
+    for (uint32_t t = 0; t < usc::kMaxColorTargets; ++t) out[t] = t < target_count(tgt) ? target_output(tgt, t, reg[t]) : usc::FragOut{};
+    return true;
+}
+// The captured load-op packs U8 into o0: other formats and several targets take the generated one
+inline bool generated_loadop(const Target& tgt) {
+    return tgt.num_targets > 1u || rt_format(tgt.fmt).src != RtSrc::kU8 || rt_format(tgt.fmt).gamma;
+}
+
 // Background load-op image of target t and the PBE words that store it (raster.cc, test/prim_test.cc)
 inline uint64_t target_tex_image_word0(const Target& tgt, uint32_t t = 0u) {
     const RtFormat f = rt_format(target_color(tgt, t).fmt);
-    return tex_image_word0(tgt.width, tgt.height, f.tex_fmt, f.tex_swiz[0], f.tex_swiz[1], f.tex_swiz[2], f.tex_swiz[3]);
+    return tex_image_word0(tgt.width, tgt.height, f.tex_fmt, f.tex_swiz[0], f.tex_swiz[1], f.tex_swiz[2], f.tex_swiz[3], 0u, 0u,
+                           f.gamma ? kTexGammaSrgb : kTexGammaNone);
 }
 inline uint64_t target_tex_image_word1(const Target& tgt, uint32_t t = 0u) {
     const ColorTarget c = target_color(tgt, t);
@@ -123,20 +153,24 @@ inline uint64_t target_tex_image_word1(const Target& tgt, uint32_t t = 0u) {
 }
 inline uint64_t target_pbe_word0(RtFmt fmt, uint32_t pitch, bool downsample) {
     const RtFormat f = rt_format(fmt);
-    return pbe_word0(pitch / f.bpp, f.pbe_swiz[0], f.pbe_swiz[1], f.pbe_swiz[2], f.pbe_swiz[3], 0u, downsample);
+    return pbe_word0(pitch / f.bpp, f.pbe_swiz[0], f.pbe_swiz[1], f.pbe_swiz[2], f.pbe_swiz[3], 0u, downsample) |
+           (f.gamma ? kPbeWord0Gamma : 0u);
 }
 inline uint64_t target_pbe_word1(const Target& tgt) { return pbe_word1(tgt.width, tgt.height); }
-// Target t from output register o t, MRT index t (Mesa pbestate.xml:357-362)
+// Target t from its output register (source position in 32-bit units), MRT index t (Mesa pbestate.xml:354-363)
 inline uint32_t target_pbe_state_word1(const Target& tgt, uint32_t t = 0u) {
     const ColorTarget c = target_color(tgt, t);
-    return pbe_state_word1(c.gpu_va, rt_format(c.fmt).packmode) | (t & 7u) << 16 | (t & 3u) << 14;
+    const RtFormat f = rt_format(c.fmt);
+    uint8_t reg[usc::kMaxColorTargets]{};
+    const uint32_t pos = target_out_regs(tgt, reg) ? reg[t & 3u] : 0u;
+    return pbe_state_word1(c.gpu_va, f.packmode, f.src != RtSrc::kF16, f.norm) | (t & 7u) << 16 | (pos & 3u) << 14;
 }
 
 // Sampler words of the load-op (captured at USC +0x540: unnormalised, nearest, clamped)
 constexpr uint32_t kBackgroundSampler[4] = {0u, 0x00022400u, 0u, 0u};
 // Shared registers of the load-op of every target (usc::compile_background): sampler and image words per target
 inline uint32_t background_state(const Target& tgt, uint32_t (&w)[8u * usc::kMaxColorTargets]) {
-    const uint32_t n = tgt.num_targets >= 1u && tgt.num_targets <= usc::kMaxColorTargets ? tgt.num_targets : 1u;
+    const uint32_t n = target_count(tgt);
     for (uint32_t t = 0; t < n; ++t) {
         const uint64_t i0 = target_tex_image_word0(tgt, t), i1 = target_tex_image_word1(tgt, t);
         for (uint32_t k = 0; k < 4u; ++k) w[8u * t + k] = kBackgroundSampler[k];

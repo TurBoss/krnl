@@ -30,6 +30,39 @@ inline uint32_t pow2_ceil(uint32_t v) {
     return p;
 }
 
+// IEEE half: float to half rounded to nearest even (overflow to infinity), half to float exactly
+inline uint16_t half_of(float f) {
+    const double a = std::fabs(static_cast<double>(f));
+    const uint16_t sgn = std::signbit(f) ? 0x8000u : 0u;
+    if (f != f) return 0x7e00u;
+    if (a >= 65520.0) return sgn | 0x7c00u;
+    int e;
+    std::frexp(a, &e); // a = m 2^e, m in [0.5, 1)
+    const int ex = e - 1 < -14 ? -14 : e - 1;
+    const double q = std::nearbyint(std::ldexp(a, 10 - ex)); // mantissa with the implicit bit, ties to even
+    if (q == 0.0) return sgn;
+    const uint32_t qi = static_cast<uint32_t>(q);
+    if (qi >= 2048u) return static_cast<uint16_t>(sgn | ((ex + 16) << 10)); // rounded up into the next binade
+    return static_cast<uint16_t>(sgn | (qi >= 1024u ? ((ex + 15) << 10) | (qi - 1024u) : qi));
+}
+inline float half_value(uint32_t h) {
+    const uint32_t e = (h >> 10) & 31u, m = h & 1023u;
+    const double v = e == 31u ? (m ? NAN : INFINITY) : e ? std::ldexp(1024.0 + m, int(e) - 25) : std::ldexp(double(m), -24);
+    return static_cast<float>(h & 0x8000u ? -v : v);
+}
+
+// IEC 61966-2-1 transfer functions (GL 4.6 equations 8.17 and 17.1) in long double: decode to the nearest float, encode
+// of a linear value to 8 bits rounded to nearest
+inline float srgb_to_linear(uint32_t v8) {
+    const long double c = v8 / 255.0L;
+    return static_cast<float>(c <= 0.04045L ? c / 12.92L : std::pow((c + 0.055L) / 1.055L, 2.4L));
+}
+inline uint32_t linear_to_srgb8(float l) {
+    const long double c = l > 0.0f ? (l < 1.0f ? l : 1.0f) : 0.0f;
+    const long double s = c < 0.0031308L ? c * 12.92L : 1.055L * std::pow(c, 1.0L / 2.4L) - 0.055L;
+    return static_cast<uint32_t>(std::floor(s * 255.0L + 0.5L));
+}
+
 // GPU memory: one host range at a GPU address; rw, when set, is the writable view for stores and atomics
 struct Memory {
     uint64_t gva = 0;
@@ -116,6 +149,7 @@ private:
     Quad& q_;
     const Memory& m_;
     bool run_[Quad::kLanes] = {true, true, true, true}; // instances the current group executes for
+    bool olchk_ = false;                                // header olchk of the current group
 
     bool fail(const std::string& why) {
         error = why;
@@ -142,7 +176,7 @@ private:
         switch (r.bank) {
         case 0:
             if (konst(r.num, v)) return true;
-            if (r.num >= 32u && r.num < 36u) return v = q_.pixout[r.num - 32u][lane], true;
+            if (r.num >= 32u && r.num < 36u) return olchk_ ? (v = q_.pixout[r.num - 32u][lane], true) : fail("output register read without olchk");
             // x_p, y_p (Mesa pco_isa.py:68-71): FragCoord.xy of single sampled draws (pco_trans_nir.c:538), the pixel centre
             if (r.num == 97u || r.num == 100u) return v = u32((r.num == 97u ? q_.x[lane] : q_.y[lane]) + 0.5f), true;
             return fail("read of special register " + std::to_string(r.num));
@@ -164,7 +198,9 @@ private:
     bool wr(const Op& r, uint32_t lane, uint32_t v) {
         if (!run_[lane]) return true;
         if (r.bank == 1u && r.num < 256u) return q_.temp[r.num][lane] = v, true;
-        if (r.bank == 0u && r.num >= 32u && r.num < 36u) return q_.pixout[r.num - 32u][lane] = v, true;
+        // every access of an output register carries olchk (Mesa pco_legalize.c ref_needs_olchk)
+        if (r.bank == 0u && r.num >= 32u && r.num < 36u)
+            return olchk_ ? (q_.pixout[r.num - 32u][lane] = v, true) : fail("output register write without olchk");
         return fail("write to bank " + std::to_string(r.bank) + " register " + std::to_string(r.num));
     }
 
@@ -271,7 +307,7 @@ private:
         const bool olchk = g[1] & 8u, w1p = g[1] & 4u, w0p = g[1] & 2u;
         uint32_t alutype = 0u, rpt = 1u, hdr = 2u, cc = g[1] & 1u;
         end = false;
-        (void)olchk;
+        olchk_ = olchk;
         if (ext) {
             hdr = 3u;
             alutype = (g[2] >> 5) & 3u;
@@ -589,13 +625,18 @@ private:
             const uint8_t* b = g + ph.mov;
             if (!(b[0] & 0x10u) || !(b[1] & 2u)) return fail("conditional move without a test");
         }
-        // pck / unpck of four channels: one repeat each
+        // pck / unpck of four channels: one repeat each; f16f16 two
         if (rpt != 1u) {
             const bool u8888_pck = ph.pck >= 0 && ph.p0 < 0 && (g[ph.pck + 1] & 31u) == 0u;
             const bool u8888_upck = ph.p0 >= 0 && ph.pck < 0 && (g[ph.p0] & 0xffu) == 0x9cu && (g[ph.p0 + 1] & 31u) == 0u;
+            const bool f16_pck = ph.pck >= 0 && ph.p0 < 0 && (g[ph.pck + 1] & 31u) == 14u;
+            const bool f16_upck = ph.p0 >= 0 && ph.pck < 0 && (g[ph.p0] & 0xffu) == 0x9cu && (g[ph.p0 + 1] & 31u) == 14u;
+            if (rpt == 2u && (f16_pck || f16_upck)) return f16_pck ? pack_f16(g, ph, lo, w0, mux, iss, 2u) : unpack_f16(g, ph, lo, w0, 2u);
             if (rpt != 4u || !(u8888_pck || u8888_upck)) return fail("repeat");
             return u8888_pck ? pack8888(g, ph, lo, w0, mux, iss) : unpack8888(g, ph, lo, w0);
         }
+        if (ph.pck >= 0 && ph.p0 < 0 && (g[ph.pck + 1] & 31u) == 14u) return pack_f16(g, ph, lo, w0, mux, iss, 1u);
+        if (ph.p0 >= 0 && ph.pck < 0 && (g[ph.p0] & 0xffu) == 0x9cu && (g[ph.p0 + 1] & 31u) == 14u) return unpack_f16(g, ph, lo, w0, 1u);
         uint32_t s[Quad::kLanes][6]{};
         for (uint32_t l = 0; l < Quad::kLanes; ++l)
             for (uint32_t k = 0; k < 3; ++k) {
@@ -877,6 +918,39 @@ private:
         return true;
     }
 
+    // pck.f16f16: rpt sources from s0 or s2 (is0) rounded to nearest even into the halves of one register, element 0
+    // low; the source through is3 = fte like pck.u8888 (pco_map.py O_PCK)
+    bool pack_f16(const uint8_t* g, const Phases& ph, const Op (&lo)[3], const Op& w0, int mux, uint8_t iss, uint32_t rpt) {
+        if ((mux != 0 && mux != 5) || ((iss >> 2) & 3u) != 3u || ((iss >> 4) & 3u) != 2u) return fail("pck.f16f16 routing");
+        if (g[ph.pck + 1] & 0xe0u) return fail("pck.f16f16 mode");
+        for (uint32_t l = 0; l < Quad::kLanes; ++l) {
+            uint32_t r = 0;
+            for (uint32_t c = 0; c < rpt; ++c) {
+                uint32_t v;
+                Op s = lo[mux == 5 ? 2 : 0];
+                s.num += c;
+                if (!rd(s, l, v)) return false;
+                r |= uint32_t{half_of(f32(v))} << (16u * c);
+            }
+            if (!wr(w0, l, r)) return false;
+        }
+        return true;
+    }
+    // unpck.f16f16: rpt elements of one register from element 0 into consecutive destinations
+    bool unpack_f16(const uint8_t* g, const Phases& ph, const Op (&lo)[3], const Op& w0, uint32_t rpt) {
+        if (g[ph.p0 + 1] & 0xe0u) return fail("upck.f16f16 element or mode");
+        for (uint32_t l = 0; l < Quad::kLanes; ++l) {
+            uint32_t v;
+            if (!rd(lo[0], l, v)) return false;
+            for (uint32_t c = 0; c < rpt; ++c) {
+                Op d = w0;
+                d.num += c;
+                if (!wr(d, l, u32(half_value(v >> (16u * c) & 0xffffu)))) return false;
+            }
+        }
+        return true;
+    }
+
     bool unpack8888(const uint8_t* g, const Phases& ph, const Op (&lo)[3], const Op& w0) {
         if (!(g[ph.p0 + 1] & 0x20u)) return fail("upck.u8888 mode");
         for (uint32_t l = 0; l < Quad::kLanes; ++l) {
@@ -893,7 +967,7 @@ private:
 
     // ---- TPU ----
     struct Image {
-        uint32_t type, fmt, w, h, depth, levels, base, swz[4];
+        uint32_t type, fmt, w, h, depth, levels, base, swz[4], gamma;
         bool mips, alpha_msb;
         uint64_t addr;
         uint32_t stride; // STRIDE: texels per row
@@ -909,7 +983,8 @@ private:
         im.type = w0 & 7u, im.fmt = (w0 >> 27) & 0x7fu;
         im.w = ((w0 >> 34) & 0x3fffu) + 1u, im.h = ((w0 >> 48) & 0x3fffu) + 1u;
         im.swz[3] = (w0 >> 5) & 7u, im.swz[2] = (w0 >> 8) & 7u, im.swz[1] = (w0 >> 11) & 7u, im.swz[0] = (w0 >> 14) & 7u;
-        if ((w0 >> 62) || ((w0 >> 3) & 3u) || ((w0 >> 17) & 0x3ffu)) return fail("image samples, gamma or minlod");
+        im.gamma = (w0 >> 3) & 3u;
+        if ((w0 >> 62) || im.gamma > 1u || (im.gamma && im.fmt != 12u) || ((w0 >> 17) & 0x3ffu)) return fail("image samples, gamma or minlod");
         im.addr = ((w1 >> 16) & ((uint64_t{1} << 38) - 1u)) << 2;
         im.mips = (w1 >> 15) & 1u;
         im.alpha_msb = (w1 >> 59) & 1u;
@@ -934,13 +1009,14 @@ private:
         return true;
     }
 
-    // U8 0, A4R4G4B4 2, A1R5G5B5 4, R5G6B5 5, U8U8 7, U8U8U8U8 12, F32 18, F32F32F32F32 61 (Mesa
-    // csbgen/rogue/texstate.xml:155-202)
+    // U8 0, A4R4G4B4 2, A1R5G5B5 4, R5G6B5 5, U8U8 7, F16 11, U8U8U8U8 12, A2R10B10G10 14, F16F16 17, F32 18,
+    // F16F16F16F16 28, F32F32F32F32 61 (Mesa csbgen/rogue/texstate.xml:155-202)
     static uint32_t bpp_of(uint32_t fmt) {
         switch (fmt) {
         case 0u: return 1u;
-        case 2u: case 4u: case 5u: case 7u: return 2u;
-        case 12u: case 18u: return 4u;
+        case 2u: case 4u: case 5u: case 7u: case 11u: return 2u;
+        case 12u: case 14u: case 17u: case 18u: return 4u;
+        case 28u: return 8u;
         case 61u: return 16u;
         default: return 0u;
         }
@@ -948,7 +1024,11 @@ private:
 
     // Four channel formats with alpha in channel 3 set alpha MSB (texstate.xml:385, Mesa pvr_arch_tex_state.c:254);
     // other layouts are not modelled
-    static bool alpha_layout_ok(const Image& im) { return im.alpha_msb || (im.fmt != 2u && im.fmt != 4u && im.fmt != 12u); }
+    // four channel formats with alpha last (vk_format_is_alpha_on_msb): A4R4G4B4, A1R5G5B5, U8U8U8U8, A2R10B10G10,
+    // F16F16F16F16, U16U16U16U16, F32F32F32F32
+    static bool alpha_layout_ok(const Image& im) {
+        return im.alpha_msb || (im.fmt != 2u && im.fmt != 4u && im.fmt != 12u && im.fmt != 14u && im.fmt != 28u && im.fmt != 29u && im.fmt != 61u);
+    }
 
     // Level extents of the layout the TPU walks: power of two level 0, minified
     static uint32_t ext(uint32_t v, uint32_t l, bool twiddled) {
@@ -992,7 +1072,15 @@ private:
         } else if (im.fmt == 7u) {
             ch[0] = px[0] / 255.0f, ch[1] = px[1] / 255.0f;
         } else if (im.fmt == 12u) {
-            for (uint32_t c = 0; c < 4u; ++c) ch[c] = px[c] / 255.0f;
+            // sRGB gamma on the colour channels (texstate.xml gamma), alpha linear
+            for (uint32_t c = 0; c < 4u; ++c) ch[c] = im.gamma && c < 3u ? srgb_to_linear(px[c]) : px[c] / 255.0f;
+        } else if (im.fmt == 11u || im.fmt == 17u || im.fmt == 28u) {
+            for (uint32_t c = 0; c < bpp / 2u; ++c) ch[c] = half_value(px[2 * c] | uint32_t{px[2 * c + 1]} << 8);
+        } else if (im.fmt == 14u) {
+            uint32_t v;
+            std::memcpy(&v, px, 4);
+            for (uint32_t c = 0; c < 3u; ++c) ch[c] = float((v >> (10u * c)) & 1023u) / 1023.0f;
+            ch[3] = float(v >> 30) / 3.0f;
         } else if (im.fmt == 18u) {
             float v;
             std::memcpy(&v, px, 4);
@@ -1169,25 +1257,55 @@ private:
     }
 };
 
-// PBE store of one pixel from the packed U8 output register src (byte c = source channel c): PBE_WORD0 swizzle per
-// memory channel (bits 20 + 3 k), the packmode of STATE_WORD1 (bits 7..12, Mesa csbgen/rogue/pbestate.xml); memory
-// channel 0 in the low bits. Returns the bytes per pixel, 0 for an unknown packmode. UNVERIFIED: 8 to N bit rounding
-inline uint32_t pbe_store(uint64_t word0, uint32_t state_word1, uint32_t src, uint8_t* px) {
-    static constexpr struct { uint32_t mode, bytes; uint8_t bits[4]; } kModes[] = {
-        {0x00u, 4u, {8, 8, 8, 8}}, {0x04u, 2u, {5, 5, 5, 1}}, {0x06u, 2u, {4, 4, 4, 4}},
-        {0x14u, 2u, {5, 6, 5, 0}}, {0x23u, 2u, {8, 8, 0, 0}}, {0x2fu, 1u, {8, 0, 0, 0}},
+// PBE store of one pixel from the output registers src (source position of STATE_WORD1 first): PBE_WORD0 swizzle per
+// memory channel (bits 20 + 3 k) and gamma (bit 4), STATE_WORD1 packmode (bits 7..12), source format (bit 19: 8 bits per
+// channel, else F16 per channel, two per register, channel 0 low) and norm (bit 13) (Mesa csbgen/rogue/pbestate.xml);
+// memory channel 0 in the low bits. Returns the bytes per pixel, 0 for an unknown packmode or a gamma input outside
+// [0, 1]. UNVERIFIED: the rounding of the fixed point packs (to nearest here), the gamma encode (correctly rounded from the
+// F16 value here)
+inline uint32_t pbe_store(uint64_t word0, uint32_t state_word1, const uint32_t* src, uint8_t* px) {
+    enum Kind { kUnorm, kHalf, kF32 };
+    static constexpr struct { uint32_t mode, bytes; uint8_t bits[4]; Kind kind; } kModes[] = {
+        {0x00u, 4u, {8, 8, 8, 8}, kUnorm}, {0x04u, 2u, {5, 5, 5, 1}, kUnorm}, {0x06u, 2u, {4, 4, 4, 4}, kUnorm},
+        {0x14u, 2u, {5, 6, 5, 0}, kUnorm}, {0x23u, 2u, {8, 8, 0, 0}, kUnorm}, {0x2fu, 1u, {8, 0, 0, 0}, kUnorm},
+        {0x0eu, 4u, {10, 10, 10, 2}, kUnorm}, {0x33u, 2u, {16, 0, 0, 0}, kHalf}, {0x27u, 4u, {16, 16, 0, 0}, kHalf},
+        {0x0au, 8u, {16, 16, 16, 16}, kHalf}, {0x36u, 4u, {32, 0, 0, 0}, kF32},
     };
-    if (!(state_word1 & (1u << 19)) || !(state_word1 & (1u << 13))) return 0u; // 8-bit normalised source only
+    const bool src8 = state_word1 & (1u << 19), norm = state_word1 & (1u << 13), gamma = word0 & (1u << 4);
     const uint32_t mode = (state_word1 >> 7) & 0x3fu;
     for (const auto& m : kModes) {
         if (m.mode != mode) continue;
-        uint32_t v = 0, off = 0;
+        // fixed point packs normalised, half floats from an F16 source, F32 raw; gamma only into 8 bits from F16
+        if ((m.kind == kUnorm) != norm || (m.kind == kHalf && src8) || (m.kind == kF32 && !src8)) return 0u;
+        if ((src8 && m.kind == kUnorm && m.bits[0] != 8u && m.bits[0] != 4u && m.bits[0] != 5u) || (gamma && (src8 || m.bits[0] != 8u)))
+            return 0u;
+        uint64_t v = 0;
+        uint32_t off = 0;
         for (uint32_t k = 0; k < 4u && m.bits[k]; ++k) {
             const uint32_t sel = static_cast<uint32_t>(word0 >> (20u + 3u * k)) & 7u;
-            const uint32_t s8 = sel <= 3u ? (src >> (8u * sel)) & 0xffu : sel == 4u ? 0xffu : 0u;
-            const uint32_t max = (1u << m.bits[k]) - 1u;
-            v |= ((s8 * max + 127u) / 255u) << off;
-            off += m.bits[k];
+            const uint32_t bits = m.bits[k];
+            uint64_t f = 0;
+            if (m.kind == kF32) {
+                f = sel == 0u ? src[0] : sel == 4u ? 0x3f800000u : 0u;
+            } else if (src8) {
+                const uint32_t s8 = sel <= 3u ? (src[0] >> (8u * sel)) & 0xffu : sel == 4u ? 0xffu : 0u;
+                const uint32_t max = (1u << bits) - 1u;
+                f = (s8 * max + 127u) / 255u;
+            } else {
+                const uint32_t h = sel <= 3u ? (src[sel / 2u] >> (16u * (sel & 1u))) & 0xffffu : sel == 4u ? 0x3c00u : 0u;
+                if (m.kind == kHalf) {
+                    f = h;
+                } else {
+                    const float c = half_value(h);
+                    const double max = double((1u << bits) - 1u);
+                    // the gamma encode takes [0, 1] only (Mesa clamps before, pco_nir_pvfio.c to_pbe_format)
+                    if (gamma && sel <= 2u && !(c >= 0.0f && c <= 1.0f)) return 0u;
+                    f = gamma && sel <= 2u ? linear_to_srgb8(c)
+                                           : static_cast<uint64_t>(std::nearbyint(std::fmin(std::fmax(double(c), 0.0), 1.0) * max));
+                }
+            }
+            v |= f << off;
+            off += bits;
         }
         for (uint32_t b = 0; b < m.bytes; ++b) px[b] = static_cast<uint8_t>(v >> (8u * b));
         return m.bytes;
@@ -1196,14 +1314,14 @@ inline uint32_t pbe_store(uint64_t word0, uint32_t state_word1, uint32_t src, ui
 }
 
 // PBE store at pixel x, y inside the clip rectangle: address from STATE_WORD0/1 (bits 2..33 and 34..39), line stride from PBE_WORD0 bits 34..49
-// in pairs of pixels
+// in pairs of pixels; src the output registers from the source position on
 inline bool pbe_write(const Memory& m, uint64_t word0, uint64_t word1, uint32_t state_word0, uint32_t state_word1, uint32_t x,
-                      uint32_t y, uint32_t src) {
+                      uint32_t y, const uint32_t* src) {
     // clip: min x PBE_WORD0 bits 6..19, max y and min y PBE_WORD1 bits 0..13 and 14..27, max x bits 32..45
     const uint32_t minx = static_cast<uint32_t>(word0 >> 6) & 0x3fffu, maxy = static_cast<uint32_t>(word1) & 0x3fffu;
     const uint32_t miny = static_cast<uint32_t>(word1 >> 14) & 0x3fffu, maxx = static_cast<uint32_t>(word1 >> 32) & 0x3fffu;
     if (x < minx || x > maxx || y < miny || y > maxy) return true;
-    uint8_t px[4];
+    uint8_t px[8];
     const uint32_t n = pbe_store(word0, state_word1, src, px);
     const uint64_t va = uint64_t{state_word0} << 2 | uint64_t{state_word1 & 0x3fu} << 34;
     const uint64_t stride = ((word0 >> 34) & 0xffffu) * 2u + 2u;

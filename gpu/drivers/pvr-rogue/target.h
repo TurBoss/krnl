@@ -79,10 +79,24 @@ enum : uint32_t {
     kPbePackU8U8U8U8 = 0x00u, // PBESTATE_PACKMODE (Mesa csbgen/rogue/pbestate.xml:68-119)
     kPbePackA1R5G5B5 = 0x04u,
     kPbePackA4R4G4B4 = 0x06u,
+    kPbePackF16F16F16F16 = 0x0au,
+    kPbePackA2R10B10G10 = 0x0eu,
     kPbePackR5G6B5 = 0x14u,
     kPbePackU8U8 = 0x23u,
+    kPbePackF16F16 = 0x27u,
     kPbePackU8 = 0x2fu,
+    kPbePackF16 = 0x33u,
+    kPbePackF32 = 0x36u,
 };
+
+// PBE_WORD0 gamma (bit 4): the PBE encodes the colour channels to sRGB (pbestate.xml:430-432)
+constexpr uint64_t kPbeWord0Gamma = 1u << 4u;
+
+// CR_USC_PIXEL_OUTPUT_CTRL: partition mask 0x3ff, 4th partition, width of the pixel output buffer (cr.xml:151-156,
+// 1364-1372); the vendor driver uses four registers for one target. No width for more than four (no
+// eight_output_registers on BXE-4-32)
+constexpr uint32_t kUscPixelOutputRegs = 4u;
+constexpr uint32_t usc_pixel_output_ctrl() { return 0x00001ff8u | 1u; }
 
 // PBE_WORD0_MRT0: linear single-sampled or MSAA-downsampled colour target.
 // swiz bytes are the source channels for destination memory bytes 0..3.
@@ -189,9 +203,11 @@ constexpr uint64_t pbe_word1(uint32_t width, uint32_t height, uint32_t min_y = 0
 constexpr uint32_t pbe_state_word0(uint64_t va) {
     return static_cast<uint32_t>(va >> 2u);
 }
-// 8-bit source format (bit 19), norm (bit 13), packmode bits 7..12
-constexpr uint32_t pbe_state_word1(uint64_t va, uint32_t packmode = kPbePackU8U8U8U8) {
-    return 0x00082000u | ((packmode & 0x3fu) << 7u) | static_cast<uint32_t>((va >> 34u) & 0x3fu);
+// Source format bit 19 (1: 8 bits per channel, 0: F16; F32 packmodes imply F32, Mesa sets 1), norm bit 13, packmode
+// bits 7..12 (pbestate.xml:354-372, Mesa pvr_arch_job_common.c:38-79)
+constexpr uint32_t pbe_state_word1(uint64_t va, uint32_t packmode = kPbePackU8U8U8U8, bool src8 = true, bool norm = true) {
+    return (src8 ? 1u << 19u : 0u) | (norm ? 1u << 13u : 0u) | ((packmode & 0x3fu) << 7u) |
+           static_cast<uint32_t>((va >> 34u) & 0x3fu);
 }
 constexpr uint32_t pbe_state_word1_mrt(uint64_t va, uint32_t mrt_index,
                                        uint32_t source_pos, bool wide_src = false) {
@@ -400,19 +416,28 @@ enum : uint32_t {
     kTexAniso16x = 4u,
 };
 
-// Colour target formats: the fragment program packs U8 per channel and the PBE converts to the packmode (Mesa
-// pvr_arch_formats.c:197-206 pvr_pbe_format_table, accum U8; 8-bit source pvr_arch_job_common.c:71-79)
-enum class RtFmt : uint8_t { kRgba8, kBgra8, kB5G6R5, kB4G4R4A4, kB5G5R5A1, kR8, kR8G8 };
+// Colour target formats and the USC output the PBE packs them from (Mesa pvr_arch_formats.c:197-262
+// pvr_pbe_format_table, accumulation formats; source format pvr_arch_job_common.c:38-79): U8 per channel in one
+// register, F16 per channel (sRGB, 10-bit and half float targets) in one or two registers, raw F32
+enum class RtFmt : uint8_t { kRgba8, kBgra8, kB5G6R5, kB4G4R4A4, kB5G5R5A1, kR8, kR8G8, kRgb10A2, kR16F, kRg16F, kRgba16F,
+                             kSrgba8, kSbgra8, kR32F };
+enum class RtSrc : uint8_t { kU8, kF16, kF32 };
 struct RtFormat {
     uint32_t packmode, bpp;
     uint8_t pbe_swiz[4]; // memory field k, counted from the low bits, takes this source channel (kPbeChan0.., one, zero)
     uint32_t tex_fmt;    // the target sampled by the background load-op
     uint8_t tex_swiz[4]; // logical R, G, B, A from these texture channels
     bool alpha_msb;
-    bool logic_ok;       // 8-bit channels: logic ops on the packed U8 output are exact
+    bool logic_ok;       // 8-bit unorm channels: logic ops on the packed U8 output are exact
+    RtSrc src = RtSrc::kU8;
+    uint8_t chans = 4u;  // channels in the output registers
+    bool norm = true;    // fixed point: the colour and blend constants are clamped to [0, 1]
+    bool gamma = false;  // sRGB: encoded by the PBE, decoded by the load-op's texture state
+    bool is_float = false;
 };
 constexpr RtFormat rt_format(RtFmt f) {
     constexpr uint8_t O = kPbeOne, Z = kPbeZero;
+    using S = RtSrc;
     switch (f) {
     case RtFmt::kBgra8: return {kPbePackU8U8U8U8, 4u, {2, 1, 0, 3}, kTexFmtU8U8U8U8, {2, 1, 0, 3}, true, true};
     case RtFmt::kB5G6R5: return {kPbePackR5G6B5, 2u, {2, 1, 0, O}, kTexFmtR5G6B5, {2, 1, 0, O}, false, false};
@@ -420,8 +445,36 @@ constexpr RtFormat rt_format(RtFmt f) {
     case RtFmt::kB5G5R5A1: return {kPbePackA1R5G5B5, 2u, {2, 1, 0, 3}, kTexFmtA1R5G5B5, {2, 1, 0, 3}, true, false};
     case RtFmt::kR8: return {kPbePackU8, 1u, {0, Z, Z, Z}, kTexFmtU8, {0, Z, Z, O}, false, true};
     case RtFmt::kR8G8: return {kPbePackU8U8, 2u, {0, 1, Z, Z}, kTexFmtU8U8, {0, 1, Z, O}, false, true};
+    case RtFmt::kRgb10A2:
+        return {kPbePackA2R10B10G10, 4u, {0, 1, 2, 3}, kTexFmtA2R10G10B10, {0, 1, 2, 3}, true, false, S::kF16, 4u};
+    case RtFmt::kR16F: return {kPbePackF16, 2u, {0, Z, Z, Z}, kTexFmtF16, {0, Z, Z, O}, false, false, S::kF16, 1u, false, false, true};
+    case RtFmt::kRg16F:
+        return {kPbePackF16F16, 4u, {0, 1, Z, Z}, kTexFmtF16F16, {0, 1, Z, O}, false, false, S::kF16, 2u, false, false, true};
+    case RtFmt::kRgba16F:
+        return {kPbePackF16F16F16F16, 8u, {0, 1, 2, 3}, kTexFmtF16F16F16F16, {0, 1, 2, 3}, true, false, S::kF16, 4u, false, false, true};
+    case RtFmt::kSrgba8:
+        return {kPbePackU8U8U8U8, 4u, {0, 1, 2, 3}, kTexFmtU8U8U8U8, {0, 1, 2, 3}, true, false, S::kF16, 4u, true, true};
+    case RtFmt::kSbgra8:
+        return {kPbePackU8U8U8U8, 4u, {2, 1, 0, 3}, kTexFmtU8U8U8U8, {2, 1, 0, 3}, true, false, S::kF16, 4u, true, true};
+    case RtFmt::kR32F: return {kPbePackF32, 4u, {0, Z, Z, Z}, kTexFmtF32, {0, Z, Z, O}, false, false, S::kF32, 1u, false, false, true};
     default: return {kPbePackU8U8U8U8, 4u, {0, 1, 2, 3}, kTexFmtU8U8U8U8, {0, 1, 2, 3}, true, true};
     }
+}
+// Output registers of a target: F16 holds two channels per register
+constexpr uint32_t rt_out_dwords(const RtFormat& f) { return f.src == RtSrc::kF16 ? (f.chans + 1u) / 2u : 1u; }
+
+// Output registers of n targets in order, first fit, two-register targets at even registers (Mesa pvr_arch_mrt.c:56-80);
+// false when they do not fit the pixel output buffer
+constexpr bool rt_out_regs(const RtFmt* fmts, uint32_t n, uint8_t* regs) {
+    uint32_t used = 0;
+    for (uint32_t t = 0; t < n; ++t) {
+        const uint32_t size = rt_out_dwords(rt_format(fmts[t])), step = size == 2u ? 2u : 1u, mask = (1u << size) - 1u;
+        uint32_t r = 0;
+        while (r + size <= kUscPixelOutputRegs && (used >> r & mask)) r += step;
+        if (r + size > kUscPixelOutputRegs) return false;
+        used |= mask << r, regs[t] = static_cast<uint8_t>(r);
+    }
+    return true;
 }
 
 // Linear target rows: whole pixels, the PBE line stride counts pairs of pixels, the texture stride of the load-op 15

@@ -41,12 +41,13 @@ Program pixel_event(uint32_t eot_usc_offset, uint64_t target_va) {
     return pixel_event_mrt(eot_usc_offset, &target_va, 1u);
 }
 
-Program pixel_event_mrt(uint32_t eot_usc_offset, const uint64_t* target_vas, uint32_t num_targets) {
+Program pixel_event_mrt(uint32_t eot_usc_offset, const uint64_t* target_vas, uint32_t num_targets, const uint32_t* word1) {
     Program p{};
     const uint32_t dwords = 2u * num_targets;
     if (!target_vas || num_targets == 0u || dwords > 0xfffu) return p;
     put(p.data, eot_usc_offset, 0x00000008u); // temps = 4 (one block of four)
-    for (uint32_t i = 0; i < num_targets; ++i) put(p.data, pbe_state_word0(target_vas[i]), pbe_state_word1(target_vas[i]));
+    for (uint32_t i = 0; i < num_targets; ++i)
+        put(p.data, pbe_state_word0(target_vas[i]), word1 ? word1[i] : pbe_state_word1(target_vas[i]));
     put(p.data, 0x90000000u | dwords);
     put(p.code, 0xf0040101u, 0xf4000002u);
     return finish(p, 4u);

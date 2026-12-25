@@ -112,11 +112,17 @@ uint32_t enc_alphaf(uint8_t* out, Reg s0, Reg s1, Reg s2, Cc cc);
 
 // Instruction groups assembled field by field after the Rogue ISA (Mesa src/imagination/pco/pco_isa.py, group layout
 // pco_binary.c), each operand in its smallest source / destination form. Return the byte count, 0 if out of range.
-enum class PckFmt : uint8_t { kU8888 = 0, kU32 = 6, kS32 = 7, kF32 = 15 };
+// Group header olchk (byte 1 bit 3, pco_isa.py): set on every group that reads or writes an output register, as Mesa
+// does (pco_legalize.c ref_needs_olchk, pco_trans_nir.c)
+inline uint32_t with_olchk(uint8_t* g, uint32_t n) {
+    if (n) g[1] = static_cast<uint8_t>(g[1] | 8u);
+    return n;
+}
+enum class PckFmt : uint8_t { kU8888 = 0, kU32 = 6, kS32 = 7, kF16F16 = 14, kF32 = 15 };
 // pck: float to fmt, rpt consecutive sources; rtz rounds to zero, scale normalises
 uint32_t enc_pck(uint8_t* out, Reg dst, Reg src, PckFmt fmt, bool rtz, bool scale, uint32_t rpt = 1u);
-// unpck: fmt to float
-uint32_t enc_unpck(uint8_t* out, Reg dst, Reg src, PckFmt fmt, bool scale_rtz);
+// unpck: fmt to float, rpt elements of src from element 0 into consecutive destinations
+uint32_t enc_unpck(uint8_t* out, Reg dst, Reg src, PckFmt fmt, bool scale_rtz, uint32_t rpt = 1u);
 // imadd64: {hi, lo} = s0 * s1 + {s3, s2}, unsigned
 uint32_t enc_imadd64(uint8_t* out, Reg lo, Reg hi, Reg s0, Reg s1, Reg s2, Reg s3);
 
@@ -139,6 +145,18 @@ uint32_t enc_smp(uint8_t* out, const Smp& s);
 constexpr uint16_t kConstZero = 0u; // 0.0f
 constexpr uint16_t kConstOne = 64u; // 1.0f
 
+// Output of a colour target in the pixel output registers, as the PBE reads it (Mesa pco_nir_pvfio.c pack_to_format):
+// packed U8 in one register, F16 per channel in one or two, one raw F32 channel
+enum class OutFmt : uint8_t { kU8, kF16, kF32 };
+struct FragOut {
+    OutFmt fmt = OutFmt::kU8;
+    uint8_t chans = 4u;
+    uint8_t reg = 0xffu; // first output register; 0xff: register t
+    bool norm = true;    // fixed point target: colour clamped to [0, 1] before blending
+    bool clamp = false;  // clamped to [0, 1] before packing (sRGB)
+    bool operator==(const FragOut&) const = default;
+};
+
 // Raw blend state (numeric values match abi::PipeBlendFactor / PipeBlendEq).
 struct FragBlend {
     bool enable = false;
@@ -148,6 +166,7 @@ struct FragBlend {
     float color[4] = {};
     bool logic = false;    // logic op on the packed UNORM8 colour instead of blending (GL 4.6 section 17.3.9)
     uint8_t logic_op = 3u; // abi::PipeLogicOp
+    FragOut out{};
     bool active() const { return enable || logic || color_mask != 0xfu; }
 };
 
@@ -260,10 +279,12 @@ bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out, bool pers
 bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out);
 
 // Background object (load-op) of targets colour targets: target t sampled at the pixel position (special registers
-// x_p, y_p, Mesa pco_isa.py:68-71) with sampler and image state in shared registers 8 t and 8 t + 4, packed U8 into o t
-// (after Mesa pvr_uscgen_loadop); 1 to kMaxColorTargets
+// x_p, y_p, Mesa pco_isa.py:68-71) with sampler and image state in shared registers 8 t and 8 t + 4, packed into its
+// output registers as outs[t] (after Mesa pvr_uscgen_loadop); 1 to kMaxColorTargets
 constexpr Reg kSrPixelX = {0u, 97u}, kSrPixelY = {0u, 100u};
 constexpr uint32_t kBackgroundMaxBytes = 1024u, kBackgroundTemps = 8u;
-bool compile_background(uint32_t targets, gpu::Vec<uint8_t>& code);
+bool compile_background(uint32_t targets, const FragOut* outs, gpu::Vec<uint8_t>& code);
+// Output registers of targets outs (0xff: register t) in range and apart; the first of each in reg
+bool out_regs(const FragOut* outs, uint32_t targets, uint8_t* reg);
 
 } // namespace pvr::rogue::usc

@@ -947,17 +947,68 @@ unsupported format and odd pitch declines were added; survivors: the
 surface size and memory limits no case reaches, the colour target
 checks, the TQ clear fallback).
 
-Still refused: RGB10A2, the F16 formats and sRGB need the F16 source
-format (`pvr_arch_job_common.c:71-79`: two output dwords per target in
-F16 per channel, a load-op that packs F16, sRGB through the PBE gamma),
-R32F the raw 32-bit source (packmode F32, not normalised); the fragment
-epilogue packs only U8 so far. `kPipeFeat2SrgbRender` is not advertised
-while no sRGB format carries the Render cap in `pipe_fmt_caps`
-(`tex_test` checks the pair).
+**RGB10A2, F16, sRGB and R32F targets** (round 4) take the output
+format Mesa chooses (`pvr_arch_job_common.c:38-79`, `usc::FragOut`,
+`raster.h` `target_output`): RGB10A2 (packmode A2R10B10G10, wider than 8
+bits), R16F/RG16F/RGBA16F (packmodes F16, F16F16, F16F16F16F16) and
+sRGB8_A8 (U8U8U8U8 with PBE_WORD0 gamma, bit 4) read F16 per channel,
+two channels per output register, channel 0 in the low half
+(`pck.f16f16` with rtz clear, `pco_nir_pvfio.c` `pack_to_format`; the
+model rounds to nearest even, UNVERIFIED); STATE_WORD1 source format 0 (F16) with norm for RGB10A2 and sRGB
+and without for the half floats. R32F reads the raw F32 output register
+(packmode F32, source format 1, norm 0). Four F16 channels take two
+output registers. The encode to sRGB is the PBE's (the gamma bit of
+`pbestate.xml`, F16 source as Mesa's `pvr_arch_job_common.c:56-60`);
+the epilogue clamps the sRGB colour to [0, 1] before the F16 pack as
+`to_pbe_format` does. These targets always use the generated load-op,
+which samples the target in its own texture format (A2R10G10B10 with
+alpha MSB, F16 formats, F32, U8U8U8U8 with the texture gamma) and packs
+it like the epilogue. `kPipeFeat2SrgbRender` is advertised again, with
+Render, Blend, Filter and Texture caps on all seven formats.
+
+Blending reads the destination back from the output registers in the
+target's output format (`unpck.f16f16`, the F32 register as is; missing
+channels read 0, alpha 1). GL 4.6 section 17.3.6.1 clamps the source
+colour and the constant colour to [0, 1] on fixed point targets
+(including sRGB) before blending; the epilogue now saturates the source
+with blending on such targets and `frag_blend` clamps the constants
+(both missing before round 4, also for the 8-bit formats; `prim_test`
+"target formats" draws colours in [-0.5, 1.5] with constant colour
+blending and fails without either clamp). A logic op has no effect on
+float and sRGB targets and blending stays disabled there (GL 4.6
+section 17.3.9, as `sw_pipe`); RGB10A2 declines logic ops like the
+other channels wider or narrower than 8 bits.
+
+Rounding of the sRGB encode: GL 4.6 section 17.3.9 asks for the
+linear-to-sRGB conversion of equation 17.1. An exhaustive check of all
+floats in [0, 1] against a long double reference finds `sw_pipe`'s
+`srgb_encode8` (float `pow`) off by one code at 387 inputs (for example
+0.00106234441 gives 4, correct 3). The PBE starts from F16: 527426
+floats round to F16 values that encode to another code than the float
+would, so the hardware can be exact only relative to its F16 input; the
+model encodes the F16 value correctly rounded. Every sRGB code survives
+decode to float, F16 and encode unchanged, so untouched pixels of the
+load-op keep their value. `prim_test` compares sRGB targets within two
+codes in draws and one code in clears. The `sw_pipe` misrounding is
+shared code and left as is.
+
+`test/prim_test.sh` "target formats" runs all fourteen formats through
+the model's load-op (TPU decode of A2R10G10B10, F16 formats and the
+sRGB gamma) and PBE (F16 source pairs, norm, gamma, the new packmodes):
+plain, blended, constant colour, masked and logic op triangles, lines
+and clears with colours outside [0, 1]; float targets within 2/255
+relative, fixed point fields within 2/255 of 8 bits and more and one
+step of 2 to 6 bits, clears to one step and floats exact.
 
 UNVERIFIED on hardware: the 8 to N bit rounding of the PBE (the model
 rounds to nearest), the load-op of 16-bit and one or two channel
-targets, the packmodes other than U8U8U8U8.
+targets, the packmodes other than U8U8U8U8; for round 4: the F16 source
+pairs (channel 0 in the low half, the second register for channels 2
+and 3), the rounding of the F16 to 10-bit and 2-bit packs and of the
+PBE gamma encode (correctly rounded from F16 in the model), the
+`pck.f16f16`/`unpck.f16f16` repeat forms (one destination from two
+sources and two destinations from one register, as Mesa's rpt 2), the
+texture gamma decode of the load-op (exact in the model).
 
 **Several colour targets:** blending, colour mask and logic op run per
 target in the fragment epilogue (`usc::compile_fragment` with a
@@ -980,9 +1031,10 @@ loaded (background pixels undefined) and their PBE state words selected
 the F16 source format; the state words now carry the 8-bit source,
 output register and MRT index of the target (`target_pbe_state_word1`,
 `pbestate.xml:354-363`). `test/prim_test.sh` "colour targets" draws two
-to four RGBA8/BGRA8 targets with blend kinds, masks and logic ops per
-target through the generated load-op on the model and the PBE per
-target from the output register its state word names.
+to four RGBA8/BGRA8 targets, since round 4 also of random mixed formats,
+with blend kinds, masks and logic ops per target through the generated
+load-op on the model and the PBE per target from the output register
+its state word names.
 
 Mutation checks against `prim_test` "colour targets" (`usc_test` for the
 load-op's target count): the load-op program, the `unpck` source and the
@@ -994,10 +1046,41 @@ and clamps of target counts no draw has), `pipe.cc` 37 of 60 (61.7 %;
 survivors: the compiled program cache key, which no case reuses with
 other state, array sizes, untested factor and size limits).
 
+Round 4: targets of mixed formats, also 16-bit, F16, sRGB and R32F, take
+output registers first fit in target order, two-register targets on an
+even register (Mesa `pvr_arch_mrt.c:56-80`, `target.h` `rt_out_regs`);
+BXE-4-32 has four (no `eight_output_registers`), so for example three
+RGBA16F targets are declined ("colour targets beyond the output
+registers"). The epilogue, the destination read of blending, the
+load-op and STATE_WORD1 source position use that register
+(`usc::out_regs` checks range and overlap again). The PDS pixel event
+carries the state word 1 of each target. `USC_PIXEL_OUTPUT_CTRL` was
+written as `0x1ff8 | num_rt` since round 3, which gives widths 2REG,
+8REG and 1REG for two to four targets (width field bits 0..1:
+0 2REG, 1 4REG, 2 8REG, 3 1REG); it is now always the captured
+`0x1ff9` (4REG, `usc_pixel_output_ctrl`). Overlapping triangles of a
+tile blend in the output registers (U8 for narrow formats), where the
+software pipe re-reads the stored target; the mixed format cases allow
+four pixels one step beyond the tolerance for this.
+
+The group header `olchk` (byte 1 bit 3) was set on the last output
+register write of a program only. Mesa sets it on every group that reads
+or writes an output register (`pco_trans_nir.c` output stores and loads,
+`pco_legalize.c` `ref_needs_olchk`), so with several targets, blending
+or logic ops earlier writes and the reads of the destination went
+without it. Since round 4 every output register access of the epilogue
+and the load-op carries it (`usc::with_olchk`, `enc_mov` with olchk);
+the model fails an output register access without it (the captured
+load-op is not run on the model). UNVERIFIED on hardware: what the hardware
+does with an access without `olchk` (Mesa's convention, not a
+documented requirement).
+
 UNVERIFIED on hardware: the generated load-op (`x_p`/`y_p` as the
 pixel centre, the PDS words patched into the captured background
 program, the shared size), PBE state words with MRT index and output
-register, the per-target epilogue on the board.
+register, the per-target epilogue on the board; for round 4 the output
+register layout of mixed targets (Mesa's allocation, not a capture) and
+the 4REG width with four F16 channels in two registers.
 
 UNVERIFIED on hardware: fragment programs above 4 KiB (USC pages 2..7 of
 the buffer, the instruction cache across them) and compute code at
@@ -1145,11 +1228,13 @@ pipe notices, never silently. Refused today, with the reason given:
   (the ISP has two-sided stencil state; only a Z24S8 surface is drawn),
   minimum sample shading (no multisampling).
 - Render targets other than single-sample linear RGBA8, BGRA8, B5G6R5,
-  B4G4R4A4, B5G5R5A1, R8 and RG8 up to 4096x4096 ("target layout or
-  format"; float, 10-bit, sRGB and 16-bit channel targets are not
-  offered in `pipe_fmt_caps`), several colour targets in formats other
-  than RGBA8/BGRA8 ("MRT target layout or format"), logic ops on targets
-  with channels narrower than 8 bits, depth targets of another size.
+  B4G4R4A4, B5G5R5A1, R8, RG8, RGB10A2, R16F, RG16F, RGBA16F, sRGB8_A8
+  (RGBA and BGRA) and R32F up to 4096x4096 ("target layout or format";
+  16-bit fixed point, RG32F, RGBA32F, R11G11B10F, RGB9E5 and integer
+  targets are not offered in `pipe_fmt_caps`), colour targets beyond the
+  four output registers ("colour targets beyond the output registers"),
+  logic ops on fixed point targets with channels other than 8 bits,
+  depth targets of another size.
 - Fragment inputs other than generic, colour, texture coordinate, fog,
   fragment and point coordinate and front facing, non-finite varyings or
   positions ("varying or vertex range").

@@ -411,7 +411,7 @@ void setup_aux(const RogueDevice& d, const Dma& gen,
     const uint32_t num_rt = (tgt.num_targets >= 1u && tgt.num_targets <= usc::kMaxColorTargets)
                                 ? tgt.num_targets : 1u;
     wr32(ccb3d, base + 0x04u, aux_fw(kHwrtOff));
-    wr32(ccb3d, base + 0x10u, 0x00001ff8u | num_rt); // USC_PIXEL_OUTPUT_CTRL (1..4 MRT regs)
+    wr32(ccb3d, base + 0x10u, usc_pixel_output_ctrl()); // four output registers for every target count
     wr32(ccb3d, base + 0x24u, isp_aa_mode(tgt.samples)); // ISP_AA (1x/2x/4x/8x MSAA)
     wr32(ccb3d, base + 0x28u, 0x00000300u); // ISP_BGOBJVALS: preserve background (load-op)
     wr32(ccb3d, base + 0x30u, 0x80033000u); // ISP_CTL: 4 tiles in flight
@@ -725,12 +725,12 @@ bool write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
     // Pixel-event / EOT target address(es) in PDS data and USC code.
     const uint32_t num_rt = (tgt.num_targets >= 1u && tgt.num_targets <= usc::kMaxColorTargets)
                                 ? tgt.num_targets : 1u;
-    if (num_rt > 1u) {
+    if (generated_loadop(tgt)) {
         uint64_t vas[usc::kMaxColorTargets]{};
-        vas[0] = tgt.gpu_va;
-        for (uint32_t rt_i = 1u; rt_i < num_rt; ++rt_i)
-            vas[rt_i] = tgt.extra_targets[rt_i - 1u].gpu_va;
-        if (!store_pds_prog(pds.cpu, 0x00u, 0x040u, pds::pixel_event_mrt(0x18480u, vas, num_rt), true)) return false;
+        uint32_t sw1[usc::kMaxColorTargets]{};
+        for (uint32_t rt_i = 0u; rt_i < num_rt; ++rt_i)
+            vas[rt_i] = target_color(tgt, rt_i).gpu_va, sw1[rt_i] = target_pbe_state_word1(tgt, rt_i);
+        if (!store_pds_prog(pds.cpu, 0x00u, 0x040u, pds::pixel_event_mrt(0x18480u, vas, num_rt, sw1), true)) return false;
         // Generate dynamic multi-emit EOT USC program at usc.cpu + 0x480u:
         // for each target t, load PBE state words 0/1 into r0/r1 and emitpix
         // (setting freep on the final emit).
@@ -738,7 +738,7 @@ bool write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
         uint8_t ins[16]{};
         for (uint32_t rt_i = 0u; rt_i < num_rt; ++rt_i) {
             const uint32_t w0 = pbe_state_word0(vas[rt_i]);
-            const uint32_t w1 = target_pbe_state_word1(tgt, rt_i);
+            const uint32_t w1 = sw1[rt_i];
             const uint32_t n0 = usc::enc_mov_imm(ins, usc::temp(0u), w0);
             for (uint32_t k = 0; k < n0; ++k) usc.cpu[eot_at++] = ins[k];
             const uint32_t n1 = usc::enc_mov_imm(ins, usc::temp(1u), w1);
@@ -755,7 +755,10 @@ bool write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
         gpu::Vec<uint8_t> bg;
         uint32_t words[8u * usc::kMaxColorTargets];
         const uint32_t nw = background_state(tgt, words);
-        if (!usc::compile_background(num_rt, bg) || eot_at > kUscBgStateOff || bg.size() > kUscBgEnd - kUscBgOff) return false;
+        usc::FragOut outs[usc::kMaxColorTargets];
+        if (!target_outputs(tgt, outs) || !usc::compile_background(num_rt, outs, bg) || eot_at > kUscBgStateOff ||
+            bg.size() > kUscBgEnd - kUscBgOff)
+            return false;
         for (uint32_t i = 0; i < nw; ++i) wr32(usc.cpu, kUscBgStateOff + 4u * i, words[i]);
         __builtin_memcpy(usc.cpu + kUscBgOff, bg.data(), bg.size());
         const pds::Program kick = pds::pixel_kick(static_cast<uint32_t>(kUscCapVa - fw::kUscExecHeapBase) + kUscBgOff, usc::kBackgroundTemps);
@@ -1081,7 +1084,8 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
     }
     if (vertex_count == 0 || vertex_count > kMaxVertices || (vertex_count % 3u) != 0u) return false;
     if (tgt.width == 0 || tgt.height == 0 || tgt.width > 4096u || tgt.height > 4096u) return false;
-    if (!target_layout_ok(tgt.fmt, tgt.width, tgt.pitch, tgt.gpu_va)) return false;
+    uint8_t out_reg[usc::kMaxColorTargets]{};
+    if (!target_layout_ok(tgt.fmt, tgt.width, tgt.pitch, tgt.gpu_va) || !target_out_regs(tgt, out_reg)) return false;
     if (tgt.clip_w && (tgt.clip_x > tgt.width || tgt.clip_w > tgt.width - tgt.clip_x)) return false;
     if (tgt.clip_h && (tgt.clip_y > tgt.height || tgt.clip_h > tgt.height - tgt.clip_y)) return false;
     if ((tgt.gpu_va & 3u) != 0u || (tgt.gpu_va >> 40) != 0u) return false;

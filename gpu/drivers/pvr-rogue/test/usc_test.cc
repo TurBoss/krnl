@@ -679,13 +679,31 @@ void test_pds() {
 }
 
 void test_modern_usc_and_compute() {
-    // Load-op of 1..4 colour targets (prim_test runs it on the model); none or five refused
+    // Load-op of 1..4 colour targets (prim_test runs it on the model); none, five or outputs beyond the four output
+    // registers or overlapping refused
     {
         gpu::Vec<uint8_t> bg;
-        assert(!usc::compile_background(0u, bg) && !usc::compile_background(5u, bg));
+        usc::FragOut outs[5]{};
+        assert(!usc::compile_background(0u, outs, bg) && !usc::compile_background(5u, outs, bg));
         for (uint32_t n = 1, last = 0; n <= 4u; last = static_cast<uint32_t>(bg.size()), ++n)
-            assert(usc::compile_background(n, bg) && bg.size() % 16u == 0u && bg.size() > last &&
+            assert(usc::compile_background(n, outs, bg) && bg.size() % 16u == 0u && bg.size() > last &&
                    bg.size() <= usc::kBackgroundMaxBytes);
+        usc::FragOut h{usc::OutFmt::kF16, 4u, 0u}, f{usc::OutFmt::kF32, 1u, 2u}, g{usc::OutFmt::kF16, 2u, 3u};
+        const usc::FragOut ok[] = {h, f, g};
+        uint8_t reg[4];
+        assert(usc::compile_background(3u, ok, bg) && usc::out_regs(ok, 3u, reg) && reg[0] == 0u && reg[1] == 2u && reg[2] == 3u);
+        h.reg = 3u;
+        assert(!usc::compile_background(1u, &h, bg)); // two registers from the last
+        f.reg = 1u;
+        const usc::FragOut overlap[] = {usc::FragOut{usc::OutFmt::kF16, 4u, 0u}, f};
+        assert(!usc::compile_background(2u, overlap, bg));
+        f.reg = 0u, f.chans = 2u;
+        assert(!usc::compile_background(1u, &f, bg)); // raw F32 of one channel only
+        // a one channel F16 or a U8 target takes its register, four F16 channels two
+        const usc::FragOut r16[] = {usc::FragOut{usc::OutFmt::kF16, 1u, 0u}, usc::FragOut{usc::OutFmt::kU8, 4u, 0u}};
+        const usc::FragOut u8h[] = {usc::FragOut{usc::OutFmt::kU8, 4u, 0u}, usc::FragOut{usc::OutFmt::kF16, 4u, 0u}};
+        const usc::FragOut u8u8[] = {usc::FragOut{usc::OutFmt::kU8, 4u, 1u}, usc::FragOut{usc::OutFmt::kU8, 4u, 0u}};
+        assert(!usc::out_regs(r16, 2u, reg) && !usc::out_regs(u8h, 2u, reg) && usc::out_regs(u8u8, 2u, reg));
     }
 
     // MRT fragment shader (3 colour targets) + kCeil + kKill (discard).
@@ -709,6 +727,14 @@ void test_modern_usc_and_compute() {
         assert(usc::compile_fragment(m, p));
         assert(p.num_targets == 3u && p.uses_discard);
         assert(p.bytes() > 0u && (p.bytes() & 15u) == 0u);
+        // outputs beyond the four registers and logic ops on F16 outputs refused
+        usc::FragBlend b[usc::kMaxColorTargets]{};
+        b[0].out = {usc::OutFmt::kF16, 4u, 0u}, b[1].out = {usc::OutFmt::kF16, 4u, 2u}, b[2].out = {usc::OutFmt::kU8, 4u, 3u};
+        assert(!usc::compile_fragment(m, p, false, b));
+        b[1].out = {usc::OutFmt::kF32, 1u, 2u};
+        assert(usc::compile_fragment(m, p, false, b) && p.num_targets == 3u);
+        b[0].logic = true;
+        assert(!usc::compile_fragment(m, p, false, b));
     }
     // Register recycling keeps temp count bounded across a long chain of dead temps.
     {

@@ -577,8 +577,9 @@ uint32_t enc_pck(uint8_t* out, Reg dst, Reg src, PckFmt fmt, bool rtz, bool scal
     return g.encode(out);
 }
 
-uint32_t enc_unpck(uint8_t* out, Reg dst, Reg src, PckFmt fmt, bool scale_rtz) {
+uint32_t enc_unpck(uint8_t* out, Reg dst, Reg src, PckFmt fmt, bool scale_rtz, uint32_t rpt) {
     Group g;
+    g.rpt = rpt;
     g.instr[kP0][0] = 0x9cu;
     g.instr[kP0][1] = static_cast<uint8_t>((scale_rtz ? 0x20u : 0u) | static_cast<uint32_t>(fmt));
     g.len[kP0] = 2u;
@@ -1120,6 +1121,7 @@ struct Compiler {
     uint32_t next_temp = 4;
     uint32_t num_targets = 1;
     uint32_t out_written[kMaxColorTargets]{};
+    uint8_t out_reg[kMaxColorTargets]{};
     bool failed = false;
     uint8_t one_tmp = 0xffu, zero_tmp = 0xffu;
     static constexpr uint32_t kBlendConstCache = 8u;
@@ -2255,7 +2257,7 @@ struct Compiler {
         if (bump_temps(6u) == 0xffu) return false;
         const uint8_t d = static_cast<uint8_t>(base + 4u), x = static_cast<uint8_t>(base + 5u);
         uint8_t b[16];
-        if (!emit(b, enc_unpck_u8888(b, temp(static_cast<uint16_t>(base)), pixout(static_cast<uint16_t>(target)))) ||
+        if (!emit(b, with_olchk(b, enc_unpck_u8888(b, temp(static_cast<uint16_t>(base)), pixout(out_reg[target])))) ||
             !emit(b, enc_pack_u8888(b, temp(d), temp(static_cast<uint16_t>(base)))))
             return false;
         auto op = [&](uint8_t r, uint8_t p, uint8_t q, LogicOp o) { return emit(b, enc_logical(b, temp(r), temp(p), temp(q), o)); };
@@ -2289,7 +2291,33 @@ struct Compiler {
                op(s, s, x, LogicOp::kOr);
     }
 
-    // Blending and colour mask of target t: the program's colour in temps 4 t.., the target in o t
+    // The target's colour from its output registers into the four temps at base; channels the format lacks read
+    // as 0, alpha as 1
+    bool emit_dst_unpack(const FragOut& o, uint16_t reg, uint32_t base) {
+        uint8_t ins[16];
+        const uint16_t b = static_cast<uint16_t>(base);
+        uint32_t have = 4u;
+        if (o.fmt == OutFmt::kU8) {
+            const uint32_t n0 = with_olchk(ins, enc_unpck_u8888(ins, temp(b), pixout(reg)));
+            if (!n0 || !emit(ins, n0)) return fail("blend unpack"), false;
+        } else if (o.fmt == OutFmt::kF16) {
+            for (uint32_t k = 0; 2u * k < o.chans; ++k) {
+                const uint32_t rpt = o.chans - 2u * k >= 2u ? 2u : 1u;
+                if (!emit_u(ins, with_olchk(ins, enc_unpck(ins, temp(static_cast<uint16_t>(b + 2u * k)), pixout(static_cast<uint16_t>(reg + k)), PckFmt::kF16F16, false, rpt)), "blend unpack"))
+                    return false;
+            }
+            have = o.chans;
+        } else {
+            if (!emit_u(ins, with_olchk(ins, enc_mbyp(ins, temp(b), pixout(reg))), "blend unpack")) return false;
+            have = 1u;
+        }
+        for (uint32_t c = have; c < 4u; ++c)
+            if (!emit_u(ins, enc_mbyp(ins, temp(static_cast<uint16_t>(b + c)), const_reg(c == 3u ? kConstOne : kConstZero)), "blend unpack"))
+                return false;
+        return true;
+    }
+
+    // Blending and colour mask of target t: the program's colour in temps 4 t.., the target in its output registers
     bool emit_blend(uint32_t t) {
         blend = blends[t];
         if (!blend.active() || blend.logic) return true;
@@ -2303,17 +2331,16 @@ struct Compiler {
         // the group past every temp in use: freed temps below it must not take its place
         next_temp = base;
         if (bump_temps(4u) == 0xffu) return false;
-        {
-            uint8_t ins[16];
-            const uint32_t n0 = enc_unpck_u8888(ins, temp(static_cast<uint16_t>(base)), pixout(static_cast<uint16_t>(t)));
-            if (!n0 || !emit(ins, n0)) {
-                fail("blend unpack");
-                return false;
-            }
-        }
+        if (!emit_dst_unpack(blend.out, out_reg[t], base)) return false;
         uint8_t one_t = 0xffu, zero_t = 0xffu;
         if (!const_temp(0x3f800000u, one_t) || !const_temp(0u, zero_t)) return false;
         zero_tmp = zero_t;
+        // fixed point targets blend the colour clamped to [0, 1] (GL 4.6 section 17.3.6.1)
+        for (uint32_t c = 0; blend.enable && blend.out.norm && c < 4u; ++c) {
+            uint8_t ins[16];
+            const Reg r = temp(static_cast<uint16_t>(src + c));
+            if (!emit(ins, enc_mul(ins, r, r, temp(one_t), true))) return false;
+        }
         const uint32_t src_rgb = blend.src_rgb, dst_rgb = blend.dst_rgb, eq_rgb = blend.eq_rgb;
         const uint32_t src_a = blend.src_a, dst_a = blend.dst_a, eq_a = blend.eq_a;
         for (uint32_t c = 0; c < 4u; ++c) {
@@ -2408,6 +2435,12 @@ struct Compiler {
             if (o.index + 1u > num_targets) num_targets = o.index + 1u;
         }
         out.num_targets = num_targets;
+        FragOut outs[kMaxColorTargets];
+        for (uint32_t t = 0; t < num_targets; ++t) outs[t] = blends[t].out;
+        if (!out_regs(outs, num_targets, out_reg)) {
+            fail("colour targets beyond the output registers");
+            return false;
+        }
         next_temp = 4u * num_targets;
         if (ir.inputs.size() > 4u) {
             fail("unsupported number of fragment inputs");
@@ -2638,15 +2671,34 @@ struct Compiler {
         if (pack_t == 0xffu) return false;
         uint8_t ins[16];
         for (uint32_t t = 0; t < num_targets; ++t) {
-            uint32_t n = enc_pack_u8888(ins, temp(pack_t), temp(static_cast<uint16_t>(4u * t)));
-            if (!emit(ins, n)) return false;
             blend = blends[t];
-            if (blend.logic && !emit_logic(pack_t, t)) {
-                fail("logic op");
-                return false;
+            const FragOut& o = blend.out;
+            const uint16_t src = static_cast<uint16_t>(4u * t);
+            if (blend.logic && o.fmt != OutFmt::kU8) return fail("logic op on a target without U8 output"), false;
+            if (o.fmt == OutFmt::kU8) {
+                if (!emit(ins, enc_pack_u8888(ins, temp(pack_t), temp(src)))) return false;
+                if (blend.logic && !emit_logic(pack_t, t)) {
+                    fail("logic op");
+                    return false;
+                }
+                if (!emit(ins, enc_mov(ins, pixout(out_reg[t]), temp(pack_t), true))) return false;
+            } else if (o.fmt == OutFmt::kF16) {
+                // two channels per register (pck rpt 2 as Mesa pco_trans_nir.c:4101-4107), rtz clear
+                uint8_t one_t = 0xffu;
+                if (o.clamp && !const_temp(0x3f800000u, one_t)) return false;
+                for (uint32_t c = 0; o.clamp && c < o.chans; ++c) {
+                    const Reg r = temp(static_cast<uint16_t>(src + c));
+                    if (!emit(ins, enc_mul(ins, r, r, temp(one_t), true))) return false;
+                }
+                for (uint32_t k = 0; 2u * k < o.chans; ++k) {
+                    const uint32_t rpt = o.chans - 2u * k >= 2u ? 2u : 1u;
+                    if (!emit_u(ins, enc_pck(ins, temp(pack_t), temp(static_cast<uint16_t>(src + 2u * k)), PckFmt::kF16F16, false, false, rpt), "output pack") ||
+                        !emit(ins, enc_mov(ins, pixout(static_cast<uint16_t>(out_reg[t] + k)), temp(pack_t), true)))
+                        return false;
+                }
+            } else {
+                if (!emit(ins, enc_mov(ins, pixout(out_reg[t]), temp(src), true))) return false;
             }
-            n = enc_mov(ins, pixout(static_cast<uint16_t>(t)), temp(pack_t), t + 1u == num_targets);
-            if (!emit(ins, n)) return false;
         }
         uint32_t n = enc_end_frag(ins);
         if (!emit(ins, n)) return false;
@@ -2953,21 +3005,45 @@ bool compile_vertex(const gpu::shader::Module& ir, VertProgram& out,
     return true;
 }
 
-bool compile_background(uint32_t targets, gpu::Vec<uint8_t>& code) {
+bool out_regs(const FragOut* outs, uint32_t targets, uint8_t* reg) {
+    uint32_t used = 0;
+    for (uint32_t t = 0; t < targets; ++t) {
+        const FragOut& o = outs[t];
+        const uint32_t r = o.reg == 0xffu ? t : o.reg;
+        const uint32_t size = o.fmt == OutFmt::kF16 ? (o.chans + 1u) / 2u : 1u, mask = (1u << size) - 1u;
+        if (!o.chans || o.chans > 4u || (o.fmt == OutFmt::kF32 && o.chans != 1u) || r + size > 4u || (used >> r & mask)) return false;
+        used |= mask << r, reg[t] = static_cast<uint8_t>(r);
+    }
+    return true;
+}
+
+bool compile_background(uint32_t targets, const FragOut* outs, gpu::Vec<uint8_t>& code) {
     code = gpu::Vec<uint8_t>{};
-    if (!targets || targets > kMaxColorTargets) return false;
+    uint8_t reg[kMaxColorTargets]{};
+    if (!targets || targets > kMaxColorTargets || !outs || !out_regs(outs, targets, reg)) return false;
     Sink s{code, kBackgroundMaxBytes};
     uint8_t b[32];
     for (uint32_t t = 0; t < targets; ++t) {
+        const FragOut& o = outs[t];
         Smp smp;
         smp.dst = temp(4), smp.data = temp(0), smp.dim = 2u, smp.nncoords = true;
         smp.image = shared(static_cast<uint16_t>(kTexStateDwords * t + 4u)), smp.sampler = shared(static_cast<uint16_t>(kTexStateDwords * t));
         if (!s.put(b, enc_mov(b, temp(0), kSrPixelX)) || !s.put(b, enc_mov(b, temp(1), kSrPixelY)) || !s.put(b, enc_smp(b, smp)))
             return false;
         const uint32_t pad = (8u - ((s.size() + 4u) & 7u)) & 7u;
-        if (!s.put(b, enc_wdf(b, 0u, pad)) || !s.put(b, enc_pack_u8888(b, temp(0), temp(4))) ||
-            !s.put(b, enc_mov(b, pixout(static_cast<uint16_t>(t)), temp(0), t + 1u == targets)))
+        if (!s.put(b, enc_wdf(b, 0u, pad))) return false;
+        if (o.fmt == OutFmt::kU8) {
+            if (!s.put(b, enc_pack_u8888(b, temp(0), temp(4))) || !s.put(b, enc_mov(b, pixout(reg[t]), temp(0), true))) return false;
+        } else if (o.fmt == OutFmt::kF16) {
+            for (uint32_t k = 0; 2u * k < o.chans; ++k) {
+                const uint32_t rpt = o.chans - 2u * k >= 2u ? 2u : 1u;
+                if (!s.put(b, enc_pck(b, temp(0), temp(static_cast<uint16_t>(4u + 2u * k)), PckFmt::kF16F16, false, false, rpt)) ||
+                    !s.put(b, enc_mov(b, pixout(static_cast<uint16_t>(reg[t] + k)), temp(0), true)))
+                    return false;
+            }
+        } else if (!s.put(b, enc_mov(b, pixout(reg[t]), temp(4), true))) {
             return false;
+        }
     }
     return s.put(b, enc_end_frag(b)) && s.pad16();
 }

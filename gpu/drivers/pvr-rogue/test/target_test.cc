@@ -303,6 +303,35 @@ int main() {
         assert(rt_format(RtFmt::kB5G5R5A1).packmode == kPbePackA1R5G5B5 && rt_format(RtFmt::kR8G8).bpp == 2u);
     }
 
+    // Output formats of the new targets (Mesa pvr_arch_job_common.c:38-79): F16 source with norm for fixed point
+    // wider than 8 bits and sRGB, raw F32 with norm clear
+    {
+        assert(pbe_state_word1(0x200000000ULL, kPbePackA2R10B10G10, false, true) == 0x00002700u);
+        assert(pbe_state_word1(0x200000000ULL, kPbePackF16F16F16F16, false, false) == 0x00000500u);
+        assert(pbe_state_word1(0x200000000ULL, kPbePackF32, true, false) == 0x00081b00u);
+        assert(rt_format(RtFmt::kSrgba8).gamma && rt_format(RtFmt::kSrgba8).src == RtSrc::kF16 && rt_format(RtFmt::kSbgra8).gamma);
+        assert(rt_format(RtFmt::kRgb10A2).src == RtSrc::kF16 && rt_format(RtFmt::kRgb10A2).norm && !rt_format(RtFmt::kRgb10A2).logic_ok);
+        assert(rt_format(RtFmt::kR32F).src == RtSrc::kF32 && !rt_format(RtFmt::kR32F).norm && rt_format(RtFmt::kR32F).is_float);
+        assert(rt_format(RtFmt::kRgba16F).bpp == 8u && rt_format(RtFmt::kR16F).bpp == 2u && rt_format(RtFmt::kRg16F).bpp == 4u);
+        assert(rt_out_dwords(rt_format(RtFmt::kRgba16F)) == 2u && rt_out_dwords(rt_format(RtFmt::kRg16F)) == 1u);
+        assert(rt_out_dwords(rt_format(RtFmt::kR16F)) == 1u && rt_out_dwords(rt_format(RtFmt::kR32F)) == 1u);
+        assert(rt_out_dwords(rt_format(RtFmt::kSrgba8)) == 2u && rt_out_dwords(rt_format(RtFmt::kRgba8)) == 1u);
+        // four output registers, first fit, two-register targets on even registers
+        uint8_t r[4]{};
+        const RtFmt a[] = {RtFmt::kRgba8, RtFmt::kRgba16F, RtFmt::kR8};
+        assert(rt_out_regs(a, 3, r) && r[0] == 0u && r[1] == 2u && r[2] == 1u);
+        const RtFmt b[] = {RtFmt::kRgba16F, RtFmt::kSrgba8};
+        assert(rt_out_regs(b, 2, r) && r[0] == 0u && r[1] == 2u);
+        const RtFmt c[] = {RtFmt::kRgba16F, RtFmt::kRgba8, RtFmt::kRgba16F};
+        assert(!rt_out_regs(c, 3, r));
+        const RtFmt d[] = {RtFmt::kR8, RtFmt::kRg16F, RtFmt::kR32F, RtFmt::kBgra8};
+        assert(rt_out_regs(d, 4, r) && r[0] == 0u && r[1] == 1u && r[2] == 2u && r[3] == 3u);
+        const RtFmt e[] = {RtFmt::kRgba8, RtFmt::kRgba8, RtFmt::kRgba8, RtFmt::kRgba16F};
+        assert(!rt_out_regs(e, 4, r));
+        // four pixel output registers per pixel for every target count (vendor capture 0x1ff9)
+        assert(usc_pixel_output_ctrl() == 0x00001ff9u);
+    }
+
     std::puts("pvr-rogue target geometry: ok");
     return 0;
 }

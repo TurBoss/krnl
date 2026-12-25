@@ -23,7 +23,7 @@ constexpr uint32_t kSubpixelBits = 4u;
 constexpr bool kEnableGpuPresent = true;
 using Result = fb::FbDev::RasterResult;
 
-// Colour formats the PBE packs from the program's U8 output (target.h rt_format)
+// Colour formats the PBE packs from the program's output (target.h rt_format)
 bool rt_fmt_of(abi::PipeFmt f, pvr::rogue::RtFmt& out) {
     using R = pvr::rogue::RtFmt;
     switch (f) {
@@ -34,9 +34,17 @@ bool rt_fmt_of(abi::PipeFmt f, pvr::rogue::RtFmt& out) {
     case abi::PipeFmt::kB5G5R5A1Unorm: out = R::kB5G5R5A1; return true;
     case abi::PipeFmt::kR8Unorm: out = R::kR8; return true;
     case abi::PipeFmt::kR8G8Unorm: out = R::kR8G8; return true;
+    case abi::PipeFmt::kR10G10B10A2Unorm: out = R::kRgb10A2; return true;
+    case abi::PipeFmt::kR16Float: out = R::kR16F; return true;
+    case abi::PipeFmt::kR16G16Float: out = R::kRg16F; return true;
+    case abi::PipeFmt::kR16G16B16A16Float: out = R::kRgba16F; return true;
+    case abi::PipeFmt::kR8G8B8A8Srgb: out = R::kSrgba8; return true;
+    case abi::PipeFmt::kB8G8R8A8Srgb: out = R::kSbgra8; return true;
+    case abi::PipeFmt::kR32Float: out = R::kR32F; return true;
     default: return false;
     }
 }
+bool rt_u8(pvr::rogue::RtFmt f) { return pvr::rogue::rt_format(f).src == pvr::rogue::RtSrc::kU8; }
 
 // Linear surfaces of gpu-srv start at their level and layer (pitch 0: the twiddled driver layout)
 bool clear_surface_supported(const P::State& st, const P::Surface& s) {
@@ -654,7 +662,7 @@ bool build_copy_program(pvr::rogue::usc::FragProgram& out) {
            out.uses_texture && out.texture_unit == 0u && out.input_count == 1u;
 }
 
-bool build_clear_program(uint8_t color_mask, pvr::rogue::usc::FragProgram& out) {
+bool build_clear_program(uint8_t color_mask, const pvr::rogue::usc::FragOut& fo, pvr::rogue::usc::FragProgram& out) {
     gpu::shader::Module m;
     m.stage = gpu::shader::Stage::kFragment;
     const uint32_t in = m.input(gpu::shader::Sem::kColor, 0);
@@ -662,9 +670,31 @@ bool build_clear_program(uint8_t color_mask, pvr::rogue::usc::FragProgram& out) 
     m.emit(gpu::shader::Op::kMov, gpu::shader::odst(o), gpu::shader::isrc(in));
     pvr::rogue::usc::FragBlend blend{};
     blend.color_mask = color_mask & 0xfu;
+    blend.out = fo;
     out = {};
     return !m.failed() && pvr::rogue::usc::compile_fragment(m, out, false, blend) &&
            out.input_count == 1u;
+}
+
+// Clear programs by colour mask and output, least recently used replaced
+struct ClearProg {
+    pvr::rogue::usc::FragOut out{};
+    uint8_t mask = 0;
+    bool valid = false;
+    uint32_t stamp = 0;
+    pvr::rogue::usc::FragProgram prog;
+};
+ClearProg g_clear_progs[16];
+uint32_t g_clear_clock = 0;
+const pvr::rogue::usc::FragProgram* clear_program(uint8_t mask, const pvr::rogue::usc::FragOut& fo) {
+    ClearProg* slot = &g_clear_progs[0];
+    for (ClearProg& c : g_clear_progs) {
+        if (c.valid && c.mask == mask && c.out == fo) return c.stamp = ++g_clear_clock, &c.prog;
+        if (!c.valid || (slot->valid && c.stamp < slot->stamp)) slot = &c;
+    }
+    slot->valid = build_clear_program(mask, fo, slot->prog);
+    slot->out = fo, slot->mask = mask, slot->stamp = ++g_clear_clock;
+    return slot->valid ? &slot->prog : nullptr;
 }
 
 Result hook_present(fb::FbDev* self, uintptr_t start, uint32_t pitch, const P::Rect& r) {
@@ -772,7 +802,8 @@ uint64_t hash_frag_consts(const pvr::rogue::usc::FragConsts& c) {
 using FragBlends = pvr::rogue::usc::FragBlend[pvr::rogue::usc::kMaxColorTargets];
 
 bool blend_eq(const pvr::rogue::usc::FragBlend& a, const pvr::rogue::usc::FragBlend& b) {
-    if (a.enable != b.enable || a.color_mask != b.color_mask || a.logic != b.logic || a.logic_op != b.logic_op) return false;
+    if (a.enable != b.enable || a.color_mask != b.color_mask || a.logic != b.logic || a.logic_op != b.logic_op || !(a.out == b.out))
+        return false;
     if (!a.enable) return true;
     return a.src_rgb == b.src_rgb && a.dst_rgb == b.dst_rgb && a.eq_rgb == b.eq_rgb &&
            a.src_a == b.src_a && a.dst_a == b.dst_a && a.eq_a == b.eq_a &&
@@ -949,13 +980,15 @@ const P::TexBinding* stipple_texture(const uint32_t (&pattern)[32]) {
 // Blending, colour mask and logic op of colour target t in format fmt; the reason when the program cannot do them
 const char* frag_blend(const P::State& st, uint32_t t, pvr::rogue::RtFmt fmt, pvr::rogue::usc::FragBlend& fb) {
     const P::Blend& b = st.blend[t];
+    const pvr::rogue::RtFormat rf = pvr::rogue::rt_format(fmt);
+    // GL 4.6 17.3.9: no logic op on float and sRGB targets, blending stays disabled
+    const bool no_logic = rf.is_float || rf.gamma;
     // the logic op works on the program's U8 output: exact for 8-bit channels only
-    if (b.logic && !pvr::rogue::rt_format(fmt).logic_ok) return "logic op on a target with channels other than 8 bits";
+    if (b.logic && !no_logic && !rf.logic_ok) return "logic op on a target with channels other than 8 bits";
     fb = {};
     fb.color_mask = b.color_mask & 0xfu;
-    // the targets are UNORM: the logic op replaces blending
     if (b.logic) {
-        fb.logic = true, fb.logic_op = static_cast<uint8_t>(b.logic_op);
+        if (!no_logic) fb.logic = true, fb.logic_op = static_cast<uint8_t>(b.logic_op);
     } else if (b.enable) {
         const auto factor_ok = [](abi::PipeBlendFactor f) {
             return static_cast<uint32_t>(f) <= static_cast<uint32_t>(abi::PipeBlendFactor::kSrcAlphaSaturate);
@@ -968,7 +1001,9 @@ const char* frag_blend(const P::State& st, uint32_t t, pvr::rogue::RtFmt fmt, pv
         fb.src_rgb = static_cast<uint8_t>(b.src_rgb), fb.dst_rgb = static_cast<uint8_t>(b.dst_rgb);
         fb.eq_rgb = static_cast<uint8_t>(b.eq_rgb);
         fb.src_a = static_cast<uint8_t>(b.src_a), fb.dst_a = static_cast<uint8_t>(b.dst_a), fb.eq_a = static_cast<uint8_t>(b.eq_a);
-        for (uint32_t k = 0; k < 4u; ++k) fb.color[k] = st.blend_color[k];
+        // fixed point targets take the constant colour clamped to [0, 1] (GL 4.6 section 17.3.6.1)
+        for (uint32_t k = 0; k < 4u; ++k)
+            fb.color[k] = !rf.norm ? st.blend_color[k] : st.blend_color[k] > 0.0f ? (st.blend_color[k] < 1.0f ? st.blend_color[k] : 1.0f) : 0.0f;
     }
     return nullptr;
 }
@@ -1013,9 +1048,7 @@ Result hook_raster(fb::FbDev* self, const P::State& st_in, const P::Draw& d) {
         const P::Surface& es = st.color[t];
         if (es.width != s.width || es.height != s.height)
             return decline("MRT target size mismatch");
-        if (!draw_target_va(es, extra_gvas[t - 1u], extra_fmts[t - 1u]) || pvr::rogue::rt_format(extra_fmts[t - 1u]).bpp != 4u ||
-            pvr::rogue::rt_format(fmt).bpp != 4u)
-            return decline("MRT target layout or format");
+        if (!draw_target_va(es, extra_gvas[t - 1u], extra_fmts[t - 1u])) return decline("MRT target layout or format");
     }
     FragBlends fb{};
     for (uint32_t t = 0; t < st.ncolor; ++t)
@@ -1028,6 +1061,11 @@ Result hook_raster(fb::FbDev* self, const P::State& st_in, const P::Draw& d) {
         tgt.extra_targets[t - 1u].gpu_va = extra_gvas[t - 1u];
         tgt.extra_targets[t - 1u].pitch = st.color[t].pitch;
         tgt.extra_targets[t - 1u].fmt = extra_fmts[t - 1u];
+    }
+    {
+        pvr::rogue::usc::FragOut outs[pvr::rogue::usc::kMaxColorTargets];
+        if (!pvr::rogue::raster::target_outputs(tgt, outs)) return decline("colour targets beyond the output registers");
+        for (uint32_t t = 0; t < st.ncolor; ++t) fb[t].out = outs[t];
     }
     if ((st.rs.flags & abi::kPipeRsOffsetFill) && !(kinds & (gpu::sw::kBatchLines | gpu::sw::kBatchPoints)) &&
         (st.rs.offset_factor != 0.0f || st.rs.offset_units != 0.0f)) {
@@ -1287,17 +1325,15 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
         uint64_t cgva = 0;
         const uint64_t cbytes = uint64_t{cs.pitch} * cs.height;
         if (!pvr::rogue::rt::host_to_gpu(cs.mem.vram, cbytes, cgva)) return decline("clear target mapping");
-        // one program per colour mask; depth and stencil alone write no colour
-        static pvr::rogue::usc::FragProgram clear_frag[16]{};
-        static bool compiled[16]{};
-        const uint8_t cmask = !want_color ? 0u : nomask ? 0xfu : static_cast<uint8_t>(st.blend[0].color_mask & 0xfu);
-        if (!compiled[cmask]) compiled[cmask] = build_clear_program(cmask, clear_frag[cmask]);
-        if (!compiled[cmask]) return decline("clear shader");
-        const pvr::rogue::usc::FragProgram& frag = clear_frag[cmask];
         pvr::rogue::RtFmt cfmt{};
         if (!rt_fmt_of(cs.fmt, cfmt) || !pvr::rogue::target_layout_ok(cfmt, cs.width, cs.pitch, cgva))
             return decline("clear target layout or format");
         pvr::rogue::raster::Target tgt{cgva, cs.width, cs.height, cs.pitch, cfmt};
+        // one program per colour mask and output format; depth and stencil alone write no colour
+        const uint8_t cmask = !want_color ? 0u : nomask ? 0xfu : static_cast<uint8_t>(st.blend[0].color_mask & 0xfu);
+        const pvr::rogue::usc::FragProgram* cp = clear_program(cmask, pvr::rogue::raster::target_output(tgt, 0u, 0u));
+        if (!cp) return decline("clear shader");
+        const pvr::rogue::usc::FragProgram& frag = *cp;
         if (want_depth) {
             const P::Surface& z = *zs;
             const float d = close_f(c.depth, c.depth)
@@ -1450,7 +1486,8 @@ bool hook_blit(fb::FbDev*, const P::Surface& dst, const P::Rect& dr,
     if (dst.mem.vram == src.mem.vram) return false;
     uint64_t dst_gva = 0u;
     pvr::rogue::RtFmt dfmt{};
-    if (!draw_target_va(dst, dst_gva, dfmt)) return false;
+    // the copy program writes the U8 output
+    if (!draw_target_va(dst, dst_gva, dfmt) || !rt_u8(dfmt)) return false;
 
     P::TexBinding tb{};
     if (!blit_source(src, filter, tb)) return false;
@@ -1537,7 +1574,7 @@ void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
                        abi::kPipeFeatTexFloat | abi::kPipeFeatTexCompressed |
                        abi::kPipeFeatTexRgtc | abi::kPipeFeatDepthFloat |
                        abi::kPipeFeatSrgb | abi::kPipeFeatShadow | abi::kPipeFeatTexOffset | abi::kPipeFeatIndepBlend;
-    c.features2      = abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2;
+    c.features2      = abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2 | abi::kPipeFeat2SrgbRender;
     c.max_tex_size   = has_8k ? 8192u : 4096u;
     c.max_tex3d_size = 2048u;
     c.max_cube_size  = has_8k ? 8192u : 4096u;
@@ -1567,20 +1604,20 @@ uint32_t hook_fmt_caps(fb::FbDev*, abi::PipeFmt fmt) {
     case abi::PipeFmt::kB5G5R5A1Unorm:
     case abi::PipeFmt::kR8Unorm:
     case abi::PipeFmt::kR8G8Unorm:
-        return abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter | abi::kFmtCapTexture;
-    case abi::PipeFmt::kB8G8R8A8Srgb:
+    case abi::PipeFmt::kB8G8R8A8Srgb: // F16 output, PBE gamma
     case abi::PipeFmt::kR8G8B8A8Srgb:
-    case abi::PipeFmt::kR16Unorm:
     case abi::PipeFmt::kR16Float:
-    case abi::PipeFmt::kR16G16Unorm:
     case abi::PipeFmt::kR16G16Float:
-    case abi::PipeFmt::kR32Float:
+    case abi::PipeFmt::kR16G16B16A16Float:
+    case abi::PipeFmt::kR10G10B10A2Unorm:
+    case abi::PipeFmt::kR32Float: // raw F32 output
+        return abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter | abi::kFmtCapTexture;
+    case abi::PipeFmt::kR16Unorm:
+    case abi::PipeFmt::kR16G16Unorm:
     case abi::PipeFmt::kR32G32Float:
     case abi::PipeFmt::kR9G9B9E5Float:
     case abi::PipeFmt::kR11G11B10Float:
-    case abi::PipeFmt::kR16G16B16A16Float:
     case abi::PipeFmt::kR16G16B16A16Unorm:
-    case abi::PipeFmt::kR10G10B10A2Unorm:
     case abi::PipeFmt::kR32G32B32A32Float:
     case abi::PipeFmt::kBc1Unorm:
     case abi::PipeFmt::kBc1Srgb:

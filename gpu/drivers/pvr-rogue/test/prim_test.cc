@@ -60,6 +60,10 @@ std::vector<Job> g_jobs;
 
 } // namespace
 
+namespace pvr::rogue {
+const RogueDevice* rogue_device() { return nullptr; }
+} // namespace pvr::rogue
+
 namespace pvr::rogue::raster {
 bool ready() { return true; }
 bool submit(const Target& t, const usc::FragProgram& f, const gpu::sw::RasterVertex* v, uint32_t n, const float* extra) {
@@ -77,6 +81,11 @@ uint32_t read_ocquery(uint16_t) { return 0; }
 namespace {
 
 int g_checks = 0, g_fail = 0;
+// one more failed check; PRIM_FAILFAST ends the run at the first (mutation runs)
+int failed_check() {
+    if (getenv("PRIM_FAILFAST")) std::exit(1);
+    return ++g_fail;
+}
 uint64_t g_pixels = 0, g_quads = 0;
 std::mt19937 g_rng(20261224u);
 bool g_verbose = false;
@@ -96,7 +105,8 @@ bool px_conv(abi::PipeFmt f, bool pack, const float* c, uint8_t* p, float* o) {
 #define PX_CASE(F)                                                                                                     \
     case abi::PipeFmt::F: pack ? FmtOps<abi::PipeFmt::F>::pack(c, p) : FmtOps<abi::PipeFmt::F>::unpack(p, o); return true;
         PX_CASE(kR8G8B8A8Unorm) PX_CASE(kB8G8R8A8Unorm) PX_CASE(kB5G6R5Unorm) PX_CASE(kB4G4R4A4Unorm)
-        PX_CASE(kB5G5R5A1Unorm) PX_CASE(kR8Unorm) PX_CASE(kR8G8Unorm)
+        PX_CASE(kB5G5R5A1Unorm) PX_CASE(kR8Unorm) PX_CASE(kR8G8Unorm) PX_CASE(kR10G10B10A2Unorm) PX_CASE(kR16Float)
+        PX_CASE(kR16G16Float) PX_CASE(kR16G16B16A16Float) PX_CASE(kR8G8B8A8Srgb) PX_CASE(kB8G8R8A8Srgb) PX_CASE(kR32Float)
 #undef PX_CASE
     default: return false;
     }
@@ -224,15 +234,20 @@ struct Case {
     const char* decline = nullptr; // the reason hook_raster has to decline with
     bool early = false;            // early fragment tests
     uint32_t pitch_pad = 0;        // pixels past the width in a row
-    uint32_t targets = 1;          // colour targets of kMrt, each with a blend kind (0 none, 1 alpha, 2 add, 3 modulate)
+    uint32_t targets = 1;          // colour targets of kMrt, each with a blend kind (0 none, 1 alpha, 2 add, 3 modulate,
+                                   // 4 constant colour, 5 destination alpha)
     uint8_t kinds[4]{}, masks[4] = {0xf, 0xf, 0xf, 0xf};
+    abi::PipeFmt fmts[4] = {abi::PipeFmt::kNone, abi::PipeFmt::kNone, abi::PipeFmt::kNone, abi::PipeFmt::kNone}; // kNone: fmt
+    float blend_color[4] = {};
+    Sh* fs_sh = nullptr; // the fragment shader of an earlier case (program cache)
 };
 
 // Blending of a colour target of kind k (Case::kinds)
 void target_blend(P::Blend& b, uint32_t k) {
     using F = abi::PipeBlendFactor;
-    static const F kSrc[4] = {F::kOne, F::kSrcAlpha, F::kOne, F::kDstColor}, kDst[4] = {F::kZero, F::kOneMinusSrcAlpha, F::kOne, F::kZero};
-    b.enable = k != 0, b.src_rgb = b.src_a = kSrc[k & 3], b.dst_rgb = b.dst_a = kDst[k & 3];
+    static const F kSrc[6] = {F::kOne, F::kSrcAlpha, F::kOne, F::kDstColor, F::kConstColor, F::kOneMinusDstAlpha},
+                   kDst[6] = {F::kZero, F::kOneMinusSrcAlpha, F::kOne, F::kZero, F::kOneMinusConstAlpha, F::kDstAlpha};
+    b.enable = k != 0, b.src_rgb = b.src_a = kSrc[k % 6], b.dst_rgb = b.dst_a = kDst[k % 6];
 }
 
 // Linear RGBA8 8x8 textures of the kTex2 program on units 0 and 1, nearest and repeating, in the model's memory
@@ -271,11 +286,13 @@ bool model_draw(uint8_t* target, uint32_t bytes, const char* name) {
             sw0[t] = R::pbe_state_word0(ct.gpu_va), sw1[t] = R::raster::target_pbe_state_word1(j.tgt, t);
         }
         const uint64_t pbe1 = R::raster::target_pbe_word1(j.tgt);
-        // several targets: the generated load-op program with the driver's shared words
+        // several targets or other outputs than U8: the generated load-op program with the driver's shared words
         gpu::Vec<uint8_t> bgp;
         uint32_t bgw[8u * R::usc::kMaxColorTargets];
         const uint32_t nbgw = R::raster::background_state(j.tgt, bgw);
-        if (nt > 1u && !R::usc::compile_background(nt, bgp)) {
+        const bool gen = R::raster::generated_loadop(j.tgt);
+        R::usc::FragOut outs[R::usc::kMaxColorTargets];
+        if (gen && (!R::raster::target_outputs(j.tgt, outs) || !R::usc::compile_background(nt, outs, bgp))) {
             std::printf("FAIL %s: load-op program\n", name);
             return false;
         }
@@ -342,7 +359,7 @@ bool model_draw(uint8_t* target, uint32_t bytes, const char* name) {
                     if (!any) continue;
                     rogue_model::Quad q = base;
                     rogue_model::Usc lop(q, tmem);
-                    if (nt > 1u) {
+                    if (gen) {
                         rogue_model::Quad bq{};
                         for (uint32_t i = 0; i < nbgw; ++i) bq.shared[i] = bgw[i];
                         for (uint32_t l = 0; l < 4; ++l) bq.x[l] = float(qx + int32_t(l & 1)), bq.y[l] = float(qy + int32_t(l >> 1));
@@ -353,10 +370,10 @@ bool model_draw(uint8_t* target, uint32_t bytes, const char* name) {
                         }
                         for (uint32_t l = 0; l < 4; ++l) {
                             q.x[l] = bq.x[l], q.y[l] = bq.y[l];
-                            for (uint32_t t = 0; t < nt; ++t) q.pixout[t][l] = bq.pixout[t][l];
+                            for (uint32_t r = 0; r < 4; ++r) q.pixout[r][l] = bq.pixout[r][l];
                         }
                     }
-                    for (uint32_t l = 0; l < 4 && nt == 1u; ++l) {
+                    for (uint32_t l = 0; l < 4 && !gen; ++l) {
                         const int32_t x = qx + int32_t(l & 1), y = qy + int32_t(l >> 1);
                         q.x[l] = float(x), q.y[l] = float(y);
                         float bg[4];
@@ -379,12 +396,17 @@ bool model_draw(uint8_t* target, uint32_t bytes, const char* name) {
                     for (uint32_t l = 0; l < 4; ++l) {
                         const int32_t x = qx + int32_t(l & 1), y = qy + int32_t(l >> 1);
                         if (!cov[l] || (q.feedback && !q.fed[l])) continue;
-                        for (uint32_t t = 0; t < nt; ++t)
-                            if (!rogue_model::pbe_write(tmem, pbe0[t], pbe1, sw0[t], sw1[t], uint32_t(x), uint32_t(y),
-                                                        q.pixout[sw1[t] >> 14 & 3u][l])) {
+                        for (uint32_t t = 0; t < nt; ++t) {
+                            const uint32_t pos = sw1[t] >> 14 & 3u, src[2] = {q.pixout[pos][l], pos < 3 ? q.pixout[pos + 1][l] : 0u};
+                            if ((sw1[t] >> 16 & 7u) != t) {
+                                std::printf("FAIL %s: MRT index of target %u\n", name, t);
+                                return false;
+                            }
+                            if (!rogue_model::pbe_write(tmem, pbe0[t], pbe1, sw0[t], sw1[t], uint32_t(x), uint32_t(y), src)) {
                                 std::printf("FAIL %s: PBE store of target %u at %d,%d\n", name, t, x, y);
                                 return false;
                             }
+                        }
                         ++g_pixels;
                     }
                 }
@@ -404,31 +426,62 @@ void ppm(const char* name, const uint8_t* img) {
     std::fclose(f);
 }
 
+// Channel k of pixel p in format f against the software pipe: the stored field of fixed point formats in steps (tol of
+// 255 for 8 bits and more, one step for 2 to 6 bits, exact for 1 bit), half and single floats as values within tol / 255
+// (relative above 1); one_step: one step of every fixed point width, floats exact. Returns the deviation in
+// tolerances, above 1 fails
+float chan_dev(abi::PipeFmt f, const gpu::sw::ChanLayout& lay, uint32_t k, const uint8_t* ref, const uint8_t* hw, uint32_t tol,
+               bool one_step = false) {
+    if (!lay.bits[k]) return 0.0f;
+    const P::FmtInfo& info = P::fmt_info(f);
+    if (info.kind == P::kFloat) {
+        float fr[4], fh[4];
+        px_conv(f, false, nullptr, const_cast<uint8_t*>(ref), fr), px_conv(f, false, nullptr, const_cast<uint8_t*>(hw), fh);
+        if (fr[k] != fr[k] || fh[k] != fh[k]) return fr[k] != fr[k] && fh[k] != fh[k] ? 0.0f : 1e9f;
+        const float d = std::abs(fr[k] - fh[k]);
+        if (one_step || !tol) return d > 0.0f ? 1e9f : 0.0f;
+        return d / (float(tol) / 255.0f * std::max(1.0f, std::abs(fr[k])));
+    }
+    uint64_t vr = 0, vh = 0;
+    std::memcpy(&vr, ref, info.bytes), std::memcpy(&vh, hw, info.bytes);
+    const uint64_t m = (uint64_t{1} << lay.bits[k]) - 1u;
+    const float d = std::abs(float((vr >> lay.off[k]) & m) - float((vh >> lay.off[k]) & m));
+    const float t = one_step ? 1.0f : lay.bits[k] >= 8u ? std::round(float(tol) * float(m) / 255.0f) : lay.bits[k] >= 2u ? 1.0f : 0.0f;
+    return t > 0.0f ? d / t : d > 0.0f ? 1e9f : 0.0f;
+}
+
 // Vertices: position (clip space), colour, generic 0 (.w: point size)
 bool run_case(const Case& c, const std::vector<float>& verts) {
     if (const char* only = getenv("PRIM_ONLY"); only && std::strcmp(only, c.name)) return true;
     ++g_checks;
-    const uint32_t bpp = fmt_bytes(c.fmt), pitch = (kW + c.pitch_pad) * bpp, plane = kH * pitch, nt = c.targets;
-    std::vector<uint8_t> ref(nt * plane), hw(nt * plane);
+    const uint32_t nt = c.targets;
+    abi::PipeFmt fmt[4];
+    uint32_t bpp[4], pitch[4], plane[4], at0[4], total = 0;
+    for (uint32_t t = 0; t < nt; ++t) {
+        fmt[t] = c.fmts[t] != abi::PipeFmt::kNone ? c.fmts[t] : c.fmt;
+        bpp[t] = fmt_bytes(fmt[t]), pitch[t] = (kW + c.pitch_pad) * bpp[t], plane[t] = kH * pitch[t], at0[t] = total;
+        total += (plane[t] + 63u) & ~63u;
+    }
+    std::vector<uint8_t> ref(total), hw(total);
     for (uint32_t t = 0; t < nt; ++t)
         for (uint32_t y = 0; y < kH; ++y)
             for (uint32_t x = 0; x < kW; ++x) {
-                const uint32_t b = background(x + 13 * t, y + 7 * t), at = t * plane + y * pitch + x * bpp;
+                const uint32_t b = background(x + 13 * t, y + 7 * t), at = at0[t] + y * pitch[t] + x * bpp[t];
                 const float bc[4] = {float(b & 255) / 255.0f, float(b >> 8 & 255) / 255.0f, float(b >> 16 & 255) / 255.0f, float(b >> 24) / 255.0f};
-                px_conv(c.fmt, true, bc, &ref[at], nullptr);
-                std::memcpy(&hw[at], &ref[at], bpp);
+                px_conv(fmt[t], true, bc, &ref[at], nullptr);
+                std::memcpy(&hw[at], &ref[at], bpp[t]);
             }
     P::State st;
     st.ncolor = nt;
     for (uint32_t t = 0; t < nt; ++t) {
-        st.color[t].fmt = c.fmt, st.color[t].width = kW, st.color[t].height = kH, st.color[t].pitch = pitch;
-        st.color[t].mem = {reinterpret_cast<uintptr_t>(ref.data() + t * plane), plane};
+        st.color[t].fmt = fmt[t], st.color[t].width = kW, st.color[t].height = kH, st.color[t].pitch = pitch[t];
+        st.color[t].mem = {reinterpret_cast<uintptr_t>(ref.data() + at0[t]), plane[t]};
     }
     st.vp = {0, 0, float(kW), float(kH), 0, 1};
     st.rs = c.rs;
     st.rs.subpixel_bits = 4; // the reference on the card's grid
     Sh* vs = vs_shader(c.psize);
-    Sh* fs = fs_shader(c.fs, c.gen, c.early, nt);
+    Sh* fs = c.fs_sh ? c.fs_sh : fs_shader(c.fs, c.gen, c.early, nt);
     if (c.fs == Fs::kTex2)
         for (uint32_t u = 0; u < 2; ++u) st.tex[1][u] = user_texture(u);
     if (c.fs == Fs::kTexU1) st.tex[1][1] = user_texture(1);
@@ -444,16 +497,17 @@ bool run_case(const Case& c, const std::vector<float>& verts) {
         b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
     }
     for (uint32_t t = 1; t < nt; ++t) target_blend(st.blend[t], c.kinds[t]), st.blend[t].color_mask = c.masks[t];
-    if (nt > 1) target_blend(st.blend[0], c.kinds[0]);
+    if (nt > 1 || c.kinds[0]) target_blend(st.blend[0], c.kinds[0]);
     for (uint32_t t = 0; t < nt && c.logic; ++t) st.blend[t].logic = true, st.blend[t].logic_op = static_cast<abi::PipeLogicOp>(c.logic - 1u);
     st.blend[0].color_mask = nt > 1 ? c.masks[0] : c.mask;
+    for (uint32_t k = 0; k < 4; ++k) st.blend_color[k] = c.blend_color[k];
     P::Draw d;
     d.prim = c.prim, d.count = c.count;
     if (!gpu::sw::sw_pipe_draw(nullptr, UINT64_MAX, st, d)) {
         std::printf("FAIL %s: software pipe\n", c.name);
-        return ++g_fail, false;
+        return failed_check(), false;
     }
-    for (uint32_t t = 0; t < nt; ++t) st.color[t].mem = {reinterpret_cast<uintptr_t>(hw.data() + t * plane), plane};
+    for (uint32_t t = 0; t < nt; ++t) st.color[t].mem = {reinterpret_cast<uintptr_t>(hw.data() + at0[t]), plane[t]};
     st.rs.subpixel_bits = 0; // the driver brings its grid
     fb::FbDev dev{};
     g_jobs.clear();
@@ -462,45 +516,48 @@ bool run_case(const Case& c, const std::vector<float>& verts) {
         if (r == Result::kDeclined && dev.pipe_reason && !std::strcmp(dev.pipe_reason, c.decline)) return true;
         std::printf("FAIL %s: expected the decline \"%s\", got %s\n", c.name, c.decline,
                     r == Result::kDeclined ? dev.pipe_reason : "no decline");
-        return ++g_fail, false;
+        return failed_check(), false;
     }
     if (r != Result::kSubmitted) {
         std::printf("FAIL %s: hook_raster %s: %s\n", c.name, r == Result::kDeclined ? "declined" : "failed",
                     dev.pipe_reason ? dev.pipe_reason : "?");
-        return ++g_fail, false;
+        return failed_check(), false;
     }
-    if (!model_draw(hw.data(), uint32_t(hw.size()), c.name)) return ++g_fail, false;
-    // channels in steps of the target format: tol for 8 bits, one step for 4 to 6 bits (8 to N bit rounding twice)
-    gpu::sw::ChanLayout lay{};
-    gpu::sw::chan_layout(c.fmt, lay);
+    if (!model_draw(hw.data(), uint32_t(hw.size()), c.name)) return failed_check(), false;
     std::vector<uint8_t> ref8(nt * kW * kH * 4), hw8(nt * kW * kH * 4);
-    uint32_t bad = 0, worst = 0, wx = 0, wy = 0;
+    uint32_t bad = 0, wx = 0, wy = 0, wt = 0;
+    float worst = 0.0f;
     for (uint32_t i = 0; i < nt * kW * kH; ++i) {
+        const uint32_t t = i / (kW * kH);
+        gpu::sw::ChanLayout lay{};
+        gpu::sw::chan_layout(fmt[t], lay);
         float fr[4], fh[4];
-        const uint32_t at = (i / (kW * kH)) * plane + (i / kW % kH) * pitch + (i % kW) * bpp;
-        px_conv(c.fmt, false, nullptr, &ref[at], fr);
-        px_conv(c.fmt, false, nullptr, &hw[at], fh);
-        uint32_t dmax = 0, over = 0;
+        const uint32_t at = at0[t] + (i / kW % kH) * pitch[t] + (i % kW) * bpp[t];
+        px_conv(fmt[t], false, nullptr, &ref[at], fr);
+        px_conv(fmt[t], false, nullptr, &hw[at], fh);
+        float dmax = 0.0f;
         for (uint32_t k = 0; k < 4; ++k) {
-            ref8[i * 4 + k] = uint8_t(std::nearbyint(fr[k] * 255.0f)), hw8[i * 4 + k] = uint8_t(std::nearbyint(fh[k] * 255.0f));
-            if (!lay.bits[k]) continue;
-            const float steps = float((1u << lay.bits[k]) - 1u);
-            const uint32_t dd = uint32_t(std::abs(std::nearbyint(fr[k] * steps) - std::nearbyint(fh[k] * steps)));
-            dmax = std::max(dmax, dd);
-            over |= dd > (lay.bits[k] >= 8u ? c.tol : lay.bits[k] >= 4u ? 1u : 0u);
+            ref8[i * 4 + k] = uint8_t(std::nearbyint(std::fmin(std::fmax(fr[k], 0.0f), 1.0f) * 255.0f));
+            hw8[i * 4 + k] = uint8_t(std::nearbyint(std::fmin(std::fmax(fh[k], 0.0f), 1.0f) * 255.0f));
+            dmax = std::max(dmax, chan_dev(fmt[t], lay, k, &ref[at], &hw[at], c.tol));
         }
-        bad += over;
-        if (dmax > worst) worst = dmax, wx = i % kW, wy = i / kW;
+        bad += dmax > 1.0f;
+        if (dmax > worst) worst = dmax, wx = i % kW, wy = i / kW % kH, wt = t;
     }
     ppm((std::string(c.name) + "_ref").c_str(), ref8.data()), ppm((std::string(c.name) + "_hw").c_str(), hw8.data());
     if (bad > c.bad_ok) {
         uint32_t a, b;
-        std::memcpy(&a, &ref8[(wy * kW + wx) * 4], 4), std::memcpy(&b, &hw8[(wy * kW + wx) * 4], 4);
-        std::printf("FAIL %s: %u pixels differ by more than %u, worst %u at %u,%u (software %08x, model %08x)\n", c.name, bad,
-                    c.tol, worst, wx, wy, a, b);
-        return ++g_fail, false;
+        const uint32_t i = (wt * kH + wy) * kW + wx;
+        std::memcpy(&a, &ref8[i * 4], 4), std::memcpy(&b, &hw8[i * 4], 4);
+        std::printf("FAIL %s (format %u): %u pixels differ by more than %u, worst %.2f tolerances at %u,%u of target %u (software %08x, model %08x)\n",
+                    c.name, unsigned(fmt[wt]), bad, c.tol, worst, wx, wy, wt, a, b);
+        if (getenv("PRIM_DBG")) {
+            for (uint32_t t = 0; t < nt; ++t) std::printf(" t%u fmt %u kind %u mask %x\n", t, unsigned(fmt[t]), c.kinds[t], c.masks[t]);
+            std::printf(" count %u logic %u\n", c.count, c.logic);
+        }
+        return failed_check(), false;
     }
-    if (g_verbose) std::printf("ok %s: worst %u, %u above\n", c.name, worst, bad);
+    if (g_verbose) std::printf("ok %s: worst %.2f, %u above\n", c.name, worst, bad);
     return true;
 }
 
@@ -616,7 +673,7 @@ void stipple_units() {
     for (uint32_t u = 0; u < 2; ++u) {
         uint64_t off;
         uint8_t* cpu;
-        if (!R::rt::sys_take(64 * 4, off, cpu)) return void(++g_fail);
+        if (!R::rt::sys_take(64 * 4, off, cpu)) return void(failed_check());
         g_texels[u] = reinterpret_cast<uint32_t*>(cpu);
         for (uint32_t k = 0; k < 64; ++k) g_texels[u][k] = static_cast<uint32_t>(g_rng()) | 0xff000000u;
     }
@@ -673,22 +730,90 @@ void mixed_inputs() {
     }
 }
 
-// Several colour targets: blending and colour masks per target, logic ops on all, the load-op of every target
+// Colours outside [0, 1]: fixed point targets clamp them before blending and storing, float targets keep them
+std::vector<float> wide_colours(std::vector<float> v) {
+    for (size_t i = 0; i < v.size(); i += 12)
+        for (size_t k = 4; k < 8; ++k) v[i + k] = v[i + k] * 2.0f - 0.5f;
+    return v;
+}
+
+const abi::PipeFmt kTargetFmts[] = {abi::PipeFmt::kR8G8B8A8Unorm, abi::PipeFmt::kB8G8R8A8Unorm, abi::PipeFmt::kB5G6R5Unorm,
+                                    abi::PipeFmt::kB4G4R4A4Unorm, abi::PipeFmt::kB5G5R5A1Unorm, abi::PipeFmt::kR8Unorm,
+                                    abi::PipeFmt::kR8G8Unorm, abi::PipeFmt::kR10G10B10A2Unorm, abi::PipeFmt::kR16Float,
+                                    abi::PipeFmt::kR16G16Float, abi::PipeFmt::kR16G16B16A16Float, abi::PipeFmt::kR8G8B8A8Srgb,
+                                    abi::PipeFmt::kB8G8R8A8Srgb, abi::PipeFmt::kR32Float};
+// fixed point channels other than 8 bits: the logic op on the U8 output would not be exact
+bool logic_declined(abi::PipeFmt f) {
+    return f == abi::PipeFmt::kB5G6R5Unorm || f == abi::PipeFmt::kB4G4R4A4Unorm || f == abi::PipeFmt::kB5G5R5A1Unorm ||
+           f == abi::PipeFmt::kR10G10B10A2Unorm;
+}
+
+// Output registers of a target: four F16 channels take two (Mesa pvr_formats.c:57 accumulation sizes)
+uint32_t out_dwords(abi::PipeFmt f) {
+    return f == abi::PipeFmt::kR16G16B16A16Float || f == abi::PipeFmt::kR10G10B10A2Unorm || f == abi::PipeFmt::kR8G8B8A8Srgb ||
+                   f == abi::PipeFmt::kB8G8R8A8Srgb
+               ? 2u
+               : 1u;
+}
+// targets in four output registers, first fit, two register targets on even registers (Mesa pvr_arch_mrt.c:56-80)
+bool outputs_fit(const abi::PipeFmt* f, uint32_t n) {
+    uint32_t used = 0;
+    for (uint32_t t = 0; t < n; ++t) {
+        const uint32_t size = out_dwords(f[t]), mask = (1u << size) - 1u;
+        uint32_t r = 0;
+        while (r + size <= 4u && (used >> r & mask)) r += size;
+        if (r + size > 4u) return false;
+        used |= mask << r;
+    }
+    return true;
+}
+
+// Several colour targets of the same or mixed formats: blending and colour masks per target, logic ops on all, the
+// load-op of every target; targets beyond the four output registers are declined
 void color_targets() {
-    for (int i = 0; i < 48; ++i) {
+    for (int i = 0; i < 96; ++i) {
         Case c("colour targets");
         c.fs = Fs::kMrt, c.targets = 2 + rnd(3), c.count = 3 * (1 + rnd(4));
         c.fmt = rnd(2) ? abi::PipeFmt::kR8G8B8A8Unorm : abi::PipeFmt::kB8G8R8A8Unorm;
+        bool no_logic = false;
         for (uint32_t t = 0; t < c.targets; ++t) {
-            c.kinds[t] = i % 4 ? static_cast<uint8_t>(rnd(4)) : 0;
+            c.kinds[t] = i % 4 ? static_cast<uint8_t>(rnd(6)) : 0;
             c.masks[t] = i % 3 == 2 ? static_cast<uint8_t>(rnd(16)) : 0xf;
+            c.fmts[t] = i < 48 ? c.fmt : kTargetFmts[rnd(sizeof(kTargetFmts) / sizeof(kTargetFmts[0]))];
+            no_logic |= logic_declined(c.fmts[t]);
         }
         if (i % 8 == 7) c.logic = 1 + rnd(16);
-        run_case(c, random_verts(c.count, true, 1.0f, 1, 1));
+        if (c.logic && no_logic)
+            c.decline = "logic op on a target with channels other than 8 bits";
+        else if (!outputs_fit(c.fmts, c.targets))
+            c.decline = "colour targets beyond the output registers";
+        // overlapping triangles blend in the output registers (U8 for narrow formats) where the software pipe
+        // re-reads the stored target: one more rounding step at some pixels
+        if (i >= 48) c.bad_ok = 4;
+        const std::vector<float> v = random_verts(c.count, true, 1.0f, 1, 1);
+        run_case(c, i >= 48 && i % 2 ? wide_colours(v) : v);
     }
     Case n("colour targets of a 16-bit format");
-    n.fs = Fs::kMrt, n.targets = 2, n.count = 3, n.fmt = abi::PipeFmt::kB5G6R5Unorm, n.decline = "MRT target layout or format";
+    n.fs = Fs::kMrt, n.targets = 2, n.count = 3, n.fmt = abi::PipeFmt::kB5G6R5Unorm;
     run_case(n, random_verts(3, true, 1.0f, 1, 1));
+    Case h("colour targets of half floats");
+    h.fs = Fs::kMrt, h.targets = 2, h.count = 6, h.fmt = abi::PipeFmt::kR16G16B16A16Float, h.kinds[0] = 1, h.kinds[1] = 2;
+    run_case(h, random_verts(6, true, 1.0f, 1, 1));
+    // a clamped target before one that keeps colours beyond [0, 1]
+    const abi::PipeFmt pairs[][2] = {{abi::PipeFmt::kR8G8B8A8Srgb, abi::PipeFmt::kR16G16B16A16Float},
+                                     {abi::PipeFmt::kR8G8B8A8Unorm, abi::PipeFmt::kR32Float},
+                                     {abi::PipeFmt::kR10G10B10A2Unorm, abi::PipeFmt::kR16Float}};
+    for (const auto& pr : pairs)
+        for (uint8_t k = 0; k < 2; ++k) {
+            Case w("colour targets of clamped and float formats");
+            w.fs = Fs::kMrt, w.targets = 2, w.count = 6, w.fmt = pr[0], w.fmts[0] = pr[0], w.fmts[1] = pr[1];
+            w.kinds[0] = k ? 2 : 0, w.kinds[1] = k ? 2 : 0;
+            run_case(w, wide_colours(random_verts(w.count, true, 1.0f, 1, 1)));
+        }
+    Case o("colour targets beyond the output registers");
+    o.fs = Fs::kMrt, o.targets = 3, o.count = 3, o.fmt = abi::PipeFmt::kR16G16B16A16Float;
+    o.decline = "colour targets beyond the output registers";
+    run_case(o, random_verts(3, true, 1.0f, 1, 1));
 }
 
 // Colour clear through the raster path against the software pipe's packed clear value, one format step
@@ -704,56 +829,68 @@ bool run_clear(abi::PipeFmt fmt, uint32_t pitch_pad = 0, const char* decline = n
     // mask 0x10: kPipeClearNoMasks, else the colour mask of the state
     cl.mask = abi::kPipeClearColor | (mask & 0x10 ? abi::kPipeClearNoMasks : 0u);
     st.blend[0].color_mask = mask & 0xf;
-    for (float& v : cl.color) v = rndf(0, 1);
+    // beyond [0, 1]: fixed point targets clamp, float targets keep the value
+    for (float& v : cl.color) v = rndf(-0.5f, 1.5f);
     uint8_t ref[16]{};
     fb::FbDev dev{};
     g_jobs.clear();
     if (decline) {
         if (hook_clear(&dev, st, cl) == Result::kDeclined && dev.pipe_reason && !std::strcmp(dev.pipe_reason, decline)) return true;
         std::printf("FAIL target format clear: expected the decline \"%s\", got %s\n", decline, dev.pipe_reason ? dev.pipe_reason : "none");
-        return ++g_fail, false;
+        return failed_check(), false;
     }
     if (!gpu::sw::sw_pack_clear(fmt, cl, ref) || hook_clear(&dev, st, cl) != Result::kSubmitted ||
         !model_draw(hw.data(), uint32_t(hw.size()), "target format clear")) {
         std::printf("FAIL target format clear: %s\n", dev.pipe_reason ? dev.pipe_reason : "software pipe or model");
-        return ++g_fail, false;
+        return failed_check(), false;
     }
+    // the channels the mask leaves out keep the old pixel
     gpu::sw::ChanLayout lay{};
     gpu::sw::chan_layout(fmt, lay);
-    float fr[4], old[4];
-    std::vector<uint8_t> before(bpp, 0x5a);
-    px_conv(fmt, false, nullptr, ref, fr);
-    px_conv(fmt, false, nullptr, before.data(), old);
+    uint64_t want = 0;
+    std::memcpy(&want, ref, bpp);
     for (uint32_t k = 0; k < 4 && !(mask & 0x10); ++k)
-        if (!(mask >> k & 1)) fr[k] = old[k];
-    for (uint32_t i = 0; i < kW * kH; ++i) {
-        float fh[4];
-        px_conv(fmt, false, nullptr, &hw[(i / kW) * pitch + (i % kW) * bpp], fh);
-        for (uint32_t k = 0; k < 4; ++k) {
-            const float steps = float((1u << lay.bits[k]) - 1u);
-            if (lay.bits[k] && std::abs(std::nearbyint(fr[k] * steps) - std::nearbyint(fh[k] * steps)) > 1.0f) {
-                std::printf("FAIL target format clear: pixel %u,%u channel %u: %f against %f\n", i % kW, i / kW, k, fh[k], fr[k]);
-                return ++g_fail, false;
-            }
+        if (!(mask >> k & 1) && lay.bits[k]) {
+            const uint64_t m = ((uint64_t{1} << lay.bits[k]) - 1u) << lay.off[k];
+            want = (want & ~m) | (0x5a5a5a5a5a5a5a5aull & m);
         }
+    uint8_t wpx[16]{};
+    std::memcpy(wpx, &want, bpp);
+    // fixed point within one step (8 bits rounded twice for narrow channels, F16 then the target for 10-bit and sRGB),
+    // half and single floats exact
+    for (uint32_t i = 0; i < kW * kH; ++i) {
+        const uint8_t* px = &hw[(i / kW) * pitch + (i % kW) * bpp];
+        for (uint32_t k = 0; k < 4; ++k)
+            if (chan_dev(fmt, lay, k, wpx, px, 1u, true) > 1.0f) {
+                std::printf("FAIL target format clear (format %u): pixel %u,%u channel %u\n", unsigned(fmt), i % kW, i / kW, k);
+                return failed_check(), false;
+            }
     }
     return true;
 }
 
-// Colour formats the PBE packs: plain, blended and masked triangles and logic ops through the model's load-op and
-// PBE; logic ops on channels other than 8 bits are declined
+
+// Colour formats the PBE packs: plain, blended (also with constant colours and colours outside [0, 1]) and masked
+// triangles and logic ops through the model's load-op and PBE; logic ops on fixed point channels other than 8 bits are
+// declined, on float and sRGB targets they have no effect (GL 4.6 section 17.3.9)
 void formats() {
-    const abi::PipeFmt fmts[] = {abi::PipeFmt::kB8G8R8A8Unorm, abi::PipeFmt::kB5G6R5Unorm, abi::PipeFmt::kB4G4R4A4Unorm,
-                                 abi::PipeFmt::kB5G5R5A1Unorm, abi::PipeFmt::kR8Unorm, abi::PipeFmt::kR8G8Unorm};
-    for (const abi::PipeFmt f : fmts) {
-        const bool narrow = f == abi::PipeFmt::kB5G6R5Unorm || f == abi::PipeFmt::kB4G4R4A4Unorm || f == abi::PipeFmt::kB5G5R5A1Unorm;
-        for (int i = 0; i < 16; ++i) {
+    for (const abi::PipeFmt f : kTargetFmts) {
+        for (int i = 0; i < 20; ++i) {
             Case c("target formats");
             c.fmt = f, c.prim = abi::PipePrim::kTriangles, c.count = 3 * (1 + rnd(4));
-            c.blend = i % 4 == 1, c.logic = i % 4 == 3 ? 1 + rnd(16) : 0;
-            c.mask = i % 4 == 2 ? static_cast<uint8_t>(rnd(16)) : 0xf;
-            if (c.logic && narrow) c.decline = "logic op on a target with channels other than 8 bits";
-            run_case(c, random_verts(c.count, true, 1.0f, 1, 1));
+            c.blend = i % 5 == 1 || i % 5 == 4, c.logic = i % 5 == 3 ? 1 + rnd(16) : 0;
+            c.mask = i % 5 == 2 ? static_cast<uint8_t>(rnd(16)) : 0xf;
+            if (c.logic && logic_declined(f)) c.decline = "logic op on a target with channels other than 8 bits";
+            std::vector<float> v = random_verts(c.count, true, 1.0f, 1, 1);
+            if (i % 5 == 4) {
+                // constant colour or destination alpha factors and colours beyond [0, 1]
+                c.blend = false, c.targets = 1, c.fs = Fs::kColor, v = wide_colours(v);
+                c.kinds[0] = i % 10 == 4 ? 4 : 5;
+                for (float& k : c.blend_color) k = rndf(-0.5f, 1.5f);
+            } else if (i % 10 == 5) {
+                v = wide_colours(v);
+            }
+            run_case(c, v);
         }
         Case p("target format lines");
         p.fmt = f, p.prim = abi::PipePrim::kLineStrip, p.count = 2 + rnd(6), p.fs = Fs::kFragCoord;
@@ -763,31 +900,145 @@ void formats() {
     }
     // formats the PBE is not given and rows of an odd pixel count
     Case u("unsupported target format");
-    u.fmt = abi::PipeFmt::kR16G16B16A16Float, u.count = 3, u.decline = "target layout or format";
+    u.fmt = abi::PipeFmt::kR16G16B16A16Unorm, u.count = 3, u.decline = "target layout or format";
     run_case(u, random_verts(u.count, true, 1.0f, 1, 1));
     Case o("odd target pitch");
     o.fmt = abi::PipeFmt::kB5G6R5Unorm, o.count = 3, o.pitch_pad = 1, o.decline = "target layout or format";
     run_case(o, random_verts(o.count, true, 1.0f, 1, 1));
-    run_clear(abi::PipeFmt::kR16G16B16A16Float, 0, "clear target layout or format");
+    run_clear(abi::PipeFmt::kR16G16B16A16Unorm, 0, "clear target layout or format");
     run_clear(abi::PipeFmt::kB5G6R5Unorm, 1, "clear target layout or format");
+}
+
+// The compiled program cache: one shader through draws that differ in a single key field each (colour mask, blending,
+// logic op, its operation, the target's output format), every draw against the software pipe
+void program_cache() {
+    Sh* fs = fs_shader(Fs::kColor);
+    struct Step { abi::PipeFmt fmt; uint8_t mask; bool blend; uint32_t logic; };
+    const Step steps[] = {
+        {abi::PipeFmt::kR8G8B8A8Unorm, 0xf, false, 0}, {abi::PipeFmt::kR8G8B8A8Unorm, 0x5, false, 0},
+        {abi::PipeFmt::kR8G8B8A8Unorm, 0x5, true, 0},  {abi::PipeFmt::kR8G8B8A8Unorm, 0xf, true, 0},
+        {abi::PipeFmt::kR8G8B8A8Unorm, 0xf, false, 7}, {abi::PipeFmt::kR8G8B8A8Unorm, 0xf, false, 4},
+        {abi::PipeFmt::kR8G8B8A8Unorm, 0xf, false, 0}, {abi::PipeFmt::kR16G16B16A16Float, 0xf, false, 0},
+        {abi::PipeFmt::kR32Float, 0xf, false, 0},      {abi::PipeFmt::kR16G16B16A16Float, 0xf, true, 0},
+        {abi::PipeFmt::kR8G8B8A8Srgb, 0xf, true, 0},   {abi::PipeFmt::kR8G8B8A8Unorm, 0xf, true, 0},
+    };
+    for (const Step& st : steps) {
+        Case c("program cache");
+        c.fmt = st.fmt, c.mask = st.mask, c.blend = st.blend, c.logic = st.logic, c.fs = Fs::kColor, c.fs_sh = fs;
+        c.count = 6;
+        run_case(c, wide_colours(random_verts(c.count, true, 1.0f, 1, 1)));
+    }
+}
+
+// Clear programs by colour mask and output: each lookup, also after replacements, equals a fresh compile
+void clear_cache() {
+    using O = R::usc::OutFmt;
+    const R::usc::FragOut outs[] = {{O::kU8, 4u, 0u}, {O::kF16, 4u, 0u}, {O::kF16, 1u, 0u}, {O::kF32, 1u, 0u},
+                                    {O::kF16, 4u, 0u, true, true}};
+    for (uint32_t round = 0; round < 2; ++round)
+        for (uint32_t i = 0; i < 40; ++i) {
+            ++g_checks;
+            const uint8_t mask = static_cast<uint8_t>(i % 3 == 0 ? 0u : (i * 7u) & 0xfu);
+            const R::usc::FragOut& fo = outs[i % 5];
+            const R::usc::FragProgram* p = clear_program(mask, fo);
+            R::usc::FragProgram want{};
+            if (!p || !build_clear_program(mask, fo, want) || p->bytes() != want.bytes() ||
+                std::memcmp(p->code.data(), want.code.data(), want.bytes())) {
+                std::printf("FAIL clear program cache: mask %x output %u\n", mask, unsigned(fo.fmt));
+                failed_check();
+            }
+        }
+}
+
+// Blits draw with the copy program's U8 output: other targets are declined, U8 ones run on the model (source in the
+// arena the model's sampler reads)
+void blit_targets() {
+    uint64_t off = 0;
+    uint8_t* src = nullptr;
+    if (!R::rt::sys_take(kW * kH * 4u, off, src)) return void(std::printf("FAIL blit source\n")), void(failed_check());
+    for (uint32_t i = 0; i < kW * kH * 4u; ++i) src[i] = static_cast<uint8_t>(i * 13u);
+    P::Surface sf;
+    sf.fmt = abi::PipeFmt::kR8G8B8A8Unorm, sf.width = kW, sf.height = kH, sf.pitch = kW * 4u;
+    sf.mem = {reinterpret_cast<uintptr_t>(src), kW * kH * 4u};
+    for (const abi::PipeFmt f : kTargetFmts) {
+        ++g_checks;
+        const P::FmtInfo& fi = P::fmt_info(f);
+        const bool want = fi.kind == P::kUnorm && !fi.srgb && f != abi::PipeFmt::kR10G10B10A2Unorm;
+        std::vector<uint8_t> dst(kH * kW * fmt_bytes(f));
+        P::Surface d;
+        d.fmt = f, d.width = kW, d.height = kH, d.pitch = kW * fmt_bytes(f);
+        d.mem = {reinterpret_cast<uintptr_t>(dst.data()), dst.size()};
+        g_jobs.clear();
+        const P::Rect r{0, 0, kW, kH};
+        const bool ok = hook_blit(nullptr, d, r, sf, r, abi::PipeFilter::kNearest, false, false);
+        if (ok != want || (ok && !model_draw(dst.data(), uint32_t(dst.size()), "blit"))) {
+            std::printf("FAIL blit into format %u: %s\n", unsigned(f), ok ? "drawn" : "declined");
+            failed_check();
+        }
+    }
+}
+
+// Capabilities: every colour format with the Render cap draws (rt_fmt_of), the target formats render, blend and filter,
+// sRGB rendering, BPTC and ETC2 advertised
+void caps_consistent() {
+    for (uint32_t i = 1; i < static_cast<uint32_t>(abi::PipeFmt::kCount); ++i) {
+        const abi::PipeFmt f = static_cast<abi::PipeFmt>(i);
+        if (P::fmt_info(f).kind == P::kDepth) continue;
+        ++g_checks;
+        R::RtFmt r{};
+        if (((hook_fmt_caps(nullptr, f) & abi::kFmtCapRender) != 0) != rt_fmt_of(f, r))
+            std::printf("FAIL render cap of format %u\n", i), failed_check();
+    }
+    constexpr uint32_t kAll = abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter | abi::kFmtCapTexture;
+    for (const abi::PipeFmt f : kTargetFmts)
+        if (++g_checks, (hook_fmt_caps(nullptr, f) & kAll) != kAll) std::printf("FAIL caps of target format %u\n", unsigned(f)), failed_check();
+    abi::PipeCaps caps{};
+    hook_caps(nullptr, caps);
+    constexpr uint32_t kF2 = abi::kPipeFeat2SrgbRender | abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2;
+    if (++g_checks, (caps.features2 & kF2) != kF2) std::printf("FAIL features2 %x\n", caps.features2), failed_check();
+}
+
+// Target words of every draw: the target count clamped to 1..4, the captured load-op for one U8 target
+void target_words() {
+    ++g_checks;
+    R::raster::Target t{};
+    t.fmt = R::RtFmt::kRgba8;
+    bool ok = true;
+    for (uint32_t n : {0u, 5u, 1000u}) t.num_targets = n, ok = ok && R::raster::target_count(t) == 1u;
+    for (uint32_t n = 1; n <= 4; ++n) t.num_targets = n, ok = ok && R::raster::target_count(t) == n;
+    t.num_targets = 1;
+    ok = ok && !R::raster::generated_loadop(t);
+    t.fmt = R::RtFmt::kB5G6R5, ok = ok && !R::raster::generated_loadop(t);
+    t.fmt = R::RtFmt::kSrgba8, ok = ok && R::raster::generated_loadop(t);
+    t.fmt = R::RtFmt::kRgba8, t.num_targets = 2, ok = ok && R::raster::generated_loadop(t);
+    if (!ok) std::printf("FAIL target count or load-op choice\n"), failed_check();
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    for (int i = 1; i < argc; ++i)
+    bool targets_first = false; // -t: the target format and colour target cases first (mutation runs)
+    for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "-v")) g_verbose = true;
+        if (!std::strcmp(argv[i], "-t")) targets_first = true;
+    }
+    if (targets_first) formats(), color_targets();
     points();
     lines();
     polygon_modes();
     polygon_stipple();
     logic_front();
     mixed_inputs();
-    formats();
+    if (!targets_first) formats();
     stipple_units();
-    color_targets();
+    if (!targets_first) color_targets();
+    program_cache();
+    clear_cache();
+    blit_targets();
+    target_words();
+    caps_consistent();
     if (std::memcmp(R::raster::kBackgroundSampler, R::cap::kCapUsc + 0x540, sizeof R::raster::kBackgroundSampler))
-        std::printf("FAIL load-op sampler words against the capture\n"), ++g_fail;
+        std::printf("FAIL load-op sampler words against the capture\n"), failed_check();
     for (Sh* s : g_shaders) gpu::sw::sw_shader_destroy(s->h), delete s;
     std::printf("prim_test: %d cases, %d failed, %llu quads, %llu pixels on the model\n", g_checks, g_fail,
                 static_cast<unsigned long long>(g_quads), static_cast<unsigned long long>(g_pixels));
