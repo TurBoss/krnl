@@ -637,6 +637,7 @@ bool same_memory(const std::vector<uint8_t>& want) { // what follows the memory 
 // A copy in one surface, overlapping or not, or to another one: every byte of the card's memory
 void test_blit(const P::Surface& from) {
     if (from.tiling || !dev()->pipe_blit) return; // copies of the driver's layout: color_2d, not the bytes of linear rows
+    g_rig.finish(); // the CPU writes the source below: after the engine's last draw, which the closest modes do not read back
     P::Surface to = from;
     if (rnd(2)) to.mem.vram = from.driver_zs && g_rig.second_depth_at ? g_rig.second_depth_at : g_rig.second_at;
     const uint32_t n = P::fmt_info(from.fmt).bytes, w = 1 + rnd(200), h = 1 + rnd(120);
