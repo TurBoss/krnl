@@ -256,6 +256,8 @@ Phy peer_phy(const uint8_t* ies, size_t len, uint16_t freq, Channel& channel) {
     // Require disabled SM power save and symmetric support for MCS 0-7.
     if ((cap[0] & 12) == 12 && cap[4] == 0xff && (cap[15] & 3) != 3 &&
         (mode != Phy::Vht || vht_two)) channel.streams = 2;
+    channel.short_gi40 = cap[0] & 0x40;
+    channel.ampdu = cap[2];
 
     if (!op || op[0] != primary || !(cap[0] & 2) || (cap[1] & 0x40) || !(op[1] & 4)) return mode;
     const int side = op[1] & 3;
@@ -315,8 +317,8 @@ void send_assoc_req(WifiSta* s) {
         pos += s->sec_ie_len;
     }
     if (s->phy != Phy::Legacy) {
-        // Advertise only usable widths and chains, with an 8 KiB A-MPDU limit.
-        uint8_t ht[28] = {45, 26, 0, 0, 0x1c, 0xff};
+        // Advertise only usable widths and chains.
+        uint8_t ht[28] = {45, 26, static_cast<uint8_t>(s->radio.ht_caps), static_cast<uint8_t>(s->radio.ht_caps >> 8), s->radio.ampdu, 0xff};
         if (s->channel.width >= 40) ht[2] |= 2;
         if (s->channel.streams == 2) {
             ht[2] |= 12; // disable SM power save
@@ -711,6 +713,7 @@ void begin_connect_to_bss(WifiSta* s, const BssEntry& b, uint32_t now_ms) {
     }
     s->phy = s->radio.set_phy && (s->active_sec == WifiSec::kOpen ||
         (s->active_sec == WifiSec::kWpa2 && s->pairwise_cipher == WifiCipher::kCcmp)) ? b.phy : Phy::Legacy;
+    if (s->phy > s->radio.max_phy) s->phy = s->radio.max_phy;
     s->channel = s->phy == Phy::Legacy ? Channel{} : b.channel;
     if (s->radio.limit_channel) s->radio.limit_channel(s->radio.ctx, s->cur_freq_mhz, s->channel);
     // VHT implies 80 MHz receive capability. If local restrictions rule
@@ -743,7 +746,7 @@ const BssEntry* find_best_bss(const WifiSta* s, const uint8_t* ssid, size_t ssid
         if (b.info.ssid_len != ssid_len) continue;
         if (__builtin_memcmp(b.info.ssid, ssid, ssid_len) != 0) continue;
         if (s->radio.passive_scan && now_ms - b.last_seen_ms > 30000) continue;
-        if (s->radio.set_ofdm_rates && !b.ofdm_rates) continue;
+        if (s->radio.ofdm_only && !b.ofdm_rates) continue;
         if (s->radio.prefer_5ghz) {
             // A band preference must not select a different security mode.
             const auto auth = (b.has_wpa || b.has_rsn) ? TargetAuth::kWpa :

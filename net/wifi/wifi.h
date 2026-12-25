@@ -50,7 +50,7 @@ struct WifiStatus {
     uint32_t   rx_group_pn = 0, rx_unicast_pn = 0;
     uint32_t   rx_group_invalid = 0, rx_unicast_invalid = 0;
     uint32_t   rx_group_ok = 0;
-    char       hw_diag[160]{};
+    char       hw_diag[320]{};
 };
 } // namespace net
 #endif
@@ -73,6 +73,8 @@ struct Channel {
     uint8_t streams = 1;
     int8_t secondary = 0; // direction of the secondary 20 MHz channel
     uint8_t center80 = 0;
+    bool short_gi40 = false; // the peer receives the short guard interval at 40 MHz
+    uint8_t ampdu = 0;       // A-MPDU parameters of the peer
 };
 
 // One immediate Block Ack agreement per direction for best-effort (TID 0).
@@ -159,6 +161,10 @@ struct WifiRadio {
     BlockAck* ba = nullptr;
     bool (*configure_ba)(void* ctx, bool tx, uint16_t ssn, unsigned window) = nullptr;
     void (*kick_ba)(void* ctx) = nullptr;
+    Phy max_phy = Phy::Vht;
+    uint16_t ht_caps = 0;    // more HT capabilities than width, power save and streams
+    uint8_t ampdu = 0x1c;    // A-MPDU parameters: size in 8 KiB << bits 0-1, spacing in bits 2-4
+    bool ofdm_only = false;  // cannot join an 802.11b access point
     bool prefer_5ghz = false;
     bool hears_beacons = false; // passes on every beacon of the own access point, silence means that it is gone
     bool passive_scan = false; // only join recently observed, on-channel beacons
