@@ -168,12 +168,26 @@ bool Interpreter::step_sse(const Insn& in) {
         }
         break;
     }
-    case 0x12: { // MOVLPS / MOVLPD / MOVHLPS
-        Xmm d = rd_xmm(r);
-        if (mem) d.u64[0] = ld64();
-        else d.u64[0] = _sse.xmm[rm][1];
-        if (!_ok) return false;
-        wr_xmm(r, d);
+    case 0x12: { // MOVLPS / MOVLPD / MOVHLPS / MOVDDUP (F2) / MOVSLDUP (F3)
+        if (f2) {
+            const uint64_t v = ld64();
+            if (!_ok) return false;
+            Xmm d{};
+            d.u64[0] = d.u64[1] = v;
+            wr_xmm(r, d);
+        } else if (f3) {
+            const Xmm s = ld128();
+            if (!_ok) return false;
+            Xmm d{};
+            d.u32[0] = d.u32[1] = s.u32[0], d.u32[2] = d.u32[3] = s.u32[2];
+            wr_xmm(r, d);
+        } else {
+            Xmm d = rd_xmm(r);
+            if (mem) d.u64[0] = ld64();
+            else d.u64[0] = _sse.xmm[rm][1];
+            if (!_ok) return false;
+            wr_xmm(r, d);
+        }
         break;
     }
     case 0x13: // MOVLPS / MOVLPD store
@@ -194,11 +208,19 @@ bool Interpreter::step_sse(const Insn& in) {
         wr_xmm(r, d);
         break;
     }
-    case 0x16: { // MOVHPS / MOVHPD / MOVLHPS
-        Xmm d = rd_xmm(r);
-        d.u64[1] = ld64();
-        if (!_ok) return false;
-        wr_xmm(r, d);
+    case 0x16: { // MOVHPS / MOVHPD / MOVLHPS / MOVSHDUP (F3)
+        if (f3) {
+            const Xmm s = ld128();
+            if (!_ok) return false;
+            Xmm d{};
+            d.u32[0] = d.u32[1] = s.u32[1], d.u32[2] = d.u32[3] = s.u32[3];
+            wr_xmm(r, d);
+        } else {
+            Xmm d = rd_xmm(r);
+            d.u64[1] = ld64();
+            if (!_ok) return false;
+            wr_xmm(r, d);
+        }
         break;
     }
     case 0x17: // MOVHPS / MOVHPD store
@@ -693,6 +715,13 @@ bool Interpreter::step_sse(const Insn& in) {
             return false;
         }
         wr_xmm(r, d);
+        break;
+    }
+    case 0xF0: { // LDDQU (F2)
+        if (!f2 || !mem) return false;
+        const Xmm s = ld128();
+        if (!_ok) return false;
+        wr_xmm(r, s);
         break;
     }
     case 0xF6: { // PSADBW

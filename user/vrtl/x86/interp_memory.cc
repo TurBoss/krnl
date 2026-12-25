@@ -335,7 +335,10 @@ Interpreter::Cached* Interpreter::fetch() {
         const bool known = decode(code, n, _mode, in), patched = known && c.va == va && c.mode == _mode && in.same_form(c.insn);
         if (!patched) {
             c.hits = 0, c.checked_gen = 0, c.cr3 = 0, c.region = nullptr;
-            if (!known) return c.va = ~0ull, nullptr;
+            if (!known) {
+                if (n < kMaxInsn) page(va + n, false), _ok = true;
+                return c.va = ~0ull, nullptr;
+            }
         } else {
             _jit.patched(va);
         }
