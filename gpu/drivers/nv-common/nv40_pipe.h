@@ -87,6 +87,9 @@ inline bool tex_format(PipeFmt f, bool curie, TexFmt& t) {
     case PipeFmt::kR8G8B8A8Snorm: return t.sign = true, set(kTexA8R8G8B8, 4, 4, 0, 1, 2, 3);
     case PipeFmt::kR8G8Snorm: return t.sign = true, set(kTexA8L8, 2, 2, 0, 3, kComp0, kComp1);
     case PipeFmt::kR8Snorm: return t.sign = true, set(kTexL8, 1, 1, 0, kComp0, kComp0, kComp1);
+    // X16: the value in component 1 (nv30_format.c:250-253 R16_*: source 1; ps3 Mesa 39a822a2a93 "in g and a")
+    case PipeFmt::kR16Unorm: return set(kTexA16, 2, 2, 1, kComp0, kComp0, kComp1);
+    case PipeFmt::kR16Snorm: return t.sign = true, set(kTexA16, 2, 2, 1, kComp0, kComp0, kComp1);
     // DXT1/3/5 as A8R8G8B8 (nv30_format.c:233-240)
     case PipeFmt::kBc1Unorm: return t.block = true, set(kTexDxt1, 8, 1, 2, 1, 0, 3);
     case PipeFmt::kBc2Unorm: return t.block = true, set(kTexDxt3, 16, 1, 2, 1, 0, 3);
@@ -111,6 +114,7 @@ inline uint32_t nv30_tex_code(PipeFmt f, bool rect) {
     case PipeFmt::kR8G8Unorm: case PipeFmt::kR8G8Snorm: return rect ? 0x20 : 0x1a;
     case PipeFmt::kZ24UnormS8Uint: return rect ? 0x2b : 0x2a;
     case PipeFmt::kZ16Unorm: return rect ? 0x2d : 0x2c;
+    case PipeFmt::kR16Unorm: case PipeFmt::kR16Snorm: return rect ? 0x35 : 0x32; // A16 (rnndb nv_3ddefs.xml:210-211)
     case PipeFmt::kBc1Unorm: case PipeFmt::kBc1Srgb: return rect ? ~0u : 0x0c;
     case PipeFmt::kBc2Unorm: case PipeFmt::kBc2Srgb: return rect ? ~0u : 0x0e;
     case PipeFmt::kBc3Unorm: case PipeFmt::kBc3Srgb: return rect ? ~0u : 0x0f;
@@ -595,6 +599,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
     } else if (!tex_layout(t, curie(d), l) || !tex_format(t.fmt, curie(d), f)) {
         return refuse(why, "draw: texture format");
     }
+    if (f.sign && f.code == kTexA16 && trait_x16_unsigned(d)) return refuse(why, "draw: signed X16 texture");
     const bool cube = t.target == abi::PipeTexTarget::kCube;
     bool rect = t.target == abi::PipeTexTarget::kRect || s.unnormalized;
     if (zread && s.unnormalized && t.target != abi::PipeTexTarget::kRect) return refuse(why, "draw: unnormalized depth texture read");
@@ -2353,7 +2358,7 @@ template <typename D> struct PipeHooks {
         if (rt_zeta(f)) caps |= abi::kFmtCapRender;
         if (ms_format(f)) caps |= abi::kFmtCapMultisample;
         TexFmt tf;
-        if (tex_format(f, curie(d), tf) && tf.filter) caps |= abi::kFmtCapFilter;
+        if (tex_format(f, curie(d), tf) && tf.filter && !(tf.sign && tf.code == kTexA16 && trait_x16_unsigned(d))) caps |= abi::kFmtCapFilter;
         if (vtx_format(f, type, size, elem, fix)) caps |= abi::kFmtCapVertex;
         return caps;
     }

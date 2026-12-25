@@ -169,6 +169,11 @@ template <typename D> bool trait_identity_remap(const D* d) {
     if constexpr (requires { identity_remap(d); }) return identity_remap(d);
     else return false;
 }
+// X16 ignores the TEX_FILTER SIGNED bits (RSX, rpcs3 Common/TextureUtils.cpp:1309)
+template <typename D> bool trait_x16_unsigned(const D* d) {
+    if constexpr (requires { x16_unsigned(d); }) return x16_unsigned(d);
+    else return false;
+}
 template <typename D> bool trait_no_rt_broadcast(const D* d) {
     if constexpr (requires { no_rt_broadcast(d); }) return no_rt_broadcast(d);
     else return false;

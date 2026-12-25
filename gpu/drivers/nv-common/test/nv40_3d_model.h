@@ -39,6 +39,7 @@ struct Config {
     bool stipple_rsx = false;     // POLYGON_STIPPLE_PATTERN rows and bit order of the RSX, else the G70's (stipple_word)
     bool depth_alias_faults = false; // A8L8 / A16L16 textures on a depth buffer raise STATE_INVALID (RSX)
     bool identity_remap = false;  // 16-bit and float textures remap with identity inputs only (RSX)
+    bool x16_unsigned = false;    // X16 ignores the SIGNED bits (RSX, rpcs3 Common/TextureUtils.cpp:1309)
     bool rt_change_kick = false;  // render targets change only in a new submission after drawing (desktop NV4x)
     bool round_down = false;      // unorm stores truncate, FP16 texels and registers round toward zero (UNVERIFIED which)
     uint32_t obj_3d = 0, dma_vram = 0, dma_gart = 0, dma_sem = 0;
@@ -1298,6 +1299,7 @@ private:
         if (!(dxt(code) ? fetch_dxt(code, mem, a, sub, c) : fetch_texel_raw(code, mem, a, c))) return false;
         if (sign && code != n::kTexL8 && code != n::kTexA8L8 && code != n::kTexA8R8G8B8 && code != n::kTexA16)
             return false;
+        if (code == n::kTexA16 && cfg.x16_unsigned) sign = 0;
         for (uint32_t k = 0; k < 4; ++k)
             if (sign >> k & 1) {
                 const float mx = code == n::kTexA16 ? 65535.0f : 255.0f, half = code == n::kTexA16 ? 32768.0f : 128.0f;
@@ -1454,7 +1456,7 @@ private:
                                                 {0x13, n::kTexL8, 1},       {0x1a, n::kTexA8L8, 0},     {0x20, n::kTexA8L8, 1},
                                                 {0x2a, n::kTexZ24, 0},      {0x2b, n::kTexZ24, 1},      {0x2c, n::kTexZ16, 0},
                                                 {0x2d, n::kTexZ16, 1},      {0x0c, n::kTexDxt1, 0},     {0x0e, n::kTexDxt3, 0},
-                                                {0x0f, n::kTexDxt5, 0}};
+                                                {0x0f, n::kTexDxt5, 0},     {0x32, n::kTexA16, 0},      {0x35, n::kTexA16, 1}};
             const uint32_t c30 = fmt >> 8 & 0xff;
             code = 0;
             for (const auto& k : kCodes)

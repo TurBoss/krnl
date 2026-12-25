@@ -91,6 +91,7 @@ bool vp_psize_params(const Dev* d) { return d->c->be; } // the RSX
 bool z16_reads_x16(const Dev* d) { return d->c->be; }
 bool stipple_rsx(const Dev* d) { return d->c->be; }
 bool identity_remap(const Dev* d) { return d->c->be; }
+bool x16_unsigned(const Dev* d) { return d->c->be; }
 bool query_area(const Dev*, uint32_t& dma, uint32_t& off, uint32_t& bytes) { return dma = kDmaQuery, off = kQueryArea, bytes = kQueryBytes, true; }
 
 } // namespace rig
@@ -161,7 +162,7 @@ void open_dev(const DevCfg& c) {
     delete g_dev;
     delete g_m;
     nv40model::Config mc;
-    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be, mc.stipple_rsx = c.be, mc.depth_alias_faults = c.be, mc.identity_remap = c.be, mc.rt_change_kick = c.curie && !c.be;
+    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be, mc.stipple_rsx = c.be, mc.depth_alias_faults = c.be, mc.identity_remap = c.be, mc.x16_unsigned = c.be, mc.rt_change_kick = c.curie && !c.be;
     mc.obj_3d = 0x31337000, mc.dma_vram = 0xfeed0000, mc.dma_gart = 0xfeed0001, mc.dma_sem = 0x66626660;
     mc.dma_query = kDmaQuery, mc.query_base = kQueryArea, mc.query_bytes = kQueryBytes;
     mc.push_base = c.push_base, mc.push_in_gart = c.push_in_gart, mc.push_off = c.push_in_gart ? 0x8000 : kPushOff;
@@ -1410,19 +1411,24 @@ void case_two_side() {
     }
 }
 
-// Signed textures (TEX_FILTER SIGNED bits): -128 and -127 texels in every texture; red, green, alpha as t * 0.5 + 0.5,
-// blue (t.r + 1.02) * 25: -1 at 0.5, -128 / 127 would give 0.30; nearest and linear, edges clamped (no border)
+// Signed and 16-bit textures (TEX_FILTER SIGNED bits, A16): the most negative and the next value in texels 0 and 1 of
+// every texture; red, green, alpha as t * 0.5 + 0.5, blue (t.r + 1.02) * 25: -1 at 0.5, -128 / 127 0.30 (X16 texels
+// reach the program at FP16 precision, -32768 / 32767 is -1 there); nearest and linear, edges clamped (no border). The
+// RSX declines signed X16 (SIGNED ignored there)
 void case_signed_textures() {
     Prog pr;
     if (!program(pr, kVsColor, "uniform sampler2D t; varying vec4 v;\nvoid main() { vec4 c = texture2D(t, v.xy);\n"
                                "  gl_FragColor = vec4(c.rg * 0.5 + 0.5, (c.r + 1.02) * 25.0, c.a * 0.5 + 0.5); }\n"))
         return;
-    const PipeFmt fmts[] = {PipeFmt::kR8G8B8A8Snorm, PipeFmt::kR8G8Snorm, PipeFmt::kR8Snorm};
+    const PipeFmt fmts[] = {PipeFmt::kR8G8B8A8Snorm, PipeFmt::kR8G8Snorm, PipeFmt::kR8Snorm, PipeFmt::kR16Snorm, PipeFmt::kR16Unorm};
     for (const PipeFmt f : fmts) {
-        const uint32_t bpe = P::fmt_info(f).bytes;
+        const P::FmtInfo& fi = P::fmt_info(f);
+        const uint32_t cb = fi.bytes / fi.comps; // bytes per component
         uint32_t n = 0;
         const Tex t = texture(f, abi::PipeTexTarget::k2D, 8, 8, 1, 1, [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
-            for (uint32_t k = 0; k < bpe; ++k, ++n) o[k] = n < 4 ? uint8_t(0x80 + (n & 1)) : uint8_t(rnd() >> 24);
+            for (uint32_t k = 0; k < fi.bytes; k += cb, ++n)
+                for (uint32_t b = 0; b < cb; ++b) // little-endian components: 0x80..00 and 0x80..01 first
+                    o[k + b] = n < 2 * fi.comps ? uint8_t(b == cb - 1 ? 0x80 : 0) | uint8_t(b == 0 ? n / fi.comps : 0) : uint8_t(rnd() >> 24);
         });
         for (uint32_t round = 0; round < 2; ++round) {
             Scene sc(32, 32);
@@ -1440,10 +1446,23 @@ void case_signed_textures() {
             }
             sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 16);
             sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR32G32B32A32Float);
+            char what[64];
+            std::snprintf(what, sizeof(what), "format %u%s", unsigned(f), round ? ", linear" : "");
+            if (f == PipeFmt::kR16Snorm && g_cfg->be) {
+                P::State a, b;
+                sc.states(a, b);
+                P::Draw dr;
+                dr.prim = PipePrim::kQuads, dr.count = 4;
+                n::DrawPlan p;
+                const char* why = nullptr;
+                const bool ok = dev()->pipe_draw_supported(dev(), a, dr);
+                n::plan_draw(g_dev, a, dr, p, why);
+                check(!ok && why && !std::strcmp(why, "draw: signed X16 texture"), "%s: declined (%s)", what, why ? why : "-");
+                check(!(dev()->pipe_fmt_caps(dev(), f) & abi::kFmtCapFilter), "%s: not filterable in the caps", what);
+                continue;
+            }
             sc.clear(abi::kPipeClearColor, {0, 0, 0, 0});
             sc.draw(PipePrim::kQuads, 4);
-            char what[64];
-            std::snprintf(what, sizeof(what), "signed format %u%s", unsigned(f), round ? ", linear" : "");
             compare(sc, what, 0);
         }
     }
@@ -2804,7 +2823,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("polygon stipple", case_poly_stipple);
     run("smooth points and lines", case_smooth);
     run("two-sided colours", case_two_side);
-    run("signed textures", case_signed_textures);
+    run("signed and 16-bit textures", case_signed_textures);
     run("wrap modes", case_wrap_modes);
     run("uniform index", case_uniform_index);
     run("derivatives", case_derivatives);
