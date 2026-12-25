@@ -630,6 +630,10 @@ private:
         return true;
     }
 
+    // Vertices and point corners snap to 1/256 pixel, to nearest, halves away from 0 (UNVERIFIED: the
+    // software pipe's grid; the hardware's is the checklist's corner sweep)
+    static float grid(float v) { return std::round(v * 256.0f) / 256.0f; }
+
     Win window(const Vtx& v, const Vtx& provoke) const {
         float sc[3], tr[3];
         for (int k = 0; k < 3; ++k) sc[k] = fl(st_[n::kViewportScale / 4 + k]), tr[k] = fl(st_[n::kViewportTranslate / 4 + k]);
@@ -654,6 +658,7 @@ private:
         const float h = size * 0.5f;
         Win q[4] = {c, c, c, c};
         q[0].x -= h, q[0].y -= h, q[1].x += h, q[1].y -= h, q[2].x += h, q[2].y += h, q[3].x -= h, q[3].y += h;
+        for (Win& e : q) e.x = grid(e.x), e.y = grid(e.y); // the corners; the sprite coordinate's centre unsnapped
         kind_ = kPoint, pt_x_ = c.x, pt_y_ = c.y, pt_size_ = size;
         const bool ok = raster(q[0], q[1], q[2]) && raster(q[0], q[2], q[3]);
         kind_ = kTri;
@@ -696,14 +701,24 @@ private:
         return ok;
     }
 
-    // Sutherland-Hodgman against -w <= x, y, z <= w (z from 0 with DEPTH_CONTROL's clamp bits off: D3D range)
+    // Sutherland-Hodgman against the guard band in x, y and -w <= z <= w (z from 0 with DEPTH_CONTROL's clamp bits
+    // off: D3D range)
     bool triangle(const Vtx& a, const Vtx& b, const Vtx& c, const Vtx& provoke, uint32_t edges) {
+        // x and y against a guard band of +-65536 pixels, z against the view volume (UNVERIFIED: the software pipe's
+        // band; edges of polygon mode line clip to the view volume in segment())
+        float guard[4];
+        for (int ax = 0; ax < 2; ++ax) {
+            const float s = fl(st_[n::kViewportScale / 4 + ax]), t = fl(st_[n::kViewportTranslate / 4 + ax]);
+            const float lo = (-65536.0f - t) / s, hi = (65536.0f - t) / s;
+            guard[2 * ax] = std::fmin(lo, hi), guard[2 * ax + 1] = std::fmax(lo, hi);
+        }
         std::vector<Vtx> poly{a, b, c}, next;
         std::vector<bool> edge{(edges & 1) != 0, (edges & 2) != 0, (edges & 4) != 0}, next_edge; // a new edge on a plane is none
         for (int plane = 0; plane < 6; ++plane) {
             next.clear(), next_edge.clear();
             auto dist = [&](const Vtx& v) {
                 const int ax = plane / 2;
+                if (ax < 2) return plane & 1 ? guard[plane] * v.clip[3] - v.clip[ax] : v.clip[ax] - guard[plane] * v.clip[3];
                 return plane & 1 ? v.clip[3] - v.clip[ax] : v.clip[3] + v.clip[ax];
             };
             for (size_t i = 0; i < poly.size(); ++i) {
@@ -712,11 +727,14 @@ private:
                 const float dp = dist(p), dq = dist(q);
                 if (dp >= 0) next.push_back(p), next_edge.push_back(edge[i]);
                 if ((dp >= 0) != (dq >= 0)) {
-                    const float t = dp / (dp - dq);
+                    // from the inside vertex: both triangles of a shared edge get the same point
+                    const Vtx& i0 = dp >= 0 ? p : q;
+                    const Vtx& o0 = dp >= 0 ? q : p;
+                    const float di = dp >= 0 ? dp : dq, dout = dp >= 0 ? dq : dp, t = di / (di - dout);
                     Vtx r;
-                    for (int k = 0; k < 4; ++k) r.clip[k] = p.clip[k] + t * (q.clip[k] - p.clip[k]);
+                    for (int k = 0; k < 4; ++k) r.clip[k] = i0.clip[k] + (o0.clip[k] - i0.clip[k]) * t;
                     for (int e = 0; e < 23; ++e)
-                        for (int k = 0; k < 4; ++k) r.out[e][k] = p.out[e][k] + t * (q.out[e][k] - p.out[e][k]);
+                        for (int k = 0; k < 4; ++k) r.out[e][k] = i0.out[e][k] + (o0.out[e][k] - i0.out[e][k]) * t;
                     next.push_back(r), next_edge.push_back(dp < 0 && edge[i]);
                 }
             }
@@ -728,8 +746,8 @@ private:
         for (int k = 0; k < 3; ++k) sc[k] = fl(st_[n::kViewportScale / 4 + k]), tr[k] = fl(st_[n::kViewportTranslate / 4 + k]);
         for (size_t i = 0; i < poly.size(); ++i) {
             const float iw = 1.0f / poly[i].clip[3];
-            w[i].x = poly[i].clip[0] * iw * sc[0] + tr[0];
-            w[i].y = poly[i].clip[1] * iw * sc[1] + tr[1];
+            w[i].x = grid(poly[i].clip[0] * iw * sc[0] + tr[0]);
+            w[i].y = grid(poly[i].clip[1] * iw * sc[1] + tr[1]);
             w[i].z = poly[i].clip[2] * iw * sc[2] + tr[2];
             w[i].w = iw;
             for (int e = 0; e < 23; ++e)

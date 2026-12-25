@@ -535,7 +535,8 @@ const char* kFsColor = "varying vec4 v;\nvoid main() { gl_FragColor = v; }\n";
 
 // ---------------------------------------------------------------- cases
 
-// Random triangles in and beyond the view volume, perspective, RGBA8 colours: clipping and interpolation
+// Random triangles in and beyond the view volume, perspective, RGBA8 colours: clipping and interpolation. Allowance:
+// one pixel of a triangle clipped at the far plane (seed 7920 round 5, NV-CURIE.md open item), else exact
 void case_triangles(PipeFmt fmt) {
     Prog pr;
     if (!program(pr, kVsColor, kFsColor)) return;
@@ -553,7 +554,7 @@ void case_triangles(PipeFmt fmt) {
     sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
     sc.clear(abi::kPipeClearColor, {0.1f, 0.2f, 0.3f, 1.0f});
     sc.draw(PipePrim::kTriangles, 3 * 24);
-    compare(sc, fmt == PipeFmt::kB5G6R5Unorm ? "triangles 565" : "triangles", 8);
+    compare(sc, fmt == PipeFmt::kB5G6R5Unorm ? "triangles 565" : "triangles", 1);
 }
 
 // Strips, fans, quads and polygons, then indexed draws of 16 and 32 bits with a base vertex
@@ -582,7 +583,7 @@ void case_primitives() {
     sc.draw(PipePrim::kQuads, 8, 16);
     sc.draw(PipePrim::kQuadStrip, 6, 24);
     sc.draw(PipePrim::kPolygon, 5, 32);
-    compare(sc, "primitives", 10);
+    compare(sc, "primitives", 0);
     std::vector<uint16_t> i16;
     std::vector<uint32_t> i32;
     for (int i = 0; i < 12; ++i) i16.push_back(uint16_t(rnd() % 40)), i32.push_back(rnd() % 40);
@@ -590,7 +591,7 @@ void case_primitives() {
     sc.draw(PipePrim::kTriangles, 9, 1, true, 3);
     sc.st.ib.mem = buf(i32), sc.st.ib.index_bytes = 4;
     sc.draw(PipePrim::kTriangleStrip, 8, 2, true, 10);
-    compare(sc, "indexed", 10);
+    compare(sc, "indexed", 0);
 }
 
 // Depth and two-sided stencil over overlapping triangles of both windings, culling
@@ -626,7 +627,7 @@ void case_depth_stencil(PipeFmt zfmt) {
     ds.front.fail = ds.front.zfail = ds.front.zpass = ds.back.fail = ds.back.zfail = ds.back.zpass = abi::PipeStencilOp::kKeep;
     sc.st.rs.cull = abi::PipeCull::kBack;
     sc.draw(PipePrim::kTriangles, 48);
-    compare(sc, zfmt == PipeFmt::kZ16Unorm ? "depth Z16" : "depth and stencil", 12);
+    compare(sc, zfmt == PipeFmt::kZ16Unorm ? "depth Z16" : "depth and stencil", 0);
 }
 
 // Blend factors and equations with colour masks
@@ -652,7 +653,7 @@ void case_blend() {
         for (float& k : sc.st.blend_color) k = float(rnd() % 256) / 255.0f;
         sc.draw(PipePrim::kTriangles, 12, 12 * i);
     }
-    compare(sc, "blend", 10, 2.0);
+    compare(sc, "blend", 0, 2.0);
 }
 
 // Textures: formats, layouts (swizzled powers of two, linear rows), mipmaps, wraps, filters, swizzles
@@ -746,7 +747,7 @@ void case_textures() {
             sc.clear(abi::kPipeClearColor, {0, 0, 0, 0});
             sc.draw(PipePrim::kQuads, 4);
             // nearest texel picks at texel edges and level boundaries may round either way
-            compare(sc, "texture", 40, 3.0);
+            compare(sc, "texture", 0, 3.0);
         }
         g_where = base;
     }
@@ -775,7 +776,7 @@ void case_uniforms() {
         set_f(pr, "k", {frand(0, 1), frand(0, 1), frand(0, 1)});
         sc.draw(PipePrim::kTriangles, 3);
     }
-    compare(sc, "uniforms", 40);
+    compare(sc, "uniforms", 0);
 }
 
 // Two targets with their own colours, and gl_FragColor to both (hardware broadcast or a program copy)
@@ -793,11 +794,11 @@ void case_mrt() {
     sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
     sc.clear(abi::kPipeClearColor, {0.1f, 0.1f, 0.1f, 1});
     sc.draw(PipePrim::kTriangles, 18);
-    compare(sc, "two targets", 10);
+    compare(sc, "two targets", 0);
     sc.prog = &all;
     if (g_cfg->curie) sc.st.blend[1].color_mask = 0x5;
     sc.draw(PipePrim::kTriangles, 18, 18);
-    compare(sc, "gl_FragColor to two targets", 10);
+    compare(sc, "gl_FragColor to two targets", 0);
 }
 
 // Scissored clears with colour masks, constant attributes, flat shading and FragCoord
@@ -824,11 +825,12 @@ void case_misc() {
     sc.st.rs.flags |= abi::kPipeRsFragCoordLowerLeft;
     sc.st.vp = {8, 4, 40, 30, 0, 1};
     sc.draw(PipePrim::kTriangles, 3, 1);
-    compare(sc, "clears, constant attributes, FragCoord", 8);
+    compare(sc, "clears, constant attributes, FragCoord", 0);
 }
 
-// Aliased points, sprites with both origins, lines, strips and loops of widths 1-4. Allowances: the sw pipe rounds corners
-// to 1/256 pixel, the model not (hw grid unknown), on one grid all match; maxima over 10 seeds x 80 rounds, plus one.
+// Aliased points, sprites with both origins, lines, strips and loops of widths 1-4. Allowances (lines only): the sw
+// pipe shifts line ends 1/256 pixel back, the model not; maxima over 10 seeds x 8 rounds and the full run of seed
+// 7920, plus one.
 void case_points_lines() {
     std::vector<float> pos;
     for (uint32_t i = 0; i < 48; ++i) {
@@ -847,12 +849,12 @@ void case_points_lines() {
         sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
         sc.st.rs.point_size = float(1 + rnd() % 6);
         sc.draw(PipePrim::kPoints, 12, 0);
-        compare(sc, "points", 12); // the bound: one flipped edge of size 6
+        compare(sc, "points", 0);
         sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
         sc.st.rs.line_width = 1.0f;
         sc.draw(PipePrim::kLines, 8, 12);
         sc.draw(PipePrim::kLineStrip, 6, 20);
-        compare(sc, "lines", 5);
+        compare(sc, "lines", 7);
         sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
         sc.st.rs.line_width = float(2 + rnd() % 3);
         sc.draw(PipePrim::kLineLoop, 5, 26);
@@ -875,19 +877,19 @@ void case_points_lines() {
         if (g_cfg->curie) { // NV3x declines the program's point size
             sc.st.rs.flags |= abi::kPipeRsProgPointSize;
             sc.draw(PipePrim::kPoints, 10, 37);
-            compare(sc, lower ? "sprites, lower left" : "sprites", 8);
+            compare(sc, lower ? "sprites, lower left" : "sprites", 0);
         }
         sc.st.rs.flags &= ~abi::kPipeRsProgPointSize; // the program's size is ignored
         sc.st.rs.point_size = 4.0f;
         sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
         sc.draw(PipePrim::kPoints, 10, 37);
-        compare(sc, "sprites, fixed size", 9);
+        compare(sc, "sprites, fixed size", 0);
     }
 }
 
 // Polygon offset of filled, line and point faces over coplanar copies; polygon modes on triangles, quads and polygons
-// (no diagonals), both faces, flat shading; hidden lines. Allowances: the corner grid (case_points_lines) moves a whole
-// near-axis edge, plus depth ties where planes cross; maxima over 10 seeds x 80 rounds of the full run, plus one.
+// (no diagonals), both faces, flat shading; hidden lines. Allowances: the line end shift (case_points_lines) moves a
+// whole near-axis edge; maxima over 10 seeds x 8 rounds and the full run of seed 7920, plus one.
 void case_polygon(PipeFmt zfmt) {
     Prog pr;
     if (!program(pr, kVsColor, kFsColor)) return;
@@ -925,7 +927,7 @@ void case_polygon(PipeFmt zfmt) {
     sc.vbuf(1, buf(col[2], 1), 4); // away: it loses
     rs.offset_factor = 1.5f, rs.offset_units = 4.0f;
     sc.draw(PipePrim::kTriangles, 15);
-    compare(sc, "polygon offset", 3);
+    compare(sc, "polygon offset", 0);
     // polygon modes, line and point faces offset towards the viewer over the filled copies
     sc.vbuf(1, buf(col[1], 1), 4);
     rs.flags = abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint, rs.offset_factor = -1.0f, rs.offset_units = -2.0f;
@@ -938,7 +940,7 @@ void case_polygon(PipeFmt zfmt) {
     rs.poly_front = abi::PipePolyMode::kPoint, rs.poly_back = abi::PipePolyMode::kLine;
     sc.draw(PipePrim::kQuadStrip, 8, 32);
     sc.draw(PipePrim::kTriangleFan, 6, 40);
-    compare(sc, "polygon modes", 27);
+    compare(sc, "polygon modes", 7);
     // hidden lines: the filled faces pushed back, the edges of the same faces on top
     rs.flags = abi::kPipeRsOffsetFill, rs.offset_factor = 1.0f, rs.offset_units = 1.0f, rs.line_width = 1.0f;
     rs.poly_front = rs.poly_back = abi::PipePolyMode::kFill;
@@ -949,12 +951,13 @@ void case_polygon(PipeFmt zfmt) {
     ds.depth_func = abi::PipeCompare::kLessEqual;
     sc.vbuf(1, buf(col[2], 1), 4);
     sc.draw(PipePrim::kQuads, 16, 16);
-    compare(sc, zfmt == PipeFmt::kZ16Unorm ? "hidden lines Z16" : "hidden lines", 21);
+    compare(sc, zfmt == PipeFmt::kZ16Unorm ? "hidden lines Z16" : "hidden lines", 5);
 }
 
 // 8-bit indices (odd and even counts), primitive restart with 8, 16 and 32-bit indices on strips, fans and line strips:
 // NV4x restarts in hardware, NV3x and 8-bit indices split in the driver; identical images on all three devices.
-// Allowances: edge and line grid ties as in case_points_lines, at most 6 over 5 seeds x 8 rounds, plus one.
+// Allowances: the line end shift as in case_points_lines on the line strips, at most 4 over 10 seeds x 8 rounds,
+// plus one.
 // Float targets (NV4x): values beyond [0, 1] and below 0, drawn colour clears (no CLEAR_SURFACE colour), masked and
 // scissored ones, FP16 blending with the half blend colour, FP32 exports of one and two targets; FP32 blending refused
 const char* kVsFloat = "attribute vec4 pos; attribute vec4 col; varying vec4 v;\nvoid main() { v = col * 4.0 - 1.0; gl_Position = pos; }\n";
@@ -1001,7 +1004,7 @@ void case_float(PipeFmt fmt, uint32_t targets, float base) {
     abi::PipeCaps pc{};
     dev()->pipe_caps(dev(), pc);
     check(pc.features & abi::kPipeFeatRtFloat, "float targets not in the caps");
-    compare(sc, "float", 6); // coverage ties of the 1/256 grid (measured 5 over 12 seeds), one gradient at the tolerance
+    compare(sc, "float", 0);
 }
 
 // Float targets where the vertex grid cannot matter: one triangle over the whole target with a uniform colour, then
@@ -1590,7 +1593,7 @@ void case_indices() {
     sc.st.ib.mem = buf(i8), sc.st.ib.index_bytes = 1;
     sc.draw(PipePrim::kTriangles, 9, 1, true);
     sc.draw(PipePrim::kTriangleStrip, 6, 10, true, 2);
-    compare(sc, "8-bit indices", 7);
+    compare(sc, "8-bit indices", 0);
     // a restart index every few entries
     auto with_restart = [&](uint32_t bytes, uint32_t restart, uint32_t n) {
         std::vector<uint32_t> v;
@@ -1610,7 +1613,7 @@ void case_indices() {
             sc.st.ib.mem = with_restart(sizes[k], restarts[k], 24);
             sc.draw(prims[j], 21 + j, 1, true);
         }
-        compare(sc, k == 0 ? "restart, 8-bit" : k == 1 ? "restart, 16-bit" : "restart, 32-bit", 7);
+        compare(sc, k == 0 ? "restart, 8-bit" : k == 1 ? "restart, 16-bit" : "restart, 32-bit", 5);
     }
     sc.st.ib.restart = false;
     // indices the engine wrote: a cleared target as the 8-bit index buffer of the next draw, read while the clear may
@@ -1622,7 +1625,7 @@ void case_indices() {
     sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
     sc.st.ib.mem = ix.st.color[0].mem, sc.st.ib.index_bytes = 1;
     sc.draw(PipePrim::kTriangles, 12, 4, true);
-    compare(sc, "indices from a cleared target", 7);
+    compare(sc, "indices from a cleared target", 0);
 }
 
 void run_device(const DevCfg& c, uint32_t seed, bool first) {
