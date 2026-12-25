@@ -63,7 +63,7 @@ $ ls
 - Only uid 0 can read the password from `/proc/cmdline`.
 - With `rshd.login` on the kernel command line, `login` asks for a user of `/etc/passwd` and the password in `/etc/shadow`
   instead, and users other than root get no capabilities ([users.md](users.md)).
-- A login shell with the shared password has the same capabilities as the console sh (`kCapSuper | kCapSpawn | kCapBind`). A
+- A login shell with the shared password has the same capabilities as the console sh (`kCapSuper | kCapHwCtl | kCapSpawn | kCapBind`). A
   remote login is therefore equivalent to a shell of root on the console, also where the console asks for a user.
 - `echo stop rshd > /proc/svc` turns remote login off until the next boot or `start rshd` and hangs up
   the open sessions.

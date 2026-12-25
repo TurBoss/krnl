@@ -357,7 +357,7 @@ private:
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kTtyControl)) {
             if (role == kCtl) return abi::kErrNotTty;
             if (msg.file_offset == static_cast<uint32_t>(abi::TtyControl::kSetOwner)) {
-                if (!client_page || msg.client_uid != 0) return static_cast<uint32_t>(abi::kErrPerm);
+                if (!client_page || !abi::client_root(msg)) return static_cast<uint32_t>(abi::kErrPerm);
                 usr::memops::copy_up(&p.uid, client_page + msg.shm_offset, sizeof(p.uid));
                 return abi::kErrOk;
             }

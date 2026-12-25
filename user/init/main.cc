@@ -492,7 +492,7 @@ int32_t start_sshd(abi::IoRing& ring, bool ext2_is_root) {
         argv[argc++] = "-w";
         argv[argc++] = pass;
     }
-    const int32_t pid = spawn_elf_daemon(ring, bin, abi::kCapSuper | abi::kCapSpawn | abi::kCapBind, argv, argc);
+    const int32_t pid = spawn_elf_daemon(ring, bin, abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, argv, argc);
     for (size_t k = 0; k < sizeof(pass); ++k) pass[k] = '\0';
     return pid;
 }
@@ -762,10 +762,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"syslogd",  abi::kCapBind, -1},
         {"httpd",    abi::kCapBind, -1},
         // Login shells inherit rshd's caps, which match the console sh (#7).
-        {"rshd",     abi::kCapSuper | abi::kCapSpawn | abi::kCapBind, -1},
+        {"rshd",     abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, -1},
         {"ext2-srv", abi::kCapServer, -1},
-        // It passes kCapSuper on to the ACPI and CPU power drivers.
-        {"devmgr",   abi::kCapServer | abi::kCapSpawn | abi::kCapHwmon | abi::kCapSuper, -1},
+        // It passes kCapSuper on to the ACPI and CPU power drivers; kCapHwCtl for its SMBus scan.
+        {"devmgr",   abi::kCapServer | abi::kCapSpawn | abi::kCapHwmon | abi::kCapSuper | abi::kCapHwCtl, -1},
         {"hid-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"gpu-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"snd-srv",  abi::kCapConsole | abi::kCapServer, -1},
@@ -890,7 +890,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     // With accounts on the root volume the console asks who it is, and su gets its service.
-    ManagedSvc auth{"login", abi::kCapServer | abi::kCapSuper | abi::kCapSpawn | abi::kCapBind, -1};
+    ManagedSvc auth{"login", abi::kCapServer | abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, -1};
     auth.args = "login -s";
     bool login = false;
     if (kPosixShell && has_password(ring)) {
@@ -940,7 +940,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSpawn | abi::kCapBind,
                                                  reinterpret_cast<uintptr_t>(kHello), sizeof(kHello) - 1, 0, 10));
         const int32_t cfd = usr::p9_open(ring, "/dev/cons", abi::kOpenRead | abi::kOpenWrite);
-        const ManagedSvc shell{login ? "login" : "sh", abi::kCapSuper | abi::kCapSpawn | abi::kCapBind, -1, 0, false, false, login ? "login -l" : nullptr};
+        const ManagedSvc shell{login ? "login" : "sh", abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, -1, 0, false, false,
+                               login ? "login -l" : nullptr};
         const int32_t pid = spawn_daemon(ring, shell, 0, cfd);
         if (pid < 0) usr::KlogLine(ring).s("[init] cannot start ").s(shell.name).s(" on the console");
         if (cfd >= 0) usr::close(ring, cfd);

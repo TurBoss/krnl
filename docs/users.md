@@ -4,6 +4,20 @@ Every process has a uid, a gid and supplementary groups (`kSetUid`, `kGroups`). 
 a client cannot claim to be somebody else. uid 0 may do everything; any other uid loses the capabilities of root with `kSetUid` and cannot get
 them back by itself. There are no set-uid programs; `su` asks a [service](#su).
 
+## Capabilities
+
+Beside the uid each process has capabilities (`abi::CapBits` in `include/abi/ring.h`). The kernel also puts those of the sending
+thread into each request (`IpcMsg::client_caps`); a server that asks another one for a client sends its own.
+
+| Capability | Allows | Who has it |
+|------------|--------|------------|
+| `kCapSuper` | ending servers (`kKill`), `/proc/svc` commands, kexec, AML eval and the raw EC of acpi-srv | init, the shells of root (console, login, rshd), devmgr and acpi-srv; spawn and fork drop it |
+| `kCapHwCtl` | hardware control writes in servers: I2C writes and scans, CPU speed and power controllers (cpu-power, apple-cpufreq, apple-smc, bcm-ctl) | init, the root sessions and the programs they start, devmgr; setuid to root through the [service](#su) adds it, another uid drops it |
+| `kCapHwmon` | reading allow-listed CPU and sideband registers, config of host bridges | the temperature drivers, devmgr |
+| `kCapServer`, `kCapSpawn`, `kCapBind`, `kCapConsole`, `kCapBlk`, `kCapNet` | serving paths, starting programs, binding names, and the console, disks and network devices | as init's tables give them |
+
+Root administration in a server (`abi::client_root()`) is uid 0, or `kCapSuper` of a server of another uid.
+
 ## Files
 
 All file servers use the same check. A server only tells what it knows about a file; it contains no rules of its own.

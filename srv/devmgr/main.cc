@@ -250,6 +250,7 @@ void parse_modinfo(const char* data, size_t len, const char* fallback_name, bool
                 if (usr::str_eq(val + p, q - p, "server")) m.caps |= abi::kCapServer;
                 else if (usr::str_eq(val + p, q - p, "hwmon")) m.caps |= abi::kCapHwmon;
                 else if (usr::str_eq(val + p, q - p, "super")) m.caps |= abi::kCapSuper;
+                else if (usr::str_eq(val + p, q - p, "hwctl")) m.caps |= abi::kCapHwCtl;
                 p = (q < vlen) ? (q + 1) : vlen;
             }
             if (m.caps == 0) m.caps = abi::kCapServer;

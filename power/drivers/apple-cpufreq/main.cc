@@ -167,7 +167,7 @@ private:
     }
 
     int32_t handle_write(const abi::IpcMsg& msg) {
-        if (msg.client_uid != 0u) return abi::kErrPerm;
+        if ((msg.client_caps & abi::kCapHwCtl) == 0) return abi::kErrPerm;
 
         const char* src = nullptr;
         if (msg.shm_id != 0u) {

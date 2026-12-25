@@ -289,7 +289,7 @@ int32_t write_file(abi::IoRing& ring, const abi::IpcMsg& msg, const char* client
     __builtin_memcpy(n.data + off, src, len);
     n.mtime = now(ring);
     // Fault-injection hook for watchdog crash-recovery testing on /tmp/note.
-    if (n.is_note && msg.client_uid == 0 && usr::str_eq(src, len, "__CRASH__")) {
+    if (n.is_note && (msg.client_caps & abi::kCapSuper) != 0 && usr::str_eq(src, len, "__CRASH__")) {
         volatile uint32_t* bad = reinterpret_cast<volatile uint32_t*>(0x4);
         *bad = 0xDEADu;
     }

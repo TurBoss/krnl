@@ -90,6 +90,50 @@ extern "C" int main(int argc, char** argv) {
         const int32_t n = page.read(fd, 0);
         return printf("%.*s\n", n > 0 ? n : 0, page.data()), n <= 0;
     }
+    if (argc == 4 && !strcmp(argv[1], "write")) { // <path> <text>: the result of one write that waits for the server
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        const int32_t fd = usr::p9_open(ring, argv[2], abi::kOpenWrite);
+        abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(argv[3]),
+                                    static_cast<uint32_t>(strlen(argv[3])), 0, 1);
+        wr.flags = abi::kSqeFlagWaitReply;
+        const int32_t r = fd < 0 ? fd : usr::ring_call(ring, wr);
+        return printf("write: %d\n", r), r < 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "caps")) { // its own caps, as /proc shows them
+        char path[32], text[512];
+        snprintf(path, sizeof(path), "/proc/%d/status", static_cast<int>(getpid()));
+        const int fd = open(path, O_RDONLY);
+        const ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof(text) - 1);
+        const char* caps = n > 0 ? (text[n] = '\0', strstr(text, " caps=")) : nullptr;
+        return caps ? printf("%.*s\n", static_cast<int>(strcspn(caps + 1, " ")), caps + 1), 0 : 1;
+    }
+    if (argc >= 4 && !strcmp(argv[1], "mask")) { // <caps> <command of usertest>...: that in a child with at most these caps
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        struct stat st{};
+        const int efd = open("/bin/usertest", O_RDONLY);
+        if (efd < 0 || fstat(efd, &st) != 0) return 1;
+        char* elf = static_cast<char*>(malloc(static_cast<size_t>(st.st_size)));
+        for (off_t at = 0; elf && at < st.st_size;) {
+            const ssize_t got = read(efd, elf + at, static_cast<size_t>(st.st_size - at));
+            if (got <= 0) return 1;
+            at += got;
+        }
+        close(efd);
+        char args[256];
+        int n = snprintf(args, sizeof(args), "usertest");
+        for (int i = 3; i < argc && n + 1 < static_cast<int>(sizeof(args)); ++i)
+            n += 1 + snprintf(args + n + 1, sizeof(args) - static_cast<size_t>(n) - 1, "%s", argv[i]);
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, static_cast<uint32_t>(strtoul(argv[2], nullptr, 0)) | abi::kCapSpawn,
+                                    reinterpret_cast<uintptr_t>(elf), static_cast<uint32_t>(st.st_size),
+                                    abi::kSpawnElfBuf | abi::kSpawnArgv, 2);
+        sp.aux[0] = reinterpret_cast<uintptr_t>(args), sp.aux[1] = static_cast<uint32_t>(n + 1);
+        sp.aux[2] = abi::spawn_stdio(1, 1, 2);
+        const int32_t pid = usr::ring_call(ring, sp);
+        int status = 0;
+        return pid < 0 ? (printf("spawn: %d\n", pid), 1) : waitpid(pid, &status, 0) == pid ? WEXITSTATUS(status) : 1;
+    }
     if (argc == 3 && !strcmp(argv[1], "svc")) { // <command>: what init answers, as a kErr code
         static abi::IoRing ring;
         usr::ring_init(ring);

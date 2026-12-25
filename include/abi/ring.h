@@ -332,6 +332,8 @@ enum CapBits : uint32_t {
     kCapBind    = 1u << 5,
     kCapSuper   = 1u << 6, // Supervisor capability: gates kKill and kSpawnServer
     kCapHwmon   = 1u << 7, // Read-only hardware monitoring: allow-listed CPU/sideband registers, host bridge config
+    kCapHwCtl   = 1u << 8, // Hardware control writes in servers: I2C writes and scans, CPU speed and power controllers.
+                           // Spawn and fork keep it, setuid to root by a server that holds it adds it, another uid drops it
 };
 
 inline constexpr uint32_t kAffinityGet = 0u; // kSetAffinity op_flags with a mask buffer

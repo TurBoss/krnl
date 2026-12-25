@@ -173,6 +173,8 @@ def main():
             g.check("test -d /dev/pts/0 && test -e /dev/pts/0/ctl && echo there", True, "there")
             g.check("ls /dev/pts/99", False)
             g.check("ls /dev/i2c", True, "spd")
+            g.check("usertest write /dev/i2c/ctl scan", True, "write: 4")  # kCapHwCtl of the root session
+            g.check("usertest mask 0x90 write /dev/i2c/ctl scan", False, f"write: {-4}")
             g.check("ls /dev/hwmon", True, "i2c")
             g.check("sensors -u", True)
             g.check("echo start gpu-srv > /proc/svc; sleep 1; echo start wm-srv > /proc/svc; sleep 1; ls /wm | wc -l", True, "2")

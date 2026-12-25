@@ -277,6 +277,14 @@ def test_files(g):
         g.check(f"usertest svc '{command}'", False, f"svc: {-4}")  # kErrPerm before the command
     g.check("echo kexec /none | cat > /proc/svc; dmesg | grep -F '\"kexec /none\" of'", True, "refused, it has no kCapSuper")
     # Even for kCapSuper init starts only what its tables list, with their caps
+    # kCapHwCtl (0x100): the root session and its programs, not a program started with fewer caps, nor another user
+    for line, want in (("usertest caps", True), ("usertest mask 0x90 caps", False), ("su ann -c 'usertest caps'", False)):
+        found = re.search(r"caps=0x([0-9a-f]+)", g.run(line)[0])
+        good = bool(found) and bool(int(found.group(1), 16) & 0x100) == want
+        g.passed += good
+        g.failed += not good
+        if not good:
+            print(f"FAIL: kCapHwCtl {'expected' if want else 'unexpected'} for {line!r}: {found and found.group(0)}")
     g.run("echo start nosuch > /proc/svc; echo load nosuch /bin/cat > /proc/svc")
     ps = g.run("cat /proc/ps")[0]
     good = "nosuch" not in ps and "rshd" in ps
@@ -400,6 +408,7 @@ def test_su(g):
         return out
 
     su("ann", "su -c id", "secret-root", expected="uid=0")
+    su("ann", "su -c \"usertest caps\"", "secret-root", expected="caps=0x1")  # root by the service gets kCapHwCtl
     su("ann", "su -c \"cat /etc/shadow\"", "secret-root", expected="$6$")
     su("ann", "su -c \"echo changed > /etc/motd && cat /etc/motd\"", "secret-root", expected="changed")
     su("bob", "su ann -c \"id; whoami; cat /home/ann/private; id\"", "secret-ann", expected="project")

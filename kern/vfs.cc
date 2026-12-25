@@ -1016,7 +1016,7 @@ int32_t handle_set_uid(Task* t, const abi::Sqe& sqe) {
         who = &process_of(client);
         if (who->debug != 0) return abi::kErrBusy; // its debugger would get the rights, too
         if (const int32_t rc = set_groups(who->groups, sqe); rc != abi::kErrOk) return rc;
-        if (sqe.handle == 0) more = t->caps & (kCapSuper | kUserCaps);
+        if (sqe.handle == 0) more = t->caps & (kCapSuper | abi::kCapHwCtl | kUserCaps);
     }
     const auto set_ids = [&](Task& th) {
         th.uid = static_cast<uint16_t>(sqe.handle);

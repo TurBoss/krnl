@@ -508,7 +508,7 @@ int32_t Service::open(const abi::IpcMsg& msg) {
     if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
         return (kind == Kind::kDir || kind == Kind::kTables) ? (2 << 28) : (1 << 28);
     }
-    if ((kind == Kind::kEval || kind == Kind::kEc) && msg.client_uid) return abi::kErrPerm;
+    if ((kind == Kind::kEval || kind == Kind::kEc) && (msg.client_caps & abi::kCapSuper) == 0) return abi::kErrPerm; // runs AML, raw EC
     size_t slot = 0;
     while (slot < files.size() && files[slot]->kind != Kind::kFree) ++slot;
     if (slot == files.size()) {

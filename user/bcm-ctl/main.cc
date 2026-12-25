@@ -185,7 +185,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (ep == ep_cpufreq && op == abi::OpCode::kWrite) {
             const char* src = shm_buf ? shm_buf : (msg.shm_id || msg.len > sizeof(msg.data) ? nullptr : msg.data);
             uint32_t target_hz = 0;
-            if (msg.client_uid != 0u) {
+            if ((msg.client_caps & abi::kCapHwCtl) == 0) {
                 status = abi::kErrPerm;
             } else if (!src || !parse_freq_hz(src, msg.len, &target_hz)) {
                 status = abi::kErrInval;

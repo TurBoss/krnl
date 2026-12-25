@@ -198,7 +198,7 @@ test_arch() {
         '\[sh\] pid=[78] name=sh state=R core=[0-9]+ pages=[0-9]+ caps=0x[0-9a-f]+' \
         '\[sh\] 0:svc\(/dev/cons\) 1:svc\(/dev/cons\) 2:svc\(/dev/cons\)' \
         '#[78]:sh\(R,c=[0-9]+,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
-        '\[sh\] cap_audit OK \(init=0xff cons=0x3 blk=0x6 net=0xa sh=0x70\)' \
+        '\[sh\] cap_audit OK \(init=0x1ff cons=0x3 blk=0x6 net=0xa sh=0x170\)' \
         '\[sh\] cons-srv:#1 blk-srv:#2 net-srv:#3 tmpfs-srv:#4 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
         '\[filetest\] POSIX tty OK' \

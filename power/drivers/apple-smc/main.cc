@@ -185,7 +185,7 @@ private:
     }
 
     int32_t handle_write(const abi::IpcMsg& msg, const char* data, size_t len) {
-        if (msg.client_uid != 0u) return abi::kErrPerm;
+        if ((msg.client_caps & abi::kCapHwCtl) == 0) return abi::kErrPerm;
         if (static_cast<int32_t>(msg.reserved) != _ep_control) return abi::kErrPerm;
 
         if (cmd_matches(data, len, "poweroff") || cmd_matches(data, len, "shutdown") || cmd_matches(data, len, "halt")) {

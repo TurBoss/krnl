@@ -67,6 +67,7 @@ struct Fid {
     uint32_t     adapter = 0;
     uint32_t     client = 0;
     uint16_t     uid = 0;
+    uint32_t     caps = 0; // of the client at its last write
     Vec<uint8_t> req;    // request bytes collected over (possibly chunked) writes
     Vec<uint8_t> resp;   // I2cResp + data of the last transaction
 };
@@ -259,23 +260,26 @@ bool protected_addr(uint16_t a) {
     return (a >= 0x50 && a <= 0x57) || (a >= 0x30 && a <= 0x37) || (a >= 0x09 && a <= 0x0B);
 }
 
-// SPD EEPROMs and their write-protect/page commands, and the charger, manager and battery of a Smart Battery System
-// are off limits unless root forces it.
+// Writes need kCapHwCtl. SPD EEPROMs and their write-protect/page commands, and the charger, manager and battery of a
+// Smart Battery System are off limits unless kCapHwCtl forces it.
 int32_t check_policy(const abi::I2cReq& r, const abi::I2cMsg* msgs, const Fid& f) {
     const bool force = (r.flags & abi::kI2cReqForce) != 0;
-    if (force) return f.uid == 0 ? 0 : abi::kErrPerm;
+    const bool ctl = (f.caps & abi::kCapHwCtl) != 0;
+    if (force) return ctl ? 0 : abi::kErrPerm;
     if (r.op == static_cast<uint16_t>(abi::I2cReqOp::kSmbus)) {
         const auto op = static_cast<abi::I2cSmbusOp>(r.smbus);
         const bool writes = !r.read || op == abi::I2cSmbusOp::kProcCall || op == abi::I2cSmbusOp::kBlockProcCall;
+        if (writes && !ctl) return abi::kErrPerm;
         return (writes && protected_addr(r.addr)) ? abi::kI2cErrDenied : 0;
     }
     for (uint32_t i = 0; i < r.nmsgs; ++i) {
         const abi::I2cMsg& m = msgs[i];
-        if ((m.flags & abi::kI2cMsgRead) || !protected_addr(m.addr)) continue;
+        if (m.flags & abi::kI2cMsgRead) continue;
         // A one-byte offset write followed by a read of the same device only sets the pointer.
         const bool pointer = m.len == 1 && i + 1 < r.nmsgs && (msgs[i + 1].flags & abi::kI2cMsgRead) &&
                              msgs[i + 1].addr == m.addr;
-        if (!pointer) return abi::kI2cErrDenied;
+        if (!pointer && !ctl) return abi::kErrPerm;
+        if (!pointer && protected_addr(m.addr)) return abi::kI2cErrDenied;
     }
     return 0;
 }
@@ -606,7 +610,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else if (op == abi::OpCode::kWrite && f->kind == FidKind::kList) {
                 const char* cmd = shm_buf ? shm_buf : (msg.shm_id || msg.len > sizeof(msg.data)) ? nullptr : msg.data;
                 const bool ok = cmd && msg.len >= 4 && cmd[0] == 's' && cmd[1] == 'c' && cmd[2] == 'a' && cmd[3] == 'n' && (msg.len == 4 || cmd[4] == '\n');
-                status = msg.client_uid ? static_cast<int32_t>(abi::kErrPerm) : ok ? static_cast<int32_t>(msg.len) : static_cast<int32_t>(abi::kErrInval);
+                status = (msg.client_caps & abi::kCapHwCtl) == 0 ? static_cast<int32_t>(abi::kErrPerm) : ok ? static_cast<int32_t>(msg.len) : static_cast<int32_t>(abi::kErrInval);
                 if (status > 0) scan(ring);
             } else if (op == abi::OpCode::kWrite && f->kind == FidKind::kAdapter) {
                 const char* src = shm_buf ? shm_buf : (msg.shm_id ? nullptr : msg.data);
@@ -616,6 +620,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     set_resp(*f, abi::kErrInval, nullptr, 0);
                     status = abi::kErrInval;
                 } else {
+                    f->caps = msg.client_caps;
                     f->req.append(reinterpret_cast<const uint8_t*>(src), n);
                     status = static_cast<int32_t>(n);
                     if (f->req.size() >= sizeof(abi::I2cReq)) {

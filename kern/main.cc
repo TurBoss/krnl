@@ -1821,7 +1821,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     // Minimal microkernel boot: spawn ONLY the user-space init supervisor (#0).
     // init delegates least-privilege capabilities to servers & clients and serves /proc/svc.
     const uint32_t init_caps = kCapConsole | kCapServer | kCapBlk | kCapNet |
-                               kCapSpawn | kCapBind | kCapSuper | abi::kCapHwmon;
+                               kCapSpawn | kCapBind | kCapSuper | abi::kCapHwmon | abi::kCapHwCtl;
     spawn_elf_task(boot, 0, "init", init_caps, true);
     check_runtime_mmio(g_tasks[0].aspace);
 

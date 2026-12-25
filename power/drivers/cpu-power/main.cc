@@ -224,7 +224,7 @@ private:
     // A number from 0 to 255 is the preference for all CPUs.
     int32_t write(const abi::IpcMsg& msg, const char* p) {
         uint32_t v = 0, n = 0;
-        if (msg.client_uid) return abi::kErrPerm;
+        if ((msg.client_caps & abi::kCapHwCtl) == 0) return abi::kErrPerm;
         while (n < msg.len && n < 4 && p[n] >= '0' && p[n] <= '9') v = v * 10 + static_cast<uint32_t>(p[n++] - '0');
         if (!n || v > 255 || (n < msg.len && p[n] != '\n' && p[n])) return abi::kErrInval;
         restart_ = true;
