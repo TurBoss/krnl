@@ -7,6 +7,7 @@
 #include "core/shader/fmath.h"
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 
 namespace P = gpu::pipe;
@@ -1644,6 +1645,26 @@ static uint64_t g_sys_next = kVram + kScratch;
 static std::atomic<uint64_t> g_fence_token, g_fence_done = ~uint64_t{0}; // work up to g_fence_done is finished
 static std::atomic<uint32_t> g_sys_maps{0}, g_sys_unmaps{0};
 static uint32_t g_sys_pages;
+static std::mutex g_rest_m;
+static std::condition_variable g_rest_cv;
+static uint32_t g_rests[2]; // idle polls of the server: with fences pending, with all of them passed
+
+static bool shared_rest(fb::FbDev*) { // as a driver: idle only once its fences passed
+    const bool idle = g_fence_done >= g_fence_token;
+    {
+        std::lock_guard<std::mutex> l(g_rest_m);
+        ++g_rests[idle];
+    }
+    g_rest_cv.notify_all();
+    return idle;
+}
+
+// The server polled the driver once more, with its fences passed or not; the bound only ends a failure
+static bool wait_rest(bool idle) {
+    std::unique_lock<std::mutex> l(g_rest_m);
+    const uint32_t n = g_rests[idle];
+    return g_rest_cv.wait_for(l, std::chrono::seconds(60), [&] { return g_rests[idle] > n; });
+}
 
 static const uint8_t* sys_byte(uint64_t off) { // as the card reaches it through its table
     const auto it = g_sys_table.upper_bound(off);
@@ -1662,7 +1683,7 @@ static void test_shared() {
     g_card.sys_limit = 64u << 20, g_card.sys_max_addr = 0xffff'ffffu;
     g_card.hw_fence = [](fb::FbDev*) { return ++g_fence_token; };
     g_card.hw_fence_passed = [](fb::FbDev*, uint64_t t) { return t <= g_fence_done; };
-    g_card.hw_rest = [](fb::FbDev*) { return true; }; // the server reaps when idle
+    g_card.hw_rest = shared_rest; // the server reaps when idle
     g_card.hw_sys_map = [](fb::FbDev*, const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off) {
         check(page == 4096 && reinterpret_cast<uintptr_t>(cpu) == bus[0], "arguments of hw_sys_map");
         off = g_sys_next, g_sys_next += (uint64_t{count} + 1) * page;
@@ -1726,14 +1747,12 @@ static void test_shared() {
     g_fence_done = g_fence_token.load(); // the fences of the closes do not pass yet
     for (uint32_t h : {a.handle, color, zs, vb})
         if (h) c.close(h);
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // a request is answered after the reap that follows the poll
+    check(wait_rest(false), "the server polls the busy driver"), (void)c.caps(abi::kPipeCapsFixed);
     check(!g_sys_unmaps, "no unmap before the fence passed");
     g_fence_done = ~uint64_t{0};
-    // the reap thread unmaps it; the deadline only bounds a failure, it does not pace the test
-    for (const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60); g_sys_unmaps < g_sys_maps && std::chrono::steady_clock::now() < end;)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(wait_rest(true), "the server polls the driver again until it is idle"), (void)c.caps(abi::kPipeCapsFixed);
     check(g_sys_unmaps == g_sys_maps && g_sys_table.empty(), "the shared buffer is unmapped after its fence: %u of %u", g_sys_unmaps.load(), g_sys_maps.load());
-    (void)c.caps(abi::kPipeCapsFixed); // answered after the reap that unmapped it has ended
     printf("shared: %u buffer of %u pages mapped for the card and unmapped, %zu vertex floats the same as from an ordinary buffer\n", g_sys_maps.load(), g_sys_pages,
            got[1].size());
     g_card.sys_limit = limit, g_card.sys_max_addr = max_addr;
