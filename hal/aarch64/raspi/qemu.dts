@@ -1,0 +1,10 @@
+// What "make run" gives QEMU so that the kernel gets its command line: QEMU adds /chosen and the RAM, the kernel knows the
+// devices. Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <1>;
+	compatible = "raspberrypi,qemu";
+};

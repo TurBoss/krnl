@@ -6,7 +6,7 @@
 
 #include "platform.h"
 
-namespace raspi4b {
+namespace raspi {
 
 constexpr uint64_t kPciePhys = 0xFD500000ULL;
 constexpr uint64_t kPcieCpuWindow = 0x600000000ULL; // 64 MiB outbound CPU MMIO window
@@ -99,14 +99,8 @@ struct PcieRc {
         wr(0x04u, (rd(0x04u) & ~0xFFFFu) | 0x0006u); // Memory Space | Bus Master
 
         // Notify VideoCore firmware to load VL805 xHCI firmware on bus 1, dev 0, fn 0 (0x00100000).
-        mbox.buf[0] = 7u * 4u;
-        mbox.buf[1] = 0u;
-        mbox.buf[2] = 0x00030058u; // RPI_FIRMWARE_NOTIFY_XHCI_RESET
-        mbox.buf[3] = 4u;
-        mbox.buf[4] = 4u;
-        mbox.buf[5] = 0x00100000u; // (bus=1 << 20) | (dev=0 << 15) | (fn=0 << 12)
-        mbox.buf[6] = 0u;
-        (void)mbox.call(direct_base, 8u);
+        uint32_t where = 0x00100000u; // (bus=1 << 20) | (dev=0 << 15) | (fn=0 << 12)
+        (void)mbox.tag(direct_base, hal::bcm::kTagNotifyXhciReset, &where, 1);
         delay_ms(5u);
 
         // Assign BAR0 of VL805 xHCI (bus 1, slot 0, fn 0) into the outbound window if unassigned.
@@ -147,4 +141,4 @@ struct PcieRc {
     }
 };
 
-} // namespace raspi4b
+} // namespace raspi

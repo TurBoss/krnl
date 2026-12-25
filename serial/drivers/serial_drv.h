@@ -45,6 +45,7 @@ struct Ns16550Layout {
     bool fifo = true;      // false for a 16450
     bool rx_irq = true;
     uint8_t fcr_keep = 0;  // further bits the FIFO control register needs
+    uint8_t ier_keep = 0;  // and the interrupt enable register
 };
 
 SerialDev* probe_ns16550_mmio(uintptr_t base, uint32_t irq, const Ns16550Layout& layout);

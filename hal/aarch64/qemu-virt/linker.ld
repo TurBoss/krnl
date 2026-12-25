@@ -33,6 +33,8 @@ SECTIONS
 
     .data : AT(ADDR(.data) - KERNEL_VMA) ALIGN(4096) {
         *(.data .data.*)
+        . = ALIGN(16);
+        _data_end_phys = . - KERNEL_VMA;
     }
 
     .bss : AT(ADDR(.bss) - KERNEL_VMA) ALIGN(4096) {

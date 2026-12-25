@@ -53,7 +53,7 @@ struct Bcm2836Local {
 
     static constexpr uint32_t kControl = 0x00u, kPrescaler = 0x08u, kGpuRouting = 0x0Cu, kTimerControl = 0x40u, kMailboxControl = 0x50u,
                               kIrqSource = 0x60u, kMailboxSet = 0x80u, kMailboxClear = 0xC0u;
-    static constexpr uint32_t kTimerSecure = 1u << 0, kTimer = 1u << 1, kMailbox0 = 1u << 4, kGpu = 1u << 8; // of kIrqSource
+    static constexpr uint32_t kTimerSecure = 1u << 0, kTimer = 1u << 1, kTimerVirtual = 1u << 3, kMailbox0 = 1u << 4, kGpu = 1u << 8; // of kIrqSource
 
     // The counter runs from the 19.2 MHz crystal; the peripherals interrupt core 0.
     void init() const {
@@ -66,6 +66,12 @@ struct Bcm2836Local {
         intc_w(base + kMailboxClear + cpu * 16u, ~0u);
         intc_w(base + kTimerControl + cpu * 4u, kTimerSecure | kTimer);
         intc_w(base + kMailboxControl + cpu * 4u, 1u);
+    }
+    // Of guests: on the core itself, so nobody else writes the register
+    void enable_virtual_timer(uint32_t cpu, bool on) const {
+        const uintptr_t at = base + kTimerControl + cpu * 4u;
+        const uint32_t v = intc_r(at);
+        intc_w(at, on ? v | kTimerVirtual : v & ~kTimerVirtual);
     }
     uint32_t pending(uint32_t cpu) const { return intc_r(base + kIrqSource + cpu * 4u); }
     // A core that waits in the firmware jumps to the physical address it finds in its mailbox 3.

@@ -64,7 +64,7 @@ bool ns_rx(SerialDev* self, uint8_t* out) {
 void ns_rx_irq_enable(SerialDev* self) {
     auto* d = static_cast<Ns16550*>(self);
     if (d->layout.fifo) d->wr(hw::kUartFcr, hw::kUartFcrEnable | hw::kUartFcrTrigger8 | d->layout.fcr_keep);
-    d->wr(hw::kUartIer, hw::kUartIerRx);
+    d->wr(hw::kUartIer, hw::kUartIerRx | d->layout.ier_keep);
 }
 
 // The divisor counts from the PC's 1.8432 MHz clock.

@@ -29,9 +29,10 @@
 #include "../pine-a64-plus/gpu.h"
 #include "../pine-a64-plus/platform.h"
 #endif
-#ifdef KRNL_RASPI4B
-#include "../raspi4b/platform.h"
-#include "../raspi4b/pcie.h"
+#ifdef KRNL_RASPI
+#include "../raspi/platform.h"
+#include "../raspi/pcie.h"
+#include "../../common/bcm2835_intc.h"
 #endif
 #ifdef KRNL_RK3326_R36S
 #include "../rk3326-r36s/platform.h"
@@ -52,9 +53,10 @@ void hal_vectors();
 void hal_apple_vectors();
 #endif
 extern "C" const uint64_t hal_secondary_start_pa;
-#ifdef KRNL_RASPI4B
-extern "C" const uint64_t hal_raspi4_spin_entry_pa;
-extern "C" const uint64_t hal_raspi4_cpu_pa_addr;
+#ifdef KRNL_RASPI
+extern "C" const uint64_t hal_raspi_spin_entry_pa;
+extern "C" const uint64_t hal_raspi_cpu_pa_addr;
+extern "C" const uint64_t hal_boot_l0_pa;
 #endif
 int64_t hal_psci_suspend(uint64_t function, uint64_t state, void* context, bool smc);
 [[noreturn]] void hal_enter_user_mode_asm(const void* frame);
@@ -92,7 +94,7 @@ void boot_report(void (*put)(const char*, size_t)) {
 }
 #else
 constexpr bool kPine = false;
-#if defined(KRNL_RASPI4B) || defined(KRNL_RK3326_R36S) || defined(KRNL_APPLE_SILICON)
+#if defined(KRNL_RASPI) || defined(KRNL_RK3326_R36S) || defined(KRNL_APPLE_SILICON)
 void boot_report(void (*put)(const char*, size_t)) {
     if (!hal::fdt::g_platform_dropped) return;
     hal::Report{put}.s("[hal] WARNING: platform device table full, devices dropped: ").u(
@@ -100,13 +102,16 @@ void boot_report(void (*put)(const char*, size_t)) {
 }
 #endif
 #endif
-#ifdef KRNL_RASPI4B
-constexpr bool kRaspi4 = true;
-raspi4b::Mailbox g_raspi_mbox;
-raspi4b::MboxFb g_raspi_fb;
-raspi4b::PcieRc g_raspi_pcie;
+#ifdef KRNL_RASPI
+constexpr bool kRaspi = true;
+raspi::Mailbox g_raspi_mbox;
+raspi::MboxFb g_raspi_fb;
+raspi::PcieRc g_raspi_pcie;
+raspi::Platform g_raspi;
+hal::bcm::Bcm2835Intc g_bcm_intc;
+hal::bcm::Bcm2836Local g_bcm_local; // base 0: the chip has a GIC
 #else
-constexpr bool kRaspi4 = false;
+constexpr bool kRaspi = false;
 #endif
 #ifdef KRNL_RK3326_R36S
 constexpr bool kRk3326 = true;
@@ -202,12 +207,12 @@ asm(
 constexpr bool kAppleSilicon = false;
 #endif
 constexpr uint64_t kDirectBase  = 0xFFFF000000000000ULL;
-constexpr uintptr_t kUartBase = kDirectBase + (kPine ? 0x01c28000 : kRaspi4 ? 0xfe201000 : kRk3326 ? 0xff160000 : 0x09000000);
+constexpr uintptr_t kUartBase = kDirectBase + (kPine ? 0x01c28000 : kRk3326 ? 0xff160000 : 0x09000000);
 
 constexpr uint32_t kIpiSgi   = 0;
 constexpr uint32_t kTimerIrq = 30;
 constexpr uint32_t kLocalIrqs = (1u << kIpiSgi) | (1u << kTimerIrq);
-constexpr uint32_t kUartIrq = kPine ? 32 : kRaspi4 ? 153 : kRk3326 ? 49 : 33;
+constexpr uint32_t kUartIrq = kPine ? 32 : kRk3326 ? 49 : 33;
 
 hal::arm::Gic g_gic;
 // What the firmware tells of the GIC's virtualization: GICH_* and GICV_* of a GICv2, and the maintenance interrupt (0: none)
@@ -220,10 +225,10 @@ uint32_t g_uart_shift = 0, g_uart_width = 1; // of a 16550: the distance of its 
 [[maybe_unused]] uint32_t g_console_kind = kRk3326 ? abi::kConsoleDwApbMmio
                                          : kAppleSilicon ? abi::kConsoleAppleS5lMmio
                                          : abi::kConsolePl011Mmio;
-uint32_t g_ecam_buses = (kPine || kRaspi4 || kRk3326 || kAppleSilicon) ? 0 : 256;
-uintptr_t g_ecam_base = (kPine || kRaspi4 || kRk3326 || kAppleSilicon) ? 0 : 0x4010000000ULL;
+uint32_t g_ecam_buses = (kPine || kRaspi || kRk3326 || kAppleSilicon) ? 0 : 256;
+uintptr_t g_ecam_base = (kPine || kRaspi || kRk3326 || kAppleSilicon) ? 0 : 0x4010000000ULL;
 uintptr_t g_pci_io = 0; // where port 0 of PCI I/O space is in memory, 0: nowhere
-uintptr_t g_virtio_mmio_base = (kPine || kRaspi4 || kRk3326 || kAppleSilicon) ? 0 : 0x0a000000ULL;
+uintptr_t g_virtio_mmio_base = (kPine || kRaspi || kRk3326 || kAppleSilicon) ? 0 : 0x0a000000ULL;
 hal::PlatformDevice g_fdt_devs[32]{};
 size_t g_fdt_dev_count = 0;
 hal::fdt::DiscoveredSimpleFb g_fdt_fb{};
@@ -314,7 +319,8 @@ void uart_putc_raw(char c) {
         return;
     }
 #endif
-    if (g_console_kind == abi::kConsole16550Mmio || g_console_kind == abi::kConsoleDwApbMmio) {
+    if (g_console_kind == abi::kConsole16550Mmio || g_console_kind == abi::kConsoleDwApbMmio ||
+        g_console_kind == abi::kConsoleBcmAuxMmio) {
         const auto reg = [](uint32_t n) { return g_uart_base + (static_cast<uintptr_t>(n) << g_uart_shift); };
         const auto status = [&reg] {
             return g_uart_width == 4 ? mmio_read32(reg(hw::kUartLsr)) : *reinterpret_cast<volatile uint8_t*>(reg(hw::kUartLsr));
@@ -369,7 +375,7 @@ void timer_set_next(uint64_t deadline_ticks) {
     asm volatile("isb");
 }
 
-hal::MemMap g_mem{(kRaspi4 || kRk3326) ? 0x08000000ULL : 0x48000000ULL, kDirectBase};
+hal::MemMap g_mem{(kRaspi || kRk3326) ? 0x08000000ULL : 0x48000000ULL, kDirectBase};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
@@ -381,9 +387,29 @@ bool irq_enable(hal::IrqId irq) {
         return true;
     }
 #endif
+#ifdef KRNL_RASPI
+    if (g_bcm_local.base) return g_bcm_intc.enable(irq);
+#endif
     if (irq >= g_gic.lines()) return false;
     g_gic.enable(irq, g_cpu[0].gic);
     return true;
+}
+
+// The interrupts every CPU has for itself; false: this CPU cannot take any
+bool init_cpu_irqs(Cpu& me) {
+#ifdef KRNL_APPLE_SILICON
+    if (g_use_apple_aic) {
+        g_apple_aic.init_cpu();
+        return true;
+    }
+#endif
+#ifdef KRNL_RASPI
+    if (g_bcm_local.base) {
+        g_bcm_local.init_cpu(static_cast<uint32_t>(me.hw_id & 3u));
+        return true;
+    }
+#endif
+    return g_gic.init_cpu(me.gic, g_local_irqs);
 }
 
 hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
@@ -408,7 +434,7 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
             g_mem.add(base, size);
         });
         hal::fdt::DiscoveredEcam ecam{};
-        if (!kPine && !kRaspi4 && !kRk3326 && !kAppleSilicon && hal::fdt::discover_ecam(fdt, ecam)) {
+        if (!kPine && !kRaspi && !kRk3326 && !kAppleSilicon && hal::fdt::discover_ecam(fdt, ecam)) {
             g_ecam_base = static_cast<uintptr_t>(ecam.base);
             g_ecam_buses = ecam.buses;
             if (ecam.io_size) g_pci_io = static_cast<uintptr_t>(ecam.io_cpu - ecam.io_bus);
@@ -457,7 +483,7 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
                 for (uint32_t i = 1; i <= n.redist_regions && n.get_reg_phys(i, addr, size); ++i) {
                     (void)g_gic.add_redist_region(kDirectBase + static_cast<uintptr_t>(addr), size);
                 }
-            } else if (!kPine && !kRaspi4 && !kRk3326 && !kAppleSilicon && n.has_compatible("virtio,mmio")) {
+            } else if (!kPine && !kRaspi && !kRk3326 && !kAppleSilicon && n.has_compatible("virtio,mmio")) {
                 uint64_t addr = 0, sz = 0;
                 if (n.get_reg_phys(0, addr, sz) && addr != 0) {
                     if (!found_virtio || static_cast<uintptr_t>(addr) < g_virtio_mmio_base) {
@@ -486,6 +512,9 @@ alignas(4096) uint64_t g_direct_l1[512]; // the first 512 GiB
 alignas(4096) uint64_t g_kern_l1[512];
 alignas(4096) uint64_t g_kern_l2[512];
 alignas(4096) uint64_t g_tail_l2[512]; // last, partly used GiB of RAM
+#ifdef KRNL_RASPI
+alignas(4096) uint64_t g_mmio_l2[512]; // the GiB that the devices of the BCM2711 share with RAM
+#endif
 #ifdef KRNL_PINE_A64_PLUS
 alignas(4096) uint64_t g_screen_l2[512];
 #endif
@@ -512,7 +541,7 @@ constexpr uint64_t kNg        = 1ULL << 11; // Non-Global (tagged by TTBR0_EL1.A
 constexpr uint64_t kPxn       = 1ULL << 53;
 constexpr uint64_t kUxn       = 1ULL << 54;
 constexpr uint64_t kRamAttr   = kDescValid | kAttrNorm | kApEl1Rw | kShInner | kAf | kUxn; // EL1-only block
-constexpr uint64_t kRamBase   = (kRaspi4 || kRk3326) ? 0x00000000ULL : 0x40000000ULL;
+constexpr uint64_t kRamBase   = (kRaspi || kRk3326) ? 0x00000000ULL : 0x40000000ULL;
 constexpr uint64_t kBlock2M   = 0x200000ULL;
 uint64_t g_ram_end = kRamBase; // end of the identity-mapped RAM
 uint64_t g_dma_base = 0, g_dma_end = 0;
@@ -557,11 +586,29 @@ uint64_t kernel_tcr() {
            (pa_bits << 32) | (asid16 ? 1ULL << 36 : 0ULL);
 }
 
+#ifdef KRNL_RASPI
+// Whole GiB, or the blocks at the end of the first one, which g_kern_l2 has for RAM too, or of another
+void map_mmio(const raspi::Mmio& m) {
+    constexpr uint64_t kGiB = raspi::kGiB, kDevice = kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
+    if (m.size % kGiB == 0) {
+        for (uint64_t pa = m.base; pa < m.base + m.size; pa += kGiB) g_direct_l1[pa >> 30] = pa | kDevice;
+        return;
+    }
+    uint64_t* const l2 = m.base < kGiB ? g_kern_l2 : g_mmio_l2;
+    for (uint64_t pa = m.base; pa < m.base + m.size; pa += kBlock2M) l2[pa % kGiB / kBlock2M] = pa | kDevice;
+    g_direct_l1[m.base >> 30] = ptr_phys(l2) | kDescValid | kDescTable;
+}
+#endif
+
 void init_aarch64_mmu() {
-    if (kRaspi4 || kRk3326) {
+    if (kRaspi || kRk3326) {
         // RAM at L1[0] ([0..128 MiB) initially), SoC Device MMIO at L1[3] ([3..4 GiB)).
         g_direct_l1[0] = ptr_phys(&g_kern_l2[0]) | kDescValid | kDescTable;
+#ifdef KRNL_RASPI
+        for (const raspi::Mmio& m : raspi::g_board->mmio) map_mmio(m);
+#else
         g_direct_l1[3] = 0xC0000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
+#endif
     } else {
         // TTBR1 maps [0..1 GiB) Device MMIO and [1..1.125 GiB) RAM initially; TTBR0 is empty (pure user space).
         g_direct_l1[0] = 0x00000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
@@ -608,7 +655,7 @@ void map_early(uint64_t from, uint64_t to) {
     constexpr uint64_t kGiB = 1ULL << 30;
     const uint64_t base = from & ~(kGiB - 1u);
     const bool first = base == kRamBase;
-    if (from < kRamBase || from >= kIdentityMax || (!first && (kRaspi4 || kRk3326))) return;
+    if (from < kRamBase || from >= kIdentityMax || (!first && g_direct_l1[base >> 30] != 0)) return;
     uint64_t* const l2 = first ? g_kern_l2 : g_tail_l2;
     for (uint64_t pa = from & ~(kBlock2M - 1u); pa < to && pa - base < kGiB; pa += kBlock2M)
         l2[(pa - base) / kBlock2M] = pa | (first ? ram_attrs(pa) : kRamAttr);
@@ -637,15 +684,13 @@ void map_ram() {
         g_kern_l2[i] = pa | ram_attrs(pa);
     }
     for (uint64_t pa = kRamBase + kGiB; pa < end; pa += kGiB) {
-        if (kRaspi4 && pa == 3ULL * kGiB) {
-            // Keep [0xFC000000..0x100000000) Device MMIO in L1[3].
-            for (size_t i = 0; i < 512; ++i) {
-                const uint64_t blk = pa + i * kBlock2M;
-                g_tail_l2[i] = blk | (blk >= 0xFC000000ULL ? kDevice : kRamAttr);
-            }
-            g_direct_l1[3] = ptr_phys(&g_tail_l2[0]) | kDescValid | kDescTable;
+#ifdef KRNL_RASPI
+        if (g_direct_l1[pa >> 30] == PageFmt{}.table(ptr_phys(&g_mmio_l2[0]))) {
+            for (size_t i = 0; i < 512 && pa + i * kBlock2M < end; ++i)
+                if (g_mmio_l2[i] == 0) g_mmio_l2[i] = (pa + i * kBlock2M) | kRamAttr;
             continue;
         }
+#endif
         if (end - pa >= kGiB) {
             g_direct_l1[pa >> 30] = pa | kRamAttr;
             continue;
@@ -653,6 +698,12 @@ void map_ram() {
         for (size_t i = 0; i < 512 && pa + i * kBlock2M < end; ++i) g_tail_l2[i] = (pa + i * kBlock2M) | kRamAttr;
         g_direct_l1[pa >> 30] = ptr_phys(&g_tail_l2[0]) | kDescValid | kDescTable;
     }
+#ifdef KRNL_RASPI
+    // The other CPUs start with the tables of the boot code: they reach their records in all of the RAM through this one.
+    auto* const boot_l0 = reinterpret_cast<uint64_t*>(phys_ptr(hal_boot_l0_pa));
+    boot_l0[0] = PageFmt{}.table(ptr_phys(&g_direct_l1[0]));
+    asm volatile("dc cvac, %0" : : "r"(boot_l0) : "memory");
+#endif
     asm volatile("dsb ishst; isb" ::: "memory");
     g_ram_end = end;
 
@@ -1075,7 +1126,7 @@ uint64_t rtc_read_epoch() {
         const uint64_t sec = hal::sunxi_rtc_unix_secs(kDirectBase + 0x01F00000ULL, false);
         return (sec >= 1577836800ULL) ? sec : 1767225600ULL;
     }
-    if (kRaspi4 || kAppleSilicon) return 1767225600ULL;
+    if (kRaspi || kAppleSilicon) return 1767225600ULL;
     // ARM PL031 RTC at 0x09010000 on QEMU virt: RTCDR (+0x00) gives Unix epoch seconds.
     const uint32_t sec = *reinterpret_cast<const volatile uint32_t*>(kDirectBase + 0x09010000UL);
     return (sec >= 1577836800u) ? static_cast<uint64_t>(sec) : 1767225600ULL;
@@ -1265,6 +1316,12 @@ bool vcpu_get_regs_op(hal::Vcpu& v, abi::VmRegs* out) {
 bool vcpu_set_regs_op(hal::Vcpu& v, const abi::VmRegs& in) { return g_hyp.set_regs(hyp_vcpu(v), in); }
 
 void guest_timer_irq(bool enable) {
+#ifdef KRNL_RASPI
+    if (g_bcm_local.base) {
+        g_bcm_local.enable_virtual_timer(static_cast<uint32_t>(this_cpu().hw_id & 3u), enable);
+        return;
+    }
+#endif
     if (enable) g_gic.enable(hw::arm::kVirtualTimerPpi, this_cpu().gic);
     else g_gic.mask(hw::arm::kVirtualTimerPpi, this_cpu().gic);
 }
@@ -1319,7 +1376,7 @@ void update_step(Cpu& me) {
 }
 
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
-#ifdef KRNL_RASPI4B
+#ifdef KRNL_RASPI
     if (g_raspi_pcie.link_up) return g_raspi_pcie.cfg_read32(bus, slot, func, offset);
 #endif
 #ifdef KRNL_APPLE_SILICON
@@ -1334,7 +1391,7 @@ uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
 }
 
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
-#ifdef KRNL_RASPI4B
+#ifdef KRNL_RASPI
     if (g_raspi_pcie.link_up) {
         g_raspi_pcie.cfg_write32(bus, slot, func, offset, val);
         return;
@@ -1360,14 +1417,14 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     c.entry = entry;
     // The new CPU reads the record's first line before its caches are on.
     asm volatile("dc cvac, %0; dsb sy" : : "r"(&c) : "memory");
-#ifdef KRNL_RASPI4B
+#ifdef KRNL_RASPI
     if (!g_psci.available()) {
         const uint64_t core = c.hw_id & 3u;
         if (core == 0) return "invalid spin-table core";
-        auto* slot = reinterpret_cast<volatile uint64_t*>(kDirectBase + hal_raspi4_cpu_pa_addr + core * 8u);
+        auto* slot = reinterpret_cast<volatile uint64_t*>(kDirectBase + hal_raspi_cpu_pa_addr + core * 8u);
         *slot = ptr_phys(&c);
         auto* spin = reinterpret_cast<volatile uint64_t*>(kDirectBase + (c.release_addr ? c.release_addr : (0xD8u + core * 8u)));
-        *spin = hal_raspi4_spin_entry_pa;
+        *spin = hal_raspi_spin_entry_pa;
         asm volatile("dc cvac, %0; dc cvac, %1; dsb sy; sev" : : "r"(slot), "r"(spin) : "memory");
         return nullptr;
     }
@@ -1382,6 +1439,12 @@ void ipi_send(hal::CpuId target_cpu) {
         if (g_cpu.has(target_cpu)) {
             g_apple_aic.send_ipi(target_cpu, g_cpu[target_cpu].hw_id, this_cpu().hw_id);
         }
+        return;
+    }
+#endif
+#ifdef KRNL_RASPI
+    if (g_bcm_local.base) {
+        if (g_cpu.has(target_cpu)) g_bcm_local.send_ipi(static_cast<uint32_t>(g_cpu[target_cpu].hw_id & 3u));
         return;
     }
 #endif
@@ -1426,12 +1489,7 @@ int64_t suspend_powered_down(uint32_t param) {
     const int64_t rc = hal_psci_suspend(hal::psci::kCpuSuspend, param, me.suspend, g_psci.smc);
     if (rc == 0) me.el2 = false; // EL2 lost the stub with its registers
     asm volatile("msr cntp_cval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(cval), "r"(ctl & 1u));
-#ifdef KRNL_APPLE_SILICON
-    if (g_use_apple_aic) g_apple_aic.init_cpu();
-    else (void)g_gic.init_cpu(me.gic, g_local_irqs);
-#else
-    (void)g_gic.init_cpu(me.gic, g_local_irqs);
-#endif
+    (void)init_cpu_irqs(me);
     ctx_load(me.ctx);
     return rc;
 }
@@ -1465,8 +1523,8 @@ void idle_enter(uint32_t idx, const volatile uint32_t*) {
     mmio_write32(kWatchdog + 0x10, (0x0a57u << 1) | 1u);
     asm volatile("dsb sy" ::: "memory");
 #endif
-#ifdef KRNL_RASPI4B
-    raspi4b::reboot(kDirectBase);
+#ifdef KRNL_RASPI
+    raspi::reboot(kDirectBase);
 #endif
 #ifdef KRNL_APPLE_SILICON
     if (g_apple_plat.wdt_phys != 0) {
@@ -1583,6 +1641,25 @@ static void handle_trap(TrapFrame* frame, uint64_t kind) {
     }
 #endif
 
+#ifdef KRNL_RASPI
+    if (g_bcm_local.base && (kind == 1 || kind == 3)) {
+        const auto cpu = static_cast<uint32_t>(me.hw_id & 3u);
+        const uint32_t pending = g_bcm_local.pending(cpu);
+        const bool timer = (pending & hal::bcm::Bcm2836Local::kTimer) != 0, ipi = (pending & hal::bcm::Bcm2836Local::kMailbox0) != 0;
+        if (timer) asm volatile("msr cntp_ctl_el0, xzr; isb" ::: "memory");
+        if (ipi) g_bcm_local.ack_ipi(cpu);
+        if (pending & hal::bcm::Bcm2836Local::kGpu) {
+            g_bcm_intc.take([](uint32_t irq) {
+                if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
+            });
+        }
+        if (ipi && g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
+        if (timer && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        if (caller && me.task) *frame = *me.task;
+        return;
+    }
+#endif
+
     if (kind == 1 || kind == 3) {
         const uint32_t iar = g_gic.ack(), irq = g_gic.irq_id(iar);
         if (irq == kTimerIrq) {
@@ -1666,39 +1743,48 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu, uint64_t el2) {
                                           : reinterpret_cast<uint64_t>(&hal_vectors);
     asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(vbar));
     asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
-    if (g_use_apple_aic) {
-        g_apple_aic.init_cpu();
-    } else if (!g_gic.init_cpu(cpu->gic, g_local_irqs)) {
-        halt(); // stays offline
-    }
 #else
     asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
     asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
-    if (!g_gic.init_cpu(cpu->gic, g_local_irqs)) halt(); // stays offline
 #endif
+    if (!init_cpu_irqs(*cpu)) halt(); // stays offline
     guest_gic_cpu();
     cpu->entry(cpu->id);
     cpu_idle();
 }
 
 extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
-    if (kPine || kRaspi4 || kRk3326) {
+#ifdef KRNL_RASPI
+    uint64_t midr;
+    asm volatile("mrs %0, midr_el1" : "=r"(midr));
+    raspi::g_board = &raspi::detect(midr);
+#endif
+    if (kPine || kRaspi || kRk3326) {
         // Match MemMap's reservation of the kernel through the next 2 MiB boundary.
         g_dma_base = (ptr_phys(_kernel_end) + kBlock2M - 1u) & ~(kBlock2M - 1u);
         g_dma_end = g_dma_base + 32 * 1024 * 1024;
     }
     init_aarch64_mmu(); // first: without it unaligned accesses fault
-#ifdef KRNL_RASPI4B
-    raspi4b::uart_init(kDirectBase);
-#endif
     uint64_t mpidr;
     asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
     init_cpu_record(g_cpu[0], 0, mpidr & 0xFF00FFFFFFULL);
     set_this_cpu(g_cpu[0]);
     g_cpu[0].el2 = el2 != 0;
-    g_gic.set_v2(kDirectBase + (kPine ? 0x01c81000 : kRaspi4 ? 0xff841000 : kRk3326 ? 0xff131000 : 0x08000000),
-                 kDirectBase + (kPine ? 0x01c82000 : kRaspi4 ? 0xff842000 : kRk3326 ? 0xff132000 : 0x08010000));
-    if (!dtb_addr && !kRaspi4 && !kRk3326) dtb_addr = kRamBase;
+    g_gic.set_v2(kDirectBase + (kPine ? 0x01c81000 : kRk3326 ? 0xff131000 : 0x08000000),
+                 kDirectBase + (kPine ? 0x01c82000 : kRk3326 ? 0xff132000 : 0x08010000));
+#ifdef KRNL_RASPI
+    {
+        const raspi::Board& b = *raspi::g_board;
+        g_gic.set_v2(kDirectBase + b.gicd, kDirectBase + b.gicc);
+        g_uart_base = kDirectBase + b.uart;
+        g_uart_irq = b.uart_irq;
+        if (!b.gicd) {
+            g_bcm_local.base = kDirectBase + 0x40000000u;
+            g_bcm_intc.base = kDirectBase + b.peripherals + 0xB200u;
+        }
+    }
+#endif
+    if (!dtb_addr && !kRaspi && !kRk3326) dtb_addr = kRamBase;
     if (kPine && (dtb_addr < kRamBase || dtb_addr >= 0x48000000 ||
                   !hal::fdt::FdtView::is_valid(phys_ptr(dtb_addr), 0x48000000 - dtb_addr))) {
         constexpr char kMissingTree[] = "[hal] PINE A64+ requires a DTB in the first 128 MiB of RAM\n";
@@ -1719,7 +1805,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         g_mem.reserve(dtb_addr, g_reboot_dtb_size);
         fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });
         hal::fdt::DiscoveredUart uart{};
-        if (!kPine && !kRaspi4 && hal::fdt::discover_stdout_uart(fdt, uart)) {
+        if (!kPine && hal::fdt::discover_stdout_uart(fdt, uart)) {
             g_uart_base = kDirectBase + static_cast<uintptr_t>(uart.base);
             if (uart.irq) g_uart_irq = uart.irq;
             g_uart_shift = uart.reg_shift, g_uart_width = uart.reg_io_width;
@@ -1730,38 +1816,37 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
 #ifdef KRNL_APPLE_SILICON
                 g_apple_s5l_uart = true;
 #endif
+            } else if (uart.kind == hal::fdt::UartKind::kBcmAux) {
+                g_console_kind = abi::kConsoleBcmAuxMmio;
+                g_uart_shift = 2, g_uart_width = 4;
             } else g_console_kind = abi::kConsolePl011Mmio;
         }
-        if (!kPine && !kRaspi4) {
+        if (!kPine) {
             if (hal::fdt::discover_simple_fb(fdt, g_fdt_fb) && g_fdt_fb.base && g_fdt_fb.size) {
                 g_mem.reserve(g_fdt_fb.base, (g_fdt_fb.size + 4095u) & ~4095ULL);
             }
-            if (!kRk3326 && !kAppleSilicon) (void)hal::fdt::discover_platform_devices(fdt, g_fdt_devs, 32u, g_fdt_dev_count);
+            if (!kRk3326 && !kAppleSilicon && !kRaspi) (void)hal::fdt::discover_platform_devices(fdt, g_fdt_devs, 32u, g_fdt_dev_count);
         }
 #ifdef KRNL_APPLE_SILICON
         apple_silicon::discover_platform(fdt, g_apple_plat);
 #endif
     }
-#ifdef KRNL_RASPI4B
-    if (!have_dtb) {
-        const uint64_t arm_mem = g_raspi_mbox.query_arm_memory(kDirectBase);
-        const uintptr_t reserved_end = ((reinterpret_cast<uintptr_t>(_kernel_end) - kDirectBase) + 0x1FFFFFu) & ~uintptr_t{0x1FFFFF};
-        const uint64_t total = arm_mem > reserved_end ? (arm_mem < raspi4b::kMmioStart ? arm_mem : raspi4b::kMmioStart) : 0;
-        if (total > reserved_end) {
-            g_mem.clear();
-            g_mem.add(reserved_end, total - reserved_end);
+#ifdef KRNL_RASPI
+    {
+        const raspi::Board& b = *raspi::g_board;
+        if (!have_dtb) {
+            const uint64_t ram = g_raspi_mbox.query_arm_memory(kDirectBase), kernel_end = g_dma_base;
+            if (ram > kernel_end) g_mem.clear(), g_mem.add(kernel_end, ram - kernel_end);
         }
+        for (const raspi::Mmio& m : b.mmio)
+            if (m.size) g_mem.reserve(m.base, m.size);
+        const uint32_t uart_hz = raspi::is(raspi::Soc::kBcm2712) ? raspi::kUart2712Hz : g_raspi_mbox.clock_hz(kDirectBase, hal::bcm::kClockUart);
+        if (g_console_kind == abi::kConsoleBcmAuxMmio)
+            hal::bcm::mini_uart_init(g_uart_base, g_raspi_mbox.clock_hz(kDirectBase, hal::bcm::kClockCore));
+        else raspi::pl011_init(g_uart_base, uart_hz ? uart_hz : 48000000u);
+        if (!g_fdt_fb.found) g_raspi_fb = g_raspi_mbox.init_fb(kDirectBase);
+        if (g_raspi_fb.phys && g_raspi_fb.size) g_mem.reserve(g_raspi_fb.phys, (g_raspi_fb.size + 4095u) & ~4095ULL);
     }
-    g_mem.clip(raspi4b::kMmioStart);
-    g_raspi_fb = g_raspi_mbox.init_fb(kDirectBase);
-    if (g_raspi_fb.phys && g_raspi_fb.size) {
-        g_mem.reserve(g_raspi_fb.phys, (g_raspi_fb.size + 4095u) & ~4095ULL);
-    }
-    if (have_dtb && raspi4b::in_tree(fdt, "brcm,bcm2711-pcie")) (void)g_raspi_pcie.init(kDirectBase, g_raspi_mbox, timer_now, timer_freq());
-    raspi4b::register_devices(have_dtb ? &fdt : nullptr, g_raspi_mbox, kDirectBase);
-    raspi4b::enable_pwm_audio(kDirectBase);
-    raspi4b::enable_bsc1_gpio(kDirectBase);
-    raspi4b::enable_spi0_gpio(kDirectBase);
 #endif
 #ifdef KRNL_PINE_A64_PLUS
     fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });
@@ -1847,6 +1932,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         }
     }
 #endif
+#ifdef KRNL_RASPI
+    if (have_dtb && raspi::in_tree(fdt, "brcm,bcm2711-pcie")) (void)g_raspi_pcie.init(kDirectBase, g_raspi_mbox, timer_now, timer_freq());
+    g_raspi.console = g_uart_base - kDirectBase;
+    g_raspi.discover(have_dtb && raspi::in_tree(fdt, "simple-bus") ? &fdt : nullptr, kDirectBase, g_raspi_mbox, g_mem, g_ram_end);
+#endif
 #ifdef KRNL_RK3326_R36S
     rk3326::init_clocks_and_devices(kDirectBase, have_dtb ? &fdt : nullptr);
 #endif
@@ -1876,15 +1966,15 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
 #endif
     if (have_dtb) {
         g_psci.init(fdt, g_mem, g_ram_end);
-        if (g_psci.available() || kRaspi4) init_cpu_records(fdt);
+        if (g_psci.available() || kRaspi) init_cpu_records(fdt);
     }
     if (discover_acpi(dtb_addr, have_dtb ? &fdt : nullptr)) {
         if (!g_psci.available()) g_psci.init_acpi(g_acpi.arm_boot_arch);
         if (g_cpu.count() <= 1u && g_acpi.arch_cpu_count > 1u) init_cpu_records_acpi(g_acpi);
     }
-#ifdef KRNL_RASPI4B
+#ifdef KRNL_RASPI
     if (!g_psci.available() && g_cpu.count() == 1) {
-        // BCM2711 has 4 Cortex-A72 cores booted via the standard ARM64 spin-table (0xE0/0xE8/0xF0).
+        // Four cores, started via the standard ARM64 spin-table (0xE0/0xE8/0xF0).
         (void)g_cpu.grow(4, g_mem, g_ram_end, [&](uint32_t c, Cpu& rec) {
             init_cpu_record(rec, c, c);
             rec.topo = hal::CpuTopology{.hw_id = c, .package = 0, .die = 0, .core = c, .thread = 0, .node = 0, .valid = 1};
@@ -1896,16 +1986,18 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
                            (g_gic.v3() || (g_gic_control && g_gic_virtual_cpu));
     if (guest_gic) g_local_irqs |= 1u << g_gic_maintenance;
 #ifdef KRNL_APPLE_SILICON
-    if (g_use_apple_aic) {
-        g_apple_aic.init_cpu();
-    } else {
-        (void)g_gic.init_cpu(g_cpu[0].gic, g_local_irqs);
-        g_gic.init_distributor(g_cpu[0].gic);
+    const bool gic = !g_use_apple_aic;
+#elif defined(KRNL_RASPI)
+    const bool gic = !g_bcm_local.base;
+    if (!gic) {
+        g_bcm_local.init();
+        g_bcm_intc.init();
     }
 #else
-    (void)g_gic.init_cpu(g_cpu[0].gic, g_local_irqs);
-    g_gic.init_distributor(g_cpu[0].gic);
+    constexpr bool gic = true;
 #endif
+    (void)init_cpu_irqs(g_cpu[0]);
+    if (gic) g_gic.init_distributor(g_cpu[0].gic);
 
     asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
 
@@ -1975,7 +2067,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
-        .reboot = (kPine || kRaspi4 || g_psci.available()
+        .reboot = (kPine || kRaspi || g_psci.available()
 #ifdef KRNL_APPLE_SILICON
                    || g_apple_plat.wdt_phys != 0
 #endif
@@ -1983,7 +2075,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .kexec = kexec,
         .reboot_poll = reboot_poll,
         .aspace_query_page = aspace_query_page,
-        .rtc_unix_secs = (kRaspi4 || kRk3326 || kAppleSilicon) ? nullptr
+        .rtc_unix_secs = (kRaspi || kRk3326 || kAppleSilicon) ? nullptr
                        : kPine   ? +[]() -> uint64_t {
                              return hal::sunxi_rtc_unix_secs(kDirectBase + 0x01F00000ULL, false);
                          }
@@ -1994,7 +2086,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .idle_state = idle_state,
         .idle_enter = idle_enter,
         .cpu_topology = cpu_topology,
-#if defined(KRNL_PINE_A64_PLUS) || defined(KRNL_RASPI4B) || defined(KRNL_RK3326_R36S) || defined(KRNL_APPLE_SILICON)
+#if defined(KRNL_PINE_A64_PLUS) || defined(KRNL_RASPI) || defined(KRNL_RK3326_R36S) || defined(KRNL_APPLE_SILICON)
         .boot_report = boot_report,
 #endif
 #ifdef KRNL_APPLE_SILICON
@@ -2049,9 +2141,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .blk_irq = blk_irq,
         .net_irq = net_irq,
         .arch_name = "aarch64",
-        .platform_name = kPine ? "pine-a64-plus" : kRaspi4 ? "raspi4b" : kRk3326 ? "rk3326-r36s"
+        .platform_name = kPine ? "pine-a64-plus" : kRk3326 ? "rk3326-r36s"
 #ifdef KRNL_APPLE_SILICON
                        : (g_apple_plat.soc_name[0] ? g_apple_plat.soc_name : "apple-silicon"),
+#elif defined(KRNL_RASPI)
+                       : raspi::g_board->name,
 #else
                        : "qemu-virt",
 #endif
@@ -2066,12 +2160,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .fb_height = g_screen.height,
         .fb_pitch = g_screen.stride * 4u,
         .fb_bpp = 32,
-#elif defined(KRNL_RASPI4B)
-        .fb_phys = g_raspi_fb.phys,
-        .fb_width = g_raspi_fb.width,
-        .fb_height = g_raspi_fb.height,
-        .fb_pitch = g_raspi_fb.pitch,
-        .fb_bpp = g_raspi_fb.bpp,
+#elif defined(KRNL_RASPI)
+        .fb_phys = g_fdt_fb.found ? g_fdt_fb.base : g_raspi_fb.phys,
+        .fb_width = g_fdt_fb.found ? g_fdt_fb.width : g_raspi_fb.width,
+        .fb_height = g_fdt_fb.found ? g_fdt_fb.height : g_raspi_fb.height,
+        .fb_pitch = g_fdt_fb.found ? g_fdt_fb.stride : g_raspi_fb.pitch,
+        .fb_bpp = g_fdt_fb.found ? g_fdt_fb.bpp : g_raspi_fb.bpp,
 #else
         .fb_phys = g_fdt_fb.found ? g_fdt_fb.base : 0,
         .fb_width = g_fdt_fb.width,
@@ -2082,8 +2176,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
         .pci_io_phys = g_pci_io,
-#ifdef KRNL_RASPI4B
-        .pci_mem_phys = g_raspi_pcie.link_up ? (raspi4b::kPcieCpuWindow - raspi4b::kPcieBusWindow) : 0,
+#ifdef KRNL_RASPI
+        .pci_mem_phys = g_raspi_pcie.link_up ? (raspi::kPcieCpuWindow - raspi::kPcieBusWindow) : 0,
 #elif defined(KRNL_APPLE_SILICON)
         .pci_mem_phys = (g_apple_plat.pcie.found && g_apple_plat.pcie.mem_size)
                             ? (g_apple_plat.pcie.mem_cpu - g_apple_plat.pcie.mem_bus)
@@ -2103,9 +2197,9 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .platform_device_count = g_platform.count,
         .console_flags = g_screen.phys && !graphical ? abi::kConsoleScreenKeyboard : 0u,
         .dma_limit = g_dma_end,
-#elif defined(KRNL_RASPI4B)
-        .platform_devices = raspi4b::g_devices,
-        .platform_device_count = static_cast<uint32_t>(raspi4b::g_device_count),
+#elif defined(KRNL_RASPI)
+        .platform_devices = g_raspi.devices,
+        .platform_device_count = static_cast<uint32_t>(g_raspi.count),
         .dma_limit = g_dma_end,
 #elif defined(KRNL_RK3326_R36S)
         .platform_devices = rk3326::g_devices,

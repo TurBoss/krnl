@@ -65,10 +65,13 @@ else ifeq ($(ARCH),aarch64)
   USER_LD     := user/user64.ld
   RIVR_TARGET := arm64-krnl
   QEMU        := qemu-system-aarch64
-  ifeq ($(PLATFORM),raspi4b)
+  ifneq ($(filter raspi3b raspi4b raspi5,$(PLATFORM)),)
+    # RASPI_MACHINE=raspi3ap: the 3A+. RASPI_DTB: another device tree, QEMU passes CMDLINE only in one
+    RASPI_MACHINE ?= $(PLATFORM)
+    RASPI_DTB ?= build/$(ARCH)-$(PLATFORM)/qemu.dtb
     PI_IMG    := kernel8.img
     SD_IMG    := build/$(ARCH)-$(PLATFORM)/sd.img
-    QEMUFLAGS := -machine raspi4b -nographic -drive file=$(SD_IMG),format=raw,if=sd
+    QEMUFLAGS := -machine $(RASPI_MACHINE) -dtb $(RASPI_DTB) -nographic -drive file=$(SD_IMG),format=raw,if=sd
   else
     QEMUFLAGS := -machine virt -cpu cortex-a57 -smp $(VIRT_CPUS) -nographic -m 128M \
                  -global virtio-mmio.force-legacy=false \
@@ -424,10 +427,10 @@ ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
 HAL_DIR := hal/aarch64/qemu-virt
 HAL_PLATFORM_FLAGS := -DKRNL_PINE_A64_PLUS
 endif
-ifeq ($(ARCH):$(PLATFORM),aarch64:raspi4b)
-# Raspberry Pi 4B (BCM2711) uses the ARM64 HAL with BCM2711/GIC-400 configuration.
+ifneq ($(filter aarch64:raspi3b aarch64:raspi4b aarch64:raspi5,$(ARCH):$(PLATFORM)),)
+# One image for the Raspberry Pi 3, 4 and 5: the platforms differ in the machine of "make run"
 HAL_DIR := hal/aarch64/qemu-virt
-HAL_PLATFORM_FLAGS := -DKRNL_RASPI4B
+HAL_PLATFORM_FLAGS := -DKRNL_RASPI
 endif
 ifeq ($(ARCH):$(PLATFORM),aarch64:rk3326-r36s)
 # Rockchip RK3326 / R36S handheld uses the ARM64 HAL with RK3326/GIC-400 configuration.
@@ -440,7 +443,7 @@ HAL_DIR := hal/aarch64/qemu-virt
 HAL_PLATFORM_FLAGS := -DKRNL_APPLE_SILICON
 endif
 ifeq ($(ARCH),aarch64)
-KRNL_BASE := $(if $(filter raspi4b rk3326-r36s,$(PLATFORM)),0x00080000,0x40200000)
+KRNL_BASE := $(if $(filter raspi3b raspi4b raspi5 rk3326-r36s,$(PLATFORM)),0x00080000,0x40200000)
 endif
 ifeq ($(ARCH),riscv32)
 KRNL_BASE := 0x80400000
@@ -1010,6 +1013,12 @@ $(BUILD_DIR)/krnl.bin: $(TARGET)
 	llvm-objcopy -O binary $< $@
 endif
 
+ifeq ($(ARCH),aarch64)
+$(BUILD_DIR)/qemu.dtb: hal/aarch64/raspi/qemu.dts
+	@mkdir -p $(dir $@)
+	dtc -q -I dts -O dtb -o $@ $<
+endif
+
 # QEMU takes only SD cards whose size is a power of two
 $(SD_IMG): $(DISK_IMG)
 	@mkdir -p $(dir $@)
@@ -1193,7 +1202,7 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S $(HAL_EL2_DEPS)
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
-run: $(TARGET) $(if $(filter ia64,$(ARCH)),$(BUILD_DIR)/krnl.bin) $(if $(SD_IMG),$(BUILD_DIR)/$(firstword $(PI_IMG)) $(SD_IMG)) $(DISK_IMG)
+run: $(TARGET) $(if $(filter ia64,$(ARCH)),$(BUILD_DIR)/krnl.bin) $(if $(SD_IMG),$(BUILD_DIR)/$(firstword $(PI_IMG)) $(SD_IMG) $(RASPI_DTB)) $(DISK_IMG)
 ifeq ($(ARCH),i860)
 	I860_MAME=$(I860_MAME) scripts/mame-i860.sh $(BUILD_DIR)/bootdisk.img $(BUILD_DIR)/console.log; cat $(BUILD_DIR)/console.log
 else ifeq ($(ARCH),mips64)
@@ -1219,6 +1228,8 @@ else ifeq ($(PLATFORM),milkv-duos)
 	@echo "Milk-V Duo S FIT image: $(BUILD_DIR)/milkv-duos.itb"
 	@echo "Copy milkv-duos.itb to the boot FAT partition and load it from U-Boot (bootm)."
 	@exit 1
+else ifeq ($(PLATFORM),raspi5)
+	@echo "QEMU has no Raspberry Pi 5: copy $(BUILD_DIR)/kernel8.img to the boot partition of its SD card"; exit 1
 else ifneq ($(SD_IMG),)
 	$(QEMU) $(QEMUFLAGS) -kernel $(BUILD_DIR)/$(firstword $(PI_IMG)) -append '$(CMDLINE)'
 else
