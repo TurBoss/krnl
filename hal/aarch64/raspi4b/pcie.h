@@ -40,7 +40,7 @@ struct PcieRc {
 
     bool init(uintptr_t direct_base, Mailbox& mbox, uint64_t (*now_ticks)(), uint64_t freq_hz) {
         base = direct_base + kPciePhys;
-        // Probe RC vendor/device ID (Broadcom 0x14E4:0x2711). QEMU raspi4b reads 0 here.
+        // Vendor ID of the root complex
         const uint32_t id = rd(0x00u);
         if ((id & 0xFFFFu) != 0x14E4u) {
             base = 0;

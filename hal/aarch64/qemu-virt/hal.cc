@@ -1757,7 +1757,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
     if (g_raspi_fb.phys && g_raspi_fb.size) {
         g_mem.reserve(g_raspi_fb.phys, (g_raspi_fb.size + 4095u) & ~4095ULL);
     }
-    if (have_dtb) (void)g_raspi_pcie.init(kDirectBase, g_raspi_mbox, timer_now, timer_freq());
+    if (have_dtb && raspi4b::in_tree(fdt, "brcm,bcm2711-pcie")) (void)g_raspi_pcie.init(kDirectBase, g_raspi_mbox, timer_now, timer_freq());
     raspi4b::register_devices(have_dtb ? &fdt : nullptr, g_raspi_mbox, kDirectBase);
     raspi4b::enable_pwm_audio(kDirectBase);
     raspi4b::enable_bsc1_gpio(kDirectBase);

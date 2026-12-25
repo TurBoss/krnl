@@ -167,6 +167,13 @@ inline void add_if_missing(const hal::PlatformDevice& dev) {
     else ++hal::fdt::g_platform_dropped;
 }
 
+// Reading the registers of a block that the device tree disables, as QEMU does with those it lacks, is a bus error
+inline bool in_tree(const hal::fdt::FdtView& fdt, const char* compatible) {
+    bool found = false;
+    fdt.walk([&](const hal::fdt::Node& n) { found |= n.is_okay() && n.has_compatible(compatible); });
+    return found;
+}
+
 inline void register_devices(const hal::fdt::FdtView* fdt, Mailbox& mbox, uintptr_t direct_base) {
     g_device_count = 0;
     if (fdt) {
@@ -185,13 +192,13 @@ inline void register_devices(const hal::fdt::FdtView* fdt, Mailbox& mbox, uintpt
     add_if_missing({.phys = kMboxPhys,    .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmThermal});
     add_if_missing({.phys = kMboxPhys,    .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmVc4Disp});
     if (fdt) {
-        hal::PlatformDevice genet{.phys = kGenetPhys, .size = 0x10000u, .irq = kGenetIrq, .kind = abi::kPlatformBcmGenet};
-        (void)mbox.query_mac_address(direct_base, genet.mac);
-        add_if_missing(genet);
-        // V3D only where the device tree has it: power manager and the window from its hub to the AXI bridge
-        bool v3d = false;
-        fdt->walk([&](const hal::fdt::Node& n) { v3d |= n.is_okay() && n.has_compatible("brcm,2711-v3d"); });
-        if (v3d) {
+        if (in_tree(*fdt, "brcm,bcm2711-genet-v5")) {
+            hal::PlatformDevice genet{.phys = kGenetPhys, .size = 0x10000u, .irq = kGenetIrq, .kind = abi::kPlatformBcmGenet};
+            (void)mbox.query_mac_address(direct_base, genet.mac);
+            add_if_missing(genet);
+        }
+        // Power manager and the window from the hub of the V3D to its AXI bridge
+        if (in_tree(*fdt, "brcm,2711-v3d")) {
             hal::PlatformDevice gpu{.phys = kV3dPhys, .size = 0x12000u, .irq = kV3dIrq, .kind = abi::kPlatformBcmV3d};
             hal::fdt::copy_compat_str(gpu.compat, "brcm,2711-v3d");
             add_if_missing(gpu);

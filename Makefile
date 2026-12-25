@@ -66,7 +66,8 @@ else ifeq ($(ARCH),aarch64)
   RIVR_TARGET := arm64-krnl
   QEMU        := qemu-system-aarch64
   ifeq ($(PLATFORM),raspi4b)
-    QEMUFLAGS := -machine raspi4b -nographic -drive file=$(DISK_IMG),format=raw,if=sd
+    SD_IMG    := build/$(ARCH)-$(PLATFORM)/sd.img
+    QEMUFLAGS := -machine raspi4b -nographic -drive file=$(SD_IMG),format=raw,if=sd
   else
     QEMUFLAGS := -machine virt -cpu cortex-a57 -smp $(VIRT_CPUS) -nographic -m 128M \
                  -global virtio-mmio.force-legacy=false \
@@ -987,6 +988,19 @@ $(BUILD_DIR)/krnl.bin: $(TARGET) scripts/mk-arm64-image.py
 	rm -f $@.tmp
 endif
 
+ifneq ($(SD_IMG),)
+# What the firmware of the Raspberry Pi loads from the boot partition
+all: $(BUILD_DIR)/kernel8.img
+$(BUILD_DIR)/kernel8.img: $(BUILD_DIR)/krnl.bin
+	cp $< $@
+
+# QEMU takes only SD cards whose size is a power of two
+$(SD_IMG): $(DISK_IMG)
+	@mkdir -p $(dir $@)
+	cp $< $@
+	@size=1048576; while [ $$size -lt $$(stat -c %s $@) ]; do size=$$((size * 2)); done; truncate -s $$size $@
+endif
+
 ifeq ($(ARCH)-$(PLATFORM),arm-tegra)
 # zImage-compatible raw image (header in start.S); TEGRA_DTB appends a device tree as CONFIG_ARM_APPENDED_DTB does
 TEGRA_DTB ?=
@@ -1163,7 +1177,7 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S $(HAL_EL2_DEPS)
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
-run: $(TARGET) $(if $(filter ia64,$(ARCH)),$(BUILD_DIR)/krnl.bin) $(DISK_IMG)
+run: $(TARGET) $(if $(filter ia64,$(ARCH)),$(BUILD_DIR)/krnl.bin) $(if $(SD_IMG),$(BUILD_DIR)/kernel8.img $(SD_IMG)) $(DISK_IMG)
 ifeq ($(ARCH),i860)
 	I860_MAME=$(I860_MAME) scripts/mame-i860.sh $(BUILD_DIR)/bootdisk.img $(BUILD_DIR)/console.log; cat $(BUILD_DIR)/console.log
 else ifeq ($(ARCH),mips64)
@@ -1189,6 +1203,8 @@ else ifeq ($(PLATFORM),milkv-duos)
 	@echo "Milk-V Duo S FIT image: $(BUILD_DIR)/milkv-duos.itb"
 	@echo "Copy milkv-duos.itb to the boot FAT partition and load it from U-Boot (bootm)."
 	@exit 1
+else ifneq ($(SD_IMG),)
+	$(QEMU) $(QEMUFLAGS) -kernel $(BUILD_DIR)/kernel8.img -append '$(CMDLINE)'
 else
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET) -append '$(CMDLINE)'
 endif
