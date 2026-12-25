@@ -815,7 +815,8 @@ void case_primitives() {
         float size;
         uint32_t allowed;
     } const prims[] = {
-        // lines: the end columns differ where the software pipe's diamond exit and the model's quad disagree
+        // lines: the end columns differ where the software pipe's diamond exit and the model's quad disagree; to 0
+        // once sw_pipe's line rule series (line-end ties) is on main
         {PipePrim::kPoints, 40, 1, 0},       {PipePrim::kPoints, 40, 5, 4},       {PipePrim::kLines, 40, 1, 10},
         {PipePrim::kLines, 40, 3, 10},       {PipePrim::kLineStrip, 30, 1, 10},   {PipePrim::kLineLoop, 20, 1, 10},
         {PipePrim::kTriangleStrip, 20, 1, 8}, {PipePrim::kTriangleFan, 12, 1, 8}, {PipePrim::kQuads, 24, 1, 8},
@@ -2300,7 +2301,8 @@ void case_prim_id() {
     struct Var {
         const char* what;
         PipePrim prim;
-        uint32_t count, instances, allowed; // lines: the PA's and the software's diamond exits differ at ties
+        // lines: the PA's and the software's diamond exits differ at ties; to 0 once sw_pipe's line rule series is in
+        uint32_t count, instances, allowed;
         bool indexed, gs;
     };
     static const Var kVars[] = {
