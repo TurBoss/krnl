@@ -294,7 +294,8 @@ void find_devices(const hal::fdt::FdtView* fdt) {
     if (!g_platform_dev_count) {
         add_device({.phys = g_chip->peri + kSdhciOffset, .size = 0x1000u, .irq = kSdhciIrq, .kind = abi::kPlatformSdhci,
                     .clock_khz = emmc_khz, .compat = "brcm,bcm2835-sdhci"});
-        add_device({.phys = g_chip->peri + kDwc2Offset, .size = 0x10000u, .irq = kDwc2Irq, .kind = abi::kPlatformDwc2});
+        add_device({.phys = g_chip->peri + kDwc2Offset, .size = 0x10000u, .irq = kDwc2Irq, .kind = abi::kPlatformDwc2,
+                    .compat = "brcm,bcm2835-usb", .dma_offset = g_chip->vc_alias});
     }
     add_device({.phys = g_chip->peri + kMboxOffset, .size = 0x40u, .irq = 0u, .kind = abi::kPlatformBcmVc4Disp});
     add_device({.phys = g_chip->peri + kMboxOffset, .size = 0x40u, .irq = 0u, .kind = abi::kPlatformBcmThermal});

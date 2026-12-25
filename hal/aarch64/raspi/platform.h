@@ -331,7 +331,8 @@ struct Platform {
             (void)add({.phys = g_board->peripherals + 0x300000u, .size = 0x1000u, .irq = sdhci_irq, .kind = abi::kPlatformSdhci,
                        .clock_khz = mbox->clock_hz(direct, hal::bcm::kClockEmmc) / 1000u, .compat = "brcm,bcm2835-sdhci"});
         }
-        add_vc(0x980000u, 0x11000u, pi4 ? 32u + 73u : 9u, abi::kPlatformDwc2);
+        (void)add({.phys = g_board->peripherals + 0x980000u, .size = 0x11000u, .irq = pi4 ? 32u + 73u : 9u, .kind = abi::kPlatformDwc2,
+                   .compat = "brcm,bcm2835-usb", .dma_offset = hal::bcm::kVcBusAliasUncached});
         add_vc(0x804000u, 0x1000u, i2c_irq, abi::kPlatformBcmI2c, core_khz); // GPIO 2 and 3
         if (pi4 && !qemu_pi4) add_vc(0xF04500u, 0x100u, i2c_irq, abi::kPlatformBcmI2c, core_khz); // of the first HDMI port
         add_vc(0x204000u, 0x1000u, pi4 ? 32u + 118u : 54u, abi::kPlatformBcmSpi, core_khz);
