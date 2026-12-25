@@ -818,10 +818,8 @@ void case_primitives() {
         float size;
         uint32_t allowed;
     } const prims[] = {
-        // lines: the end columns differ where the software pipe's diamond exit and the model's quad disagree; to 0
-        // once sw_pipe's line rule series (line-end ties) is on main
-        {PipePrim::kPoints, 40, 1, 0},       {PipePrim::kPoints, 40, 5, 4},       {PipePrim::kLines, 40, 1, 10},
-        {PipePrim::kLines, 40, 3, 10},       {PipePrim::kLineStrip, 30, 1, 10},   {PipePrim::kLineLoop, 20, 1, 10},
+        {PipePrim::kPoints, 40, 1, 0},       {PipePrim::kPoints, 40, 5, 4},       {PipePrim::kLines, 40, 1, 0},
+        {PipePrim::kLines, 40, 3, 0},        {PipePrim::kLineStrip, 30, 1, 0},    {PipePrim::kLineLoop, 20, 1, 0},
         {PipePrim::kTriangleStrip, 20, 1, 8}, {PipePrim::kTriangleFan, 12, 1, 8}, {PipePrim::kQuads, 24, 1, 8},
         {PipePrim::kQuadStrip, 14, 1, 8},     {PipePrim::kPolygon, 8, 1, 6},
     };
@@ -2533,7 +2531,6 @@ void case_prim_id() {
     struct Var {
         const char* what;
         PipePrim prim;
-        // lines: the PA's and the software's diamond exits differ at ties; to 0 once sw_pipe's line rule series is in
         uint32_t count, instances, allowed;
         bool indexed, gs;
     };
@@ -2542,7 +2539,7 @@ void case_prim_id() {
         {"primitive id, strip", PipePrim::kTriangleStrip, 20, 2, 0, false, false},
         {"primitive id, fan", PipePrim::kTriangleFan, 14, 1, 0, false, false},
         {"primitive id, indexed strip with restarts", PipePrim::kTriangleStrip, 30, 1, 0, true, false},
-        {"primitive id, lines", PipePrim::kLineStrip, 24, 1, 10, false, false},
+        {"primitive id, lines", PipePrim::kLineStrip, 24, 1, 0, false, false},
         {"primitive id of a geometry shader", PipePrim::kTriangleStrip, 20, 2, 0, false, true},
     };
     for (const Var& va : kVars) {
@@ -3152,6 +3149,10 @@ int main(int argc, char** argv) {
                 // a triangle clipped at W with depth clamp (vertex 3 at W -0.114): the software pipe's depths were
                 // 2.5e-4 too high, the card's within 1.2e-5 of the exact value
                 {"RV730", case_clipping, "clipping", 0x62e5d1a8, nullptr},
+                // a line strip vertex snapped onto the centre of pixel (2,21) on the y-major segment's start edge
+                {"RV730", case_prim_id, "line start on a pixel centre", 0x7fefb604bb81cdd, nullptr},
+                // a line beyond the viewport 1e-4 pixels from a minor axis tie at column 32: clipped, not in the guard band
+                {"RV730", case_prim_id, "line clipped at the viewport", 0x4a2de3bdd2036dc1, nullptr},
             };
             for (const auto& p : kPinned) {
                 if (card != p.card) continue;
