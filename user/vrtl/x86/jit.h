@@ -151,6 +151,7 @@ public:
         JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
         d.tag = shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip));
         d.code = r->code;
+        _dispatch_dirty = true;
         state.region = r;
         state.budget = budget_val;
         state.retry = 0;
@@ -164,7 +165,12 @@ public:
     void patched(uint64_t va) {
         if (_patched.size() < kMaxPatched) _patched.insert(va);
     }
-    void invalidate_code() { ++_code_gen, ++_counts.invalidations, clear_dispatch(); }
+    void invalidate_code() {
+        ++_code_gen, ++_counts.invalidations, clear_dispatch();
+        _code_vas.clear();
+        _gpa_vas.clear();
+        memset(_code_va_bloom, 0, sizeof(_code_va_bloom));
+    }
     uint32_t translate_gen() const { return _translate_gen; }
     void invalidate_page(uint64_t gpa);
     void clear();
@@ -173,6 +179,14 @@ public:
         const uint64_t pg = va >> JitState::kPageShift;
         if (!((_code_va_bloom[(pg & 4095u) >> 6] >> (pg & 63u)) & 1u)) return false;
         return _code_vas.count(pg) != 0;
+    }
+    bool code_va_gpa(uint64_t va, uint64_t& gpa_pg) const {
+        const uint64_t pg = va >> JitState::kPageShift;
+        if (!((_code_va_bloom[(pg & 4095u) >> 6] >> (pg & 63u)) & 1u)) return false;
+        const auto it = _code_vas.find(pg);
+        if (it == _code_vas.end()) return false;
+        gpa_pg = it->second;
+        return true;
     }
     const std::unordered_map<uint64_t, uint64_t>& code_vas() const { return _code_vas; }
     bool has_code_bytes(uint64_t gpa, uint32_t bytes) const;
@@ -245,11 +259,12 @@ private:
     JitState::Dispatch _dispatch[JitState::kDispatchSize]{};
     std::vector<DispatchCtx> _dispatch_ctxs{};
     uint32_t _next_dispatch_id = 1;
-    bool _dispatch_64 = false;
+    bool _dispatch_64 = false, _dispatch_dirty = false;
     std::vector<std::unique_ptr<Region>> _regions{};
     std::vector<Region*> _region_ht{};
     std::unordered_set<uint64_t> _patched{};
     std::unordered_map<uint64_t, uint64_t> _code_vas{}; // addresses of such instructions
+    std::unordered_map<uint32_t, std::vector<uint64_t>> _gpa_vas{}; // reverse map for O(1) invalidate_page
     std::vector<uint8_t> _code_pages{};                 // by guest physical page
     std::vector<uint8_t> _code_map{};                   // 64-byte code map for direct RAM
     std::unordered_map<uint32_t, std::array<uint64_t, kPage / 64u>> _page_bits{}; // exact 1-bit-per-byte immutable code map

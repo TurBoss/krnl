@@ -316,8 +316,9 @@ Value Lowering::checked(Value rip, uint32_t bytes) {
 
 static Flow region_flow(const Insn& in) {
     if (in.op == 0xCD || in.op == 0xCF || in.op == (kOp0F | 0x05) || in.op == (kOp0F | 0x07)) return Flow::kLeave;
-    if (in.op == 0xFA || in.op == 0xFB || in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9) || in.op == 0x8E ||
+    if (in.op == 0xFA || in.op == 0xFB || in.op == 0x9D || in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9) || in.op == 0x8E ||
         (in.op == (kOp0F | 0x20) && in.mod == 3 && in.reg == 2) ||
+        in.op == (kOp0F | 0x31) ||
         (in.op == (kOp0F | 0x01) && ((in.mod != 3 && (in.reg & 7u) == 7) || (in.mod == 3 && (in.reg & 7u) == 7 && (in.rm & 7u) == 0))))
         return Flow::kPlain;
     return flow(in);
@@ -457,9 +458,12 @@ void Lowering::analyze() {
         } track{written, written, inf.written};
         written = 0;
 
-        if (in.base != kNoReg) used |= static_cast<uint16_t>(1u << in.base);
-        if (in.index != kNoReg) used |= static_cast<uint16_t>(1u << in.index);
-        if (in.mod != 3) uses_mem = true, inf.retry = true;
+        const bool nop_0f = (op & kOp0F) && ((op & 0xFFu) == 0x0D || ((op & 0xFFu) >= 0x18 && (op & 0xFFu) <= 0x1F));
+        if (!nop_0f) {
+            if (in.base != kNoReg) used |= static_cast<uint16_t>(1u << in.base);
+            if (in.index != kNoReg) used |= static_cast<uint16_t>(1u << in.index);
+            if (in.mod != 3) uses_mem = true, inf.retry = true;
+        }
         if (jn.patched && (in.imm_bytes || in.disp_bytes)) uses_mem = true;
 
         auto fallback = [&] {
@@ -524,6 +528,8 @@ void Lowering::analyze() {
                 }
             } else if (op2 == 0x20 && in.mod == 3 && in.reg == 2) { // MOV r32/r64, CR2
                 written |= gpr_bit(in.rm, gpr_bytes(), true), inf.retry = true;
+            } else if (op2 == 0x31 && _b.wide) { // RDTSC
+                written |= (1u << 0) | (1u << 2);
             } else if (op2 == 0x01 && ((in.mod != 3 && (in.reg & 7u) == 7) || (_mode64 && in.mod == 3 && (in.reg & 7u) == 7 && (in.rm & 7u) == 0))) { // INVLPG / SWAPGS
                 uses_mem = true, inf.retry = true;
             } else if ((_shape.direct & 8u) && supports_sse(in)) {
@@ -552,6 +558,15 @@ void Lowering::analyze() {
                 used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
             } else if (op2 == 0xA1 || op2 == 0xA9) { // POP FS / GS (same-selector fast path)
                 used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
+            } else if (op2 == 0x0D || (op2 >= 0x18 && op2 <= 0x1F) || (op2 == 0xAE && in.mod == 3)) { // PREFETCH / multi-byte NOP / LFENCE / MFENCE / SFENCE
+            } else if (op2 == 0xB0 || op2 == 0xB1) { // CMPXCHG
+                used |= gpr_bit(0, bytes, in.rex) | gpr_bit(in.reg, bytes, in.rex), written |= gpr_bit(0, bytes, in.rex);
+                if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
+                inf.writes = kAllFlags, writes_flags = true;
+            } else if (op2 == 0xC0 || op2 == 0xC1) { // XADD
+                used |= gpr_bit(in.reg, bytes, in.rex), written |= gpr_bit(in.reg, bytes, in.rex);
+                if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
+                inf.writes = kAllFlags, writes_flags = true;
             } else if (op2 == 0xAF) { // IMUL
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex);
                 used |= gpr_bit(in.reg, bytes, in.rex), written |= gpr_bit(in.reg, bytes, in.rex);
@@ -669,6 +684,14 @@ void Lowering::analyze() {
             break;
         case 0x98: used |= 1u << 0, written |= 1u << 0; break;
         case 0x99: used |= 1u << 0, written |= 1u << 2; break;
+        case 0x9C:
+            if (!_mode64) fallback();
+            else used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.reads = kAllFlags, uses_flags = true, inf.retry = true;
+            break;
+        case 0x9D:
+            if (!_mode64) fallback();
+            else used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.writes = kAllFlags, writes_flags = true, inf.retry = true;
+            break;
         case 0xA0: case 0xA1: case 0xA2: case 0xA3:
             uses_mem = true, inf.retry = true;
             if (op & 2u) used |= gpr_bit(0, bytes, true);
@@ -706,10 +729,17 @@ void Lowering::analyze() {
             break;
         }
         case 0xD2: case 0xD3:
-            if (which < 4 || (bytes != 4 && bytes != 8)) { fallback(); break; }
-            used |= 1u << 1;
-            if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
-            inf.conditional_step = true;
+            if (which >= 4 && (bytes == 4 || bytes == 8)) {
+                used |= 1u << 1;
+                if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
+                inf.reads = kAllFlags, uses_flags = true, writes_flags = true;
+            } else if ((which >= 4 && (bytes == 1 || bytes == 2)) || ((which == 0 || which == 1) && (bytes == 4 || bytes == 8))) {
+                used |= 1u << 1;
+                if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
+                inf.conditional_step = true;
+            } else {
+                fallback();
+            }
             break;
         case 0xC6: case 0xC7:
             if (which) fallback();
@@ -1250,6 +1280,7 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
             {"vrtl_sys_flow", IT_W, 2, reinterpret_cast<void*>(&JitCalls::sys_flow)},
             {"vrtl_invlpg", IT_W, 3, reinterpret_cast<void*>(&JitCalls::invlpg)},
             {"vrtl_port_out", IT_W, 4, reinterpret_cast<void*>(&JitCalls::port_out)},
+            {"vrtl_rdtsc", IT_W, 1, reinterpret_cast<void*>(&JitCalls::rdtsc)},
         };
         auto& c = *static_cast<HelperCtx*>(raw);
         const Spec& s = kSpecs[static_cast<size_t>(h)];

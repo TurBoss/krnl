@@ -654,7 +654,16 @@ bool Interpreter::step_0f(const Insn& in) {
                     _state.tlb[0][idx] = JitState::Line{};
                     _state.tlb[1][idx] = JitState::Line{};
                 }
-                if (_jit.has_code_va(va)) _jit.invalidate_code();
+                uint64_t old_gpa_pg = 0;
+                if (_jit.code_va_gpa(va, old_gpa_pg)) {
+                    uint64_t new_gpa = 0;
+                    const bool prev_sup = _supervisor, prev_pf = _pf_fault;
+                    _supervisor = true;
+                    const bool ok = translate(va, false, new_gpa);
+                    _supervisor = prev_sup, _pf_fault = prev_pf;
+                    if (!ok || (new_gpa >> JitState::kPageShift) != old_gpa_pg)
+                        _jit.invalidate_page(old_gpa_pg << JitState::kPageShift);
+                }
                 break;
             }
             return false;
@@ -776,7 +785,7 @@ bool Interpreter::step_0f(const Insn& in) {
                 else return raise_fault(6);
                 set_reg(in.rm, cb, true, v);
             } else {
-                const uint64_t v = reg(in.rm, cb, true);
+                const uint64_t v = reg(in.rm, cb, true), old_cr0 = _g.cr0, old_cr4 = _g.cr4;
                 if (cr == 0) {
                     _g.cr0 = (_mode == 8 ? v : (v & 0xFFFFFFFFu)) | kCr0Et;
                     if ((_g.cr0 & kCr0Pg) && (_g.efer & kEferLme)) _g.efer |= kEferLma;
@@ -792,21 +801,26 @@ bool Interpreter::step_0f(const Insn& in) {
                 if (cr == 3) {
                     _tlb_cr3 = _g.cr3;
                     flush_tlb();
-                    bool code_changed = false;
+                    uint64_t stale[16]{};
+                    uint32_t nstale = 0;
+                    bool full = false;
                     const bool prev_sup = _supervisor, prev_pf = _pf_fault;
                     _supervisor = true;
                     for (const auto& [va_pg, old_gpa_pg] : _jit.code_vas()) {
                         uint64_t gpa = 0;
                         if (!translate(va_pg << JitState::kPageShift, false, gpa) || (gpa >> JitState::kPageShift) != old_gpa_pg) {
-                            code_changed = true;
-                            break;
+                            if (nstale < 16) stale[nstale++] = old_gpa_pg;
+                            else { full = true; break; }
                         }
                     }
                     _supervisor = prev_sup, _pf_fault = prev_pf;
-                    if (code_changed) _jit.invalidate_code();
+                    if (full) _jit.invalidate_code();
+                    else for (uint32_t k = 0; k < nstale; ++k) _jit.invalidate_page(stale[k] << JitState::kPageShift);
                 } else if (cr != 2) {
                     _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4;
-                    flush();
+                    const bool mode_change = cr == 0 ? ((old_cr0 ^ _g.cr0) & (kCr0Pe | kCr0Pg)) != 0 : ((old_cr4 ^ _g.cr4) & (kCr4Pse | kCr4Pae)) != 0;
+                    if (mode_change) flush();
+                    else flush_tlb();
                     set_shape();
                 }
             }

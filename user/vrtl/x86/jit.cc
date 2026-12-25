@@ -27,9 +27,10 @@ Flow flow(const Insn& in) {
     case 0xCC: case 0xCD: case 0xCF: case 0xEA: case kOp0F | 0xA1: case kOp0F | 0xA9:
     case kOp0F | 0x00: case kOp0F | 0x01: case kOp0F | 0x05: case kOp0F | 0x06: case kOp0F | 0x07: case kOp0F | 0x08: case kOp0F | 0x09: case kOp0F | 0x0B:
     case kOp0F | 0x20: case kOp0F | 0x21: case kOp0F | 0x22: case kOp0F | 0x23: case kOp0F | 0x30: case kOp0F | 0x32: case kOp0F | 0x34: case kOp0F | 0x35:
-    case kOp0F | 0xA2: case kOp0F | 0xAE: case kOp0F | 0xB9:
+    case kOp0F | 0xA2: case kOp0F | 0xB9:
     case kOp0F | 0xB2: case kOp0F | 0xB4: case kOp0F | 0xB5:
     case 0x9D: case 0xFA: case 0xFB: return Flow::kStop; // may change segments or end the interpreter's run
+    case kOp0F | 0xAE: return in.mod == 3 ? Flow::kPlain : Flow::kStop; // LFENCE/MFENCE/SFENCE are NOPs
     default: return Flow::kPlain;
     }
 }
@@ -71,8 +72,11 @@ const uint8_t* Jit::page_map(uint64_t ram_size) {
 }
 
 void Jit::clear_dispatch() {
-    for (JitState::Dispatch& d : _dispatch) d = JitState::Dispatch{};
-    for (auto& slot : _link_pool) slot = nullptr;
+    if (_dispatch_dirty) {
+        for (JitState::Dispatch& d : _dispatch) d = JitState::Dispatch{};
+        for (auto& slot : _link_pool) slot = nullptr;
+        _dispatch_dirty = false;
+    }
     _dispatch_ctxs.clear();
     _next_dispatch_id = 1;
 }
@@ -96,7 +100,9 @@ uintptr_t Jit::dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& s
         _dispatch_64 = mode64;
     }
     if (mode64) {
-        if (_dispatch_ctxs.empty() || !(_dispatch_ctxs[0].shape == shape)) {
+        if (_dispatch_ctxs.empty()) {
+            _dispatch_ctxs.push_back({0, 0, 0, shape});
+        } else if (!(_dispatch_ctxs[0].shape == shape)) {
             clear_dispatch();
             _dispatch_ctxs.push_back({0, 0, 0, shape});
         }
@@ -124,6 +130,7 @@ void Jit::register_dispatch(const Region& r, uint32_t cs_limit) {
     JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
     d.tag = r.shape.mode == 8 ? static_cast<uintptr_t>(r.rip) : (tag | static_cast<uintptr_t>(r.rip));
     d.code = r.code;
+    _dispatch_dirty = true;
 }
 
 void Jit::clear() {
@@ -137,6 +144,7 @@ void Jit::clear() {
     _region_ht.clear();
     _patched.clear();
     _code_vas.clear();
+    _gpa_vas.clear();
     _page_bits.clear();
     _page_regions.clear();
     _links_by_rip.clear();
@@ -258,6 +266,7 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
             if (in.op == (kOp0F | 0x20) && in.mod == 3 && in.reg == 2) return Flow::kPlain;
             if (in.op == (kOp0F | 0x01) && in.mod != 3 && (in.reg & 7u) == 7) return Flow::kPlain;
             if (mode64 && in.op == (kOp0F | 0x01) && in.mod == 3 && (in.reg & 7u) == 7 && (in.rm & 7u) == 0) return Flow::kPlain;
+            if (mode64 && (in.op == (kOp0F | 0x31) || in.op == 0x9D)) return Flow::kPlain;
         }
         return flow(in);
     };
@@ -448,8 +457,11 @@ void Jit::invalidate_page(uint64_t gpa) {
         if (first < _code_map.size()) memset(&_code_map[first], 0, std::min(count, _code_map.size() - first));
     }
     _page_bits.erase(pg);
-    for (auto vit = _code_vas.begin(); vit != _code_vas.end();)
-        vit->second == pg ? vit = _code_vas.erase(vit) : ++vit;
+    if (const auto git = _gpa_vas.find(pg); git != _gpa_vas.end()) {
+        for (const uint64_t va_pg : git->second)
+            if (const auto vit = _code_vas.find(va_pg); vit != _code_vas.end() && vit->second == pg) _code_vas.erase(vit);
+        _gpa_vas.erase(git);
+    }
     const auto it = _page_regions.find(pg);
     if (it == _page_regions.end()) return;
     for (Region* const r : it->second) {
@@ -575,8 +587,12 @@ bool Jit::enter(Region& r) {
             c.host = p->host + c.va % kPage;
             c.gpa = p->gpa + c.va % kPage;
             if (memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
-            const uint64_t va_pg = c.va >> JitState::kPageShift;
-            _code_vas[va_pg] = c.gpa >> JitState::kPageShift;
+            const uint64_t va_pg = c.va >> JitState::kPageShift, gpa_pg = c.gpa >> JitState::kPageShift;
+            const auto [vit, ins] = _code_vas.emplace(va_pg, gpa_pg);
+            if (ins || vit->second != gpa_pg) {
+                vit->second = gpa_pg;
+                _gpa_vas[static_cast<uint32_t>(gpa_pg)].push_back(va_pg);
+            }
             _code_va_bloom[(va_pg & 4095u) >> 6] |= uint64_t{1} << (va_pg & 63u);
             mark_code_range(r, c.gpa, c.bytes);
         }

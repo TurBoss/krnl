@@ -159,12 +159,22 @@ uintptr_t JitCalls::invlpg(JitState* s, uintptr_t seg, uintptr_t off) {
         s->tlb[0][idx] = JitState::Line{};
         s->tlb[1][idx] = JitState::Line{};
     }
-    if (i._jit.has_code_va(va)) {
-        i._jit.invalidate_code();
-        return 0;
+    uint64_t old_gpa_pg = 0;
+    if (i._jit.code_va_gpa(va, old_gpa_pg)) {
+        uint64_t new_gpa = 0;
+        const bool prev_sup = i._supervisor, prev_pf = i._pf_fault;
+        i._supervisor = true;
+        const bool ok = i.translate(va, false, new_gpa);
+        i._supervisor = prev_sup, i._pf_fault = prev_pf;
+        if (!ok || (new_gpa >> JitState::kPageShift) != old_gpa_pg) {
+            i._jit.invalidate_page(old_gpa_pg << JitState::kPageShift);
+            return 0;
+        }
     }
     return 1;
 }
+
+uintptr_t JitCalls::rdtsc(JitState*) { return static_cast<uintptr_t>(vrtl::rdtsc()); }
 
 uintptr_t JitCalls::port_out(JitState* s, uintptr_t port, uintptr_t val, uintptr_t bytes) {
     Interpreter& i = *s->interpreter;
