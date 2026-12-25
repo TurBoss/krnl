@@ -285,6 +285,24 @@ inline bool discover_ecam(const FdtView& fdt, DiscoveredEcam& out) {
     return out.found;
 }
 
+// Memory that a generic host bridge gives to PCI, for HalOps::pci_host_window: ranges whose addresses are the same on both sides
+inline bool pci_memory_range(const FdtView& fdt, uint32_t index, hal::PciHostWindow* out) {
+    bool found = false;
+    fdt.walk([&](const Node& n) {
+        if (found || !n.is_okay() || !n.has_compatible("pci-host-ecam-generic") || n.addr_cells != 3u) return;
+        const uint32_t stride = (n.addr_cells + n.parent_addr_cells + n.size_cells) * 4u;
+        uint64_t bus = 0, parent = 0, size = 0;
+        for (size_t i = 0; !found && n.get_range(i, bus, parent, size); ++i) {
+            const uint32_t space = abi::rd_be32(n.ranges_data + i * stride) >> 24 & 3u;
+            if (space < 2u || !size || n.translate_addr(parent) != bus || bus + size - 1u > ~uintptr_t{0}) continue;
+            if (index--) continue;
+            *out = {.base = bus, .limit = bus + size - 1u, .raw = {}, .enabled = true};
+            found = true;
+        }
+    });
+    return found;
+}
+
 struct CompatMap {
     const char* compatible;
     uint32_t kind;

@@ -427,6 +427,8 @@ hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
     return 0;
 }
 
+[[maybe_unused]] hal::fdt::FdtView g_pci_tree{}; // with the generic PCI host
+
 void discover_dtb_memory(uintptr_t dtb_addr) {
     g_mem.clear();
     // RAM up to the image end, rounded to the 2 MiB kernel mapping granule, stays reserved.
@@ -440,6 +442,7 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
         if (!kPine && !kRaspi && !kRk3326 && !kAppleSilicon && hal::fdt::discover_ecam(fdt, ecam)) {
             g_ecam_base = static_cast<uintptr_t>(ecam.base);
             g_ecam_buses = ecam.buses;
+            g_pci_tree = fdt;
             if (ecam.io_size) g_pci_io = static_cast<uintptr_t>(ecam.io_cpu - ecam.io_bus);
         }
         hal::fdt::DiscoveredUart uart{};
@@ -2132,6 +2135,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
             *out = {.base = kExternalBus, .limit = kExternalBus + kExternalSize - 1u, .raw = {}, .enabled = true};
             return true;
         },
+#else
+        .pci_host_window = [](uint32_t index, hal::PciHostWindow* out) { return hal::fdt::pci_memory_range(g_pci_tree, index, out); },
 #endif
         .vm_query = vm_query_op,
         .vm_create = vm_create_op,
