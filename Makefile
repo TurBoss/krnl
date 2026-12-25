@@ -594,7 +594,7 @@ USER_CXXFLAGS += -DKRNL_INTERACTIVE=1
 endif
 ifeq ($(GUI),1)
 USER_CXXFLAGS += -DKRNL_GUI=1
-ifeq ($(ARCH),x86)
+ifneq ($(filter x86 x86_64,$(ARCH)),)
 HAL_PLATFORM_FLAGS += -DKRNL_GUI=1
 endif
 endif

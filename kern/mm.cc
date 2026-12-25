@@ -889,6 +889,13 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         if ((t->caps & kCapConsole) == 0) {
             return abi::kErrPerm;
         }
+        if (!sqe.len) { // a driver runs the display now
+            if (g_hal->console_release_screen) {
+                kern::SpinLockGuard guard(g_klog_lock);
+                g_hal->console_release_screen();
+            }
+            return abi::kErrOk;
+        }
         // Return only complete fields understood by the requesting driver.
         constexpr size_t prefix = offsetof(abi::FbBootInfo, fb_dma);
         constexpr size_t with_dma = offsetof(abi::FbBootInfo, scanout_dma);

@@ -290,6 +290,7 @@ bool irq_enable(hal::IrqId irq) {
 bool g_has_com1 = false;
 bool g_vga_console = false;
 hal::x86::VgaText<0xB8000u> g_vga;
+bool g_screen_released = false; // a driver has the display
 bool g_boot_efi = false;
 uint64_t g_gop_fb_phys = 0;
 uint32_t g_gop_fb_w = 0, g_gop_fb_h = 0, g_gop_fb_pitch = 0, g_gop_fb_bpp = 0;
@@ -2879,6 +2880,7 @@ bool early_fb_escape(volatile uint8_t* fb, char c) {
     return true;
 }
 
+    if (g_screen_released) return;
 void early_fb_cell(volatile uint8_t* fb, uint8_t code) {
     const uint32_t fg = 0x00E0F0FFu, bg = 0x00101820u;
     const uint8_t* const glyph = g_mod_font8x8_start + 4u + code * 8u; // PSF1 with 256 glyphs
@@ -3176,6 +3178,9 @@ void hold_low_ram() {
     init_pat();
     g_gs_base_ready = true;
     init_cpu_records();
+#ifdef KRNL_GUI // else the shell is on this screen
+        .console_release_screen = [] { g_screen_released = true; },
+#endif
     init_ioapic();
     probe_atom_alarm();
     take_boot_services_memory();

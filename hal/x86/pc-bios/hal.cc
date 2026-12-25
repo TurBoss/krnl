@@ -100,7 +100,8 @@ inline void outw(uint16_t port, uint16_t val) {
 inline void io_wait() { outb(0x80, 0); }
 
 hal::x86::VgaText<kPhysMapBase + 0xB8000u> g_vga;
-hal::FbText g_fb_text; // framebuffer of the boot loader, until a program maps it
+hal::FbText g_fb_text; // framebuffer of the boot loader
+bool g_screen_released = false; // a driver has the display: neither its framebuffer nor VGA memory and registers
 bool g_has_com1 = false;
 
 void serial_init() {
@@ -127,6 +128,7 @@ void serial_putc_raw(char c) {
 }
 
 void console_write_screen(const char* str, size_t len) {
+    if (g_screen_released) return;
     if (g_fb_text.pixels) return g_fb_text.write(str, len);
     for (size_t i = 0; i < len; ++i) g_vga.putc(str[i]);
     g_vga.update_cursor(outb);
@@ -2588,7 +2590,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .console_putc = console_putc,
         .console_write = console_write,
         .console_write_screen = console_write_screen,
-        .console_release_screen = [] { g_fb_text.pixels = nullptr; },
+        .console_release_screen = [] { g_screen_released = true; },
         .timer_now = timer_now,
         .clock_source = []() -> const char* { return ref_active() ? g_clock.source() : "pit"; },
         .clock_rescale = clock_rescale,
