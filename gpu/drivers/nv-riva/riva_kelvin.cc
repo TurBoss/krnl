@@ -220,7 +220,7 @@ bool target(RivaDev* d, const pipe::Surface& cs, const pipe::State& st, bool wan
         } else if (!place_of(d, st.zs, c.zeta, touch) || c.zeta.swz != c.color.swz || st.zs.width < cs.width || st.zs.height < cs.height ||
                    (c.zeta.swz && (c.zeta.log2w != c.color.log2w || c.zeta.log2h != c.color.log2h))) {
             return pipe_decline(*dev, "riva kelvin: depth target");
-        } else if (d->hierz_off && (cs.width > kv::kHierzMaxW || cs.height > kv::kHierzMaxH)) {
+        } else if (d->hierz_off && uint64_t{fixed::align_to(cs.width, 128)} * fixed::align_to(cs.height, 2) > kelvin_hierz_bytes(d)) {
             return pipe_decline(*dev, "riva kelvin: depth target beyond the hierarchical depth buffer");
         } else {
             zs = true;

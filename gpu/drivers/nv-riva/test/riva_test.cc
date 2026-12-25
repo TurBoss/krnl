@@ -426,6 +426,48 @@ void test_zcomp() {
     g_rig.finish();
 }
 
+// NV2x: NV25 keeps its hierarchical depth buffer below the cursor, every depth draw points HIERZ at it, and depth
+// targets whose pitch (width aligned to 128) × rows overflow it decline; NV20 has none and draws them
+void test_hierz() {
+    if (!kelvin()) return;
+    open_card();
+    g_where = std::string(card_name()) + ", hierarchical depth";
+    const bool nv25 = g_chipset >= 0x25;
+    const uint32_t hz = R::kelvin_hierz_bytes(&g_riva);
+    check(nv25 ? hz && !(g_riva.hierz_off & 4095) && g_riva.hierz_off + hz <= g_riva.cursor_off && R::vram_usable(&g_riva) == g_riva.hierz_off
+               : !hz && !g_riva.hierz_off && R::vram_usable(&g_riva) == g_riva.cursor_off,
+          "area %x of %x below the cursor at %x", g_riva.hierz_off, hz, g_riva.cursor_off);
+    P::Fixed f;
+    std::unique_ptr<P::State> sp(new_state(f));
+    P::State& st = *sp;
+    auto draw = [&st](uint32_t w, uint32_t h) {
+        for (P::Surface* sf : {&st.color[0], &st.zs}) {
+            const uint32_t pitch = (w * 4 + 63) & ~63u;
+            sf->width = w, sf->height = h, sf->pitch = pitch, sf->tiling = 0, sf->mem = {sf == &st.zs ? 0x2000000u : 0x400000u, uint64_t{pitch} * h};
+            sf->fmt = sf == &st.zs ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kB8G8R8A8Unorm;
+        }
+        st.ncolor = 1, st.ds.depth_test = st.ds.depth_write = true, st.ds.depth_func = PipeCompare::kLess;
+        std::vector<float> d;
+        quad(d, 0, 0, 16, 16, 0.5f, 0xff808080u, nullptr);
+        fb::tnl::Batch b;
+        b.data = d.data(), b.verts = 6, b.stride = 6;
+        dev()->pipe_reason = nullptr;
+        const bool ok = dev()->draw_tris(dev(), st, b);
+        g_rig.finish();
+        return ok;
+    };
+    check(draw(kW, kH), "depth draw: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+    if (nv25)
+        check(g_kelvin.m[emu::KV::kHierzPitch / 4] == fb::fixed::align_to(kW, 128) && g_kelvin.m[emu::KV::kHierzOffset / 4] == g_riva.hierz_off,
+              "HIERZ %x at %x", g_kelvin.m[emu::KV::kHierzPitch / 4], g_kelvin.m[emu::KV::kHierzOffset / 4]);
+    // wider than 2048 but within the area; one row pair beyond it
+    constexpr uint32_t kWide = R::kMaxCoord; // pitch 4096
+    check(draw(kWide, R::kv::kHierzMaxH / 2), "depth target %ux%u: %s", kWide, R::kv::kHierzMaxH / 2, dev()->pipe_reason ? dev()->pipe_reason : "-");
+    const bool over = draw(kWide, R::kv::kHierzMaxH / 2 + 2);
+    check(nv25 ? !over && dev()->pipe_reason && strstr(dev()->pipe_reason, "hierarchical") : over, "depth target %ux%u: %s", kWide,
+          R::kv::kHierzMaxH / 2 + 2, dev()->pipe_reason ? dev()->pipe_reason : "drawn");
+}
+
 } // namespace
 
 // Each case draws from a stream of its own, so that new cases leave the others' scenes alone; the cases that do not
@@ -477,6 +519,7 @@ int main(int argc, char** argv) {
         }
         run("display", test_display, false), run("notes", test_notes, false), run("push buffer wrap", test_wrap, false);
         run("tile regions", [] { test_tiles(); }, false), run("Z compression", test_zcomp, false);
+        run("hierarchical depth", test_hierz, false);
         run("upload", test_upload), run("levels", test_levels), run("2D", twod);
         run("render to texture", [rounds] { test_render_to_texture(rounds); }), run("pictures", pictures);
         run("largest level", test_max_lod);
