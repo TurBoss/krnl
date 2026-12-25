@@ -201,7 +201,8 @@ same plan. A draw:
   an instance. Two per-instance streams read the user's vertex buffers at the segment's start and end (stride two
   vertices for GL_LINES, one for strips; a loop's closing segment is one more draw), and the corner number is the
   vertex id from the id buffer. The vertex stage runs the user's code for both ends, clips the segment in clip space
-  as GL clips lines (view volume, near and far unless depth clamp), divides by w and snaps the window ends to the
+  as GL clips lines (view volume, near and far unless depth clamp; segments whose intervals along two planes do not meet,
+  past a corner, are rejected), divides by w and snaps the window ends to the
   PA's grid (1/16, UNVERIFIED, the model's). Smooth lines are quads, a triangle strip of 4 corners: the rectangle of
   the width plus one pixel to each side and one beyond each end (GL 2.1 section 3.4.2, the shared software pipe's
   rectangle), each corner with the clipped end's values and its depth and w; the FS takes the snapped ends from a flat
@@ -343,7 +344,7 @@ clip range, depth range, polygon offset, scissor, depth functions and writes, tw
 front face input (also on points and lines), depth written by the FS, depth clamp (with narrow depth ranges and
 vertices beyond the clip range), polygon stipple (rows from the top or the bottom), all varyings of the core, points (sizes from the PA or the VS, sprites
 with t from the top or the bottom, smooth), lines, line strips and loops (widths with WIDE_LINE; smooth of any width,
-stippled GL_LINES, both; the predicted declines of expanded lines checked), blending, constant
+stippled GL_LINES, both; the predicted declines of expanded lines checked; draws of 0 to 2 vertices), blending, constant
 colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
 depth formats (none, D16, D24S8), the targets target BOs or images of levels of textures in the driver's layout

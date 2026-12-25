@@ -77,7 +77,7 @@ struct Stats {
     uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0, zout = 0, zclamp = 0, stipple = 0, instanced = 0, inst_far = 0, vid_far = 0, inst_id = 0, mrt_drawn = 0, mrt_targets = 0;
     uint32_t tex_kinds[8] = {};
     uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_border_lod = 0, tex_mirror = 0, level_targets = 0, focused = 0, split_levels = 0, split_sampled = 0, msaa[2] = {};
-    uint32_t smooth_lines = 0, stippled_lines = 0, line_declined = 0, line_reuse = 0;
+    uint32_t smooth_lines = 0, stippled_lines = 0, line_declined = 0, line_reuse = 0, few_lines = 0;
 };
 
 // Textured scenes: both filter in float, the 8-bit rounding of a result differs by 1 at most. Coordinates are
@@ -365,6 +365,9 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     P::Draw dr;
     dr.prim = prim;
     dr.count = nv;
+    // Strips and loops of 0 to 2 vertices, lists of 0 or 1 (or one segment)
+    const bool few = !tri && prim != abi::PipePrim::kPoints && rnd(8) == 0;
+    if (few) dr.count = rnd(3), stats.few_lines += lk != 0;
     // Instances of the same vertices, their colour per instance from the second buffer
     if (far || (second && !constant && rnd(3) == 0)) {
         st.vb[1].divisor = 1 + rnd(2), dr.instances = 2 + rnd(2);
@@ -377,7 +380,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     std::vector<uint16_t> idx(nv + rnd(8));
     const bool restart = chip.halti >= 0 && rnd(2);
     // expanded lines decline indexed draws: few of them
-    bool indexed = lk ? rnd(4) == 0 : rnd(2);
+    bool indexed = few ? false : lk ? rnd(4) == 0 : rnd(2);
     for (uint32_t tries = 0; indexed; ++tries) {
         for (uint16_t& i : idx) i = restart && rnd(8) == 0 ? 0xfffe : static_cast<uint16_t>(rnd(nv));
         if (!repeats(idx, dr.prim, 0xfffe)) break;
@@ -1659,7 +1662,7 @@ int main(int argc, char** argv) {
         }
     std::printf("vivante-gc draws: %u scenes (%u textured (%u directed), %u of them drawn, %u without vertex buffers drawn on %u pixels, %u with several render targets drawn (%u targets), %u depth clipped, %u depth clamped, %u writing the depth, %u stippled, %u instanced (%u of strides past 4 KiB, %u by the instance id, %u of them past 4 KiB), %u into texture levels (%u through split copies), %u split targets sampled through copies, %u multisampled (%u of 4x) resolved, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u (%u with the shader's levels or filters), mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
                 st.scenes, st.textured, st.focused, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.mrt_drawn, st.mrt_targets, st.clipped, st.zclamp, st.zout, st.stipple, st.instanced, st.inst_far, st.inst_id, st.vid_far, st.level_targets, st.split_levels, st.split_sampled, st.msaa[0] + st.msaa[1], st.msaa[1], st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_border_lod, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
-    std::printf("vivante-gc lines: %u smooth, %u stippled drawn, %u declined as predicted, %u after checks with other options\n", st.smooth_lines,
-                st.stippled_lines, st.line_declined, st.line_reuse);
+    std::printf("vivante-gc lines: %u smooth, %u stippled drawn, %u declined as predicted, %u after checks with other options, %u of 0 to 2"
+                " vertices\n", st.smooth_lines, st.stippled_lines, st.line_declined, st.line_reuse, st.few_lines);
     return g_fails ? 1 : 0;
 }

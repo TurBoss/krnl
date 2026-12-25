@@ -1230,6 +1230,12 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!expands(st, dr)) return draw_one(self, st, dr, false);
     LineDraw& L = *g_line;
     if (!line_setup(self, st, dr, L)) return false;
+    // draws of no segment decline as pipe_draw_supported does
+    if (!L.nseg && !L.loop) {
+        Plan p;
+        display_sync(self);
+        return plan(self, L.st, L.dr, p, true);
+    }
     if (L.nseg && !draw_one(self, L.st, L.dr, true)) return false;
     if (!L.loop) return true;
     line_bind(L, st, dr.first + dr.count - 1, dr.first);

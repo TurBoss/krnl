@@ -5,6 +5,7 @@
 
 #include "core/util/line_vs.h"
 #include "core/util/sw_pipe.h"
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -72,7 +73,14 @@ void build(S::Module& vs, S::Module& fs, bool flat, bool ret) {
     fs.emit(S::Op::kMad, S::odst(o), S::isrc(ic), S::msrc(fs.imm_f(0.75f, 0.75f, 0.75f, 1.0f)), S::rsrc(u));
 }
 
-void scene(std::mt19937& rng, Stats& stats) {
+// A directed scene: the primitive, smooth and stipple, and the clip positions of its vertices
+struct Directed {
+    abi::PipePrim prim;
+    bool smooth, stipple;
+    std::vector<std::array<float, 4>> pos;
+};
+
+void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
     auto unit = [&]() { return static_cast<float>(rng() % 1024) / 1023.0f; };
     std::vector<uint8_t> ref(kVram, 0), got(kVram, 0);
@@ -99,10 +107,10 @@ void scene(std::mt19937& rng, Stats& stats) {
     st.rs.flags = (rnd(4) == 0 ? abi::kPipeRsFlatFirst : 0u) | (rnd(4) == 0 ? abi::kPipeRsClipHalfZ : 0u) |
                   (rnd(5) == 0 ? abi::kPipeRsDepthClamp : 0u);
     const uint32_t pk = rnd(3);
-    const abi::PipePrim prim = pk == 0 ? abi::PipePrim::kLines : pk == 1 ? abi::PipePrim::kLineStrip : abi::PipePrim::kLineLoop;
+    const abi::PipePrim prim = dir ? dir->prim : pk == 0 ? abi::PipePrim::kLines : pk == 1 ? abi::PipePrim::kLineStrip : abi::PipePrim::kLineLoop;
     // smooth (lines, strips, loops), stippled (lines), both (lines)
     const uint32_t kind = prim == abi::PipePrim::kLines ? rnd(3) : 0;
-    const bool smooth = kind != 1, stipple = kind != 0;
+    const bool smooth = dir ? dir->smooth : kind != 1, stipple = dir ? dir->stipple : kind != 0;
     // the quads' depth is off by up to 2^-7 where their corners snap: segments of a strip that fold back onto each
     // other would decide a depth test by it
     if (smooth && prim != abi::PipePrim::kLines) st.ds.depth_func = abi::PipeCompare::kAlways;
@@ -125,15 +133,19 @@ void scene(std::mt19937& rng, Stats& stats) {
 
     // Vertices on the 1/16 grid of the viewport, some beyond it and beyond the depth range, w a power of two
     // a loop of two vertices draws the segment twice, depth fighting with itself
-    const uint32_t nv = (prim == abi::PipePrim::kLineLoop ? 3 : 2) + rnd(12);
+    const uint32_t nv = dir ? static_cast<uint32_t>(dir->pos.size()) : (prim == abi::PipePrim::kLineLoop ? 3 : 2) + rnd(12);
     const bool far = rnd(3) == 0;
     std::vector<Vtx> v(nv);
-    for (Vtx& x : v) {
+    // a loop of two draws its segment twice, back over itself in depth
+    if (dir && nv == 2 && prim == abi::PipePrim::kLineLoop) st.ds.depth_func = abi::PipeCompare::kAlways;
+    for (uint32_t i = 0; i < nv; ++i) {
+        Vtx& x = v[i];
         const float w = static_cast<float>(1u << rnd(3));
         const float m = far ? 1.6f : 1.0f;
         const float nx = (static_cast<float>(rnd(1025)) / 512.0f - 1.0f) * m, ny = (static_cast<float>(rnd(1025)) / 512.0f - 1.0f) * m;
         const float z = (far ? unit() * 2.4f - 1.2f : unit() * 1.8f - 0.9f);
         x.pos[0] = nx * w, x.pos[1] = ny * w, x.pos[2] = z * w, x.pos[3] = w;
+        if (dir) std::memcpy(x.pos, dir->pos[i].data(), sizeof(x.pos));
         for (float& c : x.col) c = unit();
     }
     stats.clipped += far;
@@ -176,7 +188,7 @@ void scene(std::mt19937& rng, Stats& stats) {
     const float corners[4] = {0.0f, 1.0f, 2.0f, 3.0f};
     std::memcpy(got.data() + kCorner, corners, sizeof(corners));
     const uint32_t seg = prim == abi::PipePrim::kLines ? 2 : 1;
-    const uint32_t nseg = prim == abi::PipePrim::kLines ? nv / 2 : nv - 1;
+    const uint32_t nseg = prim == abi::PipePrim::kLines ? nv / 2 : nv > 1 ? nv - 1 : 0;
     auto bind = [&](uint32_t a, uint32_t bv, uint32_t n) {
         xs.vb[0].mem = {kVb + uint64_t{a} * stride, uint64_t{nv - a} * stride}, xs.vb[0].stride = seg * stride, xs.vb[0].divisor = 1;
         xs.vb[1].mem = {kVb + uint64_t{bv} * stride, uint64_t{nv - bv} * stride}, xs.vb[1].stride = n > 1 ? seg * stride : 0;
@@ -189,7 +201,7 @@ void scene(std::mt19937& rng, Stats& stats) {
     xd.prim = smooth ? abi::PipePrim::kTriangleStrip : abi::PipePrim::kLines, xd.count = smooth ? 4 : 2, xd.instances = nseg;
     bind(0, 1, nseg);
     if (nseg) check(gpu::sw::sw_pipe_draw(got.data(), got.size(), xs, xd), "instanced draw");
-    if (prim == abi::PipePrim::kLineLoop) {
+    if (prim == abi::PipePrim::kLineLoop && nv >= 2) {
         xd.instances = 1;
         bind(nv - 1, 0, 1);
         check(gpu::sw::sw_pipe_draw(got.data(), got.size(), xs, xd), "closing segment");
@@ -310,6 +322,35 @@ void declines() {
     check(f[0] == 1.0f && f[1] == 0.0f && f[15] == 1.0f && f[16] == 1.0f && f[17] == 1.0f && f[18] == 0.5f, "stipple factor at least 1");
 }
 
+// Strips and loops of 0 to 2 vertices; segments passing outside a corner of the view volume, whose clip interval along
+// one plane ends before it starts along the other (nothing drawn), and ones that just reach the view through the corner
+void directed(std::mt19937& rng, Stats& stats) {
+    using P4 = std::array<float, 4>;
+    const std::vector<P4> few[] = {{}, {{0.2f, 0.3f, 0.1f, 1.0f}}, {{-0.5f, -0.25f, 0.0f, 1.0f}, {0.75f, 0.5f, 0.25f, 1.0f}}};
+    // stippled strips and loops carry the counter on: only of one segment
+    auto run = [&](abi::PipePrim prim, const std::vector<P4>& p) {
+        const size_t segs = prim == abi::PipePrim::kLines ? 1 : prim == abi::PipePrim::kLineStrip ? p.size() - (p.size() > 0) : p.size() * (p.size() > 1);
+        for (uint32_t k = 0; k < 3; ++k)
+            if (k == 0 || segs <= 1) {
+                const Directed d{prim, k != 1, k != 0, p};
+                scene(rng, stats, &d);
+            }
+    };
+    for (const abi::PipePrim prim : {abi::PipePrim::kLines, abi::PipePrim::kLineStrip, abi::PipePrim::kLineLoop})
+        for (const std::vector<P4>& p : few) run(prim, p);
+    // past the top left corner (x = -w, y = w), its far right one in w = 2, and the near and left planes
+    const std::vector<P4> corner[] = {
+        {{-1.5f, 0.8f, 0.0f, 1.0f}, {-0.8f, 1.5f, 0.0f, 1.0f}},
+        {{-1.5f, 0.53125f, 0.0f, 1.0f}, {-0.53125f, 1.5f, 0.0f, 1.0f}},
+        {{2.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 2.0f, 0.0f, 1.0f}, {-2.0f, 0.0625f, 0.0f, 1.0f}, {0.0f, -2.0f, 0.0f, 1.0f}},
+        {{3.0f, -1.6f, 0.0f, 2.0f}, {1.6f, -3.0f, 0.0f, 2.0f}},
+        {{-1.5f, 0.0f, 0.5f, 1.0f}, {-0.5f, 0.0f, -3.0f, 1.0f}},
+        {{-1.5f, 0.4f, 0.0f, 1.0f}, {-0.5f, 1.4f, 0.0f, 1.0f}, {-1.5f, 0.75f, 0.0f, 1.0f}},
+    };
+    for (const std::vector<P4>& p : corner)
+        for (const abi::PipePrim prim : {abi::PipePrim::kLines, abi::PipePrim::kLineStrip, abi::PipePrim::kLineLoop}) run(prim, p);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -318,6 +359,7 @@ int main(int argc, char** argv) {
     Stats st;
     declines();
     for (uint32_t i = 0; i < n; ++i) scene(rng, st);
+    directed(rng, st);
     std::printf("scenes %u (smooth %u, stippled %u, both %u, beyond the view %u): %u of %u pixels apart, at most %u\n", st.scenes,
                 st.smooth, st.stipple, st.both, st.clipped, st.differ, st.pixels, st.worst);
     std::printf("%s: %d checks, %d failed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
