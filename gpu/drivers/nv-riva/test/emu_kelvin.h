@@ -83,8 +83,11 @@ struct Kelvin : Tcl<Kelvin> {
             m[KV::kLightingEnable / 4] || m[KV::kDepthClamp / 4] != 1 || m[KV::kPolyModeFront / 4] != KV::kPolyFill)
             return fail("kelvin raster state"), false;
         if (c->chipset >= 0x25 && (m[KV::kDepthTestEnable / 4] || m[KV::kStencilEnable / 4])) {
-            const uint32_t hp = m[KV::kHierzPitch / 4], ho = m[KV::kHierzOffset / 4];
-            if (hp < ((t.swz ? t.w : t.cpitch / t.cpp) + 127) / 128 * 128 || !ho || uint64_t{ho} + hp * 2048 > c->vram.size() - R::kRaminReserve)
+            // pitch × rows: the width aligned to 128, the height aligned to 2 (nouveau_vieux
+            // nv20_state_fb.c:60-62), over the extent RT_HORIZ/RT_VERT draw
+            const uint32_t hp = m[KV::kHierzPitch / 4], ho = m[KV::kHierzOffset / 4], hz = m[KV::kRtHoriz / 4], vt = m[KV::kRtVert / 4];
+            const uint32_t w = (hz & 0xffff) + (hz >> 16), h = (vt & 0xffff) + (vt >> 16);
+            if (hp < (w + 127) / 128 * 128 || !ho || uint64_t{ho} + uint64_t{hp} * ((h + 1) & ~1u) > c->vram.size() - R::kRaminReserve)
                 return fail("hierarchical depth buffer %x pitch %x", ho, hp), false;
         }
         return true;
