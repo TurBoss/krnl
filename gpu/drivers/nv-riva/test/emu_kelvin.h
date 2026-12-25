@@ -476,7 +476,7 @@ struct Kelvin {
                 double fogc = 0;
                 for (int i = 0; i < 3; ++i) fogc += w[i] * v[i].fog;
                 if (m[KV::kFogEnable / 4]) {
-                    if (m[KV::kFogMode / 4] != KV::kFogLinearSigned || m[KV::kFogCoord / 4] != KV::kFogCoordFog) fail("fog mode %x", m[KV::kFogMode / 4]);
+                    if (m[KV::kFogMode / 4] != KV::kFogLinear || m[KV::kFogCoord / 4] != KV::kFogCoordFog) fail("fog mode %x", m[KV::kFogMode / 4]);
                     const uint32_t fc = m[KV::kFogColor / 4];
                     g.r[KV::kRcFog] = {{(fc & 255) / 255.0, (fc >> 8 & 255) / 255.0, (fc >> 16 & 255) / 255.0,
                                         q8(std::clamp(f(KV::kFogCoeff) + f(KV::kFogCoeff + 4) * fogc - 1, 0.0, 1.0))}};
