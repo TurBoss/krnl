@@ -214,6 +214,10 @@ void mga_flip_wait(MgaDev* m) {
 void mga_dma_kick(MgaDev* m) {
     if (!m->dma_enabled) return;
     if (m->vtx_open) mga_vtx_close(m, false);
+    const bool fix = mga_flag(m, kMgaIdleFix);
+    // only the MACCESS a kick left for the work after it: nothing to send, the next draw sets its own
+    if (fix && m->pend_cnt == 1u && m->pend_reg[0] == kMgaMAccess && m->prim_tail == m->prim_start) m->pend_cnt = 0u, m->last_maccess = 0xFFFFFFFFu;
+    const uint32_t was = m->last_maccess;
     if (m->pend_cnt > 0u) {
         for (; m->pend_cnt < 4u; ++m->pend_cnt) {
             m->pend_reg[m->pend_cnt] = kMgaDmaPad;
@@ -223,8 +227,8 @@ void mga_dma_kick(MgaDev* m) {
     }
     if (m->prim_tail == m->prim_start || !mga_dma_wait(m)) return;
     mga_flip_wait(m);
-    if (mga_flag(m, kMgaIdleFix)) {
-        const uint32_t ma = mga_maccess(m, m->base.bpp / 8u);
+    const uint32_t ma = mga_maccess(m, m->base.bpp / 8u);
+    if (fix) {
         for (uint32_t b = 0; b < 2u; ++b) {
             for (uint32_t i = 0; i < 4u; ++i) m->pend_reg[i] = kMgaMAccess, m->pend_val[i] = ma;
             mga_dma_pack_block(m);
@@ -255,6 +259,8 @@ void mga_dma_kick(MgaDev* m) {
     m->busy_vtx_hi = m->vtx_tail;
     m->prim_start = m->prim_tail += 40u;
     m->vtx_start = m->vtx_tail;
+    // a draw or copy going on across the submission draws with its own pixel width again
+    if (fix && was != ma && was != 0xFFFFFFFFu) mga_set_reg(m, m->last_maccess, kMgaMAccess, was);
 }
 
 // Space for so many bytes of registers and vertices, without a submission in between.
