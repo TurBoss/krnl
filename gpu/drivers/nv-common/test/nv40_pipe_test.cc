@@ -1820,10 +1820,15 @@ void case_query() {
     std::vector<float> pos;
     std::vector<uint32_t> col;
     // positions on the software pipe's 1/256 pixel grid of the 64 x 48 window, exact in float through the viewport:
-    // its snap moves nothing, both rasterize the same triangles (64 / 2 * 256 = 8192, 48 / 2 * 256 / 3 = 2048)
+    // its snap moves nothing, both rasterize the same triangles (64 / 2 * 256 = 8192, 48 / 2 * 256 / 3 = 2048); one
+    // depth per triangle, all different: interpolated depths of two triangles came within 3 of 2^24 (seed 23768
+    // nv34), where the model's and the software pipe's float rounding order them differently
+    std::vector<uint32_t> order(48);
+    for (uint32_t t = 0; t < 48; ++t) order[t] = t;
+    for (uint32_t t = 47; t > 0; --t) std::swap(order[t], order[rnd() % (t + 1)]);
     for (uint32_t i = 0; i < 3 * 48; ++i) {
         const float x = std::round((frand(-1, 1) + 1) * 8192) / 8192 - 1, y = std::round((frand(-1, 1) + 1) * 2048) / 2048 - 1;
-        pos.insert(pos.end(), {x, y, frand(-1, 1), 1.0f});
+        pos.insert(pos.end(), {x, y, -0.95f + 1.9f * float(order[i / 3]) / 47.0f, 1.0f});
         col.push_back(rnd() | 0xff000000u);
     }
     sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
