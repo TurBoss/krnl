@@ -1357,7 +1357,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
     const uint64_t bytes = sqe.len;
     const uint64_t npages64 = bytes > page_sz ? (bytes >> page_shift) + ((bytes & (page_sz - 1u)) != 0) : 1u;
     const bool dma = (sqe.op_flags & abi::kShmDma) != 0, pages = (sqe.op_flags & abi::kShmDmaPages) != 0;
-    if (dma && (pages || npages64 > abi::kDmaAllocMaxPages || sqe.aux[0] == 0)) return abi::kErrInval;
+    if (dma && (pages || sqe.aux[0] == 0)) return abi::kErrInval;
     const uint64_t group = (sqe.op_flags & abi::kShmDmaGroup) ? sqe.aux[1] : 1u;
     if (group != 1u && (!pages || group > abi::kDmaAllocMaxPages || (group & (group - 1u)) || npages64 % group))
         return abi::kErrInval;
