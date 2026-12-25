@@ -66,7 +66,7 @@ struct DxModel {
     struct Shader { uint32_t type = 0, bytes = 0; bool bound = false; gpu::shader::Module m; };
     struct Cb { uint32_t sid = kInvalid, off = 0, size = 0; };
     struct Vb { uint32_t sid = kInvalid, stride = 0, off = 0; };
-    struct So { uint32_t sid = kInvalid, off = 0, size = 0; };
+    struct So { uint32_t sid = kInvalid, base = 0, size = 0; }; // the range from the last explicit offset
     struct State {
         uint32_t vs = kInvalid, ps = kInvalid, gs = kInvalid, layout = kInvalid, topo = 0, dsv = kInvalid, nrt = 0, rtv[8] = {};
         Cb cb[3][16]; // VS, PS, GS (T:1253-1262 shader types 1, 2, 3)
@@ -85,6 +85,12 @@ struct DxModel {
     };
     std::map<uint32_t, std::vector<uint32_t>> obj[12]; // definitions by table, D:1492-1506 order
     std::map<uint32_t, Shader> shaders;
+    // D:437-479 queries: T:1293-1311 type, the MOB and offset of its state and result; counters while begun
+    struct Query { uint32_t type = 0, mob = kInvalid, off = 0; bool active = false; uint64_t r[11] = {}; };
+    std::map<uint32_t, Query> queries;
+    // Stream output targets: D3D's filled size of each surface (offset ~0 appends there)
+    std::map<uint32_t, uint32_t> so_filled, so_base;
+    uint32_t query_ends = 0, so_appends = 0;
     State st;
     uint32_t draws = 0, decoded = 0, gs_draws = 0, so_draws = 0, resolves = 0, ms_draws = 0, sample_draws = 0;
     size_t most[12] = {}, most_shaders = 0; // the most objects of each table, and shaders, defined at once
@@ -146,17 +152,51 @@ struct DxModel {
             if (n != 1 || (b[0] != kInvalid && !obj[8].count(b[0]))) return g.fail("stream output to set", b[0]), false;
             st.so = b[0];
             return true;
-        case 1173: // DX_SET_SOTARGETS {pad, {sid, offset, size}...} D:521-533
+        case 1173: // DX_SET_SOTARGETS {pad, {sid, offset, size}...} D:521-533; offset ~0 appends (Mesa's svga_pipe_streamout.c:452)
             if (n < 1 || (n - 1) % 3 || (n - 1) / 3 > 4) return g.fail("stream output targets", n), false;
             for (uint32_t i = 0; i < 4; ++i) st.sot[i] = So{};
             for (uint32_t i = 0; i < (n - 1) / 3; ++i) {
                 const uint32_t* t = b + 1 + 3 * i;
-                if (t[0] != kInvalid && (!g.surfaces.count(t[0]) || !(g.surfaces[t[0]].flags & (1u << 26)) ||
-                                         uint64_t{t[1]} + t[2] > g.surfaces[t[0]].img.size())) // T:330-389 BIND_STREAM_OUTPUT
+                if (t[0] == kInvalid) continue;
+                if (!g.surfaces.count(t[0]) || !(g.surfaces[t[0]].flags & (1u << 26))) // T:330-389 BIND_STREAM_OUTPUT
                     return g.fail("stream output target", t[0]), false;
-                st.sot[i] = So{t[0], t[1], t[2]};
+                if (t[1] != kInvalid) so_filled[t[0]] = t[1];
+                else if (!so_filled.count(t[0])) return g.fail("stream output appended to a fresh target", t[0]), false;
+                else ++so_appends;
+                // the range of an appending target is that of its first draw: the filled size within it
+                So& o = st.sot[i];
+                o.sid = t[0], o.base = t[1] != kInvalid ? t[1] : so_base[t[0]], o.size = t[2];
+                so_base[t[0]] = o.base;
+                if (uint64_t{o.base} + o.size > g.surfaces[t[0]].img.size() || so_filled[t[0]] < o.base)
+                    return g.fail("stream output target range", t[0]), false;
             }
             return true;
+        case 1165: // DX_DEFINE_QUERY {qid, type, flags}: occlusion64, pipeline statistics, stream output statistics
+            if (!c || n != 3 || !fit(c, 9, b[0]) || queries.count(b[0]) || (b[1] != 3 && b[1] != 5 && b[1] != 7) || b[2])
+                return g.fail("query to define", b[0]), false;
+            queries[b[0]].type = b[1];
+            return true;
+        case 1166:
+            if (n != 1 || !queries.count(b[0]) || queries[b[0]].active) return g.fail("query to destroy", b[0]), false;
+            queries.erase(b[0]);
+            return true;
+        case 1167: case 1168: // BIND_QUERY {qid, mobid}, SET_QUERY_OFFSET {qid, offset}
+            if (n != 2 || !queries.count(b[0]) || queries[b[0]].active || (id == 1168 && b[1] % 8))
+                return g.fail("query binding", b[0]), false;
+            (id == 1167 ? queries[b[0]].mob : queries[b[0]].off) = b[1];
+            return true;
+        case 1169: { // BEGIN_QUERY {qid}: the counters restart
+            if (n != 1 || !queries.count(b[0]) || queries[b[0]].active || queries[b[0]].mob == kInvalid)
+                return g.fail("query to begin", b[0]), false;
+            Query& q = queries[b[0]];
+            q.active = true;
+            for (uint64_t& v : q.r) v = 0;
+            return true;
+        }
+        case 1170: case 1171: // END_QUERY, READBACK_QUERY {qid}: state and result into the MOB
+            if (n != 1 || !queries.count(b[0]) || (queries[b[0]].active != (id == 1170))) return g.fail("query to end", b[0]), false;
+            queries[b[0]].active = false;
+            return query_write(queries[b[0]]);
         case 1201: // DX_DEFINE_SHADER {shid, type, bytes}
             if (!c || n != 3 || !fit(c, 10, b[0]) || shaders.count(b[0]) || b[1] < 1 || b[1] > 3)
                 return g.fail("shader to define", b[0]), false;
@@ -237,6 +277,17 @@ struct DxModel {
         case 1152: case 1153: case 1154: case 1155: return draw(id, b, n, c);
         default: return g.fail("unknown command", id), false;
         }
+    }
+
+    // T:1400-1406 SUCCEEDED, then the result 8-byte aligned: T:1382-1384 occlusion64, T:1369-1372 written and
+    // required primitives, T:1346-1358 the 11 pipeline statistics
+    bool query_write(const Query& q) {
+        const uint32_t words = q.type == 7 ? 1 : q.type == 5 ? 2 : 11;
+        std::vector<uint8_t> out(8 + 8 * words);
+        out[0] = 1;
+        memcpy(&out[8], q.r, 8 * words);
+        ++query_ends;
+        return g.mob_rw(q.mob, q.off, out.data(), static_cast<uint32_t>(out.size()), true);
     }
 
     bool buffer_copy(const uint32_t* b, uint32_t n) { // {dst, src, destX, srcX, width}
@@ -514,6 +565,10 @@ struct DxModel {
             uint16_t at[4] = {};
             for (uint32_t i = 0; i < so[0]; ++i) {
                 const uint32_t* e = &so[1 + 4 * i], mk = e[2] & 255;
+                if (e[1] == kInvalid) { // a gap (SM5)
+                    at[e[0]] = static_cast<uint16_t>(at[e[0]] + 4 * __builtin_popcount(mk));
+                    continue;
+                }
                 bool found = false;
                 for (const auto& o : last.outputs) found |= o.sem == gpu::shader::Sem::kGeneric && o.index == e[1];
                 if (!found) return g.fail("stream output of an unwritten register", e[1]), false;
@@ -530,8 +585,9 @@ struct DxModel {
                 if (o.sid == kInvalid) return g.fail("stream output without its target", k), false;
                 const uint32_t stride = so[1 + 64 * 4 + k];
                 if (stride < at[k]) return g.fail("stream output stride", stride), false;
-                const uint32_t off = place(vram, &g.surfaces[o.sid].img[o.off], o.size);
-                s.so.buf[k].mem = {off, o.size}, s.so.buf[k].stride = stride;
+                const uint32_t from = so_filled[o.sid], room = from < o.base + o.size ? o.base + o.size - from : 0u;
+                const uint32_t off = place(vram, &g.surfaces[o.sid].img[from], room);
+                s.so.buf[k].mem = {off, room}, s.so.buf[k].stride = stride;
                 s.so.nbuf = k + 1;
             }
             s.so.decl = sdecl.data(), s.so.ndecl = static_cast<uint32_t>(sdecl.size());
@@ -598,10 +654,23 @@ struct DxModel {
         if (ns > 1 && !(s.rs.flags & abi::kPipeRsMultisample) && s.fs_ir)
             for (const gpu::shader::Io& io : s.fs_ir->inputs)
                 if (io.sem == gpu::shader::Sem::kSampleId || io.sample) return g.fail("per-sample FS without multisample rasterization", id), false;
-        if (!gpu::sw::sw_pipe_draw(vram.data(), vram.size(), s, dr)) return g.fail("draw refused by the pipe", id), false;
+        uint64_t samples = 0;
+        P::PrimCount prims;
+        if (!gpu::sw::sw_pipe_draw(vram.data(), vram.size(), s, dr, &samples, &prims)) return g.fail("draw refused by the pipe", id), false;
         for (const Img& im : outs) put_back(vram, im);
-        for (uint32_t k = 0; k < s.so.nbuf; ++k)
-            if (s.so.buf[k].stride) memcpy(&g.surfaces[st.sot[k].sid].img[st.sot[k].off], &vram[s.so.buf[k].mem.vram], st.sot[k].size);
+        for (uint32_t k = 0; k < s.so.nbuf; ++k) {
+            if (!s.so.buf[k].stride) continue;
+            const uint32_t bytes = prims.stream[0].vertices * s.so.buf[k].stride;
+            uint32_t& filled = so_filled[st.sot[k].sid];
+            memcpy(&g.surfaces[st.sot[k].sid].img[filled], &vram[s.so.buf[k].mem.vram], bytes);
+            filled += bytes;
+        }
+        for (auto& [qid, q] : queries) {
+            if (!q.active) continue;
+            if (q.type == 7) q.r[0] += samples;
+            else if (q.type == 5 && st.so != kInvalid) q.r[0] += prims.stream[0].written, q.r[1] += prims.stream[0].generated;
+            else if (q.type == 3) for (uint32_t k = 0; k < 11; ++k) q.r[k] += prims.stats[k]; // D3D's order is the pipe's
+        }
         so_draws += st.so != kInvalid, ms_draws += P::target_samples(s) > 1;
         sample_draws += ns > 1 && s.fs_ir && sample_shaded(*s.fs_ir);
         ++draws;

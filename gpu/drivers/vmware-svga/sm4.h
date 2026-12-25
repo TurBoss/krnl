@@ -46,6 +46,7 @@ struct Sm4Key {
     bool prim_words = false; // FS: kPrimitiveId from the triangle words (GL's of translated quads and polygons)
     uint8_t aa = 0;          // FS: 1 antialiased line, 2 point: alpha times the coverage, discarded without
     bool per_sample = false; // FS: varyings at each sample's position, which runs the FS per sample (SM4.1)
+    bool so_raw = false;     // VS: system value outputs also as written, in plain registers after the others
     bool center = false;     // FS: no multisample rasterization: sample index 0, sample inputs at the pixel centre
     bool same(const Sm4Key& o) const;
     bool copy(const Sm4Key& o);

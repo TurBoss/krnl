@@ -150,6 +150,7 @@ struct Emitter {
     uint32_t pos_out = ~0u, face_reg = ~0u, mask_out = ~0u;
     int32_t color0 = -1, depth_out = -1;
     gpu::Vec<uint32_t> clip_outs;          // IR outputs of clip distances
+    gpu::Vec<uint32_t> raw_outs;           // IR outputs copied as written (Sm4Key::so_raw), from register outputs.size()
     uint32_t vregs = 0;                    // input registers in use
     uint32_t stipple_in = ~0u, pos_in = ~0u; // FS: registers of the stipple start and of SV_Position
     uint32_t aa_in = ~0u, aa_tmp = ~0u;      // FS: kSm4AaVar (kSm4AaFlat the next), the coverage in x
@@ -595,6 +596,7 @@ bool Emitter::declare() {
                 else dcl_io(kDclOutputSiv, kOpdOutput, i, 0xf, 0, kNameClip);
                 break;
             case Sem::kCullDist:
+                if (key.so_raw && !key.raw_pos) out_tmp[i] = scratch(); // also copied as written (put_position)
                 if (key.raw_pos) dcl_io(kDclOutput, kOpdOutput, i, io.mask, 0, 0);
                 else dcl_io(kDclOutputSiv, kOpdOutput, i, io.mask, 0, kNameCull);
                 break;
@@ -617,7 +619,14 @@ bool Emitter::declare() {
             }
         }
         if (pos_out == ~0u && !gs) return fail("no position");
-        if (m.outputs.size() > (key.sm41 || gs ? 32u : 16u)) return fail("too many vertex outputs");
+        for (uint32_t i = 0; key.so_raw && !gs && !key.raw_pos && i < m.outputs.size(); ++i) {
+            const S::Io& io = m.outputs[i];
+            if (io.sem != Sem::kPosition && io.sem != Sem::kClipDist && io.sem != Sem::kCullDist && io.sem != Sem::kPointSize) continue;
+            dcl_io(kDclOutput, kOpdOutput, static_cast<uint32_t>(m.outputs.size() + raw_outs.size()),
+                   io.sem == Sem::kPosition ? 0xfu : io.mask, 0, 0);
+            if (!raw_outs.push(i)) return fail("out of memory");
+        }
+        if (m.outputs.size() + raw_outs.size() > (key.sm41 || gs ? 32u : 16u)) return fail("too many vertex outputs");
     } else {
         for (uint32_t i = 0; i < m.outputs.size(); ++i) {
             const S::Io& io = m.outputs[i];
@@ -680,6 +689,17 @@ void Emitter::put_position() {
         e.type = kOpdCb, e.dim = 2, e.reg = kSm4DriverCb, e.reg2 = kSm4RowClip + m.outputs[clip_outs[k]].index;
         if (key.raw_pos) op(kMov, oc, {tmp(out_tmp[clip_outs[k]])});
         else op(kAnd, oc, {tmp(out_tmp[clip_outs[k]]), e});
+    }
+    for (uint32_t k = 0; k < raw_outs.size(); ++k) {
+        const S::Io& io = m.outputs[raw_outs[k]];
+        if (io.sem == Sem::kCullDist) {
+            Dsto c;
+            c.type = kOpdOutput, c.reg = out_reg[raw_outs[k]], c.mask = io.mask;
+            op(kMov, c, {tmp(out_tmp[raw_outs[k]])});
+        }
+        Dsto o;
+        o.type = kOpdOutput, o.reg = static_cast<uint32_t>(m.outputs.size() + k), o.mask = io.sem == Sem::kPosition ? 0xf : io.mask;
+        op(kMov, o, {tmp(out_tmp[raw_outs[k]])});
     }
 }
 
@@ -1204,6 +1224,8 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
         outputs->clear();
         for (const S::Io& io : m.outputs)
             if (!outputs->push(Sm4Var{io.sem, io.index})) return fail("out of memory");
+        for (uint32_t i : raw_outs)
+            if (!outputs->push(Sm4Var{m.outputs[i].sem, m.outputs[i].index})) return fail("out of memory");
     }
     return true;
 }
@@ -1213,7 +1235,7 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
 bool Sm4Key::same(const Sm4Key& o) const {
     if (link.size() != o.link.size() || two_side != o.two_side || flat_color != o.flat_color || sm41 != o.sm41 ||
         raw_pos != o.raw_pos || all_front != o.all_front || poly_stipple != o.poly_stipple || line_stipple != o.line_stipple ||
-        prim_words != o.prim_words || aa != o.aa || per_sample != o.per_sample || center != o.center)
+        prim_words != o.prim_words || aa != o.aa || per_sample != o.per_sample || center != o.center || so_raw != o.so_raw)
         return false;
     for (size_t i = 0; i < link.size(); ++i)
         if (link[i].sem != o.link[i].sem || link[i].index != o.link[i].index) return false;
@@ -1226,7 +1248,7 @@ bool Sm4Key::copy(const Sm4Key& o) {
     __builtin_memcpy(swz, o.swz, sizeof swz);
     two_side = o.two_side, flat_color = o.flat_color, sm41 = o.sm41;
     raw_pos = o.raw_pos, all_front = o.all_front, poly_stipple = o.poly_stipple, line_stipple = o.line_stipple;
-    prim_words = o.prim_words, aa = o.aa, per_sample = o.per_sample, center = o.center;
+    prim_words = o.prim_words, aa = o.aa, per_sample = o.per_sample, center = o.center, so_raw = o.so_raw;
     return true;
 }
 

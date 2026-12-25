@@ -88,6 +88,13 @@ if [ -x $B/gl_glsl_test ] && { [ -z "$SEL" ] || echo " $SEL " | grep -qE ' (gl_g
     then echo "gl_glsl_test apple-agx caps: $(head -1 $B/gl_glsl_test.agx_caps.log | cut -c 12-), $(tail -1 $B/gl_glsl_test.agx_caps.log)"
     else echo "gl_glsl_test apple-agx caps: FAILED"; tail -3 $B/agx_encode.log; grep -E "missing|below|cannot|short" $B/gl_glsl_test.agx_caps.log | head -8; rc=1; fi
 fi
+# libGL on vmware-svga's SM4.1 caps from its host test: the GL version step reached and the 3.x features it has
+if [ -x $B/gl_glsl_test ] && { [ -z "$SEL" ] || echo " $SEL " | grep -qE ' (gl_glsl_test|svga_caps) '; }; then
+    if SVGA_CAPS_OUT=$PWD/$B/svga.caps sh gpu/drivers/vmware-svga/test/run_svga.sh 64 1 > $B/svga_caps_test.log 2>&1 && \
+        $B/gl_glsl_test caps $B/svga.caps -v21 GL_EXT_transform_feedback GL_NV_conditional_render GL_ARB_occlusion_query2 GL_ARB_timer_query > $B/gl_glsl_test.svga_caps.log 2>&1
+    then echo "gl_glsl_test vmware-svga caps: $(head -1 $B/gl_glsl_test.svga_caps.log | cut -c 12-), $(tail -1 $B/gl_glsl_test.svga_caps.log)"
+    else echo "gl_glsl_test vmware-svga caps: FAILED"; tail -3 $B/svga_caps_test.log; grep -E "missing|below|cannot|short" $B/gl_glsl_test.svga_caps.log | head -8; rc=1; fi
+fi
 if [ -z "$SEL" ] || echo " $SEL " | grep -qE ' (spirv_test|f64_test|sem_test|tgsi_diff) '; then
     [ -d objs/host/spirv-test/spv ] || sh tests/host/spirv-test/gen_spv.sh objs/host/spirv-test/spv || rc=1
     [ -f objs/host/tgsi-test/libtgsirun.a ] || sh tests/host/tgsi-test/build.sh > $B/tgsirun.build.log 2>&1 || { echo "libtgsirun: BUILD FAILED"; rc=1; }

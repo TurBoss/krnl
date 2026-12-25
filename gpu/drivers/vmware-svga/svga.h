@@ -97,6 +97,7 @@ struct Gb {
     uint32_t ot_entries[kOtCount] = {};
     IdPool mobs, surfaces, dx_contexts, rt_views;
     struct Px* px = nullptr; // the pipe's objects (pipe.cc)
+    struct Qx* qx = nullptr; // queries (query.cc)
     gpu::Vec<SysBo*> bos; // by offset
     uint64_t sys_base = 0, sys_end = 0;
     bool st_on = false;     // screen target 0 shows a surface, the frame buffer in BAR 1 is hidden
@@ -210,6 +211,14 @@ void display_hooks(FbDev& b);
 
 // The programmable pipe (pipe.cc)
 void pipe_hooks(FbDev& b);
+uint32_t co_take(SvgaDev& d, uint32_t type); // an id of a DX context object table, which grows as needed
+void co_give(SvgaDev& d, uint32_t type, uint32_t id);
+// Queries (query.cc): what draws count, samples or primitives (generated, written); query_sync before every draw
+// command with what it counts, 0 for the driver's own
+constexpr uint32_t kQueryOcc = 1u, kQueryPrims = 2u;
+void query_hooks(FbDev& b);
+bool query_sync(SvgaDev& d, uint32_t counts);
+void query_fini(SvgaDev& d);
 void pipe_fini(SvgaDev& d);
 void pipe_drop_sid(SvgaDev& d, uint32_t sid); // views of a surface that goes
 void display_legacy(SvgaDev& d); // back to the frame buffer in BAR 1

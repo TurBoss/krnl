@@ -194,8 +194,29 @@ word in cb15).
   primitive order); points and lines face front.
   Line mode goes to D3D's wireframe only where that is GL's: whole triangles without edge flags (D3D draws every edge)
   and lines the device draws as GL does; point mode and the other line modes go through the driver's GS.
-  `pipe_draw_supported` declines: geometry and tessellation stages, streamout, multiview, polygon modes whose GS would
-  write more than 1024 scalars (85 per vertex), depth bounds.
+  `pipe_draw_supported` declines: geometry and tessellation stages, stream output of vertex streams other than 0 or
+  of more than 64 entries, multiview, polygon modes whose GS would write more than 1024 scalars (85 per vertex),
+  depth bounds.
+- **Stream output** (`kPipeFeatStreamOut`): GL's transform feedback of the VS as `DX_DEFINE_STREAMOUTPUT` (D:1466-1503,
+  one entry per declaration, the strides of the buffers; gaps inside a vertex need SM5, entries without a register as
+  Mesa's svga_pipe_streamout.c:181-201) and `DX_SET_SOTARGETS` (D:521-533) at the range's start, or offset ~0 to go on
+  where the last draw ended (`StreamOut::append`, Mesa's svga_pipe_streamout.c:452); a draw that writes nothing sets
+  the targets again so an append starts from there. The VS variant (`Sm4Key::so_raw`) copies position, clip and cull
+  distances and point size as written into plain registers after the others: its own are transformed for D3D or
+  system values, which the model streams only from plain registers. Buffers carry
+  `BIND_STREAM_OUTPUT` with the other bindings in one surface (Mesa's svga_resource_buffer_upload.c:304-321).
+  GL captures and counts primitives before culling, polygon mode and rasterizer discard (GL 4.6 sections 13.3, 14.1):
+  where the driver's GS changes the primitives, both faces are culled, the faces take two passes or discard is on,
+  a captured pass of its own comes first, without driver GS and with an empty scissor rectangle.
+- **Queries** (`query.cc`): `kSamplesPassed` as `OCCLUSION64`, `kPrimsGenerated` as `PIPELINESTATS`
+  inputAssemblyPrimitives, `kPrimsWritten` as `SOSTATS` (T:1293-1311, D:437-479), `kFence` by the command buffer's
+  sequence number. A pipe query sums device intervals: `query_sync` ends or begins them before each draw command by
+  what the draw counts (`count_samples`, `count_prims`), so clears, blits, resolves and the driver's own passes count
+  nothing. Device queries are defined once per type and reused once their result is in; their slots (state, then the
+  result 8-byte aligned, Mesa's svga_pipe_query.c:483-484) lie in 4 KiB MOBs, set to `NEW` before each begin as
+  Mesa's vmw_query.c:73-75; a slot not yet written at completion is asked for once by `READBACK_QUERY`. Timer queries
+  are left to gpu-srv's CPU clock. Conditional rendering is libGL's: it reads the samples query's result on the CPU
+  (waiting in the WAIT modes) and skips the draws.
 - **Driver GS** (`expand.cc`): points of any size, point sprites and lines wider than `MAX_LINE_WIDTH` or stippled
   without `LINE_STIPPLE` (devcaps 88-90) become triangle strips of a GS the driver builds as IR and emits through
   `sm4.cc`, following the rules of the shared software pipe (GL 3.2 sections 3.4 and 3.5): the VS before it passes
@@ -274,17 +295,21 @@ destroyed, no driver shader listed after its destruction), and once on a device 
 multisampling (`dx-msaa`: every scene on 2x or 4x targets, a quarter on a later layer of an array, cleared first, with
 multisample rasterization in three of four draws, random sample masks, alpha to coverage and sample shading (its FS at
 the sample with every interpolated input), each target resolved whole or as a rectangle elsewhere into a texture of
-random content and compared with the software pipe's per-sample planes resolved by it; depth is not compared);
-random blits and
+random content and compared with the software pipe's per-sample planes resolved by it; depth is not compared). A side
+generator adds stream output to a third of the scenes (`dx-xfb`: interleaved or one output per buffer, position, clip,
+cull and point size among the outputs, ranges cut short, draws from the start, appended or without stream output,
+rasterizer discard) and samples and primitive queries over another third; buffers are compared byte for byte with the
+bytes around them, primitive counts exactly, samples within the pixels the driver's GS moves. Then random blits and
 copies the same way; and random vertex programs through emitter, decoder and interpreter. A draw the driver leaves out
 (no whole primitive) must leave the reference unchanged. Draws with smooth lines write no depth: their lines overlap by
 a pixel's fringe at shared vertices and crossings, at depths that differ in the last bits in either pipeline.
 `test/run_sm4.sh` tests the decoder alone (1252 checks, 16000 fuzzed streams, a GS run on the interpreter).
-`run_svga.sh 3000 5` (61371 checks): 750 scenes, 1876 draws (1103 through the driver's GS, 55 in two face passes, 244
-stippled strips and loops, 700 draws with stream output), 749 exact, 4 of 3.3 M pixels apart; 187 scenes with the line
+`run_svga.sh 3000 5` (67793 checks): 750 scenes, 1876 draws (1037 through the driver's GS, 55 in two face passes, 244
+stippled strips and loops), 749 exact, 4 of 3.3 M pixels apart; 263 scenes with stream output (482 draws, 86 appended,
+97 discarded, 193 filling a buffer), 251 with queries (1303 device intervals), all samples alike; 187 scenes with the line
 devcaps, 448 draws (121 through the GS, 14 in two face passes, 57 stippled strips), all 0.8 M pixels the same; 187
 scenes under eviction (1911 objects and shaders destroyed for others), all exact; 187 multisampled scenes (43 on a layer
-of an array), 364 draws (118 declined, nearly all for smooth lines and points, 95 shaded per sample), 239 resolves (65
+of an array), 390 draws (92 declined, nearly all for smooth lines and points, 81 shaded per sample), 239 resolves (65
 by `DX_RESOLVE_COPY`), 186 exact, 1 pixel apart; 1311 blits (543 from cube map faces, cube array faces and 3D slices),
 none differ; 3000 programs the same. Seeds 1 and 11 pass as well; seed 7 fails a scene whose fragment shader turns the
 GS's polygon offset of a line mode (1e-5 from the reference's) into 0.01 of a float colour. Other seeds may flip a depth
@@ -312,8 +337,13 @@ UNVERIFIED (only the model answers them):
 - stream output: the layouts of `DX_DEFINE_STREAMOUTPUT` and `DX_SET_SOTARGETS` (svga3d_dx.h:1466-1527, 521-533),
   `registerIndex` as the output register of the last stage, a VS as that stage (Mesa's svga streams VS outputs too),
   `rasterizedStream` 0 with neither FS nor targets, a GS that writes no SV_Position then, vertices in the order of
-  primitives and instances, every SET_SOTARGETS writing from its offset; the buffer surfaces of
-  `BIND_STREAM_OUTPUT | BIND_SHADER_RESOURCE`;
+  primitives and instances, every SET_SOTARGETS writing from its offset, offset ~0 going on at the filled size the
+  surface keeps (also across other targets bound in between), the size of an appending target counted from the range's
+  start; the buffer surfaces of `BIND_STREAM_OUTPUT | BIND_SHADER_RESOURCE`; that an empty scissor rectangle stops
+  rasterization but not stream output;
+- queries: the slot layouts (state, results 8-byte aligned), that the device writes the slot at completion, that
+  inputAssemblyPrimitives counts the triangles of translated quads and polygons and is not changed by a GS, that
+  `SOSTATS` counts the primitives that fitted as GL's PRIMITIVES_WRITTEN, query ids reused after their result;
 - the driver's GS on the device: D3D's rasterization of its triangles is taken as the software pipe's; the ring
   bound as index buffer and as R32_UINT shader resource of the triangle words in one draw (GS or FS);
   SV_PrimitiveID counting the triangles of the list from 0 in each instance; a host compiler that contracts the GS's
@@ -345,11 +375,11 @@ Next:
    same draw must see the depth an earlier one wrote. Without `kPipeFeat2DepthBounds` the stack exposes nothing:
    Vulkan reports `depthBounds` VK_FALSE (vk_device.cc), libGL has no EXT_depth_bounds_test, gpu-srv refuses
    `kPipeDsDepthBounds` (pipe_srv.cc), and `pipe_draw_supported` declines the flag.
-2. GL 3.x: libGL on the SM4.1 caps (`SVGA_CAPS_OUT=file svga_test`, then `gl_glsl_test caps file`) gives GL 2.1 and
-   GLSL 1.30. 3.0 waits for `GL_EXT_transform_feedback` (`kPipeFeatStreamOut`: user stream output), `GL_EXT_gpu_shader4`,
-   `GL_EXT_texture_integer`, `GL_EXT_packed_float`, `GL_EXT_texture_shared_exponent` and `GL_NV_conditional_render`;
-   3.1 for buffer textures and snorm formats; 3.2 for user geometry shaders (`kPipeFeatGeometry`, GLSL 1.50) and
-   seamless cube maps. Multisampled round points and stippled lines (coverage per sample in the FS through
-   `SV_Coverage`).
+2. GL 3.x: libGL on the SM4.1 caps (`SVGA_CAPS_OUT=file svga_test`, then `gl_glsl_test caps file`, run by
+   tests/host/run_tests.sh as `svga_caps`) give GL 2.1 with GLSL 1.30, EXT_transform_feedback, NV_conditional_render,
+   ARB_occlusion_query2 and ARB_timer_query. 3.0 waits for `kPipeFeatFmtWide` (EXT_texture_integer,
+   EXT_packed_float, EXT_texture_shared_exponent, EXT_gpu_shader4), 3.1 for buffer textures and snorm formats, 3.2 for
+   user geometry shaders and seamless cube maps. Multisampled round points and stippled lines
+   (coverage per sample in the FS through `SV_Coverage`).
 3. The shared `fixed_driver.h` rig does not apply: the driver has no fixed-function hooks, libGL's generated shaders
    take that path.

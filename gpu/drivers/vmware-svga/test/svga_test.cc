@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <map>
 #include <random>
 #include <sys/mman.h>
@@ -20,6 +21,7 @@
 #include "drivers/vmware-svga/sm4.cc"
 #include "drivers/vmware-svga/expand.cc"
 #include "drivers/vmware-svga/pipe.cc"
+#include "drivers/vmware-svga/query.cc"
 #include "drivers/vmware-svga/test/emu.h"
 #include "drivers/vmware-svga/test/emu3d.h"
 #include "drivers/vmware-svga/test/emu_dx.h"
@@ -608,7 +610,7 @@ struct Scene {
     fb::FbDev* b;
     S::SvgaDev& d;
     std::vector<uint8_t> arena;
-    std::vector<Buf> bufs;
+    std::deque<Buf> bufs;
     Buf& take(uint64_t bytes) {
         Buf x;
         x.bytes = bytes;
@@ -790,13 +792,14 @@ struct DrawStats {
     uint32_t strips = 0, strips_declined = 0; // stippled line strips and loops
     uint32_t unstamped = 0; // shaders of the last draw without its stamp
     uint32_t ms_counts = 0, ms_scenes = 0, ms_layered = 0, resolves = 0, shaded = 0; // multisampled scenes: sample counts, sample shading
+    uint32_t so_scenes = 0, so_draws = 0, so_appends = 0, so_discards = 0, so_full = 0, query_scenes = 0; // stream output, queries
+    uint64_t samples = 0, samples_off = 0; // counted by the reference, the driver's difference
 };
 
 // One scene: targets, a texture, vertices and indices, then a few draws with random state on both sides
 void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     S::SvgaDev& d = S::dev(b);
     Scene sc{b, d, {}, {}};
-    sc.bufs.reserve(16);
     const uint32_t W = 8 + rng() % 90, H = 8 + rng() % 70, ncolor = 1 + (rng() % 4 == 0);
     // Multisampled scenes take their choices from a side generator: targets and depth cleared, then resolved
     std::mt19937 mss(ds.scenes * 7919u + 11u);
@@ -1036,6 +1039,57 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
             for (int k = 0; k < 4; ++k) s->attrib_value[2][k] = __builtin_bit_cast(uint32_t, k == 0 ? 0.25f : 0.75f);
         }
 
+    // Stream output of the VS (GL's transform feedback, interleaved into one buffer or one output per buffer) and
+    // queries of samples and primitives over the scene, from a side generator
+    std::mt19937 xs(ds.scenes * 6007u + 5u);
+    const bool xfb = xs() % 3 == 0, queries = xs() % 3 == 0;
+    std::vector<P::StreamDecl> sodecl;
+    struct SoBuf { Buf* buf; uint32_t off, size, stride; };
+    std::vector<SoBuf> sob;
+    uint32_t so_verts = 0; // the reference's vertices so far, where an append goes on
+    bool so_last = false;  // the last draw recorded
+    if (xfb) {
+        struct Out { SH::Sem sem; uint8_t index, mask; };
+        std::vector<Out> outs = {{SH::Sem::kPosition, 0, 15}, {SH::Sem::kGeneric, 0, 15}, {SH::Sem::kGeneric, 3, 15}};
+        if (vk & 2) outs.push_back({SH::Sem::kClipDist, 0, 1});
+        if (vk & 8) outs.push_back({SH::Sem::kCullDist, 0, 1});
+        if (vk & 4) outs.push_back({SH::Sem::kPointSize, 0, 1});
+        const bool separate = xs() % 2;
+        const uint32_t n = separate ? 1 + xs() % 4 : 1 + xs() % 6;
+        uint32_t at[4] = {};
+        for (uint32_t i = 0; i < n; ++i) {
+            const Out& o = outs[xs() % outs.size()];
+            P::StreamDecl c{};
+            c.sem = o.sem, c.index = o.index, c.buffer = static_cast<uint8_t>(separate ? i : 0);
+            c.first = static_cast<uint8_t>(o.mask == 15 ? xs() % 4 : 0);
+            c.count = static_cast<uint8_t>(o.mask == 15 ? 1 + xs() % (4 - c.first) : 1);
+            c.offset = static_cast<uint16_t>(at[c.buffer]), at[c.buffer] += 4u * c.count;
+            sodecl.push_back(c);
+        }
+        for (uint32_t k = 0; k < (separate ? n : 1); ++k) {
+            SoBuf x;
+            x.stride = at[k] + 4 * (xs() % 3);
+            x.size = static_cast<uint32_t>(xs() % (3 * ni + 4)) * x.stride + 4 * (1 + xs() % 4); // GL binds no empty range
+            x.off = 4 * (xs() % 8);
+            x.buf = &sc.take(x.off + x.size + 64);
+            std::vector<uint8_t> init(x.off + x.size + 64);
+            for (uint8_t& v : init) v = static_cast<uint8_t>(xs());
+            sc.put(*x.buf, 0, init.data(), static_cast<uint32_t>(init.size()));
+            sob.push_back(x);
+        }
+        ++ds.so_scenes;
+    }
+    // Queries of the scene: samples, primitives generated and written; clears between the draws count for none
+    P::Query* qs[3] = {};
+    uint64_t want_q[3] = {};
+    static constexpr abi::PipeQueryType kQt[3] = {abi::PipeQueryType::kSamplesPassed, abi::PipeQueryType::kPrimsGenerated,
+                                                  abi::PipeQueryType::kPrimsWritten};
+    for (uint32_t q = 0; q < 3 && queries; ++q) {
+        qs[q] = b->pipe_query_create ? b->pipe_query_create(b, kQt[q], 0) : nullptr;
+        check(qs[q] && b->pipe_query_begin(b, qs[q]), "query %u begun", q);
+    }
+    ds.query_scenes += queries;
+
     const uint32_t draws = 1 + rng() % 4;
     bool offset_slope = false; // polygon offset factor of unfilled triangles (the GS's m, see below)
     double offset_r = 0;       // float depth: units of unfilled triangles times a step of r (the GS's r, see below)
@@ -1180,11 +1234,31 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
             dr.first = rng() % 3, dr.count = std::min(nv - dr.first, 1 + static_cast<uint32_t>(rng() % nv));
         }
         if (rng() % 4 == 0) dr.instances = 1 + rng() % 3;
+        const uint32_t som = xfb ? xs() % 4 : 0; // 0 off, 1 appended to the last draw's, else from the start
+        const bool so_on = som != 0, append = som == 1 && so_last;
+        for (P::State* q : {&st, &rs}) {
+            q->so = P::StreamOut{};
+            if (!so_on) continue;
+            q->so.nbuf = static_cast<uint32_t>(sob.size()), q->so.ndecl = static_cast<uint32_t>(sodecl.size());
+            q->so.decl = sodecl.data(), q->so.append = append;
+            for (uint32_t i = 0; i < sob.size(); ++i) {
+                q->so.buf[i].mem = {(q == &rs ? sob[i].buf->ref : sob[i].buf->bo->off) + sob[i].off, sob[i].size};
+                q->so.buf[i].stride = sob[i].stride;
+            }
+        }
+        rs.so.vertices[0] = append ? so_verts : 0;
+        if (so_on && xs() % 5 == 0) st.rs.flags |= abi::kPipeRsDiscard, rs.rs.flags |= abi::kPipeRsDiscard, ++ds.so_discards;
+        st.count_samples = qs[0] != nullptr, st.count_prims = qs[1] || qs[2];
         const bool ok_sup = b->pipe_draw_supported(b, st, dr);
         const bool sstrip = (dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kLineLoop) &&
                             (st.rs.flags & abi::kPipeRsLineStipple);
         const bool msr = ns > 1 && (st.rs.flags & abi::kPipeRsMultisample); // the driver's GS stipples no samples
-        if (!ok_sup) { ++ds.declined, ds.strips_declined += sstrip && !msr; continue; }
+        if (!ok_sup) {
+            ++ds.declined, ds.strips_declined += sstrip && !msr;
+            check(!so_on || ns > 1, "stream output declined (prim %u)", static_cast<uint32_t>(dr.prim));
+            st.rs.flags &= ~abi::kPipeRsDiscard, rs.rs.flags &= ~abi::kPipeRsDiscard;
+            continue;
+        }
         ds.strips += sstrip;
         dr.supported = true;
         const uint32_t ran = S::px(d).draws;
@@ -1208,13 +1282,24 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         const bool faces = tri && rs.rs.cull == abi::PipeCull::kNone &&
                            (rs.rs.poly_front != rs.rs.poly_back ||
                             (z.stencil && (z.front.ref != z.back.ref || z.front.mask != z.back.mask || z.front.writemask != z.back.writemask)));
+        // Samples of both passes, primitives and stream output of the first only
+        uint64_t samples = 0, samples2 = 0;
+        P::PrimCount prims, prims2;
         if (faces) {
             rs.rs.cull = abi::PipeCull::kBack;
-            check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr), "reference draw of the front faces");
+            check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr, &samples, &prims), "reference draw of the front faces");
             rs.rs.cull = abi::PipeCull::kFront;
-            check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr), "reference draw of the back faces");
-            rs.rs.cull = abi::PipeCull::kNone, ++ds.face_passes;
-        } else check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr), "reference draw");
+            const uint32_t nso = rs.so.nbuf;
+            rs.so.nbuf = 0;
+            check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr, &samples2, &prims2), "reference draw of the back faces");
+            rs.rs.cull = abi::PipeCull::kNone, rs.so.nbuf = nso, ++ds.face_passes;
+        } else check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr, &samples, &prims), "reference draw");
+        if (so_on) {
+            so_verts = (append ? so_verts : 0) + prims.stream[0].vertices, so_last = true;
+            ds.so_draws++, ds.so_appends += append, ds.so_full += prims.stream[0].written < prims.stream[0].generated;
+        }
+        want_q[0] += samples + samples2, want_q[1] += prims.stream[0].generated, want_q[2] += prims.stream[0].written;
+        st.rs.flags &= ~abi::kPipeRsDiscard, rs.rs.flags &= ~abi::kPipeRsDiscard;
         if (left_out) check(before == sc.arena, "draw left out (prim %u, count %u)", static_cast<uint32_t>(dr.prim), dr.count);
         ++ds.draws, ds.left_out += left_out;
         if (getenv("SVGA_DRAW_DEBUG")) { // the first draw that differs, with its state
@@ -1281,6 +1366,35 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
             }
         }
     }
+
+    // Queries ended: primitives exact, samples within the edge pixels the driver's GS moves (as the colours below)
+    for (uint32_t q = 0; q < 3 && queries; ++q) {
+        if (!qs[q]) continue;
+        uint64_t got = ~0ull;
+        check(b->pipe_query_end(b, qs[q]) && b->pipe_query_result(b, qs[q], true, got) == fb::QueryState::kReady,
+              "query %u result", q);
+        if (q) check(got == want_q[q], "scene %u: query %u gave %llu, want %llu", ds.scenes, q, static_cast<unsigned long long>(got),
+                     static_cast<unsigned long long>(want_q[q]));
+        else {
+            const uint64_t off = got > want_q[0] ? got - want_q[0] : want_q[0] - got;
+            ds.samples += want_q[0], ds.samples_off += off;
+            check(off <= 16u * ns + want_q[0] / 50, "scene %u: %llu samples passed, want %llu", ds.scenes,
+                  static_cast<unsigned long long>(got), static_cast<unsigned long long>(want_q[0]));
+        }
+        b->pipe_query_destroy(b, qs[q]);
+    }
+    // Stream output buffers, the bytes around their ranges included
+    b->hw_wait_idle(b);
+    for (const SoBuf& x : sob) {
+        check(S::bo_cpu_read(d, *x.buf->bo), "stream output read");
+        const uint8_t* want = &sc.arena[x.buf->ref];
+        uint32_t differ = 0, first = ~0u;
+        for (uint32_t q = 0; q < x.off + x.size + 64; ++q)
+            if (x.buf->bo->cpu[q] != want[q]) ++differ, first = std::min(first, q);
+        check(!differ, "scene %u: %u bytes of stream output differ, first at %u (offset %u, stride %u)", ds.scenes, differ, first,
+              x.off, x.stride);
+    }
+    for (P::State* q : {&st, &rs}) q->so = P::StreamOut{};
 
     // Compare: colour through tex_read, depth through the BO after the device is idle
     b->hw_wait_idle(b);
@@ -1672,6 +1786,10 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
     check(rate < 0.0002, "%u of %u pixels differ", ds.differ, ds.pixels);
     check(!ds.strips_declined, "%u of %u stippled strips and loops declined", ds.strips_declined,
           ds.strips + ds.strips_declined);
+    check((ds.so_draws && dx.so_appends && dx.query_ends) || scenes < 16, "stream output, appends and queries ran");
+    printf("%-12s %u scenes with stream output (%u draws, %u appended, %u discarded, %u full), %u with queries (%u ended on the "
+           "device), %llu of %llu samples apart\n", "dx-xfb", ds.so_scenes, ds.so_draws, ds.so_appends, ds.so_discards, ds.so_full,
+           ds.query_scenes, dx.query_ends, static_cast<unsigned long long>(ds.samples_off), static_cast<unsigned long long>(ds.samples));
     printf("%-12s %u scenes (%u exact), %u draws (%u by the driver's GS, %u in two face passes, %u stippled strips, %u with "
            "stream output), %u declined, %u clears, %u shaders decoded, %u of %u pixels differ (%u depth), worst %u\n",
            g_where.c_str(), ds.scenes, ds.exact_scenes, ds.draws, dx.gs_draws, ds.face_passes, ds.strips, dx.so_draws,
