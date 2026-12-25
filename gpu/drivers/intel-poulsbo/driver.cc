@@ -30,10 +30,9 @@ namespace fb {
 using namespace poulsbo;
 
 FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    // BAR0 = 512 KiB MMIO (VDC + SGX at +0x40000), BAR2 = 256 MiB GTT aperture, BAR3 = 256 KiB GTT PTE table.
+    // BAR0 = 512 KiB MMIO (VDC + SGX at +0x40000), BAR2 = 256 MiB GTT aperture (unused, see psb_alloc_vram), BAR3 = 256 KiB GTT PTE table.
     const uintptr_t mmio_va = abi::pci_bar_va(pinfo, 0);
-    const uintptr_t aper_va = abi::pci_bar_va(pinfo, 2);
-    if (mmio_va == 0 || aper_va == 0) return nullptr;
+    if (mmio_va == 0) return nullptr;
 
     PoulsboDev& d = g_psb;
     d = PoulsboDev{};
@@ -52,50 +51,12 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
 
     const uint32_t stolen = psb_map_stolen(d, abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func));
 
-    size_t vram_bytes = static_cast<size_t>(pinfo.bar[2].map_size);
-    if (vram_bytes > kPsbMaxVramBytes) vram_bytes = kPsbMaxVramBytes;
-    if (d.gtt_enabled && d.gtt_va != 0) {
-        const uint32_t max_pages = static_cast<uint32_t>(vram_bytes >> 12);
-        d.gtt_valid_pages  = stolen ? (stolen < max_pages ? stolen : max_pages)
-                                    : intel_disp::count_valid_gtt_pages(d.gtt_va, d.gtt_max_entries, max_pages);
-        d.gtt_stolen_pages = d.gtt_valid_pages;
-
-        // Expand GTT VRAM up to min(BAR2, 32 MiB) so fullscreen double/triple-buffered BOs fit in VRAM
-        // for zero-copy CRTC page flips (and 1:1 SGX MMU direct-to-VRAM rendering).
-        uint32_t target_pages = kPsbTargetVramBytes >> 12;
-        if (target_pages > max_pages) target_pages = max_pages;
-        if (target_pages > d.gtt_max_entries) target_pages = d.gtt_max_entries;
-        uint32_t pas[kPsbGttChunkPages]{};
-        uint32_t chunk_max = kPsbGttChunkPages;
-        while (d.gtt_valid_pages < target_pages && d.gtt_extra_count < kPsbMaxGttChunks && chunk_max >= 16u) {
-            uint32_t want = target_pages - d.gtt_valid_pages;
-            if (want > chunk_max) want = chunk_max;
-            uintptr_t va = 0u;
-            uint32_t handle = 0u;
-            if (!pvr::sgx::ring_dma_alloc_buf(&ring, want, pas, va, handle, true)) {
-                chunk_max >>= 1;
-                continue;
-            }
-            for (uint32_t i = 0u; i < want; ++i) {
-                mmio_w32(d.gtt_va, static_cast<uintptr_t>(d.gtt_valid_pages) * 4u,
-                         (pas[i] & 0xFFFFF000u) | kGttPteValid);
-                ++d.gtt_valid_pages;
-            }
-            d.gtt_extra_handles[d.gtt_extra_count++] = handle;
-        }
-        if (d.gtt_valid_pages > d.gtt_stolen_pages) {
-            (void)mmio_r32(d.gtt_va, static_cast<uintptr_t>(d.gtt_valid_pages - 1u) * 4u);
-            usr::KlogLine(ring)
-                .s("[poulsbo] expanded GTT VRAM: stolen=").u(d.gtt_stolen_pages)
-                .s(" total=").u(d.gtt_valid_pages)
-                .s(" pages (").u((d.gtt_valid_pages * 4u) >> 10).s(" MiB)");
-        }
-        if (d.gtt_valid_pages > 0u) {
-            const size_t gtt_bytes = static_cast<size_t>(d.gtt_valid_pages) * 4096u;
-            if (gtt_bytes < vram_bytes) vram_bytes = gtt_bytes;
-        }
+    if (!stolen && !d.gtt_enabled) return nullptr;
+    if (!psb_alloc_vram(d)) {
+        usr::KlogLine(ring).s("[poulsbo] no memory for the screen");
+        return nullptr;
     }
-    if (vram_bytes < 64u * 1024u) return nullptr;
+    const size_t vram_bytes = d.vram_pas.size() * size_t{4096};
 
     // Detect active outputs and active pipe (Sony VAIO P uses Pipe B for 1600x768 LVDS).
     const uint32_t lvds  = disp_r32(d.mmio, kRegLvds);
@@ -118,7 +79,7 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
     d.base.name           = "intel-poulsbo";
     d.base.hw_present     = true;
     d.base.hw_info        = "poulsbo-disp";
-    d.base.pixels         = reinterpret_cast<volatile uint32_t*>(aper_va);
+    d.base.pixels         = reinterpret_cast<volatile uint32_t*>(d.vram_va);
     d.base.vram_bytes     = vram_bytes;
     d.base.hw_set_mode    = psb_hw_set_mode;
     d.base.hw_set_scanout = psb_hw_set_scanout;

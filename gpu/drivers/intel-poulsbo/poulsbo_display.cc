@@ -16,22 +16,33 @@ void psb_flush(FbDev* self) {
 void psb_stop(FbDev* self) {
     auto* d = reinterpret_cast<PoulsboDev*>(self);
     d->sgx.stop();
-    if (d->gtt_va != 0 && d->gtt_valid_pages > d->gtt_stolen_pages) {
-        for (uint32_t p = d->gtt_stolen_pages; p < d->gtt_valid_pages; ++p) {
-            mmio_w32(d->gtt_va, static_cast<uintptr_t>(p) * 4u, 0u);
+    for (uint32_t i = 0; i < d->gtt_saved.size(); ++i) mmio_w32(d->gtt_va, uintptr_t{i} * 4u, d->gtt_saved[i]);
+    if (d->gtt_saved.size()) (void)mmio_r32(d->gtt_va, (d->gtt_saved.size() - 1u) * 4u);
+    d->gtt_saved.clear();
+    if (d->vram_handle) usr::shm_unmap(*d->ring, d->vram_handle);
+    d->vram_handle = 0, d->vram_va = 0;
+}
+
+// The CPU gets the pages themselves like in Linux (psb_gem_fault, gma500/gem.c): reading through the aperture (BAR2)
+// locked up a Nokia Booklet 3G.
+bool psb_alloc_vram(PoulsboDev& d) {
+    pvr::sgx::PlatformOps ops{};
+    pvr::sgx::ring_host_ops(ops, *d.ring, true);
+    for (uint32_t bytes = kPsbVramBytes; bytes >= kPsbMinVramBytes; bytes >>= 1) {
+        const uint32_t pages = bytes >> 12;
+        if (pages > d.gtt_max_entries || !d.vram_pas.resize(pages) || !d.gtt_saved.resize(pages)) continue;
+        if (!ops.dma_alloc_buf(ops.ctx, pages, d.vram_pas.data(), d.vram_va, d.vram_handle, true)) continue;
+        ops.cache_clean(ops.ctx, reinterpret_cast<const void*>(d.vram_va), bytes); // lines of the kernel's clearing
+        for (uint32_t i = 0; i < pages; ++i) {
+            d.gtt_saved[i] = mmio_r32(d.gtt_va, uintptr_t{i} * 4u);
+            mmio_w32(d.gtt_va, uintptr_t{i} * 4u, (d.vram_pas[i] & 0xFFFFF000u) | kGttPteValid);
         }
-        (void)mmio_r32(d->gtt_va, static_cast<uintptr_t>(d->gtt_valid_pages - 1u) * 4u);
-        d->gtt_valid_pages = d->gtt_stolen_pages;
+        (void)mmio_r32(d.gtt_va, uintptr_t{pages - 1u} * 4u);
+        usr::KlogLine(*d.ring).s("[poulsbo] screen memory: ").u(bytes >> 20).s(" MiB of RAM");
+        return true;
     }
-    if (d->ring) {
-        for (uint32_t i = 0u; i < d->gtt_extra_count; ++i) {
-            if (d->gtt_extra_handles[i] != 0u) {
-                usr::shm_unmap(*d->ring, d->gtt_extra_handles[i]);
-                d->gtt_extra_handles[i] = 0u;
-            }
-        }
-    }
-    d->gtt_extra_count = 0u;
+    d.gtt_saved.clear();
+    return false;
 }
 
 bool psb_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {

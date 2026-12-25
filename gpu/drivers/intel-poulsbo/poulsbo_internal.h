@@ -28,10 +28,8 @@ using namespace intel_disp;
 constexpr uintptr_t kPsbSgxOffset       = 0x40000u;
 constexpr size_t    kPsbSgxMaxSize      = 0x10000u;
 constexpr uint32_t  kPsbCursorBytes     = 16384u; // 64x64 ARGB8888 (physically contiguous <4 GiB)
-constexpr size_t    kPsbMaxVramBytes    = 64u * 1024u * 1024u;
-constexpr uint32_t  kPsbTargetVramBytes = 32u * 1024u * 1024u; // Expand GTT VRAM to 32 MiB for zero-copy page flips
-constexpr uint32_t  kPsbMaxGttChunks    = 16u;
-constexpr uint32_t  kPsbGttChunkPages   = 512u; // 2 MiB per chunk
+constexpr uint32_t  kPsbVramBytes       = 32u * 1024u * 1024u; // several full screens for zero-copy page flips
+constexpr uint32_t  kPsbMinVramBytes    = 4u * 1024u * 1024u;
 
 struct PoulsboDev {
     FbDev           base{};
@@ -44,10 +42,12 @@ struct PoulsboDev {
     bool            gtt_enabled = false;
     uintptr_t       gtt_va = 0;
     uint32_t        gtt_max_entries = 0;
-    uint32_t        gtt_stolen_pages = 0;
-    uint32_t        gtt_valid_pages = 0;
-    uint32_t        gtt_extra_handles[kPsbMaxGttChunks]{};
-    uint32_t        gtt_extra_count = 0;
+    gpu::Vec<uint32_t> gtt_saved;     // entries of the BIOS that psb_stop puts back
+
+    // Screen memory: RAM pages from entry 0 of the table on
+    gpu::Vec<uint32_t> vram_pas;
+    uintptr_t       vram_va = 0;
+    uint32_t        vram_handle = 0;
 
     // Display & active pipe state (Pipe B for LVDS on Sony VAIO P, Pipe A for SDVO/CRT)
     Pipe            active_pipe = Pipe::kB;
@@ -92,6 +92,7 @@ void psb_flush(FbDev* self);
 void psb_stop(FbDev* self);
 bool psb_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
 uint32_t psb_map_stolen(PoulsboDev& d, uint32_t bdf);
+bool psb_alloc_vram(PoulsboDev& d);
 void psb_log_display(PoulsboDev& d, const char* when);
 void psb_find_panel(PoulsboDev& d);
 void psb_get_modes(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out);
