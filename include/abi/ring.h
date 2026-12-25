@@ -31,6 +31,7 @@ inline constexpr uint32_t kShmPageBusy = 2u; // kShmUnmap: query only, is a file
 inline constexpr uint32_t kShmGivenUp = 1u; // kShmUnmap op_flags
 inline constexpr uint32_t kDmaShm = 1u, kDmaIsa = 2u, kDmaShmPages = 3u; // kDmaAlloc op_flags
 inline constexpr uint32_t kDmaWc = 1u << 2; // kDmaAlloc op_flags: map write-combining/uncached for DMA coherence
+inline constexpr uint32_t kDmaUncached = 1u << 3; // kDmaAlloc op_flags: never cached, for descriptors; some CPUs cache write-combining memory
 inline constexpr uint32_t kIpcRecvWakeKlog = 8u; // kIpcRecvAny op_flags, /dev/kcons owner: unprinted kernel log text ends the wait -> 0
 
 enum class Syscall : uint32_t {

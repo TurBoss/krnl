@@ -14,7 +14,7 @@ struct DmaBlock {
     uintptr_t va;
     uint64_t  pa;
     uint32_t  len;
-    bool      used;
+    bool      used, uncached;
     DmaBlock* next;
 };
 DmaBlock* g_dma = nullptr;
@@ -59,11 +59,11 @@ UsbPipe* sync_pipe(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in, ui
 
 } // namespace
 
-uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit) {
+uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit, bool uncached) {
     usr::init_heap(&ring);
     len = (len + static_cast<uint32_t>(kDmaStep) - 1u) & ~(static_cast<uint32_t>(kDmaStep) - 1u);
     for (DmaBlock* b = g_dma; b; b = b->next) {
-        if (b->used || b->len < len || b->pa + b->len > limit) continue;
+        if (b->used || b->uncached != uncached || b->len < len || b->pa + b->len > limit) continue;
         __builtin_memset(reinterpret_cast<void*>(b->va), 0, b->len);
         b->used = true;
         *pa = b->pa;
@@ -74,7 +74,7 @@ uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t 
     static uintptr_t next_va = kDmaWindow;
     uint64_t got = 0;
     for (;;) {
-        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, next_va, len, 0, 203);
+        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, next_va, len, uncached ? abi::kDmaUncached : 0u, 203);
         sqe.aux[0] = reinterpret_cast<uintptr_t>(&got);
         const int32_t rc = usr::ring_call(ring, sqe);
         if (rc == abi::kErrOk) break;
@@ -84,7 +84,7 @@ uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t 
         }
         next_va += kDmaStep;
     }
-    *b = DmaBlock{next_va, got, len, got + len <= limit, g_dma};
+    *b = DmaBlock{next_va, got, len, got + len <= limit, uncached, g_dma};
     g_dma = b;
     next_va += len;
     if (!b->used) return 0; // out of the controller's reach; kept for one without the limit

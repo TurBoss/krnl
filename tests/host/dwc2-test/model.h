@@ -29,6 +29,7 @@ struct Memory {
         uintptr_t va = 0;
         uint64_t  pa = 0;
         Bytes     ram{}, clean{};
+        bool      uncached = false;
     };
     bool noncoherent = false;
     uint64_t next_pa = 0x30000000u, syncs = 0;
@@ -38,10 +39,10 @@ struct Memory {
     explicit Memory(Faults& f) : fault(f) {}
     ~Memory() { for (Block& b : blocks) munmap(reinterpret_cast<void*>(b.va), b.ram.size()); }
 
-    bool alloc(uintptr_t va, uint32_t len, uint64_t* pa) {
+    bool alloc(uintptr_t va, uint32_t len, uint64_t* pa, bool uncached = false) {
         void* const p = mmap(reinterpret_cast<void*>(va), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (p == MAP_FAILED) return false;
-        blocks.push_back({va, next_pa, Bytes(len), Bytes(len)});
+        blocks.push_back({va, next_pa, Bytes(len), Bytes(len), uncached});
         *pa = next_pa;
         next_pa += len + 0x10000u;
         return true;
@@ -65,7 +66,7 @@ struct Memory {
         if (!len) return nullptr;
         for (Block& b : blocks) {
             if (pa < b.pa || pa + len > b.pa + b.ram.size()) continue;
-            return noncoherent ? &b.ram[pa - b.pa] : reinterpret_cast<uint8_t*>(b.va + (pa - b.pa));
+            return noncoherent && !b.uncached ? &b.ram[pa - b.pa] : reinterpret_cast<uint8_t*>(b.va + (pa - b.pa));
         }
         fault("DMA outside of the memory");
         return nullptr;

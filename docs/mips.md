@@ -212,7 +212,21 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
   `brcmfmac4330-sdio.img,ci20.txt` (else `brcmfmac4330-sdio.txt`) from `/nfs/firmware/brcm` or
   `/lib/firmware/brcm`. linux-firmware has the first file only; the second, the board data (NVRAM),
   is on the system of the vendor.
-
+- **USB**: the DWC2 core on the Mini-OTG connector and EHCI with its OHCI companion on the type A
+  connector, all three in `usb-srv`. The device tree of Linux has no node for EHCI and OHCI; `usb.h` has
+  their addresses, interrupts and start sequence from the vendor's kernel.
+  - One PHY serves both ports and has one reset, so `add_usb()` sets everything up in one sequence
+    at boot: clock gates, 48 MHz reference, 16 bit UTMI+ and host mode, then the PHY reset, the
+    48 MHz clock of EHCI and OHCI (from MPLL or SCLK_A if one divides exactly, else from the PHY),
+    their soft reset and last VBUS.
+  - Port F 15 switches VBUS of both connectors and the colour of the power LED. krnl leaves it on:
+    do not connect the OTG port to another host.
+  - The controllers do not see the CPU caches. Queue heads and transfer descriptors of EHCI and
+    OHCI are in uncached memory (`kDmaUncached`; `kDmaWc` memory is cached on this CPU), data
+    buffers are written back and invalidated around each transfer (`UsbHcd::dma_syncs`).
+  - `tests/host/ci20-usb` runs the sequence against a model of the registers, `tests/host/dwc2-test`
+    the DWC2 driver against a model of the core and `tests/host/usb-dma-cache` EHCI and OHCI, both with
+    memory that is not coherent as well.
 - **Sound**: AIC with the codec of the JZ4780 and the headphone jack, or with the HDMI transmitter,
   driver `ingenic-aic` of `snd-srv` (`snd/drivers/ingenic-aic`). 16-bit stereo; volume in software.
   - Clock: `audio_clock.h` makes SYS_CLK from the EPLL, which nothing else uses. 48 MHz / 25 is a
@@ -235,8 +249,6 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
   - DMA: `user/common/ingenic_pdma.h` has the channel table of the PDMA controller for all drivers.
     Sound takes channels 4 and 5; the HAL switches the controller on.
   - `tests/host/ingenic-aic` runs HAL and driver on a register model that passes samples in time.
-
-Not there yet: USB.
 
 ## Byte order
 

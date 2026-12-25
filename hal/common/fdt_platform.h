@@ -322,7 +322,6 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"rockchip,rk3066-usb",           abi::kPlatformDwc2},
     {"brcm,bcm2708-usb",              abi::kPlatformDwc2}, // device trees of the firmware
     {"brcm,bcm2835-usb",              abi::kPlatformDwc2},
-    {"brcm,bcm2708-usb",              abi::kPlatformDwc2}, // in the trees of the firmware
     {"snps,dwc2",                     abi::kPlatformDwc2},
 
     // MMC / SDHCI / DW-MMC

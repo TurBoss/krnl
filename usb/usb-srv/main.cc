@@ -17,6 +17,8 @@ KRNL_MATCH_DT("brcm,bcm2708-usb");
 KRNL_MATCH_DT("brcm,bcm2835-usb");
 KRNL_MATCH_DT("generic-ehci");
 KRNL_MATCH_DT("generic-ohci");
+KRNL_MATCH_DT("ingenic,jz4780-ehci");
+KRNL_MATCH_DT("ingenic,jz4780-ohci");
 KRNL_MATCH_DT("ingenic,jz4780-otg");
 KRNL_MATCH_DT("rockchip,rk3066-usb");
 KRNL_MATCH_DT("rockchip,rk3326-usb");

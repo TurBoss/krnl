@@ -1112,7 +1112,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     const uint32_t page_sz = g_boot->page_size;
-    const uint32_t dma_kind = sqe.op_flags & ~abi::kDmaWc;
+    const uint32_t dma_kind = sqe.op_flags & ~(abi::kDmaWc | abi::kDmaUncached);
     if (dma_kind == abi::kDmaShm || dma_kind == abi::kDmaShmPages) return dma_pin_shm(t, sqe);
     size_t num_pages = (sqe.len == 0) ? 1 : ((sqe.len + page_sz - 1) / page_sz);
     if (num_pages > abi::kDmaAllocMaxPages || (sqe.addr & (page_sz - 1u)) != 0) {
@@ -1145,9 +1145,9 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if (pa == 0) {
         return abi::kErrNoMem;
     }
-    const bool want_wc = (sqe.op_flags & abi::kDmaWc) != 0u;
+    const bool uncached = (sqe.op_flags & abi::kDmaUncached) != 0u, want_wc = uncached || (sqe.op_flags & abi::kDmaWc) != 0u;
     const uint32_t map_flags = hal::kMapRead | hal::kMapWrite |
-        (want_wc ? (hal::kMapDevice | hal::kMapWriteCombine) : 0u);
+        (uncached ? hal::kMapDevice : want_wc ? (hal::kMapDevice | hal::kMapWriteCombine) : 0u);
     for (size_t i = 0; i < num_pages; ++i) {
         const hal::PhysAddr p = pa + static_cast<hal::PhysAddr>(i) * page_sz;
         const hal::VirtAddr v = base_va + static_cast<hal::VirtAddr>(i) * page_sz;

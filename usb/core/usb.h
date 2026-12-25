@@ -288,7 +288,7 @@ inline SetupPacket make_setup(uint8_t bm, uint8_t req, uint16_t val, uint16_t id
 }
 
 // Zeroed, physically contiguous DMA memory below `limit`; freed blocks are kept for the next allocation.
-uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit = ~0ull);
+uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit = ~0ull, bool uncached = false);
 void      usb_dma_free(uintptr_t va);
 // Writes the CPU caches back and drops them: before the controller reads or writes the memory, and after it wrote.
 void      usb_dma_sync(const UsbHcd* hcd, uintptr_t va, uint32_t len);
@@ -320,11 +320,11 @@ bool parse_uas(const uint8_t* cfg, uint16_t len, usr::Vec<UsbUasFunction>* out);
 
 // Host Controller Drivers (usb/hcd/)
 UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
-UsbHcd* probe_ohci_mmio(abi::IoRing& ring, uintptr_t mmio, const abi::PciDevInfo* pci = nullptr);
+UsbHcd* probe_ohci_mmio(abi::IoRing& ring, uintptr_t mmio, const abi::PciDevInfo* pci = nullptr, bool ingenic = false);
 UsbHcd* probe_dwc2_mmio(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
-UsbHcd* probe_ehci_mmio(abi::IoRing& ring, uintptr_t mmio, uint64_t size, const abi::PciDevInfo* pci = nullptr);
+UsbHcd* probe_ehci_mmio(abi::IoRing& ring, uintptr_t mmio, uint64_t size, const abi::PciDevInfo* pci = nullptr, bool ingenic = false);
 UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 UsbHcd* probe_xhci_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint64_t mmio_phys, uint32_t irq,
                         const char* name = "xhci-usb", uint64_t mmio_size = 0x10000u, uint64_t dma_offset = 0);
