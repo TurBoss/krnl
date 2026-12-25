@@ -2046,7 +2046,7 @@ $(USER_DIR)/vmtest.elf: tests/vmtest/main.cc $(wildcard tests/vmtest/*.h include
 	$(CXX) $(USER_CXXFLAGS) -c tests/vmtest/main.cc -o $(USER_DIR)/vmtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vmtest.o $(LIBC_LIB)
 
-$(USER_DIR)/init.elf: user/init/main.cc user/common/accounts.h user/common/klog.h user/common/pci_client.h user/common/volume.h user/common/read_all.h user/common/usb_boards.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
+$(USER_DIR)/init.elf: user/init/main.cc user/init/gpu_plan.h user/init/net_conf.h user/common/accounts.h user/common/klog.h user/common/pci_client.h user/common/volume.h user/common/read_all.h user/common/usb_boards.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) $(RIVR_SHELL_FLAGS) -DKRNL_USER_ARCH=\"$(ARCH)\" -c user/init/main.cc -o $(USER_DIR)/init.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/init.o $(USER_LIB)

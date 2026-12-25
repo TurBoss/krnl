@@ -330,6 +330,18 @@ and both directions of an ICMP exchange with QEMU's user network gateway.
 Congestion control is NewReno (RFC 5681, 6582) with the retransmission timer of RFC 6298 and zero window
 probes. Lost, duplicated and reordered segments are covered by the router test below.
 
+### At boot
+
+Interfaces use DHCP. Other settings come from `/etc/network` on the root volume: in each line an interface and a
+command as its `ctl` file takes it, `#` starts a comment. init applies a line as soon as the interface exists, again
+after a restart of `net-srv`, and logs only the number of a line that is refused.
+
+```
+wlan0 connect sec=wpa key=<passphrase> ssid=<name of the network>
+```
+
+The file holds the passphrase: `chmod 600 /etc/network`.
+
 ## 5. Wi-Fi
 
 ```

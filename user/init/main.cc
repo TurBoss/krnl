@@ -10,6 +10,7 @@
 #include "../common/volume.h"
 #include "../common/ring_client.h"
 #include "gpu_plan.h"
+#include "net_conf.h"
 
 namespace {
 
@@ -939,6 +940,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (;;) {}
     }
 
+    init::NetConf network;
+    network.load(ring);
+    network.apply(ring);
+
     // With accounts on the root volume the console asks who it is, and su gets its service.
     ManagedSvc auth{"login", abi::kCapServer | abi::kCapSuper | abi::kCapHwCtl | abi::kCapSpawn | abi::kCapBind, -1};
     auth.args = "login -s";
@@ -1030,8 +1035,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     recv.aux[1] = kSuperviseMs;
     uint32_t swap_seen = restarts;
     uint64_t swap_until = 0;
+    int32_t net_pid = svcs[2].pid;
     for (;;) {
         reattach_swap(ring, restarts, swap_seen, swap_until);
+        if (svcs[2].pid != net_pid) net_pid = svcs[2].pid, network.again(ring);
+        network.apply(ring);
+        recv.op_flags = abi::kIpcRecvTimeout | (network.waiting(ring) ? 0u : abi::kIpcRecvLazy);
         const int32_t r = usr::ipc_reply_and_recv(ring, recv, has_reply, reply_req_id, reply_status, reply_addr, reply_len);
         has_reply = false;
         reply_addr = 0;
