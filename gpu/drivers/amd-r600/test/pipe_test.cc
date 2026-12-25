@@ -2695,12 +2695,14 @@ void case_msaa() {
     const char* fs_flat = "#version 130\nflat in vec4 v; out vec4 c;\nvoid main() { c = v; }\n";
     const char* vs_flat = "#version 130\nin vec4 pos; in vec4 col; flat out vec4 v;\nvoid main() { v = col; gl_Position = pos; }\n";
     for (const uint32_t ns : {2u, 4u, 8u})
-        for (uint32_t variant = 0; variant < 6; ++variant) {
+        for (uint32_t variant = 0; variant < 8; ++variant) {
             char name[64];
             snprintf(name, sizeof(name), ", msaa %ux variant %u", ns, variant);
             g_where = base + name;
             Prog pr;
-            if (!program(pr, vs_flat, fs_flat)) return;
+            // 7: a depth output beside the alpha of alpha to coverage in the Z export
+            if (!program(pr, vs_flat, variant == 7 ? "#version 130\nflat in vec4 v; out vec4 c;\nvoid main() { c = v; gl_FragDepth = v.g * 0.5 + 0.2; }\n" : fs_flat))
+                return;
             Scene sc(variant == 3 ? 150 : 64, variant == 3 ? 37 : 48); // 3: padded beyond its macro tiles
             sc.prog = &pr;
             const PipeFmt fmt = variant == 4 ? PipeFmt::kR16G16B16A16Float : PipeFmt::kR8G8B8A8Unorm;
@@ -2709,7 +2711,7 @@ void case_msaa() {
             sc.st.rs.flags |= variant == 5 ? 0u : abi::kPipeRsMultisample; // 5: every sample follows the pixel centre
             Zs z;
             const PipeFmt zf = variant == 1 ? PipeFmt::kZ24UnormS8Uint : variant == 3 ? PipeFmt::kZ16Unorm : PipeFmt::kZ32FloatS8X24Uint;
-            if (variant == 1 || variant == 3 || variant == 5) {
+            if (variant == 1 || variant == 3 || variant == 5 || variant == 7) {
                 const MsSurf d = ms_target(zf, sc.w, sc.h, ns);
                 z.card = d.card, z.ref = d.ref;
                 sc.zs = &z;
@@ -2723,7 +2725,7 @@ void case_msaa() {
             for (uint32_t k = 0; k < 3 * 24; ++k) {
                 if (variant == 3 && k % 3 == 0 && k <= 3 * 12) zk = 2.0f * static_cast<float>(rnd() % 56000 + 4000) / 65535.0f - 1.0f;
                 pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), variant == 3 ? zk : frand(-0.9f, 0.9f), 1.0f});
-                col.push_back(rnd() | (variant == 2 || variant == 4 ? 0u : 0xff000000u));
+                col.push_back(rnd() | (variant == 2 || variant == 4 || variant >= 6 ? 0u : 0xff000000u));
             }
             // 4: sources exact at the 12 mantissa bits the CB blends without BLEND_FLOAT32 (R6xx registers
             // CB_COLOR*_INFO), sums exact in half floats; the software pipe blends at 32 bits
@@ -2737,10 +2739,11 @@ void case_msaa() {
             sc.attrib("col", 1, variant == 4 ? PipeFmt::kR32G32B32A32Float : PipeFmt::kR8G8B8A8Unorm);
             sc.clear(abi::kPipeClearColor | (sc.zs ? abi::kPipeClearDepth | abi::kPipeClearStencil : 0u), {0.125f, 0.25f, 0.75f, 1}, 1.0f, 0);
             if (variant == 2) sc.st.ms.alpha_to_coverage = true;
+            if (variant >= 6) sc.st.ms.alpha_to_coverage = sc.st.ms.alpha_to_one = true; // coverage of the alpha before one
             if (variant == 3) {
                 sc.st.scissor_en = true, sc.st.scissor = {3, 5, 41, 33}, sc.st.ms.mask = 0x5b; // sample 0 in: the depth resolve reads it
             }
-            if (variant == 1 || variant == 5) { // layers counted, a constant reference
+            if (variant == 1 || variant == 5 || variant == 7) { // layers counted, a constant reference
                 sc.st.ds.stencil = true;
                 sc.st.ds.front = sc.st.ds.back = {abi::PipeCompare::kAlways, abi::PipeStencilOp::kKeep, abi::PipeStencilOp::kKeep,
                                                   variant == 1 ? abi::PipeStencilOp::kIncrWrap : abi::PipeStencilOp::kReplace,
@@ -3199,9 +3202,12 @@ int main(int argc, char** argv) {
                 {"RV730", case_prim_id, "line start on a pixel centre", 0x7fefb604bb81cdd, nullptr},
                 // a line beyond the viewport 1e-4 pixels from a minor axis tie at column 32: clipped, not in the guard band
                 {"RV730", case_prim_id, "line clipped at the viewport", 0x4a2de3bdd2036dc1, nullptr},
+                // 8x Z24 stencil counts: a depth 0.459 steps above a whole one, a half step above it as fp32
+                {"RV670", case_msaa, "unorm depth rounded from fp32", 0x1, nullptr},
             };
             for (const auto& p : kPinned) {
-                if (card != p.card) continue;
+                // on a card of its own as a replay: the round's test buffers would not leave room for a case such as msaa
+                if (card != p.card || !open_card(static_cast<CardKind>(k))) continue;
                 const std::string where = card + ", pinned " + p.name;
                 g_where = card;
                 if (p.xfail) g_xfailed = 0;

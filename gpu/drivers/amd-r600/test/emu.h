@@ -1085,6 +1085,8 @@ private:
         double zi = 0; // window z interpolated at the pixel centre
         double zs[8] = {}; // at the sample locations
         uint32_t sref = 0; // green of the Z export
+        uint32_t cov = 0;  // alpha of the Z export (COVERAGE_TO_MASK_ENABLE)
+        bool zexp = false; // a Z export, of depth or of the coverage alpha
         uint8_t smask = 1;
         bool front = true;
     };
@@ -1207,16 +1209,19 @@ private:
             st.exp = [&](uint32_t type, uint32_t base, uint32_t lane, const uint32_t c[4], uint32_t mask) {
                 Out& o = out[lane];
                 if (type != 0) return fail("PS position or parameter export");
-                // Z export: red, green the stencil reference with STENCIL_REF_EXPORT_ENABLE (DB_SHADER_CONTROL)
-                if (base == 61 ? !(mask & 1) : mask != 0xf) fail("PS export with a component mask");
+                // Z export: red, green the stencil reference with STENCIL_REF_EXPORT_ENABLE, alpha that of alpha to mask
+                // with COVERAGE_TO_MASK_ENABLE (DB_SHADER_CONTROL)
+                const uint32_t sc = R(kDbShaderControl);
+                if (base == 61 ? (sc & 1 && !(mask & 1)) || (sc >> 7 & 1 && !(mask & 8)) || !(sc & 0x81) : mask != 0xf)
+                    fail("PS export with a component mask");
                 if (base < 8) {
                     if (base >= colors) fail("PS exports colour " + std::to_string(base) + " beyond SQ_PGM_EXPORTS_PS");
                     std::copy(c, c + 4, o.c[base]);
                     o.colors |= 1u << base;
                 } else if (base == 61) {
                     if (!zexp) fail("PS exports Z without SQ_PGM_EXPORTS_PS Z");
-                    if (R(kDbShaderControl) >> 1 & 1 && !(mask & 2)) fail("STENCIL_REF_EXPORT_ENABLE without green in the Z export");
-                    o.z = c[0], o.sref = c[1], o.depth = true;
+                    if (sc >> 1 & 1 && !(mask & 2)) fail("STENCIL_REF_EXPORT_ENABLE without green in the Z export");
+                    o.z = c[0], o.sref = c[1], o.cov = c[3], o.zexp = true, o.depth = sc & 1;
                 } else {
                     fail("PS export ARRAY_BASE " + std::to_string(base) + " is not modelled");
                 }
@@ -1225,11 +1230,11 @@ private:
             for (uint32_t lane = 0; lane < nq * 4; ++lane) {
                 if (!l.active[lane]) continue;
                 const Out& o = out[lane];
-                if (!o.colors && !o.depth) { // killed
+                if (!o.colors && !o.zexp) { // killed
                     if (!(R(kDbShaderControl) >> 6 & 1)) fail("PS kills pixels without DB_SHADER_CONTROL KILL_ENABLE");
                     continue;
                 }
-                if (o.colors != (1u << colors) - 1 || o.depth != zexp)
+                if (o.colors != (1u << colors) - 1 || o.zexp != zexp)
                     fail("PS exports do not match SQ_PGM_EXPORTS_PS");
                 const Quad& qd = quads[first + lane / 4];
                 fragment(qd.x + static_cast<int32_t>(lane & 1), qd.y + static_cast<int32_t>(lane >> 1 & 1), o);
@@ -1292,9 +1297,10 @@ private:
         const uint32_t am = R(mm::kDbAlphaToMask);
         if (am >> 16 & 1 || (am >> 8 & 0xff) != 0xaa) return fail("DB_ALPHA_TO_MASK offsets other than 2 without OFFSET_ROUND are not modelled"), ~0u;
         if (ms_.n < 2) return fail("DB_ALPHA_TO_MASK without multisampling"), ~0u;
-        if (!(o.colors & 1)) return fail("DB_ALPHA_TO_MASK without colour export 0"), ~0u;
+        const bool cov = R(mm::kDbShaderControl) >> 7 & 1; // COVERAGE_TO_MASK_ENABLE: the Z export's alpha
+        if (cov ? !o.zexp : !(o.colors & 1)) return fail("DB_ALPHA_TO_MASK without colour export 0 or Z export"), ~0u;
         (void)x, (void)y;
-        const float a = sqi::uf(o.c[0][3]);
+        const float a = sqi::uf(cov ? o.cov : o.c[0][3]);
         uint32_t m = 0;
         for (uint32_t i = 0; i < ms_.n; ++i)
             if (a >= (static_cast<float>(i) + 0.5f) / static_cast<float>(ms_.n)) m |= 1u << i;
@@ -1773,9 +1779,12 @@ private:
         db_ = DbSurf{};
         const uint32_t dc = R(kDbDepthControl), info = R(kDbDepthInfo), sc = R(kDbShaderControl);
         const uint32_t format = info & 7, mode = info >> 15 & 0xf;
-        if ((sc & 1) != (R(kSqPgmExportsPs) & 1))
-            fail("DB_SHADER_CONTROL Z_EXPORT_ENABLE does not match the Z export of SQ_PGM_EXPORTS_PS");
-        if (sc & (1u << 7 | 1u << 8)) fail("DB_SHADER_CONTROL coverage and mask exports are not modelled");
+        // the Z export of SQ_PGM_EXPORTS_PS carries depth, the alpha of COVERAGE_TO_MASK or both (UNVERIFIED for
+        // coverage alone: Mesa r600_state.c:2542)
+        if (((sc & 1) || (sc >> 7 & 1)) != (R(kSqPgmExportsPs) & 1))
+            fail("DB_SHADER_CONTROL Z_EXPORT_ENABLE and COVERAGE_TO_MASK_ENABLE do not match the Z export of SQ_PGM_EXPORTS_PS");
+        if (sc >> 7 & 1 && !(R(kDbAlphaToMask) & 1)) fail("DB_SHADER_CONTROL COVERAGE_TO_MASK_ENABLE without DB_ALPHA_TO_MASK");
+        if (sc >> 8 & 1) fail("DB_SHADER_CONTROL MASK_EXPORT_ENABLE is not modelled");
         if (sc >> 1 & 1 && !(sc & 1)) fail("DB_SHADER_CONTROL STENCIL_REF_EXPORT_ENABLE without the Z export it rides on");
         if (dc & 4 && !(dc & 2)) fail("DB_DEPTH_CONTROL Z_WRITE_ENABLE without Z_ENABLE: the documents leave open whether Z is written");
         const uint32_t rc = R(kDbRenderControl);

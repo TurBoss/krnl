@@ -30,7 +30,7 @@ constexpr uint32_t kVsPointRows = kVsGsvsRing + 1; // PointRow of points without
 constexpr uint32_t kVsLayerPass = kVsGsvsRing + 2; // {pass, layers} of multisampled layered targets
 constexpr uint32_t kPm4DrawIndex = 0x2b, kFmt32_32_32 = 47;
 constexpr uint32_t kRegPaSuPolyOffsetFrontScale = 0x28e00;
-constexpr uint32_t kFsTwoSide = 1, kFsAlphaOne = 2;
+constexpr uint32_t kFsTwoSide = 1, kFsAlphaOne = 2, kFsAlphaCoverage = 4;
 
 // One compiled variant of a shader in VRAM (FbDev::vram_take)
 struct Program {
@@ -260,7 +260,7 @@ Program* copy_program(R600Dev* d, Shader* gs, const gpu::Vec<StreamOut>& so, uin
 
 void fs_options(CompileOptions& o, uint32_t key) {
     o.two_side = key & kFsTwoSide;
-    o.alpha_one = key & kFsAlphaOne;
+    o.alpha_one = key & kFsAlphaOne, o.alpha_coverage = key & kFsAlphaCoverage;
     o.frag_rows = true, o.cbuf_resource_base = kPsCbufBase;
     o.tex_resource_base = 0, o.sampler_base = 0;
 }
@@ -1065,15 +1065,17 @@ void emit_programs(Commands& c, const R600Dev* d, const Program& vs, const Progr
     c.set(kSqPgmStartPs, static_cast<uint32_t>(mc(d, fs.off) >> 8));
     c.set(kSqPgmResourcesPs, fs.gprs | uint32_t{fs.stack} << 8 | clamp | first);
     // EXPORT_MODE "illegal to program this to all zeros": the compiler's masked export then
-    const uint32_t colors = fs.info.color_exports || fs.info.depth ? fs.info.color_exports : 1u;
-    c.set(kSqPgmExportsPs, colors << 1 | (fs.info.depth ? 1u : 0u));
+    const bool zexp = fs.info.depth || fs.info.coverage;
+    const uint32_t colors = fs.info.color_exports || zexp ? fs.info.color_exports : 1u;
+    c.set(kSqPgmExportsPs, colors << 1 | (zexp ? 1u : 0u));
     uint32_t smask = 0;
     for (uint32_t i = 0; i < P::kMaxTargets; ++i)
         if (targets >> i & 1) smask |= 0xfu << (4 * i);
     c.set(kCbShaderMask, smask);
     // Z_EXPORT_ENABLE, KILL_ENABLE; late Z when the shader decides about depth or coverage
     const bool late = fs.info.depth || fs.info.kills;
-    c.set(kDbShaderControl, (fs.info.depth ? 1u : 0u) | (late ? 0u : 1u << 4) | (fs.info.kills ? 1u << 6 : 0u));
+    c.set(kDbShaderControl, (fs.info.depth ? 1u : 0u) | (late ? 0u : 1u << 4) | (fs.info.kills ? 1u << 6 : 0u) |
+                                (fs.info.coverage ? 1u << 7 : 0u));
 }
 
 // The rings for items of these dwords: ESGS for 256 ES items, at least Mesa's 0x1C000 bytes; GSVS for 8 waves of 64
@@ -1315,9 +1317,6 @@ bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw)
     if (st.views > 1) return pipe_decline(*self, "draw: viewport arrays");
     const uint32_t odd = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsLineStipple | abi::kPipeRsPolyStipple;
     if (st.rs.flags & odd) return pipe_decline(*self, "draw: smooth or stippled primitives");
-    // the coverage of DB_ALPHA_TO_MASK takes the alpha of the colour export, which alpha to one replaces
-    if (P::target_samples(st) > 1 && st.ms.alpha_to_coverage && st.ms.alpha_to_one)
-        return pipe_decline(*self, "draw: alpha to coverage and alpha to one");
     if (st.ds.bounds) return pipe_decline(*self, "draw: depth bounds");
     if (st.edge.on) return pipe_decline(*self, "draw: edge flags");
     // one target with dual source factors (MAX_DUAL_SOURCE_DRAW_BUFFERS), libGL refuses others
@@ -1371,7 +1370,8 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     }
     const char* why = nullptr;
     const uint32_t ns = P::target_samples(st);
-    const uint32_t key = ((st.rs.flags & abi::kPipeRsTwoSide) ? kFsTwoSide : 0u) | (ns > 1 && st.ms.alpha_to_one ? kFsAlphaOne : 0u);
+    const uint32_t key = ((st.rs.flags & abi::kPipeRsTwoSide) ? kFsTwoSide : 0u) | (ns > 1 && st.ms.alpha_to_one ? kFsAlphaOne : 0u) |
+                         (ns > 1 && st.ms.alpha_to_one && st.ms.alpha_to_coverage ? kFsAlphaCoverage : 0u);
     // vs on the VS sets (the VS, or as ES before the GS gp), out the VS of the PA (the VS, or the GS's copy shader)
     Shader* gsh = reinterpret_cast<Shader*>(st.gs);
     if (gsh && !st.gs_ir) return pipe_decline(*self, "draw: geometry shader without its module");

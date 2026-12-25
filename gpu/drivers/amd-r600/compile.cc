@@ -1481,8 +1481,23 @@ private:
                 for (const auto& x : exports_) have = have || (x.type == isa::Export::kPixel && x.base == t);
                 if (!have) add_export(isa::Export::kPixel, t, 0, kMasked);
             }
-            for (uint32_t o = 0; o < m_.outputs.size(); ++o)
-                if (m_.outputs[o].sem == Sem::kDepth) add_export(isa::Export::kPixel, 61, out_base_ + o, kX);
+            int32_t zout = -1, c0 = -1;
+            for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+                if (m_.outputs[o].sem == Sem::kDepth) zout = static_cast<int32_t>(o);
+                if (m_.outputs[o].sem == Sem::kColor && m_.outputs[o].index == 0) c0 = static_cast<int32_t>(o);
+            }
+            // alpha to coverage before alpha to one: the original alpha in the Z export's alpha ("Use Z (2nd) Export
+            // Alpha Channel to Generate Alpha to Mask", DB_SHADER_CONTROL COVERAGE_TO_MASK_ENABLE)
+            if (o_.alpha_coverage && c0 >= 0) {
+                info_.coverage = true;
+                const uint32_t g = scratch();
+                if (zout >= 0) p_.mov(g, 0, isa::gpr(out_base_ + static_cast<uint32_t>(zout), 0));
+                p_.mov(g, 3, isa::gpr(out_base_ + static_cast<uint32_t>(c0), 3));
+                static constexpr uint8_t kZw[4] = {0, 7, 7, 3}, kW[4] = {7, 7, 7, 3};
+                add_export(isa::Export::kPixel, 61, g, zout >= 0 ? kZw : kW);
+            } else if (zout >= 0) {
+                add_export(isa::Export::kPixel, 61, out_base_ + static_cast<uint32_t>(zout), kX);
+            }
             if (exports_.empty()) add_export(isa::Export::kPixel, 0, 0, kMasked);
             if (o_.alpha_one)
                 for (Export& x : exports_)
