@@ -50,7 +50,7 @@ uint64_t Jit::active_cr3() const { return (_i._g.cr0 & hw::kCr0Pg) ? _i._g.cr3 :
 
 Jit::Key Jit::key(uint64_t va) const {
     uint64_t gpa_page = 0;
-    if (_i._g.cr0 & hw::kCr0Pg) {
+    if ((_i._g.cr0 & hw::kCr0Pg) && !(_i._machine.firmware() && _i._machine.firmware()->linux_user())) {
         if (const Interpreter::Page* const p = _i.page(va, false); p && p->host) gpa_page = p->gpa >> JitState::kPageShift;
         _i._ok = true;
     }
@@ -251,7 +251,8 @@ Region* Jit::translate(uint64_t va) {
 bool Jit::explore(Region& r, uint32_t max_insns) {
     constexpr uint32_t kInlineMax = 24;
     const bool mode64 = r.shape.mode == 8;
-    const bool fast_sys = !(r.shape.direct & 3u) && (r.shape.mode == 4 || mode64) && _i._machine.vm().software() && !_i._machine.firmware();
+    const bool linux_user = _i._machine.firmware() && _i._machine.firmware()->linux_user();
+    const bool fast_sys = (linux_user || (!(r.shape.direct & 3u) && !_i._machine.firmware())) && (r.shape.mode == 4 || mode64) && _i._machine.vm().software();
     r.insns.clear();
     std::unordered_map<uint64_t, uint32_t> at{};
     std::unordered_map<uint64_t, uint64_t> inlined_calls{}, inlined_rets{};
@@ -596,6 +597,9 @@ bool Jit::enter(Region& r) {
         }
     }
     if (r.verified_gen != _code_gen) {
+        if (_i._machine.firmware() && _i._machine.firmware()->linux_user()) {
+            r.verified_gen = _code_gen, r.marked_gen = _code_gen;
+        } else {
         bool non_global = false;
         const bool already_marked = r.marked_gen == _code_gen;
         for (Region::Chunk& c : r.chunks) {
@@ -636,6 +640,7 @@ bool Jit::enter(Region& r) {
             _non_global_regions.push_back(&r);
         }
         r.verified_gen = _code_gen, r.marked_gen = _code_gen;
+        }
     }
     _i._state.region = &r;
     _i._state.budget = budget();

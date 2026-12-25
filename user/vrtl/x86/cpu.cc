@@ -68,7 +68,10 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
     const uint64_t va = long64 ? g.rip : (g.cs.base + g.rip) & 0xFFFFFFFFu;
     uint8_t insn_buf[2]{};
     const uint8_t* p = nullptr;
-    if (g.cr0 & kCr0Pg) {
+    if (_machine.firmware() && _machine.firmware()->linux_user()) {
+        uint8_t* const base = _machine.firmware()->user_host_base();
+        p = long64 ? base + static_cast<uintptr_t>(va) : base + static_cast<uint32_t>(va);
+    } else if (g.cr0 & kCr0Pg) {
         uint64_t gpa = 0;
         if (_interpreter.translate_va(va, gpa)) p = _vm.at(gpa, 2);
         if (!p && _interpreter.translate_va(va, gpa)) {
@@ -89,7 +92,7 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
         r.rip = g.rip;
     };
     if (p) {
-        if ((g.cr0 & kCr0Pe) && _machine.firmware()) {
+        if ((g.cr0 & kCr0Pe) && _machine.firmware() && !_machine.firmware()->linux_user()) {
             // Ring-3 DPMI protected mode: HLT and INT n fault as #GP(0) / #GP(vec*8+2), INT 3 as #BP.
             if (p[0] == 0xF4) {
                 r.exit.reason = abi::kVmExitFault;

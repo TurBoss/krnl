@@ -896,7 +896,7 @@ void Lowering::block(uint32_t i) {
         _b.bb = on;
     }
     const uint32_t sw = _shape.stack;
-    const bool coalesce_stack = !(_shape.direct & 3u) && (sw == 4 || sw == 8) && (_shape.flat >> kSs & 1u);
+    const bool coalesce_stack = !(_shape.direct & 19u) && (sw == 4 || sw == 8) && (_shape.flat >> kSs & 1u);
     for (uint32_t k = b.first; k < b.first + b.count; ++k) {
         const JitInsn& n = _region.insns[k];
         _insn = &n;
@@ -1001,16 +1001,19 @@ void Lowering::run() {
     }
     if (_uses_mem) {
         if (_mode64) {
-            _lines_base = kept(sizeof(uintptr_t), offsetof(JitState, lines64));
+            if (_shape.direct & 32u) _direct_ram = kept(sizeof(uintptr_t), offsetof(JitState, direct_ram));
+            if (!(_shape.direct & 16u)) _lines_base = kept(sizeof(uintptr_t), offsetof(JitState, lines64));
         } else {
             for (uint32_t s = 0; s < 6; ++s) {
                 if (_shape.flat >> s & 1u) continue;
                 const size_t off = offsetof(JitState, segments) + s * sizeof(JitState::Segment);
                 _seg_base[s] = kept(4, off + offsetof(JitState::Segment, base));
-                _seg_load_end[s] = kept(4, off + offsetof(JitState::Segment, load_end));
-                _seg_store_end[s] = kept(4, off + offsetof(JitState::Segment, store_end));
+                if (!(_shape.direct & 16u)) {
+                    _seg_load_end[s] = kept(4, off + offsetof(JitState::Segment, load_end));
+                    _seg_store_end[s] = kept(4, off + offsetof(JitState::Segment, store_end));
+                }
             }
-            if (_shape.direct & 7u) {
+            if (_shape.direct & 23u) {
                 _direct_ram = kept(sizeof(uintptr_t), offsetof(JitState, direct_ram));
                 if (_shape.direct & 1u) {
                     _direct_end = kept(4, offsetof(JitState, direct_end));
@@ -1022,7 +1025,7 @@ void Lowering::run() {
                 }
                 if (_shape.direct & 4u) _vga_direct = kept(sizeof(uintptr_t), offsetof(JitState, vga_direct));
             }
-            if (!(_shape.direct & 1u)) _lines_base = kept(sizeof(uintptr_t), offsetof(JitState, lines));
+            if (!(_shape.direct & 17u)) _lines_base = kept(sizeof(uintptr_t), offsetof(JitState, lines));
         }
         for (uint32_t h = 0; h < _num_hoisted; ++h) {
             HoistedBase& hb = _hoisted[h];

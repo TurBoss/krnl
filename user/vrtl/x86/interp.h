@@ -70,6 +70,7 @@ private:
     };
 
     // Memory; these clear _ok where the CPU would fault.
+    uint8_t* user_ptr(uint64_t va) const;
     bool translate(uint64_t va, bool write, uint64_t& gpa, uint32_t* flags = nullptr);
     const Page* page(uint64_t va, bool write);
     const Page* planes(uint64_t va, uint32_t bytes, bool write); // of an access that is all in the VGA's planes, else nullptr
@@ -132,6 +133,7 @@ private:
     uint64_t _tlb_cr0 = 0, _tlb_cr3 = 0, _tlb_cr4 = 0, _tlb_efer = 0;
     uint32_t _tlb_map_gen = 0, _tlb_gen = 1, _global_gen = 1;
     std::vector<Page> _pages[2]{};
+    Page _user_page{};
     std::vector<Cached> _insns{};
     X87& _x87 = _state.x87;
     JitState::Sse& _sse = _state.sse;

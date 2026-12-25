@@ -122,6 +122,16 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
         const bool lma = (_g.efer & kEferLma) != 0;
         if (seg == kCs && (sel & 0xFFFCu) == 0) return false;
         if (seg == kSs && (sel & 0xFFFCu) == 0 && !lma) return false;
+        if (_machine.firmware() && _machine.firmware()->linux_user() && _machine.firmware()->user_segment(sel, next)) {
+            if (memcmp(&next, s[seg], sizeof(next)) == 0) return true;
+            *s[seg] = next;
+            if (_mode == 8) {
+                if (_shape.mode != 8 || _shape.stack != 8) set_shape();
+            } else {
+                set_shape();
+            }
+            return true;
+        }
         if (!read_desc(sel, next)) return false;
         if (memcmp(&next, s[seg], sizeof(next)) == 0) return true;
         *s[seg] = next;
@@ -669,6 +679,12 @@ bool Interpreter::step_0f(const Insn& in) {
             return false;
         }
         case 0x05: { // SYSCALL
+            if (_mode == 8 && _machine.firmware() && _machine.firmware()->linux_user()) {
+                _g.rip = next;
+                const bool ok = _machine.firmware()->user_syscall(_machine, _g, true);
+                if (_machine.stopped()) _last = true;
+                return ok;
+            }
             if (!_machine.vm().software() || !(_g.efer & kEferLma) || !(_g.efer & kEferSce)) return raise_fault(kVecUd);
             const uint64_t star = _cpu.star();
             const uint16_t cs_sel = static_cast<uint16_t>((star >> 32) & 0xFFFCu);
@@ -1305,6 +1321,13 @@ bool Interpreter::step(const Insn& in) {
         if (!_machine.vm().software()) return false;
         const uint32_t vec = op == 0xCC ? 3u : static_cast<uint32_t>(in.imm & 0xFFu);
         if (_g.cr0 & kCr0Pe) {
+            if (_machine.firmware() && _machine.firmware()->linux_user()) {
+                if (vec != 0x80) return false;
+                _g.rip = next;
+                const bool ok = _machine.firmware()->user_syscall(_machine, _g, false);
+                if (_machine.stopped()) _last = true;
+                return ok;
+            }
             if (_machine.firmware()) return false; // DPMI intercepts protected-mode INT n
             return deliver_pm(vec, false, 0, next);
         }
@@ -1483,6 +1506,33 @@ bool Interpreter::attempt(const Insn& in) {
 // The segments as translated code uses them, which does not change them
 void Interpreter::set_shape() {
     _shape.flat = 0;
+    if (_machine.firmware() && _machine.firmware()->linux_user()) {
+        uint8_t* const base = _machine.firmware()->user_host_base();
+        _state.direct_ram = base;
+        _state.direct_end = 0;
+        _state.high_end = 0;
+        _state.code_map = nullptr;
+        _state.page_map = nullptr;
+        _state.vga_direct = nullptr;
+        if (_mode == 8) {
+            JitShape shape{8, 8, 0x0Fu, static_cast<uint8_t>(8u | 16u | (base ? 32u : 0u))};
+            _state.dispatch = _jit.dispatch_table();
+            _state.dispatch_tag = _jit.dispatch_tag_for(0, 0xFFFFFFFFu, shape);
+            _shape = shape;
+            return;
+        }
+        JitShape shape{_mode, _stack, 0, 8u | 16u};
+        const abi::x86::VmSeg* const segments[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
+        for (uint32_t i = 0; i < 6; ++i) {
+            JitState::Segment& s = _state.segments[i];
+            s = {static_cast<uint32_t>(segments[i]->base), 0xFFFFFFFFu, 0xFFFFFFFFu};
+            if (s.base == 0) shape.flat = static_cast<uint8_t>(shape.flat | (1u << i));
+        }
+        _state.dispatch = _jit.dispatch_table();
+        _state.dispatch_tag = _jit.dispatch_tag_for(0, 0xFFFFFFFFu, shape);
+        _shape = shape;
+        return;
+    }
     if (_mode == 8) {
         _state.direct_ram = nullptr;
         _state.direct_end = 0;
@@ -1727,8 +1777,10 @@ bool Interpreter::run(uint64_t until, bool masked) {
         clock += n;
         if (shared || (_g.rflags & kEflagsTf)) break;
         if (clock >= clock_limit) {
-            const uint64_t now = now_ns();
-            if (now >= until || ((_g.rflags & kEflagsIf) && (now >= _machine.next_tick_ns() || now >= _cpu.lapic().deadline() || _machine.pic_pending() || _cpu.lapic().pending() >= 0))) break;
+            if (until != kNever || !(_machine.firmware() && _machine.firmware()->linux_user())) {
+                const uint64_t now = now_ns();
+                if (now >= until || ((_g.rflags & kEflagsIf) && (now >= _machine.next_tick_ns() || now >= _cpu.lapic().deadline() || _machine.pic_pending() || _cpu.lapic().pending() >= 0))) break;
+            }
             clock = 0;
         }
     }

@@ -83,6 +83,19 @@ void Machine::wait() {
 
 void Machine::run_alone() {
     Cpu& cpu = *_cpus[0];
+    if (_firmware && _firmware->linux_user()) {
+        abi::x86::VmRun r{};
+        while (!stopped()) {
+            r.limit_us = 0;
+            if (!cpu.run(r)) return stop(Stop::kError);
+            r.flags = 0, r.event = 0;
+            if (!cpu.handle(r, kNever) && !stopped()) {
+                cpu.report(r);
+                return stop(Stop::kError);
+            }
+        }
+        return;
+    }
     _next_frame = kNever;
     uint64_t next_input = _console.is_terminal() && !_console.at_end() ? 0 : kNever;
     abi::x86::VmRun r{};
