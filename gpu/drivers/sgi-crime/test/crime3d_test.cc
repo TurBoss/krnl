@@ -390,6 +390,99 @@ void test_mag_nearest_mip() {
         }
 }
 
+// Fogged stippled quads with the GL stencil test over a stencil value per pixel: a bit GL leaves free holds the pattern
+// (orders below it, EQUAL anywhere, ALWAYS beside any compare mask, inverted for GREATER and GEQUAL); without one, with
+// NOTEQUAL, a failing op other than KEEP or an op that carries into the bit the closest mode stays noted
+void test_stencil_stipple_bit() {
+    using C = PipeCompare;
+    using O = abi::PipeStencilOp;
+    struct Case {
+        C func;
+        uint8_t ref, mask, writemask;
+        O fail, zpass;
+        bool shared;
+    };
+    const Case cases[] = {
+        {C::kLess, 0x20, 0x3f, 0x3f, O::kKeep, O::kInvert, true},           {C::kGreater, 0x30, 0x7f, 0x0f, O::kKeep, O::kReplace, true},
+        {C::kEqual, 0x05, 0xf7, 0x07, O::kKeep, O::kZero, true},            {C::kAlways, 0x5a, 0xff, 0x7f, O::kKeep, O::kReplace, true},
+        {C::kGreaterEqual, 0x40, 0x7f, 0x7f, O::kKeep, O::kKeep, true},      {C::kLessEqual, 0x13, 0x1f, 0x3c, O::kKeep, O::kReplace, true},
+        {C::kNever, 0x13, 0xff, 0x3c, O::kKeep, O::kReplace, true},         {C::kLess, 0x25, 0x0f, 0x3f, O::kKeep, O::kReplace, true},
+        {C::kLess, 0x20, 0xbf, 0x3f, O::kKeep, O::kInvert, false},
+        {C::kNotEqual, 0x20, 0x3f, 0x3f, O::kKeep, O::kInvert, false},      {C::kLess, 0x20, 0x3f, 0x3f, O::kKeep, O::kIncrSat, false},
+        {C::kLess, 0x20, 0x3f, 0x3f, O::kZero, O::kKeep, false},
+    };
+    open_card();
+    for (const Case& k : cases) {
+        char where[96];
+        snprintf(where, sizeof(where), "stencil stipple beside the stencil test, func %u mask %02x write mask %02x", static_cast<uint32_t>(k.func), k.mask, k.writemask);
+        g_where = where;
+        auto f = std::make_unique<P::Fixed>();
+        std::unique_ptr<P::State> st(new_state(*f));
+        st->ncolor = 1, st->color[0] = window(PipeFmt::kR8G8B8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
+        plain_env(f->unit[0].env);
+        f->fog = abi::PipeFog::kLinear, f->fog_color[0] = 0.25f, f->fog_color[1] = 0.5f, f->fog_color[2] = 0.75f;
+        uint32_t pattern[32];
+        for (uint32_t& r : pattern) r = rnd(~0u);
+        st->rs.flags |= abi::kPipeRsPolyStipple, memcpy(st->rs.poly_stipple, pattern, sizeof(pattern));
+        P::Stencil& sf = st->ds.front;
+        sf.func = k.func, sf.ref = k.ref, sf.mask = k.mask, sf.writemask = k.writemask, sf.fail = k.fail, sf.zfail = sf.zpass = k.zpass;
+        st->ds.stencil = true, st->ds.back = sf;
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = 0.75f;
+        check(clear_both(*st, c), "%s: clear", g_where.c_str());
+        g_rig.finish();
+        std::vector<uint32_t> z = pixels(st->zs, true);
+        for (uint32_t i = 0; i < z.size(); ++i) z[i] = (z[i] & 0xffffffu) | ((i * 37 + i / kW * 11) & 255u) << 24;
+        P::Texture zt;
+        zt.fmt = st->zs.fmt, zt.width = st->zs.width, zt.height = st->zs.height, zt.mem = st->zs.mem, zt.driver_zs = true;
+        check(dev()->pipe_zs_words(dev(), zt, 0, 0, kW, kH, z.data(), true), "%s: stencil values", g_where.c_str());
+        const std::vector<uint32_t> before = pixels(st->color[0], true);
+        std::vector<float> d;
+        quad(d, 0, 16, 240, 180, 0.25f, 0xff40c080u, nullptr);
+        fb::tnl::Batch b;
+        b.data = d.data(), b.verts = 6, b.stride = 6, b.units = 0, b.fill = true;
+        g_notes.clear();
+        const uint64_t shared = g_crime.stencil_stipples_shared;
+        const bool drawn = dev()->draw_tris(dev(), *st, b);
+        g_rig.finish();
+        if (!k.shared) {
+            check(drawn && g_notes.size() == 1 && g_notes.count("polygon stipple with a texture or fog") && g_crime.stencil_stipples_shared == shared, "%s: noted", g_where.c_str());
+            continue;
+        }
+        check(drawn && g_notes.empty() && g_crime.stencil_stipples_shared == shared + 1, "%s: drawn through a stencil bit", g_where.c_str());
+        const std::vector<uint32_t> hw = pixels(st->color[0], true), hz = pixels(st->zs, true);
+        uint32_t colour = 0, stencil = 0, passed = 0, outside = 0;
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x) {
+                const size_t i = size_t{y} * kW + x;
+                const bool in = x >= 17 && x < 239 && y >= 1 && y < 179;
+                const uint32_t sv = z[i] >> 24;
+                if (!in) { // the box's edges: GL's coverage there is the rig's, only the bits GL leaves free must be back
+                    outside += ((hz[i] ^ z[i]) & ~(uint32_t{k.writemask} << 24)) != 0;
+                    continue;
+                }
+                bool pass = pattern[y & 31] >> (31 - (x & 31)) & 1;
+                const uint32_t r = k.ref & k.mask, v = sv & k.mask;
+                switch (k.func) {
+                case C::kNever: pass = false; break;
+                case C::kLess: pass &= r < v; break;
+                case C::kLessEqual: pass &= r <= v; break;
+                case C::kEqual: pass &= r == v; break;
+                case C::kGreater: pass &= r > v; break;
+                case C::kGreaterEqual: pass &= r >= v; break;
+                default: break;
+                }
+                uint32_t ns = sv;
+                if (pass) ns = k.zpass == O::kZero ? 0 : k.zpass == O::kReplace ? k.ref : k.zpass == O::kInvert ? ~sv & 255u : sv;
+                const uint32_t want = (z[i] & 0xffffffu) | ((sv & ~uint32_t{k.writemask}) | (ns & k.writemask)) << 24;
+                passed += pass, colour += (hw[i] != before[i]) != pass, stencil += hz[i] != want;
+            }
+        printf("%s: %u pixels passed\n", g_where.c_str(), passed);
+        check(!colour && !stencil && !outside && (k.func == C::kNever || passed), "%s: %u pixels passed, colour wrong at %u, stencil at %u, %u changed around", g_where.c_str(), passed, colour,
+              stencil, outside);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -406,14 +499,16 @@ int main(int argc, char** argv) {
            static_cast<unsigned long>(g_opened.mask), static_cast<unsigned long>(g_opened.stipple), static_cast<unsigned long>(g_opened.flat));
     printf("secondary colour passes: %lu triangles in %lu pass pairs\n", static_cast<unsigned long>(g_crime.sum_passes),
            static_cast<unsigned long>(g_crime.sum_groups));
-    printf("stippled through the stencil: %lu draws, %lu pixels in their boxes\n", static_cast<unsigned long>(g_crime.stencil_stipples),
-           static_cast<unsigned long>(g_crime.stencil_stipple_px));
+    printf("stippled through the stencil: %lu draws (%lu with a bit beside the GL stencil test, %lu without a free bit), %lu pixels in their boxes\n",
+           static_cast<unsigned long>(g_crime.stencil_stipples), static_cast<unsigned long>(g_crime.stencil_stipples_shared),
+           static_cast<unsigned long>(g_crime.stencil_stipples_noted), static_cast<unsigned long>(g_crime.stencil_stipple_px));
     printf("CPU views of tiled targets: %lu in place, %lu refused\n", static_cast<unsigned long>(g_tile_views), static_cast<unsigned long>(g_tile_refused));
     // FIXED_CLOSEST draws the noted states on the card and opens no views
     check(!g_tile_refused && (g_tile_views || !gpusrv::g_fixed_exact_sw), "CPU views within the tiles");
     test_sum_pass(); // after the pictures, whose scenes their textures would move
     test_lod_skew();
     test_mag_nearest_mip();
+    test_stencil_stipple_bit();
     printf("CRIME 3D TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

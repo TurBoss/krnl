@@ -297,6 +297,8 @@ struct Hw {
     bool sum_pass = false; // the secondary colour drawn first, each triangle added to it with blend ONE/ONE
     bool stipple = false; // polygon stipple spans of flat triangles
     bool stencil_stipple = false; // polygon stipple as the stencil test against the pattern (IRIX GLCRMSTIPPLEOPT)
+    uint32_t stipple_bits = 0;    // the stencil bits that hold the pattern: all without a stencil test, else one GL leaves free
+    bool stipple_noted = false;   // no bit free for the pattern: a closest mode
     bool lower = false;   // stipple rows counted from the bottom row `rows` - 1
     uint32_t rows = 0;
     const uint32_t* pattern = nullptr;
@@ -367,7 +369,23 @@ bool texture(const CrimeDev* d, const pipe::State& st, Tex& t) {
 }
 
 // False: nothing to draw, with `failed` nothing the RE can draw
-bool stencil_free(const pipe::State& st, const Hw& h) { return h.has_zs && !st.ds.stencil; }
+// The stencil bits a draw may borrow for the stipple pattern, 0: none. With the GL stencil test: one bit outside the
+// write mask and (but for ALWAYS, NEVER) the compare mask, above the latter for orders, as the stencil test against the
+// pattern and GL's at once. A failed test keeps the stencil; ops that carry into the bit or NOTEQUAL keep the note
+uint32_t stipple_bits(const pipe::State& st, const Hw& h) {
+    if (!h.has_zs) return 0;
+    if (!st.ds.stencil) return 0xff;
+    const pipe::Stencil &s = st.ds.front, &b = st.ds.back;
+    if (s.func != b.func || s.fail != b.fail || s.zfail != b.zfail || s.zpass != b.zpass || s.ref != b.ref || s.mask != b.mask || s.writemask != b.writemask) return 0;
+    auto bitwise = [](abi::PipeStencilOp o) { return o == abi::PipeStencilOp::kKeep || o == abi::PipeStencilOp::kZero || o == abi::PipeStencilOp::kReplace || o == abi::PipeStencilOp::kInvert; };
+    if (s.fail != abi::PipeStencilOp::kKeep || !bitwise(s.zfail) || !bitwise(s.zpass) || s.func == PipeCompare::kNotEqual) return 0;
+    const bool cmp = s.func != PipeCompare::kAlways && s.func != PipeCompare::kNever;
+    const uint32_t used = s.writemask | (cmp ? s.mask : 0u);
+    if (used == 0xff) return 0;
+    const uint32_t bit = 0x80u >> __builtin_clz(~used << 24 & 0xff000000u);
+    const bool order = s.func != PipeCompare::kEqual && cmp;
+    return order && (s.mask & ~(bit - 1)) ? 0 : bit;
+}
 // The secondary colour pass adds what passes the same depth and stencil tests: without blending, logic op and alpha test;
 // without fog, which GL applies to the sum after its clamp
 bool sum_pass_free(const Hw& h) { return !(h.drawmode & (kDmBlend | kDmLogicOp | kDmAlphaTest | kDmFog)); }
@@ -402,8 +420,8 @@ bool prepare(const CrimeDev* d, const pipe::State& st, Hw& h, bool& failed) {
     // the stencil bytes, which a draw without stencil test leaves free
     if (st.rs.flags & abi::kPipeRsPolyStipple) {
         if (!(h.drawmode & kDmTexture) && f.fog == abi::PipeFog::kOff) h.stipple = true;
-        else if (stencil_free(st, h)) h.stencil_stipple = true;
-        else note(dev, "polygon stipple with a texture or fog");
+        else if ((h.stipple_bits = stipple_bits(st, h))) h.stencil_stipple = true;
+        else note(dev, "polygon stipple with a texture or fog"), h.stipple_noted = true;
         h.lower = st.rs.flags & abi::kPipeRsFragCoordLowerLeft, h.pattern = st.rs.poly_stipple;
         h.rows = h.has_color ? cs.height : zs.height;
         if (st.rs.coord_row != abi::kPipeNone) h.rows = st.rs.coord_row;
@@ -822,9 +840,9 @@ bool batch_box(const Hw& h, const tnl::Batch& b, pipe::Rect& r) {
     return true;
 }
 
-// The stencil bytes of the box saved and replaced by 0xff where the pattern has its bits, 0 elsewhere; restore puts the
-// saved ones back. The engine is idle: the CPU reaches the words in the tiles
-bool stencil_pattern(CrimeDev* d, const Hw& h, const pipe::Rect& r, bool restore) {
+// The stencil bits Hw::stipple_bits of the box saved and set where the pattern has its bits (inverted: where not),
+// cleared elsewhere; restore puts the saved ones back. The engine is idle: the CPU reaches the words in the tiles
+bool stencil_pattern(CrimeDev* d, const Hw& h, const pipe::Rect& r, bool restore, bool inv) {
     gpu::Vec<uint8_t>& saved = d->stencil_saved;
     if (!restore && !saved.resize(size_t{r.w} * r.h)) return false;
     const uint32_t cols = h.zs.pitch / kTileW;
@@ -836,9 +854,9 @@ bool stencil_pattern(CrimeDev* d, const Hw& h, const pipe::Rect& r, bool restore
             uint32_t w;
             __builtin_memcpy(&w, p, 4);
             uint8_t& s = saved[size_t{j} * r.w + i];
-            const uint32_t v = restore ? s : (row >> (31 - (x & 31)) & 1u) * 0xffu;
+            const uint32_t v = restore ? s : ((row >> (31 - (x & 31)) & 1u) ^ inv) * 0xffu;
             if (!restore) s = static_cast<uint8_t>(w >> 24);
-            w = (w & 0xffffffu) | v << 24;
+            w = (w & ~(h.stipple_bits << 24)) | (v & h.stipple_bits) << 24;
             __builtin_memcpy(p, &w, 4);
         }
     }
@@ -857,16 +875,30 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
         else note(self, kSumNote);
     }
     if (h.stipple && shaded(h, b)) {
-        if (stencil_free(st, h)) h.stipple = false, h.stencil_stipple = true;
-        else note(self, kShadedStippleNote);
+        if ((h.stipple_bits = stipple_bits(st, h))) h.stipple = false, h.stencil_stipple = true;
+        else note(self, kShadedStippleNote), h.stipple_noted = true;
     }
+    d->stencil_stipples_noted += h.stipple_noted;
     pipe::Rect box;
-    if (h.stencil_stipple) { // stencil EQUAL 0xff against the pattern, nothing written to it
-        if (!batch_box(h, b, box)) return true;
-        if (!re_wait_idle(d) || !stencil_pattern(d, h, box, false)) return false;
+    bool inv = false;
+    if (h.stencil_stipple && h.stipple_bits == 0xff) { // stencil EQUAL 0xff against the pattern, nothing written to it
         h.drawmode |= kDmStencil;
         h.stencilmode = 0xffu << 24 | 0xffu << 16 | static_cast<uint32_t>(PipeCompare::kEqual) << 12;
         h.stencilmask = 0;
+    } else if (h.stencil_stipple) { // the pattern bit above the compared ones: set in the reference where s must be larger
+        const pipe::Stencil& s = st.ds.front;
+        const uint32_t bit = h.stipple_bits;
+        uint32_t func = static_cast<uint32_t>(s.func), mask = s.mask | bit;
+        inv = s.func == PipeCompare::kGreater || s.func == PipeCompare::kGreaterEqual;
+        if (s.func == PipeCompare::kAlways) func = static_cast<uint32_t>(PipeCompare::kEqual), mask = bit;
+        // REPLACE writes the reference within the write mask, which leaves the bit out
+        const uint32_t ref = (s.ref & ~bit) | (inv ? 0u : bit);
+        h.stencilmode = ref << 24 | mask << 16 | func << 12 | (h.stencilmode & 0xfffu);
+    }
+    if (h.stencil_stipple) {
+        if (!batch_box(h, b, box)) return true;
+        if (!re_wait_idle(d) || !stencil_pattern(d, h, box, false, inv)) return false;
+        d->stencil_stipples_shared += h.stipple_bits != 0xff;
     }
     // the secondary colour pass: untextured, no depth or stencil writes; then the primary one added
     Hw hs = h;
@@ -898,7 +930,7 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     ++d->seq, ++d->draws;
     if (h.stencil_stipple) { // the GL stencil back, also after a failed draw
         ok = re_wait_idle(d) && ok;
-        stencil_pattern(d, h, box, true);
+        stencil_pattern(d, h, box, true, inv);
         ++d->stencil_stipples, d->stencil_stipple_px += uint64_t{box.w} * box.h;
     }
     return ok;
@@ -919,7 +951,7 @@ bool fixed_batch_exact(FbDev* self, const pipe::State& st, const tnl::Batch& b) 
     bool failed, on = false;
     fixed_exact_by_notes(*self, [&] { on = prepare(dev_of(self), st, h, failed); });
     if (on && h.sum && sum_saturates(b) && !sum_pass_free(h)) return pipe_decline(*self, kSumNote);
-    return !on || !h.stipple || !shaded(h, b) || stencil_free(st, h) || pipe_decline(*self, kShadedStippleNote);
+    return !on || !h.stipple || !shaded(h, b) || stipple_bits(st, h) || pipe_decline(*self, kShadedStippleNote);
 }
 
 // --- clears: colour with X mode fills, depth and stencil with the MTE ---
