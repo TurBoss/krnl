@@ -1133,6 +1133,49 @@ static void test_poly_mode_clip() {
 
 // A triangle through w = 0 with depth clamping: noperspective values that are an affine function of the window position
 // at the vertices are that function at every pixel (GL 4.6 section 13.7.1), also where the view volume clips the polygon
+// Depth clamp keeps a triangle through w = 0: vertices far out on the guard band must not cost the depth of the
+// pixels its precision (amd-r600 pipe test, RV730 clipping with depth clamp: 2.5e-4 off before). Exact depth from the
+// plane z = a x + b y + c w; vertices rounded to the subpixel grid move it by up to 1/512 pixel.
+static void test_depth_clamp_plane() {
+    Scene sc(64, 48, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kZ32Float);
+    sc.shaders(vs_pass(1), fs_vary(0));
+    sc.st.rs.flags |= abi::kPipeRsDepthClamp;
+    sc.st.vp.znear = 0.2f, sc.st.vp.zfar = 0.8f;
+    sc.st.ds.depth_test = sc.st.ds.depth_write = true;
+    const double c[3][4] = {{-0x1.14f7a8p-1, 0x1.312018p+0, 0x1.33425cp+1, -0x1.d30668p-4},
+                            {0x1.0cd27p-2, -0x1.5d022cp+0, -0x1.2f5fep+1, 0x1.f7cdfp+0},
+                            {0x1.87334cp+0, 0x1.eb836p+0, 0x1.0d04ap+0, 0x1.eb0e58p-3}};
+    std::vector<float> v;
+    for (const auto& p : c) v.insert(v.end(), {float(p[0]), float(p[1]), float(p[2]), float(p[3]), 1, 1, 1, 1});
+    sc.verts(v, 2);
+    sc.clear(0, 0, 0, 0, 1.0f);
+    sc.draw(abi::PipePrim::kTriangles, 3);
+    auto det = [&](int i, int j, int k, int r) { // columns i, j, k of rows x, y, w with column r replaced by z
+        double m[3][3];
+        for (int t = 0; t < 3; ++t) {
+            const int col[3] = {i, j, k};
+            for (int u = 0; u < 3; ++u) m[t][u] = u == r ? c[t][2] : c[t][col[u]];
+        }
+        return m[0][0] * (m[1][1] * m[2][2] - m[2][1] * m[1][2]) - m[1][0] * (m[0][1] * m[2][2] - m[2][1] * m[0][2]) +
+               m[2][0] * (m[0][1] * m[1][2] - m[1][1] * m[0][2]);
+    };
+    const double d = det(0, 1, 3, -1), a = det(0, 1, 3, 0) / d, b = det(0, 1, 3, 1) / d, e = det(0, 1, 3, 2) / d;
+    const double tol = (std::fabs(0.3 * a / 32) + std::fabs(0.3 * b / 24)) / 512 + 1e-6;
+    int n = 0, bad = 0;
+    double worst = 0;
+    for (uint32_t y = 0; y < 48; ++y)
+        for (uint32_t x = 0; x < 64; ++x) {
+            const float got = rdz(sc.st.zs, x, y);
+            if (got == 1.0f) continue;
+            ++n;
+            const double zn = a * ((x + 0.5) / 32.0 - 1.0) + b * ((y + 0.5) / 24.0 - 1.0) + e;
+            const double want = std::min(0.8, std::max(0.2, 0.5 + 0.3 * zn)), err = std::fabs(got - want);
+            worst = std::max(worst, err);
+            bad += !(err <= tol);
+        }
+    CHECKM(n > 50 && bad == 0, "depth clamp through w = 0: %d of %d depths off, at most %g (allowed %g)", bad, n, worst, tol);
+}
+
 static void test_clip_noperspective() {
     Scene sc(64, 64, PipeFmt::kR32G32B32A32Float);
     sc.shaders(vs_pass(1), fs_vary(0, Interp::kNoPerspective));
@@ -3049,6 +3092,7 @@ int main(int argc, char** argv) {
     test_points_lines();
     test_poly_mode_clip();
     test_clip_noperspective();
+    test_depth_clamp_plane();
     test_poly_mode_offset();
     test_offset_paths();
     test_clip_paths();

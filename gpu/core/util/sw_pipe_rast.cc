@@ -544,7 +544,12 @@ void Ctx::raster(Tri& t) {
     }
     prim_setup(t);
     Setup s;
-    s.z0 = t.z[0] + t.offset, s.dz1 = t.z[1] - t.z[0], s.dz2 = t.z[2] - t.z[0], s.zclamp = t.offset != 0.0f;
+    {
+        const double dz1 = double{t.z[1]} - t.z[0], dz2 = double{t.z[2]} - t.z[0], ia = 1.0 / double(area);
+        s.z0 = t.z[0] + double{t.offset} + (e0[2] * dz1 + e0[0] * dz2) * ia;
+        s.zdx = (sxs[2] * dz1 + sxs[0] * dz2) * ia, s.zdy = (sys[2] * dz1 + sys[0] * dz2) * ia;
+        s.zx0 = ox, s.zy0 = oy, s.zclamp = t.offset != 0.0f;
+    }
     s.q0 = t.q[0], s.q1 = t.q[1], s.q2 = t.q[2];
     const float inv = 1.0f / fm::i64f(area);
     s.b1x = float(sxs[2]) * inv, s.b1y = float(sys[2]) * inv, s.b2x = float(sxs[0]) * inv, s.b2y = float(sys[0]) * inv;
@@ -720,12 +725,19 @@ uint32_t Ctx::coverage(const Tri& t, int32_t qx, int32_t qy, uint32_t cov, float
     return cov;
 }
 
+// Depth of the four pixels of a quad
+static VF quad_z(const Setup& s, int32_t qx, int32_t qy) {
+    const double z = s.z0 + (qx - s.zx0) * s.zdx + (qy - s.zy0) * s.zdy;
+    const double dx = s.zdx, dy = s.zdy;
+    return VF{float(z), float(z + dx), float(z + dy), float(z + dx + dy)};
+}
+
 // Coverage and the early tests of a quad
 void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2) {
     if (!(cov = coverage(t, qx, qy, cov, frags.aa[frags.n]))) return;
     const uint32_t g = frags.n;
     float* const z = frags.z[g];
-    VF zv = s.z0 + b1 * s.dz1 + b2 * s.dz2;
+    VF zv = quad_z(s, qx, qy);
     if (s.zclamp) zv = vclamp(zv, splat(0.0f), splat(1.0f));
     __builtin_memcpy(z, &zv, 16);
     uint32_t mask = cov;
@@ -878,7 +890,7 @@ void Ctx::quad_w(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t 
     if (!(cov = coverage(t, qx, qy, cov, wfrags.aa[wfrags.n]))) return;
     const uint32_t g = wfrags.n;
     float* const z = wfrags.z[g];
-    VF zv = s.z0 + b1 * s.dz1 + b2 * s.dz2;
+    VF zv = quad_z(s, qx, qy);
     if (s.zclamp) zv = vclamp(zv, splat(0.0f), splat(1.0f));
     __builtin_memcpy(z, &zv, 16);
     uint32_t mask = cov;

@@ -188,7 +188,10 @@ struct Frags {
 };
 
 struct Setup {
-    float z0, dz1, dz2, q0, q1, q2;
+    // depth at the pixel (zx0, zy0) and its steps, in double: barycentrics from far vertices cancel in float
+    double z0, zdx, zdy;
+    int32_t zx0, zy0;
+    float q0, q1, q2;
     float b1x, b1y, b2x, b2y; // barycentric steps of a pixel
     bool zclamp;              // offset depth, clamped to [0, 1] (GL 4.6 section 14.6.5)
 };
