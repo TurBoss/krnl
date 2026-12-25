@@ -15,16 +15,17 @@ namespace fb::riva {
 inline bool is_depth(PipeFmt f) { return f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint; }
 inline uint32_t tile_zeta(PipeFmt f) { return f == PipeFmt::kZ16Unorm ? kZetaZ16 : f == PipeFmt::kZ24UnormS8Uint ? kZetaZ24s8 : 0u; }
 
-// Levels as the 3D engines find them from the base: one after the other, those above 16 bytes 64 byte aligned
+// Levels as the 3D engines find them from the base: one after the other, those above 16 bytes 64 byte aligned; a 3D
+// level is one swizzled box of its w x h x d (nouveau nv30_miptree.c for NV3x, UNVERIFIED on NV2x)
 struct Layout {
     uint32_t cpp = 0, levels = 0, bytes = 0;
     uint32_t off[kMaxLevels + 1] = {};
-    bool init(PipeFmt fmt, uint32_t w, uint32_t h, uint32_t n) {
+    bool init(PipeFmt fmt, uint32_t w, uint32_t h, uint32_t n, uint32_t d = 1) {
         cpp = pipe::fmt_info(fmt).bytes, levels = n;
-        if (!fixed::pow2(w) || !fixed::pow2(h) || !n || n > kMaxLevels || (cpp != 2 && cpp != 4)) return false;
+        if (!fixed::pow2(w) || !fixed::pow2(h) || !fixed::pow2(d) || !n || n > kMaxLevels || (cpp != 2 && cpp != 4)) return false;
         uint32_t at = 0;
         for (uint32_t l = 0; l < n; ++l) {
-            const uint32_t size = gpu::fmath::max(w >> l, 1u) * gpu::fmath::max(h >> l, 1u) * cpp;
+            const uint32_t size = gpu::fmath::max(w >> l, 1u) * gpu::fmath::max(h >> l, 1u) * gpu::fmath::max(d >> l, 1u) * cpp;
             if (size > 16) at = fixed::align_to(at, 64);
             off[l] = at, at += size;
         }
@@ -49,6 +50,7 @@ struct Place {
 inline bool place_of(RivaDev* d, const pipe::Surface& s, Place& p, bool touch = true) {
     const uint32_t cpp = pipe::fmt_info(s.fmt).bytes;
     const bool cube = s.target == abi::PipeTexTarget::kCube;
+    if (s.target == abi::PipeTexTarget::k3D && s.depth > 1) return false; // a slice of a swizzled box is no swizzled image
     if ((s.tiling && s.tiling != kTilingRegion) || s.samples > 1 || s.layer >= (cube ? 6u : 1u) || s.mem.vram > UINT32_MAX || !s.width || !s.height) return false;
     if (s.pitch) {
         if (s.layer) return false;

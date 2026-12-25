@@ -467,6 +467,11 @@ uint64_t riva_pipe_tex_size(FbDev* self, const pipe::Texture& t) {
         Layout l;
         return l.init(t.fmt, t.width, t.height, t.levels) ? uint64_t{l.face()} * 6 : 0;
     }
+    if (t.target == PipeTexTarget::k3D && is_kelvin(dev_of(self)) && t.samples <= 1 && tex_format(t.fmt) && t.width <= 1u << kMaxTex3dLog2 &&
+        t.height <= 1u << kMaxTex3dLog2 && t.depth <= 1u << kMaxTex3dLog2 && t.levels <= fixed::log2_floor(fm::max(fm::max(t.width, t.height), t.depth)) + 1) {
+        Layout l;
+        return l.init(t.fmt, t.width, t.height, t.levels, t.depth) ? l.bytes : 0;
+    }
     if (t.depth != 1 || t.samples > 1 || (t.target != PipeTexTarget::k2D && t.target != PipeTexTarget::k1D)) return 0;
     if (is_depth(t.fmt)) { // render targets only: swizzled where a texture can be their colour, else linear
         const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
@@ -493,7 +498,7 @@ bool tex_rows(RivaDev* d, const pipe::Texture& t, uint32_t level, uint32_t layer
               bool write) {
     const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
     const bool zs = t.fmt == PipeFmt::kZ24UnormS8Uint && (t.driver_zs || t.driver_layout);
-    uint32_t pitch = 0, base = 0, lw = 0, lh = 0;
+    uint32_t pitch = 0, base = 0, lw = 0, lh = 0, ld = 1, z = 0;
     bool swz = false;
     if (t.target == PipeTexTarget::kRect) {
         pitch = rect_pitch(t);
@@ -504,19 +509,20 @@ bool tex_rows(RivaDev* d, const pipe::Texture& t, uint32_t level, uint32_t layer
         if (t.driver_zs) tile_touch(d, t.mem.vram, t.mem.size, pitch, tile_zeta(t.fmt));
     } else {
         Layout l;
-        if (!l.init(t.fmt, t.width, t.height, t.levels) || level >= t.levels) return false;
-        const bool cube = t.target == PipeTexTarget::kCube;
-        if (layer >= (cube ? 6u : 1u)) return false;
-        base = layer * (cube ? l.face() : 0u) + l.off[level], swz = true, lw = fm::max(t.width >> level, 1u), lh = fm::max(t.height >> level, 1u);
-        layer = 0;
+        const bool cube = t.target == PipeTexTarget::kCube, vol = t.target == PipeTexTarget::k3D;
+        if (!l.init(t.fmt, t.width, t.height, t.levels, vol ? t.depth : 1u) || level >= t.levels) return false;
+        ld = vol ? fm::max(t.depth >> level, 1u) : 1u;
+        if (layer >= (cube ? 6u : ld)) return false;
+        base = (cube ? layer * l.face() : 0u) + l.off[level], swz = true, lw = fm::max(t.width >> level, 1u), lh = fm::max(t.height >> level, 1u);
+        z = vol ? layer : 0u, layer = 0;
     }
     if (layer || !w || !h || (swz && (x + w > lw || y + h > lh))) return false;
-    const uint64_t start = t.mem.vram + base, end = swz ? start + uint64_t{lw} * lh * cpp : start + uint64_t{y + h - 1} * pitch + uint64_t{x + w} * cpp;
+    const uint64_t start = t.mem.vram + base, end = swz ? start + uint64_t{lw} * lh * ld * cpp : start + uint64_t{y + h - 1} * pitch + uint64_t{x + w} * cpp;
     if (end > d->base.vram_bytes) return false;
     riva_wait_idle(&d->base);
     for (uint32_t j = 0; j < h; ++j)
         for (uint32_t i = 0; i < w; ++i, data += cpp) {
-            const uint64_t at = swz ? start + uint64_t{swizzle(lw, lh, x + i, y + j)} * cpp : start + uint64_t{y + j} * pitch + uint64_t{x + i} * cpp;
+            const uint64_t at = swz ? start + uint64_t{nv::swizzle_index(x + i, y + j, z, lw, lh, ld)} * cpp : start + uint64_t{y + j} * pitch + uint64_t{x + i} * cpp;
             uint8_t px[4];
             if (write) {
                 __builtin_memcpy(px, data, cpp);
@@ -585,7 +591,8 @@ bool riva_fixed_exact(FbDev* self, const pipe::State& st) {
 void swizzled_texel(const pipe::TexelView& v, uint32_t x, uint32_t y, uint32_t z, float out[4]) {
     const uint32_t cpp = pipe::fmt_info(v.fmt).bytes;
     uint8_t px[4];
-    vram_bytes(static_cast<RivaDev*>(const_cast<void*>(v.ctx)), static_cast<uint32_t>(v.off + z * v.slice + uint64_t{swizzle(v.width, v.height, x, y)} * cpp), px, cpp, false);
+    const uint64_t at = v.depth > 1 ? v.off + uint64_t{nv::swizzle_index(x, y, z, v.width, v.height, v.depth)} * cpp : v.off + z * v.slice + uint64_t{swizzle(v.width, v.height, x, y)} * cpp;
+    vram_bytes(static_cast<RivaDev*>(const_cast<void*>(v.ctx)), static_cast<uint32_t>(at), px, cpp, false);
     if (!gpu::sw::texel_unpack(v.fmt, px, out)) out[0] = out[1] = out[2] = 0.0f, out[3] = 1.0f;
 }
 
@@ -596,11 +603,12 @@ bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::Tex
         return v.off + v.slice <= self->vram_bytes;
     }
     Layout l;
-    if (!t.driver_layout || t.pitch || is_depth(t.fmt) || !l.init(t.fmt, t.width, t.height, t.levels) || level >= t.levels) return false;
+    const bool cube = t.target == PipeTexTarget::kCube, vol = t.target == PipeTexTarget::k3D;
+    if (!t.driver_layout || t.pitch || is_depth(t.fmt) || !l.init(t.fmt, t.width, t.height, t.levels, vol ? t.depth : 1u) || level >= t.levels) return false;
     v.off = t.mem.vram + l.off[level], v.width = t.width >> level ? t.width >> level : 1u, v.height = t.height >> level ? t.height >> level : 1u, v.fmt = t.fmt;
-    const bool cube = t.target == PipeTexTarget::kCube;
-    v.slice = cube ? l.face() : l.off[level + 1] - l.off[level], v.texel = swizzled_texel, v.ctx = dev_of(self);
-    return v.off + v.slice * (cube ? 6u : 1u) <= self->vram_bytes;
+    v.depth = vol ? fm::max(t.depth >> level, 1u) : 1u;
+    v.slice = cube ? l.face() : vol ? 0u : l.off[level + 1] - l.off[level], v.texel = swizzled_texel, v.ctx = dev_of(self);
+    return v.off + (cube ? v.slice * 6u : l.off[level + 1] - l.off[level]) <= self->vram_bytes;
 }
 
 } // namespace

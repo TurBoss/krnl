@@ -152,9 +152,9 @@ bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
     const pipe::Sampler& sm = tb.samp;
     Layout l;
     const uint32_t fmt = tcl::tex_code(t.fmt);
-    const bool cube = t.target == PipeTexTarget::kCube;
-    if (!fmt || (t.target != PipeTexTarget::k2D && t.target != PipeTexTarget::k1D && !cube) || !t.driver_layout || !l.init(t.fmt, t.width, t.height, t.levels) ||
-        t.mem.vram > UINT32_MAX)
+    const bool cube = t.target == PipeTexTarget::kCube, vol = t.target == PipeTexTarget::k3D;
+    if (!fmt || (t.target != PipeTexTarget::k2D && t.target != PipeTexTarget::k1D && !cube && !vol) || !t.driver_layout ||
+        !l.init(t.fmt, t.width, t.height, t.levels, vol ? t.depth : 1u) || t.mem.vram > UINT32_MAX)
         return pipe_decline(*dev, "riva kelvin: texture", static_cast<uint32_t>(t.fmt));
     uint32_t base = fm::min(t.base_level, t.levels - 1u), last = fm::min(t.max_level, t.levels - 1u);
     if (last < base) last = base;
@@ -174,7 +174,7 @@ bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
     const float top = static_cast<float>(levels - 1);
     const float min_lod = pick ? static_cast<float>(pick) : fm::clamp(sm.min_lod - shift, 0.0f, top);
     const float max_lod = pick ? static_cast<float>(pick) : fm::clamp(sm.max_lod - shift, 0.0f, top);
-    const uint32_t w = fm::max(t.width >> base, 1u), h = fm::max(t.height >> base, 1u);
+    const uint32_t w = fm::max(t.width >> base, 1u), h = fm::max(t.height >> base, 1u), dp = vol ? fm::max(t.depth >> base, 1u) : 1u;
     uint32_t at = static_cast<uint32_t>(t.mem.vram) + l.off[base];
     if (at & (kTexAlign - 1)) { // the levels from the base on in the tail area of the unit
         const uint32_t len = l.off[base + levels] - l.off[base];
@@ -183,12 +183,13 @@ bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
         at = d->scratch_off + u * kTailBytes;
     }
     const uint32_t ws = wrap_code(sm.wrap[0]), wt = t.target == PipeTexTarget::k1D ? kv::kWrapEdge : wrap_code(sm.wrap[1]);
-    const uint32_t wr = cube ? wrap_code(sm.wrap[2]) : kv::kWrapEdge;
+    const uint32_t wr = cube || vol ? wrap_code(sm.wrap[2]) : kv::kWrapEdge;
     if (!ws || !wt || !wr) return pipe_decline(*dev, "riva kelvin: wrap mode");
     Unit& o = c.unit[u];
     o.offset = at;
-    o.format = kv::kTfDma0 | kv::kTfBorderColor | kv::kTf2d | (cube ? kv::kTfCubic : 0u) | fmt << kv::kTfFmtShift |
-               (cube ? t.levels : levels) << kv::kTfLevelsShift | fixed::log2_floor(w) << kv::kTfLog2UShift | fixed::log2_floor(h) << kv::kTfLog2VShift;
+    o.format = kv::kTfDma0 | kv::kTfBorderColor | (vol ? kv::kTf3d : kv::kTf2d) | (cube ? kv::kTfCubic : 0u) | fmt << kv::kTfFmtShift |
+               (cube ? t.levels : levels) << kv::kTfLevelsShift | fixed::log2_floor(w) << kv::kTfLog2UShift | fixed::log2_floor(h) << kv::kTfLog2VShift |
+               fixed::log2_floor(dp) << kv::kTfLog2PShift;
     o.wrap = ws | wt << 8 | wr << 16;
     o.enable = kv::kTeEnable | lod_fixed(max_lod) << kv::kTeMaxLodShift | lod_fixed(min_lod) << kv::kTeMinLodShift;
     uint32_t minf = tnl::min_filter(sm) == abi::PipeFilter::kLinear ? kv::kFilterLinear : kv::kFilterNearest;
@@ -199,7 +200,7 @@ bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
     const float* bc = sm.border;
     const float border[4] = {bc[0], bc[1], bc[2], t.fmt == PipeFmt::kB5G6R5Unorm ? 1.0f : bc[3]};
     o.border = fixed::pack_constant(border);
-    c.shader_op |= (cube ? kv::kShaderTextureCube : kv::kShaderTexture2d) << 5 * u;
+    c.shader_op |= (cube ? kv::kShaderTextureCube : vol ? kv::kShaderTexture3d : kv::kShaderTexture2d) << 5 * u;
     return true;
 }
 
@@ -455,7 +456,8 @@ bool kelvin_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
 
 void kelvin_pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
-    c.features = abi::kPipeFeatHw | abi::kPipeFeatTexCube;
+    c.features = abi::kPipeFeatHw | abi::kPipeFeatTexCube | abi::kPipeFeatTex3d;
+    c.max_tex3d_size = 1u << kMaxTex3dLog2, c.max_cube_size = 1u << kMaxTexLog2;
     c.max_tex_size = 1u << kMaxTexLog2, c.max_fs_units = kv::kUnits, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
     c.max_point_size = c.max_line_width = fm::bits(64.0f);
     c.env_ops = bit(PipeEnvOp::kReplace) | bit(PipeEnvOp::kModulate) | bit(PipeEnvOp::kAdd) | bit(PipeEnvOp::kAddSigned) | bit(PipeEnvOp::kInterpolate) |

@@ -131,7 +131,26 @@ template <class D> struct Tcl {
         uint32_t pitch = 0, rw = 0, rh = 0;
         bool cube = false; // six faces of face bytes each, s, t, r a direction
         uint32_t face = 0;
+        bool vol = false; // 3D: levels of 1 << lp slices, r wrapped by wr
+        uint32_t lp = 0, wr = 0;
     };
+    // A texel of a swizzled box (xemu swizzle.c generate_swizzle_masks): from bit 0 one bit of x, y, z in turn, each as
+    // long as its dimension has bits left
+    static uint32_t swz3(uint32_t w, uint32_t h, uint32_t d, uint32_t x, uint32_t y, uint32_t z) {
+        uint32_t mx = 0, my = 0, mz = 0;
+        for (uint32_t bit = 1, i = 1, j = 1, k = 1; i < w || j < h || k < d;) {
+            if (i < w) mx |= bit, bit <<= 1, i <<= 1;
+            if (j < h) my |= bit, bit <<= 1, j <<= 1;
+            if (k < d) mz |= bit, bit <<= 1, k <<= 1;
+        }
+        auto deposit = [](uint32_t v, uint32_t mask) {
+            uint32_t o = 0;
+            for (uint32_t b = 1; mask; b <<= 1)
+                if (mask & b) o |= v & 1 ? b : 0, v >>= 1, mask &= ~b;
+            return o;
+        };
+        return deposit(x, mx) | deposit(y, my) | deposit(z, mz);
+    }
     static bool tex_fmt_ok(uint32_t f) { return f == TC::kTfA8R8G8B8 || f == TC::kTfX8R8G8B8 || f == TC::kTfR5G6B5 || f == TC::kTfA4R4G4B4 || f == TC::kTfA1R5G5B5; }
     static uint32_t tex_cpp(uint32_t f) { return f == TC::kTfA8R8G8B8 || f == TC::kTfX8R8G8B8 ? 4 : 2; }
     Card::Rgba decode(const Tex& t, uint32_t v) {
@@ -148,14 +167,14 @@ template <class D> struct Tcl {
     uint32_t level_at(const Tex& t, uint32_t level) {
         uint32_t at = t.off;
         for (uint32_t l = 0;; ++l) {
-            const uint32_t size = std::max(1u << t.lw >> l, 1u) * std::max(1u << t.lh >> l, 1u) * t.cpp;
+            const uint32_t size = std::max(1u << t.lw >> l, 1u) * std::max(1u << t.lh >> l, 1u) * (t.vol ? std::max(1u << t.lp >> l, 1u) : 1u) * t.cpp;
             if (size > 16) at = (at + 63) & ~63u;
             if (l == level) return at;
             at += size;
         }
     }
     // A texel, or the border colour where the wrap mode leaves the image
-    bool texel(const Tex& t, uint32_t level, int x, int y, Card::Rgba& o) {
+    bool texel(const Tex& t, uint32_t level, int x, int y, Card::Rgba& o, int z = 0) {
         const int w = static_cast<int>(t.rect ? t.rw : std::max(1u << t.lw >> level, 1u)), h = static_cast<int>(t.rect ? t.rh : std::max(1u << t.lh >> level, 1u));
         auto wrap = [](int v, int n, uint32_t mode, bool& border) {
             switch (mode) {
@@ -171,18 +190,57 @@ template <class D> struct Tcl {
             }
         };
         bool border = false;
-        const int tx = wrap(x, w, t.ws, border), ty = wrap(y, h, t.wt, border);
+        const int d = t.vol ? static_cast<int>(std::max(1u << t.lp >> level, 1u)) : 1;
+        const int tx = wrap(x, w, t.ws, border), ty = wrap(y, h, t.wt, border), tz = t.vol ? wrap(z, d, t.wr, border) : 0;
         if (border) return o = Card::argb(t.border), true;
-        const uint32_t at = t.rect ? t.off + ty * t.pitch + tx * t.cpp : level_at(t, level) + Card::swz(w, h, tx, ty) * t.cpp;
+        const uint32_t at = t.rect ? t.off + ty * t.pitch + tx * t.cpp
+                            : t.vol ? level_at(t, level) + swz3(w, h, d, tx, ty, tz) * t.cpp : level_at(t, level) + Card::swz(w, h, tx, ty) * t.cpp;
         o = decode(t, c->load(at, t.cpp));
         return true;
     }
     // GL_CLAMP clamps the coordinate to [0, 1]: a linear filter reaches the border at the edges
-    void filter(const Tex& t, uint32_t level, double s, double tt, bool linear, double* o) {
+    void filter(const Tex& t, uint32_t level, double s, double tt, bool linear, double* o, double r = 0) {
         const double w = t.rect ? t.rw : std::max(1u << t.lw >> level, 1u), h = t.rect ? t.rh : std::max(1u << t.lh >> level, 1u);
         if (t.rect) s /= w, tt /= h;
         if (t.ws == TC::kWrapClampGl) s = std::clamp(s, 0.0, 1.0);
         if (t.wt == TC::kWrapClampGl) tt = std::clamp(tt, 0.0, 1.0);
+        if (t.vol) { // the two slices around r, each filtered as an image
+            const double d = std::max(1u << t.lp >> level, 1u);
+            if (t.wr == TC::kWrapClampGl) r = std::clamp(r, 0.0, 1.0);
+            const double z = r * d;
+            auto slice = [&](int iz, double* p) {
+                Card::Rgba q;
+                const int lw = static_cast<int>(w), lh = static_cast<int>(h);
+                auto tap = [&](int ix, int iy) { return texel(t, level, ix, iy, q, iz), q; };
+                const double x = s * w, y = tt * h;
+                if (!linear) {
+                    int ix = static_cast<int>(std::floor(x)), iy = static_cast<int>(std::floor(y));
+                    if (t.ws == TC::kWrapClampGl) ix = std::min(ix, lw - 1);
+                    if (t.wt == TC::kWrapClampGl) iy = std::min(iy, lh - 1);
+                    const Card::Rgba c0 = tap(ix, iy);
+                    for (int k = 0; k < 4; ++k) p[k] = c0.c[k];
+                    return;
+                }
+                const int x0 = static_cast<int>(std::floor(x - 0.5)), y0 = static_cast<int>(std::floor(y - 0.5));
+                const double fx = x - 0.5 - x0, fy = y - 0.5 - y0;
+                for (int k = 0; k < 4; ++k) p[k] = 0;
+                for (int i = 0; i < 4; ++i) {
+                    const Card::Rgba c0 = tap(x0 + (i & 1), y0 + (i >> 1));
+                    for (int k = 0; k < 4; ++k) p[k] += c0.c[k] * (i & 1 ? fx : 1 - fx) * (i >> 1 ? fy : 1 - fy);
+                }
+            };
+            if (!linear) {
+                int iz = static_cast<int>(std::floor(z));
+                if (t.wr == TC::kWrapClampGl) iz = std::min(iz, static_cast<int>(d) - 1);
+                return slice(iz, o);
+            }
+            const int z0 = static_cast<int>(std::floor(z - 0.5));
+            const double fz = z - 0.5 - z0;
+            double a[4], b[4];
+            slice(z0, a), slice(z0 + 1, b);
+            for (int k = 0; k < 4; ++k) o[k] = a[k] * (1 - fz) + b[k] * fz;
+            return;
+        }
         const double x = s * w, y = tt * h;
         Card::Rgba q;
         if (!linear) {
@@ -202,18 +260,18 @@ template <class D> struct Tcl {
         }
     }
     // The level of detail clamped, then magnification at 0 and below; *_MIPMAP_NEAREST rounds to the nearest level
-    void sample(const Tex& t, double s, double tt, double rho, double* o) {
+    void sample(const Tex& t, double s, double tt, double rho, double* o, double r = 0) {
         const double lambda = std::clamp(std::log2(std::max(rho, 1e-12)) + t.bias, t.min_lod, t.max_lod);
-        if (lambda <= 0) return filter(t, 0, s, tt, t.magf == TC::kFilterLinear, o);
+        if (lambda <= 0) return filter(t, 0, s, tt, t.magf == TC::kFilterLinear, o, r);
         const bool lin = t.minf == 2 || t.minf == 4 || t.minf == 6;
-        if (t.minf <= 2) return filter(t, 0, s, tt, lin, o);
+        if (t.minf <= 2) return filter(t, 0, s, tt, lin, o, r);
         const uint32_t last = t.levels - 1;
-        if (t.minf <= 4) return filter(t, std::min(static_cast<uint32_t>(std::max(std::ceil(lambda + 0.5) - 1, 0.0)), last), s, tt, lin, o);
+        if (t.minf <= 4) return filter(t, std::min(static_cast<uint32_t>(std::max(std::ceil(lambda + 0.5) - 1, 0.0)), last), s, tt, lin, o, r);
         const uint32_t a = std::min(static_cast<uint32_t>(lambda), last);
-        if (a == last) return filter(t, a, s, tt, lin, o);
+        if (a == last) return filter(t, a, s, tt, lin, o, r);
         const double fr = lambda - std::floor(lambda);
         double p[4], q[4];
-        filter(t, a, s, tt, lin, p), filter(t, a + 1, s, tt, lin, q);
+        filter(t, a, s, tt, lin, p, r), filter(t, a + 1, s, tt, lin, q, r);
         for (int k = 0; k < 4; ++k) o[k] = p[k] * (1 - fr) + q[k] * fr;
     }
 
@@ -432,9 +490,17 @@ template <class D> struct Tcl {
                     } else {
                         stq(cx, cy, u, s, tt), stq(qx, qy, u, s0, t0), stq(qx + 1, qy, u, sx, tx), stq(qx, qy + 1, u, sy, ty);
                     }
-                    const double rho = std::max(std::hypot((sx - s0) * tw, (tx - t0) * th), std::hypot((sy - s0) * tw, (ty - t0) * th));
+                    double rho = std::max(std::hypot((sx - s0) * tw, (tx - t0) * th), std::hypot((sy - s0) * tw, (ty - t0) * th)), r = 0;
+                    if (tu.vol) { // r over q, its derivative in the scale factor (GL 2.1 equation 3.17)
+                        double c[4], c0[4], c1[4], c2[4];
+                        strq(cx, cy, u, c), strq(qx, qy, u, c0), strq(qx + 1, qy, u, c1), strq(qx, qy + 1, u, c2);
+                        const double td = 1u << tu.lp, rx = (c1[2] / c1[3] - c0[2] / c0[3]) * td, ry = (c2[2] / c2[3] - c0[2] / c0[3]) * td;
+                        r = c[2] / c[3];
+                        rho = std::max(std::sqrt(std::pow((sx - s0) * tw, 2) + std::pow((tx - t0) * th, 2) + rx * rx),
+                                       std::sqrt(std::pow((sy - s0) * tw, 2) + std::pow((ty - t0) * th, 2) + ry * ry));
+                    }
                     double o[4];
-                    sample(tu, s, tt, rho, o);
+                    sample(tu, s, tt, rho, o, r);
                     for (int k = 0; k < 4; ++k) g.r[TC::kRcTexture0 + u].c[k] = o[k] / 255;
                     if (c->dbg && c->dbg(x, y)) fprintf(stderr, "DBG unit %u s %.5f t %.5f rho %.4f -> %.0f %.0f %.0f %.0f\n", u, s, tt, rho, o[0], o[1], o[2], o[3]);
                 }

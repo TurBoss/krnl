@@ -148,6 +148,7 @@ void open_card() {
     }
     if (kelvin()) { // four units with register combiners, every environment, a colour each, the polygon stipple
         g_rig.units = 4, g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 16, g_rig.cube_levels = true;
+        g_rig.slice_targets = false; // 3D levels are swizzled boxes, no layout of the render targets
         // the model sums the colours after the interpolators rounded them to 8 bits: a logic operation turns that step into other bits
         g_rig.scene = [](P::State& st, P::Fixed& f) {
             if (st.blend[0].logic) f.frag_flags &= ~abi::kPipeFragColorSum;
@@ -267,6 +268,12 @@ void test_notes() {
             m.wrap[0] = m.wrap[1] = m.wrap[2] = abi::PipeWrap::kClampToEdge, m.mip = abi::PipeMipFilter::kLinear;
             g_notes.clear();
             check(cube.mem.size && dev()->fixed_exact(dev(), *st) && g_notes.empty(), "%s: cube map without a note", card_name());
+            // 3D textures with all their levels, wrap R of their own
+            check((g_rig.caps.features & abi::kPipeFeatTex3d) && !(g_rig.caps.features2 & abi::kPipeFeat2Tex3dTarget), "%s: 3D textures", card_name());
+            st->tex[1][0].tex = make_texture(PipeTexTarget::k3D, 16, 8, PipeFmt::kB5G6R5Unorm, 5, kTexAt, 32);
+            m.wrap[2] = abi::PipeWrap::kMirroredRepeat;
+            g_notes.clear();
+            check(st->tex[1][0].tex.mem.size && dev()->fixed_exact(dev(), *st) && g_notes.empty(), "%s: 3D texture without a note", card_name());
         }
         printf("notes: %u states drawn in software\n", g_note_software);
         return;

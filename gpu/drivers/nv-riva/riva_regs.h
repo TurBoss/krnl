@@ -84,6 +84,7 @@ constexpr uint32_t kC1StencilEnable = 0x1;
 
 // Limits
 constexpr uint32_t kMaxTexLog2 = 11, kMaxLevels = 12, kTexAlign = 128, kMaxCoord = 4095;
+constexpr uint32_t kMaxTex3dLog2 = 9; // kelvin 3D textures, as nv30_screen.c gives NV3x (UNVERIFIED)
 constexpr uint32_t kPushBytes = 32u << 10;
 
 constexpr uint32_t kScratchBytes = 4096, kCursorBytes = 16u << 10;

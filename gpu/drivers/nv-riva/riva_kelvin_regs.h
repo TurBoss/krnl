@@ -69,6 +69,8 @@ constexpr uint32_t kShaderTexture2d = 1;
 // TEX_FORMAT CUBIC (nv20_3d.xml:441); TEXTURE_CUBE_MAP between rnndb's TEXTURE_2D 1 and PASS_THROUGH 4, in the order of
 // NV2A's texture modes (xemu pgraph/glsl/psh.c: NONE, PROJECT2D, PROJECT3D, CUBEMAP, PASSTHRU), UNVERIFIED
 constexpr uint32_t kTfCubic = 0x4, kShaderTextureCube = 3;
+// TEX_FORMAT DIMS 3 (nv20_tex_dims), the texture shader's 3D mode by the same order (PROJECT3D), UNVERIFIED
+constexpr uint32_t kTf3d = 0x30, kShaderTexture3d = 2;
 
 // Register combiners of kelvin
 constexpr uint32_t kRcAbBlueToAlpha = 0x80000; // RGB portion: the dot product of A and B to alpha as well (NV2A)
