@@ -2233,7 +2233,8 @@ void case_gs_stream_out() {
     g_where = base;
 }
 
-// A geometry shader with more outputs than vertex attributes, all read by the fragment shader (max_varyings)
+// A geometry shader with 16 vec4 inputs of 6 adjacent vertices, and with more outputs than vertex attributes,
+// all read by the fragment shader (max_varyings)
 void case_gs_limits() {
     const std::string base = g_where;
     std::vector<float> pos;
@@ -2249,6 +2250,29 @@ void case_gs_limits() {
         sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
         sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
     };
+    {
+        g_where = base + ", 16 inputs of adjacent vertices";
+        std::string vs = "#version 150\nin vec4 pos; in vec4 col;\n", gs, sum;
+        for (int k = 0; k < 16; ++k) vs += "out vec4 w" + std::to_string(k) + ";\n";
+        vs += "void main() { gl_Position = pos;\n";
+        for (int k = 0; k < 16; ++k)
+            vs += "  w" + std::to_string(k) + " = col * " + std::to_string(0.03 * (k + 1)) + " + pos.yxzw * " + std::to_string(0.01 * k) + ";\n";
+        vs += "}\n";
+        gs = "#version 150\nlayout(triangles_adjacency) in; layout(triangle_strip, max_vertices = 3) out;\n";
+        for (int k = 0; k < 16; ++k) gs += "in vec4 w" + std::to_string(k) + "[];\n";
+        // the adjacent vertex by a uniform: relative vertex indices
+        gs += "out vec4 v; uniform int sh;\nvoid main() { for (int i = 0; i < 3; ++i) { vec4 s = vec4(0.0);\n";
+        for (int k = 0; k < 16; ++k)
+            gs += "  s += w" + std::to_string(k) + "[2 * i] - w" + std::to_string(k) + "[(2 * i + 1 + sh) % 6] * 0.25;\n";
+        gs += "  v = s * 0.25; gl_Position = gl_in[2 * i].gl_Position; EmitVertex(); } }\n";
+        Prog pr;
+        if (!program(pr, vs.c_str(), kFsGs, gs.c_str())) return;
+        Scene sc;
+        scene(sc, pr);
+        set_i(pr, "sh", {2});
+        sc.draw(PipePrim::kTrianglesAdj, 48);
+        compare(sc, "16 inputs of adjacent vertices", 0);
+    }
     {
         g_where = base + ", 24 outputs";
         std::string gs = "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out;\nin vec4 vc[];\n",

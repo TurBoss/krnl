@@ -24,6 +24,10 @@ uint8_t spi_semantic(S::Sem sem, uint8_t index) {
 
 namespace {
 
+// GS R0.xyw, R1.xyz: ESGS ring dword offsets of the vertices (UNVERIFIED: Mesa sfn_shader_gs.cpp:133)
+constexpr uint8_t kGsVtx[6][2] = {{0, 0}, {0, 1}, {0, 3}, {1, 0}, {1, 1}, {1, 2}};
+constexpr uint32_t kGsInputGprs = 24; // most GPRs of GS inputs kept for all vertices
+
 using S::File;
 using S::Op;
 using S::Sem;
@@ -108,7 +112,7 @@ public:
                 (m_.code[i + 1].op == Op::kBreak || m_.code[i + 1].op == Op::kCont)) {
                 // if (c) break: the lanes with c leave by the predicate of an ALU_BREAK / ALU_CONTINUE clause
                 for (uint32_t k = 0; k < 3; ++k) pre_[k] = -1;
-                if (in_->src[0].rel != S::kNoRel && !preload(0)) return err_;
+                if (fetched(in_->src[0]) && !preload(0)) return err_;
                 if (const char* e = leave(m_.code[i + 1].op, raw(0, 0))) return e;
                 i += 2;
                 continue;
@@ -141,6 +145,9 @@ private:
     const char* err_ = nullptr;
     uint32_t nv_ = 0, ebase_ = 0; // GS: vertices of an input primitive, GPR of the export base (vec4s, .x)
     gpu::Vec<uint8_t> gs_pv_;     // GS: input i holds nv_ GPRs, one per vertex
+    gpu::Vec<uint8_t> gs_slot_;   // GS: ESGS ring vec4 of input i
+    bool gs_lazy_ = false;        // GS: inputs fetched where read, the vertex offsets at voff_ .x
+    uint32_t voff_ = 0;
     const S::Inst* in_ = nullptr;
     gpu::Vec<uint8_t> in_gpr_;
     uint32_t temp_base_ = 0, out_base_ = 0, flag_ = 0, pid_ = 0, scratch_base_ = 0, scratch_top_ = 0;
@@ -203,7 +210,12 @@ private:
             // R0.xyw, R1.xyz: ESGS ring dword offsets of the vertices, R0.z the primitive id (UNVERIFIED: Mesa
             // sfn_shader_gs.cpp:133)
             nv_ = S::gs_prim_vertices(m_.gs_in), next = 2;
-            if (!gs_pv_.resize(m_.inputs.size())) return "out of memory";
+            if (!gs_pv_.resize(m_.inputs.size()) || !gs_slot_.resize(m_.inputs.size())) return "out of memory";
+            uint32_t slots = 0;
+            for (const S::Io& io : m_.inputs) slots += io.sem != Sem::kPrimitiveId && io.sem != Sem::kInvocationId;
+            // all vertices in GPRs would crowd out the other stages of the shared register file
+            gs_lazy_ = slots * nv_ > kGsInputGprs;
+            slots = 0;
             for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
                 const S::Io& io = m_.inputs[i];
                 in_gpr_[i] = static_cast<uint8_t>(next);
@@ -211,8 +223,10 @@ private:
                     ++next, info_.gs_prim_id |= io.sem == Sem::kPrimitiveId;
                     continue;
                 }
-                gs_pv_[i] = 1, next += nv_;
+                gs_pv_[i] = 1, gs_slot_[i] = static_cast<uint8_t>(slots++);
+                if (!gs_lazy_) next += nv_;
             }
+            if (gs_lazy_) voff_ = next, next += nv_;
         } else if (vs_) {
             for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
                 const S::Io& io = m_.inputs[i];
@@ -424,6 +438,11 @@ private:
         return r;
     }
 
+    // Sources that preload() puts into a scratch GPR first
+    bool fetched(const S::Src& s) const {
+        return s.rel != S::kNoRel || (gs_lazy_ && s.file == File::kInput && gs_pv_[s.index]);
+    }
+
     // In-range test and clamped element of a relative index: valid.y = inrange, .z = index
     void index_clamp(uint32_t rel, uint8_t comp, uint32_t off, uint32_t len, uint32_t g) {
         Src idx = isa::gpr(temp_base_ + rel, comp);
@@ -440,6 +459,34 @@ private:
     // buffer (AR does not index kcache constants, R600 ISA table 4.2), arrays of temporaries through AR.X
     bool preload(uint32_t k) {
         const S::Src& s = in_->src[k];
+        if (gs_lazy_ && s.file == File::kInput && gs_pv_[s.index]) { // the vertex's vec4 from the ESGS ring
+            const uint32_t v = scratch();
+            isa::Fetch f;
+            f.resource = o_.ring_resource, f.fetch_type = 2, f.dst = static_cast<uint8_t>(v);
+            f.offset = static_cast<uint16_t>(16 * gs_slot_[s.index]);
+            f.format = 34, f.num_format = 1, f.mega = 16; // FMT_32_32_32_32 integer: the raw words
+            for (uint32_t c = 0; c < 4; ++c) f.dst_sel[c] = S::swz_comp(s.swizzle, static_cast<uint8_t>(c));
+            uint32_t g = 0;
+            if (s.rel == S::kNoRel) {
+                const uint32_t n = s.buf < nv_ ? s.buf : 0u;
+                f.src = kGsVtx[n][0], f.src_sel[0] = kGsVtx[n][1];
+            } else { // the offset of the vertex chosen at run time
+                g = scratch();
+                index_clamp(s.rel, s.rel_comp, s.buf, nv_, g);
+                p_.mova(isa::gpr(g, 2));
+                isa::Alu x;
+                x.inst = isa::kMov, x.dst = static_cast<uint8_t>(g), x.chan = 3, x.nsrc = 1;
+                x.src[0] = Src{static_cast<uint16_t>(voff_), 0, false, false, 0, true};
+                x.rel_span = static_cast<uint8_t>(nv_);
+                p_.alu(x);
+                f.src = static_cast<uint8_t>(g), f.src_sel[0] = 3;
+            }
+            p_.fetch(f, true);
+            if (s.rel != S::kNoRel)
+                for (uint32_t c = 0; c < 4; ++c) o3(isa::kCndEInt, R{v, c}, isa::gpr(g, 1), isa::zero(), isa::gpr(v, c));
+            pre_[k] = static_cast<int32_t>(v);
+            return true;
+        }
         if (gs_ && s.file == File::kInput) { // a vertex chosen at run time
             if (!gs_pv_[s.index]) return err_ = "relative input of no vertex", false;
             const uint32_t g = scratch(), v = scratch();
@@ -552,22 +599,22 @@ private:
         if (gs_) {
             // the inputs of every vertex from the ESGS ring: a VTX fetch of resource stride 4 at the vertex's dword
             // offset (UNVERIFIED: Mesa r600_state.c:1756, sfn_shader_gs.cpp:332)
-            static constexpr uint8_t kSel[6][2] = {{0, 0}, {0, 1}, {0, 3}, {1, 0}, {1, 1}, {1, 2}};
             uint32_t slot = 0;
             for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
                 if (!gs_pv_[i]) {
                     o1(isa::kMov, R{in_gpr_[i], 0}, m_.inputs[i].sem == Sem::kPrimitiveId ? isa::gpr(0, 2) : isa::zero());
                     continue;
                 }
-                for (uint32_t v = 0; v < nv_; ++v) {
+                for (uint32_t v = 0; v < nv_ && !gs_lazy_; ++v) {
                     isa::Fetch f;
-                    f.resource = o_.ring_resource, f.src = kSel[v][0], f.src_sel[0] = kSel[v][1], f.fetch_type = 2;
+                    f.resource = o_.ring_resource, f.src = kGsVtx[v][0], f.src_sel[0] = kGsVtx[v][1], f.fetch_type = 2;
                     f.dst = static_cast<uint8_t>(in_gpr_[i] + v), f.offset = static_cast<uint16_t>(16 * slot);
                     f.format = 34, f.num_format = 1, f.mega = 16; // FMT_32_32_32_32 integer: the raw words
                     p_.fetch(f, true);
                 }
                 ++slot;
             }
+            for (uint32_t v = 0; v < nv_ && gs_lazy_; ++v) o1(isa::kMov, R{voff_ + v, 0}, isa::gpr(kGsVtx[v][0], kGsVtx[v][1]));
             o1(isa::kMov, R{ebase_, 0}, isa::zero());
             // R6xx: a cut first, Mesa's workaround for GS threads without output (UNVERIFIED: sfn_shader_gs.cpp:157)
             if (o_.chip == isa::Chip::kR600) p_.cf(isa::kCfCutVertex);
@@ -1241,7 +1288,7 @@ private:
         const S::OpInfo& oi = S::op_info(in.op);
         for (uint32_t k = 0; k < 3; ++k) pre_[k] = -1;
         for (uint32_t k = 0; k < oi.srcs; ++k)
-            if (in.src[k].rel != S::kNoRel && !preload(k)) return err_;
+            if (fetched(in.src[k]) && !preload(k)) return err_;
         if (oi.cls == S::OpClass::kCtl) return control(in);
         switch (in.op) {
         case Op::kDp2: case Op::kDp3: case Op::kDp4: return dot(in);
