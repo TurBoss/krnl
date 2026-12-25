@@ -9,6 +9,8 @@ import time
 
 class RivrConsole:
     prompt = b"krnl-test$ "
+    # Any server's log line, which can land anywhere in an echoed command, even inside a word
+    log_lines = rb"(?:\[[^\]\n]{1,40}\] [^\n]*\n)*"
 
     def __init__(self, guest, login=None):
         """login: name and password, if the console asks who it is"""
@@ -73,12 +75,18 @@ class RivrConsole:
         # Boot messages can land anywhere in the echoed line. Block-device
         # announcements have a device prefix instead of a server tag.
         output = re.sub(rb"(?:\[(?:kern|user #\d+|rshd|i2c)\] |blk\d+: )[^\n]*\n", b"", body)
-        _, echo, output = output.partition(line.encode() + b"\n")
+        echo = re.search(self.echo_pattern(line), output)
         if not echo:
             raise RuntimeError(f"missing echo for {line!r}: {body[-1200:]!r}")
+        output = output[echo.end():]
         if b"user fault isolated!" in body or b"no free page: killing task" in body:
             raise RuntimeError(f"{line}: {body[-1200:]!r}")
         return b"\n" + output, body
+
+    @classmethod
+    def echo_pattern(cls, line):
+        """The echo of line, with log lines allowed between its characters and before its newline"""
+        return cls.log_lines.join(re.escape(bytes([c])) for c in line.encode()) + cls.log_lines + b"\n"
 
     @staticmethod
     def signal_log(body):
