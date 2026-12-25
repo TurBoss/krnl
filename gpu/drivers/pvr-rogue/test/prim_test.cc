@@ -717,8 +717,11 @@ void stipple_units() {
     full.prim = abi::PipePrim::kTriangles, full.count = 3, full.fs = Fs::kAllUnits, full.decline = "polygon stipple fragment shader";
     full.rs.flags |= abi::kPipeRsPolyStipple;
     run_case(full, random_verts(3, true, 1.0f, 1, 1));
+    // forced early tests are known by a discard under early_depth (without one they are the linker's own, made late)
     Case early("stipple with early fragment tests");
-    early.prim = abi::PipePrim::kTriangles, early.count = 3, early.early = true, early.decline = "polygon stipple fragment shader";
+    Sh* ek = fs_shader(Fs::kColor, S::Interp::kSmooth, true);
+    ek->m.emit(S::Op::kKill, {}, S::msrc(ek->m.imm_f(1.0f, 1.0f, 1.0f, 1.0f)));
+    early.prim = abi::PipePrim::kTriangles, early.count = 3, early.fs_sh = ek, early.decline = "polygon stipple fragment shader";
     early.rs.flags |= abi::kPipeRsPolyStipple;
     run_case(early, random_verts(3, true, 1.0f, 1, 1));
 }

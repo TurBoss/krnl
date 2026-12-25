@@ -296,7 +296,14 @@ bool point_aa_fs(const S::Module& in, S::Module& out) {
 bool poly_stipple_fs(const S::Module& in, S::Module& out, uint32_t units, uint8_t* unit) {
     using S::Op;
     out = S::Module{};
-    if (in.stage != S::Stage::kFragment || in.early_depth || !out.copy_header(in)) return false;
+    // early_depth of a shader that has nothing to run late was derived (glsl lower.cc early_tests), else forced
+    bool late = false;
+    for (const S::Inst& i : in.code) late |= i.op == Op::kKill;
+    for (const S::Io& o : in.outputs) late |= o.sem == S::Sem::kDepth || o.sem == S::Sem::kSampleMask;
+    for (const S::StorageBuf& b : in.sbufs) late |= b.writes;
+    for (const S::Image& i : in.images) late |= i.writes;
+    if (in.stage != S::Stage::kFragment || (in.early_depth && late) || !out.copy_header(in)) return false;
+    out.early_depth = false;
     uint32_t u = 0;
     for (; u < units; ++u) {
         bool used = false;
