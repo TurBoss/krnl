@@ -1258,7 +1258,7 @@ bool Interpreter::run_region(Region& r, uint32_t& instructions) {
     }
     const uint32_t looped = static_cast<uint32_t>(start - _state.budget);
     instructions = looped + r.blocks[0].count;
-    r.executed += instructions;
+    _jit.account(r, last_region, instructions);
     return _g.rip != rip || looped > r.blocks[0].loop;
 }
 

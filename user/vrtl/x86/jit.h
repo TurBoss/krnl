@@ -119,6 +119,11 @@ public:
         if (d.code == r.code) d = JitState::Dispatch{};
         unlink_rip(r.rip);
     }
+    void account(Region& entry, const Region* last, uint32_t insns) {
+        Region& r = last ? *const_cast<Region*>(last) : entry;
+        r.executed += insns;
+        if (r.tier == 1 && r.executed >= kTier2Insns) evict_dispatch(r);
+    }
     uintptr_t dispatch_tag_for(uint32_t base, uint32_t limit, const JitShape& shape);
     void register_dispatch(const Region& r, uint32_t cs_limit);
 
@@ -236,7 +241,7 @@ private:
     std::unordered_map<uint32_t, uint64_t> _code_vas{}; // addresses of such instructions
     std::vector<uint8_t> _code_pages{};      // by guest physical page
     std::vector<uint8_t> _code_map{};        // 64-byte code map for direct RAM
-    std::unordered_map<uint32_t, std::array<uint8_t, kPage / 8u>> _page_bits{}; // exact 1-bit-per-byte immutable code map
+    std::unordered_map<uint32_t, std::array<uint64_t, kPage / 64u>> _page_bits{}; // exact 1-bit-per-byte immutable code map
     std::unordered_map<uint32_t, std::vector<Region*>> _page_regions{};         // regions touching each physical page
     std::deque<void (*)(JitState*)> _link_pool{};
     std::unordered_map<uint32_t, std::vector<void (**)(JitState*)>> _links_by_rip{};

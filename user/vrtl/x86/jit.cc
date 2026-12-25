@@ -402,9 +402,14 @@ bool Jit::has_code_bytes(uint64_t gpa, uint32_t bytes) const {
         const uint32_t chunk = std::min<uint32_t>(bytes - done, kPage - off);
         if (const auto it = _page_bits.find(pg); it != _page_bits.end()) {
             const auto& bits = it->second;
-            for (uint32_t i = 0; i < chunk; ++i) {
-                const uint32_t b = off + i;
-                if (bits[b >> 3] & (1u << (b & 7u))) return true;
+            const uint32_t end = off + chunk - 1u, w0 = off >> 6, w1 = end >> 6;
+            const uint64_t m0 = ~uint64_t{0} << (off & 63u), m1 = ~uint64_t{0} >> (63u - (end & 63u));
+            if (w0 == w1) {
+                if (bits[w0] & (m0 & m1)) return true;
+            } else {
+                if ((bits[w0] & m0) || (bits[w1] & m1)) return true;
+                for (uint32_t w = w0 + 1u; w < w1; ++w)
+                    if (bits[w]) return true;
             }
         }
         done += chunk;
@@ -458,7 +463,7 @@ void Jit::mark_code_range(Region& r, uint64_t gpa, uint32_t bytes) {
         auto& bits = _page_bits[pg];
         for (uint32_t i = 0; i < chunk; ++i) {
             const uint32_t b = off + i;
-            bits[b >> 3] = static_cast<uint8_t>(bits[b >> 3] | (1u << (b & 7u)));
+            bits[b >> 6] |= uint64_t{1} << (b & 63u);
         }
         auto& list = _page_regions[pg];
         if (std::find(list.begin(), list.end(), &r) == list.end()) list.push_back(&r);
@@ -475,7 +480,7 @@ void Jit::rebuild_page_bits(uint32_t pg) {
         if ((gpa >> JitState::kPageShift) != pg) return;
         const uint32_t off = static_cast<uint32_t>(gpa & (kPage - 1u));
         const uint32_t end = std::min<uint32_t>(kPage, off + bytes);
-        for (uint32_t b = off; b < end; ++b) bits[b >> 3] = static_cast<uint8_t>(bits[b >> 3] | (1u << (b & 7u)));
+        for (uint32_t b = off; b < end; ++b) bits[b >> 6] |= uint64_t{1} << (b & 63u);
     };
     for (const Region* const r : it->second) {
         if (!r->code || !r->verified_gen) continue;
