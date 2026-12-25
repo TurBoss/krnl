@@ -332,11 +332,17 @@ half the scenes (`dx-faces`). Then random blits and copies the same way, half of
 formats (`dx-formats`: from and to the norm, snorm, float and packed float ones, between integer formats of one kind;
 one unit in the last place of the target apart, filtered ones 1/255), a draw to an integer target with blending
 asked for, a 2D array target of three layers cleared whole, cleared through a colour mask and drawn by a GS to the
-layer of each primitive, and random vertex programs through emitter, decoder and interpreter. A draw the driver leaves out (no
+layer of each primitive, a mipmapped cube map (and a cube array with SM4.1) without seamless filtering sampled by tex,
+txb, txl and txd in the FS and tex in the VS over directions through all faces (each byte within 2), and random vertex
+programs through emitter, decoder and interpreter. The model fails resource declarations of another dimension than
+their views. Mutation sample of the GL 3.x code (`run_svga.sh 200 5` per mutant, ASan reports count as kills):
+`sm4.cc` 22 of 23 killed (one equivalent: a masked component), `pipe.cc` 16 of 22 (left: error paths, multiview and
+stores never generated, targets of different layer counts), `query.cc` 11 of 25 (left: pending results, fence queries
+and device failures; the model completes every query at submission). A draw the driver leaves out (no
 whole primitive) must leave the reference unchanged. Draws with smooth lines write no depth: their lines overlap by
 a pixel's fringe at shared vertices and crossings, at depths that differ in the last bits in either pipeline.
 `test/run_sm4.sh` tests the decoder alone (1252 checks, 16000 fuzzed streams, a GS run on the interpreter).
-`run_svga.sh 3000 5` (70798 checks): 750 scenes, 1876 draws (1037 through the driver's GS, 55 in two face passes, 244
+`run_svga.sh 3000 5` (71187 checks): 750 scenes, 1876 draws (1037 through the driver's GS, 55 in two face passes, 244
 stippled strips and loops), 749 exact, 4 of 3.3 M pixels apart; 263 scenes with stream output (482 draws, 86 appended,
 97 discarded, 193 filling a buffer), 251 with queries (1303 device intervals), all samples alike; 187 scenes with the line
 devcaps, 448 draws (121 through the GS, 14 in two face passes, 57 stippled strips), all 0.8 M pixels the same; 187

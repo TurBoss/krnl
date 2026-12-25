@@ -2031,6 +2031,115 @@ void test_gs_layers(fb::FbDev* b) {
     S::bo_give(d, tbo), S::bo_give(d, vbo);
 }
 
+// Cube maps without seamless filtering: a mipmapped cube map, and a cube array with SM4.1, sampled by tex, txb, txl and
+// txd in the FS and tex in the VS over directions through all faces (each a fifth of the target), every byte within 2
+// of the reference
+void test_cube_faces(fb::FbDev* b) {
+    S::SvgaDev& d = S::dev(b);
+    constexpr uint32_t kOps = 5, W = 32, kQ = 32, H = kOps * kQ, kSize = 64, kLevels = 7, kBpp = 4;
+    const size_t tbytes = size_t{W} * H * kBpp;
+    // Direction (and cube) at the corners of each fifth: x, y and z major of both signs, cubes beyond the last
+    const float v[] = {-1, -1, 0, 1, -1.2f, -1.0f, 0.8f, -0.4f,  3, -1, 0, 1, 3.8f, -0.4f, -2.6f, 3.2f,
+                       -1, 3, 0, 1, -0.4f, 3.8f, -2.0f, 6.2f};
+    std::mt19937 rng(91);
+    for (const bool arr : {false, true}) {
+        if (arr && !S::px(d).sm41) continue;
+        P::Texture t;
+        t.fmt = PipeFmt::kR8G8B8A8Unorm, t.target = arr ? abi::PipeTexTarget::kCubeArray : abi::PipeTexTarget::kCube;
+        t.width = t.height = kSize, t.depth = arr ? 18 : 6, t.levels = kLevels, t.driver_layout = true;
+        const uint64_t bytes = b->pipe_tex_size(b, t);
+        S::SysBo* xbo = S::bo_take(d, static_cast<uint32_t>(bytes));
+        S::SysBo* rbo = S::bo_take(d, static_cast<uint32_t>(tbytes));
+        S::SysBo* vbo = S::bo_take(d, 4096);
+        check(xbo && rbo && vbo, "buffers of the cube faces test");
+        if (!xbo || !rbo || !vbo) return;
+        t.mem = {xbo->off, bytes};
+        P::Texture r = t;
+        r.driver_layout = false;
+        const uint64_t rbytes = P::linear_size(t.fmt, t.target, kSize, kSize, t.depth, kLevels);
+        std::vector<uint8_t> ref(tbytes + rbytes + sizeof(v));
+        r.mem = {tbytes, rbytes};
+        for (uint32_t l = 0; l < kLevels; ++l)
+            for (uint32_t z = 0; z < t.depth; ++z) {
+                const uint32_t lw = std::max(kSize >> l, 1u);
+                std::vector<uint8_t> px(size_t{lw} * lw * kBpp);
+                for (uint8_t& c : px) c = static_cast<uint8_t>(rng());
+                check(b->pipe_tex_write(b, t, l, z, 0, 0, lw, lw, px.data()), "cube level %u layer %u written", l, z);
+                memcpy(&ref[tbytes + P::linear_offset(r, l, z)], px.data(), px.size());
+            }
+        P::Texture ct;
+        ct.fmt = PipeFmt::kR8G8B8A8Unorm, ct.width = W, ct.height = H, ct.driver_layout = true, ct.mem = {rbo->off, tbytes};
+        std::vector<uint8_t> clear(tbytes, 0);
+        check(b->pipe_tex_write(b, ct, 0, 0, 0, 0, W, H, clear.data()), "cube faces target cleared");
+        check(b->pipe_write(b, vbo->off, v, sizeof(v)), "vertices written");
+        memcpy(&ref[tbytes + rbytes], v, sizeof(v));
+        const SH::TexTarget tg = arr ? SH::TexTarget::kCubeArray : SH::TexTarget::kCube;
+        SH::Module vs, vt; // vt: the texel at the vertex's direction
+        for (SH::Module* m : {&vs, &vt}) {
+            m->stage = SH::Stage::kVertex;
+            const uint32_t i1 = m->input(SH::Sem::kGeneric, 1), o0 = m->output(SH::Sem::kGeneric, 0);
+            m->emit(SH::Op::kMov, SH::odst(m->output(SH::Sem::kPosition)), SH::isrc(m->input(SH::Sem::kGeneric, 0)));
+            if (m == &vs) m->emit(SH::Op::kMov, SH::odst(o0), SH::isrc(i1));
+            else {
+                m->sampler(0, tg);
+                SH::Inst& vi = m->emit(SH::Op::kTex, SH::odst(o0), SH::isrc(i1));
+                vi.unit = 0, vi.target = tg;
+            }
+        }
+        P::State st, rs;
+        P::Sampler sm;
+        sm.min = sm.mag = abi::PipeFilter::kLinear, sm.mip = abi::PipeMipFilter::kLinear, sm.cube_faces = true;
+        sm.wrap[0] = abi::PipeWrap::kRepeat, sm.wrap[1] = abi::PipeWrap::kMirroredRepeat, sm.wrap[2] = abi::PipeWrap::kClampToEdge;
+        st.tex[P::kStageFs][0] = st.tex[0][0] = {t, sm}, rs.tex[P::kStageFs][0] = rs.tex[0][0] = {r, sm};
+        st.ncolor = rs.ncolor = 1;
+        P::Surface& c = st.color[0];
+        c.mem = ct.mem, c.width = W, c.height = H, c.fmt = ct.fmt, c.tex_width = W, c.tex_height = H;
+        P::Surface& rc = rs.color[0];
+        rc.mem = {0, tbytes}, rc.width = W, rc.height = H, rc.pitch = W * kBpp, rc.fmt = ct.fmt;
+        for (P::State* s : {&st, &rs}) {
+            s->nattrib = 2, s->attrib[0] = {0, 0, PipeFmt::kR32G32B32A32Float, 0}, s->attrib[1] = {1, 0, PipeFmt::kR32G32B32A32Float, 16};
+            s->vb[0].stride = 32;
+        }
+        st.vb[0].mem = {vbo->off, sizeof(v)}, rs.vb[0].mem = {tbytes + rbytes, sizeof(v)};
+        for (uint32_t k = 0; k < kOps; ++k) {
+            SH::Module fs;
+            fs.stage = SH::Stage::kFragment;
+            const uint32_t in = fs.input(SH::Sem::kGeneric, 0), o = fs.output(SH::Sem::kColor, 0), dx = fs.temp(), dy = fs.temp();
+            SH::Inst* ti = nullptr;
+            if (k < 4) fs.sampler(0, tg);
+            if (k == 4) fs.emit(SH::Op::kMov, SH::odst(o), SH::isrc(in));
+            else if (k == 0) ti = &fs.emit(SH::Op::kTex, SH::odst(o), SH::isrc(in));
+            else if (k == 1) ti = &fs.emit(SH::Op::kTxb, SH::odst(o), SH::isrc(in), SH::msrc(fs.imm_f(0.7f, 0, 0, 0)));
+            else if (k == 2) ti = &fs.emit(SH::Op::kTxl, SH::odst(o), SH::isrc(in), SH::msrc(fs.imm_f(1.6f, 0, 0, 0)));
+            else if (k == 3) {
+                fs.emit(SH::Op::kDdx, SH::rdst(dx), SH::isrc(in));
+                fs.emit(SH::Op::kDdy, SH::rdst(dy), SH::isrc(in));
+                fs.emit(SH::Op::kMul, SH::rdst(dy), SH::rsrc(dy), SH::msrc(fs.imm_f(3, 3, 3, 3)));
+                ti = &fs.emit(SH::Op::kTxd, SH::odst(o), SH::isrc(in), SH::rsrc(dx), SH::rsrc(dy));
+            }
+            if (ti) ti->unit = 0, ti->target = tg;
+            SH::Module& v0 = k == 4 ? vt : vs;
+            st.vs = b->pipe_shader_create(b, v0), st.vs_ir = rs.vs_ir = &v0;
+            st.fs = b->pipe_shader_create(b, fs), st.fs_ir = rs.fs_ir = &fs;
+            st.vp = rs.vp = {0, static_cast<float>(k * kQ), static_cast<float>(W), static_cast<float>(kQ), 0, 1};
+            P::Draw dr;
+            dr.prim = abi::PipePrim::kTriangles, dr.count = 3;
+            check(st.vs && st.fs && b->pipe_draw_supported(b, st, dr) && b->pipe_draw(b, st, dr), "cube faces draw %u", k);
+            check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), rs, dr, nullptr, nullptr), "reference of cube faces draw %u", k);
+            b->hw_wait_idle(b);
+            b->pipe_shader_destroy(b, st.fs), b->pipe_shader_destroy(b, st.vs);
+        }
+        std::vector<uint8_t> got(tbytes);
+        check(b->pipe_tex_read(b, ct, 0, 0, 0, 0, W, H, got.data()), "cube faces target read");
+        for (uint32_t k = 0; k < kOps; ++k) {
+            uint32_t bad = 0;
+            for (size_t q = k * tbytes / kOps; q < (k + 1) * tbytes / kOps; ++q) bad += std::abs(int{got[q]} - int{ref[q]}) > 2;
+            check(!bad, "%s faces by op %u: %u bytes apart", arr ? "cube array" : "cube map", k, bad);
+        }
+        S::bo_give(d, xbo), S::bo_give(d, rbo), S::bo_give(d, vbo);
+    }
+}
+
 // hw_lines: the device offers line stipple and widths (V:159-161), else the driver's GS draws them. evict: bounds of
 // state objects and shaders small enough for the driver to destroy and define them again all the time. msaa: SM4.1,
 // CAP2_DX2 and 2x and 4x multisampling (V:326-328), every scene on multisampled targets
@@ -2146,6 +2255,7 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
     test_blits(b, rng, scenes);
     test_int_blend(b);
     test_gs_layers(b);
+    test_cube_faces(b);
     // Differences come from rounding where the D3D path computes the same values in another order (y flip, depth range,
     // vertex order of split primitives): edge pixels and depth ties
     const double rate = ds.pixels ? static_cast<double>(ds.differ) / ds.pixels : 0;

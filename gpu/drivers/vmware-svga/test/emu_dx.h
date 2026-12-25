@@ -769,6 +769,14 @@ struct DxModel {
         const bool svol = sf.flags & (1u << 15), scube = sf.flags & 1u;
         if (dim != 1 && ((dim == 4) != svol || (dim == 5 && !scube) || (dim == 2 && scube)))
             return g.fail("view dimension of the surface", dim), false;
+        // the shader's resource declaration has the view's dimension (D3D11 leaves others undefined)
+        using ST = gpu::shader::TexTarget;
+        const uint32_t want = target == ST::kBuffer ? 1u
+                            : target == ST::k1D || target == ST::k1DArray || target == ST::kShadow1D || target == ST::kShadow1DArray ? 2u
+                            : target == ST::k3D ? 4u
+                            : target == ST::kCube || target == ST::kCubeArray || target == ST::kShadowCube || target == ST::kShadowCubeArray ? 5u
+                                                                                                                              : 3u;
+        if (dim != want) return g.fail("resource declaration of another dimension than its view", dim), false;
         tx.width = sf.w, tx.height = sf.h, tx.levels = sf.levels;
         if (dim == 1) { // buffers: the elements of a 1D texture
             tx.target = T::kBuffer, tx.width = d[4], tx.height = 1, tx.levels = 1, tx.depth = 1;
@@ -790,7 +798,6 @@ struct DxModel {
                 }
             tx.mem = {o, total};
         }
-        (void)target;
         if (dim == 1 || sf.samples > 1) return true; // no sampler: fetches only
         const uint32_t sv = st.samp[t][unit];
         if (sv == kInvalid || !obj[7].count(sv)) return g.fail("sampler", unit), false;
