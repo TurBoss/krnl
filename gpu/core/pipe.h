@@ -345,6 +345,10 @@ struct Blit {
     Rect cut; // software, w 0: all of clip; else only the pixels of clip within cut are written, sampled as for all of it
     uint32_t mask = abi::kPipeBlitColor;
     abi::PipeFilter filter = abi::PipeFilter::kNearest;
+    // Linear filter between 3D slices: the colour of slice src1, the one after the source, weighted zw in (0, 1); drivers
+    // that do not filter in z are given the nearer slice instead
+    const Surface* src1 = nullptr;
+    float zw = 0;
 };
 inline bool unscaled(const Blit& b) {
     const int64_t w = int64_t{b.dst[2]} - b.dst[0], h = int64_t{b.dst[3]} - b.dst[1];
