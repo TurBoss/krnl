@@ -1339,6 +1339,16 @@ endif
 	@dd if=$(IMAGE_DIR)/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,2048 * $(EXT2_SIZE_MIB)); f.write(bytes(16)+p2+bytes(32)+b"\x55\xaa"); f.close()'
 
+# USB stick for a PC BIOS with GRUB, kernel and programs: make ARCH=x86 INTERACTIVE=1 GUI=1 usb-image [NETWORK=file] [USB_MIB=n]
+USB_MIB ?= 256
+ifeq ($(ARCH),x86)
+.PHONY: usb-image
+usb-image: build/x86/usb.img
+build/x86/usb.img: $(TARGET) $(DISK_IMG) scripts/mk-usb-image.sh $(NETWORK) FORCE
+	@llvm-strip --strip-debug -o build/x86/krnl-usb.elf $(TARGET)
+	@scripts/mk-usb-image.sh build/x86/krnl-usb.elf $(IMAGE_DIR)/ext2root $@ $(USB_MIB) $(NETWORK)
+endif
+
 LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
 	$(USER_DIR)/libusr_alloc.o \

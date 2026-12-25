@@ -53,6 +53,18 @@ mode alone. Keep it within the first 127 bytes of the kernel command line.
 On x86_64 check the VBE framebuffer line in `dmesg` and the active mode in
 `cat /dev/fb0/ctl` after starting `gpu-srv`. UEFI uses its own graphics path.
 
+### USB stick for 32-bit PCs
+
+```
+make ARCH=x86 INTERACTIVE=1 GUI=1 NETWORK=<file> usb-image
+sudo dd if=build/x86/usb.img of=/dev/sdX bs=4M conv=fsync
+```
+
+The image has GRUB for a PC BIOS, the kernel and an ext2 root volume with the programs, 256 MiB or `USB_MIB=`.
+`NETWORK=` is optional: the file becomes `/etc/network` ([networking.md](networking.md)), only readable by root. Do not
+pass on an image with a passphrase. The boot menu also has 1024×768 and VGA text, for a display that stays dark.
+Needs `grub-mkimage` with the modules for `i386-pc`, `sfdisk`, `mke2fs` and `debugfs`.
+
 ### Worktrees
 
 Work on a topic in its own git worktree, not in the primary checkout, which other sessions may be
