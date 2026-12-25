@@ -377,7 +377,7 @@ uint32_t vm_stress_unreaped(abi::IoRing& ring, size_t bytes) {
         pids[k] = pid;
         if (k == 0) {
             uint32_t ms = 0;
-            while (parse_meminfo_field(ring, "free_pages=") + pages > free0 && ms < 2000)
+            while (parse_meminfo_field(ring, "free_pages=") + pages > free0 + 64u && ms < 2000) // others free some, too
                 usr::sleep_ms(ring, 10u), ms += 10;
             if (ms >= 2000) return 81;
             if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(pid), 0, 0, 0, 318)) != 0)
