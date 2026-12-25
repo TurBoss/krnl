@@ -1109,13 +1109,14 @@ void test_fallback_polygons() {
     CHECK(run(r, s, d));
     ps = passes(r);
     if (ps.size() == 1) CHECK(near(*ps[0].at(0, 2), 4.0f / 65535.0f, 1e-7f) && near(*ps[0].at(3, 2), 4.0f / 65535.0f, 1e-7f));
-    // flat shading leaves generic varyings smooth
+    // flat shading leaves generic varyings smooth; the outlines of each face are a pass
     s.st.rs.flags |= abi::kPipeRsFlatShade, s.st.rs.cull = abi::PipeCull::kNone;
     r.g3.draws.clear();
     CHECK(run(r, s, d));
     ps = passes(r);
-    CHECK_EQ(ps.size(), 1u);
-    if (ps.size() == 1 && ps[0].count == 12u) CHECK(near(*ps[0].at(0, 4), 1.0f) && near(*ps[0].at(1, 5), 1.0f));
+    CHECK_EQ(ps.size(), 2u);
+    if (ps.size() == 2 && ps[0].count == 6u) CHECK(near(*ps[0].at(0, 4), 1.0f) && near(*ps[0].at(1, 5), 1.0f));
+    if (ps.size() == 2) CHECK_EQ(ps[1].count, 6u);
     r.fb.pipe_shader_destroy(&r.fb, p.vs);
     r.fb.pipe_shader_destroy(&r.fb, p.fs);
 
