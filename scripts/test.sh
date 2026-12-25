@@ -74,6 +74,9 @@ test_arch() {
         out="$(timeout 60 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
     fi
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp|ld\.so|dltest)" || true
+    # usr/include comes with the native rivr compiler, which not every arch has
+    local usr_dir='usr/ '
+    [[ -f build/${arch}/user/rivr_native.elf ]] || usr_dir=''
 
     # De-interleave kernel [kern]/[smp] UART prints that preempt cons-srv mid-line.
     sh_out=$(printf '%s\n' "${out}" | tr -d '\r' | python3 -c "import sys,re; print(re.sub(r'\[(kern|smp)\][^\n]*\n', '', sys.stdin.read()))")
@@ -89,7 +92,7 @@ test_arch() {
         "\[kern\] spawned task #[78] \(sh\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated, /dev/ttyS0\.\.\)" \
         '\[sh\] \$ ls' \
-        '\[sh\] lost\+found/ bin/ boot/ dev/ drv/ etc/ lib/ mnt/ proc/ srv/ tmp/ usr/ var/' \
+        "\[sh\] lost\+found/ bin/ boot/ dev/ drv/ etc/ lib/ mnt/ proc/ srv/ tmp/ ${usr_dir}var/" \
         '\[sh\] \$ mounts' \
         'dev /dev devfs rw 0 0' \
         'proc /proc procfs ro 0 0' \
