@@ -109,6 +109,7 @@ void open_card() {
         if (g_flat) v[1].argb = v[2].argb = v[0].argb, v[1].spec = v[2].spec = (v[2].spec & 0xff000000u) | (v[0].spec & 0xffffffu);
     };
     g_rig.lod_error = 0.15f; // log2 as exponent and mantissa - 1 (0.086 off at most), trilinear weights in 1/16
+    g_rig.lod_skew = 2; // crimesim differences to x + 1 and y + 1 of each pixel, the reference's of the 2x2 quad: two steps apart
     g_rig.fragment = [](const P::State&, uint32_t, const emu::Color&, const emu::Color*, emu::Color&) { return false; };
     g_rig.finish = [] { C::hw_wait_idle_hook(dev()); };
     g_rig.counts = [] {
@@ -306,12 +307,61 @@ void test_sum_pass() {
     }
 }
 
+// A minified mipmapped quad, affine and with 1/w from 1 to 0.3 and 0.1 over its 40 pixels, of one colour a level: crimesim's
+// forward differences pass the rig's level of detail check (the narrow references, those of the skewed triangles)
+void test_lod_skew() {
+    open_card();
+    const P::Texture t = make_texture(PipeTexTarget::k2D, 64, 64, PipeFmt::kB8G8R8A8Unorm, 7, kTexAt);
+    for (uint32_t l = 0; l < 7; ++l) {
+        const uint32_t n = 64 >> l;
+        const std::vector<uint32_t> px(size_t{n} * n, 0xff000000u | (l * 0x2a1470u + 0x102030u));
+        check(dev()->pipe_tex_write(dev(), t, l, 0, 0, 0, n, n, px.data()), "level %u of one colour", l);
+        memcpy(g_mem + soft::texels_at(t.mem.vram) + P::linear_offset(t, l, 0), px.data(), px.size() * 4);
+    }
+    for (const float far : {1.0f, 0.3f, 0.1f}) {
+        g_where = "level of detail with 1/w from 1 to " + std::to_string(far).substr(0, 3);
+        auto f = std::make_unique<P::Fixed>();
+        std::unique_ptr<P::State> st(new_state(*f));
+        st->ncolor = 1, st->color[0] = window(PipeFmt::kR8G8B8A8Unorm, kColorAt);
+        plain_env(f->unit[0].env), f->unit[0].flags = abi::kPipeEnvEnable, st->tex[1][0].tex = t;
+        P::Sampler& m = st->tex[1][0].samp;
+        m.min = m.mag = abi::PipeFilter::kLinear, m.mip = abi::PipeMipFilter::kNearest;
+        const float tc[4][3] = {{0, 0, 0}, {4, 0, 0}, {0, 4, 0}, {4, 4, 0}};
+        std::vector<float> d;
+        quad(d, 1, 8, 48, 40, 0.5f, 0xffffffffu, tc);
+        fb::tnl::Batch b;
+        b.data = d.data(), b.verts = 6, b.stride = 10, b.units = 1, b.fill = true;
+        for (uint32_t i = 0; i < 6; ++i)
+            if (d[size_t{i} * 10] > 8) d[size_t{i} * 10 + 3] = far;
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+        check(clear_both(*st, c), "%s: clear", g_where.c_str());
+        const LodCheck lod = lod_check(*st, 1, b, lod_scene(b), [&] { on_reference(*st, nullptr, &b); });
+        check(dev()->draw_tris(dev(), *st, b), "%s: draw", g_where.c_str());
+        on_reference(*st, nullptr, &b);
+        g_rig.finish();
+        const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
+        uint32_t narrow = 0, wide = 0, bad = 0;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            const auto near = [&](const LodRefs& r) { return !r.c[0].empty() && (distance(st->color[0].fmt, hw[i], sw[i], r.c[0][i]) <= 5 || distance(st->color[0].fmt, hw[i], sw[i], r.c[1][i]) <= 5); };
+            if (distance(st->color[0].fmt, hw[i], sw[i]) <= 5) continue;
+            if (near(lod.narrow)) { ++narrow; continue; }
+            bool in = false;
+            for (const LodTier& w : lod.tiers) in |= w.mask[i] && near(w.refs);
+            in ? ++wide : ++bad;
+        }
+        printf("%s: %u pixels within the level of detail error, %u within that of %zu tiers of skewed triangles, %u off\n", g_where.c_str(), narrow, wide, lod.tiers.size(), bad);
+        check(!bad && (far == 1 ? lod.tiers.empty() : !lod.tiers.empty()), "%s: %u pixels off", g_where.c_str(), bad);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
+    test_lod_scene();
     test_depth();
     test_notes();
     test_stencil_stipple();
@@ -326,7 +376,8 @@ int main(int argc, char** argv) {
     printf("CPU views of tiled targets: %lu in place, %lu refused\n", static_cast<unsigned long>(g_tile_views), static_cast<unsigned long>(g_tile_refused));
     // FIXED_CLOSEST draws the noted states on the card and opens no views
     check(!g_tile_refused && (g_tile_views || !gpusrv::g_fixed_exact_sw), "CPU views within the tiles");
-    test_sum_pass(); // after the pictures, whose scenes its texture would move
+    test_sum_pass(); // after the pictures, whose scenes their textures would move
+    test_lod_skew();
     printf("CRIME 3D TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

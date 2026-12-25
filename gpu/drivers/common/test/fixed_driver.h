@@ -28,9 +28,13 @@ using abi::PipeTexTarget;
 
 constexpr uint32_t kW = 320, kH = 200, kColorAt = 1 << 20, kDepthAt = 2 << 20, kTexAt = 4 << 20, kTexRoom = 0x40000;
 
-// The geometry of a scene a level of detail error may depend on: the range of the vertices' clip w (1 / rhw)
+// The geometry of a scene a level of detail error may depend on: the range of the vertices' clip w (1 / rhw); for each
+// triangle log2(1 + |dW| / W) of a pixel step at its smallest W (W = rhw q, linear on the screen), by which finite
+// differences of the texture coordinates lie off the derivatives, fwd_skew the largest
 struct LodScene {
     float w_min = 1.0f, w_max = 1.0f;
+    std::vector<float> tri_skew;
+    float fwd_skew = 0;
 };
 
 // The driver with its card
@@ -77,6 +81,9 @@ struct Rig {
     float lod_error = 0;   // levels the card's level of detail may be off (an approximated log2): that share of a texel step of
                            // the base level between linear levels; with mipmaps a pixel may also lie between the reference and the
                            // reference with the level of detail biased by it, either way (the coarser levels have larger steps)
+    float lod_skew = 0; // levels of detail error per LodScene::tri_skew, where the card's differences lie further from the
+                        // reference's coarse 2x2 ones (2 for differences to x + 1 and y + 1 of each pixel): the pixels of
+                        // the triangles above 1/16 level may lie within a second pair of references biased by that more
     // the lod_error of a unit's sampling in a scene, where the rig derives it per scene
     std::function<float(const P::TexBinding&, const LodScene&)> lod_error_of;
     bool color_start = false; // colour starts of whole steps: logic ops (which turn one step into any) on exact colours,
@@ -778,8 +785,25 @@ LodScene lod_scene(const fb::tnl::Batch& b) {
         const float w = 1.0f / b.vertex(i).rhw;
         g.w_min = i ? std::min(g.w_min, w) : w, g.w_max = i ? std::max(g.w_max, w) : w;
     }
+    for (uint32_t i = 0; i + 3 <= b.verts; i += 3) {
+        float skew = 0;
+        for (uint32_t u = 0; u < std::max(b.units, 1u); ++u) {
+            double x[3], y[3], w[3];
+            for (uint32_t k = 0; k < 3; ++k) {
+                const fb::tnl::Vertex& v = b.vertex(i + k);
+                x[k] = v.x, y[k] = v.y, w[k] = double{v.rhw} * (b.units ? b.tex(i + k, u)[3] : 1.0f);
+            }
+            const double x1 = x[1] - x[0], y1 = y[1] - y[0], x2 = x[2] - x[0], y2 = y[2] - y[0], area = x1 * y2 - x2 * y1;
+            if (area == 0) continue;
+            const double w1 = w[1] - w[0], w2 = w[2] - w[0], dx = (w1 * y2 - w2 * y1) / area, dy = (x1 * w2 - x2 * w1) / area;
+            const double wmin = std::min({w[0], w[1], w[2]});
+            skew = std::max(skew, wmin > 0 ? static_cast<float>(std::log2(1 + std::max(std::fabs(dx), std::fabs(dy)) / wmin)) : 64.0f);
+        }
+        g.tri_skew.push_back(skew), g.fwd_skew = std::max(g.fwd_skew, skew);
+    }
     return g;
 }
+
 float lod_error(const P::TexBinding& b, const LodScene& g) { return g_rig.lod_error_of ? g_rig.lod_error_of(b, g) : g_rig.lod_error; }
 
 // The reference with the level of detail of each unit biased by -lod_error() and +lod_error(), for units with mipmaps:
@@ -787,13 +811,13 @@ float lod_error(const P::TexBinding& b, const LodScene& g) { return g_rig.lod_er
 struct LodRefs {
     std::vector<uint32_t> c[2], z[2];
 };
-LodRefs lod_refs(P::State& st, uint32_t units, const LodScene& g, const std::function<void()>& reference) {
+LodRefs lod_refs(P::State& st, uint32_t units, const LodScene& g, const std::function<void()>& reference, float extra = 0) {
     LodRefs r;
     std::vector<float> e(g_rig.units);
     bool any = false;
     for (uint32_t u = 0; u < g_rig.units; ++u) {
         const P::TexBinding& b = st.tex[1][u];
-        e[u] = lod_error(b, g), any |= (units >> u & 1) && b.samp.mip != abi::PipeMipFilter::kNone && e[u] > 0;
+        e[u] = lod_error(b, g) + extra, any |= (units >> u & 1) && b.samp.mip != abi::PipeMipFilter::kNone && e[u] > 0;
     }
     if (!any) return r;
     const std::vector<uint8_t> start[2] = {ref_save(st.color[0]), ref_save(st.zs)};
@@ -805,6 +829,56 @@ LodRefs lod_refs(P::State& st, uint32_t units, const LodScene& g, const std::fun
     }
     for (uint32_t u = 0; u < g_rig.units; ++u) st.tex[1][u].samp.lod_bias -= e[u];
     return r;
+}
+
+// The references of lod_refs, and with Rig::lod_skew for the triangles above 1/16 level references biased further by
+// their skew, in tiers of up to 1/4, 1, 4 and more levels, each with the pixels its triangles may cover (one around them)
+struct LodTier {
+    LodRefs refs;
+    std::vector<bool> mask;
+    float extra = 0; // levels beyond the narrow references
+    uint32_t tris = 0;
+};
+struct LodCheck {
+    LodRefs narrow;
+    std::vector<LodTier> tiers;
+};
+LodCheck lod_check(P::State& st, uint32_t units, const fb::tnl::Batch& b, const LodScene& g, const std::function<void()>& reference) {
+    LodCheck c;
+    c.narrow = lod_refs(st, units, g, reference);
+    if (g_rig.lod_skew <= 0 || c.narrow.c[0].empty()) return c;
+    static constexpr float kTop[] = {0.25f, 1, 4, 1e9f};
+    auto tier_of = [](float e) { uint32_t k = 0; while (e > kTop[k]) ++k; return k; };
+    LodTier t[4];
+    for (const float k : g.tri_skew) {
+        const float e = k * g_rig.lod_skew;
+        if (e > 1.0f / 16) t[tier_of(e)].extra = std::max(t[tier_of(e)].extra, std::min(e, 32.0f)), ++t[tier_of(e)].tris;
+    }
+    auto edge = [](const fb::tnl::Vertex& p, const fb::tnl::Vertex& q, double x, double y) { return (double{q.x} - p.x) * (y - p.y) - (double{q.y} - p.y) * (x - p.x); };
+    for (uint32_t n = 0; n < 4; ++n) {
+        if (!t[n].tris) continue;
+        t[n].refs = lod_refs(st, units, g, reference, t[n].extra), t[n].mask.assign(size_t{kW} * kH, false);
+        for (uint32_t i = 0; i < g.tri_skew.size(); ++i) {
+            const float e = g.tri_skew[i] * g_rig.lod_skew;
+            if (e <= 1.0f / 16 || tier_of(e) != n) continue;
+            const fb::tnl::Vertex &v0 = b.vertex(i * 3), &v1 = b.vertex(i * 3 + 1), &v2 = b.vertex(i * 3 + 2);
+            const int x0 = std::max(0, static_cast<int>(std::floor(std::min({v0.x, v1.x, v2.x}))) - 1);
+            const int x1 = std::min(static_cast<int>(kW) - 1, static_cast<int>(std::max({v0.x, v1.x, v2.x})) + 1);
+            const int y0 = std::max(0, static_cast<int>(std::floor(std::min({v0.y, v1.y, v2.y}))) - 1);
+            const int y1 = std::min(static_cast<int>(kH) - 1, static_cast<int>(std::max({v0.y, v1.y, v2.y})) + 1);
+            for (int y = y0; y <= y1; ++y)
+                for (int x = x0; x <= x1; ++x) {
+                    const double px = x + 0.5, py = y + 0.5, e0 = edge(v0, v1, px, py), e1 = edge(v1, v2, px, py), e2 = edge(v2, v0, px, py);
+                    if (!((e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0))) continue;
+                    for (int k = 0; k < 9; ++k) {
+                        const int nx = x + k % 3 - 1, ny = y + k / 3 - 1;
+                        if (nx >= 0 && ny >= 0 && nx < static_cast<int>(kW) && ny < static_cast<int>(kH)) t[n].mask[static_cast<size_t>(ny) * kW + static_cast<size_t>(nx)] = true;
+                    }
+                }
+        }
+        c.tiers.push_back(std::move(t[n]));
+    }
+    return c;
 }
 
 void test_pictures(uint32_t rounds) {
@@ -1099,8 +1173,8 @@ void test_pictures(uint32_t rounds) {
         float grid;
         const float center = shift8_threshold(*st, units, grid) ? (grid - f->alpha_ref) / 2 : 0.0f;
         const std::vector<bool> undecided = undecided_alpha(*st, *f, alpha_half(*st, units, slack, scale), [&] { reference(); }, center);
-        LodRefs lod = lod_refs(*st, units, geom, [&] { reference(); });
-        uint64_t lod_out = 0;
+        LodCheck lod = lod_check(*st, units, tri.b, geom, [&] { reference(); });
+        uint64_t lod_out = 0, lod_wide = 0;
         // the reference with the truncation of the blender (a pixel a blend leaves unchanged in GL is not seen there) or the target's
         const bool alt = (g_rig.blend_shift8 && b.enable && b.color_mask == 15 &&
                           (b.src_rgb != abi::PipeBlendFactor::kOne || b.dst_rgb != abi::PipeBlendFactor::kZero || b.src_a != b.src_rgb || b.dst_a != b.dst_rgb)) ||
@@ -1136,7 +1210,9 @@ void test_pictures(uint32_t rounds) {
             if (st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1) continue;
             sw[i] = before[0][i], sz[i] = before[1][i];
             if (alt) sw8[i] = before[0][i];
-            for (int k = 0; k < 2 && !lod.c[0].empty(); ++k) lod.c[k][i] = before[0][i], lod.z[k][i] = before[1][i];
+            for (int k = 0; k < 2 && !lod.narrow.c[0].empty(); ++k) lod.narrow.c[k][i] = before[0][i], lod.narrow.z[k][i] = before[1][i];
+            for (LodTier& w : lod.tiers)
+                for (int k = 0; k < 2; ++k) w.refs.c[k][i] = before[0][i], w.refs.z[k][i] = before[1][i];
         }
         for (uint32_t i = 0; i < kW * kH; ++i) {
             drawn += sw[i] != before[0][i] || (g_rig.depth_readable && sz[i] != before[1][i]);
@@ -1153,14 +1229,24 @@ void test_pictures(uint32_t rounds) {
             auto zbad = [&](const std::vector<uint32_t>& z) { return g_rig.depth_readable && !inexact && distance(st->zs.fmt, hz[i], z[i]) > ztol; };
             bool bad = d > tol || zbad(sz);
             // a level or level weight of a level of detail off by up to lod_error(): between the reference and one of its biased ones
-            for (int k = 0; bad && k < 2 && !lod.c[0].empty(); ++k)
-                if (distance(col.fmt, hw[i], sw[i], lod.c[k][i]) <= tol && !zbad(lod.z[k])) bad = false, ++lod_out;
+            for (int k = 0; bad && k < 2 && !lod.narrow.c[0].empty(); ++k)
+                if (distance(col.fmt, hw[i], sw[i], lod.narrow.c[k][i]) <= tol && !zbad(lod.narrow.z[k])) bad = false, ++lod_out;
+            // in a triangle whose finite differences lie further off (Rig::lod_skew)
+            for (const LodTier& w : lod.tiers)
+                for (int k = 0; bad && k < 2 && w.mask[i]; ++k)
+                    if (distance(col.fmt, hw[i], sw[i], w.refs.c[k][i]) <= tol && !zbad(w.refs.z[k])) bad = false, ++lod_wide;
             if (bad) ++differ, worst = std::max(worst, d), at = i;
         }
         ++t.scenes;
         if (inexact && twice) continue; // the first drawing left another stencil value for the second
         t.drawn += drawn, t.differ += differ;
         // pixels only a level of detail off by lod_error() explains: those near the levels' borders, not whole levels
+        if (lod_wide) {
+            std::string tiers;
+            for (const LodTier& w : lod.tiers) tiers += ", " + std::to_string(w.tris) + " up to " + std::to_string(w.extra).substr(0, 4);
+            printf("%s: %lu of %lu pixels within the larger level of detail error of skewed triangles (%s levels)\n", g_where.c_str(),
+                   static_cast<unsigned long>(lod_wide), static_cast<unsigned long>(drawn), tiers.c_str() + 2);
+        }
         if (lod_out) {
             printf("%s: %lu of %lu pixels within the level of detail error\n", g_where.c_str(), static_cast<unsigned long>(lod_out), static_cast<unsigned long>(drawn));
             check(lod_out <= 12 + drawn / 4, "%s: %lu of %lu pixels only within the level of detail error", g_where.c_str(), static_cast<unsigned long>(lod_out), static_cast<unsigned long>(drawn));
@@ -1203,6 +1289,22 @@ void quad(std::vector<float>& d, uint32_t units, float x0, float x1, float h, fl
             d.resize(at + 6 + units * 4), memcpy(&d[at], &v, sizeof(v));
             if (units) memcpy(&d[at + 6], tc[k], 12), d[at + 9] = 1;
         }
+}
+// lod_scene of an affine quad and of one whose W falls linearly from 1 to 0.3 over 40 pixels
+void test_lod_scene() {
+    std::vector<float> d;
+    const float tc[4][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}};
+    quad(d, 1, 8, 48, 40, 0.5f, ~0u, tc);
+    fb::tnl::Batch b;
+    b.data = d.data(), b.verts = 6, b.stride = 10, b.units = 1;
+    const LodScene flat = lod_scene(b);
+    for (uint32_t i = 0; i < 6; ++i)
+        if (d[size_t{i} * 10] > 8) d[size_t{i} * 10 + 3] = 0.3f;
+    const LodScene ramp = lod_scene(b);
+    const double want = std::log2(1 + 0.7 / 40 / 0.3);
+    check(flat.fwd_skew == 0 && ramp.tri_skew.size() == 2 && std::fabs(ramp.tri_skew[0] - want) < 1e-5 && std::fabs(ramp.tri_skew[1] - want) < 1e-5,
+          "level of detail skew: %g of an affine quad, %g %g of a W ramp, want %g", flat.fwd_skew, ramp.tri_skew.empty() ? -1.0 : ramp.tri_skew[0],
+          ramp.tri_skew.size() < 2 ? -1.0 : ramp.tri_skew[1], want);
 }
 // Coordinates of the corners of a level and face or slice for quad()
 void corners(const P::Texture& t, uint32_t level, uint32_t face, float (*tc)[3]) {
