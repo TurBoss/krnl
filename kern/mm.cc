@@ -858,7 +858,13 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     if (sqe.op_flags == abi::kDevMapPhys) {
         const uint64_t page = g_boot->page_size, pa = sqe.aux[0] & ~(page - 1u);
         const uint64_t end = (sqe.aux[0] + sqe.aux[1] + page - 1u) & ~(page - 1u);
-        if ((t->caps & (abi::kCapSuper | kCapNet)) == 0) return abi::kErrPerm;
+#if defined(__i386__) || defined(__x86_64__)
+        const bool video_bios = (t->caps & kCapConsole) != 0 && sqe.aux[0] >= 0xC0000u && sqe.aux[0] < 0xE0000u &&
+                                sqe.aux[1] <= 0xE0000u - sqe.aux[0]; // panel data for gpu-srv
+#else
+        const bool video_bios = false;
+#endif
+        if ((t->caps & (abi::kCapSuper | kCapNet)) == 0 && !video_bios) return abi::kErrPerm;
         if (sqe.len != sizeof(uint64_t) || sqe.aux[1] == 0 || end <= pa || end - 1u > ~static_cast<hal::PhysAddr>(0)) return abi::kErrInval;
         for (uint32_t i = 0; i < g_boot->mem_region_count; ++i) {
             const hal::MemRegion& r = g_boot->mem_regions[i];
