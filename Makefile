@@ -2844,6 +2844,8 @@ SND_DRV_OBJS := \
 	$(USER_DIR)/snd_a64_audio.o \
 	$(USER_DIR)/snd_bcm_pwm.o \
 	$(USER_DIR)/snd_bcm_pwm_player.o \
+	$(USER_DIR)/snd_bcm_hdmi.o \
+	$(USER_DIR)/snd_bcm_hdmi_player.o \
 	$(USER_DIR)/snd_rk817.o \
 	$(USER_DIR)/snd_apple_mca.o \
 	$(USER_DIR)/snd_hda.o \
@@ -2864,11 +2866,19 @@ $(USER_DIR)/snd_a64_audio.o: snd/drivers/sun50i-a64/driver.cc $(SND_DRV_H) $(ABI
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-$(USER_DIR)/snd_bcm_pwm.o: snd/drivers/bcm-pwm/driver.cc snd/drivers/bcm-pwm/player.h include/hal/bcm_mbox.h $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
+$(USER_DIR)/snd_bcm_pwm.o: snd/drivers/bcm-pwm/driver.cc snd/drivers/bcm-pwm/player.h snd/drivers/bcm-common/ring_player.h include/hal/bcm_mbox.h $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-$(USER_DIR)/snd_bcm_pwm_player.o: snd/drivers/bcm-pwm/player.cc snd/drivers/bcm-pwm/player.h user/common/hwio.h $(ABI_HDRS)
+$(USER_DIR)/snd_bcm_pwm_player.o: snd/drivers/bcm-pwm/player.cc snd/drivers/bcm-pwm/player.h snd/drivers/bcm-common/ring_player.h user/common/hwio.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_bcm_hdmi.o: snd/drivers/bcm-hdmi/driver.cc snd/drivers/bcm-hdmi/player.h snd/drivers/bcm-common/ring_player.h include/hal/bcm_mbox.h $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_bcm_hdmi_player.o: snd/drivers/bcm-hdmi/player.cc snd/drivers/bcm-hdmi/player.h snd/drivers/bcm-common/ring_player.h user/common/hwio.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 

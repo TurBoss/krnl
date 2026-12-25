@@ -741,8 +741,8 @@ void enumerate_device_tree() {
     // Merge board-static HAL platform_devices[] into the same unified table.
     for (uint32_t i = 0; i < g_boot->platform_device_count; ++i) {
         const hal::PlatformDevice& p = g_boot->platform_devices[i];
-        // The firmware behind the mailbox has several functions, each one a device of its own.
-        const bool shared = p.kind == abi::kPlatformBcmThermal || p.kind == abi::kPlatformBcmVc4Disp;
+        // Functions of the firmware behind the mailbox and sound of a display are devices of their own.
+        const bool shared = p.kind == abi::kPlatformBcmThermal || p.kind == abi::kPlatformBcmVc4Disp || p.kind == abi::kPlatformBcmHdmiAudio;
         bool merged = false;
         for (size_t j = 0; !shared && j < g_dt_bus_devs.size(); ++j) {
             if (g_dt_bus_devs[j].reg_addr == p.phys) {
@@ -760,6 +760,7 @@ void enumerate_device_tree() {
                            : p.kind == abi::kPlatformBcmGenet    ? "bcm-genet"
                            : p.kind == abi::kPlatformBcmPwmAudio ? "bcm-pwm-audio"
                            : p.kind == abi::kPlatformBcmAudioDma ? "bcm-audio-dma"
+                           : p.kind == abi::kPlatformBcmHdmiAudio ? "bcm-hdmi-audio"
                            : p.kind == abi::kPlatformBcmSdioWifi ? "bcm-sdio-wifi"
                            : p.kind == abi::kPlatformBcmBtUart   ? "bcm-bt-uart"
                            : p.kind == abi::kPlatformBcmI2c      ? "bcm-i2c"

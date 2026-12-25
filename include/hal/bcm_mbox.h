@@ -59,6 +59,7 @@ inline constexpr uint32_t kClockEmmc          = 1u;
 inline constexpr uint32_t kClockUart          = 2u;
 inline constexpr uint32_t kClockArm           = 3u;
 inline constexpr uint32_t kClockCore          = 4u;
+inline constexpr uint32_t kClockPixel         = 9u;
 inline constexpr uint32_t kClockEmmc2         = 12u;
 inline constexpr uint32_t kPowerUsb           = 3u;
 

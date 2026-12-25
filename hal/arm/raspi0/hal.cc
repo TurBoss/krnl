@@ -261,7 +261,7 @@ void add_device(const hal::PlatformDevice& dev) {
 }
 
 void find_devices(const hal::fdt::FdtView* fdt) {
-    size_t nodes = 8; // those added below
+    size_t nodes = 9; // those added below
     if (fdt) fdt->walk([&](const hal::fdt::Node& n) { nodes += hal::fdt::match_platform_kind(n, nullptr) != 0u; });
     g_platform_devs = static_cast<hal::PlatformDevice*>(g_mem.alloc(nodes * sizeof(hal::PlatformDevice), ~0u));
     if (!g_platform_devs) return;

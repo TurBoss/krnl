@@ -90,6 +90,19 @@ memory. The kernel sets up what the driver needs (`hal/common/bcm2835_audio.h`) 
 The output starts with a ramp of 20 ms to the middle so that it does not click, and then stays there. `tests/host/bcm-pwm`
 runs the driver against models of the blocks. QEMU has no PWM block: `snd-srv` finds no card there.
 
+**HDMI** (`snd/drivers/bcm-hdmi`, Pi 0 to 4): the firmware keeps the display, the driver adds the sound to it. It takes
+32, 44.1 and 48 kHz, 16 bit stereo. Device `bcm-hdmi-audio`: the transmitter, the block with the FIFO and a DMA channel.
+
+- The driver asks the firmware for the EDID and leaves the hardware alone unless the display takes basic audio. The
+  transmitter must also be in HDMI mode, not DVI; `hdmi_drive=2` in `config.txt` makes the firmware use it.
+- The samples go to the FIFO as subframes of IEC 60958 with preamble, channel status and parity.
+- The FIFO runs from the clock of the state machine, on the Pi 4 from a fixed one of 108 MHz. The display makes its own
+  clock from the pixel clock, which the firmware tells, and the pair N and CTS.
+- On the Pi 4 only the first port, next to the USB-C plug, has sound.
+
+Both drivers share the ring and the DMA channel (`snd/drivers/bcm-common/ring_player.h`): the DMA plays the ring without end
+and the driver writes silence behind it. `tests/host/bcm-hdmi` has a model of the transmitter.
+
 **Temperature and CPU clock** (`hwmon/drivers/bcm-temp`, all but the Pi 5): asks the firmware through the mailbox. `sensors`
 shows the temperature and the limit where the firmware slows the cores down. `/dev/cpufreq` has the clock of the cores and
 its range; writing one, such as `600M`, asks the firmware for it.

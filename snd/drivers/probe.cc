@@ -48,6 +48,9 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
         if (SndDev* pwm = probe_bcm_pwm_audio(ring)) out[found++] = pwm;
     }
     if (found < max_cards) {
+        if (SndDev* hdmi = probe_bcm_hdmi_audio(ring)) out[found++] = hdmi;
+    }
+    if (found < max_cards) {
         if (SndDev* rk = probe_rk817_audio(ring)) out[found++] = rk;
     }
     if (found < max_cards) {
