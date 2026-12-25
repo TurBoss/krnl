@@ -160,6 +160,8 @@ built nand tests/host/nand-test/build.sh && check nand objs/host/nand-test/nand_
 built brcm_sdio tests/host/brcm-sdio-test/build.sh && check brcm_sdio objs/host/brcm-sdio-test/brcm_sdio_test
 # USB Ethernet of the LAN95xx and LAN78xx against models of the chips
 built usb_lan tests/host/usb-lan/build.sh && check usb_lan objs/host/usb-lan/usb_lan_test
+# Headphone jack and random numbers of the Raspberry Pi against register models
+built bcm_pwm tests/host/bcm-pwm/build.sh && check bcm_pwm objs/host/bcm-pwm/bcm_pwm_test
 # CI20: clock, supplies and reset of the Wi-Fi chip against register models
 built ci20_wifi_power tests/host/ci20-wifi-power/build.sh && check ci20_wifi_power objs/host/ci20-wifi-power/ci20_wifi_power_test
 # AGP: the GART chipset entries of the kernel against register models

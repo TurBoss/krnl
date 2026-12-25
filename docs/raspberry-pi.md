@@ -74,3 +74,34 @@ QEMU: `make ARCH=aarch64 PLATFORM=raspi3b|raspi4b run`, `RASPI_MACHINE=raspi3ap`
 only in a device tree, so `make run` passes the minimal `qemu.dtb`; `RASPI_DTB=` takes another one. With the tree of Linux the
 console is the second serial port of QEMU, and the card of a Raspberry Pi 3 moves from the SDHCI to the SDHOST, because the
 kernel then applies the pin functions of the tree.
+
+## Sound, sensors, random numbers and USB Ethernet
+
+**Headphone jack** (`snd/drivers/bcm-pwm`, Pi 1 to 4): two channels of a PWM block, fed by a DMA channel from a ring of
+memory. The kernel sets up what the driver needs (`hal/common/bcm2835_audio.h`) and passes on both as devices:
+
+- The board revision of the firmware tells which pins and which PWM block the jack has. The first channel is the left side
+  on the first Pi A and B and the right side on all others: device `bcm-pwm-audio` or `bcm-pwm-audio-swapped`. The Zeros,
+  the 400 and the compute modules have no jack.
+- The PWM clock is PLLD divided to at most 125 MHz, or the crystal when the PLL is off. At 125 MHz and 48 kHz a sample has
+  2604 steps; the error of the rounding goes into the next sample.
+- The DMA channel is one that the firmware leaves to the ARM, a lite one if possible.
+
+The output starts with a ramp of 20 ms to the middle so that it does not click, and then stays there. `tests/host/bcm-pwm`
+runs the driver against models of the blocks. QEMU has no PWM block: `snd-srv` finds no card there.
+
+**Temperature and CPU clock** (`hwmon/drivers/bcm-temp`, all but the Pi 5): asks the firmware through the mailbox. `sensors`
+shows the temperature and the limit where the firmware slows the cores down. `/dev/cpufreq` has the clock of the cores and
+its range; writing one, such as `600M`, asks the firmware for it.
+
+The kernel and several drivers use the same mailbox, and one may take the answer of another from its FIFO. Whoever waits
+therefore also looks at the response code in its own buffer (`include/hal/bcm_mbox.h`).
+
+Addresses on the bus of the VideoCore: RAM is at 0x40000000 on the BCM2835, whose ARM core shares the L2 cache of the
+VideoCore, and at 0xC0000000 on the later ones. Peripherals are at 0x7E000000 on all.
+
+**Random numbers** (`hal/common/bcm2835_rng.h`): the generator of the chip seeds the one of the kernel, `bcm2835-rng` up to
+the Pi 3 and `rng200` on the Pi 4 and 5.
+
+**USB Ethernet**: the LAN9512 and LAN9514 of the Pi 1 to 3 (`usb-smsc95xx`) and the LAN7515 of the 3B+ (`usb-lan78xx`), see
+[networking](networking.md).

@@ -765,6 +765,15 @@ EXT2_DRV_ELFS += $(APPLE_SMC_DRVS:%=$(USER_DIR)/%.elf)
 USER_ELFS += $(APPLE_SMC_DRVS:%=$(USER_DIR)/%.elf)
 endif
 
+# Raspberry Pi: temperature and clock of the ARM cores
+BCM_DRVS :=
+ifneq ($(filter raspi%,$(PLATFORM)),)
+HAL_PLATFORM_FLAGS += -DKRNL_RASPI
+BCM_DRVS := bcm-temp-drv
+EXT2_DRV_ELFS += $(BCM_DRVS:%=$(USER_DIR)/%.elf)
+USER_ELFS += $(BCM_DRVS:%=$(USER_DIR)/%.elf)
+endif
+
 # Keep the disk and boot versions of each command identical.
 SYSINFO_TOOLS := mounts svc lsdrv ticks id whoami
 ifneq ($(INTERACTIVE)$(GUI),00)
@@ -1324,7 +1333,7 @@ endif
 	@cp $(USER_DIR)/virtio-input-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-input-drv
 	@cp $(USER_DIR)/bochs-vbe-drv.elf $(IMAGE_DIR)/ext2root/drv/bochs-vbe-drv
 	@cp $(USER_DIR)/virtio-gpu-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-gpu-drv
-	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS) $(ISA_DRVS) $(APPLE_SMC_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
+	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS) $(ISA_DRVS) $(APPLE_SMC_DRVS) $(BCM_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
 	@cp assets/console8x16.psf $(IMAGE_DIR)/ext2root/etc/console8x16.psf
 	@/sbin/mke2fs -q -t ext2 -b 4096 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
 	@dd if=$(IMAGE_DIR)/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
@@ -2478,6 +2487,11 @@ $(USER_DIR)/apple-smc-hwmon-drv.elf: hwmon/drivers/apple-smc/main.cc user/common
 	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/apple-smc-hwmon-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/apple-smc-hwmon-drv.o $(HWMON_OBJS) $(USER_LIB)
 
+$(USER_DIR)/bcm-temp-drv.elf: hwmon/drivers/bcm-temp/main.cc include/hal/bcm_mbox.h user/common/hwio.h user/common/klog.h user/common/pci_client.h user/common/shm_map.h user/common/vec.h hwmon/core/hwmon.h $(HWMON_OBJS) $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/bcm-temp-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bcm-temp-drv.o $(HWMON_OBJS) $(USER_LIB)
+
 $(USER_DIR)/apple-smc-power-drv.elf: power/drivers/apple-smc/main.cc user/common/apple_rtkit.h user/common/apple_smc.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/apple-smc-power-drv.o
@@ -2829,6 +2843,7 @@ SND_DRV_OBJS := \
 	$(USER_DIR)/snd_probe.o \
 	$(USER_DIR)/snd_a64_audio.o \
 	$(USER_DIR)/snd_bcm_pwm.o \
+	$(USER_DIR)/snd_bcm_pwm_player.o \
 	$(USER_DIR)/snd_rk817.o \
 	$(USER_DIR)/snd_apple_mca.o \
 	$(USER_DIR)/snd_hda.o \
@@ -2849,7 +2864,11 @@ $(USER_DIR)/snd_a64_audio.o: snd/drivers/sun50i-a64/driver.cc $(SND_DRV_H) $(ABI
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-$(USER_DIR)/snd_bcm_pwm.o: snd/drivers/bcm-pwm/driver.cc $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
+$(USER_DIR)/snd_bcm_pwm.o: snd/drivers/bcm-pwm/driver.cc snd/drivers/bcm-pwm/player.h include/hal/bcm_mbox.h $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_bcm_pwm_player.o: snd/drivers/bcm-pwm/player.cc snd/drivers/bcm-pwm/player.h user/common/hwio.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
@@ -3622,11 +3641,6 @@ $(USER_DIR)/fb_apple_agx.o: gpu/drivers/apple-agx/driver.cc $(APPLE_AGX_HDRS)
 $(USER_DIR)/fb_apple_agx_%.o: gpu/drivers/apple-agx/%.cc $(APPLE_AGX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
-
-$(USER_DIR)/bcm-ctl.elf: user/bcm-ctl/main.cc user/common/hwio.h user/common/klog.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/bcm-ctl.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bcm-ctl.o $(USER_LIB)
 
 $(USER_DIR)/fb_probe.o: gpu/drivers/probe.cc $(FB_DRV_H) $(ABI_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)

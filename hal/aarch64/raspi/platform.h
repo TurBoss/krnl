@@ -6,29 +6,10 @@
 
 #include "abi/platform.h"
 #include "board.h"
+#include "../../common/bcm2835_audio.h"
+#include "../../common/bcm2835_rng.h"
 #include "../../common/fdt_platform.h"
 #include "../../common/percpu.h"
-
-namespace raspi4b {
-
-using raspi::r32, raspi::w32;
-constexpr uint64_t kGpioPhys = 0xFE200000u, kCprmanPhys = 0xFE101000u;
-
-inline void enable_pwm_audio(uintptr_t direct_base) {
-    // Route GPIO40 (Right, PWM1_0) and GPIO41 (Left, PWM1_1) to ALT0 (0b100).
-    const uintptr_t gpfsel4 = direct_base + kGpioPhys + 0x10u;
-    uint32_t v = r32(gpfsel4);
-    v = (v & ~0x3Fu) | (4u << 0) | (4u << 3);
-    w32(gpfsel4, v);
-    // Start CPRMAN PWM clock from 54 MHz crystal oscillator (div = 1.0).
-    const uintptr_t cm = direct_base + kCprmanPhys;
-    constexpr uint32_t kCmPass = 0x5A000000u;
-    w32(cm + 0xA0u, kCmPass | 0x01u); // Stop PWM clock (SRC=OSC)
-    w32(cm + 0xA4u, kCmPass | (1u << 12)); // DIVI = 1
-    w32(cm + 0xA0u, kCmPass | 0x11u); // ENAB | SRC=OSC (54 MHz)
-}
-
-} // namespace raspi4b
 
 namespace raspi {
 
@@ -66,6 +47,7 @@ struct Platform {
     uintptr_t direct = 0;
     Mailbox* mbox = nullptr;
     uint64_t console = 0; // physical address of its UART
+    hal::bcm::Rng rng{};
 
     hal::PlatformDevice* add(const hal::PlatformDevice& dev) {
         for (size_t i = 0; i < count; ++i)
@@ -135,8 +117,6 @@ struct Platform {
             case abi::kPlatformBcmSpi:      // clock-frequency there is that of the bus
                 dev.clock_khz = core_khz;
                 break;
-            case abi::kPlatformBcmPwmAudio:
-                return false;
             case abi::kPlatformBcmSdhost: {
                 // The firmware changes the core clock with the load, so the card gets the divider for its maximum.
                 uint32_t v[2]{hal::bcm::kClockCore, 0};
@@ -201,14 +181,15 @@ struct Platform {
             return;
         }
         if (fdt) discover_tree(*fdt);
+        random_numbers(fdt);
         if (is(Soc::kBcm2712)) return;
 
         uint32_t usb_on[2]{hal::bcm::kPowerUsb, 3u}; // on, and wait for it
         (void)mbox->tag(direct, hal::bcm::kTagSetPowerState, usb_on, 2);
-        const bool pi4 = is(Soc::kBcm2711);
+        const bool pi4 = is(Soc::kBcm2711), qemu_pi4 = pi4 && !(fdt && in_tree(*fdt, "brcm,bcm2711-genet-v5"));
         // QEMU disables what it lacks, and has the card of its Raspberry Pi 4 at the host of the wireless chip
-        for (size_t i = 0; fdt && pi4 && i < count; ++i) {
-            if (devices[i].kind != abi::kPlatformBcmSdioWifi || in_tree(*fdt, "brcm,bcm2711-genet-v5")) continue;
+        for (size_t i = 0; qemu_pi4 && i < count; ++i) {
+            if (devices[i].kind != abi::kPlatformBcmSdioWifi) continue;
             devices[i].kind = abi::kPlatformSdhci;
             devices[i].irq = 32u + 126u;
         }
@@ -221,18 +202,27 @@ struct Platform {
         }
         add_vc(0x980000u, 0x11000u, pi4 ? 32u + 73u : 9u, abi::kPlatformDwc2);
         add_vc(0x804000u, 0x1000u, i2c_irq, abi::kPlatformBcmI2c, core_khz); // GPIO 2 and 3
-        if (pi4) add_vc(0xF04500u, 0x100u, i2c_irq, abi::kPlatformBcmI2c, core_khz); // of the first HDMI port
+        if (pi4 && !qemu_pi4) add_vc(0xF04500u, 0x100u, i2c_irq, abi::kPlatformBcmI2c, core_khz); // of the first HDMI port
         add_vc(0x204000u, 0x1000u, pi4 ? 32u + 118u : 54u, abi::kPlatformBcmSpi, core_khz);
         add_vc(0x00B880u, 0x40u, 0u, abi::kPlatformBcmVc4Disp);
         const hal::bcm::Gpio pins = gpio(direct);
         constexpr uint8_t kHeaderPins[] = {2, 3, 7, 8, 9, 10, 11}; // I2C 1 and SPI 0
         for (const uint32_t pin : kHeaderPins) pins.function(pin, hal::bcm::Gpio::kAlt0);
-        if (pi4) {
-            raspi4b::enable_pwm_audio(direct);
-            add_vc(0x20C800u, 0x28u, 0u, abi::kPlatformBcmPwmAudio, 54000u);
-            add_vc(0x00B880u, 0x40u, 0u, abi::kPlatformBcmThermal);
-        }
+        add_vc(0x00B880u, 0x40u, 0u, abi::kPlatformBcmThermal);
+        if (!qemu_pi4) hal::bcm::setup_audio(g_board->peripherals, pins, direct + g_board->peripherals, pi4 ? 54'000'000u : 19'200'000u, pi4,
+                              [&](uint32_t id, uint32_t (&v)[2]) { return mbox->tag(direct, id, v, 2); },
+                              [&](const hal::PlatformDevice& dev) { (void)add(dev); }, r32, w32);
         if (fdt && pi4) discover_v3d(*fdt);
+    }
+
+    void random_numbers(const FdtView* fdt) {
+        Node n;
+        uint64_t base = 0, size = 0;
+        if (!fdt) base = is(Soc::kBcm2837) ? g_board->peripherals + hal::bcm::kRngOffset : 0;
+        else if (find(*fdt, "brcm,bcm2835-rng", n) || find(*fdt, "brcm,bcm2711-rng200", n)) (void)n.get_reg_phys(0, base, size);
+        if (!base) return;
+        rng = {.base = direct + base, .rng200 = !is(Soc::kBcm2837)};
+        rng.init();
     }
 
     // Power manager and the window from the hub of the V3D to its AXI bridge

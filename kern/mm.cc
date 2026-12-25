@@ -1085,7 +1085,7 @@ bool may_take(const Task* t, size_t pages) {
 }
 
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
-    if ((t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->pid)) {
+    if ((t->caps & (kCapConsole | kCapBlk | kCapNet | abi::kCapSuper)) == 0 && !task_owns_pci_dev(t->pid)) {
         return abi::kErrPerm;
     }
     const uint32_t page_sz = g_boot->page_size;

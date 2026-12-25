@@ -530,3 +530,11 @@ g_mod_parport_drv_start:
     .incbin "parport-drv.elf"
 g_mod_parport_drv_end:
 #endif
+#ifdef KRNL_RASPI
+.balign 16
+.global g_mod_bcm_temp_drv_start
+.global g_mod_bcm_temp_drv_end
+g_mod_bcm_temp_drv_start:
+    .incbin "bcm-temp-drv.elf"
+g_mod_bcm_temp_drv_end:
+#endif

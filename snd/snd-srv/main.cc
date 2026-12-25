@@ -17,6 +17,7 @@ KRNL_MATCH_ISA("PNPb002");
 KRNL_MATCH_ISA("PNPb003");
 KRNL_MATCH_ISA("PNPb02f");
 KRNL_MATCH_DT("bcm-pwm-audio");
+KRNL_MATCH_DT("bcm-pwm-audio-swapped");
 KRNL_MATCH_DT("rk817-audio");
 
 namespace {

@@ -24,6 +24,7 @@ struct BcmVc4Dev {
     uintptr_t mbox_va = 0;
     volatile uint32_t* mbox_buf = nullptr;
     uint64_t mbox_pa = 0;
+    uint32_t alias = kVcBusAliasUncached; // of RAM on the bus
     uint32_t* cursor_buf = nullptr;
     uint64_t cursor_pa = 0;
     uint64_t fb_phys = 0;
@@ -41,7 +42,7 @@ inline BcmVc4Dev& dev_of(FbDev* self) {
 
 bool mbox_call(BcmVc4Dev& d) {
     return hal::bcm::mbox_call(
-        d.mbox_va, d.mbox_buf, d.mbox_pa, kVcBusAliasUncached, kMboxPropCh,
+        d.mbox_va, d.mbox_buf, d.mbox_pa, d.alias, kMboxPropCh,
         usr::mmio_le_r32, usr::mmio_le_w32, usr::io_mb, usr::io_mb);
 }
 
@@ -228,7 +229,7 @@ bool vc4_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint
     b[5]  = 64u;
     b[6]  = 64u;
     b[7]  = 0u;
-    b[8]  = static_cast<uint32_t>(d.cursor_pa) | kVcBusAliasUncached;
+    b[8]  = static_cast<uint32_t>(d.cursor_pa) | d.alias;
     b[9]  = hot_x & 63u;
     b[10] = hot_y & 63u;
     b[11] = 0u;
@@ -266,6 +267,7 @@ FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     g_vc4.mbox_va    = static_cast<uintptr_t>(dev.mmio_va);
     g_vc4.mbox_buf   = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(dma_va));
     g_vc4.mbox_pa    = dma_pa;
+    g_vc4.alias      = vc_ram_alias(dev.mmio_phys);
     g_vc4.cursor_buf = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(dma_va) + kCursorOffBytes);
     g_vc4.cursor_pa  = dma_pa + kCursorOffBytes;
     g_vc4.fb_phys    = info.fb_dma;

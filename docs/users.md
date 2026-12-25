@@ -12,7 +12,7 @@ thread into each request (`IpcMsg::client_caps`); a server that asks another one
 | Capability | Allows | Who has it |
 |------------|--------|------------|
 | `kCapSuper` | ending servers (`kKill`), `/proc/svc` commands, kexec, AML eval and the raw EC of acpi-srv | init, the shells of root (console, login, rshd), devmgr and acpi-srv; spawn and fork drop it |
-| `kCapHwCtl` | hardware control writes in servers: I2C writes and scans, CPU speed and power controllers (cpu-power, apple-cpufreq, apple-smc, bcm-ctl) | init, the root sessions and the programs they start, devmgr; setuid to root through the [service](#su) adds it, another uid drops it |
+| `kCapHwCtl` | hardware control writes in servers: I2C writes and scans, CPU speed and power controllers (cpu-power, apple-cpufreq, apple-smc, bcm-temp) | init, the root sessions and the programs they start, devmgr; setuid to root through the [service](#su) adds it, another uid drops it |
 | `kCapHwmon` | reading allow-listed CPU and sideband registers, config of host bridges | the temperature drivers, devmgr |
 | `kCapServer`, `kCapSpawn`, `kCapBind`, `kCapConsole`, `kCapBlk`, `kCapNet` | serving paths, starting programs, binding names, and the console, disks and network devices | as init's tables give them |
 

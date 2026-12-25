@@ -8,7 +8,9 @@
 #include "hal/hal.h"
 #include "hal/fdt.h"
 #include "../common/arm_hal.h"
+#include "../../common/bcm2835_audio.h"
 #include "../../common/bcm2835_intc.h"
+#include "../../common/bcm2835_rng.h"
 #include "../../common/bcm_pm.h"
 #include "../../common/boot_mods.h"
 #include "../../common/fdt_platform.h"
@@ -34,6 +36,7 @@ constexpr uint32_t kMboxBase      = kPeriVirtBase + 0x0000B880u; // VideoCore Pr
 constexpr uint32_t kPmBase        = kPeriVirtBase + 0x00100000u; // BCM2835 Power Manager / Watchdog
 constexpr uint32_t kUartBase      = kPeriVirtBase + 0x00201000u; // PL011 UART0
 constexpr uint32_t kUartOffset    = 0x00201000u; // in the peripherals
+constexpr uint32_t kMboxOffset    = 0x0000B880u;
 constexpr uint32_t kSdhciOffset   = 0x00300000u;
 constexpr uint32_t kDwc2Offset    = 0x00980000u;
 constexpr uint32_t kCpuStack      = 32768u;
@@ -64,6 +67,7 @@ const Chip& detect_chip() {
 const Chip* g_chip = &kBcm2835;
 constexpr hal::bcm::Bcm2835Intc g_intc{kIntcBase};
 constexpr hal::bcm::Bcm2836Local g_local{kLocalBase};
+constexpr hal::bcm::Rng g_rng{kPeriVirtBase + hal::bcm::kRngOffset};
 uint64_t g_timer_freq = kSysTimerHz;
 
 inline uint32_t mmio_r32(uintptr_t addr) {
@@ -250,8 +254,14 @@ const char* keep_string(const char* s) {
 hal::PlatformDevice* g_platform_devs = nullptr;
 size_t g_platform_dev_count = 0;
 
+void add_device(const hal::PlatformDevice& dev) {
+    for (size_t i = 0; i < g_platform_dev_count; ++i)
+        if (g_platform_devs[i].kind == dev.kind) return;
+    g_platform_devs[g_platform_dev_count++] = dev;
+}
+
 void find_devices(const hal::fdt::FdtView* fdt) {
-    size_t nodes = 2;
+    size_t nodes = 6; // those added below
     if (fdt) fdt->walk([&](const hal::fdt::Node& n) { nodes += hal::fdt::match_platform_kind(n, nullptr) != 0u; });
     g_platform_devs = static_cast<hal::PlatformDevice*>(g_mem.alloc(nodes * sizeof(hal::PlatformDevice), ~0u));
     if (!g_platform_devs) return;
@@ -261,9 +271,14 @@ void find_devices(const hal::fdt::FdtView* fdt) {
         if (dev.kind == abi::kPlatformBcmSdhost && mbox_tag(hal::bcm::kTagGetMaxClockRate, clock)) dev.clock_khz = clock[1] / 1000u;
         return true;
     });
-    if (g_platform_dev_count) return;
-    g_platform_devs[g_platform_dev_count++] = {.phys = g_chip->peri + kSdhciOffset, .size = 0x1000u, .irq = kSdhciIrq, .kind = abi::kPlatformSdhci};
-    g_platform_devs[g_platform_dev_count++] = {.phys = g_chip->peri + kDwc2Offset, .size = 0x10000u, .irq = kDwc2Irq, .kind = abi::kPlatformDwc2};
+    if (!g_platform_dev_count) {
+        add_device({.phys = g_chip->peri + kSdhciOffset, .size = 0x1000u, .irq = kSdhciIrq, .kind = abi::kPlatformSdhci});
+        add_device({.phys = g_chip->peri + kDwc2Offset, .size = 0x10000u, .irq = kDwc2Irq, .kind = abi::kPlatformDwc2});
+    }
+    add_device({.phys = g_chip->peri + kMboxOffset, .size = 0x40u, .irq = 0u, .kind = abi::kPlatformBcmVc4Disp});
+    add_device({.phys = g_chip->peri + kMboxOffset, .size = 0x40u, .irq = 0u, .kind = abi::kPlatformBcmThermal});
+    const hal::bcm::Gpio gpio{.base = kPeriVirtBase + 0x00200000u};
+    hal::bcm::setup_audio(g_chip->peri, gpio, kPeriVirtBase, kCrystalHz, false, mbox_tag, add_device, mmio_r32, mmio_w32);
 }
 
 // Records and stacks of the other cores, before the kernel gets the memory. How many there are.
@@ -324,6 +339,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t blob_pa) {
         mmio_w32(kSysTimerBase + 0x00u, 0xFu); // clear all matches
     }
     g_intc.init();
+    g_rng.init();
     uart_init();
 
     // The firmware says which RAM is not the VideoCore's.
@@ -396,6 +412,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t blob_pa) {
         .aspace_query_page = hal::arm::aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = hal::arm::wait_for_interrupt,
+        .random = [](uint64_t* out) { return g_rng.get(out); },
     };
 
     const hal::BootInfo boot{

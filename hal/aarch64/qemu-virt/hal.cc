@@ -2104,6 +2104,9 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .vm_set_irq = vm_set_irq_op,
         .vcpu_wait = vcpu_wait_op,
         .vm_wake = vm_wake_op,
+#ifdef KRNL_RASPI
+        .random = [](uint64_t* out) { return g_raspi.rng.base && g_raspi.rng.get(out); },
+#endif
     };
 
     const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);

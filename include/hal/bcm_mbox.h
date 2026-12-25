@@ -21,9 +21,16 @@ inline constexpr uint8_t  kMboxPropCh = 8u;
 
 // VideoCore bus address aliases
 inline constexpr uint32_t kVcBusAliasL2       = 0x40000000u; // BCM2835 (L2 coherent)
-inline constexpr uint32_t kVcBusAliasUncached = 0xC0000000u; // BCM2711 (uncached direct)
+inline constexpr uint32_t kVcBusAliasUncached = 0xC0000000u; // BCM2836 to BCM2711 (uncached direct)
+
+// Seen from the bus of the VideoCore: the alias of RAM as the ARM cores see it uncached, which tells apart the SoCs by
+// the physical address of any of their peripherals, and a peripheral
+constexpr uint32_t vc_ram_alias(uint64_t peripheral_phys) { return peripheral_phys >> 24 == 0x20u ? kVcBusAliasL2 : kVcBusAliasUncached; }
+constexpr uint32_t vc_peripheral(uint64_t phys) { return 0x7E000000u | (static_cast<uint32_t>(phys) & 0x00FFFFFFu); }
 
 // Property Mailbox tags
+inline constexpr uint32_t kTagGetBoardRevision = 0x00010002u;
+inline constexpr uint32_t kTagGetDmaChannels  = 0x00060001u;
 inline constexpr uint32_t kTagGetBoardMac     = 0x00010003u;
 inline constexpr uint32_t kTagGetArmMemory    = 0x00010005u;
 inline constexpr uint32_t kTagSetPowerState   = 0x00028001u;
@@ -79,14 +86,16 @@ inline bool mbox_call(uintptr_t mbox_va, volatile uint32_t* buf, uint64_t buf_pa
     if (rd32(mbox_va + kMboxStatus) & kMboxFull) return false;
     wr32(mbox_va + kMboxWrite, msg);
 
+    // The kernel and several drivers share the FIFO and one may take the answer of another: then the buffer has it.
     for (uint32_t tries = 0; tries < max_tries; ++tries) {
-        if (rd32(mbox_va + kMboxStatus) & kMboxEmpty) continue;
-        if (rd32(mbox_va + kMboxRead) == msg) {
-            post_read();
-            return buf[1] == kMboxRespOk;
-        }
+        const bool empty = (rd32(mbox_va + kMboxStatus) & kMboxEmpty) != 0u;
+        if (!empty && rd32(mbox_va + kMboxRead) == msg) break;
+        if (tries % 1024u != 1023u) continue;
+        post_read();
+        if (buf[1] != 0u) break;
     }
-    return false;
+    post_read();
+    return buf[1] == kMboxRespOk;
 }
 
 // One tag: its values go in and come back. buf has words + 6 words.

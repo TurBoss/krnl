@@ -1,7 +1,8 @@
-// Raspberry Pi 4B (BCM2711) thermal and ARM CPUFreq userspace server (/dev/thermal, /dev/cpufreq)
+// bcm-temp: Raspberry Pi temperature (/dev/hwmon/bcm-temp) and clock of the ARM cores (/dev/cpufreq) from the firmware
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "abi/platform.h"
 #include "abi/ring.h"
 #include "hal/bcm_mbox.h"
@@ -10,6 +11,14 @@
 #include "common/pci_client.h"
 #include "common/ring_client.h"
 #include "common/shm_map.h"
+#include "common/vec.h"
+#include "core/hwmon.h"
+
+KRNL_MOD_NAME("bcm-temp-drv");
+KRNL_MOD_ROLE("hwmon");
+KRNL_MOD_CAPS("server,super");
+KRNL_MOD_AUTO(1);
+KRNL_MATCH_DT("bcm-thermal");
 
 namespace {
 
@@ -19,10 +28,11 @@ struct BcmMbox {
     uintptr_t mmio_va = 0;
     volatile uint32_t* buf = nullptr;
     uint64_t pa = 0;
+    uint32_t alias = kVcBusAliasUncached; // of RAM on the bus
 
     bool call() const {
         return hal::bcm::mbox_call(
-            mmio_va, buf, pa, kVcBusAliasUncached, kMboxPropCh,
+            mmio_va, buf, pa, alias, kMboxPropCh,
             usr::mmio_le_r32, usr::mmio_le_w32, usr::io_mb, usr::io_mb);
     }
 
@@ -52,31 +62,25 @@ struct BcmMbox {
     }
 };
 
-struct Buf {
-    char data[256]{};
-    size_t len = 0;
-    void s(const char* t) {
-        while (t && *t && len + 1 < sizeof(data)) data[len++] = *t++;
-    }
-    void u(uint32_t v) {
-        char tmp[16];
-        size_t n = 0;
-        do { tmp[n++] = static_cast<char>('0' + v % 10u); v /= 10u; } while (v && n < sizeof(tmp));
-        while (n > 0 && len + 1 < sizeof(data)) data[len++] = tmp[--n];
-    }
-    void c(char ch) {
-        if (len + 1 < sizeof(data)) data[len++] = ch;
-    }
-};
+// temp1 is the sensor of the SoC, temp2 where the firmware slows the cores down
+uint32_t channels(hwmon::Device&) { return 2u; }
 
-int32_t copy_reply(const Buf& b, const abi::IpcMsg& msg, char* shm_buf) {
-    if (!shm_buf) return abi::kErrInval;
-    if (msg.file_offset >= b.len) return 0;
-    size_t avail = b.len - static_cast<size_t>(msg.file_offset);
-    if (avail > msg.len) avail = msg.len;
-    for (size_t i = 0; i < avail; ++i) shm_buf[i] = b.data[msg.file_offset + i];
-    return static_cast<int32_t>(avail);
+bool info(hwmon::Device&, uint32_t ch, hwmon::ChannelInfo* out) {
+    if (ch > 1u) return false;
+    out->type = hwmon::Type::kTemp, out->index = static_cast<uint8_t>(ch + 1u);
+    hwmon::set_name(out->label, sizeof(out->label), ch ? "limit" : "SoC");
+    return true;
 }
+
+int32_t read(hwmon::Device& d, uint32_t ch, int64_t* value) {
+    const uint32_t mc = static_cast<const BcmMbox*>(d.priv)->query_u32(ch ? kTagGetMaxTemp : kTagGetTemperature, 0u);
+    *value = mc;
+    return mc ? int32_t{hwmon::kOk} : abi::kErrIo;
+}
+
+constexpr hwmon::DeviceOps kOps{channels, info, read};
+
+void text_sink(void* ctx, const char* s, size_t n) { (void)static_cast<usr::Vec<char>*>(ctx)->append(s, n); }
 
 bool parse_freq_hz(const char* p, size_t n, uint32_t* out_hz) {
     size_t i = 0;
@@ -133,8 +137,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     mbox.mmio_va = static_cast<uintptr_t>(thermal_dev.mmio_va);
     mbox.buf     = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(dma_va));
     mbox.pa      = dma_pa;
+    mbox.alias   = vc_ram_alias(thermal_dev.mmio_phys);
 
-    static constexpr char kThermalPath[] = "/dev/thermal";
+    static constexpr char kThermalPath[] = "/dev/hwmon/bcm-temp";
     static constexpr char kCpufreqPath[] = "/dev/cpufreq";
     const int32_t ep_thermal = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                                   reinterpret_cast<uintptr_t>(kThermalPath),
@@ -146,9 +151,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     const uint32_t t0 = mbox.query_u32(kTagGetTemperature, 0u);
     const uint32_t f0 = mbox.query_u32(kTagGetClockRate, kClockArm);
-    usr::KlogLine(ring).s("bcm-ctl: temp=").u(t0 / 1000u).s("C arm=").u(f0 / 1000000u).s("MHz");
+    usr::KlogLine(ring).s("bcm-temp: ").u(t0 / 1000u).s(" C, ARM cores at ").u(f0 / 1000000u).s(" MHz");
 
-    usr::ShmVaMap shm{};
+    hwmon::Device dev{.ops = &kOps, .priv = &mbox};
+    hwmon::set_name(dev.chip, sizeof(dev.chip), "bcm-temp");
+    hwmon::set_name(dev.bus, sizeof(dev.bus), "mailbox");
+    hwmon::Registry reg;
+    reg.add(dev);
+
+    usr::Vec<char> text[2]; // of both nodes, from the read at their start
+    usr::ClientShmWindow shm;
     abi::IpcMsg msg{};
     for (;;) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
@@ -157,31 +169,32 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
         const auto op = static_cast<abi::OpCode>(msg.op);
-        char* shm_base = (msg.shm_id && msg.shm_offset <= 4096u && msg.len <= 4096u - msg.shm_offset)
-                             ? shm.map(ring, msg.shm_id) : nullptr;
-        char* shm_buf = shm_base ? shm_base + msg.shm_offset : nullptr;
+        char* page = msg.shm_id ? shm.map(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
+        char* shm_buf = page ? page + msg.shm_offset : nullptr;
+        uint64_t reply_addr = 0;
+        uint32_t reply_len = 0;
         int32_t status = abi::kErrNotImpl;
 
         if (op == abi::OpCode::kOpen || op == abi::OpCode::kClose || op == abi::OpCode::kStat) {
             status = 0;
-        } else if (ep == ep_thermal && op == abi::OpCode::kRead) {
-            const uint32_t cur = mbox.query_u32(kTagGetTemperature, 0u);
-            const uint32_t hi  = mbox.query_u32(kTagGetMaxTemp, 0u);
-            Buf b;
-            b.s("temp_mc="); b.u(cur);
-            b.s(" max_mc="); b.u(hi);
-            b.s(" temp_c="); b.u(cur / 1000u); b.c('.'); b.u((cur % 1000u) / 100u); b.c('\n');
-            status = copy_reply(b, msg, shm_buf);
-        } else if (ep == ep_cpufreq && op == abi::OpCode::kRead) {
-            const uint32_t cur = mbox.query_u32(kTagGetClockRate, kClockArm);
-            const uint32_t lo  = mbox.query_u32(kTagGetMinClockRate, kClockArm);
-            const uint32_t hi  = mbox.query_u32(kTagGetMaxClockRate, kClockArm);
-            Buf b;
-            b.s("cur_hz="); b.u(cur);
-            b.s(" min_hz="); b.u(lo);
-            b.s(" max_hz="); b.u(hi);
-            b.c('\n');
-            status = copy_reply(b, msg, shm_buf);
+        } else if (op == abi::OpCode::kRead) {
+            usr::Vec<char>& t = text[ep == ep_cpufreq];
+            if (msg.file_offset == 0u) {
+                t.clear();
+                if (ep == ep_thermal) hwmon::format(reg, text_sink, &t);
+                else (void)t.fmt("cur_hz=%u min_hz=%u max_hz=%u\n", mbox.query_u32(kTagGetClockRate, kClockArm),
+                                 mbox.query_u32(kTagGetMinClockRate, kClockArm), mbox.query_u32(kTagGetMaxClockRate, kClockArm));
+            }
+            if (shm_buf) {
+                status = static_cast<int32_t>(hwmon::read_slice(t.data(), t.size(), msg.file_offset, shm_buf, msg.len));
+            } else if (msg.shm_id) {
+                status = abi::kErrInval;
+            } else {
+                size_t at = 0;
+                reply_len = static_cast<uint32_t>(usr::read_window(t.size(), msg.file_offset, msg.len, &at));
+                reply_addr = reinterpret_cast<uintptr_t>(t.data() + at);
+                status = static_cast<int32_t>(reply_len);
+            }
         } else if (ep == ep_cpufreq && op == abi::OpCode::kWrite) {
             const char* src = shm_buf ? shm_buf : (msg.shm_id || msg.len > sizeof(msg.data) ? nullptr : msg.data);
             uint32_t target_hz = 0;
@@ -198,8 +211,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
 
-        abi::Sqe rep = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, 0, 23);
-        rep.aux[0] = static_cast<uint64_t>(static_cast<int64_t>(status));
+        const abi::Sqe rep = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, reply_addr, reply_len, static_cast<uint32_t>(status), 23);
         usr::ring_call(ring, rep);
     }
 }

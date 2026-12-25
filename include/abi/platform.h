@@ -49,7 +49,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformSdhci = 13,
     kPlatformDwc2 = 14,
     kPlatformBcmGenet = 15,
-    kPlatformBcmPwmAudio = 16,
+    kPlatformBcmPwmAudio = 16, // PWM block behind a headphone jack, compat: kBcmAudio*
     kPlatformBcmSdioWifi = 17,
     kPlatformBcmBtUart = 18,
     kPlatformBcmI2c = 20,
@@ -121,7 +121,12 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformPvrSgx = 100,      // PowerVR SGX5xx core outside of a PCI function: compat names the SoC, clock_hz: core clock
     kPlatformIngenicNand = 101, // Ingenic JZ4780 NAND chip select; region 1: NEMC registers, region 2: BCH engine
     kPlatformBcmSdhost = 102,   // Broadcom BCM2835 to BCM2837 SDHOST SD card controller; clock_hz: the fastest its core clock gets
+    kPlatformBcmAudioDma = 105, // DMA channel of the BCM2835 to BCM2711 for the headphone jack
 };
+
+// Compat of kPlatformBcmPwmAudio: left side on its first channel, or the right one
+inline constexpr char kBcmAudioLeftRight[] = "bcm-pwm-audio";
+inline constexpr char kBcmAudioRightLeft[] = "bcm-pwm-audio-swapped";
 
 struct PlatformDevInfo {
     uint64_t mmio_va;

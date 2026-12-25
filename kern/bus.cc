@@ -741,8 +741,10 @@ void enumerate_device_tree() {
     // Merge board-static HAL platform_devices[] into the same unified table.
     for (uint32_t i = 0; i < g_boot->platform_device_count; ++i) {
         const hal::PlatformDevice& p = g_boot->platform_devices[i];
+        // The firmware behind the mailbox has several functions, each one a device of its own.
+        const bool shared = p.kind == abi::kPlatformBcmThermal || p.kind == abi::kPlatformBcmVc4Disp;
         bool merged = false;
-        for (size_t j = 0; j < g_dt_bus_devs.size(); ++j) {
+        for (size_t j = 0; !shared && j < g_dt_bus_devs.size(); ++j) {
             if (g_dt_bus_devs[j].reg_addr == p.phys) {
                 if (g_dt_bus_devs[j].irq == 0 && p.irq != 0) g_dt_bus_devs[j].irq = p.irq;
                 merged = true;
@@ -757,6 +759,7 @@ void enumerate_device_tree() {
                            : p.kind == abi::kPlatformOhci        ? "usb-ohci"
                            : p.kind == abi::kPlatformBcmGenet    ? "bcm-genet"
                            : p.kind == abi::kPlatformBcmPwmAudio ? "bcm-pwm-audio"
+                           : p.kind == abi::kPlatformBcmAudioDma ? "bcm-audio-dma"
                            : p.kind == abi::kPlatformBcmSdioWifi ? "bcm-sdio-wifi"
                            : p.kind == abi::kPlatformBcmBtUart   ? "bcm-bt-uart"
                            : p.kind == abi::kPlatformBcmI2c      ? "bcm-i2c"
@@ -1077,6 +1080,7 @@ uint32_t platform_cap(uint32_t kind) {
     if (kind == abi::kPlatformBcmI2c || kind == abi::kPlatformSunxiTwi ||
         kind == abi::kPlatformJh7110I2c)
         return kCapServer;
+    if (kind == abi::kPlatformBcmThermal) return abi::kCapSuper; // the mailbox also sets clocks and voltages
     if (kind == abi::kPlatformPvrRogue) return kCapConsole;
     return kCapConsole;
 }

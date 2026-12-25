@@ -1009,7 +1009,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 #endif
     if (pine_audio
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
-        || file_contains(ring, "/dev/pci", "cls=04:03") || file_contains(ring, "/dev/pci", "cls=04:01")
+        || file_contains(ring, "/dev/pci", "cls=04:03") || file_contains(ring, "/dev/pci", "cls=04:01") ||
+        file_contains(ring, "/dev/drivers", " role=snd")
 #endif
     ) daemons[7].pid = spawn_with_caps(ring, daemons[7].name, daemons[7].caps, abi::kSpawnServer);
 
