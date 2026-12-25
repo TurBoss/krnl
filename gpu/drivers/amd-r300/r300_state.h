@@ -43,11 +43,18 @@ inline uint32_t tx_format(PipeFmt f, bool r500 = false) {
     case PipeFmt::kBc1Unorm: case PipeFmt::kBc1Srgb: return kTxDxt1;
     case PipeFmt::kBc2Unorm: case PipeFmt::kBc2Srgb: return kTxDxt3;
     case PipeFmt::kBc3Unorm: case PipeFmt::kBc3Srgb: return kTxDxt5;
+    case PipeFmt::kBc4Unorm: return r500 ? kTxAti1n : 0xffu;
+    case PipeFmt::kBc4Snorm: return r500 ? kTxAti1n | kTxSignedComp0 : 0xffu;
+    case PipeFmt::kBc5Unorm: return r500 ? kTxAti2n : 0xffu;
+    case PipeFmt::kBc5Snorm: return r500 ? kTxAti2n | kTxSignedComp0 | kTxSignedComp0 << 1 : 0xffu;
     default: return 0xffu;
     }
 }
-inline bool sampled_fmt(PipeFmt f) { return tx_format(f) != 0xffu; }
-inline uint32_t tx_format_msb(PipeFmt f, bool r500) { return r500 && f == PipeFmt::kZ24UnormS8Uint ? kTxFormatMsb : 0u; }
+inline bool sampled_fmt(PipeFmt f, bool r500) { return tx_format(f, r500) != 0xffu; }
+inline bool rgtc_fmt(PipeFmt f) { return f == PipeFmt::kBc4Unorm || f == PipeFmt::kBc4Snorm || f == PipeFmt::kBc5Unorm || f == PipeFmt::kBc5Snorm; }
+inline uint32_t tx_format_msb(PipeFmt f, bool r500) {
+    return r500 && (f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kBc4Unorm || f == PipeFmt::kBc4Snorm) ? kTxFormatMsb : 0u;
+}
 // The component of a depth format that holds the depth: X, Y of the R3xx/R4xx Z24S8 (Mesa r300_state_derived.c:872-884)
 inline uint32_t tx_depth_comp(PipeFmt f, bool r500) { return f == PipeFmt::kZ24UnormS8Uint && !r500 ? 1u : 0u; }
 // RB3D_COLORPITCH.COLORFORMAT, 0: not a target
@@ -267,7 +274,8 @@ inline uint32_t tx_selects(PipeFmt f, bool dxt_swizzle, bool r500 = false) {
     case PipeFmt::kR8G8B8A8Unorm: case PipeFmt::kR8G8B8A8Srgb: return sel(0, 1, 2, 3);
     case PipeFmt::kB5G6R5Unorm: return sel(2, 1, 0, kTxSelOne);
     case PipeFmt::kR8Unorm: return sel(0, kTxSelZero, kTxSelZero, kTxSelOne);
-    case PipeFmt::kR8G8Unorm: return sel(0, 1, kTxSelZero, kTxSelOne);
+    case PipeFmt::kR8G8Unorm: case PipeFmt::kBc5Unorm: case PipeFmt::kBc5Snorm: return sel(0, 1, kTxSelZero, kTxSelOne);
+    case PipeFmt::kBc4Unorm: case PipeFmt::kBc4Snorm: return sel(0, kTxSelZero, kTxSelZero, kTxSelOne);
     case PipeFmt::kBc1Unorm: case PipeFmt::kBc2Unorm: case PipeFmt::kBc3Unorm: case PipeFmt::kBc1Srgb: case PipeFmt::kBc2Srgb: case PipeFmt::kBc3Srgb:
         return dxt_swizzle ? sel(2, 1, 0, 3) : sel(0, 1, 2, 3); // UNVERIFIED: Mesa r300_texture.c:161-176
     default: return sel(2, 1, 0, 3);
@@ -306,6 +314,17 @@ inline uint32_t tx_border(PipeFmt f, const float* rgba, bool dxt_swizzle, bool r
     case PipeFmt::kB4G4R4A4Unorm: return q(2, 4) | q(1, 4) << 4 | q(0, 4) << 8 | q(3, 4) << 12;
     case PipeFmt::kR8Unorm: return q(0, 8);
     case PipeFmt::kR8G8Unorm: return q(0, 8) | q(1, 8) << 8;
+    // ATI1N: 4 bits in Y of a 4_4_4_4 word, signed as v / 2 (+ 1 below 0); ATI2N: 8_8_8_8 (UNVERIFIED: Mesa
+    // r300_state_derived.c:678-700)
+    case PipeFmt::kBc4Unorm: case PipeFmt::kBc4Snorm: {
+        const float v = f == PipeFmt::kBc4Snorm ? (c[0] < 0.0f ? c[0] * 0.5f + 1.0f : c[0] * 0.5f) : c[0];
+        return static_cast<uint32_t>(fm::clamp(v + 1.0f / 32.0f, 0.0f, 1.0f) * 15.0f) << 4;
+    }
+    case PipeFmt::kBc5Unorm: return q(0, 8) | q(1, 8) << 8;
+    case PipeFmt::kBc5Snorm: {
+        auto s8 = [&c](uint32_t i) { return static_cast<uint32_t>(fm::iround(fm::clamp(c[i], -1.0f, 1.0f) * 127.0f)) & 255u; };
+        return s8(0) | s8(1) << 8;
+    }
     case PipeFmt::kBc1Unorm: case PipeFmt::kBc2Unorm: case PipeFmt::kBc3Unorm: case PipeFmt::kBc1Srgb: case PipeFmt::kBc2Srgb: case PipeFmt::kBc3Srgb:
         if (!dxt_swizzle) return q(0, 8) | q(1, 8) << 8 | q(2, 8) << 16 | q(3, 8) << 24;
         [[fallthrough]];
@@ -338,11 +357,11 @@ inline void tx_levels(const pipe::TexBinding& b, uint32_t& first, uint32_t& last
 }
 
 // npot_mips: NPOT textures with levels (`set npotmip`)
-inline bool texture_ok(const pipe::TexBinding& b, uint32_t max_dim, bool npot_mips) {
+inline bool texture_ok(const pipe::TexBinding& b, uint32_t max_dim, bool npot_mips, bool r500) {
     const pipe::Texture& t = b.tex;
     const bool rect = t.target == PipeTexTarget::kRect, volume = t.target == PipeTexTarget::k3D, cube = t.target == PipeTexTarget::kCube;
     if (t.stencil || t.samples > 1 || (depth_fmt(t.fmt) && (volume || cube))) return false; // subsample buffers are no textures
-    if (!sampled_fmt(t.fmt) || t.width > max_dim || t.height > max_dim || (volume && (t.depth > max_dim || !pow2(t.depth)))) return false;
+    if (!sampled_fmt(t.fmt, r500) || t.width > max_dim || t.height > max_dim || (volume && (t.depth > max_dim || !pow2(t.depth)))) return false;
     if (t.tiling) return t.tiling == kTilingMacroMicro && !volume;
     if (!t.driver_layout) return false;
     if (rect || (pow2(t.width) && pow2(t.height))) return true;

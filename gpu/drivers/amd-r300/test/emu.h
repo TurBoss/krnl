@@ -1026,6 +1026,7 @@ struct Card {
         uint32_t f0, f1, fmt, cpp, block, w, h, levels, faces, depth; // depth: layers of a volume, else 1
         uint32_t sel[4], border;
         bool dxt_bgra, micro, pitched, msb; // msb: R5xx TX_FORMAT2.TXFORMAT_MSB
+        uint32_t sign;                      // TX_FORMAT1.SIGNED_COMP0-3
         bool gamma;                         // TX_FORMAT1.GAMMA: colour of texels and border sRGB decoded (UNVERIFIED)
         uint64_t base, size, off[16], face[16];
         uint32_t pitch[16];
@@ -1042,9 +1043,14 @@ struct Card {
         t.f0 = f0, t.f1 = f1, t.fmt = fm1 & 31, t.border = R(0x45c0 + 4 * u), t.msb = fm2 >> 14 & 1;
         // X16, Y16X16, 24_8 of the R5xx (r5xx TX_FORMAT1.TXFORMAT)
         static constexpr int8_t kCpp[32] = {1, 2, -1, 2, 4, -1, 2, -1, -1, -1, 2, 2, 4, -1, -1, 8, 16, 16};
-        if (t.msb && (!r500() || t.fmt != 6)) return fail("unit %u: texture format %u with TXFORMAT_MSB", u, t.fmt), false;
-        if (t.fmt >= 18 || kCpp[t.fmt] < 0) return fail("unit %u: texture format %u", u, t.fmt), false;
-        t.block = t.fmt >= 15 ? 4 : 1, t.cpp = t.msb ? 4u : static_cast<uint32_t>(kCpp[t.fmt]);
+        if (t.msb && (!r500() || (t.fmt != 6 && t.fmt != 5))) return fail("unit %u: texture format %u with TXFORMAT_MSB", u, t.fmt), false;
+        // ATI1N (5 with TXFORMAT_MSB) and ATI2N (31): blocks of 8 and 16 bytes, R5xx only (r5xx TX_FORMAT1.TXFORMAT)
+        const bool ati = (t.msb && t.fmt == 5) || t.fmt == 31;
+        if (t.fmt == 31 && !r500()) return fail("unit %u: ATI2N before the R5xx", u), false;
+        if (!ati && (t.fmt >= 18 || kCpp[t.fmt] < 0)) return fail("unit %u: texture format %u", u, t.fmt), false;
+        t.block = t.fmt >= 15 || ati ? 4 : 1, t.cpp = ati ? (t.fmt == 31 ? 16u : 8u) : t.msb ? 4u : static_cast<uint32_t>(kCpp[t.fmt]);
+        t.sign = fm1 >> 5 & 15;
+        if (t.sign & ~(ati ? (t.fmt == 31 ? 3u : 1u) : 0u)) return fail("unit %u: SIGNED_COMP %x", u, t.sign), false;
         // "Only apply to 8bit or less components"
         t.gamma = fm1 >> 21 & 1;
         if (t.gamma && (t.msb || t.fmt == 1 || t.fmt == 4)) return fail("unit %u: GAMMA with texture format %u", u, t.fmt), false;
@@ -1093,8 +1099,28 @@ struct Card {
         t.size = at;
         return true;
     }
+    // Value i of a channel of ATI1N/ATI2N (RGTC, GL 4.6 appendix C.1): two ends, six or four between them
+    static double rgtc_channel(const uint8_t* b, bool sign, int i) {
+        uint64_t bits = 0;
+        for (int k = 7; k >= 0; --k) bits = bits << 8 | b[k];
+        const uint32_t s = bits >> (16 + 3 * i) & 7;
+        const double lo = sign ? -127 : 0, hi = sign ? 127 : 255;
+        auto end = [sign](uint8_t v) { return sign ? std::max(static_cast<double>(static_cast<int8_t>(v)), -127.0) : static_cast<double>(v); };
+        const double e0 = end(b[0]), e1 = end(b[1]);
+        const double r = s == 0 ? e0 : s == 1 ? e1 : e0 > e1 ? ((8 - s) * e0 + (s - 1) * e1) / 7.0 : s == 6 ? lo : s == 7 ? hi : ((6 - s) * e0 + (s - 1) * e1) / 5.0;
+        return r / hi;
+    }
     Color decode(const Unit& t, const uint8_t* p, bool border) {
         double c[4] = {0, 0, 0, 0};
+        if (border && t.block > 1 && (t.msb || t.fmt == 31)) { // the border of ATI1N and ATI2N (UNVERIFIED, tx_border)
+            if (t.fmt == 31) {
+                for (int k = 0; k < 2; ++k) c[k] = t.sign ? std::max(static_cast<int8_t>(p[k]) / 127.0, -1.0) : p[k] / 255.0;
+            } else {
+                const double v = (p[0] >> 4 & 15) / 15.0;
+                c[0] = !t.sign ? v : v < 0.5 ? 2 * v : 2 * v - 2;
+            }
+            return select(t, c);
+        }
         const uint32_t fmt = border && t.block > 1 ? 12 : t.msb ? 32 : t.fmt;
         uint32_t v = 0;
         memcpy(&v, p, border || t.block > 1 ? 4 : t.cpp);
@@ -1147,6 +1173,11 @@ struct Card {
         const uint64_t lin = uint64_t(y / static_cast<int>(t.block)) * t.pitch[level] + uint64_t(x / static_cast<int>(t.block)) * t.cpp;
         const uint64_t at = t.base + t.off[level] + uint64_t(face) * t.face[level] + tile_at(lin, t.pitch[level], t.macro[level], t.micro);
         if (t.block == 1) return decode(t, &vram[place(at, t.cpp)], false);
+        if (t.msb || t.fmt == 31) {
+            const uint8_t* b = &vram[place(at, t.cpp)];
+            double c[4] = {rgtc_channel(b, t.sign & 1, (y & 3) * 4 + (x & 3)), t.fmt == 31 ? rgtc_channel(b + 8, t.sign & 2, (y & 3) * 4 + (x & 3)) : 0, 0, 0};
+            return select(t, c);
+        }
         const Color d = dxt_texel(&vram[place(at, t.cpp)], t.fmt == 15 ? 1 : t.fmt == 16 ? 3 : 5, (y & 3) * 4 + (x & 3));
         double c[4] = {d.c[t.dxt_bgra ? 2 : 0], d.c[1], d.c[t.dxt_bgra ? 0 : 2], d.c[3]};
         degamma(t, c);

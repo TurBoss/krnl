@@ -202,7 +202,7 @@ bool check(R300Dev* d, const pipe::State& st, PipePrim prim, const char*& why, V
     if (!v->ok) return why = v->why ? v->why : "draw: fragment program", false;
     if (v->fs.inputs.size() > kRsSlots) return why = "draw: fragment inputs", false;
     for (uint32_t u = 0; u < fs::kUnits; ++u)
-        if ((v->fs.units >> u & 1u) && !(v->key.stipple && u == v->key.stipple_unit) && !texture_ok(st.tex[pipe::kStageFs][u], max_dim(d), d->pipe->npot_mips))
+        if ((v->fs.units >> u & 1u) && !(v->key.stipple && u == v->key.stipple_unit) && !texture_ok(st.tex[pipe::kStageFs][u], max_dim(d), d->pipe->npot_mips, d->is_r500))
             return why = "draw: texture", false;
     return true;
 }

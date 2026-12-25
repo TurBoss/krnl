@@ -1239,6 +1239,84 @@ void test_msaa(CardKind kind) {
     for (void* s : sw) gpusrv::g_sw_backend.shader_destroy(s);
 }
 
+// RGTC as ATI1N and ATI2N of the R5xx (r5xx TX_FORMAT1), unsigned and signed: textures of random blocks with levels,
+// each wrap mode and border colours the card's border words hold, against the software pipe; none on the R3xx/R4xx
+void test_rgtc(CardKind kind) {
+    open_card(kind);
+    fb::r300::r300_init_programmable(&g_r300);
+    const bool r5xx = kind == kRv515 || kind == kR520;
+    constexpr PipeFmt kFmts[4] = {PipeFmt::kBc4Unorm, PipeFmt::kBc4Snorm, PipeFmt::kBc5Unorm, PipeFmt::kBc5Snorm};
+    for (const PipeFmt f : kFmts) check(supported(PipeTexTarget::k2D, 32, 16, f, 6) == r5xx, "%s: RGTC format %u", kCard[kind].name, static_cast<uint32_t>(f));
+    if (!r5xx) return;
+    constexpr uint32_t kVbAt = 10u << 20, kF = 16;
+    const std::unique_ptr<soft::Prog> pr = soft::build(kProgVs, "uniform sampler2D t0; void main() { gl_FragColor = texture2D(t0, gl_TexCoord[0].xy) * 0.5 + 0.5; }");
+    P::Shader* hw[2] = {dev()->pipe_shader_create(dev(), pr->p.vs), dev()->pipe_shader_create(dev(), pr->p.fs)};
+    void* sw[2] = {gpusrv::g_sw_backend.shader_create(pr->p.vs), gpusrv::g_sw_backend.shader_create(pr->p.fs)};
+    if (!check(hw[0] && hw[1] && sw[0] && sw[1] && pr->unit[0] >= 0, "%s: RGTC shaders", kCard[kind].name)) return;
+    auto f = std::make_unique<P::Fixed>();
+    for (uint32_t round = 0; round < 16; ++round) {
+        const PipeFmt tf = kFmts[round % 4];
+        g_where = std::string(kCard[kind].name) + ", RGTC format " + std::to_string(static_cast<uint32_t>(tf)) + ", round " + std::to_string(round);
+        const CaseStream stream(g_where);
+        std::unique_ptr<P::State> st(new_state(*f));
+        st->ff = nullptr, st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->vp = {0, 0, kW, kH, 0, 1};
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+        clear_both(*st, c);
+        P::TexBinding& b = st->tex[1][pr->unit[0]];
+        const uint32_t levels = round & 4 ? 6 : 1;
+        b.tex = make_texture(PipeTexTarget::k2D, 32, 16, tf, levels, kTexAt);
+        b.samp.min = b.samp.mag = abi::PipeFilter::kLinear, b.samp.mip = levels > 1 ? abi::PipeMipFilter::kLinear : abi::PipeMipFilter::kNone;
+        constexpr abi::PipeWrap kWraps[4] = {abi::PipeWrap::kRepeat, abi::PipeWrap::kMirroredRepeat, abi::PipeWrap::kClampToEdge, abi::PipeWrap::kClampToBorder};
+        for (abi::PipeWrap& w : b.samp.wrap) w = kWraps[rnd(4)];
+        // ATI1N: 4 bits, signed in steps of 2/15; ATI2N: 8 bits
+        const bool sign = tf == PipeFmt::kBc4Snorm || tf == PipeFmt::kBc5Snorm, one = tf == PipeFmt::kBc4Unorm || tf == PipeFmt::kBc4Snorm;
+        for (float& v : b.samp.border)
+            v = one ? (sign ? 2.0f * static_cast<float>(static_cast<int>(rnd(15)) - 7) / 15.0f : static_cast<float>(rnd(16)) / 15.0f)
+                    : (sign ? static_cast<float>(static_cast<int>(rnd(255)) - 127) / 127.0f : static_cast<float>(rnd(256)) / 255.0f);
+        // two triangles over the target: magnified, or minified over the levels
+        const float span = round & 8 ? 24.0f : 3.0f, s0 = frnd(-1.5f, 0.5f), t0 = frnd(-1.5f, 0.5f);
+        std::vector<float> data(6 * kF, 0.0f);
+        constexpr float kCorner[6][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 1}};
+        for (int i = 0; i < 6; ++i) {
+            float* o = &data[size_t(i) * kF];
+            o[0] = kCorner[i][0] * 2 - 1, o[1] = kCorner[i][1] * 2 - 1, o[3] = 1;
+            for (int k = 4; k < 8; ++k) o[k] = 1;
+            o[8] = s0 + kCorner[i][0] * span, o[9] = t0 + kCorner[i][1] * span * 0.6f, o[11] = 1;
+        }
+        memcpy(g_emu.vram.data() + kVbAt, data.data(), data.size() * 4);
+        st->nattrib = 4;
+        for (uint32_t a = 0; a < 4; ++a) st->attrib[a] = {static_cast<uint8_t>(a == 0 ? 0 : a == 1 ? 3 : 6 + a), 0, PipeFmt::kR32G32B32A32Float, 16u * a};
+        st->vs = hw[0], st->fs = hw[1], st->vs_ir = &pr->p.vs, st->fs_ir = &pr->p.fs;
+        st->vb[0] = {{kVbAt, data.size() * 4}, kF * 4, 0};
+        P::Draw d;
+        d.prim = PipePrim::kTriangles, d.count = 6;
+        check(dev()->pipe_draw(dev(), *st, d), "%s: draw", g_where.c_str());
+        auto rs = std::make_unique<P::State>(*st);
+        const auto base = reinterpret_cast<uintptr_t>(g_mem);
+        rs->color[0] = soft::tight(st->color[0]), rs->color[0].mem.vram += base;
+        rs->vs = static_cast<P::Shader*>(sw[0]), rs->fs = static_cast<P::Shader*>(sw[1]);
+        rs->vb[0] = {{reinterpret_cast<uintptr_t>(data.data()), data.size() * 4}, kF * 4, 0};
+        P::TexBinding& rb = rs->tex[1][pr->unit[0]];
+        rb.tex.driver_layout = false, rb.tex.mem.vram = soft::texels_at(rb.tex.mem.vram) + base;
+        check(gpusrv::g_sw_backend.draw(nullptr, ~uint64_t{0}, *rs, d, nullptr, nullptr), "%s: reference", g_where.c_str());
+        g_rig.finish();
+        const std::vector<uint32_t> got = pixels(st->color[0], true), want = pixels(st->color[0], false);
+        // the US's filter of the R5xx within a step, half a step of the decoded values after the scale
+        uint32_t bad = 0, worst = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            uint32_t e = 0;
+            for (int k = 0; k < 32; k += 8) e = std::max(e, static_cast<uint32_t>(std::abs(int(got[i] >> k & 255) - int(want[i] >> k & 255))));
+            worst = std::max(worst, e), bad += e > 2;
+            if (e > 2 && bad <= 4 && getenv("R300_DIFF")) printf("  %zu,%zu: %08x want %08x\n", i % kW, i / kW, got[i], want[i]);
+        }
+        check(!bad, "%s: %u pixels differ, by up to %u", g_where.c_str(), bad, worst);
+        (void)stream;
+    }
+    for (P::Shader* h : hw) dev()->pipe_shader_destroy(dev(), h);
+    for (void* p : sw) gpusrv::g_sw_backend.shader_destroy(p);
+}
+
 // The copies of driver layouts through pipe_tex_read and pipe_tex_write
 uint32_t g_tex_copies;
 decltype(fb::FbDev::pipe_tex_read) g_tex_read;
@@ -1603,6 +1681,7 @@ int main(int argc, char** argv) {
     for (const CardKind k : {kR300, kRv350, kR420}) test_sw_feedback(k, true), test_sw_feedback(k, false);
     for (const CardKind k : {kR300, kR420}) test_view_layout(k);
     for (const CardKind k : {kR300, kR420, kRv515, kRs480}) test_msaa(k);
+    for (const CardKind k : {kR300, kR420, kRv515, kR520}) test_rgtc(k);
     test_vertex_caps();
     const int only = argc > 4 ? atoi(argv[4]) : -1;
     for (int i = 0; i < kCards; ++i) {

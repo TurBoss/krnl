@@ -601,7 +601,7 @@ bool prepare(R300Dev* d, const pipe::State& st, const tnl::Batch& b, Draw& dr, b
     for (uint32_t u = 0; u < kUnits; ++u) {
         if (!(units >> u & 1u)) continue;
         const pipe::TexBinding& tb = st.tex[1][u];
-        if (!texture_ok(tb, max_dim(d), d->pipe->npot_mips)) {
+        if (!texture_ok(tb, max_dim(d), d->pipe->npot_mips, d->is_r500)) {
             note(&d->base, "texture of this size or format"), units &= ~(1u << u);
             continue;
         }
@@ -741,7 +741,7 @@ bool pipe_blit(FbDev* self, const pipe::Surface& dzs, const pipe::Rect& drr, con
         hyperz_cpu(d, ds.mem.vram, ds.mem.size ? ds.mem.size : uint64_t{ds.pitch} * ds.height, true);
         ds.fmt = ss.fmt = PipeFmt::kB8G8R8A8Unorm;
     }
-    if (ds.fmt != ss.fmt || drr.w != sr.w || drr.h != sr.h || !cb_format(ds.fmt) || !sampled_fmt(ss.fmt))
+    if (ds.fmt != ss.fmt || drr.w != sr.w || drr.h != sr.h || !cb_format(ds.fmt) || !sampled_fmt(ss.fmt, d->is_r500))
         return pipe_decline(*self, "blit: scaled or converting");
     // into a subsample buffer every sample of a pixel takes the texel (GL 4.6 18.3.2); colour only, the ZB's layout differs
     if (ss.samples > 1 || (ds.samples > 1 && dzs.fmt != ds.fmt)) return pipe_decline(*self, "blit: subsample buffer");
@@ -757,7 +757,7 @@ bool pipe_blit(FbDev* self, const pipe::Surface& dzs, const pipe::Rect& drr, con
     if (!target_regs(d, ds, {}, r)) return false;
     r.unit(0, kTxFilter0) = 2u | 2u << 3 | 2u << 6 | 1u << 9 | 1u << 11;
     r.unit(0, kTxFormat0) = ((ss.width - 1u) & 0x7ffu) | ((ss.height - 1u) & 0x7ffu) << 11 | kTxPitchEn;
-    r.unit(0, kTxFormat1) = tx_format(ss.fmt) | tx_selects(ss.fmt, r400_up(d));
+    r.unit(0, kTxFormat1) = tx_format(ss.fmt, d->is_r500) | tx_selects(ss.fmt, r400_up(d), d->is_r500);
     r.unit(0, kTxFormat2) = (src.pitch / cpp - 1u) | ((ss.width - 1u) >> 11 & 1u) << 15 | ((ss.height - 1u) >> 11 & 1u) << 16;
     r.unit(0, kTxOffsetReg) = (d->mc_fb_base + src.off) | (src.macro ? kTxOffsetMacro : 0u) | (src.micro ? kTxOffsetMicro : 0u);
     r.unit(0, kUsFormat) = ((ss.width - 1u) & 0x7ffu) | ((ss.height - 1u) & 0x7ffu) << 11;
@@ -855,7 +855,7 @@ uint64_t pipe_tex_size(FbDev* self, const pipe::Texture& t) {
     const bool volume = t.target == PipeTexTarget::k3D && !depth && !pipe::fmt_info(t.fmt).compressed && t.depth <= max_dim(d) && pow2(t.depth) &&
                         pow2(t.width) && pow2(t.height);
     if (!(flat && t.depth == 1) && !(cube && t.depth == 6 && !depth) && !volume) return 0;
-    if (t.width > max_dim(d) || t.height > max_dim(d) || !(sampled_fmt(t.fmt) || (depth && t.levels == 1u))) return 0;
+    if (t.width > max_dim(d) || t.height > max_dim(d) || !(sampled_fmt(t.fmt, d->is_r500) || (depth && t.levels == 1u))) return 0;
     if (t.samples > 1) {
         const bool ok = (t.samples == 2u || t.samples == 4u) && t.target == PipeTexTarget::k2D && t.levels == 1u &&
                         (depth || (cb_format(t.fmt) && pipe::fmt_info(t.fmt).bytes == 4u));
@@ -1051,9 +1051,9 @@ bool hw_set(FbDev* self, const char* key, size_t len, uint32_t value) {
     return true;
 }
 
-uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
+uint32_t pipe_fmt_caps(FbDev* self, PipeFmt f) {
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
-    if (sampled_fmt(f)) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
+    if (sampled_fmt(f, reinterpret_cast<const R300Dev*>(self)->is_r500)) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
     if (cb_format(f)) c |= abi::kFmtCapRender | abi::kFmtCapBlend | (pipe::fmt_info(f).bytes == 4u ? abi::kFmtCapMultisample : 0u);
     return depth_fmt(f) ? c | abi::kFmtCapRender | abi::kFmtCapMultisample : c;
 }
