@@ -339,7 +339,7 @@ private:
                 }
             } else if (io.sem == Sem::kDepth) {
                 info_.depth = true;
-            } else if (io.sem != Sem::kColor || io.index > 7) {
+            } else if (io.sem != Sem::kColor1 && (io.sem != Sem::kColor || io.index > 7)) {
                 return "unsupported fragment shader output";
             }
         }
@@ -1461,6 +1461,11 @@ private:
         } else {
             for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
                 const S::Io& io = m_.outputs[o];
+                if (io.sem == Sem::kColor1) { // the second source of dual source blending, as colour 1
+                    add_export(isa::Export::kPixel, 1, out_base_ + o);
+                    if (info_.color_exports < 2) info_.color_exports = 2;
+                    continue;
+                }
                 if (io.sem != Sem::kColor) continue;
                 if (io.index == 0 && m_.color0_all) {
                     for (uint32_t t = 0; t < o_.color_targets && t < 8; ++t) add_export(isa::Export::kPixel, t, out_base_ + o);

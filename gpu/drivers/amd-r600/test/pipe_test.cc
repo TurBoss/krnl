@@ -305,7 +305,7 @@ bool program(Prog& pr, const char* vs, const char* fs, const char* gs = nullptr,
     abi::PipeCaps caps{};
     dev()->pipe_caps(dev(), caps);
     opt.max_geometry_vertices = caps.max_gs_vertices, opt.max_geometry_components = caps.max_gs_vec4s * 4;
-    opt.gpu_shader5 = gs != nullptr;
+    opt.gpu_shader5 = gs != nullptr, opt.max_dual_source_draw_buffers = caps.features & abi::kPipeFeatDualSrc ? 1 : 0;
     G::Shader v, f, g;
     auto log = [](const auto& l) { return l.size() ? l.data() : "-"; };
     if (!check(G::compile(S::Stage::kVertex, vs, strlen(vs), opt, v), "GLSL vertex shader: %s", log(v.log)) ||
@@ -1300,6 +1300,51 @@ void case_blend() {
         sc.draw(PipePrim::kTriangles, 3 * 8);
         compare(sc, "blend", 8);
     }
+    g_where = base;
+}
+
+// Dual source blending: the second colour of index 1 in the factors of target 0, on 8-bit and half float targets
+void case_dual_source() {
+    const std::string base = g_where;
+    using F = abi::PipeBlendFactor;
+    using E = abi::PipeBlendEq;
+    struct B {
+        F src, dst, src_a, dst_a;
+        E eq;
+    } const bs[] = {
+        {F::kSrc1Color, F::kOneMinusSrc1Color, F::kSrc1Alpha, F::kOneMinusSrc1Alpha, E::kAdd},
+        {F::kOne, F::kSrc1Alpha, F::kOneMinusSrc1Alpha, F::kSrc1Color, E::kAdd},
+        {F::kOneMinusSrc1Alpha, F::kSrc1Color, F::kOne, F::kOne, E::kReverseSubtract},
+        {F::kSrcColor, F::kSrcAlphaSaturate, F::kSrc1Alpha, F::kZero, E::kAdd},
+    };
+    Prog pr;
+    if (!program(pr, kVsColor,
+                 "#version 150\n#extension GL_ARB_explicit_attrib_location : require\nin vec4 v;\n"
+                 "layout(location = 0, index = 0) out vec4 c; layout(location = 0, index = 1) out vec4 b;\n"
+                 "void main() { c = v; b = v.wzxy * 0.8 + 0.1; }\n", nullptr, 150))
+        return;
+    uint32_t i = 0;
+    for (const PipeFmt fmt : {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kR16G16B16A16Float})
+        for (const B& b : bs) {
+            g_where = base + ", dual source blend " + std::to_string(i++);
+            Scene sc;
+            sc.prog = &pr;
+            sc.color(0, fmt);
+            std::vector<float> pos;
+            std::vector<uint32_t> col;
+            for (uint32_t k = 0; k < 3 * 8; ++k) {
+                pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), 0, 1});
+                col.push_back(rnd());
+            }
+            sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+            sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+            P::Blend& bl = sc.st.blend[0];
+            bl.enable = true, bl.src_rgb = b.src, bl.dst_rgb = b.dst, bl.src_a = b.src_a, bl.dst_a = b.dst_a;
+            bl.eq_rgb = bl.eq_a = b.eq, bl.color_mask = i == 3 ? 0xd : 0xf;
+            sc.clear(abi::kPipeClearColor, {0.3f, 0.5f, 0.7f, 0.5f});
+            sc.draw(PipePrim::kTriangles, 3 * 8);
+            compare(sc, "dual source blend", 8);
+        }
     g_where = base;
 }
 
@@ -3116,6 +3161,7 @@ int main(int argc, char** argv) {
             run(case_tex_buffers);
             run(case_mrt);
             run(case_blend);
+            run(case_dual_source);
             run(case_formats);
             run(case_images);
             run(case_depth_stencil);

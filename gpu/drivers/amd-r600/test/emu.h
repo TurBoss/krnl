@@ -1280,7 +1280,7 @@ private:
             for (uint32_t n = 0; n < 8; ++n) {
                 const uint32_t src = cc & 2 ? 0 : n;
                 if (!(o.colors >> src & 1)) continue;
-                cb_pixel(n, x, y, o.c[src], k);
+                cb_pixel(n, x, y, o.c[src], k, n == 0 && o.colors >> 1 & 1 ? o.c[1] : nullptr);
             }
         }
     }
@@ -1445,10 +1445,21 @@ private:
             if (c.ok) ms_compressed_.insert(c.surf.base);
     }
 
+    // Dual source blending: target 0 blends with SRC1 factors, target 1 is its second source without a surface or
+    // a CB_TARGET_MASK (UNVERIFIED: Mesa r600_state.c:1355, r600_state_common.c:801)
+    bool dual_source() {
+        using namespace mm;
+        const uint32_t cc = R(kCbColorControl), bc = R(cc >> 7 & 1 ? kCbBlend0Control : kCbBlendControl);
+        bool src1 = false;
+        for (uint32_t sh : {0u, 8u, 16u, 24u}) src1 |= (bc >> sh & 31) >= 15 && (bc >> sh & 31) <= 18;
+        return cc >> 8 & 1 && src1 && !(R(kCbTargetMask) >> 4 & 15);
+    }
+
     // CB_COLORn_* of the R6xx registers, checked at each draw
     bool cb_surface(uint32_t n, CbSurf& cs) {
         using namespace mm;
         cs = CbSurf{};
+        if (n == 1 && dual_source()) return false;
         // the resolve writes target 1 without its CB_SHADER_MASK bits on R7xx (UNVERIFIED: Mesa r600_state.c:1541)
         const bool resolve_dst = n == 1 && (R(kCbColorControl) >> 4 & 7) == 7;
         if (!(R(kCbColor0Info + 4 * n) >> 2 & 0x3f) || (!resolve_dst && !(R(kCbShaderMask) >> (4 * n) & 15))) return false;
@@ -1606,7 +1617,7 @@ private:
         }
     }
 
-    static double blend_factor(uint32_t f, int c, const double* s, const double* d, const double* k) {
+    static double blend_factor(uint32_t f, int c, const double* s, const double* d, const double* k, const double* s1) {
         switch (f) {
         case 0: return 0;
         case 1: return 1;
@@ -1621,13 +1632,17 @@ private:
         case 10: return c == 3 ? 1 : std::min(s[3], 1 - d[3]);
         case 13: return k[c];
         case 14: return 1 - k[c];
+        case 15: return s1[c];
+        case 16: return 1 - s1[c];
+        case 17: return s1[3];
+        case 18: return 1 - s1[3];
         case 19: return k[3];
         case 20: return 1 - k[3];
         default: return std::nan("");
         }
     }
 
-    void cb_pixel(uint32_t n, int32_t x, int32_t y, const uint32_t* exp, uint32_t sample = 0) {
+    void cb_pixel(uint32_t n, int32_t x, int32_t y, const uint32_t* exp, uint32_t sample = 0, const uint32_t* exp1 = nullptr) {
         using namespace mm;
         const CbSurf& cs = cb_[n];
         if (!cs.ok) return; // COLOR_INVALID, no OUTPUTn_ENABLE or an error reported at the draw
@@ -1659,13 +1674,18 @@ private:
         sqi::byte_swap(old, eb, endian);
         // shader channels: masked by CB_SHADER_MASK, at 12 bits of mantissa without BLEND_FLOAT32
         uint32_t raw[4];
-        double src[4];
+        double src[4], src1[4] = {0, 0, 0, 1};
         for (int c = 0; c < 4; ++c) {
             raw[c] = smask >> c & 1 ? exp[c] : (c == 3 ? (integer ? 1u : sqi::kOne) : 0u); // UNVERIFIED: integer 1 for alpha
             float v = sqi::uf(raw[c]);
             if (!integer && !f32) v = trunc12(v);
             src[c] = v;
             if (clamp) src[c] = std::clamp(src[c], number == 1 ? -1.0 : 0.0, 1.0);
+            // the second source the same way, masked by the CB_SHADER_MASK bits of target 1 (UNVERIFIED: Mesa
+            // r600_state.c:1528 sets them for the second export)
+            float v1 = exp1 && R(kCbShaderMask) >> (4 + c) & 1 ? sqi::uf(exp1[c]) : static_cast<float>(src1[c]);
+            if (!integer && !f32) v1 = trunc12(v1);
+            src1[c] = clamp ? std::clamp<double>(v1, number == 1 ? -1.0 : 0.0, 1.0) : v1;
         }
         uint32_t off[4] = {}, bit = 0;
         for (uint32_t k = 0; k < f.nch; ++k) off[k] = bit, bit += f.w[k];
@@ -1679,7 +1699,9 @@ private:
             for (int c = 0; c < 4; ++c) {
                 const uint32_t sh = c == 3 && bc >> 29 & 1 ? 16 : 0;
                 const uint32_t sf = bc >> sh & 31, fn = bc >> (sh + 5) & 7, df = bc >> (sh + 8) & 31;
-                const double a = src[c] * blend_factor(sf, c, src, dst, k), b = dst[c] * blend_factor(df, c, src, dst, k);
+                if ((sf >= 15 && sf <= 18) || (df >= 15 && df <= 18))
+                    if (n || !exp1) return fail("SRC1 blend factor without colour export 1 to target 0");
+                const double a = src[c] * blend_factor(sf, c, src, dst, k, src1), b = dst[c] * blend_factor(df, c, src, dst, k, src1);
                 if (std::isnan(a) || std::isnan(b)) return fail("CB blend factor " + std::to_string(std::isnan(a) ? sf : df) + " is not modelled");
                 switch (fn) {
                 case 0: out[c] = a + b; break;

@@ -133,7 +133,8 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatIndepEnable | abi::kPipeFeatTexOffset | abi::kPipeFeatCubeFaces |
                  abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexRgtc |
                  abi::kPipeFeatSrgb | abi::kPipeFeatShadow | abi::kPipeFeatDepthFloat | abi::kPipeFeatStreamOut |
-                 abi::kPipeFeatDepthClamp | abi::kPipeFeatTexMs | abi::kPipeFeatGeometry;
+                 abi::kPipeFeatDepthClamp | abi::kPipeFeatTexMs | abi::kPipeFeatGeometry |
+                 abi::kPipeFeatDualSrc;
     c.features2 |= abi::kPipeFeat2SrgbRender;
     // CB_BLEND0-7_CONTROL with PER_MRT_BLEND; UNVERIFIED that the R600 itself lacks them (Mesa r600_state.c:331)
     if (d->family != Family::kR600) c.features |= abi::kPipeFeatIndepBlend;
@@ -813,17 +814,27 @@ void emit_consts(Commands& c, uint32_t set, const ShaderInfo& info, const Cbufs&
 }
 
 // BLEND_CLAMP "must be zero for uscaled, sscaled and float number types", BLEND_BYPASS set for uint and sint
-void emit_target_prog(Commands& c, const Image& img, uint32_t slot) {
-    const uint64_t at = mc(&c.d, img.off);
-    const uint32_t r = slot * 4, tiles = img.pitch / 8 * (img.rows / 8);
+uint32_t cb_info(const Image& img) {
     uint32_t info = cb_format(img.format) | cb_array_mode(img.mode) | cb_number_type(img.number) | cb_comp_swap(img.swap);
     if (integer_number(img.number)) info |= kCbBlendBypass;
     else if (img.number != kNumFloat) info |= kCbBlendClamp;
     if (blend_float32(img)) info |= 1u << 23;
+    return info;
+}
+
+void emit_target_prog(Commands& c, const Image& img, uint32_t slot) {
+    const uint64_t at = mc(&c.d, img.off);
+    const uint32_t r = slot * 4, tiles = img.pitch / 8 * (img.rows / 8);
     c.set(kCbColor0Base + r, static_cast<uint32_t>(at >> 8));
     c.set(kCbColor0Size + r, (img.pitch / 8 - 1) | (tiles - 1) << 10);
     c.set(kCbColor0View + r, img.view);
-    emit_cb_info(c, img, slot, info);
+    emit_cb_info(c, img, slot, cb_info(img));
+}
+
+// Dual source blending: colour export 1 is the second source of target 0, CB_COLOR1_INFO that of target 0 and
+// CB_TARGET_MASK without target 1 (UNVERIFIED: Mesa r600_state.c:1355, r600_state_common.c:801)
+void emit_dual_source(Commands& c, const Image& img) {
+    c.set(kCbColor0Info + 4, cb_info(img) | (img.cmask_bytes ? kCbTileFragEnable : 0u));
 }
 
 void emit_depth_prog(Commands& c, const Frame& f) {
@@ -1309,8 +1320,10 @@ bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw)
         return pipe_decline(*self, "draw: alpha to coverage and alpha to one");
     if (st.ds.bounds) return pipe_decline(*self, "draw: depth bounds");
     if (st.edge.on) return pipe_decline(*self, "draw: edge flags");
-    for (uint32_t i = 0; i < P::kMaxTargets; ++i)
-        if (st.blend[i].dual_source()) return pipe_decline(*self, "draw: dual source blending");
+    // one target with dual source factors (MAX_DUAL_SOURCE_DRAW_BUFFERS), libGL refuses others
+    for (uint32_t i = 1; i < P::kMaxTargets; ++i)
+        if ((st.blend[0].dual_source() && i < st.ncolor && st.color[i].valid()) || (i < st.ncolor && st.blend[i].dual_source()))
+            return pipe_decline(*self, "draw: dual source blending with more than one target");
     if (draw.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4)
         return pipe_decline(*self, "draw: index size");
     return true;
@@ -1540,7 +1553,10 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     }
     emit_depth_prog(c, f);
     const bool multiwrite = st.fs_ir->color0_all && fs->info.color_exports == 1;
-    const uint32_t written = multiwrite ? targets : targets & ((1u << fs->info.color_exports) - 1u);
+    const bool dual = f.color[0].on && st.blend[0].dual_source() && !st.blend[0].logic;
+    uint32_t written = multiwrite ? targets : targets & ((1u << fs->info.color_exports) - 1u);
+    if (dual) emit_dual_source(c, f.color[0].img);
+    if (dual && fs->info.color_exports >= 2) written |= 2u; // without colour 1 the second source is undefined
     emit_blend(c, st, f, multiwrite, d->family != Family::kR600);
     emit_ds(c, st, f, filled(raster_prim(st, draw.prim)), is_r700(d->family));
     const abi::PipePrim rp = raster_prim(st, draw.prim);
