@@ -454,6 +454,14 @@ uint32_t vgt_prim(abi::PipePrim p) {
 
 bool filled(abi::PipePrim p) { return p >= abi::PipePrim::kTriangles && p <= abi::PipePrim::kPolygon; }
 
+// What the rasterizer gets of a draw of p: the output strips of a geometry shader
+abi::PipePrim raster_prim(const P::State& st, abi::PipePrim p) {
+    if (!st.gs || !st.gs_ir) return p;
+    const S::GsPrim o = st.gs_ir->gs_out;
+    return o == S::GsPrim::kPoints ? abi::PipePrim::kPoints : o == S::GsPrim::kLines ? abi::PipePrim::kLineStrip
+                                                                                    : abi::PipePrim::kTriangleStrip;
+}
+
 } // namespace
 
 void zs_written(R600Dev* d, uint64_t off, uint64_t bytes) {
@@ -850,7 +858,8 @@ uint32_t pack_12_4(float v) {
 
 void emit_raster(Commands& c, const P::State& st, const P::Draw& draw, const Frame& f, const Program& vs) {
     const P::Raster& rs = st.rs;
-    const bool tri = filled(draw.prim);
+    const abi::PipePrim prim = raster_prim(st, draw.prim);
+    const bool tri = filled(prim);
     uint32_t mode = (rs.flags & abi::kPipeRsFrontCcw) ? 0u : 1u << 2;
     if (rs.cull == abi::PipeCull::kFront || rs.cull == abi::PipeCull::kFrontAndBack) mode |= 1u;
     if (rs.cull == abi::PipeCull::kBack || rs.cull == abi::PipeCull::kFrontAndBack) mode |= 2u;
@@ -863,7 +872,7 @@ void emit_raster(Commands& c, const P::State& st, const P::Draw& draw, const Fra
                (m == abi::PipePolyMode::kPoint && rs.flags & abi::kPipeRsOffsetPoint);
     };
     if (tri) mode |= (offset_on(rs.poly_front) ? 1u << 11 : 0u) | (offset_on(rs.poly_back) ? 1u << 12 : 0u);
-    else if (rs.flags & (draw.prim == abi::PipePrim::kPoints ? abi::kPipeRsOffsetPoint : abi::kPipeRsOffsetLine))
+    else if (rs.flags & (prim == abi::PipePrim::kPoints ? abi::kPipeRsOffsetPoint : abi::kPipeRsOffsetLine))
         mode |= 1u << 13;
     if (!(rs.flags & abi::kPipeRsFlatFirst)) mode |= 1u << 19; // PROVOKING_VTX_LAST
     if (draw.indexed && st.ib.restart) mode |= 1u << 21;      // MULTI_PRIM_IB_ENA
@@ -896,7 +905,7 @@ void emit_raster(Commands& c, const P::State& st, const P::Draw& draw, const Fra
     c.set(kPaClVsOutCntl, out);
     // Lines and triangles stay within the viewport's pixels as in the software pipe (pixel centres inside)
     int64_t x0 = f.clip.x, y0 = f.clip.y, x1 = int64_t{f.clip.x} + f.clip.w, y1 = int64_t{f.clip.y} + f.clip.h;
-    if (draw.prim != abi::PipePrim::kPoints) {
+    if (prim != abi::PipePrim::kPoints) {
         const P::Viewport& v = st.vp;
         const float ylo = v.h < 0 ? v.y + v.h : v.y, yhi = v.h < 0 ? v.y : v.y + v.h;
         auto edge = [](float e) { return static_cast<int64_t>(__builtin_ceilf(e - 0.5f)); };
@@ -1298,7 +1307,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     const bool multiwrite = st.fs_ir->color0_all && fs->info.color_exports == 1;
     const uint32_t written = multiwrite ? targets : targets & ((1u << fs->info.color_exports) - 1u);
     emit_blend(c, st, f, multiwrite, d->family != Family::kR600);
-    emit_ds(c, st, f, filled(draw.prim), is_r700(d->family));
+    emit_ds(c, st, f, filled(raster_prim(st, draw.prim)), is_r700(d->family));
     emit_viewport(c, st);
     emit_raster(c, st, draw, f, *out);
     emit_msaa(c, f.samples, st.rs.flags & abi::kPipeRsMultisample, st.ms.mask, st.ms.alpha_to_coverage);

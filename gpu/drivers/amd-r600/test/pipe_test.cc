@@ -1677,6 +1677,11 @@ void case_geometry() {
         set_f(pr, "sz", {0.15f});
         sc.draw(PipePrim::kPoints, 40);
         compare(sc, "points to quads", 12);
+        // triangles stay within the viewport's pixels, unlike points
+        sc.st.vp = {8, 6, 40, 30, 0, 1};
+        set_f(pr, "sz", {0.4f});
+        sc.draw(PipePrim::kPoints, 40);
+        compare(sc, "points to quads in a viewport", 12);
     }
     {
         Prog pr;
