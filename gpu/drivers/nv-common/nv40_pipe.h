@@ -1924,13 +1924,36 @@ template <typename D> P::State* meta_state(D* d, uint32_t key, const char*& why)
     return st;
 }
 
+// Depth and stencil blits as colour blits of the same words in the buffers' layouts (zs_relayout's views: Z24S8 as
+// A8R8G8B8, depth 23:0 in a, r, g and stencil in b; Z16 as R5G6B5), nearest; mask the colour channels written
+template <typename D> bool zs_view(const D* d, P::Surface& ds, P::Surface& ss, const P::Blit& b, uint8_t& mask, const char*& why) {
+    const uint32_t code = rt_zeta(ds.fmt);
+    if ((b.mask & abi::kPipeBlitColor) || !code || ss.fmt != ds.fmt) return refuse(why, "blit: depth formats");
+    if (b.filter != abi::PipeFilter::kNearest) return refuse(why, "blit: filtered depth");
+    const bool z16 = code == kRtZ16;
+    mask = static_cast<uint8_t>((b.mask & abi::kPipeBlitDepth ? z16 ? 0xfu : 0xbu : 0u) | (!z16 && (b.mask & abi::kPipeBlitStencil) ? 4u : 0u));
+    P::Surface* const both[2] = {&ds, &ss};
+    for (P::Surface* s : both) {
+        if (!s->driver_zs || s->tiling || s->layers > 1 || s->level || s->layer || s->levels > 1) return refuse(why, "blit: depth buffer");
+        P::Surface v;
+        v.fmt = z16 ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm, v.width = s->width, v.height = s->height, v.mem = s->mem;
+        if (zs_swizzled(d, s->mem, s->fmt, s->width, s->height)) v.tex_width = v.width, v.tex_height = v.height;
+        else v.pitch = zs_pitch(s->fmt, s->width);
+        *s = v;
+    }
+    return true;
+}
+
 // A colour blit of single sampled surfaces as a draw: the source a texture of one level (a slice of a 3D one) in unit
 // 0, nearest or linear, clamped to its edges; the destination's pixels whose centres map into the source rectangle
 // (blit_span), any target the draws take
-template <typename D> bool blit_draw(D* d, const P::Surface& ds, const P::Surface& ss, const P::Blit& b, const char*& why) {
+template <typename D> bool blit_draw(D* d, const P::Surface& ds0, const P::Surface& ss0, const P::Blit& b, const char*& why) {
     const bool c40 = curie(d);
-    if (ss.samples != 1 || ds.samples != 1) return refuse(why, "blit: multisampled");
-    if (b.mask != abi::kPipeBlitColor) return refuse(why, "blit: depth or stencil");
+    if (ss0.samples != 1 || ds0.samples != 1) return refuse(why, "blit: multisampled");
+    P::Surface ds = ds0, ss = ss0;
+    uint8_t cmask = 0xf;
+    if (b.mask != abi::kPipeBlitColor && !zs_view(d, ds, ss, b, cmask, why)) return false;
+    if (!cmask) return true;
     TexFmt f;
     if (ss.driver_zs || ss.tiling || !tex_format(ss.fmt, c40, f)) return refuse(why, "blit: source format");
     const uint32_t code = rt_color(ds.fmt, trait_rt_r8_as_b8(d), c40);
@@ -1976,7 +1999,7 @@ template <typename D> bool blit_draw(D* d, const P::Surface& ds, const P::Surfac
     const uint32_t dw = ds.tex_width ? mip(ds.tex_width, ds.level) : ds.width, dh = ds.tex_width ? mip(ds.tex_height, ds.level) : ds.height;
     const P::BlitSpan x = P::blit_span(b, 0, dw, w), y = P::blit_span(b, 1, dh, h);
     if (x.empty() || y.empty()) return true;
-    st->color[0] = ds, st->ncolor = 1;
+    st->color[0] = ds, st->ncolor = 1, st->blend[0].color_mask = cmask;
     st->tex[1][0] = tb;
     st->vp = {0.0f, 0.0f, static_cast<float>(dw), static_cast<float>(dh), 0.0f, 1.0f};
     st->scissor_en = true, st->scissor = {x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
@@ -2118,7 +2141,9 @@ template <typename D> struct PipeHooks {
         D* d = dev3d<D>(b);
         const char* why = nullptr;
         if (!start(d)) return pipe_decline(*b, "3D engine");
-        return blit_draw(d, dst, src, blit_of(dr, sr, filter, mirror_x, mirror_y), why) || pipe_decline(*b, why ? why : "blit");
+        P::Blit bl = blit_of(dr, sr, filter, mirror_x, mirror_y);
+        if (rt_zeta(dst.fmt)) bl.mask = abi::kPipeBlitDepth | abi::kPipeBlitStencil; // depth texels as a whole
+        return blit_draw(d, dst, src, bl, why) || pipe_decline(*b, why ? why : "blit");
     }
     static uint64_t tex_size(FbDev* b, const P::Texture& t) {
         TexLayout l;

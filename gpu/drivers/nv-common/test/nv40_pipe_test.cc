@@ -1794,6 +1794,93 @@ void case_blits() {
     compare_tex(sc2, 0, out, 0, 0, "pipe_blit into a swizzled level", 0);
 }
 
+// Depth and stencil blits (pipe_blit_region, pipe_blit) as colour draws of the depth words against the software pipe's:
+// Z16 and Z24S8, linear and swizzled buffers, depth, stencil or both, unscaled and scaled nearest (odd source spans, as
+// in case_blits), mirrored; bit exact under both store roundings
+void case_zs_blits() {
+    Prog flat;
+    if (!program(flat, "attribute vec4 pos;\nvoid main() { gl_Position = pos; }\n", "void main() { gl_FragColor = vec4(1.0); }\n")) return;
+    // a w x h buffer of random words, swizzled by a draw that passes nothing with a swizzled colour texture bound
+    auto buffer = [&](PipeFmt f, uint32_t w, uint32_t h, bool swz) {
+        Zs z = depth_target(f, w, h);
+        if (swz) {
+            const PipeFmt cf = f == PipeFmt::kZ16Unorm ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm;
+            const Tex ct = texture(cf, abi::PipeTexTarget::k2D, w, h, 1, 1, [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
+                std::memset(o, 0, P::fmt_info(cf).bytes);
+            }, abi::kTexUseSampled);
+            Scene sc(w, h);
+            sc.prog = &flat, sc.zs = &z;
+            sc.color_tex(0, ct, 0, 0);
+            sc.vbuf(0, buf(std::vector<float>{-1, -1, 0.5f, 1, 1, -1, 0.5f, 1, -1, 1, 0.5f, 1}), 16);
+            sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float);
+            sc.st.ds.depth_test = true, sc.st.ds.depth_func = abi::PipeCompare::kNever;
+            sc.draw(PipePrim::kTriangles, 3);
+            check(n::zs_swizzled(g_dev, z.card.mem, f, w, h), "depth blits: swizzled buffer");
+        }
+        std::vector<uint8_t> v(size_t{w} * h * P::fmt_info(f).bytes);
+        for (uint8_t& b : v) b = uint8_t(rnd() >> 24);
+        P::Texture zt;
+        zt.fmt = f, zt.width = w, zt.height = h, zt.driver_zs = true, zt.mem = z.card.mem;
+        check(dev()->pipe_tex_write(dev(), zt, 0, 0, 0, 0, w, h, v.data()), "pipe_tex_write depth");
+        std::memcpy(&g_ref[z.ref.mem.vram], v.data(), v.size());
+        return z;
+    };
+    auto same = [](const Zs& z, const char* what) {
+        finish();
+        const uint32_t bpe = P::fmt_info(z.card.fmt).bytes, n = z.card.width * z.card.height;
+        std::vector<uint8_t> back(size_t{n} * bpe);
+        P::Texture zt;
+        zt.fmt = z.card.fmt, zt.width = z.card.width, zt.height = z.card.height, zt.driver_zs = true, zt.mem = z.card.mem;
+        check(dev()->pipe_tex_read(dev(), zt, 0, 0, 0, 0, zt.width, zt.height, back.data()), "pipe_tex_read depth");
+        uint32_t bad = 0, first = 0;
+        for (uint32_t i = 0; i < n; ++i)
+            if (std::memcmp(&back[size_t{i} * bpe], &g_ref[z.ref.mem.vram + uint64_t{i} * bpe], bpe) && !bad++) first = i;
+        check(!bad, "%s: %u of %u words differ, first at %u,%u", what, bad, n, first % zt.width, first / zt.width);
+    };
+    for (uint32_t round = 0; round < 16; ++round) {
+        const PipeFmt f = rnd() % 2 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
+        const bool sswz = rnd() % 2, dswz = rnd() % 2, exact = round < 6;
+        const uint32_t sw = sswz ? 16u : 13u + rnd() % 8, sh = sswz ? 8u : 9u + rnd() % 8, dw0 = dswz ? 32u : 20u + rnd() % 9, dh0 = dswz ? 16u : 14u + rnd() % 5;
+        const uint32_t m = f == PipeFmt::kZ16Unorm ? 1u : 1u + rnd() % 3; // depth, stencil or both
+        for (int down = 0; down < 2; ++down) {
+            g_m->cfg.round_down = down;
+            const Zs src = buffer(f, sw, sh, sswz), dst = buffer(f, dw0, dh0, dswz);
+            P::Blit bl;
+            bl.mask = (m & 1 ? abi::kPipeBlitDepth : 0u) | (m & 2 ? abi::kPipeBlitStencil : 0u);
+            int32_t bw = 1 + int32_t(rnd() % sw), bh = 1 + int32_t(rnd() % sh);
+            if (!exact) bw -= 1 - (bw & 1), bh -= 1 - (bh & 1);
+            const int32_t sx = int32_t(rnd() % (sw - bw + 1)), sy = int32_t(rnd() % (sh - bh + 1));
+            const int32_t dw = exact ? bw : 1 + int32_t(rnd() % dw0), dh = exact ? bh : 1 + int32_t(rnd() % dh0);
+            const int32_t dx = int32_t(rnd() % (dw0 - std::min<uint32_t>(dw0 - 1, dw) + 0)), dy = int32_t(rnd() % (dh0 - std::min<uint32_t>(dh0 - 1, dh)));
+            const bool mx = rnd() % 3 == 0, my = rnd() % 3 == 0;
+            bl.dst[0] = dx, bl.dst[1] = dy, bl.dst[2] = dx + dw, bl.dst[3] = dy + dh;
+            bl.src[0] = mx ? sx + bw : sx, bl.src[2] = mx ? sx : sx + bw, bl.src[1] = my ? sy + bh : sy, bl.src[3] = my ? sy : sy + bh;
+            bl.clip = {0, 0, dw0, dh0};
+            dev()->pipe_reason = nullptr;
+            const uint64_t before = g_dev->p3d.blit_draws;
+            check(dev()->pipe_blit_region(dev(), dst.card, src.card, bl), "depth blit declined: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+            check(gpu::sw::sw_pipe_blit_region(g_ref.data(), g_ref.size(), dst.ref, src.ref, bl), "software depth blit");
+            check(g_dev->p3d.blit_draws == before + 1, "depth blit drawn");
+            char what[160];
+            std::snprintf(what, sizeof(what), "depth blit fmt %u, %s, %s to %s, %dx%d at %d,%d from %dx%d at %d,%d%s%s%s", unsigned(f),
+                          m == 1 ? "depth" : m == 2 ? "stencil" : "both", sswz ? "swizzled" : "linear", dswz ? "swizzled" : "linear",
+                          dw, dh, dx, dy, bw, bh, sx, sy, mx ? ", mirrored x" : "", my ? ", mirrored y" : "", down ? ", truncating" : "");
+            same(dst, what);
+        }
+    }
+    g_m->cfg.round_down = false;
+    // pipe_blit copies depth texels as a whole: linear into swizzled, mirrored in y
+    const Zs src = buffer(PipeFmt::kZ24UnormS8Uint, 19, 11, false), dst = buffer(PipeFmt::kZ24UnormS8Uint, 16, 16, true);
+    const P::Rect dr{1, 2, 13, 9}, sr{4, 1, 13, 9};
+    dev()->pipe_reason = nullptr;
+    check(dev()->pipe_blit(dev(), dst.card, dr, src.card, sr, abi::PipeFilter::kNearest, false, true), "depth pipe_blit declined: %s",
+          dev()->pipe_reason ? dev()->pipe_reason : "-");
+    P::Blit bl = n::blit_of(dr, sr, abi::PipeFilter::kNearest, false, true);
+    bl.mask = abi::kPipeBlitDepth | abi::kPipeBlitStencil;
+    check(gpu::sw::sw_pipe_blit_region(g_ref.data(), g_ref.size(), dst.ref, src.ref, bl), "software depth blit");
+    same(dst, "depth pipe_blit");
+}
+
 // The copy program alone on the fragment program model, its real words: every R5G6B5 word, A8R8G8B8 words of all
 // byte values in every channel, texels and registers at FP16 rounded to nearest and toward zero, unorm stores
 // rounding and truncating
@@ -2391,6 +2478,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("logic op", [] { case_logic_op(PipeFmt::kB8G8R8A8Unorm); case_logic_op(PipeFmt::kB5G6R5Unorm); });
     run("textures", case_textures);
     run("blits", case_blits);
+    run("depth blits", case_zs_blits);
     run("wrap modes", case_wrap_modes);
     run("uniform index", case_uniform_index);
     run("derivatives", case_derivatives);
