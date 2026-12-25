@@ -78,7 +78,9 @@ struct CrimeDev {
     gpu::Vec<uint32_t> zs_rows; // depth words of a read or write
     gpu::Vec<void*> views;      // TexelView records of crime_3d.cc
     uint32_t views_used = 0;
+    gpu::Vec<uint8_t> stencil_saved; // the stencil bytes under a draw stippled through the stencil
     uint64_t tris = 0, draws = 0;
+    uint64_t stencil_stipples = 0, stencil_stipple_px = 0; // such draws, the pixels of their boxes
 };
 
 constexpr uint32_t kTiling = 1; // ColorSurf::tiling of buffers in CRIME tiles

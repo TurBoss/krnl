@@ -132,8 +132,9 @@ void test_notes() {
         P::Sampler& m = s.tex[1][0].samp;
         m.mip = abi::PipeMipFilter::kNearest, m.min = abi::PipeFilter::kNearest, m.mag = abi::PipeFilter::kLinear;
     });
-    run("polygon stipple with a texture or fog", true, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple; });
-    run("polygon stipple of shaded triangles", false, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple; });
+    // without the stencil test the pattern goes to the stencil bytes; with it these stay closest modes
+    run("polygon stipple with a texture or fog", true, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple, s.ds.stencil = true; });
+    run("polygon stipple of shaded triangles", false, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple, s.ds.stencil = true; });
     printf("notes: %u states drawn in software\n", g_note_software);
 }
 
@@ -160,6 +161,66 @@ void test_depth() {
           "stencil clear in the pixel pipe: %08x %08x %08x %08x", z[size_t{20} * kW + 10], z[size_t{59} * kW + 39], z[size_t{60} * kW + 39], z[size_t{20} * kW + 9]);
 }
 
+// Stippled draws with a texture, fog or shaded colours and no stencil test: the pattern in the stencil bytes for the
+// draw, the GL stencil (here a value per pixel) the same afterwards, pixels only where the pattern has its bits
+void test_stencil_stipple() {
+    open_card();
+    const P::Texture t = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
+    for (int kind = 0; kind < 3; ++kind) {
+        g_where = kind == 0 ? "stencil stipple, texture" : kind == 1 ? "stencil stipple, fog" : "stencil stipple, shaded";
+        auto f = std::make_unique<P::Fixed>();
+        std::unique_ptr<P::State> st(new_state(*f));
+        st->ncolor = 1, st->color[0] = window(PipeFmt::kR8G8B8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
+        plain_env(f->unit[0].env);
+        uint32_t pattern[32];
+        for (uint32_t& r : pattern) r = rnd(~0u);
+        st->rs.flags |= abi::kPipeRsPolyStipple, memcpy(st->rs.poly_stipple, pattern, sizeof(pattern));
+        if (kind == 0) {
+            f->unit[0].flags = abi::kPipeEnvEnable, st->tex[1][0].tex = t;
+            P::Sampler& m = st->tex[1][0].samp;
+            m.mip = abi::PipeMipFilter::kNone, m.min = m.mag = abi::PipeFilter::kNearest;
+        }
+        if (kind == 1) f->fog = abi::PipeFog::kLinear, f->fog_color[0] = 0.25f, f->fog_color[1] = 0.5f, f->fog_color[2] = 0.75f;
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = 0.75f;
+        check(clear_both(*st, c), "%s: clear", g_where.c_str());
+        g_rig.finish();
+        // a stencil value of its own for each pixel, depth as cleared
+        std::vector<uint32_t> z = pixels(st->zs, true);
+        for (uint32_t i = 0; i < z.size(); ++i) z[i] = (z[i] & 0xffffffu) | ((i * 37 + i / kW * 11) & 255u) << 24;
+        P::Texture zt;
+        zt.fmt = st->zs.fmt, zt.width = st->zs.width, zt.height = st->zs.height, zt.mem = st->zs.mem, zt.driver_zs = true;
+        check(dev()->pipe_zs_words(dev(), zt, 0, 0, kW, kH, z.data(), true), "%s: stencil values", g_where.c_str());
+        const std::vector<uint32_t> before = pixels(st->color[0], true);
+        std::vector<float> d;
+        const float tc[4][3] = {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}, {2, 2, 0}};
+        quad(d, kind == 0 ? 1 : 0, 16, 240, 180, 0.25f, 0xff40c080u, tc);
+        fb::tnl::Batch b;
+        b.data = d.data(), b.verts = 6, b.stride = kind == 0 ? 10 : 6, b.units = kind == 0 ? 1 : 0, b.fill = true;
+        if (kind == 2) // a colour of its own at one corner
+            for (uint32_t i : {2u, 3u}) reinterpret_cast<fb::tnl::Vertex*>(&d[size_t{i} * b.stride])->argb = 0xff2050f0u;
+        g_notes.clear();
+        const uint64_t stippled = g_crime.stencil_stipples;
+        check(dev()->draw_tris(dev(), *st, b) && g_notes.empty() && g_crime.stencil_stipples == stippled + 1, "%s: drawn through the stencil", g_where.c_str());
+        g_rig.finish();
+        const std::vector<uint32_t> hw = pixels(st->color[0], true), hz = pixels(st->zs, true);
+        uint32_t lost = 0, extra = 0, drawn = 0;
+        for (uint32_t y = 1; y < 179; ++y)
+            for (uint32_t x = 17; x < 239; ++x) {
+                const size_t i = size_t{y} * kW + x;
+                const bool bit = pattern[y & 31] >> (31 - (x & 31)) & 1;
+                drawn += hw[i] != before[i];
+                lost += bit && hw[i] == before[i], extra += !bit && hw[i] != before[i];
+            }
+        check(drawn && !lost && !extra, "%s: %u pixels drawn, %u of the pattern missing, %u outside it", g_where.c_str(), drawn, lost, extra);
+        uint32_t changed = 0;
+        for (size_t i = 0; i < z.size(); ++i) changed += hz[i] != z[i];
+        check(!changed, "%s: %u depth and stencil words changed", g_where.c_str(), changed);
+    }
+    printf("stencil stipple: %lu draws, %lu pixels in their boxes\n", static_cast<unsigned long>(g_crime.stencil_stipples),
+           static_cast<unsigned long>(g_crime.stencil_stipple_px));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -168,10 +229,13 @@ int main(int argc, char** argv) {
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     test_depth();
     test_notes();
+    test_stencil_stipple();
     open_card();
     test_levels(), test_pictures(rounds);
     printf("hardware draws: %lu with a logic op, %lu with a colour mask, %lu stippled (%lu of flat triangles)\n", static_cast<unsigned long>(g_opened.logic),
            static_cast<unsigned long>(g_opened.mask), static_cast<unsigned long>(g_opened.stipple), static_cast<unsigned long>(g_opened.flat));
+    printf("stippled through the stencil: %lu draws, %lu pixels in their boxes\n", static_cast<unsigned long>(g_crime.stencil_stipples),
+           static_cast<unsigned long>(g_crime.stencil_stipple_px));
     printf("CPU views of tiled targets: %lu in place, %lu refused\n", static_cast<unsigned long>(g_tile_views), static_cast<unsigned long>(g_tile_refused));
     // FIXED_CLOSEST draws the noted states on the card and opens no views
     check(!g_tile_refused && (g_tile_views || !gpusrv::g_fixed_exact_sw), "CPU views within the tiles");
