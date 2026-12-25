@@ -19,6 +19,7 @@
 #include "../../common/acpi.h"
 #include "../../common/x86_pci.h"
 #include "../../common/x86_vga.h"
+#include "../../common/fb_text.h"
 #include "../../common/x86_rtc.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/x86_iomap.h"
@@ -99,8 +100,15 @@ inline void outw(uint16_t port, uint16_t val) {
 inline void io_wait() { outb(0x80, 0); }
 
 hal::x86::VgaText<kPhysMapBase + 0xB8000u> g_vga;
+hal::FbText g_fb_text; // framebuffer of the boot loader, until a program maps it
+bool g_has_com1 = false;
 
 void serial_init() {
+    outb(kCom1 + kUartScr, 0x5A);
+    g_has_com1 = inb(kCom1 + kUartScr) == 0x5A;
+    outb(kCom1 + kUartScr, 0xA5);
+    g_has_com1 = g_has_com1 && inb(kCom1 + kUartScr) == 0xA5;
+    if (!g_has_com1) return;
     outb(kCom1 + kUartIer, 0);
     outb(kCom1 + kUartLcr, kUartLcrDlab);
     outb(kCom1 + kUartDll, 1);
@@ -108,35 +116,31 @@ void serial_init() {
     outb(kCom1 + kUartLcr, kUartLcr8);
     outb(kCom1 + kUartFcr, kUartFcrStart);
     outb(kCom1 + kUartMcr, kUartMcrStart);
-    g_vga.clear();
-    g_vga.update_cursor(outb);
 }
 
 void serial_putc_raw(char c) {
-    while ((inb(kCom1 + kUartLsr) & kUartLsrThre) == 0) {}
+    if (!g_has_com1) return;
+    for (uint32_t spin = 0; spin < 100000u; ++spin) {
+        if ((inb(kCom1 + kUartLsr) & kUartLsrThre) != 0) break;
+    }
     outb(kCom1, static_cast<uint8_t>(c));
 }
 
-void console_putc(char c) {
-    if (c == '\n') serial_putc_raw('\r');
-    serial_putc_raw(c);
-    g_vga.putc(c);
+void console_write_screen(const char* str, size_t len) {
+    if (g_fb_text.pixels) return g_fb_text.write(str, len);
+    for (size_t i = 0; i < len; ++i) g_vga.putc(str[i]);
     g_vga.update_cursor(outb);
 }
 
 void console_write(const char* str, size_t len) {
+    console_write_screen(str, len); // first, it cannot wait for a device
     for (size_t i = 0; i < len; ++i) {
         if (str[i] == '\n') serial_putc_raw('\r');
         serial_putc_raw(str[i]);
-        g_vga.putc(str[i]);
     }
-    g_vga.update_cursor(outb);
 }
 
-void console_write_screen(const char* str, size_t len) {
-    for (size_t i = 0; i < len; ++i) g_vga.putc(str[i]);
-    g_vga.update_cursor(outb);
-}
+void console_putc(char c) { console_write(&c, 1); }
 
 struct [[gnu::packed]] GdtEntry {
     uint16_t limit_low;
@@ -2496,7 +2500,20 @@ void acpi_window_unmap(uint32_t end) {
     asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
 }
 
+void attach_boot_screen() {
+    if (!g_vbe_fb_phys) return;
+    g_fb_text.width = g_vbe_fb_w;
+    g_fb_text.height = g_vbe_fb_h;
+    g_fb_text.stride = g_vbe_fb_pitch / 4u;
+    if (void* fb = map_mmio(g_vbe_fb_phys, size_t{g_vbe_fb_pitch} * g_vbe_fb_h)) g_fb_text.attach(reinterpret_cast<uintptr_t>(fb));
+}
+
+// Shows on a machine without a serial port how far the start got.
+void boot_step(const char* text) { hal::Report{console_write}.s("[hal] ").s(text).s("\n"); }
+
 extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multiboot_info) {
+    g_vga.clear();
+    g_vga.update_cursor(outb);
     serial_init();
     init_cpu_record(g_cpu[0], 0, 0);
     load_gdt_and_tss(g_cpu[0]);
@@ -2504,6 +2521,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     init_paging_pse();
     // MemMap can allocate its own storage above the 128 MiB bootstrap mapping.
     discover_multiboot_memory(multiboot_magic, multiboot_info);
+    attach_boot_screen();
+    boot_step(g_has_com1 ? "started, com1=on" : "started, com1=off");
     // Temporarily identity-map [0..4 MiB) so acpi_find_rsdp_bios() can scan EBDA & 0xE0000..0xFFFFF.
     g_kern_pd[0] = kAcpiWindowPde;
     asm volatile("mov %%cr3, %%eax\n mov %%eax, %%cr3" : : : "eax", "memory");
@@ -2512,9 +2531,10 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         acpi_limit = acpi_window_map(rsdp);
         (void)hal::acpi_parse_tables(rsdp, acpi_limit, g_acpi);
     }
+    init_idt_and_pic();
+    boot_step("ACPI tables read");
     init_hpet();
     init_pm_timer();
-    init_idt_and_pic();
     g_clock.set_publish_hook(vdso_publish_clock);
     bool tsc_armed = false;
     uint32_t lapic_base = 0;
@@ -2554,6 +2574,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     acpi_window_unmap(acpi_limit);
     g_idle.init(hal::x86::native_source(), idle_use());
 
+    boot_step("clocks and interrupts set up");
+
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     hal::x86::sideband_init(pci_read32, pci_write32);
@@ -2566,6 +2588,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .console_putc = console_putc,
         .console_write = console_write,
         .console_write_screen = console_write_screen,
+        .console_release_screen = [] { g_fb_text.pixels = nullptr; },
         .timer_now = timer_now,
         .clock_source = []() -> const char* { return ref_active() ? g_clock.source() : "pit"; },
         .clock_rescale = clock_rescale,
@@ -2650,7 +2673,13 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .random = hal::x86::random_op,
     };
 
-    const bool vga_console = g_vbe_fb_phys == 0 && hal::cmdline_has(g_cmdline, "console=vga");
+    const bool vga_console = g_vbe_fb_phys == 0 && (!g_has_com1 || hal::cmdline_has(g_cmdline, "console=vga"));
+    const bool use_com1 = g_has_com1 && !vga_console;
+#ifndef KRNL_GUI
+    const bool fb_console = g_fb_text.pixels && !g_has_com1;
+#else
+    const bool fb_console = false; // the terminal program takes it
+#endif
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
         .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
@@ -2666,9 +2695,9 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .module_count = mod_count,
         .cpu_count = g_cpu.count(),
         .idle_ticks = !ref_active(),
-        .console_kind = vga_console ? 0u : abi::kConsoleCom1Io,
-        .console_io_port = vga_console ? 0u : kCom1,
-        .console_irq = vga_console ? 0u : 4u,
+        .console_kind = use_com1 ? abi::kConsoleCom1Io : 0u,
+        .console_io_port = use_com1 ? kCom1 : 0u,
+        .console_irq = use_com1 ? 4u : 0u,
         .reserved_pad = 0,
         .console_phys = 0,
         .blk_mmio_phys = 0,
@@ -2703,7 +2732,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .acpi_rsdp = g_acpi.rsdp,
         .cmdline = g_cmdline,
         .acpi_bsp_apic_id = g_cpu[0].hw_id,
-        .console_flags = vga_console ? abi::kConsoleScreenKeyboard : 0u,
+        .console_flags = vga_console || fb_console ? abi::kConsoleScreenKeyboard : 0u,
         .isa_dma_end = static_cast<hal::PhysAddr>(g_isa_ram_end),
     };
 

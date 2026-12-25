@@ -26,19 +26,26 @@ cat > "$work/root/boot/grub/grub.cfg" <<EOF
 set timeout=3
 set default=0
 insmod all_video
+# multiboot sets gfxpayload to the mode of the kernel header, so the mode is chosen after it.
 menuentry "krnl" {
-	set gfxpayload=1280x720x32,1366x768x32,1024x768x32,auto
+	echo "Loading krnl"
 	multiboot /boot/krnl.elf root=UUID=$uuid
+	set gfxpayload=1280x720x32,1366x768x32,1024x768x32,800x600x32,text
+	echo "Starting krnl"
 	boot
 }
 menuentry "krnl, 1024x768" {
-	set gfxpayload=1024x768x32,800x600x32,auto
+	echo "Loading krnl"
 	multiboot /boot/krnl.elf root=UUID=$uuid
+	set gfxpayload=1024x768x32,800x600x32,text
+	echo "Starting krnl"
 	boot
 }
 menuentry "krnl, VGA text" {
-	set gfxpayload=text
+	echo "Loading krnl"
 	multiboot /boot/krnl.elf root=UUID=$uuid console=vga
+	set gfxpayload=text
+	echo "Starting krnl"
 	boot
 }
 EOF

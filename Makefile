@@ -594,6 +594,9 @@ USER_CXXFLAGS += -DKRNL_INTERACTIVE=1
 endif
 ifeq ($(GUI),1)
 USER_CXXFLAGS += -DKRNL_GUI=1
+ifeq ($(ARCH),x86)
+HAL_PLATFORM_FLAGS += -DKRNL_GUI=1
+endif
 endif
 
 # rivr programs for the CPU baseline of the C++ user code
