@@ -92,7 +92,9 @@ void combiners(const FbDev* dev, const pipe::Fixed& f, uint32_t units, bool sum,
     rc::final_words(c.fog_on, sum, tcl::kRcSpare0 | (blue ? 0u : tcl::kRcAlpha), c.rc + 10);
 }
 
-// Texture of a unit: the base level by the offset, whole levels of detail and bias
+uint32_t lod_fixed(float v) { return static_cast<uint32_t>(fm::iround(fm::clamp(v, 0.0f, 15.0f) * 256.0f)) & cv::kTeLodMask; }
+
+// Texture of a unit: the base level by the offset, its levels with the clamps of the level of detail
 bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
     const FbDev* dev = &d->base;
     const pipe::Texture& t = tb.tex;
@@ -110,9 +112,6 @@ bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
     const uint32_t levels = last - base + 1;
     const float top = static_cast<float>(levels - 1);
     const float min_lod = fm::clamp(sm.min_lod - shift, 0.0f, top), max_lod = fm::clamp(sm.max_lod - shift, 0.0f, top);
-    if (mip && (min_lod != fm::floor(min_lod) || max_lod != fm::floor(max_lod))) note(dev, "fractional level of detail clamp");
-    const float bias = fm::clamp(sm.lod_bias, 0.0f, 15.0f);
-    if (mip && bias != sm.lod_bias) note(dev, "level of detail bias below 0 or above 15");
     const uint32_t w = fm::max(t.width >> base, 1u), h = fm::max(t.height >> base, 1u);
     uint32_t at = static_cast<uint32_t>(t.mem.vram) + l.off[base];
     if (at & (kTexAlign - 1)) { // the levels from the base on in the tail area of the unit
@@ -138,15 +137,12 @@ bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
     o.offset = at;
     o.format = cv::kTfDma0 | cv::kTfOrigins | cv::kTfLevel1 | (mip ? cv::kTfMipmap : 0u) | fmt << cv::kTfFmtShift | fixed::log2_floor(w) << cv::kTfLog2UShift |
                fixed::log2_floor(h) << cv::kTfLog2VShift | ws << cv::kTfWrapSShift | wt << cv::kTfWrapTShift;
-    o.enable = cv::kTeEnable;
+    o.enable = cv::kTeEnable | lod_fixed(max_lod) << cv::kTeMaxLodShift | lod_fixed(min_lod) << cv::kTeMinLodShift;
     uint32_t minf = tnl::min_filter(sm) == abi::PipeFilter::kLinear ? tcl::kFilterLinear : tcl::kFilterNearest;
+    if (mip) minf += sm.mip == abi::PipeMipFilter::kNearest ? 2 : 4;
     const uint32_t magf = sm.mag == abi::PipeFilter::kLinear ? tcl::kFilterLinear : tcl::kFilterNearest;
-    o.filter = minf << cv::kTfiMinShift | magf << cv::kTfiMagShift;
-    if (mip) {
-        minf += sm.mip == abi::PipeMipFilter::kNearest ? 2 : 4;
-        o.enable |= static_cast<uint32_t>(max_lod) << cv::kTeMaxLodShift | static_cast<uint32_t>(min_lod) << cv::kTeMinLodShift;
-        o.filter = static_cast<uint32_t>(fm::iround(bias)) << cv::kTfiBiasShift | minf << cv::kTfiMinShift | magf << cv::kTfiMagShift;
-    }
+    const int32_t bias = fm::iround(fm::clamp(sm.lod_bias, -16.0f, 15.99f) * 256.0f);
+    o.filter = (static_cast<uint32_t>(bias) & cv::kTfiBiasMask) | minf << cv::kTfiMinShift | magf << cv::kTfiMagShift;
     return true;
 }
 

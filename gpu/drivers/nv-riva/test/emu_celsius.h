@@ -97,7 +97,8 @@ struct Celsius : Tcl<Celsius> {
     }
 
     // --- textures (:373-408): TEX_FORMAT without a level count, MIPMAP takes the levels to MIPMAP_MAX_LOD; bits 4-6
-    // and 12-14 as nouveau_vieux writes them (nv10_state_tex.c:181-185); no border colour ---
+    // and 12-14 as nouveau_vieux writes them (nv10_state_tex.c:181-185); levels of detail 4.8 and bias 5.8 fixed point
+    // around the whole levels rnndb has (kelvin's layout); no border colour ---
     bool tex_of(uint32_t u, Tex& t) {
         const uint32_t fm = m[CV::tex_format(u) / 4], en = m[CV::tex_enable(u) / 4], fl = m[CV::tex_filter(u) / 4];
         const bool mip = fm & CV::kTfMipmap;
@@ -105,13 +106,14 @@ struct Celsius : Tcl<Celsius> {
         t.cpp = tex_cpp(t.fmt), t.ws = fm >> CV::kTfWrapSShift & 15, t.wt = fm >> CV::kTfWrapTShift & 15, t.minf = fl >> CV::kTfiMinShift & 15;
         t.magf = fl >> CV::kTfiMagShift & 15, t.border = 0;
         t.levels = mip ? std::max(t.lw, t.lh) + 1 : 1;
-        t.max_lod = mip ? en >> CV::kTeMaxLodShift & 15 : 0, t.min_lod = mip ? en >> CV::kTeMinLodShift & 15 : 0, t.bias = mip ? fl >> CV::kTfiBiasShift & 15 : 0;
+        t.max_lod = (en >> CV::kTeMaxLodShift & CV::kTeLodMask) / 256.0, t.min_lod = (en >> CV::kTeMinLodShift & CV::kTeLodMask) / 256.0;
+        t.bias = static_cast<int32_t>((fl & CV::kTfiBiasMask) << 19) / (256.0 * 524288.0);
         auto wrap_ok = [](uint32_t w) { return w >= TC::kWrapRepeat && w <= TC::kWrapClampGl && w != TC::kWrapBorder; };
         if ((fm & 0x7fu) != (CV::kTfDma0 | CV::kTfOrigins) || (fm & 0x7000u) != CV::kTfLevel1 || !tex_fmt_ok(t.fmt) || !wrap_ok(t.ws) || !wrap_ok(t.wt) ||
-            (t.off & 127) || !dma_tex || (en & ~(CV::kTeEnable | 15u << CV::kTeMaxLodShift | 15u << CV::kTeMinLodShift)) || (fl & 0x00fff0ffu) || !t.minf ||
+            (t.off & 127) || !dma_tex || (en & ~(CV::kTeEnable | CV::kTeLodMask << CV::kTeMaxLodShift | CV::kTeLodMask << CV::kTeMinLodShift)) || (fl & 0x00ffe000u) || !t.minf ||
             t.minf > (mip ? 6u : 2u) || !t.magf || t.magf > 2)
             return fail("texture %u: format %x", u, fm), false;
-        if (t.max_lod > t.levels - 1 || t.min_lod > t.max_lod) fail("texture %u: levels of detail %x", u, en);
+        if ((mip && t.max_lod > t.levels - 1) || t.min_lod > t.max_lod) fail("texture %u: levels of detail %x", u, en);
         return true;
     }
     bool textures(Tex* tex, bool* used) {

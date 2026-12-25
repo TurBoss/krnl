@@ -59,6 +59,17 @@ namespace R = fb::riva;
 
 uint32_t g_chipset = 0x05;
 uint64_t g_base_seed = 1;
+// RIVA_NOTES: the noted states of each card and how often, with FIXED_CLOSEST the draws of all of them
+const bool g_count_notes = getenv("RIVA_NOTES") != nullptr;
+std::map<std::string, uint32_t> g_note_counts;
+void count_note(const fb::FbDev* d, const char* mode) {
+    on_missing(d, mode);
+    if (g_count_notes) ++g_note_counts[mode];
+}
+void print_notes() {
+    for (const auto& [mode, n] : g_note_counts) printf("  note %6u  %s\n", n, mode.c_str());
+    g_note_counts.clear();
+}
 bool kelvin() { return g_chipset >= 0x20; }
 bool celsius() { return g_chipset >= 0x10 && g_chipset < 0x20; }
 uint32_t vram_size() { return (kelvin() ? 64u : 16u) << 20; } // the hierarchical depth buffer of NV25 below the cursor
@@ -97,7 +108,7 @@ void open_card() {
     d.bar1 = kVram;
     if (const uint32_t hz = R::kelvin_hierz_bytes(&d)) d.hierz_off = (d.cursor_off - hz) & ~4095u;
     d.base.name = "nv-riva", d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data());
-    d.base.mode_missing = on_missing;
+    d.base.mode_missing = count_note;
     R::init_card(&d, 0);
     d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.set_depth(32);
     g_rig.name = card_name(), g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = 2;
@@ -122,8 +133,8 @@ void open_card() {
         }
     };
     g_rig.place = nullptr;
-    if (celsius()) { // two units with register combiners, every environment, a colour each, whole levels of detail
-        g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 1;
+    if (celsius()) { // two units with register combiners, every environment, a colour each
+        g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 16;
         // GL_CLAMP takes a border colour celsius has none of; the model sums the colours after the interpolators rounded them
         g_rig.scene = [](P::State& st, P::Fixed& f) {
             for (uint32_t u = 0; u < 2; ++u) {
@@ -255,6 +266,17 @@ void test_notes() {
         run("texture border colour", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToBorder; });
         run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kBump); });
         run("depth buffer of another size than the colour pixels", false, [](P::State& s, P::Fixed&) { s.zs = window(PipeFmt::kZ16Unorm, kDepthAt), s.ds.depth_test = true; });
+        { // fractional levels of detail and negative biases are the hardware's
+            const P::Texture mip = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 6, kTexAt);
+            auto f = std::make_unique<P::Fixed>();
+            std::unique_ptr<P::State> st(new_state(*f));
+            st->ncolor = 1, st->color[0] = window(g_rig.window_fmt, kColorAt), plain_env(f->unit[0].env);
+            f->unit[0].flags = abi::kPipeEnvEnable, st->tex[1][0].tex = mip;
+            P::Sampler& m = st->tex[1][0].samp;
+            m.mip = abi::PipeMipFilter::kLinear, m.lod_bias = -1.3f, m.min_lod = 0.5f, m.max_lod = 3.25f;
+            g_notes.clear();
+            check(dev()->fixed_exact(dev(), *st) && g_notes.empty(), "%s: fractional levels of detail without a note", card_name());
+        }
         if (g_chipset == 0x10) run("logic operation", false, [](P::State& s, P::Fixed&) { s.blend[0].logic = true, s.blend[0].logic_op = abi::PipeLogicOp::kXor; });
         printf("notes: %u states drawn in software\n", g_note_software);
         return;
@@ -428,6 +450,7 @@ int main(int argc, char** argv) {
         run("render to texture", [rounds] { test_render_to_texture(rounds); }), run("pictures", pictures);
         run("largest level", test_max_lod);
         if (kelvin()) run("DOT3_RGBA alpha", test_dot3_alpha);
+        if (g_count_notes) printf("%s notes:\n", card_name()), print_notes();
     }
     printf("RIVA TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);

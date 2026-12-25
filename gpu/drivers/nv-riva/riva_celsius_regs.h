@@ -57,9 +57,10 @@ constexpr uint32_t kRcOpShift = 27, kRcOpTwo = 5, kRcOpOne = 3;
 // with the levels up to MIPMAP_MAX_LOD of TEX_ENABLE
 constexpr uint32_t kTfDma0 = 0x1, kTfOrigins = 0x50, kTfLevel1 = 0x1000, kTfMipmap = 0x8000;
 constexpr uint32_t kTfFmtShift = 7, kTfLog2UShift = 16, kTfLog2VShift = 20, kTfWrapSShift = 24, kTfWrapTShift = 28;
-// TEX_ENABLE: whole levels of detail; TEX_FILTER: a whole bias of 0 to 15 levels (nv10_state_tex.c:206-215)
-constexpr uint32_t kTeEnable = 0x40000000, kTeMaxLodShift = 14, kTeMinLodShift = 26;
-constexpr uint32_t kTfiBiasShift = 8, kTfiMinShift = 24, kTfiMagShift = 28;
+// TEX_ENABLE levels of detail 4.8 and TEX_FILTER bias 5.8 fixed point: rnndb and nouveau_vieux (nv10_state_tex.c:206-221)
+// have the whole levels at bits 14, 26 and 8, the fractions below them are kelvin's layout (UNVERIFIED)
+constexpr uint32_t kTeEnable = 0x40000000, kTeMaxLodShift = 6, kTeMinLodShift = 18, kTeLodMask = 0xfff;
+constexpr uint32_t kTfiBiasMask = 0x1fff, kTfiMinShift = 24, kTfiMagShift = 28;
 
 constexpr uint32_t kUnits = 2, kStages = 2;
 
