@@ -414,9 +414,10 @@ e1k_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-null -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -netdev user,id=net1 -device e1000,netdev=net1,mac=52:54:00:12:34:57 -device pci-testdev \
-    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=UUID=$(/sbin/blkid -p -O 1048576 -s UUID -o value build/test-disk.img) < /dev/null 2>&1 || true)"
 for pat in \
     'eth0 wired mac 52:54:00:12:34:56 driver e1000 pci [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] ' \
+    '\[sh\] ext2_rw OK ' \
     'dma memory of a driver that did not stop its device ok' \
     'io ports of a driver are its I/O BARs ok' \
     'smbus ports of a driver are its SMBus base 0x[0-9a-f]+\+16, PM -1, IMC 0, stranger -4 ok' \
