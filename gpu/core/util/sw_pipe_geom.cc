@@ -603,8 +603,10 @@ uint32_t Ctx::clip_poly(Vtx* const* in, const uint8_t* fin, uint32_t n, Vtx** ou
         if (ia != ib_) {
             Vtx* x = ia ? lerp_vtx(a, b, gr::clip_t(da, db)) : lerp_vtx(b, a, gr::clip_t(db, da));
             if (!x) return kNone;
-            if (p == 4) x->clip[2] = half_z ? 0.0f : -x->clip[3]; // near and far put z exactly on their plane
+            // near, far and the viewport's sides put the vertex exactly on their plane
+            if (p == 4) x->clip[2] = half_z ? 0.0f : -x->clip[3];
             else if (p == 5) x->clip[2] = x->clip[3];
+            else if (view && p < 4) x->clip[p >> 1] = p & 1 ? x->clip[3] : -x->clip[3];
             out[m] = x, fout[m++] = ia ? 1 : (fin[i] & 1);
         }
     }

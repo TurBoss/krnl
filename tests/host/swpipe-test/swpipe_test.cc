@@ -1491,6 +1491,81 @@ static void test_clip_paths() {
     CHECKM(bad == 0 && clipped > 100, "%d pixels differ, %d draws clipped", bad, clipped);
 }
 
+// Polygon modes LINE and POINT in the software pipe against the CPU geometry fallback re-rasterised as its lines and
+// points: triangles on the 1/16 grid crossing the view volume and two clip distances, or of zero area inside (back faces,
+// drawn in these modes), coverage bit for bit (GL 4.6 compatibility 13.7: the edges along every clip plane are drawn)
+static void test_poly_mode_paths() {
+    constexpr uint32_t kW = 256, kH = 128;
+    Scene sc(kW, kH);
+    pipe::Shader* vs = vs_pass(1, [](Module& m, uint32_t) {
+        const uint32_t cd = m.output(Sem::kClipDist, 0), in = m.input(Sem::kGeneric, 2);
+        m.emit(Op::kMov, odst(cd), isrc(in));
+    });
+    const Module& vm = *shaders.back()->m;
+    ip::Program* prog = ip::create(vm);
+    CHECK(prog);
+    if (!prog) return;
+    pipe::Shader* pass = vs_pass(1);
+    sc.shaders(vs, fs_vary(0));
+    sc.st.vs_ir = &vm;
+    fb::fallback::Params fp;
+    fp.mem = [](const pipe::Mem& m) -> const uint8_t* { return vram.data() + m.vram; };
+    fp.cbuf = [](const pipe::CBuf&, uint32_t& bytes) -> const uint8_t* { return bytes = 0, nullptr; };
+    fb::fallback::Output out;
+    std::mt19937 rng(43);
+    auto uni = [&](float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(rng); };
+    std::vector<float> a(kW * kH * 4), b(kW * kH * 4);
+    auto grab = [&](std::vector<float>& c) {
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x) sc.c(x, y, &c[(y * kW + x) * 4]);
+    };
+    using M = abi::PipePolyMode;
+    int bad = 0, flat = 0, clipped = 0;
+    for (int t = 0; t < 300; ++t) {
+        const uint32_t n = 6;
+        std::vector<float> v;
+        float xs[n], ys[n];
+        for (uint32_t i = 0; i < n; ++i) {
+            const float out = t % 4 ? 0.4f : 0.0f; // zero area unclipped: clipped vertices are no longer collinear
+            xs[i] = std::round(uni(-out * kW, (1 + out) * kW) * 16) / 16, ys[i] = std::round(uni(-out * kH, (1 + out) * kH) * 16) / 16;
+            if (t % 4 == 0 && i % 3 == 2) xs[i] = (xs[i - 2] + xs[i - 1]) * 0.5f, ys[i] = (ys[i - 2] + ys[i - 1]) * 0.5f; // zero area
+            const float w = float(1u << (rng() % 3)) * 0.5f;
+            v.insert(v.end(), {(xs[i] / (kW / 2) - 1) * w, (ys[i] / (kH / 2) - 1) * w, uni(-0.9f, 0.9f) * w, w});
+            v.insert(v.end(), {1, 1, 1, 1});
+            v.insert(v.end(), {uni(-0.5f, 1), uni(-0.5f, 1), 0, 0});
+        }
+        flat += t % 4 == 0;
+        sc.verts(v, 3);
+        sc.st.rs.clip_mask = t % 4 && t % 3 ? 0x3 : 0;
+        sc.st.rs.poly_front = rng() % 2 ? M::kLine : M::kPoint;
+        sc.st.rs.poly_back = rng() % 2 ? M::kLine : M::kPoint;
+        sc.clear(0, 0, 0, 0);
+        CHECK(sc.draw(abi::PipePrim::kTriangles, n));
+        grab(a);
+        pipe::Draw d;
+        d.prim = abi::PipePrim::kTriangles, d.count = n;
+        CHECK(fb::fallback::run(sc.st, d, prog, fp, out));
+        const pipe::State keep = sc.st;
+        sc.st.vb[0].mem = buf(out.words.data(), out.words.size() * 4), sc.st.vb[0].stride = out.stride * 4;
+        sc.st.nattrib = 2, sc.st.rs.clip_mask = 0, sc.st.vs = pass;
+        sc.st.rs.poly_front = sc.st.rs.poly_back = M::kFill;
+        sc.clear(0, 0, 0, 0);
+        for (const fb::fallback::Run& r : out.runs) {
+            const abi::PipePrim rp = r.kind == fb::fallback::Kind::kLines ? abi::PipePrim::kLines
+                                     : r.kind == fb::fallback::Kind::kPoints ? abi::PipePrim::kPoints : abi::PipePrim::kTriangles;
+            CHECK(sc.draw(rp, r.count, r.first));
+        }
+        grab(b);
+        sc.st = keep;
+        for (uint32_t i = 0; i < n; ++i) clipped += xs[i] < 0 || xs[i] > kW || ys[i] < 0 || ys[i] > kH;
+        for (size_t i = 0; i < a.size(); i += 4)
+            if ((a[i + 3] != 0.0f) != (b[i + 3] != 0.0f) && ++bad <= 4)
+                printf("  poly mode paths: draw %d pixel %zu,%zu: %g fallback %g\n", t, i / 4 % kW, i / 4 / kW, a[i + 3], b[i + 3]);
+    }
+    ip::destroy(prog);
+    CHECKM(bad == 0 && clipped > 100 && flat > 50, "%d pixels differ, %d vertices outside, %d draws with zero area", bad, clipped, flat);
+}
+
 // geom_rules::grid_cut: the dash ends of every border of lines of all slopes and both directions on a grid of 4, 12 and
 // 16 lie strictly between the two pixel centres around the border, on the grid, no farther from the grid than the
 // border itself; the major axis pixels (line_span) of the pieces before and after the cut are those of the line
@@ -3112,6 +3187,7 @@ int main(int argc, char** argv) {
     test_poly_mode_offset();
     test_offset_paths();
     test_clip_paths();
+    test_poly_mode_paths();
     test_grid_cut();
     test_stipple_paths(0);
     test_stipple_paths(16);
