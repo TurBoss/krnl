@@ -8,11 +8,11 @@
 namespace ci20 {
 
 // DM9000 on chip select 6 of the NEMC, ci20.dts:70-79,477-501 and jz4780.dtsi:489-500
-constexpr uint32_t kNemcCs6 = 0x16000000u, kNemcSmcr6 = 0x14u + 5u * 4u;
+constexpr uint32_t kNemcCs6 = 0x16000000u;
 constexpr uint32_t kDm9000Size = 4u;                   // index port at 0, data port at 2
 constexpr uint32_t kNemcPinsA = 0xFFu | (3u << 16) | (1u << 26), kNemcPinsB = 3u; // data, RD and WE, CS6; address 0 and 1
 constexpr uint32_t kEthPowerPin = 25u, kEthResetPin = 12u, kEthIrqPin = 19u;      // ports B, F (active low), E
-constexpr uint32_t kNemcTasNs = 15u, kNemcTahNs = 10u, kNemcTbpNs = 20u, kNemcTawNs = 50u, kNemcStrvNs = 100u;
+constexpr NemcTiming kDm9000Timing{15u, 10u, 20u, 50u, 100u};
 
 // EFUSE inside the NEMC range holds the MAC address, drivers/nvmem/jz4780-efuse.c:39-60 and jz4780.dtsi:506-517
 constexpr uint32_t kEfuseBase = kNemcBase + 0xD0u, kEfuCtrl = 0x0u, kEfuCfg = 0x4u, kEfuState = 0x8u, kEfuData = 0xCu;
@@ -41,12 +41,7 @@ inline void add_ethernet() {
     reg_w(kCguBase + kCguClkgr0, reg_r(kCguBase + kCguClkgr0) & ~kClkgr0Nemc);
     gpio_function(kPortA, kNemcPinsA, 0);
     gpio_function(kPortB, kNemcPinsB, 0);
-    const uint32_t ps = static_cast<uint32_t>(1'000'000'000'000ull / bus_hz);
-    uint32_t smcr = reg_r(kNemcBase + kNemcSmcr6) & ~(kSmcrSmt | kSmcrBwMask) & 0xFFu;
-    smcr |= nemc_cycles(kNemcTasNs, ps, 15u, false) << 8 | nemc_cycles(kNemcTahNs, ps, 15u, false) << 12;
-    smcr |= nemc_cycles(kNemcTbpNs, ps, 15u, true) << 16 | nemc_cycles(kNemcTawNs, ps, 15u, true) << 20;
-    smcr |= nemc_cycles(kNemcStrvNs, ps, 63u, false) << 24;
-    reg_w(kNemcBase + kNemcSmcr6, smcr);
+    nemc_timing(6u, kDm9000Timing, bus_hz);
 
     // supply on, then the reset low for over 1 ms and 3 ms for the chip to start (dm9000.c:1455-1459)
     gpio_output(kPortB, kEthPowerPin, true);

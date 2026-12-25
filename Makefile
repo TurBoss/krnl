@@ -769,7 +769,7 @@ TEST_IMAGE ?= 1
 else
 TEST_IMAGE ?= 0
 endif
-EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg env fetch httpd fw ifconfig wg luks tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs fsck.fat fsck.exfat fsck.btrfs btrfs swapon swapoff mt
+EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg env fetch httpd fw ifconfig wg luks tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs fsck.fat fsck.exfat fsck.btrfs btrfs swapon swapoff mt nand
 
 ifeq ($(TEST_IMAGE),1)
 TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS)
@@ -1571,6 +1571,7 @@ USB_HDRS := user/common/klog.h usb/core/usb.h usb/core/usb_client.h usb/usb-srv/
 	user/common/vec.h user/common/mem.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
 PCI_CLIENT_H := user/common/pci_client.h user/common/klog.h user/common/ring_client.h
 BLK_DRV_H := blk/drivers/blk_drv.h $(PCI_CLIENT_H)
+NAND_H := blk/nand/nand.h user/common/vec.h $(ABI_HDRS)
 HID_DRV_H := $(HW_HDRS) hid/drivers/hid_drv.h $(PCI_CLIENT_H)
 SND_DRV_H := snd/drivers/snd_drv.h user/common/pcm_convert.h user/common/pcm_position.h $(PCI_CLIENT_H)
 FW_OHCI_H := firewire/ohci/ohci.h $(PCI_CLIENT_H)
@@ -1586,6 +1587,10 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_sdhci.o \
 	$(USER_DIR)/blk_dw_mmc.o \
 	$(USER_DIR)/blk_ingenic_mmc.o \
+	$(USER_DIR)/blk_ingenic_nand.o \
+	$(USER_DIR)/blk_nand.o \
+	$(USER_DIR)/blk_nand_id.o \
+	$(USER_DIR)/blk_nand_disk.o \
 	$(USER_DIR)/blk_ciss.o \
 	$(USER_DIR)/blk_pata.o \
 	$(USER_DIR)/blk_f108_ata.o \
@@ -1664,6 +1669,14 @@ $(USER_DIR)/blk_dw_mmc.o: blk/drivers/dw-mmc/driver.cc $(BLK_DRV_H) user/common/
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/blk_ingenic_mmc.o: blk/drivers/ingenic-mmc/driver.cc blk/drivers/sd_common.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_ingenic_nand.o: blk/drivers/ingenic-nand/driver.cc blk/drivers/ingenic-nand/ingenic_nand.h blk/nand/nand_disk.h $(NAND_H) $(BLK_DRV_H) user/common/fdt_prop.h user/common/klog.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_nand.o $(USER_DIR)/blk_nand_id.o $(USER_DIR)/blk_nand_disk.o: $(USER_DIR)/blk_%.o: blk/nand/%.cc blk/nand/nand_disk.h $(NAND_H) $(BLK_DRV_H) user/common/klog.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -2529,6 +2542,7 @@ $(USER_DIR)/ext2_chown.elf: private USER_CXXFLAGS += -Iinclude/libc
 $(USER_DIR)/ext2_chgrp.elf: $(USER_DIR)/ext2_chown.elf
 	cp $< $@
 
+$(USER_DIR)/ext2_nand.elf: user/common/parse_num.h user/common/ring_client.h $(ABI_HDRS)
 $(USER_DIR)/ext2_wg.elf $(USER_DIR)/ext2_luks.elf: $(wildcard include/crypto/*.h)
 $(USER_DIR)/ext2_wg.elf $(USER_DIR)/ext2_luks.elf: private USER_CXXFLAGS += -Iinclude/libc
 $(USER_DIR)/ext2_luks.elf: user/common/luks.h user/common/json.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)

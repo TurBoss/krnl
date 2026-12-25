@@ -201,6 +201,22 @@ the clock: an open asks it (`media_look` of the driver), takes up the disk that 
 medium gone retires the disk. `optical <n> load` and `eject` in `/dev/blk0.ctl` reach a drive without a disc as well. A SCSI adapter
 gives every disk, optical drive and tape drive of its bus (LUN 0 of each target); it is released with the last of them.
 
+### Raw flash
+
+NAND flash without a controller of its own (`blk/nand`) is not a disk: bits go bad, blocks go bad, and data is erased by the block.
+`blk-srv` shows it in two ways:
+
+- `/dev/blk<n>` and its partitions, which the board defines (`FixedPart`, scheme `fixed`), are read only: an open for writing gets
+  `EPERM`. The errors of the data are corrected. A sector lies where it is in the flash: bad blocks are not skipped, their sectors and
+  those the ECC cannot correct give `EIO`.
+- `/dev/blk<n>.nand` (`include/abi/nand.h`) is for uid 0 only and tells the geometry, the state of the blocks and the stored pages with
+  OOB. It is the only way to change the flash: a `NandRequest` erases one block, programs erased pages or marks a block bad. It is refused
+  for blocks that are bad, hold the bad block tables or belong to the boot ROM, while the range is held exclusively, and for flash
+  whose layout is not certain. Programmed data is read back.
+
+No probe, open or mount programs or erases. The tool `nand` (`info`, `bad`, `dump`, `erase`, `program`, `markbad`) wants `--yes` for the
+latter three.
+
 ### Tapes
 
 A SCSI tape drive (peripheral type 1, `blk/scsi/ssc.h`) is not a block device. `blk-srv` serves it as `/dev/tape<n>`, which rewinds when

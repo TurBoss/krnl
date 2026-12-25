@@ -167,7 +167,7 @@ struct Disk {
     uint32_t     number = 0;
     blk::BlkDev* dev = nullptr; // null: RAM disk
     uint8_t*     ram = nullptr;
-    int32_t      ep = -1, ep_name = -1, ep_parts = -1, ep_cdda = -1;
+    int32_t      ep = -1, ep_name = -1, ep_parts = -1, ep_cdda = -1, ep_flash = -1;
     uint32_t     hold = 0;      // open file with which an encrypted volume holds what it lies on
     const char*  scheme = "none";
     mutable bool written = false; // since the drive has last written its cache
@@ -601,6 +601,7 @@ void add_disk(blk::BlkDev* dev, uint8_t* ram, uint32_t number) {
     }
     d->ep_parts = serve(Path(number, ".parts").text, 0); // last: tells that the partitions are there
     if (dev && dev->read_cdda) d->ep_cdda = serve(Path(number, ".cdda").text, 0);
+    if (dev && dev->flash) d->ep_flash = serve(Path(number, ".nand").text, 0);
     usr::KlogLine(g_ring).s("blk").u(number).s(": ").s(d->name()).s(" (").u(d->sector_size()).s("B), ").u(static_cast<uint32_t>(d->parts.size())).s(" partitions (").s(d->scheme).s(")");
 }
 
@@ -635,6 +636,7 @@ void remove_disk(Disk* d) {
         i = 0;
     }
     if (d->ep_cdda >= 0) unserve(d->ep_cdda);
+    unserve(d->ep_flash);
     unserve(d->ep_parts);
     for (const blk::Partition& p : d->parts) unserve(p.ep);
     unserve(d->ep_name);
@@ -1200,6 +1202,27 @@ int32_t read_parts(const Disk& d, const abi::IpcMsg& msg) {
     return t.read(msg);
 }
 
+// Raw flash. The request is copied, as its client could change it after the check.
+int32_t handle_flash(const Disk& d, const abi::IpcMsg& msg) {
+    const auto op = static_cast<abi::OpCode>(msg.op);
+    if (op == abi::OpCode::kClose) return abi::kErrOk;
+    if (msg.client_uid != 0) return abi::kErrPerm;
+    char* const data = msg.len && msg.len <= kRequestBytes ? client_data(msg) : nullptr;
+    if (!data) return abi::kErrInval;
+    if (op == abi::OpCode::kRead) return d.dev->flash->read(d.dev, g_ring, msg.file_offset, data, msg.len);
+    abi::NandRequest req;
+    if (op != abi::OpCode::kWrite || msg.file_offset != abi::kNandRequest || msg.len < sizeof(req)) return abi::kErrInval;
+    __builtin_memcpy(&req, data, sizeof(req));
+    uint64_t first = 0, count = 0;
+    int32_t r = d.dev->flash->check(d.dev, req, msg.len - static_cast<uint32_t>(sizeof(req)), &first, &count);
+    if (r != abi::kErrOk) return r;
+    const int32_t hold = g_opens.claim(d.number, first, first + count, true);
+    if (hold < 0) return hold;
+    r = drop_cached(d) ? d.dev->flash->change(d.dev, g_ring, req, data + sizeof(req)) : static_cast<int32_t>(abi::kErrIo);
+    g_opens.release(static_cast<uint32_t>(hold));
+    return r == abi::kErrOk ? static_cast<int32_t>(msg.len) : r;
+}
+
 int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::IpcMsg& msg) {
     const bool write = msg.op == static_cast<uint32_t>(abi::OpCode::kWrite);
     if (write && msg.file_offset == abi::kBlkCrypt) return open_crypt(d, first, count, msg);
@@ -1258,6 +1281,7 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
     }
     for (const Disk* d : g_disks) {
         if (ep == d->ep_parts) return read ? read_parts(*d, msg) : close ? abi::kErrOk : abi::kErrInval;
+        if (ep == d->ep_flash && d->dev && d->dev->flash) return handle_flash(*d, msg);
         if (ep == d->ep_cdda && d->dev && d->dev->read_cdda) {
             if (close) return abi::kErrOk;
             if (!read || !msg.len || msg.len > kRequestBytes) return abi::kErrInval;
@@ -1315,7 +1339,7 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
     if (msg.len <= kPageBytes && g_cache.ready()) return false;
 
     for (const Disk* d : g_disks) {
-        if (ep == d->ep_parts || ep == d->ep_cdda) return false;
+        if (ep == d->ep_parts || ep == d->ep_cdda || ep == d->ep_flash) return false;
         const uint64_t capacity = d->dev && d->dev->sectors ? d->dev->sectors : ~uint64_t{0} / d->sector_size();
         uint64_t first = 0, count = capacity;
         bool found = d->is_whole(ep);

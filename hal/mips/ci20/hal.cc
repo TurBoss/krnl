@@ -5,6 +5,7 @@
 #include "cores.h"
 #include "display.h"
 #include "ethernet.h"
+#include "nand.h"
 #include "sd_slot.h"
 #include "hal/fdt.h"
 #include "hw/uart16550.h"
@@ -265,6 +266,10 @@ void boot_args(uint32_t a0, uint32_t a1) {
     window_add(g_mem, kRamHigh, kRamHighSize);
 }
 
+int32_t platform_call(const hal::PlatformDevice& dev, abi::PlatformCall& call, void* data) {
+    return dev.kind == abi::kPlatformIngenicNand ? nand_call(call) : display_call(dev, call, data);
+}
+
 // No PCI on this SoC.
 uint32_t pci_read32(uint8_t, uint8_t, uint8_t, uint16_t) { return 0xFFFFFFFFu; }
 void pci_write32(uint8_t, uint8_t, uint8_t, uint16_t, uint32_t) {}
@@ -288,6 +293,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
     add_sd_slot();
     add_ethernet();
     add_display(g_cmdline);
+    add_nand();
     const uint32_t cpus = cores_init();
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
@@ -340,7 +346,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
         .map_mmio = map_mmio,
         .wait_for_interrupt = wait_for_interrupt,
         .boot_report = boot_report,
-        .platform_call = display_call,
+        .platform_call = platform_call,
     };
 
     static hal::BootInfo boot{};

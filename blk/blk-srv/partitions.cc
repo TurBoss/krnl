@@ -139,6 +139,13 @@ void read_mbr(const Reader& r, const uint8_t* sec0, usr::Vec<Partition>* out) {
 
 const char* read_partitions(BlkDev* dev, abi::IoRing& ring, usr::Vec<Partition>* out) {
     const uint32_t ss = (dev && dev->sector_size >= 512u && dev->sector_size <= 4096u) ? dev->sector_size : 512u;
+    if (dev && dev->fixed_parts) {
+        for (uint32_t i = 0; i < dev->fixed_part_count; ++i) {
+            const FixedPart& p = dev->fixed_parts[i];
+            if (p.start < dev->sectors && p.count <= dev->sectors - p.start) add(out, i + 1u, p.start, p.count ? p.count : dev->sectors - p.start, p.label);
+        }
+        return "fixed";
+    }
     const Reader r{dev, ring, ss};
     uint8_t sec0[4096]{};
     if (!r.read(0, sec0)) return "none";

@@ -159,6 +159,37 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
     frames every 250 ms and after two silent periods restarts it with a quick stop.
   - Row pitches are multiples of 128 bytes. Where that is more than the row, the descriptor has the
     gap in words in `OFFSIZE` and the row in words in `PAGEWIDTH`, as the vendor kernel sets them.
+- **NAND flash**: chip select 1 of the NEMC with the `ingenic-nand` driver
+  (`blk/drivers/ingenic-nand`) under the vendor-neutral raw NAND layer (`blk/nand`). Nothing is
+  programmed or erased unless a request of uid 0 asks for it ([device-model.md](device-model.md),
+  Raw flash), not even a missing bad block table.
+  - The HAL sets the bus timing, the pins and the clock of the BCH engine (at most 200 MHz), and
+    pulls WP# (port F 22) low: the chip itself refuses then. A platform call of the driver releases
+    it for the time of one request. R/B# (port A 20) wakes the driver; the status register of the
+    chip decides. The data and address pins are those of the DM9000, which has its own strobes.
+    U-Boot names both pins, the device tree of Linux neither: Linux started after krnl without a
+    reset of the pins cannot write to the flash.
+  - ECC: 24 bit per 1024 bytes, 42 bytes each at the end of the OOB. Linux puts it there for any
+    OOB size, U-Boot is built for 8192+448 bytes and 256 pages per block; the driver writes to
+    flash of this geometry only. Flash that needs scrambled data is read only as well.
+  - Bad blocks: the last four blocks hold tables of 2 bits per block. Linux has the signature
+    (`Bbt0`, mirror `1tbB`) and the version in front of the data, U-Boot in the OOB from byte 8, so
+    neither finds those of the other. The driver reads both kinds, the newer one of each pair, and
+    takes a block that is bad in one as bad. Without a table it reads the markers and keeps the
+    result in memory. `nand markbad` updates each table that exists in its own format.
+  - The first 8 MiB belong to the boot ROM: eight copies of the SPL, one per 128 pages, each page
+    followed by one with its ECC (64 bit per 256 bytes), both scrambled by the NEMC
+    (`board/imgtec/ci20/cmd_writespl.c` of U-Boot). These blocks are never written, and what is not
+    erased there reads as an error; `nand dump` gives the pages as stored.
+  - Partitions as in `ci20.dts`: `u-boot-spl`, `u-boot`, `u-boot-env`, `boot` and `system`. The last
+    two are UBI with UBIFS, which krnl does not have. A UBI layer would need: the erase counter and
+    volume headers of each block (found through a scan of all blocks, or the fastmap), the volume
+    table and the map from logical to physical blocks, a reserve of blocks for bad ones, wear
+    leveling, and scrubbing of blocks with many corrected bits. A read-only one can use what is
+    there; one that writes has to have erase and program requests inside `blk-srv`, not
+    through the tool interface. UBIFS on it needs its journal replayed, in memory if read only.
+  - `tests/host/nand-test` runs the NAND layer and the controller code against models of the chip
+    and the registers.
 
 Not there yet: USB, sound over HDMI and the PowerVR SGX540.
 

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/endian.h"
+#include "abi/nand.h"
 #include "abi/pci.h"
 #include "abi/platform.h"
 #include "common/mem.h"
@@ -72,6 +73,20 @@ struct TapeOps {
     uint32_t max_record; // bytes that one read or write moves
 };
 
+// Raw flash behind a read-only disk: what /dev/blk<n>.nand passes on (abi/nand.h). Results are byte counts or abi::kErr*.
+struct FlashOps {
+    int32_t (*read)(BlkDev* self, abi::IoRing& ring, uint64_t at, char* buf, uint32_t len);
+    // Whether the request, with so many bytes behind it, is allowed, and the sectors that it changes
+    int32_t (*check)(BlkDev* self, const abi::NandRequest& req, uint32_t len, uint64_t* first, uint64_t* count);
+    int32_t (*change)(BlkDev* self, abi::IoRing& ring, const abi::NandRequest& req, const char* data);
+};
+
+// Of a flash whose layout is known by the board and not by a table on it
+struct FixedPart {
+    const char* label;
+    uint64_t    start, count; // sectors; a count of 0 goes to the end
+};
+
 struct BlkDev {
     const char* name = nullptr;
     IrqLine irq;
@@ -82,6 +97,9 @@ struct BlkDev {
     BlkDev*  next_unit = nullptr; // the further ones, for the hand-over from the scan
     bool     own_release = false; // release frees this unit, the adapter goes with its last one
     const TapeOps* tape = nullptr; // set for a tape drive, which has none of the sector operations
+    const FlashOps* flash = nullptr;
+    const FixedPart* fixed_parts = nullptr; // in place of a partition table
+    uint32_t fixed_part_count = 0;
     uint32_t sector_size = 512u;    // native logical sector size (512, 2048, or 4096 bytes)
     uint32_t max_dma_bytes = 4096u; // of a command, in up to one segment per 4 KiB of it
     uint32_t max_copy_bytes = 512u; // largest read_sector/write_sector, a multiple of sector_size
@@ -225,6 +243,7 @@ BlkDev* probe_sunxi_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info, uin
 BlkDev* probe_sdhci_platform(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 BlkDev* probe_dw_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 BlkDev* probe_ingenic_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index);
+BlkDev* probe_ingenic_nand(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index);
 BlkDev* probe_sdhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_blk_ipc(abi::IoRing& ring);
 BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::PciDevInfo& pinfo);
