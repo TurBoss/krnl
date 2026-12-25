@@ -9,8 +9,8 @@ import time
 
 class RivrConsole:
     prompt = b"krnl-test$ "
-    # Any server's log line, which can land anywhere in an echoed command, even inside a word
-    log_lines = rb"(?:\[[^\]\n]{1,40}\] [^\n]*\n)*"
+    # Start of a log line of a server or block device; the echo can land anywhere, even inside one
+    log_start = re.compile(rb"\[[^\]\n]{1,40}\] |blk\d+: ")
 
     def __init__(self, guest, login=None):
         """login: name and password, if the console asks who it is"""
@@ -72,21 +72,40 @@ class RivrConsole:
     def command(self, line, timeout=15):
         self.send(line.encode() + b"\r")
         body = self.receive(timeout)
-        # Boot messages can land anywhere in the echoed line. Block-device
-        # announcements have a device prefix instead of a server tag.
-        output = re.sub(rb"(?:\[(?:kern|user #\d+|rshd|i2c)\] |blk\d+: )[^\n]*\n", b"", body)
-        echo = re.search(self.echo_pattern(line), output)
-        if not echo:
+        end = self.echo_end(body, line.encode())
+        if end < 0:
             raise RuntimeError(f"missing echo for {line!r}: {body[-1200:]!r}")
-        output = output[echo.end():]
+        # Boot messages in the output. Block-device announcements have a device prefix instead of a server tag.
+        output = re.sub(rb"(?:\[(?:kern|user #\d+|rshd|i2c)\] |blk\d+: )[^\n]*\n", b"", body[end:])
         if b"user fault isolated!" in body or b"no free page: killing task" in body:
             raise RuntimeError(f"{line}: {body[-1200:]!r}")
         return b"\n" + output, body
 
     @classmethod
-    def echo_pattern(cls, line):
-        """The echo of line, with log lines allowed between its characters and before its newline"""
-        return cls.log_lines.join(re.escape(bytes([c])) for c in line.encode()) + cls.log_lines + b"\n"
+    def echo_end(cls, body, line):
+        """Where the echo of line ends in body, or -1. Log lines interleave with it byte by byte: the body is the
+        echo and its newline woven into whole log lines, which may carry echo bytes before their own newline.
+        Runs the states (echoed bytes, inside a log line) over the body and takes the earliest end. Before the echo,
+        other bytes are skipped, but a log line that starts is followed to its newline."""
+        states = {(0, False)}
+        for i, c in enumerate(body):
+            starts = cls.log_start.match(body, i)
+            nxt = set()
+            for j, inside in states:
+                if j < len(line) and c == line[j]:
+                    nxt.add((j + 1, inside))
+                if inside:
+                    nxt.add((j, c != 0x0A))
+                elif c == 0x0A and j == len(line):
+                    return i + 1
+                elif starts:
+                    nxt.add((j, True))
+                elif j == 0:
+                    nxt.add((0, False))
+            states = nxt
+            if not states:
+                return -1
+        return -1
 
     @staticmethod
     def signal_log(body):
