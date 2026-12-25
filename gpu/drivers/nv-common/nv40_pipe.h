@@ -176,6 +176,11 @@ inline bool tex_layout(const P::Texture& t, bool curie, TexLayout& l) {
     if (!l.swizzled && (tg == abi::PipeTexTarget::kCube || tg == abi::PipeTexTarget::k3D || (!curie && tg != abi::PipeTexTarget::kRect)))
         return false;
     l.pitch = l.swizzled ? 0 : (t.width * f.bpp + 63) & ~63u;
+    // a single level of given row pitch (views of linear levels, gpu-srv's linear textures)
+    if (!l.swizzled && t.pitch) {
+        if (t.levels != 1 || t.pitch < l.pitch || (t.pitch & 63) || d != 1) return false;
+        l.pitch = t.pitch;
+    }
     uint64_t at = 0;
     for (uint32_t lv = 0; lv < t.levels; ++lv) {
         l.level_off[lv] = at;
@@ -238,6 +243,19 @@ struct ShaderObj {
     gpu::Vec<VpVariant*> vps;
 };
 inline ShaderObj* obj(P::Shader* s) { return reinterpret_cast<ShaderObj*>(s); }
+// The driver's own draws (blits): their state, a vertex program passing position and texture coordinate, fragment
+// programs per key (meta_fs_module)
+struct MetaFs {
+    uint32_t key = 0;
+    S::Module ir;
+    ShaderObj* obj = nullptr;
+};
+struct Meta {
+    P::State st;
+    S::Module vs_ir;
+    ShaderObj* vs = nullptr;
+    gpu::Vec<MetaFs*> fs;
+};
 
 inline bool same_key(const fp::Key& a, const fp::Key& b) {
     if (a.targets != b.targets || a.pcoord_flip != b.pcoord_flip || a.fp32_out != b.fp32_out || a.unnorm != b.unnorm ||
@@ -289,6 +307,8 @@ struct PipeCtx {
     uint64_t rt_kicks = 0;               // submissions before a target change
     uint64_t tall_copies = 0;            // draws and clears into swizzled levels 1 pixel wide
     uint64_t tall_mem = 0, tall_bytes = 0; // their scratch copies (vram_take), grown as needed, kept
+    Meta* meta = nullptr;                // made on the first blit, kept
+    uint64_t blit_draws = 0;
 };
 
 inline bool same_targets(const Targets& a, const Targets& b) {
@@ -1838,6 +1858,165 @@ template <typename D> bool zs_access(D* d, const P::Texture& t, uint32_t x, uint
     return true;
 }
 
+// ---- blits as draws (Mesa util_blitter) ----
+
+// A shader object of ir, as pipe_shader_create makes it; ok false with why when it does not compile
+template <typename D> ShaderObj* make_shader(D* d, const S::Module& ir) {
+    ShaderObj* o = usr::make<ShaderObj>();
+    if (!o) return nullptr;
+    o->stage = ir.stage, o->id = ++d->p3d.next_id;
+    if (ir.stage == S::Stage::kVertex) o->ok = vp::compile(ir, curie(d) ? vp::kNv40 : vp::kNv30, o->vp, &o->why);
+    else o->ok = fp_variant(d, o, ir, fp::Key{}, o->why) != nullptr; // the default state's variant tells what runs
+    if (!o->ok && !o->why) o->why = "shader";
+    return o;
+}
+
+inline void meta_vs_module(S::Module& m) {
+    m.stage = S::Stage::kVertex;
+    const uint32_t p = m.input(S::Sem::kGeneric, 0), t = m.input(S::Sem::kGeneric, 1);
+    m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kPosition)), S::isrc(p));
+    m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kGeneric, 0)), S::isrc(t));
+}
+
+// Fragment programs of the blits: key bit 0 a 3D source; bits 4-5 the destination's unorm fields the texel is rounded
+// to (1: 8 bits, 2: R5G6B5), stored a quarter LSB above as copy_fp does, so truncating and rounding ROPs agree
+enum : uint32_t { kMeta3d = 1, kMetaQ8 = 1u << 4, kMetaQ565 = 2u << 4 };
+inline void meta_fs_module(S::Module& m, uint32_t key) {
+    m.stage = S::Stage::kFragment;
+    const S::TexTarget tg = key & kMeta3d ? S::TexTarget::k3D : S::TexTarget::k2D;
+    const uint32_t tc = m.input(S::Sem::kGeneric, 0), o = m.output(S::Sem::kColor), t = m.temp();
+    m.sampler(0, tg);
+    S::Inst& f = m.emit(S::Op::kTex, S::rdst(t), S::isrc(tc));
+    f.unit = 0, f.target = tg;
+    const uint32_t q = key >> 4 & 3;
+    if (!q) return void(m.emit(S::Op::kMov, S::odst(o), S::rsrc(t)));
+    const float mx[4] = {q == 2 ? 31.0f : 255.0f, q == 2 ? 63.0f : 255.0f, q == 2 ? 31.0f : 255.0f, 255.0f};
+    m.emit(S::Op::kMad, S::rdst(t), S::rsrc(t), S::msrc(m.imm_f(mx[0], mx[1], mx[2], mx[3])), S::msrc(m.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
+    m.emit(S::Op::kFloor, S::rdst(t), S::rsrc(t));
+    m.emit(S::Op::kMad, S::odst(o), S::rsrc(t), S::msrc(m.imm_f(1 / mx[0], 1 / mx[1], 1 / mx[2], 1 / mx[3])),
+           S::msrc(m.imm_f(0.25f / mx[0], 0.25f / mx[1], 0.25f / mx[2], 0.25f / mx[3])));
+}
+
+// The meta state reset, with the shaders of fragment key
+template <typename D> P::State* meta_state(D* d, uint32_t key, const char*& why) {
+    PipeCtx& c = d->p3d;
+    if (!c.meta) {
+        if (!(c.meta = usr::make<Meta>())) return refuse(why, "blit: out of memory"), nullptr;
+        meta_vs_module(c.meta->vs_ir);
+        if (!(c.meta->vs = make_shader(d, c.meta->vs_ir))) return refuse(why, "blit: out of memory"), nullptr;
+    }
+    Meta& m = *c.meta;
+    if (!m.vs->ok) return refuse(why, m.vs->why), nullptr;
+    MetaFs* fs = nullptr;
+    for (size_t i = 0; i < m.fs.size() && !fs; ++i)
+        if (m.fs[i]->key == key) fs = m.fs[i];
+    if (!fs) {
+        if (!(fs = usr::make<MetaFs>())) return refuse(why, "blit: out of memory"), nullptr;
+        fs->key = key;
+        meta_fs_module(fs->ir, key);
+        if (!m.fs.push(fs) || !(fs->obj = make_shader(d, fs->ir))) return refuse(why, "blit: out of memory"), nullptr;
+    }
+    if (!fs->obj->ok) return refuse(why, fs->obj->why), nullptr;
+    P::State* st = new (&m.st) P::State();
+    st->vs = reinterpret_cast<P::Shader*>(m.vs), st->fs = reinterpret_cast<P::Shader*>(fs->obj);
+    st->vs_ir = &m.vs_ir, st->fs_ir = &fs->ir;
+    return st;
+}
+
+// A colour blit of single sampled surfaces as a draw: the source a texture of one level (a slice of a 3D one) in unit
+// 0, nearest or linear, clamped to its edges; the destination's pixels whose centres map into the source rectangle
+// (blit_span), any target the draws take
+template <typename D> bool blit_draw(D* d, const P::Surface& ds, const P::Surface& ss, const P::Blit& b, const char*& why) {
+    const bool c40 = curie(d);
+    if (ss.samples != 1 || ds.samples != 1) return refuse(why, "blit: multisampled");
+    if (b.mask != abi::kPipeBlitColor) return refuse(why, "blit: depth or stencil");
+    TexFmt f;
+    if (ss.driver_zs || ss.tiling || !tex_format(ss.fmt, c40, f)) return refuse(why, "blit: source format");
+    const uint32_t code = rt_color(ds.fmt, trait_rt_r8_as_b8(d), c40);
+    if (!code) return refuse(why, "blit: destination format");
+    P::TexBinding tb;
+    P::Texture& t = tb.tex;
+    t.fmt = ss.fmt, t.driver_layout = true, t.levels = 1;
+    uint32_t w = ss.width, h = ss.height;
+    float r = 0.0f;
+    bool norm = false, is3d = false;
+    if (ss.tex_width) {
+        P::Texture all;
+        all.fmt = ss.storage_fmt != PipeFmt::kNone ? ss.storage_fmt : ss.fmt, all.target = ss.target, all.width = ss.tex_width;
+        all.height = ss.tex_height, all.depth = ss.depth, all.levels = ss.levels, all.use = ss.use, all.mem = ss.mem;
+        all.driver_layout = true;
+        TexLayout l;
+        if (all.fmt != ss.fmt || !tex_layout(all, c40, l) || ss.level >= ss.levels || ss.layer >= tex_layers(all) * tex_depth(all))
+            return refuse(why, "blit: source in the texture layout");
+        w = mip(all.width, ss.level), h = mip(all.height, ss.level);
+        if (P::stored_target(all) == abi::PipeTexTarget::k3D) {
+            // the slice's texel centre in r, the level sampled alone
+            const uint32_t dd = mip(all.depth, ss.level);
+            if (ss.layer >= dd) return refuse(why, "blit: source slice");
+            t = all, t.base_level = t.max_level = ss.level, t.target = abi::PipeTexTarget::k3D;
+            r = (static_cast<float>(ss.layer) + 0.5f) / static_cast<float>(dd), norm = is3d = true;
+        } else {
+            t.mem.vram = ss.mem.vram + l.layer * ss.layer + l.level_off[ss.level], t.width = w, t.height = h;
+            t.target = l.swizzled ? abi::PipeTexTarget::k2D : abi::PipeTexTarget::kRect, t.pitch = l.swizzled ? 0u : l.pitch;
+            norm = !c40 && l.swizzled; // NV3x samples swizzled textures with normalized coordinates
+            TexLayout v;
+            if (!tex_layout(t, c40, v) || v.swizzled != l.swizzled) return refuse(why, "blit: source level layout"); // NV4x swizzled float faces
+        }
+    } else {
+        t.mem.vram = ss.mem.vram, t.width = w, t.height = h, t.target = abi::PipeTexTarget::kRect, t.pitch = ss.pitch;
+    }
+    if (!is3d && (t.mem.vram & 63)) return refuse(why, "blit: source alignment");
+    P::Sampler& sm = tb.samp;
+    sm.min = sm.mag = b.filter, sm.mip = abi::PipeMipFilter::kNone, sm.unnormalized = !norm;
+    for (auto& wr : sm.wrap) wr = abi::PipeWrap::kClampToEdge;
+    const uint32_t q = rt_float(code) ? 0u : code == kRtR5G6B5 ? kMetaQ565 : kMetaQ8;
+    P::State* st = meta_state(d, (is3d ? kMeta3d : 0u) | q, why);
+    if (!st) return false;
+    const uint32_t dw = ds.tex_width ? mip(ds.tex_width, ds.level) : ds.width, dh = ds.tex_width ? mip(ds.tex_height, ds.level) : ds.height;
+    const P::BlitSpan x = P::blit_span(b, 0, dw, w), y = P::blit_span(b, 1, dh, h);
+    if (x.empty() || y.empty()) return true;
+    st->color[0] = ds, st->ncolor = 1;
+    st->tex[1][0] = tb;
+    st->vp = {0.0f, 0.0f, static_cast<float>(dw), static_cast<float>(dh), 0.0f, 1.0f};
+    st->scissor_en = true, st->scissor = {x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
+    st->rs.cull = abi::PipeCull::kNone;
+    // the destination rectangle's corners in NDC and the source's there, in texels or normalized
+    const float sx = norm ? 1.0f / static_cast<float>(w) : 1.0f, sy = norm ? 1.0f / static_cast<float>(h) : 1.0f;
+    auto ndc = [](int32_t v, uint32_t n) { return 2.0f * static_cast<float>(v) / static_cast<float>(n) - 1.0f; };
+    const float vx[2] = {ndc(b.dst[0], dw), ndc(b.dst[2], dw)}, vy[2] = {ndc(b.dst[1], dh), ndc(b.dst[3], dh)};
+    const float tx[2] = {static_cast<float>(b.src[0]) * sx, static_cast<float>(b.src[2]) * sx};
+    const float ty[2] = {static_cast<float>(b.src[1]) * sy, static_cast<float>(b.src[3]) * sy};
+    uint32_t off;
+    if (!fp_place(d, 4 * 32, off)) return refuse(why, "blit: program memory");
+    volatile uint32_t* v = reinterpret_cast<volatile uint32_t*>(vram_cpu(d, off));
+    static constexpr uint8_t kCorner[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t i = kCorner[k][0], j = kCorner[k][1];
+        const float vtx[8] = {vx[i], vy[j], 0.0f, 1.0f, tx[i], ty[j], r, 1.0f};
+        for (uint32_t e = 0; e < 8; ++e)
+            v[8 * k + e] = trait_vertex_fetch_be(d) ? abi::cpu_to_be32(fbits(vtx[e])) : abi::cpu_to_le32(fbits(vtx[e]));
+    }
+    st->vb[0].mem = {off, 4 * 32}, st->vb[0].stride = 32;
+    st->attrib[0] = {0, 0, PipeFmt::kR32G32B32A32Float, 0}, st->attrib[1] = {1, 0, PipeFmt::kR32G32B32A32Float, 16};
+    st->nattrib = 2;
+    P::Draw dr;
+    dr.prim = abi::PipePrim::kQuads, dr.count = 4;
+    if (!draw(d, *st, dr, why)) return false;
+    ++d->p3d.blit_draws;
+    return true;
+}
+
+// A pipe_blit as a blit of the whole rectangles
+inline P::Blit blit_of(const P::Rect& dr, const P::Rect& sr, abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+    P::Blit b;
+    b.dst[0] = static_cast<int32_t>(dr.x), b.dst[1] = static_cast<int32_t>(dr.y);
+    b.dst[2] = static_cast<int32_t>(dr.x + dr.w), b.dst[3] = static_cast<int32_t>(dr.y + dr.h);
+    b.src[0] = static_cast<int32_t>(mirror_x ? sr.x + sr.w : sr.x), b.src[2] = static_cast<int32_t>(mirror_x ? sr.x : sr.x + sr.w);
+    b.src[1] = static_cast<int32_t>(mirror_y ? sr.y + sr.h : sr.y), b.src[3] = static_cast<int32_t>(mirror_y ? sr.y : sr.y + sr.h);
+    b.clip = dr, b.filter = filter;
+    return b;
+}
+
 // ---- the FbDev hooks ----
 
 template <typename D> struct PipeHooks {
@@ -1888,14 +2067,8 @@ template <typename D> struct PipeHooks {
     static P::Shader* shader_create(FbDev* b, const S::Module& ir) {
         D* d = dev3d<D>(b);
         if (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kFragment) return pipe_decline(*b, "shader stage"), nullptr;
-        ShaderObj* o = usr::make<ShaderObj>();
+        ShaderObj* o = make_shader(d, ir);
         if (!o) return nullptr;
-        o->stage = ir.stage, o->id = ++d->p3d.next_id;
-        if (ir.stage == S::Stage::kVertex) {
-            o->ok = vp::compile(ir, curie(d) ? vp::kNv40 : vp::kNv30, o->vp, &o->why);
-        } else {
-            o->ok = fp_variant(d, o, ir, fp::Key{}, o->why) != nullptr; // the default state's variant tells what runs
-        }
         if (!o->ok) {
             pipe_decline(*b, o->why ? o->why : "shader");
             destroy_obj(o);
@@ -1936,7 +2109,15 @@ template <typename D> struct PipeHooks {
         D* d = dev3d<D>(b);
         const char* why = nullptr;
         if (!start(d)) return pipe_decline(*b, "3D engine");
-        return resolve(d, dst, src, bl, why) || pipe_decline(*b, why ? why : "blit");
+        if (src.samples > 1) return resolve(d, dst, src, bl, why) || pipe_decline(*b, why ? why : "blit");
+        return blit_draw(d, dst, src, bl, why) || pipe_decline(*b, why ? why : "blit");
+    }
+    static bool blit_hook(FbDev* b, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr, abi::PipeFilter filter,
+                          bool mirror_x, bool mirror_y) {
+        D* d = dev3d<D>(b);
+        const char* why = nullptr;
+        if (!start(d)) return pipe_decline(*b, "3D engine");
+        return blit_draw(d, dst, src, blit_of(dr, sr, filter, mirror_x, mirror_y), why) || pipe_decline(*b, why ? why : "blit");
     }
     static uint64_t tex_size(FbDev* b, const P::Texture& t) {
         TexLayout l;
@@ -2033,7 +2214,7 @@ template <typename D> struct PipeHooks {
         b.pipe_draw_supported = draw_supported, b.pipe_draw = draw_hook, b.pipe_clear = clear_hook;
         b.pipe_tex_size = tex_size, b.pipe_tex_align = tex_align, b.pipe_tex_write = tex_write, b.pipe_tex_read = tex_read;
         b.pipe_zs_size = zs_size, b.pipe_zs_align = zs_align;
-        b.pipe_blit_region = blit_region;
+        b.pipe_blit_region = blit_region, b.pipe_blit = blit_hook;
     }
 };
 

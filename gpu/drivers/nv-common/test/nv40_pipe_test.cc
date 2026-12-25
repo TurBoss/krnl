@@ -1699,6 +1699,101 @@ void case_zs_exact(PipeFmt zfmt) {
     g_m->cfg.round_down = false;
 }
 
+// A level and layer of a texture as blit surface: the card's in its driver layout, the reference's linear rows
+void tex_surfaces(const Tex& t, uint32_t level, uint32_t layer, P::Surface& c, P::Surface& r) {
+    c = {}, r = {};
+    c.fmt = r.fmt = t.card.fmt, c.width = r.width = std::max(1u, t.card.width >> level), c.height = r.height = std::max(1u, t.card.height >> level);
+    c.target = t.card.target, c.level = level, c.layer = layer, c.mem = t.card.mem;
+    c.tex_width = t.card.width, c.tex_height = t.card.height, c.depth = t.card.depth, c.levels = t.card.levels, c.use = t.card.use;
+    r.pitch = P::linear_pitch(t.ref, level);
+    r.mem = {t.ref.mem.vram + P::linear_offset(t.ref, level, layer), uint64_t{r.pitch} * r.height};
+}
+
+// Colour blits as draws (pipe_blit_region, pipe_blit) against the software pipe's: sources swizzled and linear
+// levels, cube faces, 3D slices and linear surfaces; unscaled nearest copies exact under rounding and truncating
+// stores, scaled, mirrored and clipped ones nearest and linear, format conversions, linear and texture destinations
+void case_blits() {
+    const bool c40 = g_cfg->curie;
+    const PipeFmt srcs[] = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB4G4R4A4Unorm,
+                            PipeFmt::kB5G5R5A1Unorm, PipeFmt::kR8G8Unorm, PipeFmt::kR16G16B16A16Float};
+    const PipeFmt dsts[] = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kR16G16B16A16Float};
+    auto fill = [](PipeFmt f) {
+        return [f](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
+            const uint32_t bpe = P::fmt_info(f).bytes;
+            for (uint32_t k = 0; k < bpe; ++k) o[k] = uint8_t(rnd() >> 24);
+            if (f == PipeFmt::kR16G16B16A16Float)
+                for (uint32_t k = 0; k < 4; ++k) o[2 * k + 1] = uint8_t(0x30 + (rnd() >> 29)); // finite, 0.125 .. 1
+        };
+    };
+    for (uint32_t round = 0; round < 12; ++round) {
+        const PipeFmt sf = srcs[rnd() % (c40 ? 7 : 6)], df = round < 4 ? (sf == PipeFmt::kB5G6R5Unorm ? sf : PipeFmt::kB8G8R8A8Unorm)
+                                                                       : dsts[rnd() % (c40 ? 3 : 2)];
+        // the source: 0 swizzled 2D level, 1 linear (NPOT on NV4x, a rectangle on NV3x), 2 cube face, 3 3D slice
+        const uint32_t kind = rnd() % 4;
+        const uint32_t sw = kind == 1 ? (c40 ? 13u + rnd() % 8 : 16u) : 16u, sh = kind == 1 ? 9u + rnd() % 8 : 16u;
+        const abi::PipeTexTarget tg = kind == 1 ? (c40 ? abi::PipeTexTarget::k2D : abi::PipeTexTarget::kRect)
+                                      : kind == 2 ? abi::PipeTexTarget::kCube : kind == 3 ? abi::PipeTexTarget::k3D : abi::PipeTexTarget::k2D;
+        // float textures: no 3D layout; float cube faces are swizzled, a 2D view of them would be linear (declined)
+        if (kind >= 2 && sf == PipeFmt::kR16G16B16A16Float) continue;
+        const uint32_t levels = kind == 1 ? 1 : 3, depth = kind == 2 ? 6 : kind == 3 ? 4 : 1;
+        const Tex t = texture(sf, tg, sw, sh, depth, levels, fill(sf), kind == 1 && c40 ? abi::kTexUseTarget : 0u);
+        const uint32_t level = kind == 1 ? 0 : rnd() % 2, layer = kind == 2 ? rnd() % 6 : kind == 3 ? rnd() % std::max(1u, depth >> level) : 0;
+        P::Surface sc, sr;
+        tex_surfaces(t, level, layer, sc, sr);
+        const uint32_t w = sc.width, h = sc.height;
+        Scene dst(24, 20);
+        dst.color(0, df);
+        dst.clear(abi::kPipeClearColor, {0.3f, 0.6f, 0.1f, 0.8f});
+        P::Blit bl;
+        const bool exact = round < 4;
+        bl.filter = !exact && rnd() % 2 ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+        int32_t bw = 1 + int32_t(rnd() % w), bh = 1 + int32_t(rnd() % h);
+        // scaled nearest: odd source spans put no pixel centre on a texel edge ((2x + 1) bw / 2 dw is no integer), where
+        // the hardware's interpolated coordinate and the reference's integer steps may pick either texel
+        if (!exact && bl.filter == abi::PipeFilter::kNearest) bw -= 1 - (bw & 1), bh -= 1 - (bh & 1);
+        const int32_t sx = int32_t(rnd() % (w - bw + 1)), sy = int32_t(rnd() % (h - bh + 1));
+        // scaled: a destination of another size, partly outside the target; mirrored by swapped source edges
+        const int32_t dw = exact ? bw : 1 + int32_t(rnd() % 30), dh = exact ? bh : 1 + int32_t(rnd() % 26);
+        const int32_t dx = int32_t(rnd() % 24) - (exact ? 0 : std::min(4, dw - 1)), dy = int32_t(rnd() % 20) - (exact ? 0 : std::min(4, dh - 1));
+        const bool mx = rnd() % 3 == 0, my = rnd() % 3 == 0;
+        bl.dst[0] = dx, bl.dst[1] = dy, bl.dst[2] = dx + dw, bl.dst[3] = dy + dh;
+        bl.src[0] = mx ? sx + bw : sx, bl.src[2] = mx ? sx : sx + bw, bl.src[1] = my ? sy + bh : sy, bl.src[3] = my ? sy : sy + bh;
+        bl.clip = {0, 0, 24, 20};
+        for (int down = 0; down < (exact ? 2 : 1); ++down) {
+            g_m->cfg.round_down = down;
+            dev()->pipe_reason = nullptr;
+            const uint64_t before = g_dev->p3d.blit_draws;
+            check(dev()->pipe_blit_region(dev(), dst.st.color[0], sc, bl), "blit declined: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+            check(gpu::sw::sw_pipe_blit_region(g_ref.data(), g_ref.size(), dst.st.color[0], sr, bl), "software blit");
+            check(g_dev->p3d.blit_draws == before + 1 || P::blit_span(bl, 0, 24, w).empty() || P::blit_span(bl, 1, 20, h).empty(), "blit drawn");
+            char what[128];
+            std::snprintf(what, sizeof(what), "blit fmt %u to %u, kind %u, %dx%d at %d,%d from %dx%d at %d,%d%s%s%s%s", unsigned(sf), unsigned(df),
+                          kind, dw, dh, dx, dy, bw, bh, sx, sy, mx ? ", mirrored x" : "", my ? ", mirrored y" : "",
+                          bl.filter == abi::PipeFilter::kLinear ? ", linear" : "", down ? ", truncating" : "");
+            // copies bit exact where the texels convert to the target's fields exactly (8 and 4-bit channels, R5G6B5 to
+            // itself); 5-bit channels into 8 bits within an LSB: 20 / 31 is 164.516 of 255, and FP16 texels (RSX 16-bit
+            // formats) land below 164.5 (seed 7930)
+            const bool bits = sf == df || sf == PipeFmt::kB8G8R8A8Unorm || sf == PipeFmt::kR8G8B8A8Unorm || sf == PipeFmt::kR8G8Unorm ||
+                              sf == PipeFmt::kB4G4R4A4Unorm;
+            compare(dst, what, 0, exact && bits ? 0.0 : 1.0);
+        }
+        g_m->cfg.round_down = false;
+    }
+    // pipe_blit, into a swizzled level, mirrored
+    const Tex src = texture(PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k2D, 16, 16, 1, 1, fill(PipeFmt::kB8G8R8A8Unorm));
+    const Tex out = texture(PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k2D, 16, 8, 1, 2, fill(PipeFmt::kB8G8R8A8Unorm));
+    P::Surface sc, sr, oc, orf;
+    tex_surfaces(src, 0, 0, sc, sr), tex_surfaces(out, 0, 0, oc, orf);
+    const P::Rect dr{2, 1, 12, 6}, srr{3, 4, 12, 6};
+    dev()->pipe_reason = nullptr;
+    check(dev()->pipe_blit(dev(), oc, dr, sc, srr, abi::PipeFilter::kNearest, true, false), "pipe_blit declined: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+    check(gpu::sw::sw_pipe_blit_region(g_ref.data(), g_ref.size(), orf, sr, n::blit_of(dr, srr, abi::PipeFilter::kNearest, true, false)),
+          "software pipe_blit");
+    Scene sc2(16, 8);
+    sc2.color_tex(0, out, 0, 0);
+    compare_tex(sc2, 0, out, 0, 0, "pipe_blit into a swizzled level", 0);
+}
+
 // The copy program alone on the fragment program model, its real words: every R5G6B5 word, A8R8G8B8 words of all
 // byte values in every channel, texels and registers at FP16 rounded to nearest and toward zero, unorm stores
 // rounding and truncating
@@ -2281,6 +2376,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("blend", case_blend);
     run("logic op", [] { case_logic_op(PipeFmt::kB8G8R8A8Unorm); case_logic_op(PipeFmt::kB5G6R5Unorm); });
     run("textures", case_textures);
+    run("blits", case_blits);
     run("wrap modes", case_wrap_modes);
     run("uniform index", case_uniform_index);
     run("derivatives", case_derivatives);
