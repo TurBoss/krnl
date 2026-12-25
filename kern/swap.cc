@@ -172,12 +172,9 @@ bool task_is_swappable(const Task& p) {
     if (p.state == TaskState::kUnused || p.state == TaskState::kExited) return false;
     if (p.is_thread || p.exiting || p.ending) return false;
     if (p.aspace == hal::kInvalidAspace) return false;
-    // Never swap out system servers, device drivers, or the swap backing server itself.
-    if (p.is_server || (p.caps & kCapServer) != 0 || p.slot == g_swap.owner_task_idx) return false;
-    for (size_t s = 0; s < g_services.size(); ++s) {
-        if (g_services[s].active && g_services[s].owner_task_idx == p.slot) return false;
-    }
-    return true;
+    // The rule: nothing that swapping itself, or its reattach, depends on waits for a swapped-out page. So never init,
+    // servers and drivers (no_swap, set at spawn), the backing server, or what holds kCapServer, which serving needs.
+    return !p.no_swap && !p.is_server && (p.caps & kCapServer) == 0 && p.slot != g_swap.owner_task_idx;
 }
 
 bool page_is_ring_pinned(const Task& p, hal::VirtAddr page_va, uint32_t page_sz) {
@@ -577,7 +574,7 @@ bool swap_should_throttle(const Task* t, bool no_page) {
     if (!t || !g_swap.active || g_swap.stopping) return false;
     if (g_swap.used_slots >= g_swap.total_slots && !g_swap.out_busy) return false;
     const Task& p = process_of(t);
-    if (p.is_server || (p.caps & kCapServer) != 0 || p.slot == g_swap.owner_task_idx) return false;
+    if (p.no_swap || p.is_server || (p.caps & kCapServer) != 0 || p.slot == g_swap.owner_task_idx) return false;
     return no_page || g_pmm.free_pages() < kSwapEmergencyReserve;
 }
 

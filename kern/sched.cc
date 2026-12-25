@@ -1604,6 +1604,7 @@ void name_from_argv0(char (&name)[32], const StrBlock& args) {
     t.blocked_pipe_dir = 0;
     t.pending_path_shm = 0;
     t.is_server = is_server;
+    t.no_swap = is_server;
     t.working_at = 0;
     if (!init_task_vm(t, elf.bss_start, elf.bss_end, elf.max_vaddr, stack_lazy_end)) {
         release_task_strings(t);
@@ -1697,6 +1698,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     Task* child = find_task_by_id(new_id);
     if (child) {
         child->ctty = tty;
+        if ((sqe.op_flags & abi::kSpawnNoSwap) != 0 && (caller->caps & kCapSuper) != 0) child->no_swap = true;
         // Optional stdio inheritance: bit 32 enables fd 0 (bits 16-31) and fd 1 (bits 0-15),
         // bit 33 enables fd 2 (bits 48-63). Pipe/socket ends take a reference per inherited fd.
         auto inherit_fd = [&](size_t child_fd, uint32_t parent_fd) {
@@ -2072,6 +2074,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.blocked_futex_va = 0;
     child.vm.mmap_base = parent->vm.mmap_base;
     child.is_server = false;
+    child.no_swap = parent->no_swap;
     child.working_at = 0;
     child.is_thread = false;
     child.set_state(TaskState::kUnused);

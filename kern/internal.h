@@ -701,6 +701,7 @@ struct Task {
     hal::VirtAddr blocked_futex_va; // in shared memory offset | 1, 0 = none
     uint32_t blocked_futex_shm;     // object of a futex in shared memory, else 0
     bool is_server;
+    bool no_swap; // its pages never go out: init, servers, kSpawnNoSwap; swapping must not wait on them
     bool is_thread;
     TaskState state;
     void set_state(TaskState s); // the only writer of state

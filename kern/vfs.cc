@@ -2652,7 +2652,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 target->id, target->name, st, core, static_cast<uint32_t>(target->owned.size()),
                 target->caps, target->uid, target->gid, static_cast<int>(target->nice));
         cpuset_hex(affinity(*target), [&](char c) { out += c; });
-        out.fmt(" sw=%u rss=%llu", target->switches, static_cast<unsigned long long>(resident_pages(process_of(target))));
+        out.fmt(" sw=%u rss=%llu swapped=%u%s", target->switches, static_cast<unsigned long long>(resident_pages(process_of(target))),
+                static_cast<unsigned>(process_of(target).vm.swaps.size()), process_of(target).no_swap ? " noswap" : "");
         // What a blocked task waits for, to find a lost wakeup. The ids reveal layout and IPC: only for who may debug it.
         if (st == 'B' && may_inspect(t, process_of(target))) {
             static constexpr const char* kWaits[] = {"none", "pipe", "space", "task", "child", "futex", "service", "debug",

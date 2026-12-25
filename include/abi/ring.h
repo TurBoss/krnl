@@ -368,6 +368,9 @@ inline constexpr uint32_t kSpawnStopped = 1u << 13; // op_flags bit: the child f
 // changed. kSpawnTty takes a read/write terminal descriptor in Sqe::offset.
 inline constexpr uint32_t kSpawnTty = 1u << 14;
 inline constexpr uint32_t kSpawnDetach = 1u << 15;
+// The child's pages never go to swap (kCapSuper, ignored without it): for programs that swap itself depends on.
+// Servers (kSpawnServer) are so anyway.
+inline constexpr uint32_t kSpawnNoSwap = 1u << 16;
 // kSpawn aux[2] stdio inheritance: kSpawnStdio passes the caller's fd (bits 16-31) as the child's
 // fd 0 and fd (bits 0-15) as fd 1, kSpawnStderr passes fd (bits 48-63) as fd 2. 0xFFFF skips a slot.
 inline constexpr uint64_t kSpawnStdio  = 1ULL << 32;

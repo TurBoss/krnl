@@ -198,6 +198,12 @@ per swapon, 8 bytes per page) and checks it at every swap-in: a slot that
 another writer or the disk changed is not loaded, its page is lost, the owner
 faults ("swapped-out page lost: killing task") and the log names the slot. The
 hash takes about 1 µs per 4 KiB page, a swap-in through blk-srv about 450 µs.
+Nothing that swapping itself depends on waits for a swapped-out page: init,
+servers and drivers (`kSpawnServer`), programs spawned with `kSpawnNoSwap` (by
+kCapSuper) and their forks are marked `no_swap` at spawn, and the victim
+selection skips them, the backing server and every task with kCapServer, which
+serving a path needs (users have only kCapSpawn and kCapBind). `/proc/<pid>/status`
+shows `swapped=` (pages in swap) and `noswap`.
 `scripts/test-swap.py`, part of `scripts/test.sh x86_64`, runs `swaptest` and
 `oomtest` on a 64 MiB machine with a mkswap area, a raw area and an ext2
 volume, and last overwrites slots while pages are out (`swaptest <dev> lose`).

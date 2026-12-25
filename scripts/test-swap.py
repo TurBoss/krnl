@@ -68,6 +68,21 @@ def main():
                     print(f"FAIL: no page went out to {device}: {out[-600:]!r}")
                 for line in re.findall(r"swaptest: after (?:write|verify): .*", out):
                     print(f"{device}: {line}")
+                own = re.search(r"swaptest: own status: .* swapped=(\d+)( noswap)?", out)  # a program is swapped
+                good = bool(own) and int(own.group(1)) > 0 and not own.group(2)
+                g.passed += good
+                g.failed += not good
+                if not good:
+                    print(f"FAIL: swaptest itself was not swapped: {out[-400:]!r}")
+            # after the pressure: init, blk-srv, devmgr and ext2-srv (pids 0, 2, 5, 9) have nothing in swap and never will
+            out, _ = g.run("cat /proc/0/status /proc/2/status /proc/5/status /proc/9/status")
+            rows = [re.search(r"name=(\S+) .* swapped=(\d+)( noswap)?", one) for one in re.split(r"(?=pid=)", out) if "name=" in one]
+            rows = [row.groups() for row in rows if row]
+            good = len(rows) == 4 and all(n == "0" and flag for _, n, flag in rows)
+            g.passed += good
+            g.failed += not good
+            if not good:
+                print(f"FAIL: the swap chain is not exempt: {out.strip()!r}")
             # swap fills up: the program that touches more than memory and swap ends, the system goes on
             g.check("swapon /dev/blk3 8M", True)
             check(g, "oomtest", True, "oomtest: PASS", 180, kills=True)

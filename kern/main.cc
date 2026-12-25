@@ -1671,6 +1671,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
         return false;
     }
     t.is_server = is_server;
+    t.no_swap = is_server;
     t.working_at = 0;
     if (!is_server) g_seen_client_task = true;
     t.owned.transfer_from(g_pmm, loaded.pages);

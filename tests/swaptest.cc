@@ -224,6 +224,10 @@ extern "C" int main(int argc, char** argv) {
                static_cast<unsigned long long>(parse_kv(info, "swap_in=")), ms() - t0);
     }
 
+    char own_path[40], own[512];
+    snprintf(own_path, sizeof(own_path), "/proc/%d/status", static_cast<int>(getpid()));
+    if (read_proc(own_path, own, sizeof(own))) printf("swaptest: own status: %s\n", own);
+
     if (lose) { // a writer beside the kernel: what comes in must not be loaded
         const int fd = open(path, O_RDWR);
         static uint8_t junk[65536];

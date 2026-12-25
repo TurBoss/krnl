@@ -2514,6 +2514,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.pending_sig_mask = 0;
     t.in_signal = false;
     t.is_server = parent->is_server;
+    t.no_swap = parent->no_swap;
     t.code_lo = t.code_hi = 0;
     t.fds.release();
     join_process(t, process_of(parent));
