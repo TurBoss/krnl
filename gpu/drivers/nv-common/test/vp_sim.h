@@ -43,6 +43,9 @@ struct Machine {
     uint8_t written_comp[23] = {};
     float cc[2][4] = {};          // "equal to 0" at the start
     int a0[4] = {};
+    // NV4x SET_INDEXED_CONSTANT_READ_LIMITS (0x1d64): relative reads below rel_lo return 0 (g70-validation.md, ps3 Mesa
+    // 3ad791e96b0, RSX and G70); above rel_hi not measured, rejected
+    int rel_lo = 0, rel_hi = 1 << 30;
     std::vector<uint32_t> stack;
     uint32_t steps = 0, max_steps = 100000;
     std::string err;
@@ -145,7 +148,8 @@ struct Machine {
             int idx = int(d.cidx);
             if (d.const_rel) idx += a0[d.addr];
             if (cfg.nv40 && (idx < 0 || uint32_t(idx) >= cfg.consts)) return fail("constant outside of the constant memory", pc);
-            if (idx > 1023) for (float& x : in) x = 0.0f;
+            if (d.const_rel && idx > rel_hi) return fail("relative constant read above the indexed read limit", pc);
+            if (idx > 1023 || (d.const_rel && idx < rel_lo)) for (float& x : in) x = 0.0f;
             else {
                 if (idx < 0) idx = 1;
                 if (uint32_t(idx) * 4 >= consts.size()) return fail("constant slot without value", pc);

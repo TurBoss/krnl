@@ -529,6 +529,7 @@ private:
 
     bool fetch(uint32_t index, Vtx& o) {
         std::memcpy(vs_.attr, attr_value_, sizeof(attr_value_));
+        if (cfg.curie) vs_.rel_lo = int(st_[0x1d64 / 4] & 0xffff), vs_.rel_hi = int(st_[0x1d64 / 4] >> 16);
         const bool be = cfg.vertex_fetch_be;
         for (uint32_t i = 0; i < 16; ++i) {
             const uint32_t fmt = st_[n::kVtxFmt / 4 + i], buf = st_[n::kVtxBuf / 4 + i];

@@ -787,6 +787,32 @@ void case_uniforms() {
     compare(sc, "uniforms", 0);
 }
 
+// A uniform array indexed by an attribute (ARL): every element at its slot, the NV4x indexed read window included
+void case_uniform_index() {
+    Prog pr;
+    if (!program(pr, "attribute vec4 pos; attribute float idx; uniform vec4 u[40]; varying vec4 v;\n"
+                     "void main() { v = u[int(idx)]; gl_Position = pos; }\n", kFsColor))
+        return;
+    Scene sc(40, 8);
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    std::vector<float> u, pos, idx;
+    for (uint32_t i = 0; i < 40; ++i) u.insert(u.end(), {frand(0.1f, 1), frand(0.1f, 1), frand(0.1f, 1), 1});
+    std::vector<uint32_t> w;
+    for (float f : u) w.push_back(fbits(f));
+    set_uniform(pr, "u", w);
+    for (uint32_t i = 0; i < 40; ++i) { // one column per element
+        const float x0 = float(i) / 20.0f - 1.0f, x1 = float(i + 1) / 20.0f - 1.0f;
+        const float q[6][2] = {{x0, -1}, {x1, -1}, {x1, 1}, {x0, -1}, {x1, 1}, {x0, 1}};
+        for (const auto& p : q) pos.insert(pos.end(), {p[0], p[1], 0, 1}), idx.push_back(float(i) + 0.25f);
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(idx), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("idx", 1, PipeFmt::kR32Float);
+    sc.clear(abi::kPipeClearColor, {0, 0, 0, 0});
+    sc.draw(PipePrim::kTriangles, 240);
+    compare(sc, "uniform array index", 0);
+}
+
 // Two targets with their own colours, and gl_FragColor to both (hardware broadcast or a program copy)
 void case_mrt() {
     Prog pr, all;
@@ -1910,6 +1936,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("depth Z16", [] { case_depth_stencil(PipeFmt::kZ16Unorm); });
     run("blend", case_blend);
     run("textures", case_textures);
+    run("uniform index", case_uniform_index);
     run("uniforms", case_uniforms);
     run("mrt", case_mrt);
     run("misc", case_misc);

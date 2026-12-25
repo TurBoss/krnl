@@ -216,7 +216,9 @@ template <typename D> void init_3d(D* d) {
         m1(d, 0x1fd0, 0x00171615);
         m1(d, 0x1fd4, 0x001b1a19);
         m1(d, 0x1ef8, 0x0020ffff);
-        m1(d, 0x1d64, 0x01d300d4);
+        // SET_INDEXED_CONSTANT_READ_LIMITS max << 16 | min: Mesa's 0x01d300d4 zeroes indexed reads below slot 212 on the
+        // RSX and the G70 (g70-validation.md, ps3 Mesa 3ad791e96b0); constants start at slot 0 here
+        m1(d, 0x1d64, 0x01d30000);
         m1(d, kMipmapRounding, 0x00100000); // MODE_DOWN
     }
 }
