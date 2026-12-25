@@ -29,6 +29,13 @@ struct VsAttr {
     uint8_t mega = 16;        // MEGA_FETCH_COUNT + 1
     uint8_t dst_sel[4] = {0, 1, 2, 3};
     uint32_t divisor = 0;     // 0: per vertex, n: per n instances (FETCH_TYPE instance data)
+    bool raw_index = false;   // FETCH_TYPE NO_INDEX_OFFSET: R0.x as it is
+};
+
+// A vec4 of a ring: the ESGS ring holds those a geometry shader reads of each vertex, in the order of its inputs
+struct RingSlot {
+    gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
+    uint8_t index = 0;
 };
 
 struct CompileOptions {
@@ -46,6 +53,11 @@ struct CompileOptions {
     bool frag_rows = false;         // FS: kFragCoord.y = .x * row + .y of constant 0 of the driver bank (coord_rows)
     const StreamOut* so = nullptr;  // VS: outputs written to stream buffers
     uint32_t nso = 0;
+    bool es = false;                // VS before a geometry shader (ES): outputs to the ESGS ring at es_ring
+    const RingSlot* es_ring = nullptr;
+    uint32_t nes_ring = 0;
+    uint8_t ring_resource = 0;      // GS: RESOURCE_ID of the ESGS ring
+    bool copy_shader = false;       // VS: R0.x is a GSVS ring dword offset with the stream in bits 31:30
 };
 
 // SPI_PS_INPUT_CNTL_n and the GPR n of a fragment shader input slot
@@ -85,6 +97,9 @@ struct ShaderInfo {
     int32_t position_gpr = -1, face_gpr = -1; // POSITION_ADDR, FRONT_FACE_ADDR (FRONT_FACE_ALL_BITS, channel X)
     uint32_t color_exports = 0; // PIXEL exports 0..n-1
     bool depth = false, kills = false;
+    uint32_t gs_vert_vec4s = 0; // GS: ring vec4s of a vertex it emits, its outputs in order
+    uint32_t gs_max_vertices = 0; // GS: of all invocations together
+    bool gs_prim_id = false;      // GS: reads the primitive id
     // STACK_SIZE for `sub` subentries per entry (ISA 3.6.5 tables 3.5, 3.6)
     uint32_t stack_entries(uint32_t sub) const {
         uint32_t n = 0, reserve = 0;
@@ -108,5 +123,10 @@ uint8_t spi_semantic(gpu::shader::Sem sem, uint8_t index);
 
 // m (vertex or fragment shader, validated) into p, which is finished; nullptr or what is not supported
 const char* compile(const gpu::shader::Module& m, const CompileOptions& o, isa::Program& p, ShaderInfo& info);
+
+// The ESGS ring vec4s of a geometry shader's per-vertex inputs
+bool gs_ring_inputs(const gpu::shader::Module& gs, gpu::Vec<RingSlot>& out);
+// The copy shader of a geometry shader: a vertex shader with input generic k for ring vec4 k, moved to output k
+bool copy_module(const gpu::shader::Module& gs, gpu::shader::Module& out);
 
 } // namespace fb::r600

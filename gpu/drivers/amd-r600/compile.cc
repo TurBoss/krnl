@@ -1,4 +1,5 @@
-// AMD R600/R700 (TeraScale 1): compiler of vendor-neutral shader IR vertex and fragment shaders to VLIW5 programs
+// AMD R600/R700 (TeraScale 1): compiler of vendor-neutral shader IR vertex, geometry and fragment shaders to VLIW5
+// programs
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -16,6 +17,7 @@ uint8_t spi_semantic(S::Sem sem, uint8_t index) {
     case S::Sem::kTexCoord: return index < 16 ? static_cast<uint8_t>(0x50 + index) : 0;
     case S::Sem::kFog: return 0x60;
     case S::Sem::kClipDist: return index < 2 ? static_cast<uint8_t>(0x61 + index) : 0;
+    case S::Sem::kPrimitiveId: return 0x63; // written by a geometry shader
     default: return 0;
     }
 }
@@ -90,7 +92,8 @@ struct Export {
 class Compiler {
 public:
     Compiler(const S::Module& m, const CompileOptions& o, isa::Program& p, ShaderInfo& info)
-        : m_(m), o_(o), p_(p), info_(info), vs_(m.stage == S::Stage::kVertex) {}
+        : m_(m), o_(o), p_(p), info_(info), vs_(m.stage == S::Stage::kVertex), gs_(m.stage == S::Stage::kGeometry),
+          es_(vs_ && o.es) {}
 
     const char* run() {
         if (const char* e = scan()) return e;
@@ -124,7 +127,7 @@ public:
         info_.gprs = p_.gprs();
         if (info_.inputs.failed() || info_.params.failed() || info_.consts.failed() ||
             info_.pushes_at_loop_depth.failed() || flow_.failed() || pending_.failed() || exports_.failed() ||
-            in_gpr_.failed())
+            in_gpr_.failed() || gs_pv_.failed())
             return "out of memory";
         return nullptr;
     }
@@ -134,8 +137,10 @@ private:
     const CompileOptions& o_;
     isa::Program& p_;
     ShaderInfo& info_;
-    const bool vs_;
+    const bool vs_, gs_, es_;
     const char* err_ = nullptr;
+    uint32_t nv_ = 0, ebase_ = 0; // GS: vertices of an input primitive, GPR of the export base (vec4s, .x)
+    gpu::Vec<uint8_t> gs_pv_;     // GS: input i holds nv_ GPRs, one per vertex
     const S::Inst* in_ = nullptr;
     gpu::Vec<uint8_t> in_gpr_;
     uint32_t temp_base_ = 0, out_base_ = 0, flag_ = 0, scratch_base_ = 0, scratch_top_ = 0;
@@ -151,7 +156,10 @@ private:
     // ------------------------------------------------------------------ module checks and register layout
 
     const char* scan() {
-        if (m_.stage != S::Stage::kVertex && m_.stage != S::Stage::kFragment) return "only vertex and fragment shaders";
+        if (m_.stage != S::Stage::kVertex && m_.stage != S::Stage::kFragment && !gs_)
+            return "only vertex, geometry and fragment shaders";
+        if (gs_ && m_.gs_invocations > 1) return "geometry shader invocations are lowered before";
+        if (es_ && o_.nso) return "stream output of an ES";
         if (m_.sbufs.size() || m_.images.size() || m_.shared_bytes) return "memory and images are not supported";
         uint32_t depth = 0, loops = 0;
         for (uint32_t i = 0; i < m_.code.size(); ++i) {
@@ -161,7 +169,11 @@ private:
             if (cls == S::OpClass::kMem) return "memory and images are not supported";
             switch (in.op) {
             case Op::kTg4: case Op::kLodq: return "TG4 and LODQ are lowered before (lower_gather_lodq)";
-            case Op::kBarrier: case Op::kMemBar: case Op::kEmit: case Op::kEndPrim: return "not a VS or FS op";
+            case Op::kBarrier: case Op::kMemBar: return "not a VS, GS or FS op";
+            case Op::kEmit: case Op::kEndPrim:
+                if (!gs_) return "Emit or EndPrim outside of a geometry shader";
+                if (in.unit) return "vertex streams other than 0";
+                break;
             case Op::kInterpC: case Op::kInterpS: case Op::kInterpO: return "interpolation ops are not supported";
             case Op::kVoteAny: return "VoteAny is not supported";
             case Op::kOrder: case Op::kDemote: return "Order and Demote are not supported";
@@ -174,7 +186,7 @@ private:
                 if (loops) flag_used_ = true;
                 break;
             case Op::kKill:
-                if (vs_) return "Kill in a vertex shader";
+                if (m_.stage != S::Stage::kFragment) return "Kill outside of a fragment shader";
                 if (loops) wrap_ = flag_used_ = true; // a killed pixel leaves the loops like a Ret
                 info_.kills = true;
                 break;
@@ -187,7 +199,21 @@ private:
     const char* layout() {
         if (!in_gpr_.resize(m_.inputs.size())) return "out of memory";
         uint32_t next = vs_ ? 1u : 0u; // VS R0: vertex and instance id
-        if (vs_) {
+        if (gs_) {
+            // R0.xyw, R1.xyz: ESGS ring dword offsets of the vertices, R0.z the primitive id (UNVERIFIED: Mesa
+            // sfn_shader_gs.cpp:133)
+            nv_ = S::gs_prim_vertices(m_.gs_in), next = 2;
+            if (!gs_pv_.resize(m_.inputs.size())) return "out of memory";
+            for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+                const S::Io& io = m_.inputs[i];
+                in_gpr_[i] = static_cast<uint8_t>(next);
+                if (io.sem == Sem::kPrimitiveId || io.sem == Sem::kInvocationId) { // 0 of the only invocation
+                    ++next, info_.gs_prim_id |= io.sem == Sem::kPrimitiveId;
+                    continue;
+                }
+                gs_pv_[i] = 1, next += nv_;
+            }
+        } else if (vs_) {
             for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
                 const S::Io& io = m_.inputs[i];
                 if (io.sem == Sem::kVertexId) info_.vertex_id = true;
@@ -244,7 +270,8 @@ private:
         temp_base_ = next;
         out_base_ = temp_base_ + m_.temps;
         flag_ = out_base_ + static_cast<uint32_t>(m_.outputs.size());
-        scratch_base_ = scratch_top_ = flag_ + (flag_used_ ? 1u : 0u);
+        ebase_ = flag_ + (flag_used_ ? 1u : 0u);
+        scratch_base_ = scratch_top_ = ebase_ + (gs_ ? 1u : 0u);
         if (scratch_base_ > o_.max_gprs) return "too many registers";
         for (const S::ConstBuf& c : m_.cbufs) {
             ConstPlace cp;
@@ -266,8 +293,13 @@ private:
                     for (ConstPlace& cp : info_.consts) cp.rel |= cp.binding == in.src[k].buf;
         for (const S::Sampler& s : m_.samplers)
             if (s.unit < 32) info_.samplers |= 1u << s.unit;
+        if (gs_) {
+            if (m_.outputs.empty()) return "geometry shader without outputs";
+            info_.gs_vert_vec4s = static_cast<uint32_t>(m_.outputs.size()), info_.gs_max_vertices = m_.gs_max_vertices;
+        }
         for (const S::Io& io : m_.outputs) {
-            if (vs_) {
+            if (es_) continue; // only the ring slots the geometry shader reads matter
+            if (vs_ || gs_) {
                 switch (io.sem) {
                 case Sem::kPosition: break;
                 case Sem::kPointSize: info_.point_size = true; break;
@@ -278,6 +310,9 @@ private:
                 case Sem::kGeneric: case Sem::kColor: case Sem::kBackColor: case Sem::kTexCoord: case Sem::kFog:
                     if (!spi_semantic(io.sem, io.index)) return "vertex shader output index out of range";
                     break;
+                case Sem::kPrimitiveId:
+                    if (gs_ || o_.copy_shader) break;
+                    return "unsupported vertex shader output";
                 default: return "unsupported vertex shader output";
                 }
             } else if (io.sem == Sem::kDepth) {
@@ -344,7 +379,7 @@ private:
         const uint32_t sc = S::swz_comp(s.swizzle, static_cast<uint8_t>(c));
         switch (s.file) {
         case File::kTemp: return isa::gpr(temp_base_ + s.index, sc);
-        case File::kInput: return isa::gpr(in_gpr_[s.index], sc);
+        case File::kInput: return isa::gpr(in_gpr_[s.index] + (gs_ && gs_pv_[s.index] && s.buf < nv_ ? s.buf : 0u), sc);
         case File::kOutput: return isa::gpr(out_base_ + s.index, sc);
         case File::kConst: return isa::kconst(cbank(s.buf), s.index, sc);
         case File::kImm: return imm(m_.imm[s.index * 4 + sc]);
@@ -398,6 +433,22 @@ private:
     // buffer (AR does not index kcache constants, R600 ISA table 4.2), arrays of temporaries through AR.X
     bool preload(uint32_t k) {
         const S::Src& s = in_->src[k];
+        if (gs_ && s.file == File::kInput) { // a vertex chosen at run time
+            if (!gs_pv_[s.index]) return err_ = "relative input of no vertex", false;
+            const uint32_t g = scratch(), v = scratch();
+            index_clamp(s.rel, s.rel_comp, s.buf, nv_, g);
+            p_.mova(isa::gpr(g, 2));
+            for (uint32_t c = 0; c < 4; ++c) {
+                isa::Alu x;
+                x.inst = isa::kMov, x.dst = static_cast<uint8_t>(v), x.chan = static_cast<uint8_t>(c), x.nsrc = 1;
+                x.src[0] = Src{static_cast<uint16_t>(in_gpr_[s.index]), S::swz_comp(s.swizzle, static_cast<uint8_t>(c)), false, false, 0, true};
+                x.rel_span = static_cast<uint8_t>(nv_);
+                p_.alu(x);
+            }
+            for (uint32_t c = 0; c < 4; ++c) o3(isa::kCndEInt, R{v, c}, isa::gpr(g, 1), isa::zero(), isa::gpr(v, c));
+            pre_[k] = static_cast<int32_t>(v);
+            return true;
+        }
         const bool cf = s.file == File::kConst;
         const S::TempArray* a = cf ? nullptr : array_of(s.index);
         if (!cf && (s.file != File::kTemp || !a)) return err_ = "relative operand outside of an array", false;
@@ -491,7 +542,30 @@ private:
     // ------------------------------------------------------------------ prologue: inputs, outputs, flags
 
     const char* prologue() {
-        if (vs_) {
+        if (gs_) {
+            // the inputs of every vertex from the ESGS ring: a VTX fetch of resource stride 4 at the vertex's dword
+            // offset (UNVERIFIED: Mesa r600_state.c:1756, sfn_shader_gs.cpp:332)
+            static constexpr uint8_t kSel[6][2] = {{0, 0}, {0, 1}, {0, 3}, {1, 0}, {1, 1}, {1, 2}};
+            uint32_t slot = 0;
+            for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+                if (!gs_pv_[i]) {
+                    o1(isa::kMov, R{in_gpr_[i], 0}, m_.inputs[i].sem == Sem::kPrimitiveId ? isa::gpr(0, 2) : isa::zero());
+                    continue;
+                }
+                for (uint32_t v = 0; v < nv_; ++v) {
+                    isa::Fetch f;
+                    f.resource = o_.ring_resource, f.src = kSel[v][0], f.src_sel[0] = kSel[v][1], f.fetch_type = 2;
+                    f.dst = static_cast<uint8_t>(in_gpr_[i] + v), f.offset = static_cast<uint16_t>(16 * slot);
+                    f.format = 34, f.num_format = 1, f.mega = 16; // FMT_32_32_32_32 integer: the raw words
+                    p_.fetch(f, true);
+                }
+                ++slot;
+            }
+            o1(isa::kMov, R{ebase_, 0}, isa::zero());
+            // R6xx: a cut first, Mesa's workaround for GS threads without output (UNVERIFIED: sfn_shader_gs.cpp:157)
+            if (o_.chip == isa::Chip::kR600) p_.cf(isa::kCfCutVertex);
+        } else if (vs_) {
+            if (o_.copy_shader) o2(isa::kAndInt, R{0, 0}, isa::gpr(0, 0), imm(0x3fffffff));
             for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
                 const S::Io& io = m_.inputs[i];
                 const uint32_t g = in_gpr_[i];
@@ -520,6 +594,7 @@ private:
                     }
                 } else {
                     f.src = 0, f.src_sel[0] = 0;
+                    if (a.raw_index) f.fetch_type = 2;
                 }
                 p_.fetch(f, true);
             }
@@ -666,6 +741,18 @@ private:
         case Op::kEndLoop: close_loop(); return err_;
         case Op::kBreak: case Op::kCont: return leave(in.op, imm(0xffffffff));
         case Op::kRet: ret(imm(0xffffffff)); return nullptr;
+        case Op::kEmit: {
+            // every output to the GSVS ring, vertex n at n vec4s of a vertex; those past gs_max_vertices dropped
+            const uint32_t n = info_.gs_vert_vec4s, g = scratch();
+            o2(isa::kSetGtInt, R{g, 0}, imm(uint32_t{m_.gs_max_vertices} * n), isa::gpr(ebase_, 0));
+            open_if(isa::gpr(g, 0));
+            for (uint32_t o = 0; o < n; ++o) p_.mem_ring(4 * o, out_base_ + o, static_cast<int32_t>(ebase_));
+            p_.cf(isa::kCfEmitVertex);
+            o2(isa::kAddInt, R{ebase_, 0}, isa::gpr(ebase_, 0), imm(n));
+            close_if();
+            return err_;
+        }
+        case Op::kEndPrim: p_.cf(isa::kCfCutVertex); return nullptr;
         case Op::kKill: {
             const Src cond = in.src[0].file == File::kNone ? imm(0xffffffff) : raw(0, 0);
             flag_alu(isa::kKillNeInt, cond, isa::zero());
@@ -1166,6 +1253,15 @@ private:
     }
     const char* exports() {
         static constexpr uint8_t kX[4] = {0, 7, 7, 7}, kMasked[4] = {7, 7, 7, 7}, kZero1[4] = {4, 4, 4, 5};
+        // a NOP carries END_OF_PROGRAM, which ALU clause instructions have no bit for
+        if (gs_) return p_.cf(isa::kCfNop), nullptr; // its vertices went to the ring at each Emit
+        if (es_) { // the vertex to its ESGS ring item, vec4 k at dword 4k
+            for (uint32_t k = 0; k < o_.nes_ring; ++k)
+                for (uint32_t o = 0; o < m_.outputs.size(); ++o)
+                    if (m_.outputs[o].sem == o_.es_ring[k].sem && m_.outputs[o].index == o_.es_ring[k].index)
+                        p_.mem_ring(4 * k, out_base_ + o);
+            return p_.cf(isa::kCfNop), nullptr;
+        }
         if (vs_) {
             for (uint32_t k = 0; k < o_.nso; ++k) {
                 const StreamOut& so = o_.so[k];
@@ -1251,11 +1347,37 @@ private:
 
 const char* compile(const S::Module& in, const CompileOptions& o, isa::Program& p, ShaderInfo& info) {
     S::Module m;
-    if (!m.copy_header(in) || !m.code.copy_from(in.code)) return "out of memory";
     const char* e = nullptr;
+    if (in.stage == S::Stage::kGeometry && in.gs_invocations > 1) { // no GS instancing: a loop over the invocations
+        if ((e = S::lower_gs_invocations(in, m))) return e;
+    } else if (!m.copy_header(in) || !m.code.copy_from(in.code)) {
+        return "out of memory";
+    }
     if (!S::compact_temps(m, nullptr, &e)) return e ? e : "temp packing failed";
     Compiler c(m, o, p, info);
     return c.run();
+}
+
+bool gs_ring_inputs(const S::Module& gs, gpu::Vec<RingSlot>& out) {
+    out.clear();
+    for (const S::Io& io : gs.inputs)
+        if (io.sem != Sem::kPrimitiveId && io.sem != Sem::kInvocationId && !out.push(RingSlot{io.sem, io.index})) return false;
+    return true;
+}
+
+bool copy_module(const S::Module& gs, S::Module& out) {
+    out = S::Module{};
+    out.stage = S::Stage::kVertex;
+    for (uint32_t k = 0; k < gs.outputs.size(); ++k) {
+        S::Io in;
+        in.sem = Sem::kGeneric, in.index = static_cast<uint8_t>(k);
+        S::Inst mov;
+        mov.op = Op::kMov, mov.dst.file = File::kOutput, mov.dst.index = k, mov.src[0] = S::isrc(k);
+        if (!out.inputs.push(in) || !out.outputs.push(gs.outputs[k]) || !out.code.push(mov)) return false;
+    }
+    S::Inst ret;
+    ret.op = Op::kRet;
+    return out.code.push(ret);
 }
 
 } // namespace fb::r600

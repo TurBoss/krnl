@@ -55,10 +55,13 @@ constexpr uint32_t kCcGcShaderPipeConfig = 0x8950, kCcRbBackendDisable = 0x98f4,
 constexpr uint32_t kVgtPrimitiveType = 0x8958, kVgtIndexType = 0x895c, kVgtNumInstances = 0x8974;
 constexpr uint32_t kTaCntlAux = 0x9508;
 constexpr uint32_t kSqAluConstBufferSizePs = 0x28140, kSqAluConstBufferSizeVs = 0x28180,
-                   kSqAluConstCachePs = 0x28940, kSqAluConstCacheVs = 0x28980;
+                   kSqAluConstCachePs = 0x28940, kSqAluConstCacheVs = 0x28980, kSqAluConstBufferSizeGs = 0x281c0,
+                   kSqAluConstCacheGs = 0x289c0;
+// Geometry shader rings: base and size in 256 bytes (R6xx registers SQ_ESGS_RING_*, SQ_GSVS_RING_*)
+constexpr uint32_t kSqEsgsRingBase = 0x8c40, kSqEsgsRingSize = 0x8c44, kSqGsvsRingBase = 0x8c48, kSqGsvsRingSize = 0x8c4c;
 constexpr uint32_t kSqConfig = 0x8c00, kSqGprResourceMgmt1 = 0x8c04, kSqGprResourceMgmt2 = 0x8c08,
                    kSqStackResourceMgmt1 = 0x8c10, kSqStackResourceMgmt2 = 0x8c14, kWaitUntil = 0x8040;
-constexpr uint32_t kTdPsBorder = 0xa400, kTdVsBorder = 0xa600; // 16 bytes per sampler
+constexpr uint32_t kTdPsBorder = 0xa400, kTdVsBorder = 0xa600, kTdGsBorder = 0xa800; // 16 bytes per sampler
 
 constexpr uint32_t kDbDepthSize = 0x28000, kDbDepthView = 0x28004, kDbDepthBase = 0x2800c, kDbDepthInfo = 0x28010;
 constexpr uint32_t kScreenScissorTl = 0x28030, kScreenScissorBr = 0x28034;
@@ -87,6 +90,10 @@ constexpr uint32_t kPaClClipCntl = 0x28810, kPaSuScModeCntl = 0x28814, kPaClVteC
 constexpr uint32_t kSqPgmStartPs = 0x28840, kSqPgmResourcesPs = 0x28850, kSqPgmExportsPs = 0x28854,
                    kSqPgmStartVs = 0x28858, kSqPgmResourcesVs = 0x28868, kSqPgmStartFs = 0x28894,
                    kSqPgmCfOffsetPs = 0x288cc, kSqPgmCfOffsetVs = 0x288d0;
+constexpr uint32_t kSqPgmStartGs = 0x2886c, kSqPgmResourcesGs = 0x2887c, kSqPgmStartEs = 0x28880,
+                   kSqPgmResourcesEs = 0x28890, kSqPgmCfOffsetGs = 0x288d4, kSqPgmCfOffsetEs = 0x288d8;
+constexpr uint32_t kSqEsgsRingItemsize = 0x288a8, kSqGsvsRingItemsize = 0x288ac, kSqGsVertItemsize = 0x288c8;
+constexpr uint32_t kVgtGsOutPrimType = 0x28a6c, kVgtPrimitiveIdEn = 0x28a84, kVgtGsMaxVertOut = 0x28b38;
 constexpr uint32_t kVgtGsMode = 0x28a40, kPaScModeCntl = 0x28a4c;
 constexpr uint32_t kDbRenderControl = 0x28d0c, kDbRenderOverride = 0x28d10;
 constexpr uint32_t kPaScAaConfig = 0x28c04, kPaSuVtxCntl = 0x28c08, kCbClrcmpControl = 0x28c30,
@@ -305,8 +312,8 @@ private:
     bool unfenced_ = false, landing_ = false, hdp_stale_ = false; // landing: flushed, not yet behind a fence
     using Line = std::array<uint8_t, kLine>;
     std::unordered_map<uint64_t, Line> tc_, vc_, sh_; // lines the fetch caches hold, as they read them
-    uint64_t cbuf_[2][16] = {};      // SQ_ALU_CONST_CACHE_VS/PS_* in bytes, of the last stage()
-    uint32_t cbuf_size_[2][16] = {}; // SQ_ALU_CONST_BUFFER_SIZE_VS/PS_*
+    uint64_t cbuf_[3][16] = {};      // SQ_ALU_CONST_CACHE_PS/VS/GS_* in bytes, of the last stage()
+    uint32_t cbuf_size_[3][16] = {}; // SQ_ALU_CONST_BUFFER_SIZE_PS/VS/GS_*
     std::unordered_map<uint64_t, Line> cbc_, dbc_;    // lines the CB and DB caches read
     std::vector<uint8_t> order_; // per line the micro tile order of the last tiled write: 1 CB displayable, 2 DB
     std::set<std::string> said_;      // errors reported in this packet
@@ -458,6 +465,8 @@ private:
     }
 
     bool drawn_ = false; // a draw since the last WAIT_UNTIL WAIT_3D_IDLE
+    bool rings_changed_ = false; // GS ring registers written since the last VGT_FLUSH
+    bool vgt_flushed_ = true;    // a VGT_FLUSH since the last draw
 
     void reg_write(uint32_t addr, uint32_t v) {
         using namespace mm;
@@ -466,6 +475,12 @@ private:
         if (drawn_ && (addr == kSqGprResourceMgmt1 || addr == kSqGprResourceMgmt2 || addr == kSqStackResourceMgmt1 ||
                        addr == kSqStackResourceMgmt2) && regs_[addr / 4] != v)
             fail(sqi::hex(addr) + " changed after a draw without WAIT_UNTIL WAIT_3D_IDLE (all work flushed first)");
+        // the VGT flushed before and after ring changes (UNVERIFIED: Mesa r600_state.c:2003)
+        if (addr >= kSqEsgsRingBase && addr <= kSqGsvsRingSize && regs_[addr / 4] != v) {
+            if (drawn_) fail(sqi::hex(addr) + " (GS ring) changed after a draw without WAIT_UNTIL WAIT_3D_IDLE");
+            if (!vgt_flushed_) fail(sqi::hex(addr) + " (GS ring) changed after a draw without a VGT_FLUSH event");
+            rings_changed_ = true;
+        }
         if (addr == kWaitUntil && v >> 15 & 1) drawn_ = false;
         regs_[addr / 4] = v;
         const bool so_base = addr >= kVgtStrmoutBufferSize0 && addr < kVgtStrmoutBufferSize0 + 64 && (addr & 15) == 8;
@@ -562,6 +577,10 @@ private:
     // Events of VGT_EVENT_INITIATOR: CACHE_FLUSH(_AND_INV) and their TS forms flush the CB and DB
     void event(uint32_t ev, bool eop) {
         const bool flushes = ev == 4 || ev == 20 || (!eop && (ev == 6 || ev == 22));
+        if (!eop && ev == 36) { // VGT_FLUSH
+            rings_changed_ = false, vgt_flushed_ = true;
+            return;
+        }
         if (!eop && ev == 31) { // SO_VGTSTREAMOUT_FLUSH: the VGT updates the offsets, the CP reads them
             so_stale_ = false;
             R(mm::kCpStrmoutCntl) |= 1; // OFFSET_UPDATE_DONE, UNVERIFIED: Mesa r600_streamout.c:151
@@ -727,15 +746,25 @@ private:
         std::vector<std::array<uint32_t, 3>> so; // MEM_STREAM writes: buffer, dword, value
     };
 
-    Stage stage(bool pixel) {
+    // The hardware stages; the ES takes the VS constants, resources and samplers (UNVERIFIED: the R6xx registers
+    // have no ES sets; Mesa r600 binds the VS stage's whether the VS runs as ES or not)
+    enum Hw : uint32_t { kHwPs, kHwVs, kHwGs, kHwEs };
+    static constexpr const char* kHwName[4] = {"PS", "VS", "GS", "ES"};
+
+    Stage stage(bool pixel) { return stage(pixel ? kHwPs : kHwVs); }
+    Stage stage(Hw hw) {
         using namespace mm;
+        static constexpr uint32_t kStart[4] = {kSqPgmStartPs, kSqPgmStartVs, kSqPgmStartGs, kSqPgmStartEs},
+                                  kRes[4] = {kSqPgmResourcesPs, kSqPgmResourcesVs, kSqPgmResourcesGs, kSqPgmResourcesEs},
+                                  kCf[4] = {kSqPgmCfOffsetPs, kSqPgmCfOffsetVs, kSqPgmCfOffsetGs, kSqPgmCfOffsetEs};
+        const bool pixel = hw == kHwPs, gs = hw == kHwGs;
+        const uint32_t set = pixel ? 0u : gs ? 2u : 1u; // PS, VS, GS sets
         Stage s;
         s.family = r700() ? Family::kR700 : Family::kR600;
-        s.pixel = pixel;
+        s.pixel = pixel, s.gs = gs, s.es = hw == kHwEs;
         s.wave = chip_info(chip_).wave;
-        const uint32_t res = R(pixel ? kSqPgmResourcesPs : kSqPgmResourcesVs), sq = R(kSqConfig);
-        s.start = (uint64_t{R(pixel ? kSqPgmStartPs : kSqPgmStartVs)} << 8) +
-                  (uint64_t{R(pixel ? kSqPgmCfOffsetPs : kSqPgmCfOffsetVs) & 0xfffff} << 3);
+        const uint32_t res = R(kRes[hw]), sq = R(kSqConfig);
+        s.start = (uint64_t{R(kStart[hw])} << 8) + (uint64_t{R(kCf[hw]) & 0xfffff} << 3);
         s.fetch_start = uint64_t{R(kSqPgmStartFs)} << 8;
         s.gprs = res & 0xff, s.stack = res >> 8 & 0xff;
         s.clause_temps = R(kSqGprResourceMgmt1) >> 28;
@@ -743,19 +772,23 @@ private:
         s.cube_wrap = !(R(kTaCntlAux) & 1);
         s.dx10_clamp = chip_ == Chip::kR600 ? sq >> 4 & 1 : res >> 21 & 1; // SQ_CONFIG: R600 only
         s.tiling = tiling();
-        s.cfile = &regs_[(kAluConst + (pixel ? 0 : 256 * 16)) / 4];
+        s.cfile = &regs_[(kAluConst + set * 256 * 16) / 4]; // UNVERIFIED for the GS: 256 constants per stage
+        static constexpr uint32_t kCache[3] = {kSqAluConstCachePs, kSqAluConstCacheVs, kSqAluConstCacheGs},
+                                  kSize[3] = {kSqAluConstBufferSizePs, kSqAluConstBufferSizeVs, kSqAluConstBufferSizeGs};
         for (uint32_t i = 0; i < 16; ++i) {
-            cbuf_[pixel][i] = uint64_t{R((pixel ? kSqAluConstCachePs : kSqAluConstCacheVs) + i * 4)} << 8;
-            cbuf_size_[pixel][i] = R((pixel ? kSqAluConstBufferSizePs : kSqAluConstBufferSizeVs) + i * 4) & 0x1ff;
+            cbuf_[set][i] = uint64_t{R(kCache[set] + i * 4)} << 8;
+            cbuf_size_[set][i] = R(kSize[set] + i * 4) & 0x1ff;
         }
-        s.cbuf = cbuf_[pixel], s.cbuf_size = cbuf_size_[pixel];
-        // UNVERIFIED stage bases: mesa r600d.h:3823 (resources PS 0, VS 160), samplers PS 0, VS 18
-        s.res = &regs_[(kResource + (pixel ? 0 : 160 * 28)) / 4], s.nres = 160;
+        s.cbuf = cbuf_[set], s.cbuf_size = cbuf_size_[set];
+        // UNVERIFIED stage bases: mesa r600d.h:3823 (resources PS 0, VS 160, GS 336), samplers PS 0, VS 18, GS 36
+        static constexpr uint32_t kResBase[3] = {0, 160, 336}, kSampBase[3] = {0, 18, 36},
+                                  kBorder[3] = {kTdPsBorder, kTdVsBorder, kTdGsBorder};
+        s.res = &regs_[(kResource + kResBase[set] * 28) / 4], s.nres = 160;
         s.fetch_res = s.res, s.nfetch_res = s.nres;
-        s.samp = &regs_[(kSampler + (pixel ? 0 : 18 * 12)) / 4], s.nsamp = 18;
-        s.border = &regs_[(pixel ? kTdPsBorder : kTdVsBorder) / 4];
-        s.loop_const = &regs_[(kLoopConst + (pixel ? 0 : 32 * 4)) / 4];
-        s.bool_const = regs_[(kBoolConst + (pixel ? 0 : 4)) / 4];
+        s.samp = &regs_[(kSampler + kSampBase[set] * 12) / 4], s.nsamp = 18;
+        s.border = &regs_[kBorder[set] / 4];
+        s.loop_const = &regs_[(kLoopConst + set * 32 * 4) / 4];
+        s.bool_const = regs_[(kBoolConst + set * 4) / 4];
         s.base_vtx = R(kCtlConst), s.start_inst = R(kCtlConst + 4);
         s.size_faults = true;
         s.ms_compressed = [this](uint64_t b) { return ms_compressed_.count(b) != 0; };
@@ -763,15 +796,16 @@ private:
         s.mem.read = [this](Mem::Kind k, uint64_t a, uint64_t n, bool helper) {
             if (!helper) shader_read(k, a, n);
         };
-        s.error = [this, pixel](const std::string& e) { fail(std::string(pixel ? "PS: " : "VS: ") + e); };
-        const uint32_t pool = R(kSqGprResourceMgmt1) >> (pixel ? 0 : 16) & 0xff;
+        const std::string name = kHwName[hw];
+        s.error = [this, name](const std::string& e) { fail(name + ": " + e); };
+        const uint32_t pool = R(hw < kHwGs ? kSqGprResourceMgmt1 : kSqGprResourceMgmt2) >> (hw & 1 ? 16 : 0) & 0xff;
         if (s.gprs > pool)
-            fail(std::string(pixel ? "PS" : "VS") + " NUM_GPRS " + std::to_string(s.gprs) +
-                 " exceeds SQ_GPR_RESOURCE_MGMT_1 " + std::to_string(pool));
-        const uint32_t stack = R(kSqStackResourceMgmt1) >> (pixel ? 0 : 16) & 0xfff;
+            fail(name + " NUM_GPRS " + std::to_string(s.gprs) + " exceeds SQ_GPR_RESOURCE_MGMT_" + (hw < kHwGs ? "1 " : "2 ") +
+                 std::to_string(pool));
+        const uint32_t stack = R(hw < kHwGs ? kSqStackResourceMgmt1 : kSqStackResourceMgmt2) >> (hw & 1 ? 16 : 0) & 0xfff;
         if (s.stack > stack)
-            fail(std::string(pixel ? "PS" : "VS") + " STACK_SIZE " + std::to_string(s.stack) +
-                 " exceeds SQ_STACK_RESOURCE_MGMT_1 " + std::to_string(stack));
+            fail(name + " STACK_SIZE " + std::to_string(s.stack) + " exceeds SQ_STACK_RESOURCE_MGMT_" +
+                 (hw < kHwGs ? "1 " : "2 ") + std::to_string(stack));
         if (pixel && res >> 31 & 1) fail("SQ_PGM_RESOURCES_PS CLAMP_CONSTS is not modelled");
         if (pixel && chip_ == Chip::kR600 && !(res >> 28 & 1))
             fail("SQ_PGM_RESOURCES_PS UNCACHED_FIRST_INST must be set on the R600 (R6xx registers)");
@@ -1856,13 +1890,18 @@ private:
     bool draw_start(uint32_t init, uint32_t source, const char* name) {
         using namespace mm;
         ++count.draws;
-        drawn_ = true;
+        drawn_ = true, vgt_flushed_ = false;
         check_base_updates("a draw");
         if ((init & 3) != source) return fail(std::string(name) + " SOURCE_SELECT " + std::to_string(init & 3)), false;
         if (init & 0x1c) return fail("DRAW_INITIATOR MAJOR_MODE 1 and SPRITE_EN are not modelled"), false;
         if (!index_type_ || !instances_)
             fail("draw before INDEX_TYPE and NUM_INSTANCES (3D guide 5.3.2.2, 5.3.2.6)");
-        if (R(kVgtGsMode) & 3) return fail("VGT_GS_MODE is not modelled"), false;
+        const uint32_t gs = R(kVgtGsMode);
+        if ((gs & 3) == 1 || (gs & 3) == 2) return fail("VGT_GS_MODE scenarios A and B are not modelled"), false;
+        if ((gs & 3) && gs >> 2 & 1) return fail("VGT_GS_MODE ES_PASSTHRU is not modelled"), false;
+        if ((gs & 3) && rings_changed_)
+            return fail("GS ring registers changed without a VGT_FLUSH event before the draw (R6xx registers "
+                        "VGT_EVENT_INITIATOR 36: \"used when GS ring buffer sizes are changed\")"), false;
         return true;
     }
 
@@ -1976,7 +2015,13 @@ private:
             ids.push_back(std::min(std::max(r + offset, lo), hi));
         }
         ends.push_back(ids.size());
+        const bool gs = (R(kVgtGsMode) & 3) == 3;
+        if (gs && so) return fail("stream out with a geometry shader is not modelled");
         for (uint32_t inst = 0; inst < num_instances_; ++inst) {
+            if (gs) {
+                if (!kill) geometry(prim, ids, ends, inst);
+                continue;
+            }
             std::vector<Vtx> v(ids.size());
             run_vs(v, inst, ids);
             if (so) {
@@ -1991,6 +2036,146 @@ private:
                 }
             size_t first = 0;
             for (size_t e : ends) assemble(prim, v, first, e), first = e;
+        }
+    }
+
+    // --- geometry shaders (scenario G) ---
+
+    // The input primitives of a GS: positions in ids. UNVERIFIED order: odd strip triangles i + 1, i, i + 2 and fans
+    // 0, i + 1, i + 2, as the software pipe feeds its GS with the last vertex provoking, which the driver requires.
+    // The primitive id counts the primitives of an instance across restarts, as there
+    bool gs_prims(uint32_t prim, size_t first, size_t end, std::vector<std::array<size_t, 3>>& out, uint32_t& nv) {
+        const size_t n = end - first;
+        switch (prim) {
+        case 1: nv = 1; for (size_t i = 0; i < n; ++i) out.push_back({first + i}); break;
+        case 2: nv = 2; for (size_t i = 0; i + 2 <= n; i += 2) out.push_back({first + i, first + i + 1}); break;
+        case 3: nv = 2; for (size_t i = 0; i + 2 <= n; ++i) out.push_back({first + i, first + i + 1}); break;
+        case 4: nv = 3; for (size_t i = 0; i + 3 <= n; i += 3) out.push_back({first + i, first + i + 1, first + i + 2}); break;
+        case 5: nv = 3; for (size_t i = 1; i + 2 <= n; ++i) out.push_back({first, first + i, first + i + 1}); break;
+        case 6:
+            nv = 3;
+            for (size_t i = 0; i + 3 <= n; ++i)
+                out.push_back({first + (i & 1 ? i + 1 : i), first + (i & 1 ? i : i + 1), first + i + 2});
+            break;
+        default: return fail("VGT primitive type " + std::to_string(prim) + " with a geometry shader is not modelled"), false;
+        }
+        return true;
+    }
+
+    // ES of every vertex of each input primitive into the ESGS ring, the GS of each primitive into the GSVS ring, the
+    // copy shader (VS) of every vertex it emitted, strips of VGT_GS_OUT_PRIM_TYPE. Batches as many primitives as both
+    // rings hold. UNVERIFIED thread inputs: GS R0.xyw R1.xyz the ESGS dword offsets of the vertices, R0.z the
+    // primitive id (Mesa sfn_shader_gs.cpp:133); copy shader R0.x the GSVS dword offset (Mesa r600_shader.c:727)
+    void geometry(uint32_t prim, const std::vector<uint32_t>& ids, const std::vector<size_t>& ends, uint32_t inst) {
+        using namespace mm;
+        std::vector<std::array<size_t, 3>> prims;
+        uint32_t nv = 0;
+        size_t first = 0;
+        for (size_t e : ends) {
+            if (!gs_prims(prim, first, e, prims, nv)) return;
+            first = e;
+        }
+        const uint64_t es_base = uint64_t{R(kSqEsgsRingBase)} << 8, es_bytes = uint64_t{R(kSqEsgsRingSize)} << 8;
+        const uint64_t gs_base = uint64_t{R(kSqGsvsRingBase)} << 8, gs_bytes = uint64_t{R(kSqGsvsRingSize)} << 8;
+        const uint32_t es_item = R(kSqEsgsRingItemsize) & 0x7fff, gs_item = R(kSqGsvsRingItemsize) & 0x7fff;
+        const uint32_t vert_item = R(kSqGsVertItemsize) & 0x7fff, out_prim = R(kVgtGsOutPrimType) & 0x3f;
+        if (!es_bytes || !gs_bytes) return fail("GS draw without an ESGS or GSVS ring (SQ_*_RING_SIZE 0 disables)");
+        if (!at(es_base, es_bytes) || !at(gs_base, gs_bytes)) return fail("GS ring outside VRAM");
+        if (!es_item || !gs_item || !vert_item || vert_item > gs_item)
+            return fail("SQ_ESGS_RING_ITEMSIZE, SQ_GSVS_RING_ITEMSIZE " + std::to_string(gs_item) + " or SQ_GS_VERT_ITEMSIZE " +
+                        std::to_string(vert_item) + " is 0, or a vertex exceeds the GS item");
+        // UNVERIFIED: R6xx before the RS780 need GSVS items in whole cache lines (Mesa r600_state.c:2722)
+        const uint32_t align = chip_ == Chip::kRv610 ? 32 : chip_ < Chip::kRs780 ? 16 : 1;
+        if (gs_item % align) fail("SQ_GSVS_RING_ITEMSIZE " + std::to_string(gs_item) + " not a multiple of " + std::to_string(align));
+        if (out_prim > 2) return fail("VGT_GS_OUT_PRIM_TYPE " + std::to_string(out_prim) + " is reserved");
+        uint32_t max_out = 1024u >> (R(kVgtGsMode) >> 3 & 3); // CUT_MODE
+        if (r700()) {
+            const uint32_t m = R(kVgtGsMaxVertOut) & 0x7ff;
+            if (m > max_out) fail("VGT_GS_MAX_VERT_OUT " + std::to_string(m) + " beyond the CUT_MODE limit " + std::to_string(max_out));
+            max_out = std::min(m, max_out);
+        }
+        const bool primid = R(kVgtPrimitiveIdEn) & 1;
+        const uint64_t es_cap = es_bytes / 4 / es_item, gs_cap = gs_bytes / 4 / gs_item;
+        const size_t batch = static_cast<size_t>(std::min<uint64_t>(es_cap / nv, gs_cap));
+        if (!batch) return fail("GS rings too small for one primitive");
+        auto ring_put = [&](uint64_t base, uint64_t dword, const uint32_t* v, uint32_t mask) {
+            for (uint32_t c = 0; c < 4; ++c)
+                if (mask >> c & 1) abi::wr_le32(at(base + (dword + c) * 4, 4), v[c]);
+        };
+        const uint32_t wave = chip_info(chip_).wave;
+        for (size_t p0 = 0; p0 < prims.size(); p0 += batch) {
+            const size_t np = std::min(batch, prims.size() - p0);
+            // ES: item k = primitive * nv + vertex
+            Stage es = stage(kHwEs);
+            std::vector<uint32_t> es_ids(np * nv);
+            for (size_t j = 0; j < np; ++j)
+                for (uint32_t k = 0; k < nv; ++k) es_ids[j * nv + k] = ids[prims[p0 + j][k]];
+            Lanes l;
+            for (size_t f = 0; f < es_ids.size(); f += wave) {
+                const uint32_t n = static_cast<uint32_t>(std::min<size_t>(wave, es_ids.size() - f));
+                l.resize(n);
+                for (uint32_t i = 0; i < n; ++i) l.reg(i, 0)[0] = es_ids[f + i], l.reg(i, 0)[3] = inst;
+                es.ring = [&](uint32_t dword, uint32_t lane, const uint32_t v[4], uint32_t mask) {
+                    if (dword + 4 > es_item) return fail("ES ring write at dword " + std::to_string(dword) + " beyond SQ_ESGS_RING_ITEMSIZE " + std::to_string(es_item));
+                    ring_put(es_base, (f + lane) * uint64_t{es_item} + dword, v, mask);
+                };
+                run(es, l);
+            }
+            // GS: thread t of the batch at GSVS item t
+            struct Out {
+                std::vector<uint32_t> at; // dword offsets of the emitted vertices
+                std::vector<size_t> cuts; // vertex counts at which strips end
+                uint32_t lo = ~0u, hi = 0; // dwords written since the last emit
+            };
+            std::vector<Out> out(np);
+            Stage gs = stage(kHwGs);
+            if (gs.gprs < 2) fail("GS NUM_GPRS " + std::to_string(gs.gprs) + " without R1 of the vertex offsets");
+            for (size_t f = 0; f < np; f += wave) {
+                const uint32_t n = static_cast<uint32_t>(std::min<size_t>(wave, np - f));
+                l.resize(n);
+                for (uint32_t i = 0; i < n; ++i) {
+                    static constexpr uint8_t kReg[6][2] = {{0, 0}, {0, 1}, {0, 3}, {1, 0}, {1, 1}, {1, 2}};
+                    for (uint32_t k = 0; k < nv; ++k) l.reg(i, kReg[k][0])[kReg[k][1]] = static_cast<uint32_t>(((f + i) * nv + k) * es_item);
+                    l.reg(i, 0)[2] = primid ? static_cast<uint32_t>(p0 + f + i) : 0xdead0000u;
+                }
+                gs.ring = [&](uint32_t dword, uint32_t lane, const uint32_t v[4], uint32_t mask) {
+                    if (dword + 4 > gs_item) return fail("GS ring write at dword " + std::to_string(dword) + " beyond SQ_GSVS_RING_ITEMSIZE " + std::to_string(gs_item));
+                    Out& o = out[f + lane];
+                    o.lo = std::min(o.lo, dword), o.hi = std::max(o.hi, dword + 4);
+                    ring_put(gs_base, (f + lane) * uint64_t{gs_item} + dword, v, mask);
+                };
+                gs.emit = [&](uint32_t lane, bool emit, bool cut) {
+                    Out& o = out[f + lane];
+                    if (emit) {
+                        const uint32_t k = static_cast<uint32_t>(o.at.size());
+                        if (k >= max_out) return fail("GS emits vertex " + std::to_string(k) + " beyond its " + std::to_string(max_out));
+                        if (o.lo != k * vert_item || o.hi != (k + 1) * vert_item)
+                            return fail("GS vertex " + std::to_string(k) + " written at dwords [" + std::to_string(o.lo) + ", " +
+                                        std::to_string(o.hi) + "), not at its SQ_GS_VERT_ITEMSIZE slot");
+                        o.at.push_back(static_cast<uint32_t>((f + lane) * uint64_t{gs_item} + k * vert_item));
+                        o.lo = ~0u, o.hi = 0;
+                    }
+                    if (cut) o.cuts.push_back(o.at.size());
+                };
+                run(gs, l);
+            }
+            // the copy shader and the strips
+            static constexpr uint32_t kPrim[3] = {1, 3, 6};
+            for (const Out& o : out) {
+                if (o.at.empty()) continue;
+                std::vector<Vtx> v(o.at.size());
+                run_vs(v, 0, o.at);
+                for (const Vtx& x : v)
+                    if ((x.pos_got & cl_.need) != cl_.need)
+                        return fail("copy shader did not export every position vector that PA_CL_VS_OUT_CNTL enables");
+                size_t s = 0;
+                std::vector<size_t> cuts = o.cuts;
+                cuts.push_back(v.size());
+                for (size_t c : cuts) {
+                    if (c > s) assemble(kPrim[out_prim], v, s, c);
+                    s = std::max(s, c);
+                }
+            }
         }
     }
 

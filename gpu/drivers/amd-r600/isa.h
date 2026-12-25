@@ -48,8 +48,10 @@ enum : uint16_t {
     kCndGeInt = 30,
 };
 // CF instructions (CF_DWORD1 and CF_ALLOC_EXPORT_DWORD1 CF_INST; CF_ALU_DWORD1 CF_INST)
+// EMIT_VERTEX 21, EMIT_CUT_VERTEX 22, CUT_VERTEX 23 as in the R700 ISA and the R600 ISA's opcode table (its pages
+// for the three give 18-20, which are CALL, CALL_FS and RETURN)
 enum : uint32_t { kCfNop = 0, kCfTex = 1, kCfVtx = 2, kCfVtxTc = 3, kCfCallFs = 19, kCfReturn = 20, kCfExport = 39,
-                  kCfExportDone = 40, kCfMemStream0 = 32 };
+                  kCfExportDone = 40, kCfMemStream0 = 32, kCfMemRing = 38, kCfEmitVertex = 21, kCfCutVertex = 23 };
 enum : uint32_t { kCfLoopStart = 4, kCfLoopEnd = 5, kCfLoopStartDx10 = 6, kCfLoopStartNoAl = 7, kCfLoopContinue = 8,
                   kCfLoopBreak = 9, kCfJump = 10, kCfPush = 11, kCfElse = 13, kCfPop = 14, kCfCall = 18 };
 constexpr uint32_t kCfAlu = 8, kCfAluPushBefore = 9, kCfAluPopAfter = 10, kCfAluPop2After = 11, kCfAluContinue = 13,
@@ -313,6 +315,20 @@ public:
         c.w1 = (array_size & 0xfffu) | (mask & 0xfu) << 12 | (kCfMemStream0 + buffer) << 23 | 1u << 31;
         cf_.push(c);
         use(rw_gpr);
+    }
+    // MEM_RING EXPORT_WRITE(_IND), ELEM_SIZE 3: the four components of rw_gpr to dword array_base, plus 4 *
+    // index_gpr.x when indexed. UNVERIFIED: the index counts four dwords, array_base one (Mesa sfn_fill_bytecode.cpp:220,
+    // sfn_shader_gs.cpp:191); the ISA's first_mem = (ARRAY_BASE + index) * (ELEM_SIZE + 1) would scale both
+    void mem_ring(uint32_t array_base, uint32_t rw_gpr, int32_t index_gpr = -1) {
+        close();
+        Cf c;
+        const bool ind = index_gpr >= 0;
+        c.w0 = (array_base & 0x1fffu) | (ind ? 1u : 0u) << 13 | (rw_gpr & 0x7fu) << 15 |
+               (ind ? static_cast<uint32_t>(index_gpr) & 0x7fu : 0u) << 23 | 3u << 30;
+        c.w1 = (ind ? 0xfffu : 0u) | 0xfu << 12 | kCfMemRing << 23 | 1u << 31;
+        cf_.push(c);
+        use(rw_gpr);
+        if (ind) use(static_cast<uint32_t>(index_gpr));
     }
     void call_fs() {
         close();

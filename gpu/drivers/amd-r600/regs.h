@@ -56,6 +56,12 @@ constexpr uint32_t kPaClEnhance = 0x8a14, kPaScLineStippleState = 0x8b10, kPaScM
 constexpr uint32_t kSqConfig = 0x8c00, kSqGprResourceMgmt1 = 0x8c04, kSqGprResourceMgmt2 = 0x8c08,
                    kSqThreadResourceMgmt = 0x8c0c, kSqStackResourceMgmt1 = 0x8c10, kSqStackResourceMgmt2 = 0x8c14,
                    kSqMsFifoSizes = 0x8cf0, kSqDynGprSizeSimdAb0 = 0x8db0;
+// Geometry shader rings: base [39:8], size in 256 bytes (0 disables); item sizes in dwords
+constexpr uint32_t kSqEsgsRingBase = 0x8c40, kSqEsgsRingSize = 0x8c44, kSqGsvsRingBase = 0x8c48, kSqGsvsRingSize = 0x8c4c;
+constexpr uint32_t kSqEsgsRingItemsize = 0x288a8, kSqGsvsRingItemsize = 0x288ac, kSqGsVertItemsize = 0x288c8,
+                   kSqPgmCfOffsetGs = 0x288d4, kSqPgmCfOffsetEs = 0x288d8;
+constexpr uint32_t kVgtGsOutPrimType = 0x28a6c;
+constexpr uint32_t kVgtGsMaxVertOut = 0x28b38; // R700, UNVERIFIED: no R700 register document; Mesa r600d.h:3389
 constexpr uint32_t kSxExportBufferSizes = 0x900c, kSxDebug1 = 0x9054;
 constexpr uint32_t kSpiConfigCntl = 0x9100, kSpiConfigCntl1 = 0x913c;
 // TA_CNTL_AUX DISABLE_CUBE_WRAP: cube maps take the sampler's clamp per face; clear the TA forces wrap, which
@@ -99,7 +105,8 @@ constexpr uint32_t kSqPgmStartPs = 0x28840, kSqPgmResourcesPs = 0x28850, kSqPgmE
                    kSqPgmStartFs = 0x28894, kSqPgmResourcesFs = 0x288a4, kSqPgmCfOffsetPs = 0x288cc;
 // Constant buffers of the kcache, 16 per stage: base [39:8] and size in lines of 16 constants (R6xx registers)
 constexpr uint32_t kSqAluConstBufferSizePs = 0x28140, kSqAluConstBufferSizeVs = 0x28180,
-                   kSqAluConstCachePs = 0x28940, kSqAluConstCacheVs = 0x28980;
+                   kSqAluConstCachePs = 0x28940, kSqAluConstCacheVs = 0x28980, kSqAluConstBufferSizeGs = 0x281c0,
+                   kSqAluConstCacheGs = 0x289c0;
 constexpr uint32_t kPaSuPointSize = 0x28a00, kPaSuPointMinmax = 0x28a04, kPaSuLineCntl = 0x28a08,
                    kPaScLineStipple = 0x28a0c, kVgtOutputPathCntl = 0x28a10, kVgtGsMode = 0x28a40,
                    kPaScModeCntl = 0x28a4c, kVgtPrimitiveIdEn = 0x28a84, kVgtMultiPrimIbResetEn = 0x28a94,
@@ -122,7 +129,7 @@ constexpr uint32_t kPaSuPolyOffsetDbFmtCntl = 0x28df8, kPaSuPolyOffsetClamp = 0x
 // Constant files
 constexpr uint32_t kSqAluConstant0 = 0x30000; // PS c0..c255, VS c256..c511
 constexpr uint32_t kSqVtxBaseVtxLoc = 0x3cff0, kSqVtxStartInstLoc = 0x3cff4;
-constexpr uint32_t kTdPsSamplerBorderRed = 0xa400; // 16 bytes per sampler
+constexpr uint32_t kTdPsSamplerBorderRed = 0xa400, kTdGsSamplerBorderRed = 0xa800; // 16 bytes per sampler
 
 // Resource and sampler slots of the stages (Mesa r600d.h:3823; UNVERIFIED in AMD documents)
 constexpr uint32_t kResPs = 0, kResVs = 160, kResFs = 320, kResGs = 336;
@@ -170,7 +177,8 @@ constexpr uint32_t kCoherSo0DestBase = 1u << 2; // SO0-3_DEST_BASE_ENA 2-5, UNVE
 
 // VGT events (VGT_EVENT_INITIATOR, r600d.h:569)
 constexpr uint32_t kEventCacheFlushAndInvTs = 0x14, kEventZpassDone = 0x15, kEventCacheFlushAndInv = 0x16,
-                   kEventSoVgtStreamoutFlush = 0x1f, kEventSampleStreamoutStats = 0x20;
+                   kEventSoVgtStreamoutFlush = 0x1f, kEventSampleStreamoutStats = 0x20,
+                   kEventVgtFlush = 0x24; // "Used when GS ring buffer sizes are changed"
 
 // Type-3 packets of the R6xx/R7xx 3D programming guide 5.3 not in common/pm4.h
 constexpr uint32_t kPm4ContextControl = 0x28, kPm4MeInitialize = 0x44, kPm4SurfaceBaseUpdate = 0x73,

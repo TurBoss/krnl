@@ -158,6 +158,9 @@ struct R600Dev {
     };
     gpu::Vec<MsReady> ms_ready;
     uint64_t dummy_mask = 0, dummy_mask_bytes = 0; // CMASK and FMASK of R6xx resolve destinations
+    // Geometry shader rings (SQ_ESGS_RING_*, SQ_GSVS_RING_*): VRAM offsets and bytes, none before the first use
+    uint64_t esgs_ring = 0, esgs_bytes = 0, gsvs_ring = 0, gsvs_bytes = 0;
+    bool rings_set = false; // SQ_*_RING_BASE/SIZE hold the rings
     // SQ_GPR_RESOURCE_MGMT and SQ_STACK_RESOURCE_MGMT of PS, VS, GS, ES: as set, and as gpu_init set them first
     uint16_t sq_gprs[4] = {}, sq_gprs_def[4] = {}, sq_stack[4] = {}, sq_stack_def[4] = {};
     uint8_t sq_temps = 0;
@@ -203,8 +206,8 @@ struct Commands {
     void set(uint32_t reg, const uint32_t* v, uint32_t n);
     void resource(uint32_t slot, const uint32_t* words); // 7 words
     void sampler(uint32_t slot, const uint32_t* words);  // 3 words
-    // Kcache bank `bank` of the PS or VS: vec4s constants at GPU address at (256-byte aligned)
-    void const_buffer(bool ps, uint32_t bank, uint64_t at, uint32_t vec4s);
+    // Kcache bank `bank` of the PS or VS (or GS): vec4s constants at GPU address at (256-byte aligned)
+    void const_buffer(bool ps, uint32_t bank, uint64_t at, uint32_t vec4s, bool gs = false);
     void sync(uint32_t flags, uint64_t off = 0, uint64_t bytes = 0); // SURFACE_SYNC; bytes 0: everything
     void base_update(uint32_t bits);                                 // SURFACE_BASE_UPDATE of the RV6xx
     bool post();

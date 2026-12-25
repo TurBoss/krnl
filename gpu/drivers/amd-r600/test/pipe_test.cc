@@ -266,30 +266,37 @@ MsSurf ms_target(PipeFmt fmt, uint32_t w, uint32_t h, uint32_t samples) {
 
 // ---------------------------------------------------------------- programs
 
+// Link stages vertex, fragment, geometry and their pipe stages
+constexpr uint32_t kLinkStages = 3, kPipeStage[kLinkStages] = {0, 1, P::kStageGs};
+
 struct Prog {
     G::Program p;
-    P::Shader *cvs = nullptr, *cfs = nullptr, *svs = nullptr, *sfs = nullptr;
-    std::vector<uint32_t> cb[2];
+    P::Shader *cvs = nullptr, *cfs = nullptr, *svs = nullptr, *sfs = nullptr, *cgs = nullptr, *sgs = nullptr;
+    std::vector<uint32_t> cb[kLinkStages];
     bool ok = false;
     ~Prog() {
         if (cvs) dev()->pipe_shader_destroy(dev(), cvs);
         if (cfs) dev()->pipe_shader_destroy(dev(), cfs);
+        if (cgs) dev()->pipe_shader_destroy(dev(), cgs);
         if (svs) gpu::sw::sw_shader_destroy(svs);
         if (sfs) gpu::sw::sw_shader_destroy(sfs);
+        if (sgs) gpu::sw::sw_shader_destroy(sgs);
     }
 };
 
-bool program(Prog& pr, const char* vs, const char* fs) {
+bool program(Prog& pr, const char* vs, const char* fs, const char* gs = nullptr) {
     G::Options opt;
-    opt.max_version = 140, opt.instancing = true, opt.texture_array = true, opt.uniform_blocks = true;
+    opt.max_version = gs ? 150 : 140, opt.instancing = true, opt.texture_array = true, opt.uniform_blocks = true;
     opt.texture_lod = true, opt.texture_ms = true, opt.max_uniform_vec4s = 247;
-    G::Shader v, f;
+    opt.max_geometry_vertices = 1024, opt.max_geometry_components = 4096, opt.gpu_shader5 = gs != nullptr;
+    G::Shader v, f, g;
     auto log = [](const auto& l) { return l.size() ? l.data() : "-"; };
     if (!check(G::compile(S::Stage::kVertex, vs, strlen(vs), opt, v), "GLSL vertex shader: %s", log(v.log)) ||
         !check(G::compile(S::Stage::kFragment, fs, strlen(fs), opt, f), "GLSL fragment shader: %s", log(f.log)) ||
-        !check(G::link(v, f, nullptr, 0, pr.p), "GLSL link: %s", log(pr.p.log)))
+        (gs && !check(G::compile(S::Stage::kGeometry, gs, strlen(gs), opt, g), "GLSL geometry shader: %s", log(g.log))) ||
+        !check(G::link(v, f, nullptr, 0, pr.p, nullptr, 0, {}, gs ? &g : nullptr), "GLSL link: %s", log(pr.p.log)))
         return false;
-    for (uint32_t s = 0; s < 2; ++s) {
+    for (uint32_t s = 0; s < kLinkStages; ++s) {
         pr.cb[s].assign(size_t{pr.p.uniform_vec4s[s]} * 4 + 4, 0);
         for (uint32_t i = 0; i < pr.p.defaults[s].size() && i < pr.cb[s].size(); ++i) pr.cb[s][i] = pr.p.defaults[s][i];
     }
@@ -299,6 +306,12 @@ bool program(Prog& pr, const char* vs, const char* fs) {
     pr.cfs = dev()->pipe_shader_create(dev(), pr.p.fs);
     check(pr.cfs, "fragment shader declined: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
     pr.svs = gpu::sw::sw_shader_create(pr.p.vs), pr.sfs = gpu::sw::sw_shader_create(pr.p.fs);
+    if (gs) {
+        pr.cgs = dev()->pipe_shader_create(dev(), pr.p.gs);
+        check(pr.cgs, "geometry shader declined: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+        pr.sgs = gpu::sw::sw_shader_create(pr.p.gs);
+        if (!pr.cgs || !pr.sgs) return false;
+    }
     return pr.ok = pr.cvs && pr.cfs && pr.svs && pr.sfs;
 }
 
@@ -312,7 +325,7 @@ bool named(const G::Program& p, uint32_t name, const char* want) {
 void set_uniform(Prog& pr, const char* name, const std::vector<uint32_t>& w) {
     for (const G::Uniform& u : pr.p.uniforms) {
         if (!named(pr.p, u.name, name) || u.block != G::kNoSlot) continue;
-        for (uint32_t s = 0; s < 2; ++s) {
+        for (uint32_t s = 0; s < kLinkStages; ++s) {
             if (u.offset.v[s] == G::kNoSlot) continue;
             uint32_t i = 0;
             for (uint32_t k = 0; k < u.array; ++k)
@@ -393,10 +406,10 @@ struct Scene {
         check(false, "no sampler %s", name);
     }
     void bind(const G::SamplerUnit& su, const Tex& t, const P::Sampler& s, const uint8_t* swz) {
-        for (uint32_t st_ = 0; st_ < 2; ++st_) {
+        for (uint32_t st_ = 0; st_ < kLinkStages; ++st_) {
             if (!(su.stages >> st_ & 1)) continue;
             Bind b;
-            b.stage = st_, b.unit = su.unit[st_], b.tex = &t, b.samp = s;
+            b.stage = kPipeStage[st_], b.unit = su.unit[st_], b.tex = &t, b.samp = s;
             if (swz) memcpy(b.swizzle, swz, 4);
             tex.push_back(b);
         }
@@ -404,8 +417,8 @@ struct Scene {
     void block(const char* name, P::Mem m) {
         for (const G::UniformBlock& b : prog->p.blocks)
             if (named(prog->p, b.name, name)) {
-                for (uint32_t s = 0; s < 2; ++s)
-                    if (b.cbuf[s]) ubo.push_back({s, b.cbuf[s], m});
+                for (uint32_t s = 0; s < kLinkStages; ++s)
+                    if (b.cbuf[s]) ubo.push_back({kPipeStage[s], b.cbuf[s], m});
                 return;
             }
         check(false, "no block %s", name);
@@ -415,10 +428,11 @@ struct Scene {
         a = st, b = st;
         a.vs = prog->cvs, a.fs = prog->cfs, b.vs = prog->svs, b.fs = prog->sfs;
         a.vs_ir = b.vs_ir = &prog->p.vs, a.fs_ir = b.fs_ir = &prog->p.fs;
-        for (uint32_t s = 0; s < 2; ++s) {
+        if (prog->cgs) a.gs = prog->cgs, b.gs = prog->sgs, a.gs_ir = b.gs_ir = &prog->p.gs;
+        for (uint32_t s = 0; s < kLinkStages; ++s) {
             P::CBuf c;
             c.cpu = reinterpret_cast<const uint8_t*>(prog->cb[s].data()), c.bytes = static_cast<uint32_t>(prog->cb[s].size() * 4);
-            a.cb[s][0] = b.cb[s][0] = c;
+            a.cb[kPipeStage[s]][0] = b.cb[kPipeStage[s]][0] = c;
         }
         for (const Ubo& u : ubo) {
             P::CBuf c;
@@ -1628,6 +1642,151 @@ void case_registers() {
     compare(sc, "registers after clear", 8);
 }
 
+// Geometry shaders: points to quads, triangles with a second strip and the primitive id from lists, strips, fans and
+// restarts, lines to line strips by relative vertices, texels, the vertex limit and invocations
+const char* kVsGs = "#version 150\nin vec4 pos; in vec4 col; out vec4 vc;\nvoid main() { vc = col; gl_Position = pos; }\n";
+const char* kFsGs = "#version 150\nin vec4 v; out vec4 c;\nvoid main() { c = v; }\n";
+
+void case_geometry() {
+    const std::string base = g_where;
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 40; ++i) {
+        pos.insert(pos.end(), {frand(-1, 1), frand(-1, 1), frand(-0.9f, 0.9f), 1.0f});
+        col.push_back(rnd() | 0xff000000u);
+    }
+    auto scene = [&](Scene& sc, Prog& pr) {
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kR8G8B8A8Unorm);
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+    };
+    {
+        g_where = base + ", points to quads";
+        Prog pr;
+        if (!program(pr, kVsGs, kFsGs,
+                     "#version 150\nlayout(points) in; layout(triangle_strip, max_vertices = 4) out;\n"
+                     "in vec4 vc[]; out vec4 v; uniform float sz;\n"
+                     "void main() { for (int i = 0; i < 4; ++i) { v = vc[0] * float(i + 1) * 0.25;\n"
+                     "  gl_Position = gl_in[0].gl_Position + vec4(float(i & 1) * sz, float(i >> 1) * sz, 0.0, 0.0); EmitVertex(); }\n"
+                     "  EndPrimitive(); }\n"))
+            return;
+        Scene sc;
+        scene(sc, pr);
+        set_f(pr, "sz", {0.15f});
+        sc.draw(PipePrim::kPoints, 40);
+        compare(sc, "points to quads", 12);
+    }
+    {
+        Prog pr;
+        if (!program(pr, kVsGs, kFsGs,
+                     "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 6) out;\n"
+                     "in vec4 vc[]; out vec4 v; uniform float k;\n"
+                     "void main() { vec4 c = vec4(float(gl_PrimitiveIDIn % 7) / 7.0, 0.0, 0.0, 1.0);\n"
+                     "  for (int i = 0; i < 3; ++i) { v = vc[i]; gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
+                     "  EndPrimitive();\n"
+                     "  vec4 m = (gl_in[0].gl_Position + gl_in[1].gl_Position + gl_in[2].gl_Position) / 3.0;\n"
+                     "  for (int i = 0; i < 3; ++i) { v = c + vc[i] * k; gl_Position = mix(m, gl_in[i].gl_Position, 0.5); EmitVertex(); } }\n"))
+            return;
+        const struct {
+            PipePrim prim;
+            const char* name;
+            bool restart;
+        } kDraws[] = {{PipePrim::kTriangles, ", triangle list", false}, {PipePrim::kTriangleStrip, ", triangle strip", false},
+                      {PipePrim::kTriangleFan, ", triangle fan", false}, {PipePrim::kTriangleStrip, ", strips with restart", true}};
+        for (const auto& dr : kDraws) {
+            g_where = base + dr.name;
+            Scene sc;
+            scene(sc, pr);
+            set_f(pr, "k", {0.3f});
+            if (dr.restart) {
+                std::vector<uint16_t> idx;
+                for (uint32_t i = 0; i < 30; ++i) idx.push_back(i % 8 == 7 ? 0xffff : static_cast<uint16_t>(rnd() % 40));
+                sc.st.ib.mem = buf(idx), sc.st.ib.index_bytes = 2, sc.st.ib.restart = true, sc.st.ib.restart_index = 0xffff;
+                sc.draw(dr.prim, 30, 0, 1, true);
+            } else {
+                sc.draw(dr.prim, dr.prim == PipePrim::kTriangles ? 30 : 12, 3, 2);
+            }
+            compare(sc, "triangles", 12);
+        }
+    }
+    {
+        g_where = base + ", lines to line strips";
+        Prog pr;
+        if (!program(pr, kVsGs, kFsGs,
+                     "#version 150\nlayout(lines) in; layout(line_strip, max_vertices = 3) out;\n"
+                     "in vec4 vc[]; out vec4 v; uniform int first;\n"
+                     "void main() { for (int i = 0; i < 3; ++i) { int j = (first + i) % 2; v = vc[j];\n"
+                     "  gl_Position = gl_in[j].gl_Position + vec4(0.0, float(i) * 0.05, 0.0, 0.0); EmitVertex(); } }\n"))
+            return;
+        Scene sc;
+        scene(sc, pr);
+        set_i(pr, "first", {1});
+        sc.draw(PipePrim::kLines, 20);
+        sc.draw(PipePrim::kLineStrip, 10, 20);
+        compare(sc, "lines to line strips", 12);
+    }
+    {
+        g_where = base + ", texels, vertex limit, invocations";
+        Prog pr;
+        if (!program(pr, kVsGs, kFsGs,
+                     "#version 150\n#extension GL_ARB_gpu_shader5 : enable\n"
+                     "layout(points, invocations = 2) in; layout(points, max_vertices = 3) out;\n"
+                     "in vec4 vc[]; out vec4 v; uniform int n; uniform vec2 d; uniform sampler2D t;\n"
+                     "void main() { for (int i = 0; i < n; ++i) { v = texelFetch(t, ivec2(i, gl_InvocationID), 0) + vc[0] * 0.25;\n"
+                     "  gl_Position = gl_in[0].gl_Position + vec4(float(i) * d.x, float(gl_InvocationID) * d.y, 0.0, 0.0);\n"
+                     "  EmitVertex(); } }\n"))
+            return;
+        Scene sc;
+        scene(sc, pr);
+        std::vector<float> centres;
+        for (uint32_t i = 0; i < 12; ++i) {
+            float x, y;
+            ndc(float(4 + (i % 4) * 14) + 0.5f, float(4 + (i / 4) * 14) + 0.5f, sc.w, sc.h, x, y);
+            centres.insert(centres.end(), {x, y, 0, 1});
+        }
+        sc.vbuf(0, buf(centres), 16);
+        Tex t = texture(PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k2D, 8, 2, 1, 1, rgba8_texel);
+        P::Sampler s;
+        sc.sampler("t", t, s);
+        set_i(pr, "n", {5});
+        set_f(pr, "d", {4 * 2.0f / float(sc.w), 4 * 2.0f / float(sc.h)});
+        sc.draw(PipePrim::kPoints, 12);
+        compare(sc, "texels, vertex limit, invocations", 0);
+    }
+    {
+        g_where = base + ", filtered texture, 130 vertices";
+        Prog pr;
+        if (!program(pr, kVsGs, kFsGs,
+                     "#version 150\nlayout(points) in; layout(points, max_vertices = 130) out;\n"
+                     "in vec4 vc[]; out vec4 v; uniform int n; uniform vec2 d; uniform sampler2D t;\n"
+                     "void main() { for (int i = 0; i < n; ++i) { v = texture(t, vec2(float(i % 13) * 0.37 - 1.5, 0.3)) + vc[0] * 0.125;\n"
+                     "  gl_Position = gl_in[0].gl_Position + vec4(float(i % 13) * d.x, float(i / 13) * d.y, 0.0, 0.0);\n"
+                     "  EmitVertex(); } }\n"))
+            return;
+        Scene sc;
+        scene(sc, pr);
+        std::vector<float> centres;
+        for (uint32_t i = 0; i < 2; ++i) {
+            float x, y;
+            ndc(1.5f + float(i) * 26.0f, 1.5f + float(i) * 2.0f, sc.w, sc.h, x, y);
+            centres.insert(centres.end(), {x, y, 0, 1});
+        }
+        sc.vbuf(0, buf(centres), 16);
+        Tex t = texture(PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k2D, 8, 2, 1, 1, rgba8_texel);
+        P::Sampler s;
+        s.min = s.mag = abi::PipeFilter::kLinear;
+        s.wrap[0] = s.wrap[1] = abi::PipeWrap::kMirroredRepeat;
+        sc.sampler("t", t, s);
+        set_i(pr, "n", {140});
+        set_f(pr, "d", {2 * 2.0f / float(sc.w), 4 * 2.0f / float(sc.h)});
+        sc.draw(PipePrim::kPoints, 2);
+        compare(sc, "filtered texture, 130 vertices", 0);
+    }
+    g_where = base;
+}
+
 // Culling, front faces, two-sided colours, flat and linear interpolation, provoking vertex, gl_FragCoord with both
 // origins, point sprites, viewport and scissor
 void case_raster() {
@@ -2279,6 +2438,7 @@ int main(int argc, char** argv) {
             run(case_targets);
             run(case_msaa);
             run(case_tex_ms);
+            run(case_geometry);
             g_where = card;
             finish();
             const auto& c = g_emu.count;

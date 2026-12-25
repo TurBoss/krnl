@@ -71,6 +71,11 @@ struct Stage {
         uint32_t comp_mask)> exp;
     // MEM_STREAM0-3 of a vertex shader: value of lane to dword `dword` of its vertex in stream buffer `buffer`
     std::function<void(uint32_t buffer, uint32_t dword, uint32_t lane, uint32_t value)> stream;
+    bool es = false, gs = false; // a VS before a geometry shader (export shader), a geometry shader
+    // MEM_RING of an ES or GS: the components in mask of v to dword `dword` of the lane's ring item
+    std::function<void(uint32_t dword, uint32_t lane, const uint32_t v[4], uint32_t mask)> ring;
+    // EMIT_VERTEX (emit), CUT_VERTEX (cut) or EMIT_CUT_VERTEX (both) of a GS lane
+    std::function<void(uint32_t lane, bool emit, bool cut)> emit;
     // optional: the texels of every TEX instruction, in place of the resources
     std::function<bool(uint32_t res, uint32_t samp, uint32_t lane, float out[4])> tex_override;
     // optional: whether the CB compressed the multisampled colour at this base since its last SPECIAL_EXPAND_SAMPLES
@@ -845,7 +850,7 @@ private:
             // UNVERIFIED: pixel shader must end with a pixel EXPORT_DONE (mesa sfn emits a dummy export otherwise)
             if (!done[0])
                 err("pixel shader ended without EXPORT_DONE of type PIXEL");
-        } else {
+        } else if (!s.es && !s.gs) {
             if (!done[1])
                 err("vertex shader ended without EXPORT_DONE of type POS");
             if (exported[2] && !done[2])
@@ -988,8 +993,17 @@ private:
                 st[i] = e.st[i];
             break;
         }
-        case 21: case 22: case 23:
-            fatal("EMIT_VERTEX/CUT_VERTEX are geometry shader instructions and not modeled");
+        case 21: case 22: case 23: { // EMIT_VERTEX, EMIT_CUT_VERTEX, CUT_VERTEX (R700 ISA; the R600 ISA's text says 18-20)
+            if (!s.gs) {
+                err("EMIT_VERTEX/CUT_VERTEX outside of a geometry shader");
+                break;
+            }
+            auto t = cond_test(cond, cf_const, wqm, vpm);
+            for (uint32_t i = 0; i < l.n; ++i)
+                if (t[i] && valid[i] && s.emit)
+                    s.emit(i, inst != 23, inst != 21);
+            break;
+        }
         case 24: {  // KILL
             if (!s.pixel)
                 fatal("CF KILL outside of a pixel shader");
@@ -1086,6 +1100,8 @@ private:
         uint32_t mem_export = r7() ? 58 : 41;
         if (inst >= 32 && inst <= 35)
             return mem_stream(w0, w1, inst - 32);
+        if (inst == 38)
+            return mem_ring(w0, w1);
         if (inst != 39 && inst != 40) {
             if ((inst >= 32 && inst <= 38) || inst == mem_export)
                 fatal("memory export CF_INST " + std::to_string(inst) + " is not modeled");
@@ -1098,6 +1114,8 @@ private:
         uint32_t sel[4] = {bf(w1, 0, 3), bf(w1, 3, 3), bf(w1, 6, 3), bf(w1, 9, 3)};
         if (type == 3)
             fatal("export TYPE 3 is reserved");
+        if (s.es || s.gs)
+            err("EXPORT in an ES or GS: their outputs go to the rings");
         if (s.pixel != (type == 0))
             err(std::string("export type ") + (type == 0 ? "PIXEL" : type == 1 ? "POS" : "PARAM") + " in a " +
                 (s.pixel ? "pixel" : "vertex") + " shader");
@@ -1162,6 +1180,40 @@ private:
             for (uint32_t c = 0; c < 4; ++c)
                 if (mask >> c & 1 && c < array_size && s.stream)
                     s.stream(buffer, array_base + c, i, v ? v[c] : 0);
+        }
+    }
+
+    // MEM_RING (R600 ISA 3.4.2, CF_ALLOC_EXPORT_WORD0/1_BUF) of an ES or GS. UNVERIFIED addressing: dword ARRAY_BASE +
+    // index * (ELEM_SIZE + 1), the index INDEX_GPR.x for EXPORT_WRITE_IND (Mesa sfn_shader_gs.cpp:205, 263); the
+    // ISA's text gives no unit for ARRAY_BASE of ring writes
+    void mem_ring(uint32_t w0, uint32_t w1)
+    {
+        const uint32_t array_base = bf(w0, 0, 13), type = bf(w0, 13, 2), gpr = bf(w0, 15, 7), index_gpr = bf(w0, 23, 7);
+        const uint32_t elem = bf(w0, 30, 2), array_size = bf(w1, 0, 12), mask = bf(w1, 12, 4), burst = bf(w1, 17, 4) + 1;
+        const bool rel = bf(w0, 22, 1), vpm = bf(w1, 22, 1), wqm = bf(w1, 30, 1);
+        if (!s.es && !s.gs)
+            return err("MEM_RING outside of an ES or GS");
+        if (type > 1)
+            return err("MEM_RING TYPE " + std::to_string(type) + ": only EXPORT_WRITE and EXPORT_WRITE_IND are modeled");
+        if (burst != 1 || rel)
+            return err("MEM_RING bursts and RW_REL are not modeled");
+        auto t = cond_test(0, 0, wqm, vpm);
+        for (uint32_t i = 0; i < l.n; ++i) {
+            if (!t[i] || !valid[i])
+                continue;
+            uint32_t idx = 0;
+            if (type == 1) {
+                const uint32_t* x = gpr_read(i, index_gpr, "MEM_RING index");
+                idx = x ? x[0] : 0;
+                if (idx > array_size)
+                    continue; // UNVERIFIED: nothing written past ARRAY_SIZE elements
+            }
+            const uint32_t* v = gpr_read(i, gpr, "MEM_RING");
+            uint32_t out[4] = {};
+            for (uint32_t c = 0; c < 4; ++c)
+                out[c] = v ? v[c] : 0;
+            if (s.ring)
+                s.ring(array_base + idx * (elem + 1), i, out, mask);
         }
     }
 

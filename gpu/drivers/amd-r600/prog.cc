@@ -1,5 +1,6 @@
 // AMD R600/R700: the programmable pipe: IR shaders compiled per vertex layout and fragment state, draws of every GL
-// primitive type with indices, instancing, constants, textures, 8 render targets, depth/stencil and clipping
+// primitive type with indices, instancing, constants, textures, 8 render targets, depth/stencil, clipping and
+// geometry shaders
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -22,6 +23,9 @@ constexpr uint32_t kResDefaults = 16, kVsTexBase = 17, kProgUnits = 16;
 // Buffer resources of relatively read constants, one per kcache bank: PS after its textures, VS after its textures
 constexpr uint32_t kPsCbufBase = kProgUnits, kVsCbufBase = kVsTexBase + kProgUnits;
 constexpr uint32_t kTdVsSamplerBorderRed = 0xa600;
+// GS resources: its textures, the ESGS ring, the buffers of relatively read constants; the copy shader's GSVS ring
+// after those of the VS, whose resources the ES takes
+constexpr uint32_t kGsRing = kProgUnits, kGsCbufBase = kProgUnits + 1, kVsGsvsRing = kVsCbufBase + isa::kKcacheBanks;
 constexpr uint32_t kPm4DrawIndex = 0x2b, kFmt32_32_32 = 47;
 constexpr uint32_t kRegPaSuPolyOffsetFrontScale = 0x28e00;
 constexpr uint32_t kFsTwoSide = 1, kFsAlphaOne = 2;
@@ -31,14 +35,20 @@ struct Program {
     uint64_t off = 0, bytes = 0;
     uint8_t gprs = 1, stack = 1;
     ShaderInfo info;
-    VsAttr attrs[P::kMaxAttribs]; // VS key, with the stream outputs
+    VsAttr attrs[P::kMaxAttribs]; // VS key, with the stream outputs and the ring slots of an ES
     gpu::Vec<StreamOut> so;
+    gpu::Vec<RingSlot> ring;
+    bool es = false;
     uint32_t key = 0;             // FS key
 };
 
+// A geometry shader keeps its program as variant 0, the copy shaders per stream output in copies
 struct Shader {
     S::Stage stage = S::Stage::kVertex;
     gpu::Vec<Program*> variants;
+    gpu::Vec<Program*> copies;
+    gpu::Vec<RingSlot> ring; // GS: the ESGS ring slots of its inputs
+    S::Module copy;          // GS: its copy shader
 };
 
 R600Dev* dev_of(FbDev* self) { return reinterpret_cast<R600Dev*>(self); }
@@ -205,6 +215,36 @@ Program* build(R600Dev* d, const S::Module& m, CompileOptions& o, const char*& w
     return p;
 }
 
+bool same_so(const gpu::Vec<StreamOut>& a, const gpu::Vec<StreamOut>& b);
+void prog_shader_destroy(FbDev* self, P::Shader* s);
+
+void gs_options(CompileOptions& o) {
+    o.tex_resource_base = 0, o.sampler_base = 0, o.cbuf_resource_base = kGsCbufBase, o.ring_resource = kGsRing;
+}
+
+// The copy shader reads GS output k from GSVS ring vec4 k of the vertex
+void copy_layout(VsAttr* a, uint32_t n) {
+    for (uint32_t i = 0; i < P::kMaxAttribs; ++i) a[i] = VsAttr{};
+    for (uint32_t k = 0; k < n && k < P::kMaxAttribs; ++k) {
+        a[k].used = true, a[k].resource = kVsGsvsRing, a[k].offset = static_cast<uint16_t>(16 * k);
+        a[k].format = kFmt32_32_32_32, a[k].num_format = 1, a[k].raw_index = true; // the raw words
+    }
+}
+
+Program* copy_program(R600Dev* d, Shader* gs, const gpu::Vec<StreamOut>& so, const char*& why) {
+    for (Program* p : gs->copies)
+        if (same_so(p->so, so)) return p;
+    VsAttr layout[P::kMaxAttribs];
+    copy_layout(layout, static_cast<uint32_t>(gs->copy.inputs.size()));
+    CompileOptions o;
+    o.attrs = layout, o.nattrs = P::kMaxAttribs, o.copy_shader = true;
+    o.so = so.data(), o.nso = static_cast<uint32_t>(so.size());
+    Program* p = build(d, gs->copy, o, why);
+    if (!p) return nullptr;
+    if (!p->so.copy_from(so) || !gs->copies.push(p)) return why = "out of memory", free_program(d, p), nullptr;
+    return p;
+}
+
 void fs_options(CompileOptions& o, uint32_t key) {
     o.two_side = key & kFsTwoSide;
     o.alpha_one = key & kFsAlphaOne;
@@ -222,10 +262,28 @@ void probe_layout(VsAttr* a) {
 }
 
 // Compiles once to decline what the compiler cannot do; the fragment shader keeps the result as its first variant
+// GSVS ring dwords of a vertex and of a GS thread (SQ_GS_VERT_ITEMSIZE, SQ_GSVS_RING_ITEMSIZE "format is [16:2]");
+// R6xx before the RS780 take whole cache lines (UNVERIFIED: Mesa r600_state.c:2722)
+uint32_t gs_item_dwords(const R600Dev* d, const ShaderInfo& gs) {
+    const uint32_t a = d->family == Family::kRv610 ? 32u : d->family < Family::kRs780 ? 16u : 1u;
+    return (gs.gs_max_vertices * gs.gs_vert_vec4s * 4 + a - 1) / a * a;
+}
+
+const char* gs_supported(const R600Dev* d, const ShaderInfo& gs) {
+    if (!gs.gs_max_vertices || gs.gs_max_vertices > S::kMaxGsVertices) return "geometry shader: vertex count";
+    if (gs_item_dwords(d, gs) > 0x7fff) return "geometry shader: output beyond SQ_GSVS_RING_ITEMSIZE";
+    return nullptr;
+}
+
+// Compiles once to decline what the compiler cannot do; the fragment and geometry shaders keep the result as their
+// first variant
 P::Shader* prog_shader_create(FbDev* self, const S::Module& m) {
     R600Dev* d = dev_of(self);
-    if (m.stage != S::Stage::kVertex && m.stage != S::Stage::kFragment)
+    const bool gs = m.stage == S::Stage::kGeometry;
+    if (m.stage != S::Stage::kVertex && m.stage != S::Stage::kFragment && !gs)
         return pipe_decline(*self, "shader: stage"), nullptr;
+    if (gs && (m.gs_in == S::GsPrim::kLinesAdj || m.gs_in == S::GsPrim::kTrianglesAdj))
+        return pipe_decline(*self, "geometry shader: adjacency"), nullptr;
     Shader* sh = usr::make<Shader>();
     if (!sh) return nullptr;
     sh->stage = m.stage;
@@ -235,17 +293,22 @@ P::Shader* prog_shader_create(FbDev* self, const S::Module& m) {
         probe_layout(layout);
         o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
         o.cbuf_resource_base = kVsCbufBase;
+    } else if (gs) {
+        gs_options(o);
     } else {
         fs_options(o, 0);
     }
     const char* why = nullptr;
     Program* p = build(d, m, o, why);
-    if (!p || (m.stage == S::Stage::kFragment && !sh->variants.push(p))) {
-        if (p) free_program(d, p);
-        usr::destroy(sh);
+    const bool keep = m.stage != S::Stage::kVertex;
+    if (p && gs && (why = gs_supported(d, p->info))) free_program(d, p), p = nullptr;
+    if (p && gs && (!gs_ring_inputs(m, sh->ring) || !copy_module(m, sh->copy))) why = "out of memory", free_program(d, p), p = nullptr;
+    if (!p || (keep && !sh->variants.push(p)) || (gs && !copy_program(d, sh, {}, why))) {
+        if (p && !(keep && sh->variants.size())) free_program(d, p);
+        prog_shader_destroy(self, reinterpret_cast<P::Shader*>(sh));
         return pipe_decline(*self, why ? why : "out of memory"), nullptr;
     }
-    if (m.stage == S::Stage::kVertex) free_program(d, p);
+    if (!keep) free_program(d, p);
     return reinterpret_cast<P::Shader*>(sh);
 }
 
@@ -254,6 +317,7 @@ void prog_shader_destroy(FbDev* self, P::Shader* s) {
     Shader* sh = reinterpret_cast<Shader*>(s);
     if (!sh) return;
     for (Program* p : sh->variants) free_program(d, p);
+    for (Program* p : sh->copies) free_program(d, p);
     usr::destroy(sh);
 }
 
@@ -277,10 +341,33 @@ bool same_so(const gpu::Vec<StreamOut>& a, const gpu::Vec<StreamOut>& b) {
     return true;
 }
 
+bool same_ring(const gpu::Vec<RingSlot>& a, const gpu::Vec<RingSlot>& b) {
+    if (a.size() != b.size()) return false;
+    for (uint32_t i = 0; i < a.size(); ++i)
+        if (a[i].sem != b[i].sem || a[i].index != b[i].index) return false;
+    return true;
+}
+
+// The vertex shader as ES of a geometry shader reading the ring slots `ring`
+Program* es_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* layout, const gpu::Vec<RingSlot>& ring,
+                    const char*& why) {
+    for (Program* p : sh->variants)
+        if (p->es && same_layout(p->attrs, layout) && same_ring(p->ring, ring)) return p;
+    CompileOptions o;
+    o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
+    o.cbuf_resource_base = kVsCbufBase, o.es = true, o.es_ring = ring.data(), o.nes_ring = static_cast<uint32_t>(ring.size());
+    Program* p = build(d, m, o, why);
+    if (!p) return nullptr;
+    __builtin_memcpy(p->attrs, layout, sizeof(p->attrs));
+    p->es = true;
+    if (!p->ring.copy_from(ring) || !sh->variants.push(p)) return why = "out of memory", free_program(d, p), nullptr;
+    return p;
+}
+
 Program* vs_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* layout, const gpu::Vec<StreamOut>& so,
                     const char*& why) {
     for (Program* p : sh->variants)
-        if (same_layout(p->attrs, layout) && same_so(p->so, so)) return p;
+        if (!p->es && same_layout(p->attrs, layout) && same_so(p->so, so)) return p;
     CompileOptions o;
     o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
     o.cbuf_resource_base = kVsCbufBase, o.so = so.data(), o.nso = static_cast<uint32_t>(so.size());
@@ -625,14 +712,13 @@ bool place_consts(R600Dev* d, const P::State& st, uint32_t stage, const ShaderIn
     return true;
 }
 
-// Relatively read buffers also as VTX buffer resources of 16-byte elements
-void emit_consts(Commands& c, bool ps, const ShaderInfo& info, const Cbufs& cb) {
+// Relatively read buffers also as VTX buffer resources of 16-byte elements; set 0 PS, 1 VS, 2 GS
+void emit_consts(Commands& c, uint32_t set, const ShaderInfo& info, const Cbufs& cb) {
+    static constexpr uint32_t kBase[3] = {kResPs + kPsCbufBase, kResVs + kVsCbufBase, kResGs + kGsCbufBase};
     for (uint32_t k = 0; k < isa::kKcacheBanks; ++k)
-        if (cb.vec4s[k]) c.const_buffer(ps, k, cb.off[k], cb.vec4s[k]);
+        if (cb.vec4s[k]) c.const_buffer(set == 0, k, cb.off[k], cb.vec4s[k], set == 2);
     for (const ConstPlace& cp : info.consts)
-        if (cp.rel && cp.vec4s)
-            emit_buffer_resource(c, (ps ? kResPs + kPsCbufBase : kResVs + kVsCbufBase) + cp.bank, cb.off[cp.bank],
-                                 uint64_t{cp.vec4s} * 16, 16);
+        if (cp.rel && cp.vec4s) emit_buffer_resource(c, kBase[set] + cp.bank, cb.off[cp.bank], uint64_t{cp.vec4s} * 16, 16);
 }
 
 // BLEND_CLAMP "must be zero for uscaled, sscaled and float number types", BLEND_BYPASS set for uint and sint
@@ -734,6 +820,9 @@ void emit_viewport(Commands& c, const P::State& st) {
 
 // What the engine's rectangles and the fixed level take for granted (emit_defaults)
 void restore_engine(Commands& c) {
+    c.set(kVgtGsMode, 0u);
+    c.set(kVgtPrimitiveIdEn, 0u);
+    c.set(kVgtVtxCntEn, 0u);
     c.set(kPaClVteCntl, 1u << 8 | 1u << 9);
     c.set(kPaClClipCntl, 1u << 16);
     c.set(kPaClVsOutCntl, 0u);
@@ -876,6 +965,63 @@ void emit_programs(Commands& c, const R600Dev* d, const Program& vs, const Progr
     c.set(kDbShaderControl, (fs.info.depth ? 1u : 0u) | (late ? 0u : 1u << 4) | (fs.info.kills ? 1u << 6 : 0u));
 }
 
+// The rings for items of these dwords: ESGS for 256 ES items, at least Mesa's 0x1C000 bytes; GSVS for 8 waves of 64
+// GS threads, at least 1 MiB (UNVERIFIED sizes: no AMD document; Mesa r600_state_common.c:1948 takes 0x1C000 bytes
+// and 64 MiB whatever the items). They grow when an item needs more; the CP gets them with the next GS draw
+bool gs_rings(R600Dev* d, uint32_t es_dwords, uint32_t gs_dwords) {
+    auto grow = [d](uint64_t& off, uint64_t& bytes, uint64_t need, uint64_t least) {
+        need = need < least ? least : (need + 255) & ~uint64_t{255};
+        if (bytes >= need) return true;
+        uint64_t at;
+        if (!d->base.vram_take || !d->base.vram_take(&d->base, need, 256, at)) return false;
+        if (bytes) retire_later(d, off, bytes);
+        off = at, bytes = need, d->rings_set = false;
+        return true;
+    };
+    return grow(d->esgs_ring, d->esgs_bytes, uint64_t{es_dwords} * 4 * 256, 0x1c000) &&
+           grow(d->gsvs_ring, d->gsvs_bytes, uint64_t{gs_dwords} * 4 * 64 * 8, 1u << 20);
+}
+
+// "Used when GS ring buffer sizes are changed" (R6xx registers VGT_EVENT_INITIATOR VGT_FLUSH): before and after the
+// ring registers, each after the work so far (UNVERIFIED: Mesa r600_state.c:2003)
+void emit_rings(Commands& c, const R600Dev* d) {
+    auto flush = [&c] {
+        wait_3d_idle(c);
+        c.packet(kPm4EventWrite, 1);
+        c.emit(kEventVgtFlush);
+    };
+    flush();
+    c.set(kSqEsgsRingBase, static_cast<uint32_t>(mc(d, d->esgs_ring) >> 8));
+    c.set(kSqEsgsRingSize, static_cast<uint32_t>(d->esgs_bytes >> 8));
+    c.set(kSqGsvsRingBase, static_cast<uint32_t>(mc(d, d->gsvs_ring) >> 8));
+    c.set(kSqGsvsRingSize, static_cast<uint32_t>(d->gsvs_bytes >> 8));
+    flush();
+}
+
+// Scenario G: the VS as ES writes the ESGS ring, the GS reads it and writes the GSVS ring, which the copy shader as
+// VS reads (R6xx registers VGT_GS_MODE, VGT_GS_OUT_PRIM_TYPE, SQ_*_ITEMSIZE in dwords)
+void emit_geometry(Commands& c, const R600Dev* d, const Program& es, const Program& gs, S::GsPrim out, uint32_t es_dwords,
+                   uint32_t gs_dwords) {
+    if (!d->rings_set) emit_rings(c, d);
+    const uint32_t first = d->family == Family::kR600 ? 1u << 28 : 0u, clamp = 1u << 21;
+    c.set(kSqPgmStartEs, static_cast<uint32_t>(mc(d, es.off) >> 8));
+    c.set(kSqPgmResourcesEs, es.gprs | uint32_t{es.stack} << 8 | clamp | first);
+    c.set(kSqPgmStartGs, static_cast<uint32_t>(mc(d, gs.off) >> 8));
+    c.set(kSqPgmResourcesGs, gs.gprs | uint32_t{gs.stack} << 8 | clamp | first);
+    const uint32_t n = gs.info.gs_max_vertices, cut = n <= 128 ? 3u : n <= 256 ? 2u : n <= 512 ? 1u : 0u;
+    c.set(kVgtGsMode, 3u | cut << 3); // GS_SCENARIO_G, CUT_MODE of 128 to 1024 vertices
+    c.set(kVgtGsOutPrimType, out == S::GsPrim::kPoints ? 0u : out == S::GsPrim::kLines ? 1u : 2u);
+    if (is_r700(d->family)) c.set(kVgtGsMaxVertOut, n);
+    c.set(kVgtVtxCntEn, 1u); // UNVERIFIED: Mesa r600_state.c:2742
+    c.set(kVgtPrimitiveIdEn, gs.info.gs_prim_id ? 1u : 0u);
+    c.set(kSqEsgsRingItemsize, es_dwords);
+    c.set(kSqGsvsRingItemsize, gs_dwords);
+    c.set(kSqGsVertItemsize, 4 * gs.info.gs_vert_vec4s);
+    // ring resources of stride 4, R0 holding dword offsets (UNVERIFIED: Mesa r600_state.c:1755)
+    emit_buffer_resource(c, kResGs + kGsRing, mc(d, d->esgs_ring), d->esgs_bytes, 4);
+    emit_buffer_resource(c, kResVs + kVsGsvsRing, mc(d, d->gsvs_ring), d->gsvs_bytes, 4);
+}
+
 // VGT stream out of the draw, also without buffers for the primitive count (UNVERIFIED registers and packets: linux
 // r600d.h:545-566, 1607, 1710; Mesa r600_streamout.c:160); the positions continue from or start at their slots
 void emit_so_begin(Commands& c, const P::State& st, const uint64_t* slot) {
@@ -947,9 +1093,22 @@ uint64_t widen_indices(R600Dev* d, const P::State& st, const P::Draw& draw) {
 bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw) {
     if (!vgt_prim(draw.prim)) return pipe_decline(*self, "draw: primitive type", static_cast<uint32_t>(draw.prim));
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir) return pipe_decline(*self, "draw: shaders");
-    if (st.gs || st.tcs || st.tes) return pipe_decline(*self, "draw: geometry or tessellation");
+    if (st.tcs || st.tes) return pipe_decline(*self, "draw: tessellation");
     // which primitives the VGT counts and writes of quads and polygons is undocumented
     using Pr = abi::PipePrim;
+    if (st.gs) {
+        if (!st.gs_ir) return pipe_decline(*self, "draw: shaders");
+        if (st.so.nbuf || st.count_prims) return pipe_decline(*self, "draw: stream output or primitive count with a geometry shader");
+        const S::GsPrim in = st.gs_ir->gs_in;
+        const bool ok = draw.prim == Pr::kPoints ? in == S::GsPrim::kPoints
+                        : draw.prim == Pr::kLines || draw.prim == Pr::kLineStrip ? in == S::GsPrim::kLines
+                        : draw.prim == Pr::kTriangles || draw.prim == Pr::kTriangleStrip || draw.prim == Pr::kTriangleFan
+                            ? in == S::GsPrim::kTriangles : false;
+        if (!ok) return pipe_decline(*self, "draw: primitive type with a geometry shader", static_cast<uint32_t>(draw.prim));
+        // the order in which the VGT hands strips and fans to the GS with the first vertex provoking is undocumented
+        if ((st.rs.flags & abi::kPipeRsFlatFirst) && (draw.prim == Pr::kTriangleStrip || draw.prim == Pr::kTriangleFan))
+            return pipe_decline(*self, "draw: geometry shader on strips and fans with the first vertex provoking");
+    }
     if ((st.so.nbuf || st.count_prims) && (draw.prim == Pr::kQuads || draw.prim == Pr::kQuadStrip || draw.prim == Pr::kPolygon))
         return pipe_decline(*self, "draw: stream output or primitive count of quads or polygons");
     for (uint32_t i = 0; i < st.so.ndecl; ++i)
@@ -1012,21 +1171,33 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     const char* why = nullptr;
     const uint32_t ns = P::target_samples(st);
     const uint32_t key = ((st.rs.flags & abi::kPipeRsTwoSide) ? kFsTwoSide : 0u) | (ns > 1 && st.ms.alpha_to_one ? kFsAlphaOne : 0u);
-    Program* vs = vs_program(d, vsh, *st.vs_ir, layout, decls, why);
-    Program* fs = vs ? fs_program(d, fsh, *st.fs_ir, key, why) : nullptr;
-    if (!vs || !fs) return pipe_decline(*self, why ? why : "draw: shader");
-    const uint32_t need_gprs[4] = {fs->gprs, vs->gprs, 0, 0}, need_stack[4] = {fs->stack, vs->stack, 0, 0};
+    // vs on the VS sets (the VS, or as ES before the GS gp), out the VS of the PA (the VS, or the GS's copy shader)
+    Shader* gsh = reinterpret_cast<Shader*>(st.gs);
+    Program *vs = nullptr, *gp = nullptr, *out = nullptr;
+    if (gsh) {
+        vs = es_program(d, vsh, *st.vs_ir, layout, gsh->ring, why);
+        gp = gsh->variants[0];
+        out = vs ? copy_program(d, gsh, decls, why) : nullptr;
+    } else {
+        vs = out = vs_program(d, vsh, *st.vs_ir, layout, decls, why);
+    }
+    Program* fs = out ? fs_program(d, fsh, *st.fs_ir, key, why) : nullptr;
+    if (!out || !fs) return pipe_decline(*self, why ? why : "draw: shader");
+    const uint32_t need_gprs[4] = {fs->gprs, out->gprs, gp ? gp->gprs : 0u, gp ? vs->gprs : 0u};
+    const uint32_t need_stack[4] = {fs->stack, out->stack, gp ? gp->stack : 0u, gp ? vs->stack : 0u};
     SqSplit split;
     if (!sq_split(d, need_gprs, need_stack, split)) return pipe_decline(*self, "draw: registers or stack of the programs");
-    Unit vu[kProgUnits], fu[kProgUnits];
+    Unit vu[kProgUnits], fu[kProgUnits], gu[kProgUnits];
     uint32_t cube = 0;
-    gpu::Vec<uint32_t> vdrv, fdrv; // little-endian words of the driver constants
-    if (!vdrv.resize(vs->info.driver_vec4s * 4) || !fdrv.resize(fs->info.driver_vec4s * 4))
+    gpu::Vec<uint32_t> vdrv, fdrv, gdrv; // little-endian words of the driver constants
+    if (!vdrv.resize(vs->info.driver_vec4s * 4) || !fdrv.resize(fs->info.driver_vec4s * 4) ||
+        !gdrv.resize(gp ? gp->info.driver_vec4s * 4 : 0))
         return pipe_decline(*self, "draw: memory");
-    if (!prepare_units(d, st, 0, vs->info, vu, cube, vdrv.data()) || !prepare_units(d, st, 1, fs->info, fu, cube, fdrv.data()))
+    if (!prepare_units(d, st, 0, vs->info, vu, cube, vdrv.data()) || !prepare_units(d, st, 1, fs->info, fu, cube, fdrv.data()) ||
+        (gp && !prepare_units(d, st, P::kStageGs, gp->info, gu, cube, gdrv.data())))
         return false;
     if (cube == 3) { // one TA_CNTL_AUX for the draw: the cube maps asking for seamless filtering are filtered per face
-        Unit* const stages[] = {vu, fu};
+        Unit* const stages[] = {vu, fu, gu};
         for (Unit* u : stages)
             for (uint32_t i = 0; i < kProgUnits; ++i)
                 if (u[i].seamless) u[i].samp[0] |= 2u | 2u << 3 | 2u << 6; // CLAMP_LAST_TEXEL: GL's CLAMP_TO_EDGE
@@ -1090,8 +1261,13 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         const P::CoordRows r = P::coord_rows(st.rs.flags, st.rs.coord_row, h);
         fdrv[0] = abi::cpu_to_le32(f2u(r.scale)), fdrv[1] = abi::cpu_to_le32(f2u(r.offset));
     }
-    Cbufs vcb, fcb;
-    if (!place_consts(d, st, 0, vs->info, vdrv.data(), vcb) || !place_consts(d, st, 1, fs->info, fdrv.data(), fcb)) return false;
+    Cbufs vcb, fcb, gcb;
+    if (!place_consts(d, st, 0, vs->info, vdrv.data(), vcb) || !place_consts(d, st, 1, fs->info, fdrv.data(), fcb) ||
+        (gp && !place_consts(d, st, P::kStageGs, gp->info, gdrv.data(), gcb)))
+        return false;
+    const uint32_t es_dwords = gp ? 4u * (gsh->ring.size() ? static_cast<uint32_t>(gsh->ring.size()) : 1u) : 0u;
+    const uint32_t gs_dwords = gp ? gs_item_dwords(d, gp->info) : 0u;
+    if (gp && !gs_rings(d, es_dwords, gs_dwords)) return pipe_decline(*self, "draw: geometry shader rings");
 
     // the positions last, when nothing declines the draw any more
     for (uint32_t b = 0; b < st.so.nbuf; ++b) {
@@ -1105,7 +1281,8 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (split.change) emit_sq_split(c, split);
     // Kcache reads go through the shader cache, relative ones through the vertex cache (UNVERIFIED in AMD documents;
     // Mesa r600_hw_context.c:150)
-    const bool consts = !vs->info.consts.empty() || !fs->info.consts.empty() || vs->info.driver_vec4s || fs->info.driver_vec4s;
+    const bool consts = !vs->info.consts.empty() || !fs->info.consts.empty() || vs->info.driver_vec4s || fs->info.driver_vec4s ||
+                        (gp && (!gp->info.consts.empty() || gp->info.driver_vec4s));
     c.sync(kCoherTcAction | kCoherVcAction | (d->new_code || consts ? kCoherShAction : 0u));
     d->new_code = false;
     uint32_t targets = 0;
@@ -1123,27 +1300,33 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     emit_blend(c, st, f, multiwrite, d->family != Family::kR600);
     emit_ds(c, st, f, filled(draw.prim), is_r700(d->family));
     emit_viewport(c, st);
-    emit_raster(c, st, draw, f, *vs);
+    emit_raster(c, st, draw, f, *out);
     emit_msaa(c, f.samples, st.rs.flags & abi::kPipeRsMultisample, st.ms.mask, st.ms.alpha_to_coverage);
-    emit_programs(c, d, *vs, *fs, written);
-    emit_link(c, st, *vs, *fs);
+    emit_programs(c, d, *out, *fs, written);
+    if (gp) emit_geometry(c, d, *vs, *gp, st.gs_ir->gs_out, es_dwords, gs_dwords);
+    emit_link(c, st, *out, *fs);
     c.set(kSxAlphaTestControl, 0u);
-    emit_consts(c, true, fs->info, fcb);
-    emit_consts(c, false, vs->info, vcb);
-    if (vs->info.samplers || fs->info.samplers) wait_3d_idle(c);
-    for (uint32_t s = 0; s < 2; ++s) {
-        const uint32_t mask = s ? fs->info.samplers : vs->info.samplers;
-        const Unit* u = s ? fu : vu;
+    emit_consts(c, 0, fs->info, fcb);
+    emit_consts(c, 1, vs->info, vcb);
+    if (gp) emit_consts(c, 2, gp->info, gcb);
+    if (vs->info.samplers || fs->info.samplers || (gp && gp->info.samplers)) wait_3d_idle(c);
+    for (uint32_t s = 0; s < 3; ++s) { // PS, VS, GS sets
+        static constexpr uint32_t kStage[3] = {1, 0, P::kStageGs}, kRes[3] = {kResPs, kResVs + kVsTexBase, kResGs},
+                                  kSamp[3] = {kSampPs, kSampVs, kSampGs},
+                                  kBorder[3] = {kTdPsSamplerBorderRed, kTdVsSamplerBorderRed, kTdGsSamplerBorderRed};
+        const Program* p = s == 0 ? fs : s == 1 ? vs : gp;
+        if (!p) continue;
+        const Unit* u = s == 0 ? fu : s == 1 ? vu : gu;
         for (uint32_t i = 0; i < kProgUnits; ++i) {
-            if (!(mask >> i & 1)) continue;
-            const uint32_t slot = s ? kResPs + i : kResVs + kVsTexBase + i;
+            if (!(p->info.samplers >> i & 1)) continue;
+            const uint32_t slot = kRes[s] + i;
             if (u[i].buffer) {
-                emit_buffer_resource(c, slot, u[i].buf_at, u[i].buf_bytes, P::fmt_info(st.tex[s][i].tex.fmt).bytes, &u[i].buf);
+                emit_buffer_resource(c, slot, u[i].buf_at, u[i].buf_bytes, P::fmt_info(st.tex[kStage[s]][i].tex.fmt).bytes, &u[i].buf);
                 continue;
             }
             emit_texture(c, slot, u[i].img);
-            c.sampler((s ? kSampPs : kSampVs) + i, u[i].samp);
-            c.set((s ? kTdPsSamplerBorderRed : kTdVsSamplerBorderRed) + i * 16, u[i].border, 4);
+            c.sampler(kSamp[s] + i, u[i].samp);
+            c.set(kBorder[s] + i * 16, u[i].border, 4);
         }
     }
     // After the samplers, else the change does not take effect (UNVERIFIED; Mesa r600_state.c:3124)
@@ -1191,6 +1374,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     restore_engine(c);
     if (!c.post()) return pipe_decline(*self, "draw: ring");
     if (split.change) sq_split_done(d, split);
+    if (gp) d->rings_set = true;
     return true;
 }
 

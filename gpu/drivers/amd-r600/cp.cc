@@ -423,9 +423,9 @@ void Commands::sampler(uint32_t slot, const uint32_t* words) {
 }
 
 // "You must always write both CONST_BUFFER_SIZE and CONST_CACHE" (R6xx registers SQ_ALU_CONST_BUFFER_SIZE_PS_0)
-void Commands::const_buffer(bool ps, uint32_t bank, uint64_t at, uint32_t vec4s) {
-    set((ps ? kSqAluConstBufferSizePs : kSqAluConstBufferSizeVs) + bank * 4, (vec4s + 15) / 16);
-    set((ps ? kSqAluConstCachePs : kSqAluConstCacheVs) + bank * 4, static_cast<uint32_t>(at >> 8));
+void Commands::const_buffer(bool ps, uint32_t bank, uint64_t at, uint32_t vec4s, bool gs) {
+    set((gs ? kSqAluConstBufferSizeGs : ps ? kSqAluConstBufferSizePs : kSqAluConstBufferSizeVs) + bank * 4, (vec4s + 15) / 16);
+    set((gs ? kSqAluConstCacheGs : ps ? kSqAluConstCachePs : kSqAluConstCacheVs) + bank * 4, static_cast<uint32_t>(at >> 8));
 }
 
 void Commands::sync(uint32_t flags, uint64_t off, uint64_t bytes) {
