@@ -168,6 +168,7 @@ struct TexelView {
     void (*texel)(const TexelView& v, uint32_t x, uint32_t y, uint32_t z, float out[4]) = nullptr;
     const void* ctx = nullptr;
     const DepthCodec* codec = nullptr; // a depth target: rows of 32-bit words in this encoding
+    uint32_t depth = 1;                // of the level, for texel() of layouts that interleave its slices
 };
 
 struct TexBinding {
