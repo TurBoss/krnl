@@ -402,6 +402,9 @@ void wake_pipe_waiters(uint32_t pipe_idx, uint8_t dir) {
         return true;
     });
 }
+
+bool pipe_room(size_t pipes) { return g_pipe_pages + pipes <= g_pipe_page_limit; }
+
 uint32_t pipe_create() {
     size_t pages = g_pipe_pages + kPipePages <= g_pipe_page_limit / 2u ? kPipePages : 1u;
     if (g_pipe_pages + pages > g_pipe_page_limit) return kNoPipe;

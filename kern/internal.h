@@ -1252,6 +1252,7 @@ void wake_space_waiters(uint32_t svc_idx);
 int32_t wait_service_space(Task* t, uint32_t svc_idx, abi::OpCode op, bool* should_resched);
 void wake_pipe_waiters(uint32_t pipe_idx, uint8_t dir);
 uint32_t pipe_create();
+bool pipe_room(size_t pipes); // under the count limit of pipe pages
 void pipe_free(uint32_t idx);
 void close_pipe_end(uint32_t idx, bool writer);
 void retain_pipe_fd(const FdEntry& fd);

@@ -492,6 +492,13 @@ abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
     return nullptr;
 }
 
+// A call that has no effect when it fails for want of memory: it waits while swapping frees pages, as fork does. Not
+// at the count limit of pipe pages, which is no lack of memory.
+static bool no_mem_waits(const abi::Sqe& sqe) {
+    const auto op = static_cast<abi::OpCode>(sqe.opcode);
+    return (op == abi::OpCode::kPipe && pipe_room(1)) || (op == abi::OpCode::kSocketPair && pipe_room(2));
+}
+
 int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, bool* retry_in_place) {
     *retry_in_place = false;
     const bool linked = (sqe.flags & abi::kSqeFlagLink) != 0;
@@ -1019,6 +1026,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 if (res == abi::kErrNoMem && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
             } else {
                 res = dispatch_linked_sqe(t, sqe, &should_resched, &retry_in_place);
+                if (res == abi::kErrNoMem && no_mem_waits(sqe) && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
             }
             if (t->pinned_ring_ptr != k_ring) {
                 if (retry_in_place) {
@@ -1145,6 +1153,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             if (res == abi::kErrNoMem && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
         } else {
             res = dispatch_linked_sqe(t, sqe, &should_resched, &retry_in_place);
+            if (res == abi::kErrNoMem && no_mem_waits(sqe) && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
         }
         if (retry_in_place) break;
 

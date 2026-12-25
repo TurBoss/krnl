@@ -164,8 +164,9 @@ programs and ends the one that took the memory.
 First touches stop at half of the margin (`Pmm::can_touch()`) unless a server
 or a process below 1 MiB makes them: so the program that uses up the memory is
 the one that ends, not a server that needs its next page then. With swap space
-the program waits instead while a page goes out, and takes from the margin only
-when swapping has nothing to free (all its pages shared). A fault whose page,
+the program waits instead while a page goes out. Below the emergency reserve,
+when swapping has nothing to free (pages shared after a fork are not swapped
+out), the faulting program ends ("no free page"). A fault whose page,
 or page table, cannot be allocated waits as well; once swap is full, or the
 area is gone, nothing waits and the program ends. A swap-in without a free page
 waits for the swap-out that runs. `tests/oomtest.cc` checks this, with and
@@ -181,9 +182,10 @@ page it points to comes in as well. Until the next call these pages and the
 ring are not swapped out. A copy that still finds a page missing, through a
 pointer in a structure, fails the call and `swap_repeat_call()` repeats it. If
 the page cannot be read, the call ends with `kErrIo`. While there is swap space
-one `read()` or `write()` moves at most 256 KiB, and `fork()` and `exec()` wait
-for pages instead of failing. `tests/swaptest.cc` checks this; it needs a machine with
-little memory (56 MiB) to swap at all.
+one `read()` or `write()` moves at most 256 KiB, and `fork()`, `exec()`,
+`pipe()` and `socketpair()` wait for pages instead of failing.
+`tests/swaptest.cc` checks this; it needs a machine with little memory
+(56 MiB) to swap at all.
 
 **Swap areas.** As in Linux, the first page of an area is never written: slot
 n is page n, so a mkswap header, or the boot sector of a partition, stays. At
@@ -200,7 +202,8 @@ faults ("swapped-out page lost: killing task") and the log names the slot. The
 hash takes about 1 µs per 4 KiB page, a swap-in through blk-srv about 450 µs.
 Nothing that swapping itself depends on waits for a swapped-out page: init,
 servers and drivers (`kSpawnServer`), programs spawned with `kSpawnNoSwap` (by
-kCapSuper) and their forks are marked `no_swap` at spawn, and the victim
+kCapSuper) and their forks are marked `no_swap` at spawn; an `exec()` keeps
+it for servers only, so what a `kSpawnNoSwap` shell runs swaps. The victim
 selection skips them, the backing server and every task with kCapServer, which
 serving a path needs (users have only kCapSpawn and kCapBind). `/proc/<pid>/status`
 shows `swapped=` (pages in swap) and `noswap`.

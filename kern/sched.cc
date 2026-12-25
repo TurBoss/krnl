@@ -2394,6 +2394,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     p.sig_stack_top = 0;
     p.pending_sig_mask = 0;
     p.in_signal = false;
+    p.no_swap = p.is_server; // kSpawnNoSwap holds for the program it started, not for what that one runs
     end_hold(p);
     size_t nlen = 0;
     while (nlen + 1 < sizeof(p.name) && name[nlen] != '\0') { p.name[nlen] = name[nlen]; ++nlen; }
