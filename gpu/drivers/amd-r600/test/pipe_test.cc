@@ -2197,8 +2197,12 @@ void case_msaa() {
             }
             std::vector<float> pos;
             std::vector<uint32_t> col;
+            // 3: Z16 depths constant per triangle (the strip's all alike) at whole steps: the model and the software
+            // pipe interpolate and round sample depths differently, which decides near ties of a 16-bit test
+            float zk = 0;
             for (uint32_t k = 0; k < 3 * 24; ++k) {
-                pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), frand(-0.9f, 0.9f), 1.0f});
+                if (variant == 3 && k % 3 == 0 && k <= 3 * 12) zk = 2.0f * static_cast<float>(rnd() % 56000 + 4000) / 65535.0f - 1.0f;
+                pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), variant == 3 ? zk : frand(-0.9f, 0.9f), 1.0f});
                 col.push_back(rnd() | (variant == 2 || variant == 4 ? 0u : 0xff000000u));
             }
             // 4: sources exact at the 12 mantissa bits the CB blends without BLEND_FLOAT32 (R6xx registers
