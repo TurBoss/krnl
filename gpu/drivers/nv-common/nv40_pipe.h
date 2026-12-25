@@ -698,7 +698,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     if (dr.prim > abi::PipePrim::kPolygon) return refuse(why, "draw: primitive");
     p.prim = static_cast<uint32_t>(dr.prim) + 1; // BEGIN_END: GL order from 1
     const P::Raster& rs = st.rs;
-    constexpr uint32_t kRsRefused = abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp | abi::kPipeRsLineStipple | abi::kPipeRsPolyStipple |
+    constexpr uint32_t kRsRefused = abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp | abi::kPipeRsPolyStipple |
                                     abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth;
     if (rs.flags & kRsRefused) return refuse(why, "draw: raster mode");
     if ((rs.flags & abi::kPipeRsTwoSide) && !c40) return refuse(why, "draw: two-sided colours");
@@ -709,6 +709,9 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     if (!c40 && p.points && (rs.flags & abi::kPipeRsProgPointSize)) return refuse(why, "draw: program point size (NV30)");
     if (rs.clip_mask >> 8) return refuse(why, "draw: clip distances");
     if (rs.poly_front > abi::PipePolyMode::kPoint || rs.poly_back > abi::PipePolyMode::kPoint) return refuse(why, "draw: polygon mode");
+    // where the stipple counter of polygon edges restarts on the hardware is not known
+    if ((rs.flags & abi::kPipeRsLineStipple) && polys && (rs.poly_front == abi::PipePolyMode::kLine || rs.poly_back == abi::PipePolyMode::kLine))
+        return refuse(why, "draw: stipple of polygon edges");
     if (rs.offset_clamp != 0.0f && (rs.flags & (abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint)))
         return refuse(why, "draw: polygon offset clamp");
     if (st.ds.bounds) return refuse(why, "draw: depth bounds");
@@ -1158,6 +1161,10 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
     // the RSX takes the program's point size only with POINT_PARAMETERS_ENABLE (mesa 545f6881ea8, ps3 rsx tree)
     if (trait_vp_psize_params(d)) add(d, kPointParametersEnable, (rs.flags & abi::kPipeRsProgPointSize) != 0);
     add(d, kLineWidth, static_cast<uint32_t>(lw * 8.0f)), add(d, kLineSmoothEnable, 0);
+    // pattern 31:16 from bit 0, factor 15:0, the counter GL's (Mesa nv30_state.c, UNVERIFIED)
+    const bool ls = rs.flags & abi::kPipeRsLineStipple;
+    add(d, kLineStippleEnable, ls);
+    if (ls) add(d, kLineStipplePattern, uint32_t{rs.line_pattern} << 16 | (rs.line_factor ? rs.line_factor : 1u));
     nv40::send_state(d, c.state.data(), static_cast<uint32_t>(c.state.size()));
 }
 

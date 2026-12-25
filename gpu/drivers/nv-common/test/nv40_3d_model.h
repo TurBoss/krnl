@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "core/util/geom_rules.h"
 #include "drivers/nv-common/nv40_3d.h"
 #include "drivers/nv-common/test/fp_sim.h"
 #include "drivers/nv-common/test/vp_sim.h"
@@ -117,6 +118,10 @@ private:
     std::vector<uint32_t> zeta_offs_; // video memory offsets used as depth buffers
     uint32_t prim_ = 0;
     enum Kind { kTri, kPoint, kLine } kind_ = kTri; // of the primitive being rastered
+    // line stipple (GL 4.6 compatibility 14.5.2.2): the counter of the primitive, the segment's major axis span
+    uint32_t stip_ = 0, lcount_ = 0;
+    int32_t lfirst_ = 0, lstep_ = 1;
+    bool lymajor_ = false;
     float pt_x_ = 0, pt_y_ = 0, pt_size_ = 1;     // point centre and size, for the sprite coordinates
     bool face_front_ = true;                      // facing of the edges and points of an unfilled polygon
     float offset_ = 0;                            // polygon offset of the primitive being rastered
@@ -150,7 +155,7 @@ private:
             {0x0b40, 0x0b44}, {0x142c, 0x1430}, {0x1450, 0x1458}, {0x1478, 0x1480}, {0x1680, 0x16c0}, {0x1710, 0x171c},
             {0x173c, 0x1780}, {0x17e0, 0x17ec}, {0x181c, 0x1824}, {0x1828, 0x1840}, {0x1840, 0x1880}, {0x1a00, 0x1c00},
             {0x1d60, 0x1d68}, {0x1d64, 0x1d68}, {0x1d6c, 0x1d70}, {0x1d78, 0x1d80}, {0x1d80, 0x1d84}, {0x1d88, 0x1d94},
-            {0x1da4, 0x1da8}, {0x1dac, 0x1db4}, {0x1e98, 0x1e9c}, {0x1e94, 0x1e98}, {0x1ea0, 0x1ea4}, {0x1ea4, 0x1eb0},
+            {0x1da4, 0x1da8}, {0x1dac, 0x1dbc}, {0x1e98, 0x1e9c}, {0x1e94, 0x1e98}, {0x1ea0, 0x1ea4}, {0x1ea4, 0x1eb0},
             {0x1ee0, 0x1eec}, {0x1ef8, 0x1efc}, {0x1f80, 0x1fc0}, {0x1fc4, 0x1fd8}, {0x1fd8, 0x1fdc}, {0x1ff0, 0x1ff8},
         };
         for (const auto& r : kRanges)
@@ -639,6 +644,7 @@ private:
             return triangle(vs[a], vs[b], vs[c], vs[provoke], edges);
         };
         auto line = [&](uint32_t a, uint32_t b) { return segment(vs[a], vs[b], vs[first ? a : b]); };
+        stip_ = 0;
         switch (p) {
         case n::kPrimPoints:
             for (uint32_t i = 0; i < nv; ++i)
@@ -646,7 +652,7 @@ private:
             break;
         case n::kPrimLines:
             for (uint32_t i = 0; i + 1 < nv; i += 2)
-                if (!line(i, i + 1)) return false;
+                if (!(stip_ = 0, line(i, i + 1))) return false;
             break;
         case n::kPrimLineStrip: case n::kPrimLineLoop:
             for (uint32_t i = 0; i + 1 < nv; ++i)
@@ -764,6 +770,8 @@ private:
         const float h = float(st_[n::kLineWidth / 4] & 0xff) / 16.0f;
         const bool xmajor = std::fabs(dx) >= std::fabs(dy);
         const float ox = xmajor ? 0 : h, oy = xmajor ? h : 0;
+        const gpu::geom_rules::LineSpan sp = xmajor ? gpu::geom_rules::line_span(a.x, b.x) : gpu::geom_rules::line_span(a.y, b.y);
+        lfirst_ = sp.first, lstep_ = sp.step, lcount_ = stip_, lymajor_ = !xmajor, stip_ += sp.count;
         const float bx = xmajor ? (dx > 0 ? 1.0f / 256 : -1.0f / 256) : 0, by = xmajor ? 0 : (dy > 0 ? 1.0f / 256 : -1.0f / 256);
         Win q[4] = {a, b, b, a};
         const float sgn[4] = {-1, -1, 1, 1};
@@ -958,6 +966,11 @@ private:
                         zs[l][sm] = f0 / area * a.z + f1 / area * b.z + f2 / area * c.z; // as the centre's z in shade()
                     }
                     cover[l] = uint8_t(cover[l] & smask);
+                    if (kind_ == kLine && st_[n::kLineStippleEnable / 4]) {
+                        const uint32_t pat = st_[n::kLineStipplePattern / 4], fac = pat & 0xffff;
+                        const uint32_t i = lcount_ + uint32_t(((lymajor_ ? y : x) - lfirst_) * lstep_);
+                        if (!fac || !(pat >> (16 + (i / fac & 15)) & 1)) cover[l] = 0;
+                    }
                     any = any || cover[l];
                 }
                 if (any && !shade(a, b, c, bary, cover, zs, front, qx, qy)) return false;

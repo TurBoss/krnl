@@ -1250,6 +1250,36 @@ void case_points_lines() {
     }
 }
 
+// Line stipple: lines (the counter restarts per segment), strips and loops (it goes on), widths 1-3, factors 1-256.
+// Allowance as case_points_lines (the line end shift): at most 6 over seeds 5-12, 2026, 7920 x 8 rounds, the same
+// lines without stipple too, plus one
+void case_line_stipple() {
+    std::vector<float> pos;
+    for (uint32_t i = 0; i < 40; ++i) {
+        const float x = frand(-1.1f, 1.1f), y = frand(-1.1f, 1.1f);
+        pos.insert(pos.end(), {x, y, frand(-0.9f, 0.9f), 1.0f, frand(0, 1), frand(0, 1), frand(0, 1), 1.0f});
+    }
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    sc.vbuf(0, buf(pos, 4), 32);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 0, PipeFmt::kR32G32B32A32Float, 16);
+    sc.st.rs.flags |= abi::kPipeRsLineStipple;
+    for (uint32_t k = 0; k < 3; ++k) {
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.st.rs.line_pattern = uint16_t(rnd() | 1), sc.st.rs.line_factor = uint16_t(k == 2 ? 1 + rnd() % 256 : 1 + rnd() % 4);
+        sc.st.rs.line_width = float(1 + (k == 1 ? 1 + rnd() % 2 : 0));
+        sc.draw(PipePrim::kLines, 10, 0);
+        sc.draw(PipePrim::kLineStrip, 8, 10);
+        sc.draw(PipePrim::kLineLoop, 6, 18);
+        char what[96];
+        std::snprintf(what, sizeof(what), "line stipple 0x%04x x%u, width %g", sc.st.rs.line_pattern, sc.st.rs.line_factor, double(sc.st.rs.line_width));
+        compare(sc, what, 7);
+    }
+}
+
 // Polygon offset of filled, line and point faces over coplanar copies; polygon modes on triangles, quads and polygons
 // (no diagonals), both faces, flat shading; hidden lines. Allowances: the line end shift (case_points_lines) moves a
 // whole near-axis edge; maxima over 10 seeds x 8 rounds and the full run of seed 7920, plus one.
@@ -2543,6 +2573,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("blits", case_blits);
     run("depth blits", case_zs_blits);
     run("masked clears", case_masked_clears);
+    run("line stipple", case_line_stipple);
     run("wrap modes", case_wrap_modes);
     run("uniform index", case_uniform_index);
     run("derivatives", case_derivatives);
