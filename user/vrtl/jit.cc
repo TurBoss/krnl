@@ -16,6 +16,7 @@ Flow flow(const Insn& in) {
     const uint32_t op = in.op, which = in.reg & 7u;
     if ((op & 0xF0u) == 0x70 && !(op & kOp0F)) return Flow::kBranch;
     if ((op & 0x1F0u) == (kOp0F | 0x80u)) return Flow::kBranch;
+    if (op == (kOp0F | 0x31) || (op >= 0xE4 && op <= 0xE7)) return Flow::kStop; // RDTSC & fixed-port I/O (PIT/PIC): avoid compile pauses during calibration
     switch (op) {
     case 0xE0: case 0xE1: case 0xE2: case 0xE3: return Flow::kBranch;
     case 0xE9: case 0xEB: return Flow::kJump;
@@ -129,7 +130,7 @@ Region* Jit::translate(uint32_t va) {
             return nullptr;
         }
         keep_code(r);
-        const uint32_t level = _i._machine.vm().software() ? 1u : 2u;
+        const uint32_t level = _i._machine.vm().software() ? 0u : 2u;
         const bool ok = compile(r, level);
         ++(ok ? _counts.translated : _counts.failed);
         if (!ok) {
@@ -137,20 +138,22 @@ Region* Jit::translate(uint32_t va) {
             _regions.erase(it);
             return nullptr;
         }
-        r.tier = static_cast<uint8_t>(level), r.entries = 0;
+        r.tier = level == 2u ? 2 : 1, r.entries = 0, r.executed = 0;
+        ++_translate_gen;
         _cache[cache_index(k)] = {k, &r, _code_gen};
         return &r;
     }
     if (_regions.size() >= kMaxRegions) clear();
     auto r = std::make_unique<Region>();
     r->rip = static_cast<uint32_t>(_i._g.rip), r->base = k.base, r->shape = k.shape;
-    const uint32_t level = _i._machine.vm().software() ? 1u : 2u;
-    if (!explore(*r, level == 1u ? kTier1Insns : kRegionInsns)) return nullptr;
+    const uint32_t level = _i._machine.vm().software() ? 0u : 2u;
+    if (!explore(*r, level == 2u ? kRegionInsns : kTier1Insns)) return nullptr;
     keep_code(*r);
     const bool ok = compile(*r, level);
     ++(ok ? _counts.translated : _counts.failed);
     if (!ok) return nullptr;
-    r->tier = static_cast<uint8_t>(level), r->entries = 0;
+    r->tier = level == 2u ? 2 : 1, r->entries = 0, r->executed = 0;
+    ++_translate_gen;
     Region* const ptr = r.get();
     _regions.emplace(k, std::move(r));
     _cache[cache_index(k)] = {k, ptr, _code_gen};
@@ -259,6 +262,7 @@ void Jit::mark_code_page(uint64_t gpa) {
 
 bool Jit::has_code_bytes(uint64_t gpa, uint32_t bytes) const {
     if (!bytes) return false;
+    if (!code_page(gpa) && !code_page(gpa + bytes - 1u)) return false;
     for (uint32_t done = 0; done < bytes;) {
         const uint64_t cur = gpa + done;
         const uint32_t pg = static_cast<uint32_t>(cur >> JitState::kPageShift);
@@ -279,6 +283,15 @@ bool Jit::has_code_bytes(uint64_t gpa, uint32_t bytes) const {
 void Jit::invalidate_page(uint64_t gpa) {
     ++_counts.invalidations;
     const uint32_t pg = static_cast<uint32_t>(gpa >> JitState::kPageShift);
+    if (pg < _code_pages.size()) _code_pages[pg] = 0;
+    if (!_code_map.empty()) {
+        const size_t first = static_cast<size_t>(pg) << (JitState::kPageShift - kCodeGranuleShift);
+        const size_t count = 1u << (JitState::kPageShift - kCodeGranuleShift);
+        if (first < _code_map.size()) memset(&_code_map[first], 0, std::min(count, _code_map.size() - first));
+    }
+    _page_bits.erase(pg);
+    for (auto vit = _code_vas.begin(); vit != _code_vas.end();)
+        vit->second == pg ? vit = _code_vas.erase(vit) : ++vit;
     const auto it = _page_regions.find(pg);
     if (it == _page_regions.end()) return;
     for (Region* const r : it->second) {
@@ -289,6 +302,7 @@ void Jit::invalidate_page(uint64_t gpa) {
         JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
         if (d.code == r->code) d = JitState::Dispatch{};
     }
+    _page_regions.erase(it);
 }
 
 void Jit::mark_code_range(Region& r, uint64_t gpa, uint32_t bytes) {
@@ -366,7 +380,7 @@ void Jit::changed(Region& r) {
 
 bool Jit::enter(Region& r) {
     if (!r.code || r.last > _i._g.cs.limit) return false;
-    if (r.tier == 1 && ++r.entries >= kTier2Hot) {
+    if (r.tier == 1 && r.executed >= kTier2Insns) {
         r.tier = 2;
         if (explore(r, kRegionInsns)) {
             keep_code(r);
@@ -387,7 +401,7 @@ bool Jit::enter(Region& r) {
             c.host = p->host + c.va % kPage;
             c.gpa = p->gpa + c.va % kPage;
             if (memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
-            _code_vas.insert(c.va >> JitState::kPageShift);
+            _code_vas[c.va >> JitState::kPageShift] = c.gpa >> JitState::kPageShift;
             mark_code_range(r, c.gpa, c.bytes);
         }
         for (Region::Field& f : r.fields) {

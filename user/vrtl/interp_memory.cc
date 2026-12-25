@@ -55,20 +55,16 @@ bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa) {
 const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
     const uint64_t exact_va = va;
     va &= ~(kPageBytes - 1u);
-    Page& p = _pages[va / kPageBytes % kPages];
-    if (p.va == va && (p.write || !write) && !_supervisor) return &p;
+    const uint32_t ring = _supervisor ? 0u : _cpl;
+    Page& p = _pages[ring][JitState::line_index(static_cast<uint32_t>(va))];
+    if (p.gen == _tlb_gen && p.va == va && (p.write || !write)) return &p;
     uint64_t gpa = 0;
     if (!translate(exact_va, write, gpa)) {
         _ok = false;
         return nullptr;
     }
     gpa &= ~(kPageBytes - 1u);
-    if (_supervisor) {
-        static thread_local Page sup{};
-        sup = Page{va, gpa, _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes), write, _machine.planes(gpa)};
-        return &sup;
-    }
-    p = Page{va, gpa, _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes), write, _machine.planes(gpa)};
+    p = Page{va, gpa, _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes), _tlb_gen, write, _machine.planes(gpa)};
     return &p;
 }
 
@@ -136,19 +132,33 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
     }
 }
 
-void Interpreter::flush() {
-    _pages.assign(kPages, Page{});
+void Interpreter::update_cpl() {
+    _cpl = ((_g.cr0 & kCr0Pe) && privilege(_g) == 3) ? 1u : 0u;
+    _state.select_tlb(_cpl != 0);
+}
+
+void Interpreter::flush_tlb() {
+    if (_pages[0].empty() || ++_tlb_gen == 0) {
+        _tlb_gen = 1;
+        _pages[0].assign(kPages, Page{});
+        _pages[1].assign(kPages, Page{});
+    }
     _state.flush();
-    _jit.invalidate_code();
     _tlb_map_gen = _machine.vm().map_generation();
+}
+
+void Interpreter::flush() {
+    flush_tlb();
+    _jit.invalidate_code();
     _region_changed = true;
 }
 
 void Interpreter::fill(uint64_t va) {
-    const Page& p = _pages[va / kPageBytes % kPages];
-    if (p.va != (va & ~(kPageBytes - 1u)) || !p.host || _mode == 8) return;
-    const uint32_t tag = static_cast<uint32_t>(p.va);
-    JitState::Line& l = _state.lines[(tag >> JitState::kPageShift) % JitState::kLines];
+    const uint32_t tag = static_cast<uint32_t>(va & ~(kPageBytes - 1u));
+    const uint32_t idx = JitState::line_index(tag);
+    const Page& p = _pages[_cpl][idx];
+    if (p.gen != _tlb_gen || p.va != tag || !p.host || _mode == 8) return;
+    JitState::Line& l = _state.lines[idx];
     l.load = tag;
     l.store = p.write && !_jit.code_page(p.gpa) ? tag : JitState::kNoPage;
     l.host = reinterpret_cast<uintptr_t>(p.host) - tag;

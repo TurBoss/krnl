@@ -96,16 +96,44 @@ bool Interpreter::read_desc(uint16_t sel, abi::x86::VmSeg& out) {
 
 bool Interpreter::load_seg(Seg seg, uint16_t sel) {
     abi::x86::VmSeg* const s[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
+    abi::x86::VmSeg next{};
     if (_g.cr0 & kCr0Pe) {
         if (!_machine.vm().software()) return false;
         if ((seg == kCs || seg == kSs) && (sel & 0xFFFCu) == 0) return false;
-        if (!read_desc(sel, *s[seg])) return false;
+        if (!read_desc(sel, next)) return false;
+        if (memcmp(&next, s[seg], sizeof(next)) == 0) return true;
+        *s[seg] = next;
         if (seg == kCs) _mode = (_g.cs.attrib & kSegDefault32) ? 4 : 2;
         if (seg == kSs) _stack = (_g.ss.attrib & kSegDefault32) ? 4 : 2;
     } else {
-        *s[seg] = {sel, static_cast<uint16_t>(seg == kCs ? kSegCode16 : kSegData16), 0xFFFF, static_cast<uint64_t>(sel) << 4};
+        next = {sel, static_cast<uint16_t>(seg == kCs ? kSegCode16 : kSegData16), 0xFFFF, static_cast<uint64_t>(sel) << 4};
+        if (memcmp(&next, s[seg], sizeof(next)) == 0) return true;
+        *s[seg] = next;
     }
-    set_shape();
+    if ((_g.cr0 & kCr0Pg) && seg != kCs && seg != kSs) {
+        constexpr uint32_t kMost = 4;
+        const uint64_t limit = next.limit;
+        auto end = [&](bool write) {
+            if (limit < kMost) return 0u;
+            linear(seg, 0, 1, write);
+            const bool ok = _ok;
+            _ok = true;
+            return ok ? static_cast<uint32_t>(limit - (kMost - 2u)) : 0u;
+        };
+        JitState::Segment& js = _state.segments[seg];
+        js = {static_cast<uint32_t>(next.base), end(false), end(true)};
+        const bool flat = js.base == 0 && limit == 0xFFFFFFFFu && js.load_end && js.store_end;
+        const uint8_t new_flat = flat ? static_cast<uint8_t>(_shape.flat | (1u << seg)) : static_cast<uint8_t>(_shape.flat & ~(1u << seg));
+        if (new_flat != _shape.flat) {
+            _shape.flat = new_flat;
+            _state.dispatch_tag = _jit.dispatch_tag_for(static_cast<uint32_t>(_g.cs.base), _g.cs.limit, _shape);
+        }
+        return true;
+    }
+    const bool was_flat = (_g.cr0 & kCr0Pg) && (_shape.flat >> seg & 1u);
+    const bool now_flat = (_g.cr0 & kCr0Pg) && next.base == 0 && next.limit == 0xFFFFFFFFu && (next.attrib & 0x80u) &&
+                          ((next.attrib & 8u) ? (next.attrib & kSegDefault32) && (next.attrib & 2u) : !(next.attrib & 4u) && (next.attrib & 2u) && (seg != kSs || (next.attrib & kSegDefault32)));
+    if (!(was_flat && now_flat)) set_shape();
     return true;
 }
 
@@ -150,17 +178,16 @@ bool Interpreter::deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t 
     const bool ok = _ok;
     _supervisor = prev_sup;
     if (!ok) return false;
+    const bool flat_same = (_g.cr0 & kCr0Pg) && _mode == 4 && _stack == 4 && (_shape.flat & 0x06u) == 0x06u &&
+                           cs_desc.base == 0 && cs_desc.limit == 0xFFFFFFFFu && (cs_desc.attrib & kSegDefault32) &&
+                           _g.ss.base == 0 && _g.ss.limit == 0xFFFFFFFFu && (_g.ss.attrib & kSegDefault32);
     _g.cs = cs_desc;
     _g.cs.selector = static_cast<uint16_t>((to_cs & ~3u) | new_cpl);
     _mode = (_g.cs.attrib & kSegDefault32) ? 4 : 2;
     _g.rip = to_ip;
     _g.rflags &= ~(kEflagsTf | kEflagsNt | kEflagsVm | ((type == 0xEu || type == 0x6u) ? kEflagsIf : 0u));
-    if (new_cpl != old_cpl) {
-        _pages.assign(kPages, Page{});
-        _state.flush();
-    }
-    set_shape();
-    _last = true;
+    if (new_cpl != old_cpl) update_cpl();
+    if (!flat_same) set_shape();
     return true;
 }
 
@@ -168,7 +195,8 @@ bool Interpreter::deliver_event(uint32_t vector, bool has_err, uint32_t err) {
     if (!_cpu.get_regs(_g)) return false;
     _mode = (_g.cs.attrib & kSegDefault32) ? 4 : 2;
     _stack = (_g.ss.attrib & kSegDefault32) ? 4 : 2;
-    if (_pages.empty()) flush();
+    if (_pages[0].empty()) flush();
+    update_cpl();
     if (!deliver_pm(vector, has_err, err, _g.rip)) return false;
     return _cpu.set_regs(_g);
 }
@@ -474,9 +502,11 @@ bool Interpreter::step_0f(const Insn& in) {
                 if (in.mod == 3 || !_machine.vm().software()) return false;
                 const uint64_t va = linear(in.seg, offset(in), 1, false) & ~0xFFFull;
                 _ok = true;
-                Page& p = _pages[(va >> JitState::kPageShift) % kPages];
-                if (p.va == va) p = Page{};
-                _state.lines[(va >> JitState::kPageShift) % JitState::kLines] = JitState::Line{};
+                const uint32_t idx = JitState::line_index(static_cast<uint32_t>(va));
+                if (_pages[0][idx].va == va) _pages[0][idx] = Page{};
+                if (_pages[1][idx].va == va) _pages[1][idx] = Page{};
+                _state.tlb[0][idx] = JitState::Line{};
+                _state.tlb[1][idx] = JitState::Line{};
                 if (_jit.has_code_va(static_cast<uint32_t>(va))) _jit.invalidate_code();
                 break;
             }
@@ -495,7 +525,10 @@ bool Interpreter::step_0f(const Insn& in) {
         }
         case 0x06: // CLTS
             if (!_machine.vm().software()) return false;
-            _g.cr0 &= ~kCr0Ts;
+            if (_g.cr0 & kCr0Ts) {
+                _g.cr0 &= ~kCr0Ts;
+                set_shape();
+            }
             break;
         case 0x08: case 0x09: // INVD / WBINVD
         case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F: // PREFETCH / NOP
@@ -521,10 +554,24 @@ bool Interpreter::step_0f(const Insn& in) {
                 else if (cr == 3) _g.cr3 = v & 0xFFFFFFFFu;
                 else if (cr == 4) _g.cr4 = v & 0xFFFFFFFFu;
                 else return raise_fault(6);
-                if (cr != 2) {
+                if (cr == 3) {
+                    _tlb_cr3 = _g.cr3;
+                    flush_tlb();
+                    bool code_changed = false;
+                    const bool prev_sup = _supervisor, prev_pf = _pf_fault;
+                    _supervisor = true;
+                    for (const auto& [va_pg, old_gpa_pg] : _jit.code_vas()) {
+                        uint64_t gpa = 0;
+                        if (!translate(uint64_t{va_pg} << JitState::kPageShift, false, gpa) || (gpa >> JitState::kPageShift) != old_gpa_pg) {
+                            code_changed = true;
+                            break;
+                        }
+                    }
+                    _supervisor = prev_sup, _pf_fault = prev_pf;
+                    if (code_changed) _jit.invalidate_code();
+                } else if (cr != 2) {
                     _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4;
                     flush();
-                    _jit.clear_dispatch();
                     set_shape();
                 }
             }
@@ -949,13 +996,13 @@ bool Interpreter::step(const Insn& in) {
         if (outer) {
             if (!load_seg(kSs, new_ss)) return false;
             _g.rsp = new_sp & low(_stack);
-            _pages.assign(kPages, Page{});
-            _state.flush();
+            update_cpl();
         }
+        const uint64_t old_flags = _g.rflags;
         const uint64_t mask = Alu::kAll | kEflagsTf | kEflagsDf | kEflagsNt | 0x240000u | (old_cpl == 0 ? (kEflagsIf | kEflagsIopl) : 0u);
         _g.rflags = ((_g.rflags & ~mask) | (f & mask) | kEflagsFixed) & ~kEflagsVm;
         _g.rip = to_ip & low(n);
-        _last = true;
+        if (!(_g.cr0 & kCr0Pe) || _machine.firmware() || (!(old_flags & kEflagsIf) && (_g.rflags & kEflagsIf))) _last = true;
         return true;
     }
     case 0xD4: {
@@ -1109,6 +1156,7 @@ void Interpreter::set_shape() {
             shape.direct |= 4u;
         }
     }
+    if (_machine.vm().software() && !(_g.cr0 & kCr0Ts)) shape.direct |= 8u;
     _state.dispatch = _jit.dispatch_table();
     _state.dispatch_tag = _jit.dispatch_tag_for(static_cast<uint32_t>(_g.cs.base), _g.cs.limit, shape);
     _shape = shape;
@@ -1118,13 +1166,16 @@ void Interpreter::set_shape() {
 Region* Interpreter::region(Cached& c) {
     if (_mode == 8 || !_hot || (_g.rflags & kEflagsTf)) return nullptr;
     const uint32_t va = static_cast<uint32_t>(c.va);
-    if (c.region && (!(c.shape == _shape) || c.region->base != static_cast<uint32_t>(_g.cs.base))) c.region = nullptr;
-    if (c.hits++ == 0 || !c.region) {
+    if (c.region && (!(c.shape == _shape) || c.region->base != static_cast<uint32_t>(_g.cs.base))) c.region = nullptr, c.checked_gen = 0;
+    const uint32_t tgen = _jit.translate_gen();
+    if (!c.region && c.checked_gen != tgen) {
+        c.checked_gen = tgen;
         c.region = _jit.find(va);
         if (c.region) c.shape = _shape;
     }
-    if (!c.region && c.hits % _hot == 0) {
+    if (!c.region && ++c.hits % _hot == 0) {
         c.region = _jit.translate(va);
+        c.checked_gen = _jit.translate_gen();
         if (c.region) c.shape = _shape;
     }
     return c.region && _jit.enter(*c.region) ? c.region : (c.region = nullptr);
@@ -1134,10 +1185,12 @@ Region* Interpreter::region(Cached& c) {
 bool Interpreter::run_region(Region& r, uint32_t& instructions) {
     const uint64_t rip = _g.rip;
     const int32_t start = _jit.budget();
+    _pf_fault = false;
     r.code(&_state);
     _state.region = nullptr;
     const uint32_t looped = static_cast<uint32_t>(start - _state.budget);
     instructions = looped + r.blocks[0].count;
+    r.executed += instructions;
     return _g.rip != rip || looped > r.blocks[0].loop;
 }
 
@@ -1147,7 +1200,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
     const bool ring3 = (_g.cr0 & kCr0Pe) && (_g.ss.attrib >> 5 & 3u) == 3 && ports_allowed();
     _insns.resize(kInsns);
     const uint32_t map_gen = _machine.vm().map_generation();
-    if (_pages.empty() || (!_machine.vm().software() && (_g.cr0 & kCr0Pg)) || _g.cr0 != _tlb_cr0 || _g.cr3 != _tlb_cr3 || _g.cr4 != _tlb_cr4 || _g.efer != _tlb_efer || map_gen != _tlb_map_gen) {
+    if (_pages[0].empty() || (!_machine.vm().software() && (_g.cr0 & kCr0Pg)) || _g.cr0 != _tlb_cr0 || _g.cr3 != _tlb_cr3 || _g.cr4 != _tlb_cr4 || _g.efer != _tlb_efer || map_gen != _tlb_map_gen) {
         _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4, _tlb_efer = _g.efer;
         flush();
     } else if (!_machine.vm().software()) {
@@ -1156,6 +1209,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
     _mode = (_g.efer & kEferLma) && (_g.cs.attrib & kSegLong) ? 8 : _g.cs.attrib & kSegDefault32 ? 4 : 2;
     _stack = _mode == 8 ? 8 : _g.ss.attrib & kSegDefault32 ? 4 : 2;
     _last = false, _ok = true, _pf_fault = false, _fault = false;
+    update_cpl();
     set_shape();
 
     bool any = false, alone = false; // alone: the next instruction is one that its region could not carry out
@@ -1172,6 +1226,16 @@ bool Interpreter::run(uint64_t until, bool masked) {
         }
         if (r) {
             any |= run_region(*r, n);
+            if (_state.retry && kernel_pm && (_g.cr0 & kCr0Pe) && _pf_fault) {
+                if (_state.flags) _state.settle();
+                _cr2 = _pf_va;
+                const uint32_t err = _pf_err;
+                _pf_fault = false;
+                if (deliver_pm(kVecPf, true, err, _g.rip)) {
+                    any = true;
+                    continue;
+                }
+            }
             alone = _state.retry;
         } else {
             _pf_fault = false, _fault = false;
@@ -1192,6 +1256,16 @@ bool Interpreter::run(uint64_t until, bool masked) {
             alone = false;
             if (r) {
                 any |= run_region(*r, n);
+                if (_state.retry && kernel_pm && (_g.cr0 & kCr0Pe) && _pf_fault) {
+                    if (_state.flags) _state.settle();
+                    _cr2 = _pf_va;
+                    const uint32_t err = _pf_err;
+                    _pf_fault = false;
+                    if (deliver_pm(kVecPf, true, err, _g.rip)) {
+                        any = true;
+                        continue;
+                    }
+                }
                 alone = _state.retry;
             } else {
                 if (_state.flags) _state.settle();

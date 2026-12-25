@@ -93,9 +93,9 @@ Value Lowering::condition(uint32_t cc) {
         }
     }
     flush_flags();
-    Block *const settled = _b.block(), *const slow = _b.block(), *const join = _b.block();
+    Block *const settled = _b.block(), *const not_settled = _b.block(), *const slow = _b.block(), *const join = _b.block();
     const Value pending = _b.load(4, _flag_slot[0]);
-    _b.br(is(::Op::Eq, pending, _b.c(0)), settled, slow, RirBuilder::kLikely);
+    _b.br(is(::Op::Eq, pending, _b.c(0)), settled, not_settled, RirBuilder::kLikely);
     _b.bb = settled;
     const Value rf = kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags));
     auto bit = [&](uint32_t shift) { return _b.op(::Op::And, shift ? _b.op(::Op::ShrL, rf, _b.c(shift)) : rf, _b.c(1)); };
@@ -111,6 +111,24 @@ Value Lowering::condition(uint32_t cc) {
     default: fast = _b.op(::Op::Or, _b.op(::Op::Xor, bit(7), bit(11)), bit(6)); break; // (SF != OF) | ZF
     }
     _b.br(join);
+    _b.bb = not_settled;
+    Value fast_lazy = nullptr, fast_sub = nullptr;
+    if (cc == 0x4) {
+        const Value fop = _b.op(::Op::And, pending, _b.c(0xFFu));
+        Block *const is_logic = _b.block(), *const chk_sub = _b.block(), *const is_sub = _b.block();
+        _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kLogic))), is_logic, chk_sub, RirBuilder::kLikely);
+        _b.bb = is_logic;
+        fast_lazy = is(::Op::Eq, _b.load(4, _flag_slot[1]), _b.c(0));
+        _b.br(join);
+        _b.bb = chk_sub;
+        const Value sub_noc = _b.op(::Op::And, is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kSub))), is(::Op::Eq, _b.load(4, _flag_slot[3]), _b.c(0)));
+        _b.br(sub_noc, is_sub, slow, RirBuilder::kLikely);
+        _b.bb = is_sub;
+        fast_sub = is(::Op::Eq, _b.load(4, _flag_slot[1]), _b.load(4, _flag_slot[2]));
+        _b.br(join);
+    } else {
+        _b.br(slow);
+    }
     _b.bb = slow;
     sync_flags();
     const Value called = _b.call(_calls.condition, {_state, _b.c(cc)}, true);
@@ -118,7 +136,9 @@ Value Lowering::condition(uint32_t cc) {
     _b.br(join);
     _b.bb = join;
     const Value v = _b.f->newInst(::Op::Phi, IT_W, join);
-    addArg(v, fast), addArg(v, called);
+    addArg(v, fast);
+    if (fast_lazy) addArg(v, fast_lazy), addArg(v, fast_sub);
+    addArg(v, called);
     return _b.add(v);
 }
 

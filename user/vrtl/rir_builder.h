@@ -26,12 +26,33 @@ struct RirBuilder {
     }
     Value word(intptr_t v) { return add(f->newConst(v, IT_W, bb)); }
     Value c(uint32_t v) { return word(wide ? static_cast<intptr_t>(uint64_t{v}) : static_cast<intptr_t>(static_cast<int32_t>(v))); }
+    Value f64(int64_t bits) { return add(f->newConst(bits, IT_F64, bb)); }
     Value op(::Op o, Value a, int64_t imm = 0) {
         const Value i = f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a);
         i->imm = imm;
         return add(i);
     }
     Value op(::Op o, Value a, Value b) { return add(f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a, b)); }
+    Value fop(::Op o, Value a, Value b) { return add(f->newInst(o, IT_F64, bb, IRFunc::zeroLoc, a, b)); }
+    Value funary(::Op o, Value a) { return add(f->newInst(o, IT_F64, bb, IRFunc::zeroLoc, a)); }
+    Value fcmp(::Op o, Value a, Value b) { return add(f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a, b)); }
+    Value itof(Value a) {
+        const Value i = f->newInst(::Op::IToF, IT_F64, bb, IRFunc::zeroLoc, a);
+        i->sign = true;
+        return add(i);
+    }
+    Value fconv(u8 ty, Value a) { return add(f->newInst(::Op::FConv, ty, bb, IRFunc::zeroLoc, a)); }
+    Value bitcast(u8 ty, Value a) { return add(f->newInst(::Op::Bitcast, ty, bb, IRFunc::zeroLoc, a)); }
+    Value fload(uint32_t bytes, Value address) {
+        const Value i = f->newInst(::Op::Load, bytes == 4 ? IT_F32 : IT_F64, bb, IRFunc::zeroLoc, address);
+        i->size = static_cast<u8>(bytes);
+        return add(i);
+    }
+    void fstore(uint32_t bytes, Value address, Value v) {
+        const Value i = f->newInst(::Op::Store, IT_VOID, bb, IRFunc::zeroLoc, address, v);
+        i->size = static_cast<u8>(bytes);
+        add(i);
+    }
     Value select(Value k, Value a, Value b) { return add(f->newInst(::Op::Select, IT_W, bb, IRFunc::zeroLoc, k, a, b)); }
 
     // The low bytes of v, extended

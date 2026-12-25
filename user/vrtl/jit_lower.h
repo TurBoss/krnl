@@ -16,7 +16,8 @@ public:
     struct Calls { // functions of the module
         uint32_t load, store, condition, step, chain_sig;
     };
-    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls) : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _calls(calls) {}
+    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false)
+        : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _calls(calls), _fast_tier(fast_tier) {}
     void run();
 
 private:
@@ -54,8 +55,11 @@ private:
     void flush_flags();
     void sync_flags(); // flush_flags + copy flag slots to JitState (for vrtl_condition / exit / step)
     void sync_state(); // flush + copy GPR, budget, and flag slots to JitState (for exit / step)
+    void sync_slots_to_state(); // copy GPR, budget, x87, and flag slots to JitState (for shared exit blocks)
     Block* leaving(Value rip, bool retry, uint32_t chain_cost = 0); // a block that returns or chains from here
-    Block* retry() { return leaving(_b.c(_insn->rip), true); }
+    Block* retry();
+    Block* shared_retry();
+    Block* shared_chain();
     Value gpr(uint32_t n);
     Value reg(uint32_t n, uint32_t bytes);
     void set_reg(uint32_t n, uint32_t bytes, Value v);
@@ -64,6 +68,8 @@ private:
     Value access(Seg seg, Value offset, uint32_t bytes, bool write, Block* slow); // the host's address
     Value load(Seg seg, Value offset, uint32_t bytes);
     void store(Seg seg, Value offset, uint32_t bytes, Value v);
+    Value load_f64(Seg seg, Value offset);
+    void store_f64(Seg seg, Value offset, Value v);
     Value offset(const Insn& in);
     Place place(const Insn& in);
     Value get(const Place& p, uint32_t bytes) { return p.memory ? load(p.seg, p.offset, bytes) : reg(p.reg, bytes); }
@@ -90,6 +96,15 @@ private:
     void analyze();
     bool plain(const JitInsn& n, uint8_t live_flags); // false if the interpreter has to do it
     bool plain_0f(const JitInsn& n, uint8_t live_flags);
+    bool plain_x87(const JitInsn& n);
+    static bool supports_x87(const Insn& in);
+    void sync_x87_top();
+    Value x87_slot(Value idx);
+    Value x87_get(uint32_t i);
+    void x87_set(uint32_t i, Value v);
+    void x87_push(Value v);
+    void x87_pop();
+    void x87_cmp(Value a, Value b);
     void step(const JitInsn& n);
 
     // Control flow
@@ -108,12 +123,14 @@ private:
     const JitInsn* _insn = nullptr;
     Value _state = nullptr;
     Value _gpr_slot[kGprs]{};
-    Value _budget_slot = nullptr;
+    Value _budget_slot = nullptr, _x87_top_slot = nullptr, _x87_tmp_slot = nullptr;
     Value _flag_slot[4]{};
-    Value _direct_ram = nullptr, _direct_end = nullptr, _high_end = nullptr, _code_map = nullptr, _page_map = nullptr, _vga_direct = nullptr;
+    Value _direct_ram = nullptr, _direct_end = nullptr, _high_end = nullptr, _code_map = nullptr, _page_map = nullptr, _vga_direct = nullptr, _lines_base = nullptr;
     Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
     uint8_t _used_gprs = 0xFF, _written_gprs = 0xFF;
-    bool _uses_mem = true, _uses_flags = true, _writes_flags = true;
+    bool _uses_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _fast_tier = false;
+    Block *_retry_bb = nullptr, *_chain_bb = nullptr;
+    Value _chain_rip_slot = nullptr;
     std::vector<uint8_t> _live_flags{};
     Env _env{};
     std::vector<Block*> _blocks{};

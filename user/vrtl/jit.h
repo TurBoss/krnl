@@ -70,6 +70,7 @@ struct Region {
     std::unique_ptr<JitImage> image;
     void (*code)(JitState*) = nullptr;
     uint32_t changed = 0, wait = 0, entries = 0; // how often its code has, requests until retranslate, and tier-1 entries
+    uint64_t executed = 0;
     uint8_t tier = 0;
     uint64_t verified_gen = 0;
 };
@@ -104,7 +105,7 @@ public:
         const CacheEntry& e = _cache[cache_index(k)];
         Region* const r = e.region;
         if (e.gen != _code_gen || !r || !(e.key == k) || r->verified_gen != _code_gen || r->last > cs_limit) return nullptr;
-        if (r->tier == 1 && ++r->entries == kTier2Hot) return nullptr; // promote to Tier 2 via enter()
+        if (r->tier == 1 && r->executed >= kTier2Insns) return nullptr; // promote to Tier 2 via enter()
         JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
         d.tag = state.dispatch_tag | r->rip;
         d.code = r->code;
@@ -122,10 +123,12 @@ public:
         if (_patched.size() < kMaxPatched) _patched.insert(va);
     }
     void invalidate_code() { ++_code_gen, ++_counts.invalidations, clear_dispatch(); }
+    uint32_t translate_gen() const { return _translate_gen; }
     void invalidate_page(uint64_t gpa);
     void clear();
     bool code_page(uint64_t gpa) const { return gpa / kPage < _code_pages.size() && _code_pages[gpa / kPage]; }
     bool has_code_va(uint32_t va) const { return _code_vas.count(va >> JitState::kPageShift) != 0; }
+    const std::unordered_map<uint32_t, uint64_t>& code_vas() const { return _code_vas; }
     bool has_code_bytes(uint64_t gpa, uint32_t bytes) const;
     struct Counts {
         uint32_t translated = 0, failed = 0;
@@ -139,7 +142,8 @@ public:
     }
 
 private:
-    static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 96, kRegionInsns = 256, kTier2Hot = 256, kCacheSize = 8192;
+    static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 48, kRegionInsns = 128, kCacheSize = 8192;
+    static constexpr uint64_t kTier2Insns = 4194304;
     static constexpr size_t kMaxRegions = 16384, kMaxPatched = 2048;
 
     struct Key {
@@ -169,6 +173,7 @@ private:
     Interpreter& _i;
     Counts _counts{};
     uint64_t _code_gen = 1;
+    uint32_t _translate_gen = 1;
     CacheEntry _cache[kCacheSize]{};
     struct DispatchCtx {
         uint32_t base, limit, id;
@@ -179,7 +184,7 @@ private:
     uint32_t _next_dispatch_id = 1;
     std::unordered_map<Key, std::unique_ptr<Region>, Hash> _regions{};
     std::unordered_set<uint32_t> _patched{};
-    std::unordered_set<uint32_t> _code_vas{}; // addresses of such instructions
+    std::unordered_map<uint32_t, uint64_t> _code_vas{}; // addresses of such instructions
     std::vector<uint8_t> _code_pages{};      // by guest physical page
     std::vector<uint8_t> _code_map{};        // 64-byte code map for direct RAM
     std::unordered_map<uint32_t, std::array<uint8_t, kPage / 8u>> _page_bits{}; // exact 1-bit-per-byte immutable code map

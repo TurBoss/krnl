@@ -22,38 +22,53 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
     if (_shape.mode == 4 && (_shape.direct & 3u) == 3u) {
         // 32-bit flat/DPMI code: direct RAM for BOTH [0, 0xA0000) AND [0x100000, ram_size); only VGA/ROM hole [0x9FFFD, 0x100000) goes to slow.
         Block *const in_ram = _b.block(), *const not_hole = _b.block();
-        _b.br(is(::Op::LtU, va, _high_end), in_ram, slow, RirBuilder::kLikely);
+        const Value lim = bytes <= 4 ? _high_end : _b.op(::Op::Sub, _high_end, _b.c(bytes - 4u));
+        _b.br(is(::Op::LtU, va, lim), in_ram, slow, RirBuilder::kLikely);
         _b.bb = in_ram;
-        const Value hole = _b.zext(_b.op(::Op::Sub, va, _b.c(0x9FFFDu)), 4);
-        _b.br(is(::Op::LtU, hole, _b.c(0x60003u)), slow, not_hole, 1);
+        const uint32_t hole_lo = 0xA0000u - (bytes - 1u);
+        const Value hole = _b.zext(_b.op(::Op::Sub, va, _b.c(hole_lo)), 4);
+        _b.br(is(::Op::LtU, hole, _b.c(0x100000u - hole_lo)), slow, not_hole, 1);
         _b.bb = not_hole;
         if (write) {
             Block* const clean = _b.block();
             const Value mark = _b.load(1, _b.op(::Op::Add, _page_map, _b.op(::Op::ShrL, va, _b.c(Jit::kCodeGranuleShift))));
             _b.br(is(::Op::Eq, mark, _b.c(0)), clean, slow, RirBuilder::kLikely);
             _b.bb = clean;
+            if (bytes > 4) {
+                Block* const clean2 = _b.block();
+                const Value mark2 = _b.load(1, _b.op(::Op::Add, _page_map, _b.op(::Op::ShrL, _b.sum(va, _b.c(bytes - 1u)), _b.c(Jit::kCodeGranuleShift))));
+                _b.br(is(::Op::Eq, mark2, _b.c(0)), clean2, slow, RirBuilder::kLikely);
+                _b.bb = clean2;
+            }
         }
         return _b.op(::Op::Add, _direct_ram, va);
     }
     if (_shape.direct & 1u) {
         Block* const in_ram = _b.block();
-        _b.br(is(::Op::LtU, va, _direct_end), in_ram, slow, RirBuilder::kLikely);
+        const Value lim = bytes <= 4 ? _direct_end : _b.op(::Op::Sub, _direct_end, _b.c(bytes - 4u));
+        _b.br(is(::Op::LtU, va, lim), in_ram, slow, RirBuilder::kLikely);
         _b.bb = in_ram;
         if (write) {
             Block* const clean = _b.block();
             const Value mark = _b.load(1, _b.op(::Op::Add, _code_map, _b.op(::Op::ShrL, va, _b.c(Jit::kCodeGranuleShift))));
             _b.br(is(::Op::Eq, mark, _b.c(0)), clean, slow, RirBuilder::kLikely);
             _b.bb = clean;
+            if (bytes > 4) {
+                Block* const clean2 = _b.block();
+                const Value mark2 = _b.load(1, _b.op(::Op::Add, _code_map, _b.op(::Op::ShrL, _b.sum(va, _b.c(bytes - 1u)), _b.c(Jit::kCodeGranuleShift))));
+                _b.br(is(::Op::Eq, mark2, _b.c(0)), clean2, slow, RirBuilder::kLikely);
+                _b.bb = clean2;
+            }
         }
         return _b.op(::Op::Add, _direct_ram, va);
     }
     static_assert(sizeof(JitState::Line) == 16);
     const Value index = _b.op(::Op::And, _b.op(::Op::ShrL, va, _b.c(JitState::kPageShift - 4u)), _b.c((JitState::kLines - 1u) << 4));
-    const Value line = _b.op(::Op::Add, _b.at(_state, offsetof(JitState, lines)), index);
+    const Value line = _b.op(::Op::Add, _lines_base, index);
     const Value tag = _b.load(4, _b.at(line, write ? offsetof(JitState::Line, store) : offsetof(JitState::Line, load)));
     const Value last = bytes == 1 ? va : _b.sum(va, _b.c(bytes - 1u)), page = _b.op(::Op::And, last, _b.c(0u - (1u << JitState::kPageShift)));
     Block* const fast = _b.block();
-    _b.br(is(::Op::Eq, tag, page), fast, slow);
+    _b.br(is(::Op::Eq, tag, page), fast, slow, RirBuilder::kLikely);
     _b.bb = fast;
     return _b.op(::Op::Add, _b.load(sizeof(uintptr_t), _b.at(line, offsetof(JitState::Line, host))), va);
 }
@@ -92,6 +107,46 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
         _b.bb = call_slow;
     }
     _b.call(_calls.store, {_state, _b.c(seg), offset, _b.c(bytes), v}, false);
+    _b.br(kept(4, offsetof(JitState, failed)), retry(), join, 1);
+    _b.bb = join;
+}
+
+Value Lowering::load_f64(Seg seg, Value offset) {
+    Block *const slow = _b.block(), *const join = _b.block();
+    const Value fast = _b.fload(8, access(seg, offset, 8, false, slow));
+    _b.br(join);
+    _b.bb = slow;
+    const Value lo = _b.call(_calls.load, {_state, _b.c(seg), offset, _b.c(4)}, true);
+    Block* const hi_bb = _b.block();
+    _b.br(kept(4, offsetof(JitState, failed)), retry(), hi_bb, 1);
+    _b.bb = hi_bb;
+    const Value hi = _b.call(_calls.load, {_state, _b.c(seg), _b.sum(offset, _b.c(4)), _b.c(4)}, true);
+    Block* const ok_bb = _b.block();
+    _b.br(kept(4, offsetof(JitState, failed)), retry(), ok_bb, 1);
+    _b.bb = ok_bb;
+    _b.store(4, _x87_tmp_slot, lo);
+    _b.store(4, _b.at(_x87_tmp_slot, 4), hi);
+    const Value called = _b.fload(8, _x87_tmp_slot);
+    _b.br(join);
+    _b.bb = join;
+    const Value v = _b.f->newInst(::Op::Phi, IT_F64, join);
+    addArg(v, fast), addArg(v, called);
+    return _b.add(v);
+}
+
+void Lowering::store_f64(Seg seg, Value offset, Value v) {
+    Block *const slow = _b.block(), *const join = _b.block();
+    _b.fstore(8, access(seg, offset, 8, true, slow), v);
+    _b.br(join);
+    _b.bb = slow;
+    _b.fstore(8, _x87_tmp_slot, v);
+    const Value lo = _b.load(4, _x87_tmp_slot);
+    const Value hi = _b.load(4, _b.at(_x87_tmp_slot, 4));
+    _b.call(_calls.store, {_state, _b.c(seg), offset, _b.c(4), lo}, false);
+    Block* const hi_bb = _b.block();
+    _b.br(kept(4, offsetof(JitState, failed)), retry(), hi_bb, 1);
+    _b.bb = hi_bb;
+    _b.call(_calls.store, {_state, _b.c(seg), _b.sum(offset, _b.c(4)), _b.c(4), hi}, false);
     _b.br(kept(4, offsetof(JitState, failed)), retry(), join, 1);
     _b.bb = join;
 }

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "jit_lower.h"
+#include "hw/x86_regs.h"
 
 #include <stddef.h>
 
@@ -116,6 +117,17 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         return true;
     }
     switch (op) {
+    case 0x06: case 0x0E: case 0x16: case 0x1E: {
+        constexpr size_t kSegOff[] = {offsetof(abi::x86::VmRegs, es), offsetof(abi::x86::VmRegs, cs), offsetof(abi::x86::VmRegs, ss), offsetof(abi::x86::VmRegs, ds)};
+        push(bytes, kept(2, offsetof(JitState, g) + kSegOff[op >> 3 & 3u]));
+        return true;
+    }
+    case 0xFC: case 0xFD: {
+        const size_t rf = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+        const Value f = kept(4, rf);
+        keep(4, rf, op == 0xFC ? _b.op(::Op::And, f, _b.c(~static_cast<uint32_t>(hw::kEflagsDf))) : _b.op(::Op::Or, f, _b.c(static_cast<uint32_t>(hw::kEflagsDf))));
+        return true;
+    }
     case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
     case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:
         set_reg(in.rm, bytes, count(reg(in.rm, bytes), bytes, op & 8u, flags, (live_flags & kCf) != 0));
@@ -279,6 +291,8 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         set_reg(kDx, 4, _b.zext(r, 4));
         return true;
     }
+    case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
+        return (_shape.direct & 8u) && plain_x87(n);
     case 0xFE: case 0xFF: {
         const Place p = place(in);
         if (which < 2) {
@@ -312,6 +326,11 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         return true;
     }
     switch (op) {
+    case 0xA0: case 0xA8: {
+        const size_t off = op == 0xA0 ? offsetof(abi::x86::VmRegs, fs) : offsetof(abi::x86::VmRegs, gs);
+        push(bytes, kept(2, offsetof(JitState, g) + off));
+        return true;
+    }
     case 0xA4: case 0xAC:
         if (n.patched || bytes != 4 || !(in.imm & 31)) return false;
         shift_double(in, live_flags);
@@ -356,6 +375,205 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         set_reg(in.reg, bytes, op & 8u ? _b.zext(_b.sext(v, from), bytes) : v);
         return true;
     }
+    case 0xBC: case 0xBD: {
+        if (live_flags || bytes != 4) return false;
+        const Value v = get(place(in), 4);
+        const Value bit = op == 0xBC ? _b.op(::Op::Ctz, v, 32) : _b.op(::Op::Sub, _b.c(31), _b.op(::Op::Clz, v, 32));
+        set_reg(in.reg, 4, _b.select(is(::Op::Ne, v, _b.c(0)), bit, reg(in.reg, 4)));
+        return true;
+    }
+    default: return false;
+    }
+}
+
+bool Lowering::supports_x87(const Insn& in) {
+    const uint32_t op = in.op, r = in.reg & 7u, rm = in.rm & 7u;
+    const bool mem = in.mod != 3;
+    switch (op) {
+    case 0xD8: return true;
+    case 0xD9:
+        if (mem) return r == 0 || r == 2 || r == 3;
+        if (r <= 1) return true;
+        {
+            const uint32_t sub = r << 3 | rm;
+            return sub == 0x10 || sub == 0x20 || sub == 0x21 || sub == 0x24 || sub == 0x28 || sub == 0x2E || sub == 0x3A;
+        }
+    case 0xDA: return mem || (r == 5 && rm == 1);
+    case 0xDB: return mem && r == 0;
+    case 0xDC: return mem || (r != 2 && r != 3);
+    case 0xDD: return mem ? (r == 0 || r == 2 || r == 3) : (r >= 2 && r <= 5);
+    case 0xDE: return mem || (r == 3 && rm == 1) || (r != 2 && r != 3);
+    case 0xDF: return (mem && r == 0) || (!mem && r == 4 && rm == 0);
+    default: return false;
+    }
+}
+
+Value Lowering::x87_slot(Value idx) {
+    const Value base = _b.at(_state, static_cast<uint32_t>(offsetof(JitState, x87) + offsetof(X87, st)));
+    return _b.op(::Op::Add, base, _b.op(::Op::Shl, _b.op(::Op::And, idx, _b.c(7)), _b.c(3)));
+}
+
+Value Lowering::x87_get(uint32_t i) {
+    const Value top = _b.load(4, _x87_top_slot);
+    return _b.fload(8, x87_slot(i ? _b.op(::Op::Add, top, _b.c(i)) : top));
+}
+
+void Lowering::x87_set(uint32_t i, Value v) {
+    const Value top = _b.load(4, _x87_top_slot);
+    _b.fstore(8, x87_slot(i ? _b.op(::Op::Add, top, _b.c(i)) : top), v);
+}
+
+void Lowering::x87_push(Value v) {
+    const Value nt = _b.op(::Op::And, _b.op(::Op::Sub, _b.load(4, _x87_top_slot), _b.c(1)), _b.c(7));
+    _b.store(4, _x87_top_slot, nt);
+    _b.fstore(8, x87_slot(nt), v);
+}
+
+void Lowering::x87_pop() {
+    _b.store(4, _x87_top_slot, _b.op(::Op::And, _b.op(::Op::Add, _b.load(4, _x87_top_slot), _b.c(1)), _b.c(7)));
+}
+
+void Lowering::x87_cmp(Value a, Value b) {
+    const Value lt = _b.fcmp(::Op::FLt, a, b);
+    const Value eq = _b.fcmp(::Op::FEq, a, b);
+    const Value gt = _b.fcmp(::Op::FLt, b, a);
+    const Value un = _b.op(::Op::Xor, _b.op(::Op::Or, _b.op(::Op::Or, lt, eq), gt), _b.c(1));
+    const Value cc = _b.op(::Op::Or, _b.op(::Op::Or, _b.op(::Op::Shl, lt, _b.c(8)), _b.op(::Op::Shl, eq, _b.c(14))),
+                           _b.select(un, _b.c(0x4500u), _b.c(0)));
+    const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw);
+    const Value sw = _b.op(::Op::And, kept(2, sw_off), _b.c(0xB8FFu));
+    keep(2, sw_off, _b.op(::Op::Or, sw, cc));
+}
+
+bool Lowering::plain_x87(const JitInsn& n) {
+    const Insn& in = n.in;
+    if (!supports_x87(in)) return false;
+    const uint32_t op = in.op, r = in.reg & 7u, rm = in.rm & 7u;
+    const bool mem = in.mod != 3;
+    auto arith = [&](uint32_t kind, Value a, Value b) -> Value {
+        switch (kind) {
+        case 0: return _b.fop(::Op::FAdd, a, b);
+        case 1: return _b.fop(::Op::FMul, a, b);
+        case 4: return _b.fop(::Op::FSub, a, b);
+        case 5: return _b.fop(::Op::FSub, b, a);
+        case 6: return _b.fop(::Op::FDiv, a, b);
+        case 7: return _b.fop(::Op::FDiv, b, a);
+        default: return a;
+        }
+    };
+    auto ld_f32 = [&]() -> Value { return _b.fconv(IT_F64, _b.bitcast(IT_F32, load(in.seg, offset(in), 4))); };
+    auto ld_i32 = [&]() -> Value { return _b.itof(_b.sext(load(in.seg, offset(in), 4), 4)); };
+    auto ld_i16 = [&]() -> Value { return _b.itof(_b.sext(load(in.seg, offset(in), 2), 2)); };
+
+    switch (op) {
+    case 0xD8: {
+        const Value b = mem ? ld_f32() : x87_get(rm);
+        if (r == 2 || r == 3) {
+            x87_cmp(x87_get(0), b);
+            if (r == 3) x87_pop();
+        } else {
+            x87_set(0, arith(r, x87_get(0), b));
+        }
+        return true;
+    }
+    case 0xD9:
+        if (mem) {
+            if (r == 0) x87_push(ld_f32());
+            else {
+                const Value bits = _b.bitcast(IT_W, _b.fconv(IT_F32, x87_get(0)));
+                store(in.seg, offset(in), 4, bits);
+                if (r == 3) x87_pop();
+            }
+        } else if (r == 0) {
+            x87_push(x87_get(rm));
+        } else if (r == 1) {
+            const Value a = x87_get(0), b = x87_get(rm);
+            x87_set(0, b), x87_set(rm, a);
+        } else {
+            switch (r << 3 | rm) {
+            case 0x10: break;
+            case 0x20: x87_set(0, _b.funary(::Op::FNeg, x87_get(0))); break;
+            case 0x21: x87_set(0, _b.funary(::Op::FAbs, x87_get(0))); break;
+            case 0x24: x87_cmp(x87_get(0), _b.f64(0)); break;
+            case 0x28: x87_push(_b.f64(0x3FF0000000000000LL)); break;
+            case 0x2E: x87_push(_b.f64(0)); break;
+            case 0x3A: x87_set(0, _b.funary(::Op::FSqrt, x87_get(0))); break;
+            default: return false;
+            }
+        }
+        return true;
+    case 0xDA:
+        if (mem) {
+            const Value b = ld_i32();
+            if (r == 2 || r == 3) {
+                x87_cmp(x87_get(0), b);
+                if (r == 3) x87_pop();
+            } else {
+                x87_set(0, arith(r, x87_get(0), b));
+            }
+        } else { // FUCOMPP
+            x87_cmp(x87_get(0), x87_get(1));
+            x87_pop(), x87_pop();
+        }
+        return true;
+    case 0xDB:
+        x87_push(ld_i32());
+        return true;
+    case 0xDC:
+        if (mem) {
+            const Value b = load_f64(in.seg, offset(in));
+            if (r == 2 || r == 3) {
+                x87_cmp(x87_get(0), b);
+                if (r == 3) x87_pop();
+            } else {
+                x87_set(0, arith(r, x87_get(0), b));
+            }
+        } else {
+            constexpr uint32_t kMap[] = {0, 1, 0, 0, 5, 4, 7, 6};
+            x87_set(rm, arith(kMap[r], x87_get(rm), x87_get(0)));
+        }
+        return true;
+    case 0xDD:
+        if (mem) {
+            if (r == 0) x87_push(load_f64(in.seg, offset(in)));
+            else {
+                store_f64(in.seg, offset(in), x87_get(0));
+                if (r == 3) x87_pop();
+            }
+        } else if (r == 2 || r == 3) {
+            x87_set(rm, x87_get(0));
+            if (r == 3) x87_pop();
+        } else {
+            x87_cmp(x87_get(0), x87_get(rm));
+            if (r == 5) x87_pop();
+        }
+        return true;
+    case 0xDE:
+        if (mem) {
+            const Value b = ld_i16();
+            if (r == 2 || r == 3) {
+                x87_cmp(x87_get(0), b);
+                if (r == 3) x87_pop();
+            } else {
+                x87_set(0, arith(r, x87_get(0), b));
+            }
+        } else if (r == 3 && rm == 1) { // FCOMPP
+            x87_cmp(x87_get(0), x87_get(1));
+            x87_pop(), x87_pop();
+        } else {
+            constexpr uint32_t kMap[] = {0, 1, 0, 0, 5, 4, 7, 6};
+            x87_set(rm, arith(kMap[r], x87_get(rm), x87_get(0)));
+            x87_pop();
+        }
+        return true;
+    case 0xDF:
+        if (mem) {
+            x87_push(ld_i16());
+        } else { // FNSTSW AX
+            sync_x87_top();
+            set_reg(kAx, 2, kept(2, offsetof(JitState, x87) + offsetof(X87, sw)));
+        }
+        return true;
     default: return false;
     }
 }

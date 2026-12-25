@@ -37,14 +37,22 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
             a = kKvmNopIoDelay | kKvmClock2 | kKvmClockStable;
         }
     } else if (_vm.software()) {
-        // Software 32-bit x86 CPU: present a clean i586/i686 feature set without SSE/PAE/SEP/LM.
+        // Software 32-bit x86 CPU: present a clean i586 feature set + leaf 0x15 TSC frequency.
         a = b = c = d = 0;
         if (leaf == 0) {
-            a = 1;
+            a = 0x15;
             memcpy(&b, "Genu", 4), memcpy(&d, "ineI", 4), memcpy(&c, "ntel", 4);
         } else if (leaf == 1) {
             a = 0x00000583; // family 5, model 8, stepping 3
             d = bits(0, 3, 4, 8); // FPU, PSE, TSC, CX8
+        } else if (leaf == 0x15) {
+            a = 1;
+            b = 100;
+            c = _machine.tsc_khz() * 10u;
+        }
+        if (leaf >= 2 && leaf < kHypervisor) {
+            r.rax = a, r.rbx = b, r.rcx = c, r.rdx = d;
+            return;
         }
     } else if (leaf > kMaxExtended || (leaf > kMaxLeaf && leaf < kExtended)) {
         a = b = c = d = 0;
@@ -64,7 +72,7 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
     }
     switch (leaf) {
     case 0:
-        if (_vm.software()) a = 1;
+        if (_vm.software()) a = 0x15;
         else if (a > kMaxLeaf || apic) a = kMaxLeaf;
         break;
     case 1: {

@@ -39,6 +39,7 @@ constexpr uint64_t kPage = 1ull << JitState::kPageShift;
 
 uintptr_t JitCalls::load(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes) {
     Interpreter& i = *s->interpreter;
+    i._pf_fault = false;
     const uint32_t n = static_cast<uint32_t>(bytes);
     const uint64_t va = i.linear(static_cast<Seg>(seg), offset, n, false);
     if (const Interpreter::Page* const p = i.planes(va, n, false)) {
@@ -55,6 +56,7 @@ uintptr_t JitCalls::load(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t
 
 void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes, uintptr_t v) {
     Interpreter& i = *s->interpreter;
+    i._pf_fault = false;
     const uint32_t n = static_cast<uint32_t>(bytes);
     const uint64_t va = i.linear(static_cast<Seg>(seg), offset, n, true);
     if (const Interpreter::Page* const p = i.planes(va, n, true)) {

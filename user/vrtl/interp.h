@@ -21,7 +21,7 @@ class Machine;
 
 class Interpreter {
 public:
-    static constexpr uint32_t kHot = 2048, kSoftHot = 256; // times until an instruction's region is translated
+    static constexpr uint32_t kHot = 2048, kSoftHot = 512; // times until an instruction's region is translated
 
     Interpreter(Machine& machine, Cpu& cpu, uint32_t hot = kHot) : _machine(machine), _cpu(cpu), _hot(hot) { _state.interpreter = this; } // hot 0: never
 
@@ -43,11 +43,12 @@ private:
 
     // About as many instructions as an exit costs time
     static constexpr uint32_t kLinger = 256, kClock = 1024, kSoftClock = 65536;
-    static constexpr size_t kPages = 512, kInsns = 4096;
+    static constexpr size_t kPages = 2048, kInsns = 4096;
 
     struct Page {
         uint64_t va = ~0ull, gpa = 0;
         uint8_t* host = nullptr; // or a device
+        uint32_t gen = 0;
         bool write = false;
         Vga* planes = nullptr; // the device, if it is the VGA's planes and needs no lock
     };
@@ -56,7 +57,7 @@ private:
         uint8_t mode = 0;
         uint8_t bytes[kMaxInsn]{};
         Insn insn{};
-        uint32_t hits = 0;
+        uint32_t hits = 0, checked_gen = 0;
         JitShape shape{};
         Region* region = nullptr;
     };
@@ -74,6 +75,8 @@ private:
     uint64_t load(uint64_t va, uint32_t bytes);
     void store(uint64_t va, uint32_t bytes, uint64_t v);
     void flush();
+    void flush_tlb();
+    void update_cpl();
     void fill(uint64_t va); // the line of translated code
     size_t code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxInsn]); // bytes of code at p, or 0
     Cached* fetch();
@@ -116,17 +119,17 @@ private:
     abi::x86::VmRegs& _g = _state.g;
     Jit _jit{*this};
     JitShape _shape{};
-    uint8_t _mode = 0, _stack = 0; // bytes of addresses in the code and stack segments
+    uint8_t _mode = 0, _stack = 0, _cpl = 0; // bytes of addresses in the code and stack segments, active TLB ring (0=sup, 1=user)
     bool _ok = true, _device = false, _last = false, _supervisor = false;
     bool _pf_fault = false, _fault = false, _fault_has_err = false;
     uint32_t _pf_err = 0, _fault_vec = 0, _fault_err = 0;
     uint64_t _pf_va = 0, _cr2 = 0, _dr[8]{};
     bool _region_changed = false; // by an instruction that the interpreter carries out for translated code
     uint64_t _tlb_cr0 = 0, _tlb_cr3 = 0, _tlb_cr4 = 0, _tlb_efer = 0;
-    uint32_t _tlb_map_gen = 0;
-    std::vector<Page> _pages{};
+    uint32_t _tlb_map_gen = 0, _tlb_gen = 1;
+    std::vector<Page> _pages[2]{};
     std::vector<Cached> _insns{};
-    X87 _x87{};
+    X87& _x87 = _state.x87;
 };
 
 } // namespace vrtl

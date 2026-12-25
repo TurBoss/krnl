@@ -6,6 +6,8 @@
 
 #include "abi/vm.h"
 #include "abi/vm_x86.h"
+#include "libc/string.h"
+#include "x87.h"
 
 #include <stdint.h>
 
@@ -18,7 +20,8 @@ struct Region;
 enum class FlagOp : uint8_t { kNone, kAdd, kSub, kLogic, kInc, kDec, kShl, kShr, kSar, kShld, kShrd, kProduct };
 
 struct JitState {
-    static constexpr uint32_t kPageShift = 12, kLines = 1024, kNoPage = 1, kDispatchSize = 8192;
+    static constexpr uint32_t kPageShift = 12, kLines = 2048, kNoPage = 0xFFFFFFFFu, kDispatchSize = 8192;
+    static constexpr uint32_t line_index(uint32_t tag) { return (tag >> kPageShift) & (kLines - 1u); }
 
     // Offsets below the ends need no more checks for accesses of up to 4 bytes.
     struct Segment {
@@ -43,10 +46,10 @@ struct JitState {
     uint32_t failed = 0; // the access has to be left to the interpreter
     uint32_t retry = 0;  // the code returned before an instruction that the interpreter has to carry out
     Segment segments[6]{};
-    Line lines[kLines]{};
+    Line* lines = tlb[0]; // active CPL TLB (tlb[0]=supervisor, tlb[1]=user)
     uint8_t* direct_ram = nullptr;
-    const uint8_t* code_map = nullptr; // 1 byte per 64 bytes of [0, ram_size), non-zero if code overlaps [va, va+3]
-    const uint8_t* page_map = nullptr; // 1 byte per 64 bytes of [0, ram_size) for high RAM stores
+    const uint8_t* code_map = nullptr; // 1 byte per 16 bytes of [0, ram_size), non-zero if code overlaps [va, va+3]
+    const uint8_t* page_map = nullptr; // 1 byte per 16 bytes of [0, ram_size) for high RAM stores
     const void* vga_direct = nullptr;  // points to Vga::Direct when single-CPU Mode X inline writes allowed
     Dispatch* dispatch = nullptr;      // kDispatchSize entries for direct/indirect Op::CallInd tail-call chaining
     uintptr_t dispatch_tag = 0;        // high 32 bits = active (cs.base, cs.limit, shape) ID on 64-bit hosts
@@ -54,11 +57,12 @@ struct JitState {
     uint32_t high_end = 0;             // va < high_end is contiguous RAM (0..0xA0000 and 0x100000..ram_size)
     Interpreter* interpreter = nullptr;
     const Region* region = nullptr; // that runs
+    X87 x87{};
+    Line tlb[2][kLines]{};
 
     void settle(); // brings g.rflags up to date
-    void flush() {
-        for (Line& l : lines) l = Line{};
-    }
+    void select_tlb(bool user) { lines = tlb[user ? 1 : 0]; }
+    void flush() { memset(tlb, 0xFF, sizeof(tlb)); }
 };
 
 // Called by translated code
