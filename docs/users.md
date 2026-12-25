@@ -41,6 +41,10 @@ privileged (bound to a PCI device) and exist only there are e1000-drv, virtio-ne
 virtio-input-drv, bochs-vbe-drv and virtio-gpu-drv; none of them starts unattended (no "auto" in the manifest, and neither
 init nor acpi-srv asks for them), so devmgr starts them only for such a writer. The USB network drivers get no PCI device and
 no privilege cap and load from there as other drivers.
+Before an ext2-only privileged driver may get "auto" and start unattended, it needs a hashed trust list: devmgr hashes the
+binary it read into memory and spawns from that buffer, the list of names and SHA-256 sums is part of the boot modules and made
+by the same make target as the ext2 image, a mismatch is logged and refused, and the SHA-256 is in-tree code tested with the
+standard vectors.
 
 ## Files
 
