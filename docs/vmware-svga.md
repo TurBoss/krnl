@@ -201,9 +201,19 @@ word in cb15).
   primitive order); points and lines face front.
   Line mode goes to D3D's wireframe only where that is GL's: whole triangles without edge flags (D3D draws every edge)
   and lines the device draws as GL does; point mode and the other line modes go through the driver's GS.
-  `pipe_draw_supported` declines: geometry and tessellation stages, stream output of vertex streams other than 0 or
-  of more than 64 entries, multiview, polygon modes whose GS would write more than 1024 scalars (85 per vertex),
-  depth bounds.
+  `pipe_draw_supported` declines: tessellation stages, stream output of vertex streams other than 0 or of more than
+  64 entries, multiview, polygon modes whose GS would write more than 1024 scalars (85 per vertex), depth bounds.
+- **Geometry shaders** (`kPipeFeatGeometry`): a GL program's GS through `sm4.cc` (D3D10's limits: 1024 vertices and
+  scalars of output, no instancing); the VS before it passes position and distances unconverted, the GS converts them
+  at each emit. It takes GL's input primitive (GL 4.6 section 11.3.1) with the adjacency topologies T:1145-1157; fans
+  and triangle strips under the first vertex convention go as lists in GL's vertex order (`expand()`), which D3D's strip
+  order has with the last convention only. Declined: quads and polygons, edge flags, output the device does not
+  rasterize as GL (`expansion()` of its points, line strips or triangle strips: no driver GS after it), adjacency
+  without a GS, adjacency lists needing restart or byte indices. Stream output then captures the GS's output (its raw
+  copies), `kPrimsGenerated` counts geometryShaderPrimitives in device intervals of their own.
+- **Layered targets**: render and depth views of all layers of the targets (D:939-947, one layer count per draw as
+  D3D10's views); the GS's layer goes to `SV_RenderTargetArrayIndex`, nowhere without layered targets
+  (`Sm4Key::no_layer`, GL 4.6 section 9.8). Clears: each layer's view, rectangles on each layer where masked.
 - **Stream output** (`kPipeFeatStreamOut`): GL's transform feedback of the VS as `DX_DEFINE_STREAMOUTPUT` (D:1466-1503,
   one entry per declaration, the strides of the buffers; gaps inside a vertex need SM5, entries without a register as
   Mesa's svga_pipe_streamout.c:181-201) and `DX_SET_SOTARGETS` (D:521-533) at the range's start, or offset ~0 to go on
@@ -216,7 +226,7 @@ word in cb15).
   where the driver's GS changes the primitives, both faces are culled, the faces take two passes or discard is on,
   a captured pass of its own comes first, without driver GS and with an empty scissor rectangle.
 - **Queries** (`query.cc`): `kSamplesPassed` as `OCCLUSION64`, `kPrimsGenerated` as `PIPELINESTATS`
-  inputAssemblyPrimitives, `kPrimsWritten` as `SOSTATS` (T:1293-1311, D:437-479), `kFence` by the command buffer's
+  inputAssemblyPrimitives (geometryShaderPrimitives with a GS), `kPrimsWritten` as `SOSTATS` (T:1293-1311, D:437-479), `kFence` by the command buffer's
   sequence number. A pipe query sums device intervals: `query_sync` ends or begins them before each draw command by
   what the draw counts (`count_samples`, `count_prims`), so clears, blits, resolves and the driver's own passes count
   nothing. Device queries are defined once per type and reused once their result is in; their slots (state, then the
@@ -308,14 +318,18 @@ cull and point size among the outputs, ranges cut short, draws from the start, a
 rasterizer discard) and samples and primitive queries over another third; buffers are compared byte for byte with the
 bytes around them, primitive counts exactly, samples within the pixels the driver's GS moves; a fourth one gives a
 quarter of the scenes a buffer texture (`dx-texbuf`: 12 formats, float, integer and normalized, at an element offset
-in its BO, fetched by the FS). Then random blits and copies the same way, half of them through the GL 3.0 and 3.1
+in its BO, fetched by the FS), and a fifth one a GL program's GS to a quarter of the draws (`dx-gs`: the primitive,
+its vertices and centre as points, its outline as a line strip, or the primitive and a moved copy; a fourth on
+adjacency topologies, a third writing a layer to targets without layers; three in four with the raster state the
+device draws its output with). Then random blits and copies the same way, half of them through the GL 3.0 and 3.1
 formats (`dx-formats`: from and to the norm, snorm, float and packed float ones, between integer formats of one kind;
 one unit in the last place of the target apart, filtered ones 1/255), a draw to an integer target with blending
-asked for, and random vertex programs through emitter, decoder and interpreter. A draw the driver leaves out (no
+asked for, a 2D array target of three layers cleared whole, cleared through a colour mask and drawn by a GS to the
+layer of each primitive, and random vertex programs through emitter, decoder and interpreter. A draw the driver leaves out (no
 whole primitive) must leave the reference unchanged. Draws with smooth lines write no depth: their lines overlap by
 a pixel's fringe at shared vertices and crossings, at depths that differ in the last bits in either pipeline.
 `test/run_sm4.sh` tests the decoder alone (1252 checks, 16000 fuzzed streams, a GS run on the interpreter).
-`run_svga.sh 3000 5` (69714 checks): 750 scenes, 1876 draws (1037 through the driver's GS, 55 in two face passes, 244
+`run_svga.sh 3000 5` (70798 checks): 750 scenes, 1876 draws (1037 through the driver's GS, 55 in two face passes, 244
 stippled strips and loops), 749 exact, 4 of 3.3 M pixels apart; 263 scenes with stream output (482 draws, 86 appended,
 97 discarded, 193 filling a buffer), 251 with queries (1303 device intervals), all samples alike; 187 scenes with the line
 devcaps, 448 draws (121 through the GS, 14 in two face passes, 57 stippled strips), all 0.8 M pixels the same; 187
@@ -336,7 +350,8 @@ UNVERIFIED (only the model answers them):
 
 - SV_VertexID without BaseVertexLocation and StartVertexLocation; SV_Position.w as the clip w;
 - clip distances numbered by register rank; GL_CLAMP taken as clamp to edge; texel buffer views at an element;
-- layered clears and layered targets on the draw path (declined); translated draws over 512 KiB (declined);
+- layered views and `SV_RenderTargetArrayIndex`; adjacency topologies; geometryShaderPrimitives of the pipeline
+  statistics; translated draws over 512 KiB (declined);
 - destroying state objects and shaders the context binds after unbinding them in the same buffer;
 - 2D array shader resource views of cube map surfaces (blit sources; D3D11 allows them);
 - multisampling: `DEFINE_GB_SURFACE_V3` and `DX_RESOLVE_COPY` (layouts C:1189-1200, D:677-683), that

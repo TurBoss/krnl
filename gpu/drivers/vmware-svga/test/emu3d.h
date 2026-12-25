@@ -63,7 +63,7 @@ struct Gb3d {
         }
     };
     std::map<uint32_t, Surface> surfaces;
-    struct View { uint32_t sid, fmt, dim = 3, level = 0, layer = 0; };
+    struct View { uint32_t sid, fmt, dim = 3, level = 0, layer = 0, layers = 1; };
     struct Context { uint32_t mob = kInvalid, cot_mob[12], cot_bytes[12] = {}; std::map<uint32_t, View> rt; };
     std::map<uint32_t, Context> contexts;
     // Screen targets (C:1416-1446): what target 0 shows after its last update, as 32-bit pixels
@@ -496,7 +496,7 @@ struct Gb3d {
                 for (uint32_t v = 0; v + 1 <= b[3] / 32; ++v) {
                     uint8_t e[32];
                     if (!mob_rw(b[1], v * 32, e, 32, false)) return false;
-                    if (rd32(e) != kInvalid) c.rt[v] = View{rd32(e), rd32(e + 4), rd32(e + 8), rd32(e + 12), rd32(e + 16)};
+                    if (rd32(e) != kInvalid) c.rt[v] = View{rd32(e), rd32(e + 4), rd32(e + 8), rd32(e + 12), rd32(e + 16), rd32(e + 20)};
                 }
             }
             return true;
@@ -511,7 +511,7 @@ struct Gb3d {
                     auto it = c.rt.find(v);
                     if (it != c.rt.end())
                         e[0] = it->second.sid, e[1] = it->second.fmt, e[2] = it->second.dim, e[3] = it->second.level,
-                        e[4] = it->second.layer, e[5] = 1;
+                        e[4] = it->second.layer, e[5] = it->second.layers;
                     if (!mob_rw(c.cot_mob[0], v * 32, reinterpret_cast<uint8_t*>(e), 32, true)) return false;
                 }
             return true;
@@ -522,10 +522,10 @@ struct Gb3d {
             if (ctx->rt.count(b[0]) || !surfaces.count(b[1])) return fail("view to define", b[0]), false;
             const Surface& vs = surfaces[b[1]];
             const bool vol = b[3] == 4;
-            if (b[2] != vs.fmt || (b[3] != 3 && b[3] != 4) || (vol && vs.samples > 1) || b[4] >= vs.levels || b[6] != 1 ||
-                (vol ? b[5] >= vs.ld(b[4]) : b[5] >= vs.layers))
+            if (b[2] != vs.fmt || (b[3] != 3 && b[3] != 4) || (vol && vs.samples > 1) || b[4] >= vs.levels || !b[6] ||
+                uint64_t{b[5]} + b[6] > (vol ? vs.ld(b[4]) : vs.layers))
                 return fail("view description", b[0]), false;
-            ctx->rt[b[0]] = View{b[1], b[2], b[3], b[4], b[5]};
+            ctx->rt[b[0]] = View{b[1], b[2], b[3], b[4], b[5], b[6]};
             return true;
         }
         case 1188: // DX_DESTROY_RENDERTARGET_VIEW

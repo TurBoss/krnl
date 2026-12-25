@@ -606,6 +606,10 @@ bool Emitter::declare() {
                 break;
             case Sem::kLayer: case Sem::kViewport:
                 if (!gs) return fail("layer or viewport output outside a geometry shader");
+                if (io.sem == Sem::kLayer && key.no_layer) {
+                    out_tmp[i] = scratch();
+                    break;
+                }
                 dcl_io(kDclOutputSiv, kOpdOutput, i, 1, 0, io.sem == Sem::kLayer ? kNameLayer : kNameViewport);
                 break;
             case Sem::kPrimitiveId:
@@ -619,7 +623,7 @@ bool Emitter::declare() {
             }
         }
         if (pos_out == ~0u && !gs) return fail("no position");
-        for (uint32_t i = 0; key.so_raw && !gs && !key.raw_pos && i < m.outputs.size(); ++i) {
+        for (uint32_t i = 0; key.so_raw && !key.raw_pos && i < m.outputs.size(); ++i) {
             const S::Io& io = m.outputs[i];
             if (io.sem != Sem::kPosition && io.sem != Sem::kClipDist && io.sem != Sem::kCullDist && io.sem != Sem::kPointSize) continue;
             dcl_io(kDclOutput, kOpdOutput, static_cast<uint32_t>(m.outputs.size() + raw_outs.size()),
@@ -1235,7 +1239,8 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
 bool Sm4Key::same(const Sm4Key& o) const {
     if (link.size() != o.link.size() || two_side != o.two_side || flat_color != o.flat_color || sm41 != o.sm41 ||
         raw_pos != o.raw_pos || all_front != o.all_front || poly_stipple != o.poly_stipple || line_stipple != o.line_stipple ||
-        prim_words != o.prim_words || aa != o.aa || per_sample != o.per_sample || center != o.center || so_raw != o.so_raw)
+        prim_words != o.prim_words || aa != o.aa || per_sample != o.per_sample || center != o.center || so_raw != o.so_raw ||
+        no_layer != o.no_layer)
         return false;
     for (size_t i = 0; i < link.size(); ++i)
         if (link[i].sem != o.link[i].sem || link[i].index != o.link[i].index) return false;
@@ -1249,6 +1254,7 @@ bool Sm4Key::copy(const Sm4Key& o) {
     two_side = o.two_side, flat_color = o.flat_color, sm41 = o.sm41;
     raw_pos = o.raw_pos, all_front = o.all_front, poly_stipple = o.poly_stipple, line_stipple = o.line_stipple;
     prim_words = o.prim_words, aa = o.aa, per_sample = o.per_sample, center = o.center, so_raw = o.so_raw;
+    no_layer = o.no_layer;
     return true;
 }
 

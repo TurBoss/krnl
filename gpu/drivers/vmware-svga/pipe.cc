@@ -387,7 +387,8 @@ Variant* variant(SvgaDev& d, Shader& sh, const Sm4Key& key, Expand* ex = nullptr
 
 P::Shader* shader_create(FbDev* self, const S::Module& ir) {
     SvgaDev& d = dev(self);
-    if (!d.gb.px || (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kFragment)) return nullptr;
+    if (!d.gb.px || (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kGeometry && ir.stage != S::Stage::kFragment))
+        return nullptr;
     Shader* sh = usr::make<Shader>();
     if (!sh || !module_copy(ir, sh->ir)) return usr::destroy(sh), nullptr;
     // What SM4 cannot express fails here already; the variants differ only in what the state adds
@@ -459,15 +460,15 @@ Res* target_res(SvgaDev& d, const P::Surface& s, uint32_t& level, uint32_t& laye
     return tex_res(d, t);
 }
 
-uint32_t rtv(SvgaDev& d, const Res& r, uint32_t level, uint32_t layer) {
-    // D:939-947 dimension, then mip slice, first slice, slices
+uint32_t rtv(SvgaDev& d, const Res& r, uint32_t level, uint32_t layer, uint32_t layers = 1) {
+    // D:939-947 dimension, then mip slice, first slice (of a volume: depth), slices
     const bool vol = r.desc.flags & kSurfVolume;
-    const uint32_t w[] = {r.sid, r.desc.fmt, vol ? kResTexture3d : kResTexture2d, level, layer, 1u};
+    const uint32_t w[] = {r.sid, r.desc.fmt, vol ? kResTexture3d : kResTexture2d, level, layer, layers};
     return obj_get(d, kCoRtView, w, 6, r.sid);
 }
 
-uint32_t dsv(SvgaDev& d, const Res& r, uint32_t level, uint32_t layer) {
-    const uint32_t w[] = {r.sid, r.desc.fmt, kResTexture2d, level, layer, 1u, 0u};
+uint32_t dsv(SvgaDev& d, const Res& r, uint32_t level, uint32_t layer, uint32_t layers = 1) {
+    const uint32_t w[] = {r.sid, r.desc.fmt, kResTexture2d, level, layer, layers, 0u};
     return obj_get(d, kCoDsView, w, 7, r.sid);
 }
 
@@ -616,6 +617,27 @@ bool tri_prim(abi::PipePrim p) { return p >= abi::PipePrim::kTriangles && p <= a
 bool split_prim(abi::PipePrim p) {
     return p == abi::PipePrim::kQuads || p == abi::PipePrim::kQuadStrip || p == abi::PipePrim::kPolygon;
 }
+bool adj_prim(abi::PipePrim p) { return p >= abi::PipePrim::kLinesAdj && p <= abi::PipePrim::kTriangleStripAdj; }
+
+// What the rasterizer gets: strips of the GL program's GS, else the draw's primitives
+abi::PipePrim raster_prim(const P::State& st, abi::PipePrim prim) {
+    if (!st.gs) return prim;
+    const S::GsPrim o = reinterpret_cast<const Shader*>(st.gs)->ir.gs_out;
+    return o == S::GsPrim::kPoints ? abi::PipePrim::kPoints : o == S::GsPrim::kLines ? abi::PipePrim::kLineStrip
+                                                                                       : abi::PipePrim::kTriangleStrip;
+}
+
+// The input primitive of a GS for a draw's (GL 4.6 section 11.3.1)
+S::GsPrim gs_input(abi::PipePrim p) {
+    using Q = abi::PipePrim;
+    switch (p) {
+    case Q::kPoints: return S::GsPrim::kPoints;
+    case Q::kLines: case Q::kLineStrip: case Q::kLineLoop: return S::GsPrim::kLines;
+    case Q::kLinesAdj: case Q::kLineStripAdj: return S::GsPrim::kLinesAdj;
+    case Q::kTrianglesAdj: case Q::kTriangleStripAdj: return S::GsPrim::kTrianglesAdj;
+    default: return S::GsPrim::kTriangles;
+    }
+}
 
 bool writes(const S::Module& m, S::Sem s) {
     for (const S::Io& io : m.outputs)
@@ -694,6 +716,10 @@ Prims topology(abi::PipePrim p) {
     case Q::kTriangleStrip: return {kPrimTriStrip, false};
     case Q::kLineLoop: return {kPrimLineStrip, true};
     case Q::kTriangleFan: case Q::kQuads: case Q::kQuadStrip: case Q::kPolygon: return {kPrimTriList, true};
+    case Q::kLinesAdj: return {kPrimLineListAdj, false};
+    case Q::kLineStripAdj: return {kPrimLineStripAdj, false};
+    case Q::kTrianglesAdj: return {kPrimTriListAdj, false};
+    case Q::kTriangleStripAdj: return {kPrimTriStripAdj, false};
     default: return {0, false};
     }
 }
@@ -1017,42 +1043,51 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     Px& p = px(d);
     Shader* vs = reinterpret_cast<Shader*>(st.vs);
     Shader* fs = reinterpret_cast<Shader*>(st.fs);
-    if (!vs || !fs || st.gs || st.tcs || st.ff || st.views > 1) return false;
+    Shader* gs = reinterpret_cast<Shader*>(st.gs); // the GL program's, never with the driver's
+    if (!vs || !fs || st.tcs || st.ff || st.views > 1 || (gs && (xk || sp))) return false;
     if (inst && !(vs = inst_vs(*vs))) return false;
     const bool counting = sp && sp->counting;
 
-    // Targets; none while counting
-    uint32_t rt[8], nrt = 0, level, layer;
+    // Targets; none while counting. Layered ones of one layer count (D3D10's views of a draw)
+    uint32_t rt[8], nrt = 0, level, layer, layers = 0;
+    auto layered = [&](const P::Surface& s) {
+        const uint32_t n = s.layers ? s.layers : 1u;
+        if (layers && n != layers) return false;
+        return layers = n, true;
+    };
     for (uint32_t i = 0; i < st.ncolor && i < 8 && !counting; ++i) {
         rt[i] = kInvalidId;
         if (!st.color[i].valid()) continue;
-        if (st.color[i].layers > 1) return false;
+        if (!layered(st.color[i])) return false;
         Res* r = target_res(d, st.color[i], level, layer);
         if (!r || !b.add(r) || b.nw >= 9) return false;
         b.wrote[b.nw++] = r;
-        rt[i] = rtv(d, *r, level, layer);
+        rt[i] = rtv(d, *r, level, layer, layers);
         if (rt[i] == kInvalidId) return false;
         nrt = i + 1;
     }
     uint32_t ds = kInvalidId;
     if (st.zs.valid() && !counting) {
         if (st.stencil.valid() && st.stencil.mem.vram != st.zs.mem.vram) return false;
+        if (!layered(st.zs)) return false;
         Res* r = target_res(d, st.zs, level, layer);
         if (!r || !b.add(r)) return false;
         b.wrote[b.nw++] = r;
-        ds = dsv(d, *r, level, layer);
+        ds = dsv(d, *r, level, layer, layers);
         if (ds == kInvalidId) return false;
     }
 
     // Shaders: the FS variant links to the outputs of the stage before it, the driver's GS where it expands primitives
     const P::Raster& r = st.rs;
     const bool tri = tri_prim(prim), pl = xk == kExpandPoints || xk == kExpandLines;
-    Sm4Key vkey, fkey;
-    sm4_key_init(vkey), sm4_key_init(fkey);
-    vkey.sm41 = fkey.sm41 = p.sm41, vkey.raw_pos = xk != kExpandNone;
+    Sm4Key vkey, fkey, gkey;
+    sm4_key_init(vkey), sm4_key_init(fkey), sm4_key_init(gkey);
+    vkey.sm41 = fkey.sm41 = gkey.sm41 = p.sm41, vkey.raw_pos = xk != kExpandNone || gs;
+    gkey.no_layer = layers < 2;
     for (uint32_t i = 0; capture && i < st.so.ndecl; ++i) {
         const S::Sem sem = st.so.decl[i].sem;
-        vkey.so_raw |= sem == S::Sem::kPosition || sem == S::Sem::kClipDist || sem == S::Sem::kCullDist || sem == S::Sem::kPointSize;
+        (gs ? gkey : vkey).so_raw |= sem == S::Sem::kPosition || sem == S::Sem::kClipDist || sem == S::Sem::kCullDist ||
+                                     sem == S::Sem::kPointSize;
     }
     fkey.two_side = !pl && (r.flags & abi::kPipeRsTwoSide), fkey.flat_color = r.flags & abi::kPipeRsFlatShade;
     fkey.all_front = pl;
@@ -1069,13 +1104,17 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     fkey.poly_stipple = tri && (r.flags & abi::kPipeRsPolyStipple) && mode == abi::PipePolyMode::kFill;
     fkey.prim_words = fs_words;
     if (!bind_textures(d, st, 0, vs->ir, kShaderVs, vkey, b) ||
+        (gs && !bind_textures(d, st, P::kStageGs, gs->ir, kShaderGs, gkey, b)) ||
         (!counting && !bind_textures(d, st, P::kStageFs, fs->ir, kShaderPs, fkey, b)))
         return false;
     Variant* vv = variant(d, *vs, vkey);
+    Variant* uv = nullptr; // the GL program's GS
+    if (vv && gs && gkey.link.append(vv->outputs.data(), vv->outputs.size())) uv = variant(d, *gs, gkey);
+    if (gs && !uv) return false;
     Expand* ge = vv && xk ? expand_variant(d, st, prim, counting ? uint8_t{kExpandLineCount} : xk, stipple, fkey.aa != 0, sp != nullptr,
                                            vs->ir, *vv, fs->ir)
                           : nullptr;
-    Variant* gv = ge ? ge->sh.vars[0] : nullptr;
+    Variant* gv = ge ? ge->sh.vars[0] : uv;
     const Variant* last = gv ? gv : vv;
     if (!vv || (xk && !gv) || !fkey.link.append(last->outputs.data(), last->outputs.size())) return false;
     Variant* fv = counting ? nullptr : variant(d, *fs, fkey);
@@ -1093,12 +1132,13 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     drv[4 * kSm4RowBias + 2] = fb32(half_z ? 0.0f : 0.5f);
     for (uint32_t k = 0; k < 8; ++k) drv[4 * kSm4RowClip + k] = r.clip_mask >> k & 1 ? ~0u : 0u;
     if (!upload_consts(d, st, 0, vs->ir, kShaderVs, drv, b)) return false;
+    if (uv && !upload_consts(d, st, P::kStageGs, gs->ir, kShaderGs, drv, b)) return false;
     // The driver's GS: D3D's depth range (expand.h)
     namespace fm = gpu::fmath;
     const float zn = fm::clamp(vp.znear, 0.0f, 1.0f), zf = fm::clamp(vp.zfar, 0.0f, 1.0f);
     const bool zclamp = r.flags & abi::kPipeRsDepthClamp;
     const float zlo = zclamp ? fm::min(zn, zf) : 0.0f, zhi = zclamp ? fm::max(zn, zf) : 1.0f;
-    if (gv) {
+    if (ge) {
         // The GL viewport in rows of the target, its size, its depth in D3D's range, polygon offset and facing
         float* g = reinterpret_cast<float*>(drv + 4 * kSm4RowGs);
         g[0] = vp.x + vp.w * 0.5f, g[1] = vp.y + vp.h * 0.5f, g[2] = vp.w * 0.5f, g[3] = vp.h * 0.5f;
@@ -1202,7 +1242,7 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     // D:553-570 viewport and scissor; GL's upward viewports become D3D's with the VS flipping y, the driver's GS places
     // its triangles in a viewport of the whole target
     const float top = up ? vp.y + vp.h : vp.y, h = up ? -vp.h : vp.h;
-    const bool vok = gv ? put3d(d, true, kCmdDxSetViewports, 0u, fb32(0.0f), fb32(0.0f), fb32(static_cast<float>(tw)),
+    const bool vok = ge ? put3d(d, true, kCmdDxSetViewports, 0u, fb32(0.0f), fb32(0.0f), fb32(static_cast<float>(tw)),
                                 fb32(static_cast<float>(th)), fb32(zlo), fb32(zhi))
                         : put3d(d, true, kCmdDxSetViewports, 0u, fb32(vp.x), fb32(top), fb32(vp.w), fb32(h), fb32(vp.znear),
                                 fb32(vp.zfar));
@@ -1215,12 +1255,12 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     __builtin_memcpy(tb + 1, rt, nrt * 4u);
     const uint32_t gid = gv ? gv->shid : kInvalidId;
     if (gid != p.bound_sh[2] && !bind_shader(d, kShaderGs, gid)) return false;
-    if (capture && st.so.nbuf ? !so_state(d, st, *vv, b) : p.so_on && !so_off(d)) return false;
+    if (capture && st.so.nbuf ? !so_state(d, st, uv ? *uv : *vv, b) : p.so_on && !so_off(d)) return false;
     return put3dv(d, true, kCmdDxSetRenderTargets, tb, 1 + nrt) && bind_shader(d, kShaderVs, vv->shid) &&
            bind_shader(d, kShaderPs, fv ? fv->shid : kInvalidId);
 }
 
-// D:1466-1503 GL's stream output of the VS: its registers by the variant's outputs, raw copies of position, clip
+// D:1466-1503 GL's stream output of the VS or GS: its registers by the variant's outputs, raw copies of position, clip
 // distances and point size last (Sm4Key::so_raw); gaps by entries without a register (SM5, as Mesa's
 // svga_pipe_streamout.c:181-201). D:521-533 targets at the ranges' starts, or appended where the last draw ended
 bool so_state(SvgaDev& d, const P::State& st, const Variant& vv, Bound& b) {
@@ -1289,13 +1329,29 @@ bool tri_gs_fits(const P::State& st) {
 
 bool supported(const Px& p, const P::State& st, const P::Draw& dr) {
     const P::Raster& r = st.rs;
-    if (!st.vs || !st.fs || st.gs || st.tcs || st.ff || st.views > 1 || st.gfx_stores || st.so.ndecl > 64) return false;
+    if (!st.vs || !st.fs || st.tcs || st.ff || st.views > 1 || st.gfx_stores || st.so.ndecl > 64) return false;
     for (uint32_t i = 0; i < st.so.ndecl; ++i)
         if (st.so.decl[i].stream) return false;
     if (!topology(dr.prim).topo) return false;
     if (r.flags & abi::kPipeRsClampFragColor) return false;
     using M = abi::PipePolyMode;
-    const bool tri = tri_prim(dr.prim);
+    // A GL program's GS: GL's input primitive, no edge flags, strips the device rasterizes as GL does (expansion());
+    // adjacent vertices only for it (D3D10 without a GS: UNVERIFIED)
+    const Shader* gs = reinterpret_cast<const Shader*>(st.gs);
+    const abi::PipePrim rp = raster_prim(st, dr.prim);
+    if (gs) {
+        const S::Module& fir = reinterpret_cast<const Shader*>(st.fs)->ir;
+        if (split_prim(dr.prim) || st.edge.on || gs_input(dr.prim) != gs->ir.gs_in ||
+            expansion(p, st, rp, r.poly_front, gs->ir, fir) || expansion(p, st, rp, r.poly_back, gs->ir, fir))
+            return false;
+        // Adjacent vertices as D3D10 takes them: no byte indices, restart only in strips at the all-ones index
+        const P::IndexBuffer& ib = st.ib;
+        const bool strip = dr.prim == abi::PipePrim::kLineStripAdj || dr.prim == abi::PipePrim::kTriangleStripAdj;
+        const uint32_t full = ib.index_bytes == 2 ? 0xffffu : 0xffffffffu;
+        if (adj_prim(dr.prim) && dr.indexed && (ib.index_bytes == 1 || (ib.restart && (!strip || ib.restart_index != full))))
+            return false;
+    } else if (adj_prim(dr.prim)) return false;
+    const bool tri = tri_prim(rp);
     const bool tri_lines = tri && (r.poly_front == M::kLine || r.poly_back == M::kLine);
     if (tri && (tri_lines || r.poly_front == M::kPoint || r.poly_back == M::kPoint) && !tri_gs_fits(st)) return false;
     const P::DepthStencil& z = st.ds;
@@ -1310,8 +1366,8 @@ bool supported(const Px& p, const P::State& st, const P::Draw& dr) {
     // Multisample rasterization of round points (GL 2.1 section 3.3.3: circles over the samples) and of lines the
     // driver's GS stipples (by pixels, not samples): declined. Smooth lines draw as others there (draw())
     const bool msr = n > 1 && (r.flags & abi::kPipeRsMultisample);
-    const bool points = dr.prim == abi::PipePrim::kPoints || (tri && (r.poly_front == M::kPoint || r.poly_back == M::kPoint));
-    const bool lines = line_prim(dr.prim);
+    const bool points = rp == abi::PipePrim::kPoints || (tri && (r.poly_front == M::kPoint || r.poly_back == M::kPoint));
+    const bool lines = line_prim(rp);
     if (msr && (((r.flags & abi::kPipeRsPointSmooth) && points) || ((r.flags & abi::kPipeRsLineStipple) && (tri_lines || (lines && !hw_lines(p, r))))))
         return false;
     if (dr.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return false;
@@ -1423,9 +1479,10 @@ bool draw_pass(SvgaDev& d, P::State& st, const P::Draw& dr, abi::PipeCull cull, 
     const P::IndexBuffer& ib = st.ib;
     const S::Module& fir = reinterpret_cast<Shader*>(st.fs)->ir;
     const bool raster = pass & kPassRaster, capture = pass & kPassCapture;
-    uint8_t xk = expansion(p, st, dr.prim, mode, reinterpret_cast<Shader*>(st.vs)->ir, fir);
+    const abi::PipePrim rp = raster_prim(st, dr.prim);
+    uint8_t xk = expansion(p, st, rp, mode, reinterpret_cast<Shader*>(st.gs ? st.gs : st.vs)->ir, fir);
     // D3D counts the triangles of translated quads and polygons: the FS takes GL's primitive from their words
-    bool fsw = !xk && tri_prim(dr.prim) && pr.translate && reads(fir, S::Sem::kPrimitiveId);
+    bool fsw = !xk && !st.gs && tri_prim(dr.prim) && pr.translate && reads(fir, S::Sem::kPrimitiveId);
     // Stippled strips and loops the driver's GS draws: line lists with the segment's number in its strip as word
     bool scnt = xk == kExpandLines && (st.rs.flags & abi::kPipeRsLineStipple) && dr.prim != abi::PipePrim::kLines;
     // The driver's GS makes other primitives than GL captures and counts: GL's alone first, without rasterization
@@ -1436,9 +1493,13 @@ bool draw_pass(SvgaDev& d, P::State& st, const P::Draw& dr, abi::PipeCull cull, 
     const uint32_t full = ib.index_bytes == 2 ? 0xffffu : 0xffffffffu;
     // D3D10 cuts strips at the all-ones index only and knows neither byte indices nor restart in lists; the driver's
     // GS for triangles takes lists with a word per triangle
-    const bool strip = dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kTriangleStrip;
+    const bool strip = dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kTriangleStrip ||
+                       dr.prim == abi::PipePrim::kLineStripAdj || dr.prim == abi::PipePrim::kTriangleStripAdj;
+    // A GS takes the vertices of strip triangles in GL's order, which D3D's has with the last vertex convention only
     const bool tr = tgs || scnt || pr.translate ||
-                    (dr.indexed && (ib.index_bytes == 1 || (ib.restart && (!strip || ib.restart_index != full))));
+                    (dr.indexed && (ib.index_bytes == 1 || (ib.restart && (!strip || ib.restart_index != full)))) ||
+                    (st.gs && dr.prim == abi::PipePrim::kTriangleStrip && provoking_first(st.rs, dr.prim));
+    if (tr && adj_prim(dr.prim)) return false; // no lists of adjacent vertices from restart or byte indices
     Bound b;
     uint32_t topo = pr.topo, count = dr.count, first = dr.first, words = 0, segs = 0, longest = 0;
     bool indexed = dr.indexed;
@@ -1521,7 +1582,7 @@ bool draw_pass(SvgaDev& d, P::State& st, const P::Draw& dr, abi::PipeCull cull, 
     const bool scissor_en = st.scissor_en;
     const P::Rect scissor = st.scissor;
     if (!raster) st.scissor_en = true, st.scissor = {0, 0, 0, 0};
-    const bool set = draw_state(d, st, dr.prim, vid_bias, b, cull, mode, xk, words, fsw, scnt ? &sp : nullptr,
+    const bool set = draw_state(d, st, rp, vid_bias, b, cull, mode, xk, words, fsw, scnt ? &sp : nullptr,
                                 scnt && dr.instances > 1, capture && !own);
     st.scissor_en = scissor_en, st.scissor = scissor;
     if (!set) return false;
@@ -1532,7 +1593,7 @@ bool draw_pass(SvgaDev& d, P::State& st, const P::Draw& dr, abi::PipeCull cull, 
     if (!put3d(d, true, kCmdDxSetTopology, topo)) return false;
     if (indexed && !put3d(d, true, kCmdDxSetIndexBuffer, ires->sid, ifmt, ioff)) return false;
     if (indexed) p.ib_sid = ires->sid;
-    const uint32_t counts = own ? 0u : (raster && st.count_samples ? kQueryOcc : 0u) | (capture && st.count_prims ? kQueryPrims : 0u);
+    const uint32_t counts = own ? 0u : (raster && st.count_samples ? kQueryOcc : 0u) | (capture && st.count_prims ? kQueryPrims | (st.gs ? kQueryGs : 0u) : 0u);
     if (!use_all(d, b) || !query_sync(d, counts)) return false;
     const uint32_t start = tr ? 0u : first;
     bool ok;
@@ -1555,8 +1616,9 @@ bool draw_pass(SvgaDev& d, P::State& st, const P::Draw& dr, abi::PipeCull cull, 
 bool draw_passes(SvgaDev& d, P::State& st, const P::Draw& dr, bool own) {
     if (!dr.count || !dr.instances) return true;
     const bool capture = !own && (st.so.nbuf || st.count_prims);
-    const bool raster = !(st.rs.flags & abi::kPipeRsDiscard) && !(tri_prim(dr.prim) && st.rs.cull == abi::PipeCull::kFrontAndBack);
-    const bool two = raster && face_passes(st, dr.prim);
+    const abi::PipePrim rp = raster_prim(st, dr.prim);
+    const bool raster = !(st.rs.flags & abi::kPipeRsDiscard) && !(tri_prim(rp) && st.rs.cull == abi::PipeCull::kFrontAndBack);
+    const bool two = raster && face_passes(st, rp);
     if (capture && (!raster || two) && !draw_pass(d, st, dr, abi::PipeCull::kNone, st.rs.poly_front, kPassCapture, own))
         return false;
     if (!raster) return true; // culling leaves points and lines
@@ -1670,10 +1732,23 @@ bool clear(FbDev* self, P::State& st, const P::Clear& c) {
         fast &= full(st.zs) && (nomask || !(c.mask & abi::kPipeClearStencil) || st.ds.front.writemask == 0xff) &&
                 (nomask || !(c.mask & abi::kPipeClearDepth) || st.ds.depth_write);
     }
-    if (!fast) {
+    if (!fast) { // layered targets by rectangles on each layer (GL 4.6 section 9.8)
+        uint32_t nl = st.zs.valid() && zmask ? st.zs.layers : 1u;
         for (uint32_t i = 0; i < st.ncolor; ++i)
-            if (st.color[i].valid() && st.color[i].layers > 1) return false; // UNVERIFIED: layered clears by rectangle
-        return clear_draw(self, st, c);
+            if (st.color[i].valid() && st.color[i].layers > nl) nl = st.color[i].layers;
+        if (nl < 2) return clear_draw(self, st, c);
+        P::State one = st;
+        for (uint32_t l = 0; l < nl; ++l) {
+            auto slice = [l](const P::Surface& s, P::Surface& o) {
+                o = s;
+                if (s.layers > l) o.layer = s.layer + l, o.layers = 1;
+                else o.fmt = PipeFmt::kNone;
+            };
+            for (uint32_t i = 0; i < st.ncolor; ++i) slice(st.color[i], one.color[i]);
+            slice(st.zs, one.zs), slice(st.stencil, one.stencil);
+            if (!clear_draw(self, one, c)) return false;
+        }
+        return true;
     }
     if (c.mask & abi::kPipeClearColor)
         for (uint32_t i = 0; i < st.ncolor; ++i) {
@@ -1692,9 +1767,9 @@ bool clear(FbDev* self, P::State& st, const P::Clear& c) {
         }
     if (zmask && st.zs.valid()) {
         Res* r = target_res(d, st.zs, level, layer);
-        const uint32_t v = r ? dsv(d, *r, level, layer) : kInvalidId;
+        const uint32_t v = r ? dsv(d, *r, level, layer, st.zs.layers ? st.zs.layers : 1u) : kInvalidId;
         if (v == kInvalidId || !res_use(d, *r)) return false;
-        // D:572-577, flags: depth 1, stencil 2
+        // D:572-577, flags: depth 1, stencil 2; every layer of the view
         const uint32_t flags = (c.mask & abi::kPipeClearDepth ? 1u : 0u) | (c.mask & abi::kPipeClearStencil ? 2u : 0u);
         if (!put3d(d, true, kCmdDxClearDepthStencilView, flags | uint32_t{c.stencil} << 16, v, fb32(c.depth))) return false;
         res_wrote(*r);
@@ -2037,7 +2112,7 @@ void caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatIndepEnable | abi::kPipeFeatDepthClamp |
                  abi::kPipeFeatShadow | abi::kPipeFeatTexOffset | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut | abi::kPipeFeatFmtWide |
-                 (sm41 ? abi::kPipeFeatTexCubeArray : 0u);
+                 abi::kPipeFeatGeometry | (sm41 ? abi::kPipeFeatTexCubeArray : 0u);
     c.features2 = abi::kPipeFeat2CullDistance | abi::kPipeFeat2SrgbRender;
     // Multisampled textures fetched with ld2dms (SM4.1 as multisampling itself); no kPipeFeat2SampleShading, whose
     // interpolation ops are SM5
@@ -2052,6 +2127,8 @@ void caps(FbDev* self, abi::PipeCaps& c) {
     c.samples_bits = 64; // OCCLUSION64 (query.cc)
     c.max_texel_buffer = 1u << 27; // D3D10_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP
     c.max_xfb_components = 64; // D3D10's 64 stream output entries of up to four components, GL 3.0's 64 interleaved
+    // D3D10: 1024 vertices and 1024 scalars of GS output, 16 input registers (32 with SM4.1) and 32 output ones
+    c.max_gs_vertices = 1024, c.max_gs_vec4s = 256, c.max_gs_inputs = sm41 ? 32u : 16u, c.max_gs_outputs = 32;
 }
 
 } // namespace

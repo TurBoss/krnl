@@ -19,7 +19,8 @@ constexpr uint32_t kQsSucceeded = 1, kQsFailed = 2, kQsNew = 3;
 constexpr uint32_t kCmdDefineQuery = 1165, kCmdDestroyQuery = 1166, kCmdBindQuery = 1167, kCmdSetQueryOffset = 1168,
                    kCmdBeginQuery = 1169, kCmdEndQuery = 1170, kCmdReadbackQuery = 1171;
 // A slot of the result pages: the state, then the result 8-byte aligned (Mesa svga_pipe_query.c:483-484), at most
-// the pipeline statistics of T:1346-1358 (inputAssemblyPrimitives at byte 16), T:1369-1372 written primitives first
+// the pipeline statistics of T:1346-1358 (inputAssemblyPrimitives at byte 16, geometryShaderPrimitives at 40),
+// T:1369-1372 written primitives first
 constexpr uint32_t kSlotBytes = 96, kChunkSlots = kPage / kSlotBytes, kTypes = 3;
 
 } // namespace
@@ -29,6 +30,7 @@ struct DevQuery {
     uint32_t qid = kInvalidId, slot = 0; // slot: chunk * kChunkSlots + index
     uint64_t fence = 0;                  // of the command buffer of its end
     uint32_t type = 0;                   // index of the device type
+    uint8_t word = 2;                    // of the result in the slot
 };
 
 // A pipe query: device intervals while the draws count what it counts, summed when their results are in
@@ -112,7 +114,7 @@ bool take(SvgaDev& d, Qx& x, uint32_t t, DevQuery& out) {
 }
 
 // The result of an ended interval: false while pending; lost: the device did not give it
-bool result_of(SvgaDev& d, Qx& x, const Query& q, const DevQuery& e, bool wait, uint64_t& v, bool& lost) {
+bool result_of(SvgaDev& d, Qx& x, const DevQuery& e, bool wait, uint64_t& v, bool& lost) {
     // GL: results arrive in finite time, the buffer of the end goes to the device
     if (e.fence > d.gb.seq_last && !cb_flush(d)) return lost = true;
     if (!cb_passed(d, e.fence) && (!wait || !cb_wait(d, e.fence))) return lost = d.gb.lost;
@@ -124,7 +126,7 @@ bool result_of(SvgaDev& d, Qx& x, const Query& q, const DevQuery& e, bool wait, 
         st = abi::le32_to_cpu(s[0]);
     }
     if (st != kQsSucceeded) return lost = true;
-    const uint32_t w = q.type == QT::kPrimsGenerated ? 4u : 2u; // inputAssemblyPrimitives; written or samples
+    const uint32_t w = e.word;
     v = abi::le32_to_cpu(s[w]) | uint64_t{abi::le32_to_cpu(s[w + 1])} << 32;
     return true;
 }
@@ -133,7 +135,7 @@ bool result_of(SvgaDev& d, Qx& x, const Query& q, const DevQuery& e, bool wait, 
 bool collect(SvgaDev& d, Qx& x, Query& q, bool wait, bool& lost) {
     for (uint32_t i = 0; i < q.ended.size();) {
         uint64_t v = 0;
-        if (!result_of(d, x, q, q.ended[i], wait, v, lost)) {
+        if (!result_of(d, x, q.ended[i], wait, v, lost)) {
             ++i;
             continue;
         }
@@ -145,10 +147,11 @@ bool collect(SvgaDev& d, Qx& x, Query& q, bool wait, bool& lost) {
     return q.ended.empty();
 }
 
-bool iv_begin(SvgaDev& d, Qx& x, Query& q) {
+bool iv_begin(SvgaDev& d, Qx& x, Query& q, uint8_t word) {
     bool lost = false;
     (void)collect(d, x, q, false, lost);
     if (!q.ended.reserve(q.ended.size() + 1) || !take(d, x, q.dtype, q.open)) return false;
+    q.open.word = word;
     slot_mem(x, q.open.slot)[0] = abi::cpu_to_le32(kQsNew); // as Mesa's vmw_query.c:73-75 before a begin
     if (!put3d(d, true, kCmdBeginQuery, q.open.qid)) return give(d, x, q.open), false;
     return q.running = true;
@@ -235,7 +238,10 @@ bool query_sync(SvgaDev& d, uint32_t counts) {
     if (!x) return true;
     for (Query* q : x->active) {
         const bool want = (q->kind & counts) != 0;
-        if (q->kind && want != q->running && !(want ? iv_begin(d, *x, *q) : iv_end(d, *q))) return false;
+        // generated: the input assembler's primitives or a GS's (GL 4.6 section 13.3), a new interval where that changes
+        const uint8_t word = q->dtype != 1 ? 2u : counts & kQueryGs ? 10u : 4u;
+        if (q->kind && q->running && want && q->open.word != word && !iv_end(d, *q)) return false;
+        if (q->kind && want != q->running && !(want ? iv_begin(d, *x, *q, word) : iv_end(d, *q))) return false;
     }
     return true;
 }

@@ -215,7 +215,7 @@ uint32_t co_take(SvgaDev& d, uint32_t type); // an id of a DX context object tab
 void co_give(SvgaDev& d, uint32_t type, uint32_t id);
 // Queries (query.cc): what draws count, samples or primitives (generated, written); query_sync before every draw
 // command with what it counts, 0 for the driver's own
-constexpr uint32_t kQueryOcc = 1u, kQueryPrims = 2u;
+constexpr uint32_t kQueryOcc = 1u, kQueryPrims = 2u, kQueryGs = 4u; // kQueryGs: kQueryPrims of a GL program's GS
 void query_hooks(FbDev& b);
 bool query_sync(SvgaDev& d, uint32_t counts);
 void query_fini(SvgaDev& d);

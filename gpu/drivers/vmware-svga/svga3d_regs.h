@@ -64,6 +64,7 @@ enum Cmd3d : uint32_t {
 // T:1240-1247 shader types; T:1145-1157 primitives
 constexpr uint32_t kShaderVs = 1, kShaderPs = 2, kShaderGs = 3;
 constexpr uint32_t kPrimTriList = 1, kPrimPointList = 2, kPrimLineList = 3, kPrimLineStrip = 4, kPrimTriStrip = 5;
+constexpr uint32_t kPrimLineListAdj = 7, kPrimLineStripAdj = 8, kPrimTriListAdj = 9, kPrimTriStripAdj = 10;
 constexpr uint32_t kStFlagPrimary = 1u << 0; // C:983
 
 // T:1471-1489 object tables, with their record sizes (C:938-997, D:132-136)

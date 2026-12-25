@@ -677,6 +677,63 @@ SH::Module make_vs(uint32_t kind) {
     return m;
 }
 
+// GS of a GL program: every VS output passed on per vertex, the primitive id as well. mode 0: the primitive, 1: its
+// vertices and their centre as points, 2: its outline as a line strip, 3: the primitive and a copy moved by (0.15, -0.1)
+// w with the colour reversed. Adjacent vertices count for the centre only. layer: the primitive id as kLayer
+SH::Module make_gs(SH::GsPrim in, uint32_t mode, const SH::Module& vs, bool layer) {
+    SH::Module m;
+    m.stage = SH::Stage::kGeometry, m.gs_in = in;
+    const uint32_t nv = SH::gs_prim_vertices(in);
+    const bool adj = in == SH::GsPrim::kLinesAdj || in == SH::GsPrim::kTrianglesAdj;
+    std::vector<uint32_t> main; // the primitive's own vertices
+    for (uint32_t v = 0; v < nv; v += adj ? 2 : 1) main.push_back(in == SH::GsPrim::kLinesAdj ? v + 1 : v);
+    if (in == SH::GsPrim::kLinesAdj) main.resize(2);
+    const SH::GsPrim cls = in == SH::GsPrim::kPoints ? SH::GsPrim::kPoints
+                         : in == SH::GsPrim::kLines || in == SH::GsPrim::kLinesAdj ? SH::GsPrim::kLines : SH::GsPrim::kTriangles;
+    m.gs_out = mode == 1 ? SH::GsPrim::kPoints : mode == 2 ? SH::GsPrim::kLines : cls;
+    const uint32_t nm = static_cast<uint32_t>(main.size());
+    m.gs_max_vertices = static_cast<uint16_t>(mode == 1 ? nm + 1 : mode == 2 ? nm + 1 : mode == 3 ? 2 * nm : nm);
+    std::vector<uint32_t> ins, outs;
+    for (const SH::Io& o : vs.outputs)
+        ins.push_back(m.input(o.sem, o.index, SH::Interp::kSmooth, o.mask)), outs.push_back(m.output(o.sem, o.index, o.mask));
+    const uint32_t ipid = m.input(SH::Sem::kPrimitiveId, 0, SH::Interp::kFlat, 1), opid = m.output(SH::Sem::kPrimitiveId, 0, 1);
+    const uint32_t olay = layer ? m.output(SH::Sem::kLayer, 0, 1) : 0;
+    auto put = [&](uint32_t v, int copy) { // vertex v of the input, the moved copy, or (v ~0u) the centre
+        for (size_t k = 0; k < outs.size(); ++k) {
+            const SH::Io& o = vs.outputs[k];
+            if (v == ~0u) {
+                const uint32_t t = m.temp();
+                m.emit(SH::Op::kMov, SH::rdst(t), SH::gsrc(0, ins[k]));
+                for (uint32_t q = 1; q < nv; ++q) m.emit(SH::Op::kAdd, SH::rdst(t), SH::rsrc(t), SH::gsrc(q, ins[k]));
+                const float f = 1.0f / static_cast<float>(nv);
+                m.emit(SH::Op::kMul, SH::odst(outs[k], o.mask), SH::rsrc(t), SH::msrc(m.imm_f(f, f, f, f)));
+            } else if (copy && o.sem == SH::Sem::kPosition) {
+                const uint32_t t = m.temp();
+                m.emit(SH::Op::kMov, SH::rdst(t), SH::gsrc(v, ins[k]));
+                m.emit(SH::Op::kMad, SH::rdst(t, 3), SH::gsrc(v, ins[k], SH::swz(3, 3, 3, 3)), SH::msrc(m.imm_f(0.15f, -0.1f, 0, 0)),
+                       SH::rsrc(t));
+                m.emit(SH::Op::kMov, SH::odst(outs[k]), SH::rsrc(t));
+            } else if (copy && o.sem == SH::Sem::kGeneric && o.index == 0) {
+                m.emit(SH::Op::kAdd, SH::odst(outs[k]), SH::neg(SH::gsrc(v, ins[k])), SH::msrc(m.imm_f(1, 1, 1, 1)));
+            } else m.emit(SH::Op::kMov, SH::odst(outs[k], o.mask), SH::gsrc(v, ins[k]));
+        }
+        const uint32_t t = m.temp();
+        m.emit(SH::Op::kIAdd, SH::rdst(t, 1), SH::isrc(ipid, SH::swz_rep(0)), SH::isrc(ipid, SH::swz_rep(0)));
+        m.emit(SH::Op::kIAdd, SH::odst(opid, 1), SH::rsrc(t, SH::swz_rep(0)), SH::msrc(m.imm_u(copy ? 1u : 0u, 0, 0, 0)));
+        if (layer) m.emit(SH::Op::kMov, SH::odst(olay, 1), SH::isrc(ipid, SH::swz_rep(0)));
+        m.emit(SH::Op::kEmit);
+    };
+    switch (mode) {
+    case 1: for (uint32_t v : main) put(v, 0); put(~0u, 0); break;
+    case 2: for (uint32_t v : main) put(v, 0); if (nm > 1) put(main[0], 0); else put(~0u, 0); break;
+    case 3: for (uint32_t v : main) put(v, 0); m.emit(SH::Op::kEndPrim); for (uint32_t v : main) put(v, 1); break;
+    default: for (uint32_t v : main) put(v, 0); break;
+    }
+    m.emit(SH::Op::kEndPrim);
+    m.emit(SH::Op::kRet);
+    return m;
+}
+
 // FS: the colour (flat or without perspective), modulated by a texture, by FragCoord, by constants, with discard, by
 // PointCoord
 // Unit 0: a 2D texture by one of the texture ops (top); unit 1 (u1 < 4): a 2D array, cube, 3D or shadow 2D texture
@@ -815,6 +872,7 @@ struct DrawStats {
     uint32_t so_scenes = 0, so_draws = 0, so_appends = 0, so_discards = 0, so_full = 0, query_scenes = 0; // stream output, queries
     uint64_t samples = 0, samples_off = 0; // counted by the reference, the driver's difference
     uint32_t tex_buffers = 0;               // scenes with a buffer texture
+    uint32_t gs_draws = 0, gs_declined = 0, gs_adj = 0, gs_layer = 0; // draws with a GL program's GS
 };
 
 // One scene: targets, a texture, vertices and indices, then a few draws with random state on both sides
@@ -1140,6 +1198,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     }
     ds.query_scenes += queries;
 
+    std::deque<SH::Module> gs_mods; // the draws' GS
+    std::vector<P::Shader*> gs_sh;
     const uint32_t draws = 1 + rng() % 4;
     bool offset_slope = false; // polygon offset factor of unfilled triangles (the GS's m, see below)
     double offset_r = 0;       // float depth: units of unfilled triangles times a step of r (the GS's r, see below)
@@ -1297,19 +1357,53 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
             }
         }
         rs.so.vertices[0] = append ? so_verts : 0;
+        // A GL program's GS on a quarter of the draws (side generator): GL's input primitive, some draws as adjacency
+        // lists or strips; three in four with the raster state the device draws its output with
+        std::mt19937 gr(ds.scenes * 8111u + k * 31u + 7u);
+        const SH::Module* gsm = nullptr;
+        using Q = abi::PipePrim;
+        const bool split = dr.prim == Q::kQuads || dr.prim == Q::kQuadStrip || dr.prim == Q::kPolygon;
+        if (gr() % 4 == 0 && !split) {
+            const bool tprim = dr.prim >= Q::kTriangles;
+            if (gr() % 4 == 0 && dr.prim != Q::kPoints)
+                dr.prim = tprim ? (gr() % 2 ? Q::kTrianglesAdj : Q::kTriangleStripAdj) : (gr() % 2 ? Q::kLinesAdj : Q::kLineStripAdj);
+            const SH::GsPrim in = dr.prim == Q::kPoints ? SH::GsPrim::kPoints
+                                : dr.prim == Q::kLinesAdj || dr.prim == Q::kLineStripAdj ? SH::GsPrim::kLinesAdj
+                                : dr.prim == Q::kTrianglesAdj || dr.prim == Q::kTriangleStripAdj ? SH::GsPrim::kTrianglesAdj
+                                : tprim ? SH::GsPrim::kTriangles : SH::GsPrim::kLines;
+            gs_mods.push_back(make_gs(in, gr() % 4, vs, gr() % 3 == 0));
+            gsm = &gs_mods.back();
+            const char* gerr = nullptr;
+            check(SH::validate(*gsm, &gerr), "scene GS: %s", gerr ? gerr : "");
+            P::Shader* pg = b->pipe_shader_create(b, *gsm);
+            check(pg != nullptr, "GS compiled (in %u, out %u)", static_cast<uint32_t>(gsm->gs_in), static_cast<uint32_t>(gsm->gs_out));
+            gs_sh.push_back(pg);
+            st.gs = pg, st.gs_ir = rs.gs_ir = gsm;
+            if (gr() % 4) {
+                for (P::State* q : {&st, &rs}) {
+                    q->rs.point_size = 1.0f, q->rs.line_width = 1.0f, q->rs.poly_front = q->rs.poly_back = abi::PipePolyMode::kFill;
+                    q->rs.flags &= ~(abi::kPipeRsProgPointSize | abi::kPipeRsPointSmooth | abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple);
+                }
+                st.edge = rs.edge = P::EdgeFlags{};
+            }
+            ds.gs_adj += dr.prim >= Q::kLinesAdj, ds.gs_layer += gsm->outputs.back().sem == SH::Sem::kLayer;
+        }
         if (so_on && xs() % 5 == 0) st.rs.flags |= abi::kPipeRsDiscard, rs.rs.flags |= abi::kPipeRsDiscard, ++ds.so_discards;
         st.count_samples = qs[0] != nullptr, st.count_prims = qs[1] || qs[2];
         const bool ok_sup = b->pipe_draw_supported(b, st, dr);
         const bool sstrip = (dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kLineLoop) &&
                             (st.rs.flags & abi::kPipeRsLineStipple);
         const bool msr = ns > 1 && (st.rs.flags & abi::kPipeRsMultisample); // the driver's GS stipples no samples
+        auto no_gs = [&]() { st.gs = nullptr, st.gs_ir = rs.gs_ir = nullptr; };
         if (!ok_sup) {
-            ++ds.declined, ds.strips_declined += sstrip && !msr;
-            check(!so_on || ns > 1, "stream output declined (prim %u)", static_cast<uint32_t>(dr.prim));
+            ++ds.declined, ds.strips_declined += sstrip && !msr && !gsm, ds.gs_declined += gsm != nullptr;
+            check(!so_on || ns > 1 || gsm, "stream output declined (prim %u)", static_cast<uint32_t>(dr.prim));
             st.rs.flags &= ~abi::kPipeRsDiscard, rs.rs.flags &= ~abi::kPipeRsDiscard;
+            no_gs();
             continue;
         }
-        ds.strips += sstrip;
+        ds.gs_draws += gsm != nullptr;
+        ds.strips += sstrip && !gsm;
         dr.supported = true;
         const uint32_t ran = S::px(d).draws;
         check(b->pipe_draw(b, st, dr), "pipe_draw (prim %u, indexed %u)", static_cast<uint32_t>(dr.prim), dr.indexed);
@@ -1328,7 +1422,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         if (getenv("SVGA_DRAW_GRID")) prev.assign(&sc.arena[tg[0].buf->ref], &sc.arena[tg[0].buf->ref] + size_t{W} * H * tg[0].bpp);
         // Stencil or fill mode per face: the reference draws front faces, then back faces as the driver does
         const P::DepthStencil& z = rs.ds;
-        const bool tri = dr.prim >= abi::PipePrim::kTriangles && dr.prim <= abi::PipePrim::kPolygon;
+        const bool tri = gsm ? gsm->gs_out == SH::GsPrim::kTriangles : dr.prim >= abi::PipePrim::kTriangles && dr.prim <= abi::PipePrim::kPolygon;
         const bool faces = tri && rs.rs.cull == abi::PipeCull::kNone &&
                            (rs.rs.poly_front != rs.rs.poly_back ||
                             (z.stencil && (z.front.ref != z.back.ref || z.front.mask != z.back.mask || z.front.writemask != z.back.writemask)));
@@ -1350,6 +1444,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         }
         want_q[0] += samples + samples2, want_q[1] += prims.stream[0].generated, want_q[2] += prims.stream[0].written;
         st.rs.flags &= ~abi::kPipeRsDiscard, rs.rs.flags &= ~abi::kPipeRsDiscard;
+        no_gs();
         if (left_out) check(before == sc.arena, "draw left out (prim %u, count %u)", static_cast<uint32_t>(dr.prim), dr.count);
         ++ds.draws, ds.left_out += left_out;
         if (getenv("SVGA_DRAW_DEBUG")) { // the first draw that differs, with its state
@@ -1565,6 +1660,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     check(scene_differ <= 16, "scene %u: %u pixels differ", ds.scenes, scene_differ);
     ++ds.scenes, ds.exact_scenes += exact;
     b->pipe_shader_destroy(b, pvs), b->pipe_shader_destroy(b, pfs);
+    for (P::Shader* g : gs_sh)
+        if (g) b->pipe_shader_destroy(b, g);
     sc.release();
 }
 
@@ -1826,6 +1923,95 @@ void test_int_blend(fb::FbDev* b) {
     S::bo_give(d, tbo), S::bo_give(d, vbo);
 }
 
+// A layered target (a 2D array of three layers): cleared whole, cleared through a colour mask by rectangles on each
+// layer, drawn by a GS that sends each triangle to the layer of its primitive id, then without a GS (layer 0)
+void test_gs_layers(fb::FbDev* b) {
+    S::SvgaDev& d = S::dev(b);
+    constexpr uint32_t W = 16, H = 8, L = 3, kBpp = 4;
+    P::Texture t;
+    t.fmt = PipeFmt::kR8G8B8A8Unorm, t.target = abi::PipeTexTarget::k2DArray, t.width = W, t.height = H, t.depth = L;
+    t.driver_layout = true;
+    const uint64_t bytes = b->pipe_tex_size(b, t);
+    S::SysBo* tbo = S::bo_take(d, static_cast<uint32_t>(bytes));
+    S::SysBo* vbo = S::bo_take(d, 4096);
+    t.mem = {tbo->off, bytes};
+    const size_t layer_bytes = size_t{W} * H * kBpp;
+    std::vector<uint8_t> ref(layer_bytes * L + 64);
+    std::mt19937 rng(77);
+    for (uint32_t l = 0; l < L; ++l) {
+        for (size_t q = 0; q < layer_bytes; ++q) ref[l * layer_bytes + q] = static_cast<uint8_t>(rng());
+        check(b->pipe_tex_write(b, t, 0, l, 0, 0, W, H, &ref[l * layer_bytes]), "layer %u written", l);
+    }
+    // Three triangles over the target, one colour each
+    const float v[] = {-1, -1, 0, 1, 1, 0, 0, 1,   1, -1, 0, 1, 1, 0, 0, 1,   -1, 1, 0, 1, 1, 0, 0, 1,
+                       -1, -1, 0, 1, 0, 1, 0, 1,   1, 1, 0, 1, 0, 1, 0, 1,    1, -1, 0, 1, 0, 1, 0, 1,
+                       -0.5f, -1, 0, 1, 0, 0, 1, 1, 1, 0.5f, 0, 1, 0, 0, 1, 1, -1, 1, 0, 1, 0, 0, 1, 1};
+    check(b->pipe_write(b, vbo->off, v, sizeof(v)), "vertices written");
+    SH::Module vs, fs;
+    vs.stage = SH::Stage::kVertex, fs.stage = SH::Stage::kFragment;
+    const uint32_t ip = vs.input(SH::Sem::kGeneric, 0), ic = vs.input(SH::Sem::kGeneric, 1);
+    vs.emit(SH::Op::kMov, SH::odst(vs.output(SH::Sem::kPosition)), SH::isrc(ip));
+    vs.emit(SH::Op::kMov, SH::odst(vs.output(SH::Sem::kGeneric, 0)), SH::isrc(ic));
+    fs.emit(SH::Op::kMov, SH::odst(fs.output(SH::Sem::kColor, 0)), SH::isrc(fs.input(SH::Sem::kGeneric, 0)));
+    const SH::Module gs = make_gs(SH::GsPrim::kTriangles, 0, vs, true);
+    P::State st, rs;
+    st.vs = b->pipe_shader_create(b, vs), st.fs = b->pipe_shader_create(b, fs), st.gs = b->pipe_shader_create(b, gs);
+    check(st.vs && st.fs && st.gs, "shaders of the layered draws");
+    st.vs_ir = rs.vs_ir = &vs, st.fs_ir = rs.fs_ir = &fs, st.gs_ir = rs.gs_ir = &gs;
+    st.ncolor = rs.ncolor = 1;
+    P::Surface& c = st.color[0];
+    c.mem = t.mem, c.width = W, c.height = H, c.fmt = t.fmt, c.target = t.target, c.tex_width = W, c.tex_height = H;
+    c.depth = L, c.layers = L;
+    P::Surface& rc = rs.color[0];
+    rc.mem = {0, layer_bytes * L}, rc.width = W, rc.height = H, rc.pitch = W * kBpp, rc.fmt = t.fmt, rc.layers = L;
+    rc.layer_stride = layer_bytes;
+    for (P::State* s : {&st, &rs}) {
+        s->nattrib = 2, s->attrib[0] = {0, 0, PipeFmt::kR32G32B32A32Float, 0}, s->attrib[1] = {1, 0, PipeFmt::kR32G32B32A32Float, 16};
+        s->vb[0].stride = 32, s->vp = {0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
+    }
+    st.vb[0].mem = {vbo->off, sizeof(v)};
+    const size_t vat = ref.size();
+    ref.insert(ref.end(), reinterpret_cast<const uint8_t*>(v), reinterpret_cast<const uint8_t*>(v) + sizeof(v));
+    rs.vb[0].mem = {vat, sizeof(v)};
+    auto ref_clear = [&](const P::Clear& cl) { // the software pipe clears one layer of a view
+        P::State one = rs;
+        one.color[0].layers = 1;
+        for (uint32_t l = 0; l < L; ++l) {
+            one.color[0].mem.vram = l * layer_bytes;
+            check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), one, cl), "reference clear of layer %u", l);
+        }
+    };
+    P::Clear cl;
+    cl.mask = abi::kPipeClearColor;
+    for (int k = 0; k < 4; ++k) cl.color[k] = 0.25f * static_cast<float>(k);
+    check(b->pipe_clear(b, st, cl), "layered clear");
+    ref_clear(cl);
+    st.blend[0].color_mask = rs.blend[0].color_mask = 0x5; // by rectangles
+    for (int k = 0; k < 4; ++k) cl.color[k] = 1.0f - 0.2f * static_cast<float>(k);
+    check(b->pipe_clear(b, st, cl), "layered clear through a colour mask");
+    ref_clear(cl);
+    st.blend[0].color_mask = rs.blend[0].color_mask = 0xf;
+    P::Draw dr;
+    dr.prim = abi::PipePrim::kTriangles, dr.count = 9;
+    check(b->pipe_draw_supported(b, st, dr) && b->pipe_draw(b, st, dr), "layered draw by a GS");
+    check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), rs, dr, nullptr, nullptr), "reference of the layered draw");
+    b->pipe_shader_destroy(b, st.gs);
+    st.gs = nullptr, st.gs_ir = rs.gs_ir = nullptr;
+    dr.first = 6, dr.count = 3;
+    check(b->pipe_draw(b, st, dr), "draw to a layered target without a GS");
+    check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), rs, dr, nullptr, nullptr), "reference of the draw to layer 0");
+    b->hw_wait_idle(b);
+    std::vector<uint8_t> got(layer_bytes);
+    for (uint32_t l = 0; l < L; ++l) {
+        check(b->pipe_tex_read(b, t, 0, l, 0, 0, W, H, got.data()), "layer %u read", l);
+        uint32_t bad = 0;
+        for (size_t q = 0; q < layer_bytes; ++q) bad += got[q] != ref[l * layer_bytes + q];
+        check(!bad, "layer %u: %u bytes of the layered target differ", l, bad);
+    }
+    b->pipe_shader_destroy(b, st.vs), b->pipe_shader_destroy(b, st.fs);
+    S::bo_give(d, tbo), S::bo_give(d, vbo);
+}
+
 // hw_lines: the device offers line stipple and widths (V:159-161), else the driver's GS draws them. evict: bounds of
 // state objects and shaders small enough for the driver to destroy and define them again all the time. msaa: SM4.1,
 // CAP2_DX2 and 2x and 4x multisampling (V:326-328), every scene on multisampled targets
@@ -1940,6 +2126,7 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
     S::bo_give(dd, x), S::bo_give(dd, y);
     test_blits(b, rng, scenes);
     test_int_blend(b);
+    test_gs_layers(b);
     // Differences come from rounding where the D3D path computes the same values in another order (y flip, depth range,
     // vertex order of split primitives): edge pixels and depth ties
     const double rate = ds.pixels ? static_cast<double>(ds.differ) / ds.pixels : 0;
@@ -1951,6 +2138,9 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
            "device), %llu of %llu samples apart\n", "dx-xfb", ds.so_scenes, ds.so_draws, ds.so_appends, ds.so_discards, ds.so_full,
            ds.query_scenes, dx.query_ends, static_cast<unsigned long long>(ds.samples_off), static_cast<unsigned long long>(ds.samples));
     printf("%-12s %u scenes with a buffer texture\n", "dx-texbuf", ds.tex_buffers);
+    printf("%-12s %u draws with a GL program's GS (%u on adjacency, %u writing a layer), %u declined\n", "dx-gs", ds.gs_draws,
+           ds.gs_adj, ds.gs_layer, ds.gs_declined);
+    check(ds.gs_draws || scenes < 16, "geometry shaders drawn");
     check(ds.tex_buffers || scenes < 16, "buffer textures drawn");
     printf("%-12s %u scenes (%u exact), %u draws (%u by the driver's GS, %u in two face passes, %u stippled strips, %u with "
            "stream output), %u declined, %u clears, %u shaders decoded, %u of %u pixels differ (%u depth), worst %u\n",

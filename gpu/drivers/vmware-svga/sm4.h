@@ -48,6 +48,7 @@ struct Sm4Key {
     bool per_sample = false; // FS: varyings at each sample's position, which runs the FS per sample (SM4.1)
     bool so_raw = false;     // VS: system value outputs also as written, in plain registers after the others
     bool center = false;     // FS: no multisample rasterization: sample index 0, sample inputs at the pixel centre
+    bool no_layer = false;   // GS: the layer goes nowhere (no layered targets, GL 4.6 section 9.8)
     bool same(const Sm4Key& o) const;
     bool copy(const Sm4Key& o);
 };

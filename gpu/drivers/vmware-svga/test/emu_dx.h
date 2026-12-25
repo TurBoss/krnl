@@ -280,7 +280,7 @@ struct DxModel {
             if (n != 3 || (b[1] != 89 && b[1] != 77)) return g.fail("index buffer", b[1]), false;
             st.ib_sid = b[0], st.ib_fmt = b[1], st.ib_off = b[2];
             return true;
-        case 1160: st.topo = b[0]; return n == 1 && b[0] >= 1 && b[0] <= 5;
+        case 1160: st.topo = b[0]; return n == 1 && b[0] >= 1 && b[0] <= 10 && b[0] != 6; // T:1145-1157, no fans
         case 1161: // SET_RENDERTARGETS {dsv, rtv...}
             if (n < 1 || n > 9) return g.fail("render targets", n), false;
             st.dsv = b[0], st.nrt = n - 1;
@@ -386,60 +386,68 @@ struct DxModel {
         if (p) memcpy(&vram[at], p, n);
         return static_cast<uint32_t>(at);
     }
-    bool image(std::vector<uint8_t>& vram, uint32_t sid, uint32_t fmt, uint32_t level, uint32_t layer, Img& out) {
+    // layers: of a layered view, from layer on as one span with every level between them
+    bool image(std::vector<uint8_t>& vram, uint32_t sid, uint32_t fmt, uint32_t level, uint32_t layer, Img& out, uint32_t layers = 1) {
         if (!g.surfaces.count(sid)) return g.fail("view of a missing surface", sid), false;
         const Gb3d::Surface& s = g.surfaces[sid];
         const bool vol = s.d > 1;
-        if (level >= s.levels || (vol ? layer >= s.ld(level) : layer >= s.layers)) return g.fail("view beyond its surface", sid), false;
+        if (level >= s.levels || !layers || uint64_t{layer} + layers > (vol ? s.ld(level) : s.layers))
+            return g.fail("view beyond its surface", sid), false;
         const size_t rows = (s.lh(level) + s.bh - 1) / s.bh, bytes = size_t{s.pitch(level)} * rows;
         // Multisampled: the layer's samples one after another, as the software pipe's sample planes
         const size_t at = s.offset(vol ? 0 : layer * s.samples, level) + (vol ? bytes * layer : 0);
+        const size_t stride = vol ? bytes : layers > 1 ? s.offset(s.samples, level) - s.offset(0, level) : 0;
+        const size_t span = stride * (layers - 1) + bytes * s.samples;
         out.sid = sid, out.level = level, out.layer = layer;
-        out.off = place(vram, &s.img[at], bytes * s.samples);
-        out.s.mem = {out.off, bytes * s.samples}, out.s.width = s.lw(level), out.s.height = s.lh(level), out.s.pitch = s.pitch(level);
-        out.s.samples = s.samples, out.s.sample_stride = bytes;
+        out.off = place(vram, &s.img[at], span);
+        out.s.mem = {out.off, span}, out.s.width = s.lw(level), out.s.height = s.lh(level), out.s.pitch = s.pitch(level);
+        out.s.samples = s.samples, out.s.sample_stride = bytes, out.s.layers = layers, out.s.layer_stride = stride;
         out.s.fmt = pipe_fmt(fmt);
         return out.s.fmt != PipeFmt::kNone || (g.fail("view format", fmt), false);
     }
     void put_back(const std::vector<uint8_t>& vram, const Img& im) {
         Gb3d::Surface& s = g.surfaces[im.sid];
         const bool vol = s.d > 1;
-        const size_t at = s.offset(vol ? 0 : im.layer * s.samples, im.level) + (vol ? im.s.mem.size * im.layer : 0);
+        const size_t at = s.offset(vol ? 0 : im.layer * s.samples, im.level) + (vol ? im.s.sample_stride * im.layer : 0);
         memcpy(&s.img[at], &vram[im.off], im.s.mem.size);
     }
 
     bool clear_dsv(const uint32_t* b, uint32_t n) { // {flags | stencil << 16, dsv, depth} D:572-577
         if (n != 3 || !obj[1].count(b[1])) return g.fail("depth view to clear", n), false;
         const auto& v = obj[1][b[1]];
-        std::vector<uint8_t> vram;
-        Img im;
-        if (!image(vram, v[0], v[1], v[3], v[4], im)) return false;
-        P::State ps;
-        ps.zs = im.s;
-        P::Clear cl;
-        cl.mask = ((b[0] & 1) ? abi::kPipeClearDepth : 0u) | ((b[0] & 2) ? abi::kPipeClearStencil : 0u) | abi::kPipeClearNoMasks;
-        memcpy(&cl.depth, b + 2, 4);
-        cl.stencil = static_cast<uint8_t>(b[0] >> 16);
-        if (!gpu::sw::sw_pipe_clear(vram.data(), vram.size(), ps, cl)) return g.fail("depth clear", b[1]), false;
-        put_back(vram, im);
+        for (uint32_t l = 0; l < v[5]; ++l) { // every layer of the view
+            std::vector<uint8_t> vram;
+            Img im;
+            if (!image(vram, v[0], v[1], v[3], v[4] + l, im)) return false;
+            P::State ps;
+            ps.zs = im.s;
+            P::Clear cl;
+            cl.mask = ((b[0] & 1) ? abi::kPipeClearDepth : 0u) | ((b[0] & 2) ? abi::kPipeClearStencil : 0u) | abi::kPipeClearNoMasks;
+            memcpy(&cl.depth, b + 2, 4);
+            cl.stencil = static_cast<uint8_t>(b[0] >> 16);
+            if (!gpu::sw::sw_pipe_clear(vram.data(), vram.size(), ps, cl)) return g.fail("depth clear", b[1]), false;
+            put_back(vram, im);
+        }
         return true;
     }
 
     bool clear_rtv(const uint32_t* b, Gb3d::Context* c) { // {view, rgba} D:566-569: integer formats take the values converted
         const Gb3d::View v = c->rt[b[0]];
-        std::vector<uint8_t> vram;
-        Img im;
-        if (!image(vram, v.sid, v.fmt, v.level, v.layer, im)) return false;
-        P::State ps;
-        ps.ncolor = 1, ps.color[0] = im.s;
-        P::Clear cl;
-        cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
-        memcpy(cl.color, b + 1, 16);
-        const bool sint = P::fmt_info(im.s.fmt).kind == P::kSint;
-        for (int k = 0; k < 4; ++k)
-            cl.color_bits[k] = sint ? static_cast<uint32_t>(static_cast<int32_t>(cl.color[k])) : static_cast<uint32_t>(cl.color[k]);
-        if (!gpu::sw::sw_pipe_clear(vram.data(), vram.size(), ps, cl)) return g.fail("colour clear", b[0]), false;
-        put_back(vram, im);
+        for (uint32_t l = 0; l < v.layers; ++l) { // every layer of the view
+            std::vector<uint8_t> vram;
+            Img im;
+            if (!image(vram, v.sid, v.fmt, v.level, v.layer + l, im)) return false;
+            P::State ps;
+            ps.ncolor = 1, ps.color[0] = im.s;
+            P::Clear cl;
+            cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+            memcpy(cl.color, b + 1, 16);
+            const bool sint = P::fmt_info(im.s.fmt).kind == P::kSint;
+            for (int k = 0; k < 4; ++k)
+                cl.color_bits[k] = sint ? static_cast<uint32_t>(static_cast<int32_t>(cl.color[k])) : static_cast<uint32_t>(cl.color[k]);
+            if (!gpu::sw::sw_pipe_clear(vram.data(), vram.size(), ps, cl)) return g.fail("colour clear", b[0]), false;
+            put_back(vram, im);
+        }
         return true;
     }
 
@@ -490,16 +498,20 @@ struct DxModel {
             if (!c->rt.count(st.rtv[i])) return g.fail("render target view", st.rtv[i]), false;
             const auto& v = rtv_desc(c, st.rtv[i]);
             Img im;
-            if (!image(vram, v[0], v[1], v[3], v[4], im)) return false;
+            if (!image(vram, v[0], v[1], v[3], v[4], im, v[5])) return false;
             s.color[i] = im.s, outs.push_back(im);
         }
         if (st.dsv != kInvalid) {
             if (!obj[1].count(st.dsv)) return g.fail("depth view", st.dsv), false;
             const auto& v = obj[1][st.dsv];
             Img im;
-            if (!image(vram, v[0], v[1], v[3], v[4], im)) return false;
+            if (!image(vram, v[0], v[1], v[3], v[4], im, v[5])) return false;
             s.zs = im.s, outs.push_back(im);
         }
+        // D3D10 leaves a render target array index beyond the views undefined, GL ignores it without layered targets
+        const uint32_t vl = s.ncolor && s.color[0].valid() ? s.color[0].layers : s.zs.valid() ? s.zs.layers : 1u;
+        for (uint32_t i = 0; s.gs_ir && vl < 2 && i < s.gs_ir->outputs.size(); ++i)
+            if (s.gs_ir->outputs[i].sem == gpu::shader::Sem::kLayer) return g.fail("layer of a GS without layered views", id), false;
 
         // Rasterizer, D:1271-1290: D3D's viewport and clip space, its provoking vertex unless the last is asked for
         const auto* rs = obj[6].count(st.rs) ? &obj[6][st.rs] : nullptr;
@@ -664,9 +676,12 @@ struct DxModel {
 
         // The draw; strips cut at the all-ones index (D3D10)
         P::Draw dr;
-        static constexpr abi::PipePrim kPrim[6] = {abi::PipePrim::kPoints, abi::PipePrim::kTriangles, abi::PipePrim::kPoints,
-                                                    abi::PipePrim::kLines, abi::PipePrim::kLineStrip, abi::PipePrim::kTriangleStrip};
+        static constexpr abi::PipePrim kPrim[11] = {abi::PipePrim::kPoints, abi::PipePrim::kTriangles, abi::PipePrim::kPoints,
+                                                     abi::PipePrim::kLines, abi::PipePrim::kLineStrip, abi::PipePrim::kTriangleStrip,
+                                                     abi::PipePrim::kPoints, abi::PipePrim::kLinesAdj, abi::PipePrim::kLineStripAdj,
+                                                     abi::PipePrim::kTrianglesAdj, abi::PipePrim::kTriangleStripAdj};
         dr.prim = kPrim[st.topo];
+        if (dr.prim >= abi::PipePrim::kLinesAdj && !s.gs_ir) return g.fail("adjacency without a geometry shader", id), false;
         dr.indexed = id == 1153 || id == 1155;
         dr.count = b[0];
         if (id == 1152) dr.first = b[1];
@@ -679,7 +694,8 @@ struct DxModel {
             if (st.ib_off > img.size()) return g.fail("index buffer offset", st.ib_off), false;
             const uint32_t o = place(vram, &img[st.ib_off], img.size() - st.ib_off);
             s.ib.mem = {o, img.size() - st.ib_off}, s.ib.index_bytes = st.ib_fmt == 89 ? 2 : 4;
-            s.ib.restart = dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kTriangleStrip;
+            s.ib.restart = dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kTriangleStrip ||
+                           dr.prim == abi::PipePrim::kLineStripAdj || dr.prim == abi::PipePrim::kTriangleStripAdj;
             s.ib.restart_index = st.ib_fmt == 89 ? 0xffffu : 0xffffffffu;
             if ((uint64_t{dr.first} + dr.count) * s.ib.index_bytes > s.ib.mem.size) return g.fail("indices beyond the buffer", dr.count), false;
         }
@@ -718,7 +734,7 @@ struct DxModel {
     const std::vector<uint32_t>& rtv_desc(Gb3d::Context* c, uint32_t v) {
         static std::vector<uint32_t> d;
         auto it = c->rt.find(v);
-        d = {it->second.sid, it->second.fmt, it->second.dim, it->second.level, it->second.layer, 1};
+        d = {it->second.sid, it->second.fmt, it->second.dim, it->second.level, it->second.layer, it->second.layers};
         return d;
     }
 
