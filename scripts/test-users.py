@@ -468,6 +468,9 @@ def test_disk(g, disk):
 def main():
     argparse.ArgumentParser(description=__doc__).parse_args()
     begin = time.monotonic()
+    # The kernel and the programs copied to the disk, some of them outside `all` (usertest belongs to the test image)
+    subprocess.run(["make", "--no-print-directory", "-j4", "ARCH=x86_64", "INTERACTIVE=1", "all"] +
+                   [f"build/x86_64/user/ext2_{name}.elf" for name in TOOLS], check=True, stdout=subprocess.DEVNULL)
     with tempfile.TemporaryDirectory(dir=Path("tmp").resolve() if Path("tmp").is_dir() else Path("build").resolve()) as work:
         disk = make_disk(Path(work), {"root": "secret-root", "ann": "secret-ann"})
         port = free_port()
