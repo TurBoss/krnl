@@ -179,6 +179,7 @@ struct Isel {
         uint32_t cont = kNone; // Loop: continue flag; once: the flag its breaks clear
         bool ret = false;      // Loop: a return inside
         bool once = false;     // Loop ending in a break, predicated instead of run (NV3x: the frontend's return)
+        uint32_t brk = kNone;  // Loop: lanes that broke the inner REP of the pair (x != 0)
     };
     Vec<uint8_t> written; // per register: written before in program order
     Vec<Ctl> ctl;
@@ -1210,8 +1211,16 @@ bool Isel::flow(uint32_t i, uint32_t& next) {
             }
             if (o == ir::Op::kCont && !depth && c.cont == kNone) c.cont = reg();
         }
+        // REP counts are 8 bits: a loop is a pair of REP 255 for up to 65025 iterations, the outer one left by the lanes
+        // that broke the inner one (g70-validation.md "300 caps at 255", ps3 Mesa 41633be1c9d, there up to nesting 2)
+        uint32_t loops = 0;
+        for (const Ctl& o : ctl) loops += o.op == ir::Op::kLoop;
+        if (loops >= 2) return fail("fragment program loops nested deeper than 2");
+        c.brk = reg();
+        put(op(isa::kMov, c.brk, 1, immop(0.0f)));
         Inst l;
         l.kind = Kind::kLoop;
+        push(l);
         push(l);
         if (c.cont != kNone) put(op(isa::kMov, c.cont, 1, immop(1.0f)));
         ctl.push(c);
@@ -1238,6 +1247,17 @@ bool Isel::flow(uint32_t i, uint32_t& next) {
                     break;
                 }
         marker(Kind::kEndLoop);
+        ensure_cc(c.brk);
+        Inst bo;
+        bo.kind = Kind::kBrk, bo.cond = isa::kNe, bo.cc_swz = rep(0);
+        push(bo);
+        if (c.ret) {
+            ensure_cc(ret_flag);
+            Inst br;
+            br.kind = Kind::kBrk, br.cond = isa::kEq, br.cc_swz = rep(0);
+            push(br);
+        }
+        marker(Kind::kEndLoop);
         if (c.ret) { // lanes that returned leave the enclosing loop too
             if (Ctl* o = innermost_loop()) {
                 o->ret = true;
@@ -1260,6 +1280,12 @@ bool Isel::flow(uint32_t i, uint32_t& next) {
         }
         const uint32_t pr = in.op == ir::Op::kCont ? set_flag(l->cont) : pred();
         if (in.op == ir::Op::kCont) break;
+        Inst f = op(isa::kMov, l->brk, 1, immop(1.0f));
+        if (pr != kNone) {
+            ensure_cc(pr);
+            f.cond = isa::kNe, f.cc_swz = rep(0), f.partial = true;
+        }
+        put(f);
         Inst b;
         b.kind = Kind::kBrk;
         if (pr != kNone) {

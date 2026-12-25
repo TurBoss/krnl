@@ -156,6 +156,27 @@ const Case kCases[] = {
     {"nested loops", "varying vec4 v0;\n"
                      "void main() { vec4 c = vec4(0.0); for (int i = 0; i < 3; ++i) for (int j = 0; j < 4; ++j) { if (j > i) break; c += v0 * float(i + j); }\n"
                      " gl_FragColor = c; }", kDeclNv30},
+    // the 8-bit REP count: loops beyond 255 iterations as REP pairs (g70-validation.md "300 caps at 255")
+    {"loop 254", "varying vec4 v0;\n"
+                 "void main() { vec4 c = vec4(0.0); for (int i = 0; i < 254; ++i) c += v0 * 0.00390625; gl_FragColor = c; }", kDeclNv30},
+    {"loop 255", "varying vec4 v0;\n"
+                 "void main() { vec4 c = vec4(0.0); for (int i = 0; i < 255; ++i) c += v0 * 0.00390625; gl_FragColor = c; }", kDeclNv30},
+    {"loop 256", "varying vec4 v0;\n"
+                 "void main() { vec4 c = vec4(0.0); for (int i = 0; i < 256; ++i) c += v0 * 0.00390625; gl_FragColor = c; }", kDeclNv30},
+    {"loop uniform count", "varying vec4 v0; uniform float n;\n" // 252 .. 300 iterations
+                           "void main() { vec4 c = vec4(0.0); for (float i = 0.0; i < 252.0 + floor(abs(n) * 24.0); i += 1.0) c += v0 * 0.00390625;\n"
+                           " gl_FragColor = c; }", kDeclNv30},
+    {"loops nested 3", "varying vec4 v0;\n"
+                       "void main() { vec4 c = vec4(0.0); for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) for (int k = 0; k < 2; ++k)\n"
+                       " { if (c.x > v0.y + float(k)) break; c += v0; } gl_FragColor = c; }", kDeclNv30 | kDeclNv40},
+    {"loop 300", "varying vec4 v0;\n"
+                 "void main() { vec4 c = vec4(0.0); for (int i = 0; i < 300; ++i) c += v0 * 0.00390625; gl_FragColor = c; }", kDeclNv30},
+    {"loop 300 break", "varying vec4 v0, v1;\n"
+                       "void main() { vec4 c = vec4(0.0); for (int i = 0; i < 1000; ++i) { if (float(i) > 270.0 + abs(v1.x) * 20.0) break;\n"
+                       " c += v0 * 0.00390625; } gl_FragColor = c; }", kDeclNv30},
+    {"nested loop 300", "varying vec4 v0;\n"
+                        "void main() { vec4 c = vec4(0.0); for (int i = 0; i < 2; ++i) for (int j = 0; j < 300; ++j) { if (j > 280 + i * 10) break;\n"
+                        " c += v0 * 0.001953125; } gl_FragColor = c; }", kDeclNv30},
     {"return in loop", "varying vec4 v0, v1;\n"
                        "void main() { vec4 c = v1; for (int i = 0; i < 6; ++i) { c += v0; if (c.x > 1.0) { gl_FragColor = c; return; } }\n"
                        " gl_FragColor = -c; }", kDeclNv30},
