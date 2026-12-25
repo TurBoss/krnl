@@ -24,8 +24,8 @@ uint32_t bits(float f) {
 S::Src rep(S::Src s, uint8_t c) { return S::swizzled(s, S::swz_rep(c)); }
 S::Src rs(uint32_t t, uint8_t c) { return S::rsrc(t, S::swz_rep(c)); }
 
-// One run of the user's code: inputs through in_map, temps from tbase, outputs into the temps of out_tmp
-bool inline_run(const S::Module& vs, S::Module& m, uint32_t tbase, const gpu::Vec<uint32_t>& in_map, const gpu::Vec<uint32_t>& out_tmp) {
+// One run of the user's code: inputs replaced by the sources of in_map, temps from tbase, outputs into the temps of out_tmp
+bool inline_run(const S::Module& vs, S::Module& m, uint32_t tbase, const gpu::Vec<S::Src>& in_map, const gpu::Vec<uint32_t>& out_tmp) {
     size_t end = vs.code.size();
     while (end && vs.code[end - 1].op == Op::kRet) --end;
     // returns before the end leave a loop around the run; inside the user's loops they would leave those only
@@ -55,7 +55,11 @@ bool inline_run(const S::Module& vs, S::Module& m, uint32_t tbase, const gpu::Ve
         for (S::Src& s : t.src) {
             if (s.file == S::File::kInput) {
                 if (s.rel != S::kNoRel || s.index >= in_map.size()) return false;
-                s.index = in_map[s.index];
+                const S::Src& r = in_map[s.index];
+                uint8_t sw = 0;
+                for (uint8_t c = 0; c < 4; ++c) sw |= static_cast<uint8_t>(S::swz_comp(r.swizzle, S::swz_comp(s.swizzle, c)) << 2 * c);
+                s.file = r.file, s.buf = r.buf, s.index = r.index, s.swizzle = sw;
+                continue;
             } else if (s.file == S::File::kOutput) {
                 return false;
             } else if (s.file == S::File::kTemp) {
@@ -79,17 +83,18 @@ void round_away(S::Module& m, uint32_t dst, uint32_t v, uint32_t tmp, S::Src hal
 
 } // namespace
 
-void line_vs_params(const pipe::Viewport& vp, float width, uint32_t* w) {
+void line_vs_params(const pipe::Viewport& vp, float width, uint32_t* w, uint32_t instance) {
     const float sx = vp.w * 0.5f, sy = vp.h * 0.5f;
     w[0] = bits(sx), w[1] = bits(sy), w[2] = bits(vp.x + sx), w[3] = bits(vp.y + sy);
-    w[4] = bits(1.0f / sx), w[5] = bits(1.0f / sy), w[6] = bits((width < 1.0f ? 1.0f : width) * 0.5f), w[7] = 0;
+    w[4] = bits(1.0f / sx), w[5] = bits(1.0f / sy), w[6] = bits((width < 1.0f ? 1.0f : width) * 0.5f), w[7] = instance;
 }
 
 bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
     m = S::Module{};
     if (vs.stage != S::Stage::kVertex || !m.copy_header(vs)) return false;
     for (const S::Io& io : vs.inputs)
-        if (io.sem != S::Sem::kGeneric || io.index >= kLineCornerLoc) return false;
+        if (io.sem == S::Sem::kGeneric ? io.index >= kLineVidLoc : io.sem != S::Sem::kVertexId && io.sem != S::Sem::kInstanceId)
+            return false;
     for (const S::ConstBuf& cb : vs.cbufs)
         if (cb.binding == o.binding) return false;
     uint32_t pos = S::kNoRel;
@@ -100,19 +105,39 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
         if (s == S::Sem::kPosition) pos = i;
     }
     if (pos == S::kNoRel || vs.outputs.size() + 1 > S::kMaxIo || vs.inputs.size() * 2 + 1 > S::kMaxIo) return false;
-    gpu::Vec<uint32_t> amap, bmap, oa, ob;
-    for (uint32_t i = 0; i < vs.inputs.size(); ++i) {
-        const S::Io& io = vs.inputs[i];
-        if (!amap.push(i) || !bmap.push(m.input(S::Sem::kGeneric, static_cast<uint8_t>(io.index | kLineEndLoc), S::Interp::kSmooth, io.mask)))
-            return false;
-    }
-    const uint32_t corner = m.input(S::Sem::kGeneric, kLineCornerLoc, S::Interp::kSmooth, 0x1);
-    const uint32_t seg = m.output(S::Sem::kGeneric, kLineSegVarying);
-    m.cbuf(o.binding, kLineVsVec4s);
     // the end's run has temps and arrays of its own
     const uint32_t T = vs.temps;
     m.temp(T);
     for (const S::TempArray& a : vs.arrays) m.array(a.first + T, a.len);
+    // the inputs anew: generic ones at the start's and the end's location, the ids
+    gpu::Vec<S::Src> amap, bmap;
+    gpu::Vec<uint32_t> oa, ob;
+    uint32_t vid[2] = {S::kNoRel, S::kNoRel};
+    m.inputs.clear();
+    for (uint32_t i = 0; i < vs.inputs.size(); ++i) {
+        const S::Io& io = vs.inputs[i];
+        S::Src a, b;
+        if (io.sem == S::Sem::kInstanceId) {
+            a = b = S::csrc(o.binding, 1, S::swz_rep(3));
+        } else if (io.sem == S::Sem::kVertexId) {
+            for (uint32_t e = 0; e < 2; ++e)
+                if (vid[e] == S::kNoRel) vid[e] = m.input(S::Sem::kGeneric, static_cast<uint8_t>(kLineVidLoc | (e ? kLineEndLoc : 0)), S::Interp::kSmooth, 0x1);
+        } else {
+            a = S::isrc(m.input(S::Sem::kGeneric, io.index, S::Interp::kSmooth, io.mask));
+            b = i < 64 && (o.same >> i & 1) ? a : S::isrc(m.input(S::Sem::kGeneric, static_cast<uint8_t>(io.index | kLineEndLoc), S::Interp::kSmooth, io.mask));
+        }
+        if (!amap.push(a) || !bmap.push(b)) return false;
+    }
+    // the ids as integers
+    if (vid[0] != S::kNoRel) {
+        const uint32_t t = m.temp();
+        for (uint32_t e = 0; e < 2; ++e) m.emit(Op::kF2I, S::rdst(t, static_cast<uint8_t>(1u << e)), S::isrc(vid[e], S::swz_rep(0)));
+        for (uint32_t i = 0; i < vs.inputs.size(); ++i)
+            if (vs.inputs[i].sem == S::Sem::kVertexId) amap[i] = S::rsrc(t, S::swz_rep(0)), bmap[i] = S::rsrc(t, S::swz_rep(1));
+    }
+    const uint32_t corner = m.input(S::Sem::kGeneric, kLineCornerLoc, S::Interp::kSmooth, 0x1);
+    const uint32_t seg = m.output(S::Sem::kGeneric, kLineSegVarying);
+    m.cbuf(o.binding, kLineVsVec4s);
     for (uint32_t i = 0; i < vs.outputs.size(); ++i)
         if (!oa.push(m.temp()) || !ob.push(m.temp())) return false;
     if (!inline_run(vs, m, 0, amap, oa) || !inline_run(vs, m, T, bmap, ob)) return false;

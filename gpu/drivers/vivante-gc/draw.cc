@@ -156,6 +156,7 @@ struct Stream {
     uint64_t bytes = 0; // reached by the draw
     uint32_t gpu = 0;   // a buffer of the driver instead (the dummy)
     bool ident = false; // the driver's buffer of the floats 0, 1, 2, … (vertex and instance id)
+    uint32_t ident_off = 0; // bytes into it
     // Per instance: element inst_base + instance / divisor, inst_stride apart; one DRAW_INSTANCED with the divisor
     // (HALTI2), else stride 0 and the base moved before the draw of each instance
     uint32_t divisor = 0, inst_stride = 0, inst_base = 0;
@@ -219,6 +220,13 @@ bool reads_frag_coord(const S::Module& fs) {
 }
 
 bool corner(const Plan& p, const S::Io& io) { return p.line && io.sem == S::Sem::kGeneric && io.index == U::kLineCornerLoc; }
+// The vertex ids of the segments' ends: the first segment's, the step from one segment to the next
+struct LineVid {
+    uint32_t first[2] = {}, step = 1;
+} g_line_vid;
+bool line_vid(const Plan& p, const S::Io& io) {
+    return p.line && io.sem == S::Sem::kGeneric && (io.index & ~U::kLineEndLoc) == U::kLineVidLoc;
+}
 
 bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw& dr, const S::Module& vs_ir, Plan& p) {
     const uint32_t max_stride = d.id.has(Feat::kHalti2) ? 0xfffu : 0xffu;
@@ -235,7 +243,7 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
     const P::Attrib* attr[P::kMaxAttribs] = {};
     for (uint32_t i = 0; i < nin; ++i) {
         const S::Io& io = vs_ir.inputs[i];
-        if (io.sem == S::Sem::kVertexId || io.sem == S::Sem::kInstanceId || corner(p, io)) continue;
+        if (io.sem == S::Sem::kVertexId || io.sem == S::Sem::kInstanceId || corner(p, io) || line_vid(p, io)) continue;
         if (io.sem != S::Sem::kGeneric) return decline(self, "vertex shader system value");
         for (uint32_t a = 0; a < st.nattrib && a < P::kMaxAttribs; ++a)
             if (st.attrib[a].location == io.index) attr[i] = &st.attrib[a];
@@ -267,6 +275,19 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
             p.streams[stream] = Stream{};
             p.streams[stream].stride = 4, p.streams[stream].ident = true;
             cfg = 8u | 1u << 12 | 4u << 24; // one float
+        } else if (line_vid(p, vs_ir.inputs[i])) {
+            // per segment from the id buffer at its start or end
+            const uint32_t first = g_line_vid.first[(vs_ir.inputs[i].index & U::kLineEndLoc) ? 1 : 0];
+            const uint64_t hi = first + uint64_t{g_line_vid.step} * (dr.instances ? dr.instances - 1 : 0) + 1;
+            if (hi > kMaxIdent) return decline(self, "vertex id beyond the id buffer", static_cast<uint32_t>(hi));
+            if (p.nstream >= d.id.stream_count) return decline(self, "vertex streams", p.nstream + 1);
+            p.ident = hi > p.ident ? static_cast<uint32_t>(hi) : p.ident;
+            stream = p.nstream++;
+            Stream& t = p.streams[stream];
+            t = Stream{};
+            t.ident = true, t.ident_off = 4 * first, t.divisor = 1, t.inst_stride = 4 * g_line_vid.step;
+            t.stride = p.native ? t.inst_stride : 0;
+            cfg = 8u | 1u << 12 | 4u << 24;
         } else if (vs_ir.inputs[i].sem == S::Sem::kInstanceId) {
             // per instance from the id buffer, without the base instance
             if (dr.instances > kMaxIdent) return decline(self, "instance id beyond the id buffer", dr.instances);
@@ -331,7 +352,7 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
 uint32_t constant_inputs(const P::State& st, const S::Module& vs_ir, const Plan& p) {
     uint32_t m = 0;
     for (uint32_t i = 0; i < vs_ir.inputs.size() && i < 32; ++i) {
-        bool bound = corner(p, vs_ir.inputs[i]);
+        bool bound = corner(p, vs_ir.inputs[i]) || line_vid(p, vs_ir.inputs[i]);
         for (uint32_t a = 0; a < st.nattrib && a < P::kMaxAttribs; ++a) bound |= st.attrib[a].location == vs_ir.inputs[i].index;
         m |= bound ? 0u : 1u << i;
     }
@@ -1102,8 +1123,13 @@ struct LineDraw {
     uint32_t nseg = 0, seg = 1; // instances; vertices from one segment's start to the next's
     bool loop = false;          // one more segment from the last vertex to the first
     uint32_t vp[U::kLineVsVec4s * 4] = {}, fp[U::kLineFsVec4s * 4] = {};
-    uint8_t slots[P::kMaxVertexBuffers] = {}; // user buffer of each start buffer; the end's follows it
-    uint32_t nslot = 0;
+    // Buffers of the segments: a user buffer read at the start or the end of each, or per instance at stride 0
+    enum : uint8_t { kStart, kEnd, kInstance };
+    struct Buf {
+        uint8_t user, kind;
+    };
+    Buf bufs[P::kMaxVertexBuffers] = {};
+    uint32_t nbuf = 0;
 };
 LineDraw* g_line = nullptr;
 
@@ -1114,7 +1140,7 @@ bool expands(const P::State& st, const P::Draw& dr) {
 
 bool same(const U::LineVs& a, const U::LineVs& b) {
     return a.quad == b.quad && a.halfz == b.halfz && a.zclip == b.zclip && a.subpixel_bits == b.subpixel_bits &&
-           a.flat == b.flat && a.first == b.first && a.binding == b.binding;
+           a.flat == b.flat && a.first == b.first && a.binding == b.binding && a.same == b.same;
 }
 
 LineShader* line_shader(ShaderObj& o, const S::Module& ir, const U::LineVs* vs, bool quad, bool stipple) {
@@ -1129,18 +1155,20 @@ LineShader* line_shader(ShaderObj& o, const S::Module& ir, const U::LineVs* vs, 
     return l;
 }
 
-// The start and end buffers of the segments from vertex a (the first of them) and b (the end of the first)
-void line_bind(LineDraw& L, const P::State& st, uint32_t a, uint32_t b) {
-    for (uint32_t k = 0; k < L.nslot; ++k) {
-        const P::VertexBuffer& vb = st.vb[L.slots[k]];
-        for (uint32_t e = 0; e < 2; ++e) {
-            P::VertexBuffer& x = L.st.vb[2 * k + e];
-            const uint64_t off = uint64_t{e ? b : a} * vb.stride;
-            x = vb;
-            x.mem.vram = vb.mem.vram + off, x.mem.size = vb.mem.size > off ? vb.mem.size - off : 0;
-            x.stride = L.seg * vb.stride, x.divisor = 1;
-        }
+// The buffers of the segments from vertex a (the first of them) and b (the end of the first) of user instance inst
+void line_bind(LineDraw& L, const P::State& st, const P::Draw& dr, uint32_t a, uint32_t b, uint32_t inst) {
+    for (uint32_t k = 0; k < L.nbuf; ++k) {
+        const P::VertexBuffer& vb = st.vb[L.bufs[k].user];
+        P::VertexBuffer& x = L.st.vb[k];
+        const uint8_t kind = L.bufs[k].kind;
+        const uint64_t off = kind == LineDraw::kInstance ? (dr.base_instance + uint64_t{inst} / vb.divisor) * vb.stride
+                                                         : uint64_t{kind == LineDraw::kEnd ? b : a} * vb.stride;
+        x = vb;
+        x.mem.vram = vb.mem.vram + off, x.mem.size = vb.mem.size > off ? vb.mem.size - off : 0;
+        x.stride = kind == LineDraw::kInstance ? 0 : L.seg * vb.stride, x.divisor = 1;
     }
+    g_line_vid = {{a, b}, L.seg};
+    L.vp[7] = inst;
 }
 
 bool line_setup(FbDev* self, const P::State& st, const P::Draw& dr, LineDraw& L) {
@@ -1148,10 +1176,12 @@ bool line_setup(FbDev* self, const P::State& st, const P::Draw& dr, LineDraw& L)
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir || st.gs || st.tcs || st.tes || st.ff) return decline(self, "shader stages");
     // no CPU pass over the indices; the segments are the instances
     if (dr.indexed) return decline(self, "indexed smooth or stippled lines");
-    if (dr.instances > 1) return decline(self, "instanced smooth or stippled lines");
     // the counter of strips and loops runs on over the window lengths of the segments before
     if (stipple && dr.prim != abi::PipePrim::kLines) return decline(self, "stippled line strips and loops");
     const S::Module &vs = *st.vs_ir, &fs = *st.fs_ir;
+    // the ids are integers (F2I of the vertex id, the instance as a uniform)
+    if (!g_lim.ints() && (reads(vs, S::Sem::kVertexId) || reads(vs, S::Sem::kInstanceId)))
+        return decline(self, "vertex and instance id of smooth or stippled lines need HALTI2");
     U::LineVs o;
     o.quad = smooth, o.halfz = st.rs.flags & abi::kPipeRsClipHalfZ, o.zclip = !(st.rs.flags & abi::kPipeRsDepthClamp);
     o.subpixel_bits = kSubpixelBits, o.first = st.rs.flags & abi::kPipeRsFlatFirst;
@@ -1165,32 +1195,45 @@ bool line_setup(FbDev* self, const P::State& st, const P::Draw& dr, LineDraw& L)
     for (const S::ConstBuf& cb : vs.cbufs) used |= cb.binding < 32 ? 1u << cb.binding : 0u;
     while (o.binding < P::kMaxCbufs && (used >> o.binding & 1)) ++o.binding;
     if (o.binding >= P::kMaxCbufs) return decline(self, "constant buffers of the line vertex shader");
+    // per-instance attributes are the same at both ends
+    const P::Attrib* attr_of[S::kMaxIo] = {};
+    for (uint32_t i = 0; i < vs.inputs.size() && i < S::kMaxIo; ++i)
+        for (uint32_t a = 0; a < st.nattrib && a < P::kMaxAttribs; ++a)
+            if (vs.inputs[i].sem == S::Sem::kGeneric && vs.inputs[i].index == st.attrib[a].location) attr_of[i] = &st.attrib[a];
+    for (uint32_t i = 0; i < vs.inputs.size() && i < S::kMaxIo; ++i) {
+        if (!attr_of[i]) continue;
+        if (attr_of[i]->slot >= P::kMaxVertexBuffers) return decline(self, "vertex buffer", attr_of[i]->slot);
+        if (st.vb[attr_of[i]->slot].divisor) o.same |= uint64_t{1} << i;
+    }
     LineShader* lv = line_shader(*obj(st.vs), vs, &o, false, false);
     LineShader* lf = lv ? line_shader(*obj(st.fs), fs, nullptr, smooth, stipple) : nullptr;
     if (!lv || !lf) return decline(self, "out of memory");
     if (!lv->ok || !lf->ok) return decline(self, "shaders of smooth or stippled lines");
-    // Start and end buffers of the user's buffers that the vertex inputs read
-    L.nslot = 0;
+    // Buffers of the segments for the user's buffers the vertex inputs read: a start and an end buffer, or one per
+    // instance
+    L.nbuf = 0;
     uint32_t nattr = 0;
     P::Attrib attr[P::kMaxAttribs];
-    for (uint32_t a = 0; a < st.nattrib && a < P::kMaxAttribs; ++a) {
-        bool read = false;
-        for (const S::Io& io : vs.inputs) read |= io.sem == S::Sem::kGeneric && io.index == st.attrib[a].location;
-        if (!read) continue;
-        if (2 * nattr + 2 > P::kMaxAttribs) return decline(self, "vertex inputs of smooth or stippled lines", nattr + 1);
-        const uint8_t s = st.attrib[a].slot;
-        if (s >= P::kMaxVertexBuffers) return decline(self, "vertex buffer", s);
-        if (st.vb[s].divisor) return decline(self, "per-instance attributes of smooth or stippled lines");
+    auto buf = [&](uint8_t user, uint8_t kind, uint8_t& slot) {
         uint32_t k = 0;
-        while (k < L.nslot && L.slots[k] != s) ++k;
-        if (k == L.nslot) {
-            if (2 * L.nslot + 2 > P::kMaxVertexBuffers) return decline(self, "vertex buffers of smooth or stippled lines");
-            L.slots[L.nslot++] = s;
+        while (k < L.nbuf && !(L.bufs[k].user == user && L.bufs[k].kind == kind)) ++k;
+        if (k == L.nbuf) {
+            if (L.nbuf >= P::kMaxVertexBuffers) return false;
+            L.bufs[L.nbuf++] = {user, kind};
         }
-        attr[2 * nattr] = st.attrib[a], attr[2 * nattr].slot = static_cast<uint8_t>(2 * k);
-        attr[2 * nattr + 1] = st.attrib[a], attr[2 * nattr + 1].slot = static_cast<uint8_t>(2 * k + 1);
-        attr[2 * nattr + 1].location = static_cast<uint8_t>(st.attrib[a].location | U::kLineEndLoc);
-        ++nattr;
+        slot = static_cast<uint8_t>(k);
+        return true;
+    };
+    for (uint32_t i = 0; i < vs.inputs.size() && i < S::kMaxIo; ++i) {
+        if (!attr_of[i]) continue;
+        const uint8_t s = attr_of[i]->slot;
+        const bool inst = o.same >> i & 1;
+        if (nattr + (inst ? 1 : 2) > P::kMaxAttribs) return decline(self, "vertex inputs of smooth or stippled lines", nattr + 1);
+        attr[nattr] = *attr_of[i];
+        if (!buf(s, inst ? LineDraw::kInstance : LineDraw::kStart, attr[nattr++].slot)) return decline(self, "vertex buffers of smooth or stippled lines");
+        if (inst) continue;
+        attr[nattr] = *attr_of[i], attr[nattr].location = static_cast<uint8_t>(attr_of[i]->location | U::kLineEndLoc);
+        if (!buf(s, LineDraw::kEnd, attr[nattr++].slot)) return decline(self, "vertex buffers of smooth or stippled lines");
     }
     P::State& x = L.st;
     x = st;
@@ -1206,11 +1249,11 @@ bool line_setup(FbDev* self, const P::State& st, const P::Draw& dr, LineDraw& L)
     x.cb[0][o.binding].bytes = sizeof(L.vp);
     x.cb[P::kStageFs][lf->binding] = P::CBuf{}, x.cb[P::kStageFs][lf->binding].cpu = reinterpret_cast<const uint8_t*>(L.fp);
     x.cb[P::kStageFs][lf->binding].bytes = sizeof(L.fp);
-    for (uint32_t a = 0; a < 2 * nattr; ++a) x.attrib[a] = attr[a];
-    x.nattrib = 2 * nattr;
+    for (uint32_t a = 0; a < nattr; ++a) x.attrib[a] = attr[a];
+    x.nattrib = nattr;
     L.seg = dr.prim == abi::PipePrim::kLines ? 2 : 1, L.loop = dr.prim == abi::PipePrim::kLineLoop && dr.count >= 2;
     L.nseg = dr.prim == abi::PipePrim::kLines ? dr.count / 2 : dr.count >= 2 ? dr.count - 1 : 0;
-    line_bind(L, st, dr.first, dr.first + 1);
+    line_bind(L, st, dr, dr.first, dr.first + 1, 0);
     L.dr = P::Draw{};
     L.dr.prim = smooth ? abi::PipePrim::kTriangleStrip : abi::PipePrim::kLines, L.dr.count = smooth ? 4 : 2;
     L.dr.instances = L.nseg ? L.nseg : 1;
@@ -1231,16 +1274,22 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     LineDraw& L = *g_line;
     if (!line_setup(self, st, dr, L)) return false;
     // draws of no segment decline as pipe_draw_supported does
-    if (!L.nseg && !L.loop) {
+    if ((!L.nseg && !L.loop) || !dr.instances) {
         Plan p;
         display_sync(self);
         return plan(self, L.st, L.dr, p, true);
     }
-    if (L.nseg && !draw_one(self, L.st, L.dr, true)) return false;
-    if (!L.loop) return true;
-    line_bind(L, st, dr.first + dr.count - 1, dr.first);
-    L.dr.instances = 1;
-    return draw_one(self, L.st, L.dr, true);
+    // a draw of the segments for each instance, its id a uniform and its attributes at stride 0
+    for (uint32_t i = 0; i < dr.instances; ++i) {
+        line_bind(L, st, dr, dr.first, dr.first + 1, i);
+        L.dr.instances = L.nseg;
+        if (L.nseg && !draw_one(self, L.st, L.dr, true)) return false;
+        if (!L.loop) continue;
+        line_bind(L, st, dr, dr.first + dr.count - 1, dr.first, i);
+        L.dr.instances = 1;
+        if (!draw_one(self, L.st, L.dr, true)) return false;
+    }
+    return true;
 }
 
 bool draw_one(FbDev* self, P::State& st, const P::Draw& dr, bool line) {
@@ -1291,7 +1340,7 @@ bool draw_one(FbDev* self, P::State& st, const P::Draw& dr, bool line) {
     uint32_t base[P::kMaxAttribs] = {};
     for (uint32_t i = 0; i < p.nstream; ++i) {
         const Stream& s = p.streams[i];
-        base[i] = s.ident ? g_ident.gpu : s.gpu ? s.gpu : gpu_addr(s.off);
+        base[i] = s.ident ? g_ident.gpu + s.ident_off : s.gpu ? s.gpu : gpu_addr(s.off);
         if (p.native) base[i] += s.inst_base * s.inst_stride;
     }
     for (uint32_t inst = 0; inst < dr.instances;) {

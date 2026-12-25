@@ -12,8 +12,9 @@
 namespace gpu::core::util {
 
 // Generic vertex inputs the vertex stage adds: those of the segment's end at location | kLineEndLoc (the user's at
-// their location are the start's), the corner number in .x of kLineCornerLoc (float: 0 to 3, or 0 and 1)
-inline constexpr uint8_t kLineEndLoc = 0x80, kLineCornerLoc = 0x7f;
+// their location are the start's), the corner number in .x of kLineCornerLoc (float: 0 to 3, or 0 and 1), the
+// vertex id of the start in .x of kLineVidLoc and of the end at kLineVidLoc | kLineEndLoc (floats, for kVertexId)
+inline constexpr uint8_t kLineEndLoc = 0x80, kLineCornerLoc = 0x7f, kLineVidLoc = 0x7e;
 // Flat varying: the window positions of the clipped segment's start (.xy) and end (.zw) on the rasterizer's grid
 inline constexpr uint8_t kLineSegVarying = 0xfe;
 inline constexpr uint32_t kLineVsVec4s = 2, kLineFsVec4s = 5;
@@ -28,14 +29,17 @@ struct LineVs {
     uint64_t flat = 0;                // outputs from the provoking end (bit per output of the user's module)
     bool first = false;               // the provoking end is the start
     uint16_t binding = 0;             // constant buffer of line_vs_params()
+    uint64_t same = 0;                // inputs (bit per input of the user's module) the end reads at the start's location
 };
 
-// vec4 0 = (viewport scale x, y, centre x, y), vec4 1 = (1 / scale x, 1 / scale y, half width, 0); width at least 1
-void line_vs_params(const pipe::Viewport& vp, float width, uint32_t* w);
+// vec4 0 = (viewport scale x, y, centre x, y), vec4 1 = (1 / scale x, 1 / scale y, half width, instance id as an
+// integer); width at least 1
+void line_vs_params(const pipe::Viewport& vp, float width, uint32_t* w, uint32_t instance = 0);
 
 // Vertex module for the segments of module vs. Clips each segment as GL clips lines (view volume, w > 0), the
-// near and far planes with zclip. False for inputs other than generic ones, outputs of layers, viewports, clip or
-// cull distances, memory operations, relative input or output addressing, returns inside loops.
+// near and far planes with zclip. kInstanceId reads line_vs_params()'s instance, kVertexId the floats of kLineVidLoc.
+// False for other system value inputs, outputs of layers, viewports, clip or cull distances, memory operations,
+// relative input or output addressing, returns inside loops.
 bool line_vs(const gpu::shader::Module& vs, const LineVs& o, gpu::shader::Module& out);
 
 // vec4 0-3: the 16 stipple pattern bits as 0.0 / 1.0, vec4 4 = (factor, 1 / factor, half width, 0); factor at least 1

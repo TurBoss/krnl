@@ -214,8 +214,11 @@ same plan. A draw:
   the quads (their edges on its grid, the fill rule at the shared diagonal) against GL's line rules is UNVERIFIED on
   hardware; the model draws them as its triangles. Deviations from the software pipe: the quads stop at the viewport's
   edges, where its smooth lines go on by half the width, and their depth is off by up to 2^-7 where the corners snap
-  (the reference interpolates along the unsnapped line), which can decide depth tests between folded segments. Declined: indexed draws (no index pass), instanced draws,
-  per-instance attributes, stippled strips and loops (their counter runs on over the window lengths of the segments
+  (the reference interpolates along the unsnapped line), which can decide depth tests between folded segments.
+  Instanced draws are a draw of the segments per instance: the instance id a uniform of line_vs_params (kInstanceId),
+  per-instance attributes one stream at stride 0 moved to the instance's element (base instance plus instance / divisor),
+  read by both ends. kVertexId comes from two id buffer streams at the start's and end's vertex (HALTI2, integers).
+  Declined: indexed draws (no index pass), vertex and instance ids before HALTI2, stippled strips and loops (their counter runs on over the window lengths of the segments
   before, a prefix sum no stage before HALTI5's stream output gives), more than 8 vertex inputs or 8 vertex buffers
   (two streams each and the corner's: single-stream cores decline all), and multisample rasterization; wide aliased
   lines without WIDE_LINE stay declined (max_line_width 1 there, which also clamps smooth widths);
@@ -344,7 +347,8 @@ clip range, depth range, polygon offset, scissor, depth functions and writes, tw
 front face input (also on points and lines), depth written by the FS, depth clamp (with narrow depth ranges and
 vertices beyond the clip range), polygon stipple (rows from the top or the bottom), all varyings of the core, points (sizes from the PA or the VS, sprites
 with t from the top or the bottom, smooth), lines, line strips and loops (widths with WIDE_LINE; smooth of any width,
-stippled GL_LINES, both; the predicted declines of expanded lines checked; draws of 0 to 2 vertices), blending, constant
+stippled GL_LINES, both; the predicted declines of expanded lines checked; draws of 0 to 2 vertices; instanced with
+per-instance colours, the vertex and instance ids), blending, constant
 colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
 depth formats (none, D16, D24S8), the targets target BOs or images of levels of textures in the driver's layout

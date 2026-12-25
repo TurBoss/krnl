@@ -26,26 +26,38 @@ void check(bool ok, const char* what, uint32_t a = 0, uint32_t b = 0) {
 }
 
 constexpr uint32_t kW = 128, kH = 64;
-constexpr uint64_t kVb = 0, kCorner = 0x4000, kColor = 0x10000, kDepth = 0x30000, kVram = 0x50000;
+constexpr uint64_t kVb = 0, kCorner = 0x4000, kIds = 0x4100, kInst = 0x4200, kColor = 0x10000, kDepth = 0x30000, kVram = 0x50000;
 
 struct Vtx {
     float pos[4], col[4];
 };
 
 struct Stats {
-    uint32_t scenes = 0, smooth = 0, stipple = 0, both = 0, clipped = 0, pixels = 0, differ = 0, worst = 0, declined = 0;
+    uint32_t scenes = 0, smooth = 0, stipple = 0, both = 0, clipped = 0, pixels = 0, differ = 0, worst = 0, declined = 0, instanced = 0;
 };
 
 // VS: position from attribute 0, colour from attribute 1 scaled by a uniform and a branch; FS: the colour, a flat
 // second varying added
-void build(S::Module& vs, S::Module& fs, bool flat, bool ret) {
+// ids: the vertex id's low bits add to the colour, the instance id moves the line by 4 pixels and adds to blue
+void build(S::Module& vs, S::Module& fs, bool flat, bool ret, bool ids = false) {
     vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment;
     vs.cbuf(0, 1);
     const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1);
     const uint32_t pos = vs.output(S::Sem::kPosition), col = vs.output(S::Sem::kGeneric, 0), f = vs.output(S::Sem::kGeneric, 1);
     const uint32_t t = vs.temp(), c = vs.temp();
     vs.emit(S::Op::kMov, S::odst(pos), S::isrc(a0));
+    if (ids) {
+        const uint32_t vid = vs.input(S::Sem::kVertexId), iid = vs.input(S::Sem::kInstanceId), k = vs.temp();
+        vs.emit(S::Op::kAnd, S::rdst(k, 0x1), S::isrc(vid, S::swz_rep(0)), S::msrc(vs.imm_u(7, 7, 7, 7)));
+        vs.emit(S::Op::kMov, S::rdst(k, 0x2), S::isrc(iid, S::swz_rep(0)));
+        vs.emit(S::Op::kI2F, S::rdst(k, 0x3), S::rsrc(k));
+        vs.emit(S::Op::kMul, S::rdst(k, 0x3), S::rsrc(k), S::msrc(vs.imm_f(1.0f / 16, 0.0625f, 0.0f, 0.0f)));
+        vs.emit(S::Op::kMul, S::rdst(k, 0x4), S::rsrc(k, S::swz_rep(1)), S::isrc(a0, S::swz_rep(3)));
+        vs.emit(S::Op::kAdd, S::odst(pos, 0x1), S::isrc(a0, S::swz_rep(0)), S::rsrc(k, S::swz_rep(2)));
+        vs.emit(S::Op::kMov, S::rdst(c, 0x3), S::rsrc(k));
+    }
     vs.emit(S::Op::kMul, S::rdst(t), S::isrc(a1), S::csrc(0, 0));
+    if (ids) vs.emit(S::Op::kAdd, S::rdst(t, 0x5), S::rsrc(t), S::rsrc(c, S::swz(0, 0, 1, 1)));
     vs.emit(S::Op::kSlt, S::rdst(c, 0x1), S::isrc(a1, S::swz_rep(0)), S::msrc(vs.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
     // f from a temp array at the index c.x ? 1 : 0, written and read relatively: both runs need arrays and indices of
     // their own
@@ -125,8 +137,12 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
         b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
     }
     const bool flat = rnd(3) == 0;
+    // the ids in the VS, instances, the colour per instance
+    const bool ids = !dir && rnd(3) == 0;
+    const uint32_t ninst = ids ? rnd(4) : 1, binst = ids ? rnd(3) : 0, divisor = ids && rnd(2) ? 1 + rnd(2) : 0;
+    stats.instanced += ninst > 1;
     S::Module vs, fs;
-    build(vs, fs, flat, rnd(2));
+    build(vs, fs, flat, rnd(2), ids);
     const float k[4] = {0.5f + unit() * 0.5f, unit(), unit(), 1.0f};
     st.cb[0][0].cpu = reinterpret_cast<const uint8_t*>(k), st.cb[0][0].bytes = 16;
     st.vs_ir = &vs, st.fs_ir = &fs;
@@ -154,8 +170,26 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     std::memcpy(got.data() + kVb, ref.data() + kVb, nv * stride);
     st.vb[0].mem = {kVb, uint64_t{nv} * stride}, st.vb[0].stride = stride;
     st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.attrib[1] = {1, 0, F::kR32G32B32A32Float, 16}, st.nattrib = 2;
+    // the colour per instance from a buffer of its own
+    if (divisor) {
+        const uint32_t n = binst + ninst;
+        for (uint32_t i = 0; i < n; ++i)
+            for (uint32_t c = 0; c < 4; ++c) {
+                const float x = unit();
+                std::memcpy(ref.data() + kInst + 16 * i + 4 * c, &x, 4), std::memcpy(got.data() + kInst + 16 * i + 4 * c, &x, 4);
+            }
+        st.vb[1].mem = {kInst, uint64_t{n} * 16}, st.vb[1].stride = 16, st.vb[1].divisor = divisor;
+        st.attrib[1] = {1, 1, F::kR32G32B32A32Float, 0};
+    }
+    // a vertex buffer of the floats 0, 1, 2, ... for the vertex ids
+    for (uint32_t i = 0; i < 64; ++i) {
+        const float x = static_cast<float>(i);
+        std::memcpy(got.data() + kIds + 4 * i, &x, 4);
+    }
     P::Draw dr;
-    dr.prim = prim, dr.count = nv;
+    dr.prim = prim, dr.count = nv, dr.instances = ninst, dr.base_instance = binst;
+    // some draws start further into the buffer
+    if (ids && rnd(2)) dr.first = 1 + rnd(4), dr.count = nv > dr.first ? nv - dr.first : 0;
 
     P::Clear cl;
     cl.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
@@ -171,6 +205,7 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     lo.quad = smooth, lo.halfz = st.rs.flags & abi::kPipeRsClipHalfZ, lo.zclip = !(st.rs.flags & abi::kPipeRsDepthClamp);
     lo.subpixel_bits = 4, lo.first = st.rs.flags & abi::kPipeRsFlatFirst, lo.binding = 1;
     lo.flat = flat ? 1u << 2 : 0u; // the VS's third output, generic 1
+    lo.same = divisor ? 1u << 1 : 0u; // the second input, generic 1
     S::Module xvs, xfs;
     uint16_t fb = 0;
     if (!U::line_vs(vs, lo, xvs) || !U::line_fs(fs, smooth, stipple, xfs, &fb)) {
@@ -178,7 +213,7 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
         return;
     }
     check(S::validate(xvs) && S::validate(xfs), "line modules validate");
-    uint32_t vp[8], fp[20];
+    uint32_t vp[U::kLineVsVec4s * 4], fp[20];
     U::line_vs_params(st.vp, st.rs.line_width, vp);
     U::line_fs_params(st.rs.line_factor, st.rs.line_pattern, st.rs.line_width, fp);
     xs.vs_ir = &xvs, xs.fs_ir = &xfs;
@@ -187,24 +222,40 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     xs.rs.flags &= ~(abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple);
     const float corners[4] = {0.0f, 1.0f, 2.0f, 3.0f};
     std::memcpy(got.data() + kCorner, corners, sizeof(corners));
-    const uint32_t seg = prim == abi::PipePrim::kLines ? 2 : 1;
-    const uint32_t nseg = prim == abi::PipePrim::kLines ? nv / 2 : nv > 1 ? nv - 1 : 0;
-    auto bind = [&](uint32_t a, uint32_t bv, uint32_t n) {
+    const uint32_t seg = prim == abi::PipePrim::kLines ? 2 : 1, cnt = dr.count;
+    const uint32_t nseg = prim == abi::PipePrim::kLines ? cnt / 2 : cnt > 1 ? cnt - 1 : 0;
+    // buffers 0 / 1: start / end vertices, 2: corners, 3 / 4: start / end vertex ids, 5: the instance's colour
+    auto bind = [&](uint32_t a, uint32_t bv, uint32_t n, uint32_t inst) {
         xs.vb[0].mem = {kVb + uint64_t{a} * stride, uint64_t{nv - a} * stride}, xs.vb[0].stride = seg * stride, xs.vb[0].divisor = 1;
         xs.vb[1].mem = {kVb + uint64_t{bv} * stride, uint64_t{nv - bv} * stride}, xs.vb[1].stride = n > 1 ? seg * stride : 0;
         xs.vb[1].divisor = 1;
-        xs.vb[2].mem = {kCorner, sizeof(corners)}, xs.vb[2].stride = 4;
+        xs.vb[2].mem = {kCorner, sizeof(corners)}, xs.vb[2].stride = 4, xs.vb[2].divisor = 0;
+        for (uint32_t e = 0; e < 2; ++e) {
+            const uint32_t v0 = e ? bv : a;
+            xs.vb[3 + e].mem = {kIds + 4 * uint64_t{v0}, 256 - 4 * uint64_t{v0}}, xs.vb[3 + e].stride = n > 1 ? 4 * seg : 0;
+            xs.vb[3 + e].divisor = 1;
+        }
+        const uint64_t ie = binst + inst / (divisor ? divisor : 1);
+        xs.vb[5].mem = {kInst + 16 * ie, 16}, xs.vb[5].stride = 0, xs.vb[5].divisor = 1;
+        U::line_vs_params(st.vp, st.rs.line_width, vp, inst);
     };
     xs.attrib[2] = {0 | U::kLineEndLoc, 1, F::kR32G32B32A32Float, 0}, xs.attrib[3] = {1 | U::kLineEndLoc, 1, F::kR32G32B32A32Float, 16};
-    xs.attrib[4] = {U::kLineCornerLoc, 2, F::kR32Float, 0}, xs.nattrib = 5;
+    xs.attrib[4] = {U::kLineCornerLoc, 2, F::kR32Float, 0};
+    xs.attrib[5] = {U::kLineVidLoc, 3, F::kR32Float, 0}, xs.attrib[6] = {U::kLineVidLoc | U::kLineEndLoc, 4, F::kR32Float, 0};
+    xs.nattrib = 7;
+    if (divisor) xs.attrib[1] = {1, 5, F::kR32G32B32A32Float, 0}, xs.attrib[3] = xs.attrib[6], --xs.nattrib;
     P::Draw xd;
-    xd.prim = smooth ? abi::PipePrim::kTriangleStrip : abi::PipePrim::kLines, xd.count = smooth ? 4 : 2, xd.instances = nseg;
-    bind(0, 1, nseg);
-    if (nseg) check(gpu::sw::sw_pipe_draw(got.data(), got.size(), xs, xd), "instanced draw");
-    if (prim == abi::PipePrim::kLineLoop && nv >= 2) {
-        xd.instances = 1;
-        bind(nv - 1, 0, 1);
-        check(gpu::sw::sw_pipe_draw(got.data(), got.size(), xs, xd), "closing segment");
+    xd.prim = smooth ? abi::PipePrim::kTriangleStrip : abi::PipePrim::kLines, xd.count = smooth ? 4 : 2;
+    const uint32_t f0 = dr.first;
+    for (uint32_t i = 0; i < ninst; ++i) {
+        xd.instances = nseg;
+        bind(f0, f0 + 1, nseg, i);
+        if (nseg) check(gpu::sw::sw_pipe_draw(got.data(), got.size(), xs, xd), "instanced draw");
+        if (prim == abi::PipePrim::kLineLoop && cnt >= 2) {
+            xd.instances = 1;
+            bind(f0 + cnt - 1, f0, 1, i);
+            check(gpu::sw::sw_pipe_draw(got.data(), got.size(), xs, xd), "closing segment");
+        }
     }
 
     // Colour within 2 (3 for the quads), depth within 2^-7 for them: their corners snap to the 1/16 grid where the reference's
@@ -242,10 +293,17 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
 void declines() {
     S::Module vs, fs, out;
     vs.stage = S::Stage::kVertex;
-    const uint32_t id = vs.input(S::Sem::kVertexId);
+    const uint32_t id = vs.input(S::Sem::kPrimitiveId);
     vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kPosition)), S::isrc(id));
     U::LineVs o;
-    check(!U::line_vs(vs, o, out), "vertex id declined");
+    check(!U::line_vs(vs, o, out), "other system values declined");
+    // generic inputs at the locations of the ids and the corner
+    for (const uint8_t loc : {U::kLineVidLoc, U::kLineCornerLoc}) {
+        S::Module g;
+        g.stage = S::Stage::kVertex;
+        g.emit(S::Op::kMov, S::odst(g.output(S::Sem::kPosition)), S::isrc(g.input(S::Sem::kGeneric, loc)));
+        check(!U::line_vs(g, o, out), "inputs at the vertex id and corner locations declined", loc);
+    }
     S::Module v2;
     v2.stage = S::Stage::kVertex;
     v2.emit(S::Op::kMov, S::odst(v2.output(S::Sem::kGeneric, 0)), S::isrc(v2.input(S::Sem::kGeneric, 0)));
@@ -360,8 +418,8 @@ int main(int argc, char** argv) {
     declines();
     for (uint32_t i = 0; i < n; ++i) scene(rng, st);
     directed(rng, st);
-    std::printf("scenes %u (smooth %u, stippled %u, both %u, beyond the view %u): %u of %u pixels apart, at most %u\n", st.scenes,
-                st.smooth, st.stipple, st.both, st.clipped, st.differ, st.pixels, st.worst);
+    std::printf("scenes %u (smooth %u, stippled %u, both %u, beyond the view %u, instanced %u): %u of %u pixels apart, at most %u\n",
+                st.scenes, st.smooth, st.stipple, st.both, st.clipped, st.instanced, st.differ, st.pixels, st.worst);
     std::printf("%s: %d checks, %d failed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }
