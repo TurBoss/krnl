@@ -5,6 +5,7 @@
 #include "drivers/pvr-rogue/usc.h"
 #include "drivers/pvr-rogue/pds.h"
 #include "drivers/pvr-rogue/target.h"
+#include "abi/drm.h"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -722,6 +723,40 @@ void test_modern_usc_and_compute() {
         const usc::FragOut u8h[] = {usc::FragOut{usc::OutFmt::kU8, 4u, 0u}, usc::FragOut{usc::OutFmt::kF16, 4u, 0u}};
         const usc::FragOut u8u8[] = {usc::FragOut{usc::OutFmt::kU8, 4u, 1u}, usc::FragOut{usc::OutFmt::kU8, 4u, 0u}};
         assert(!usc::out_regs(r16, 2u, reg) && !usc::out_regs(u8h, 2u, reg) && usc::out_regs(u8u8, 2u, reg));
+        // integer fields: 8 bits per register four, 16 two, 32 one, 10, 10, 10, 2 one register; other widths refused
+        using O = usc::OutFmt;
+        const auto io = [](uint8_t chans, uint8_t bits, uint8_t r) { return usc::FragOut{O::kInt, chans, r, false, false, bits}; };
+        const usc::FragOut i8[] = {io(4, 8, 0), io(4, 10, 1), io(2, 16, 2), io(1, 32, 3)};
+        assert(usc::out_regs(i8, 4u, reg) && usc::compile_background(4u, i8, bg));
+        const usc::FragOut i16[] = {io(4, 16, 0), io(3, 16, 2)}, i32[] = {io(4, 32, 0)}, i32b[] = {io(2, 32, 0), io(1, 8, 1)};
+        assert(usc::out_regs(i16, 2u, reg) && usc::out_regs(i32, 1u, reg) && !usc::out_regs(i32b, 2u, reg));
+        const usc::FragOut bad[] = {io(4, 12, 0), io(2, 10, 0), io(4, 32, 1), io(4, 16, 3), io(0, 8, 0)};
+        for (const usc::FragOut& o : bad) assert(!usc::out_regs(&o, 1u, reg) && !usc::compile_background(1u, &o, bg));
+        // the load-op moves the raw words of every register: one more mov per register
+        gpu::Vec<uint8_t> b1, b4;
+        assert(usc::compile_background(1u, &i8[3], b1) && usc::compile_background(1u, i32, b4) && b4.size() > b1.size());
+    }
+    // Integer targets: fields packed with and, shift and or, the logic op on the packed words, no blending
+    {
+        gpu::shader::Module m;
+        m.stage = gpu::shader::Stage::kFragment;
+        const uint32_t in = m.input(gpu::shader::Sem::kColor, 0), o = m.output(gpu::shader::Sem::kColor, 0), t = m.temp();
+        m.emit(gpu::shader::Op::kF2I, gpu::shader::rdst(t), gpu::shader::isrc(in));
+        m.emit(gpu::shader::Op::kMov, gpu::shader::odst(o), gpu::shader::rsrc(t));
+        usc::FragBlend fb{};
+        usc::FragProgram p8{}, p16{}, p32{}, plog{}, pmask{}, pbl{};
+        fb.out = usc::FragOut{usc::OutFmt::kInt, 4u, 0u, false, false, 8u};
+        assert(usc::compile_fragment(m, p8, false, fb));
+        fb.out.bits = 16u;
+        assert(usc::compile_fragment(m, p16, false, fb));
+        fb.out.bits = 32u;
+        assert(usc::compile_fragment(m, p32, false, fb) && p32.bytes() < p16.bytes());
+        fb.out.bits = 8u, fb.logic = true, fb.logic_op = static_cast<uint8_t>(abi::PipeLogicOp::kXor);
+        assert(usc::compile_fragment(m, plog, false, fb) && plog.bytes() > p8.bytes());
+        fb.logic = false, fb.color_mask = 0x5u;
+        assert(usc::compile_fragment(m, pmask, false, fb) && pmask.bytes() > p8.bytes());
+        fb.color_mask = 0xfu, fb.enable = true, fb.src_rgb = fb.src_a = 1u;
+        assert(!usc::compile_fragment(m, pbl, false, fb) && pbl.why && !std::strcmp(pbl.why, "blending on an integer target"));
     }
 
     // MRT fragment shader (3 colour targets) + kCeil + kKill (discard).

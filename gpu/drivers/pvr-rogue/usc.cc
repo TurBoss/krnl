@@ -2248,7 +2248,7 @@ struct Compiler {
 
     // Logic op of the packed colour s_t with packed target t (unpacked and packed again: exact for UNORM8) and the
     // colour mask by bytes, component c in byte c
-    bool emit_logic(uint8_t s, uint32_t target) {
+    bool emit_logic(uint8_t s, uint32_t target, uint32_t r = 0) {
         const uint32_t base = (next_temp + 3u) & ~3u;
         if (base > 63u || base + 6u >= kMaxTempRegs) {
             fail("logic op temp range");
@@ -2258,8 +2258,10 @@ struct Compiler {
         if (bump_temps(6u) == 0xffu) return false;
         const uint8_t d = static_cast<uint8_t>(base + 4u), x = static_cast<uint8_t>(base + 5u);
         uint8_t b[16];
-        if (!emit(b, with_olchk(b, enc_unpck_u8888(b, temp(static_cast<uint16_t>(base)), pixout(out_reg[target])))) ||
-            !emit(b, enc_pack_u8888(b, temp(d), temp(static_cast<uint16_t>(base)))))
+        const bool ints = blend.out.fmt == OutFmt::kInt;
+        if (ints ? !emit(b, with_olchk(b, enc_mbyp(b, temp(d), pixout(static_cast<uint16_t>(out_reg[target] + r)))))
+                 : (!emit(b, with_olchk(b, enc_unpck_u8888(b, temp(static_cast<uint16_t>(base)), pixout(out_reg[target])))) ||
+                    !emit(b, enc_pack_u8888(b, temp(d), temp(static_cast<uint16_t>(base))))))
             return false;
         auto op = [&](uint8_t r, uint8_t p, uint8_t q, LogicOp o) { return emit(b, enc_logical(b, temp(r), temp(p), temp(q), o)); };
         bool ok = true;
@@ -2284,21 +2286,45 @@ struct Compiler {
         }
         if (!ok) return false;
         if ((blend.color_mask & 0xfu) == 0xfu) return true;
+        // the bits of the channels the colour mask writes, 8 per channel or the integer fields of register r
         uint32_t m = 0;
-        for (uint32_t c = 0; c < 4u; ++c)
-            if (blend.color_mask >> c & 1u) m |= 0xffu << (8u * c);
+        for (uint32_t c = 0; c < 4u; ++c) {
+            if (!(blend.color_mask >> c & 1u)) continue;
+            uint32_t fr = 0, off = 8u * c, bits = 8u;
+            if (ints && c >= blend.out.chans) continue;
+            if (ints) int_field(blend.out, c, fr, off, bits);
+            if (fr == r) m |= (bits == 32u ? ~0u : (1u << bits) - 1u) << off;
+        }
         uint8_t mt = 0xffu, nt = 0xffu;
         return const_temp(m, mt) && const_temp(~m, nt) && op(s, s, mt, LogicOp::kAnd) && op(x, d, nt, LogicOp::kAnd) &&
                op(s, s, x, LogicOp::kOr);
     }
 
+    // Integer field c of an output: register, bit offset and width (memory order, pco_nir_pvfio.c:177-191)
+    static void int_field(const FragOut& o, uint32_t c, uint32_t& reg, uint32_t& off, uint32_t& bits) {
+        bits = o.bits == 10u && c == 3u ? 2u : o.bits;
+        const uint32_t at = o.bits * c;
+        reg = at / 32u, off = at % 32u;
+    }
+
     // The target's colour from its output registers into the four temps at base; channels the format lacks read
-    // as 0, alpha as 1
+    // as 0, alpha as 1; integer fields shifted down with the bits above them, which the pack drops
     bool emit_dst_unpack(const FragOut& o, uint16_t reg, uint32_t base) {
         uint8_t ins[16];
         const uint16_t b = static_cast<uint16_t>(base);
         uint32_t have = 4u;
-        if (o.fmt == OutFmt::kU8) {
+        if (o.fmt == OutFmt::kInt) {
+            for (uint32_t c = 0; c < o.chans; ++c) {
+                uint32_t r = 0, off = 0, bits = 0;
+                int_field(o, c, r, off, bits);
+                const Reg d = temp(static_cast<uint16_t>(b + c));
+                uint8_t sh = 0xffu;
+                if (!emit_u(ins, with_olchk(ins, enc_mbyp(ins, d, pixout(static_cast<uint16_t>(reg + r)))), "blend unpack") ||
+                    (off && (!const_temp(off, sh) || !emit_u(ins, enc_shift(ins, d, d, temp(sh), ShiftOp::kShr), "blend unpack"))))
+                    return false;
+            }
+            have = o.chans;
+        } else if (o.fmt == OutFmt::kU8) {
             const uint32_t n0 = with_olchk(ins, enc_unpck_u8888(ins, temp(b), pixout(reg)));
             if (!n0 || !emit(ins, n0)) return fail("blend unpack"), false;
         } else if (o.fmt == OutFmt::kF16) {
@@ -2319,6 +2345,39 @@ struct Compiler {
     }
 
     // Blending and colour mask of target t: the program's colour in temps 4 t.., the target in its output registers
+    // Integer fields of the colour at temps src into the output registers of target t: masked, shifted and or-ed per
+    // register (bitfield insert, pco_nir_pvfio.c:177-191), 32-bit fields as they are; the logic op on the packed words
+    bool emit_int_pack(const FragOut& o, uint16_t src, uint32_t t, uint8_t acc) {
+        uint8_t ins[16];
+        const uint8_t f = alloc_temp();
+        if (f == 0xffu) return false;
+        for (uint32_t r = 0; r < int_out_regs(o); ++r) {
+            bool first = true;
+            for (uint32_t c = 0; c < o.chans; ++c) {
+                uint32_t fr = 0, off = 0, bits = 0;
+                int_field(o, c, fr, off, bits);
+                if (fr != r) continue;
+                const Reg v = temp(static_cast<uint16_t>(src + c));
+                uint8_t mk = 0xffu, sh = 0xffu;
+                if (bits == 32u) {
+                    if (!emit(ins, enc_mov(ins, temp(acc), v))) return false;
+                } else {
+                    if (!const_temp((1u << bits) - 1u, mk) || !emit_u(ins, enc_logical(ins, temp(f), v, temp(mk), LogicOp::kAnd), "output pack"))
+                        return false;
+                    if (off && (!const_temp(off, sh) || !emit_u(ins, enc_shift(ins, temp(f), temp(f), temp(sh), ShiftOp::kLsl), "output pack")))
+                        return false;
+                    if (!emit_u(ins, first ? enc_mov(ins, temp(acc), temp(f)) : enc_logical(ins, temp(acc), temp(acc), temp(f), LogicOp::kOr),
+                                "output pack"))
+                        return false;
+                }
+                first = false;
+            }
+            if (blend.logic && !emit_logic(acc, t, r)) return fail("logic op"), false;
+            if (!emit(ins, enc_mov(ins, pixout(static_cast<uint16_t>(out_reg[t] + r)), temp(acc), true))) return false;
+        }
+        return true;
+    }
+
     bool emit_blend(uint32_t t) {
         blend = blends[t];
         if (!blend.active() || blend.logic) return true;
@@ -2696,7 +2755,8 @@ struct Compiler {
             blend = blends[t];
             const FragOut& o = blend.out;
             const uint16_t src = static_cast<uint16_t>(4u * t);
-            if (blend.logic && o.fmt != OutFmt::kU8) return fail("logic op on a target without U8 output"), false;
+            if (blend.logic && o.fmt != OutFmt::kU8 && o.fmt != OutFmt::kInt) return fail("logic op on a target without U8 output"), false;
+            if (blend.enable && o.fmt == OutFmt::kInt) return fail("blending on an integer target"), false;
             if (o.fmt == OutFmt::kU8) {
                 if (!emit(ins, enc_pack_u8888(ins, temp(pack_t), temp(src)))) return false;
                 if (blend.logic && !emit_logic(pack_t, t)) {
@@ -2718,6 +2778,8 @@ struct Compiler {
                         !emit(ins, enc_mov(ins, pixout(static_cast<uint16_t>(out_reg[t] + k)), temp(pack_t), true)))
                         return false;
                 }
+            } else if (o.fmt == OutFmt::kInt) {
+                if (!emit_int_pack(o, src, t, pack_t)) return false;
             } else {
                 if (!emit(ins, enc_mov(ins, pixout(out_reg[t]), temp(src), true))) return false;
             }
@@ -3032,8 +3094,12 @@ bool out_regs(const FragOut* outs, uint32_t targets, uint8_t* reg) {
     for (uint32_t t = 0; t < targets; ++t) {
         const FragOut& o = outs[t];
         const uint32_t r = o.reg == 0xffu ? t : o.reg;
-        const uint32_t size = o.fmt == OutFmt::kF16 ? (o.chans + 1u) / 2u : 1u, mask = (1u << size) - 1u;
-        if (!o.chans || o.chans > 4u || (o.fmt == OutFmt::kF32 && o.chans != 1u) || r + size > 4u || (used >> r & mask)) return false;
+        const bool int_ok = o.bits == 8u || o.bits == 16u || o.bits == 32u || (o.bits == 10u && o.chans == 4u);
+        const uint32_t size = o.fmt == OutFmt::kF16 ? (o.chans + 1u) / 2u : o.fmt == OutFmt::kInt ? int_out_regs(o) : 1u;
+        const uint32_t mask = (1u << size) - 1u;
+        if (!o.chans || o.chans > 4u || (o.fmt == OutFmt::kF32 && o.chans != 1u) || (o.fmt == OutFmt::kInt && !int_ok) ||
+            r + size > 4u || (used >> r & mask))
+            return false;
         used |= mask << r, reg[t] = static_cast<uint8_t>(r);
     }
     return true;
@@ -3049,6 +3115,7 @@ bool compile_background(uint32_t targets, const FragOut* outs, gpu::Vec<uint8_t>
         const FragOut& o = outs[t];
         Smp smp;
         smp.dst = temp(4), smp.data = temp(0), smp.dim = 2u, smp.nncoords = true;
+        smp.fcnorm = o.fmt != OutFmt::kInt; // integer targets: the packed words raw
         smp.image = shared(static_cast<uint16_t>(kTexStateDwords * t + 4u)), smp.sampler = shared(static_cast<uint16_t>(kTexStateDwords * t));
         if (!s.put(b, enc_mov(b, temp(0), kSrPixelX)) || !s.put(b, enc_mov(b, temp(1), kSrPixelY)) || !s.put(b, enc_smp(b, smp)))
             return false;
@@ -3063,6 +3130,9 @@ bool compile_background(uint32_t targets, const FragOut* outs, gpu::Vec<uint8_t>
                     !s.put(b, enc_mov(b, pixout(static_cast<uint16_t>(reg[t] + k)), temp(0), true)))
                     return false;
             }
+        } else if (o.fmt == OutFmt::kInt) {
+            for (uint32_t k = 0; k < int_out_regs(o); ++k)
+                if (!s.put(b, enc_mov(b, pixout(static_cast<uint16_t>(reg[t] + k)), temp(static_cast<uint16_t>(4u + k)), true))) return false;
         } else if (!s.put(b, enc_mov(b, pixout(reg[t]), temp(4), true))) {
             return false;
         }

@@ -87,6 +87,21 @@ enum : uint32_t {
     kPbePackU8 = 0x2fu,
     kPbePackF16 = 0x33u,
     kPbePackF32 = 0x36u,
+    kPbePackS8S8S8S8 = 0x01u,
+    kPbePackU16U16U16U16 = 0x08u,
+    kPbePackS16S16S16S16 = 0x09u,
+    kPbePackU32U32U32U32 = 0x0bu,
+    kPbePackS32S32S32S32 = 0x0cu,
+    kPbePackS8S8 = 0x24u,
+    kPbePackU16U16 = 0x25u,
+    kPbePackS16S16 = 0x26u,
+    kPbePackU32U32 = 0x28u,
+    kPbePackS32S32 = 0x29u,
+    kPbePackS8 = 0x30u,
+    kPbePackU16 = 0x31u,
+    kPbePackS16 = 0x32u,
+    kPbePackU32 = 0x34u,
+    kPbePackS32 = 0x35u,
 };
 
 // PBE_WORD0 gamma (bit 4): the PBE encodes the colour channels to sRGB (pbestate.xml:430-432)
@@ -432,20 +447,25 @@ enum : uint32_t {
 // pvr_pbe_format_table, accumulation formats; source format pvr_arch_job_common.c:38-79): U8 per channel in one
 // register, F16 per channel (sRGB, 10-bit and half float targets) in one or two registers, raw F32
 enum class RtFmt : uint8_t { kRgba8, kBgra8, kB5G6R5, kB4G4R4A4, kB5G5R5A1, kR8, kR8G8, kRgb10A2, kR16F, kRg16F, kRgba16F,
-                             kSrgba8, kSbgra8, kR32F };
-enum class RtSrc : uint8_t { kU8, kF16, kF32 };
+                             kSrgba8, kSbgra8, kR32F, kR8UI, kR8I, kRg8UI, kRg8I, kRgba8UI, kRgba8I,
+                             kR16UI, kR16I, kRg16UI, kRg16I, kRgba16UI, kRgba16I, kR32UI,
+                             kR32I, kRg32UI, kRg32I, kRgba32UI, kRgba32I, kRgb10A2UI };
+// kInt: integer fields packed by the program, stored raw from the 8 bits per channel source (Mesa
+// pvr_arch_job_common.c:50, pco_nir_pvfio.c pack_to_format)
+enum class RtSrc : uint8_t { kU8, kF16, kF32, kInt };
 struct RtFormat {
     uint32_t packmode, bpp;
     uint8_t pbe_swiz[4]; // memory field k, counted from the low bits, takes this source channel (kPbeChan0.., one, zero)
     uint32_t tex_fmt;    // the target sampled by the background load-op
     uint8_t tex_swiz[4]; // logical R, G, B, A from these texture channels
     bool alpha_msb;
-    bool logic_ok;       // 8-bit unorm channels: logic ops on the packed U8 output are exact
+    bool logic_ok;       // 8-bit unorm channels or integer: logic ops on the packed output are exact
     RtSrc src = RtSrc::kU8;
     uint8_t chans = 4u;  // channels in the output registers
     bool norm = true;    // fixed point: the colour and blend constants are clamped to [0, 1]
     bool gamma = false;  // sRGB: encoded by the PBE, decoded by the load-op's texture state
     bool is_float = false;
+    uint8_t bits = 0;    // kInt: bits per field (10: 10, 10, 10, 2)
 };
 constexpr RtFormat rt_format(RtFmt f) {
     constexpr uint8_t O = kPbeOne, Z = kPbeZero;
@@ -469,11 +489,52 @@ constexpr RtFormat rt_format(RtFmt f) {
     case RtFmt::kSbgra8:
         return {kPbePackU8U8U8U8, 4u, {2, 1, 0, 3}, kTexFmtU8U8U8U8, {2, 1, 0, 3}, true, false, S::kF16, 4u, true, true};
     case RtFmt::kR32F: return {kPbePackF32, 4u, {0, Z, Z, Z}, kTexFmtF32, {0, Z, Z, O}, false, false, S::kF32, 1u, false, false, true};
+    // integer: the load-op reads the packed words raw (U8, U16, U32.. with fcnorm clear)
+    case RtFmt::kR8UI:
+        return {kPbePackU8, 1u, {0, Z, Z, Z}, kTexFmtU8, {0, Z, Z, O}, false, true, S::kInt, 1u, false, false, false, 8u};
+    case RtFmt::kR8I:
+        return {kPbePackS8, 1u, {0, Z, Z, Z}, kTexFmtU8, {0, Z, Z, O}, false, true, S::kInt, 1u, false, false, false, 8u};
+    case RtFmt::kRg8UI:
+        return {kPbePackU8U8, 2u, {0, 1, Z, Z}, kTexFmtU16, {0, Z, Z, O}, false, true, S::kInt, 2u, false, false, false, 8u};
+    case RtFmt::kRg8I:
+        return {kPbePackS8S8, 2u, {0, 1, Z, Z}, kTexFmtU16, {0, Z, Z, O}, false, true, S::kInt, 2u, false, false, false, 8u};
+    case RtFmt::kRgba8UI:
+        return {kPbePackU8U8U8U8, 4u, {0, 1, 2, 3}, kTexFmtU32, {0, Z, Z, O}, false, true, S::kInt, 4u, false, false, false, 8u};
+    case RtFmt::kRgba8I:
+        return {kPbePackS8S8S8S8, 4u, {0, 1, 2, 3}, kTexFmtU32, {0, Z, Z, O}, false, true, S::kInt, 4u, false, false, false, 8u};
+    case RtFmt::kR16UI:
+        return {kPbePackU16, 2u, {0, Z, Z, Z}, kTexFmtU16, {0, Z, Z, O}, false, true, S::kInt, 1u, false, false, false, 16u};
+    case RtFmt::kR16I:
+        return {kPbePackS16, 2u, {0, Z, Z, Z}, kTexFmtU16, {0, Z, Z, O}, false, true, S::kInt, 1u, false, false, false, 16u};
+    case RtFmt::kRg16UI:
+        return {kPbePackU16U16, 4u, {0, 1, Z, Z}, kTexFmtU32, {0, Z, Z, O}, false, true, S::kInt, 2u, false, false, false, 16u};
+    case RtFmt::kRg16I:
+        return {kPbePackS16S16, 4u, {0, 1, Z, Z}, kTexFmtU32, {0, Z, Z, O}, false, true, S::kInt, 2u, false, false, false, 16u};
+    case RtFmt::kRgba16UI:
+        return {kPbePackU16U16U16U16, 8u, {0, 1, 2, 3}, kTexFmtU32U32, {0, 1, Z, O}, false, true, S::kInt, 4u, false, false, false, 16u};
+    case RtFmt::kRgba16I:
+        return {kPbePackS16S16S16S16, 8u, {0, 1, 2, 3}, kTexFmtU32U32, {0, 1, Z, O}, false, true, S::kInt, 4u, false, false, false, 16u};
+    case RtFmt::kR32UI:
+        return {kPbePackU32, 4u, {0, Z, Z, Z}, kTexFmtU32, {0, Z, Z, O}, false, true, S::kInt, 1u, false, false, false, 32u};
+    case RtFmt::kR32I:
+        return {kPbePackS32, 4u, {0, Z, Z, Z}, kTexFmtU32, {0, Z, Z, O}, false, true, S::kInt, 1u, false, false, false, 32u};
+    case RtFmt::kRg32UI:
+        return {kPbePackU32U32, 8u, {0, 1, Z, Z}, kTexFmtU32U32, {0, 1, Z, O}, false, true, S::kInt, 2u, false, false, false, 32u};
+    case RtFmt::kRg32I:
+        return {kPbePackS32S32, 8u, {0, 1, Z, Z}, kTexFmtU32U32, {0, 1, Z, O}, false, true, S::kInt, 2u, false, false, false, 32u};
+    case RtFmt::kRgba32UI:
+        return {kPbePackU32U32U32U32, 16u, {0, 1, 2, 3}, kTexFmtU32U32U32U32, {0, 1, 2, 3}, true, true, S::kInt, 4u, false, false, false, 32u};
+    case RtFmt::kRgba32I:
+        return {kPbePackS32S32S32S32, 16u, {0, 1, 2, 3}, kTexFmtU32U32U32U32, {0, 1, 2, 3}, true, true, S::kInt, 4u, false, false, false, 32u};
+    case RtFmt::kRgb10A2UI:
+        return {kPbePackA2R10B10G10, 4u, {0, 1, 2, 3}, kTexFmtU32, {0, Z, Z, O}, false, true, S::kInt, 4u, false, false, false, 10u};
     default: return {kPbePackU8U8U8U8, 4u, {0, 1, 2, 3}, kTexFmtU8U8U8U8, {0, 1, 2, 3}, true, true};
     }
 }
 // Output registers of a target: F16 holds two channels per register
-constexpr uint32_t rt_out_dwords(const RtFormat& f) { return f.src == RtSrc::kF16 ? (f.chans + 1u) / 2u : 1u; }
+constexpr uint32_t rt_out_dwords(const RtFormat& f) {
+    return f.src == RtSrc::kF16 ? (f.chans + 1u) / 2u : f.src == RtSrc::kInt && f.bpp > 4u ? f.bpp / 4u : 1u;
+}
 
 // Output registers of n targets in order, first fit, two-register targets at even registers (Mesa pvr_arch_mrt.c:56-80);
 // false when they do not fit the pixel output buffer

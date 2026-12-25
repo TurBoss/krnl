@@ -125,8 +125,10 @@ inline bool target_out_regs(const Target& tgt, uint8_t (&reg)[usc::kMaxColorTarg
 inline usc::FragOut target_output(const Target& tgt, uint32_t t, uint8_t reg) {
     const RtFormat f = rt_format(target_color(tgt, t).fmt);
     usc::FragOut o;
-    o.fmt = f.src == RtSrc::kF16 ? usc::OutFmt::kF16 : f.src == RtSrc::kF32 ? usc::OutFmt::kF32 : usc::OutFmt::kU8;
+    o.fmt = f.src == RtSrc::kF16 ? usc::OutFmt::kF16 : f.src == RtSrc::kF32 ? usc::OutFmt::kF32
+          : f.src == RtSrc::kInt ? usc::OutFmt::kInt : usc::OutFmt::kU8;
     o.chans = f.chans, o.reg = reg, o.norm = f.norm, o.clamp = f.gamma; // sRGB clamped before F16 (pco_nir_pvfio.c:89-92)
+    o.bits = f.bits;
     return o;
 }
 inline bool target_outputs(const Target& tgt, usc::FragOut (&out)[usc::kMaxColorTargets]) {

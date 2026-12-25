@@ -41,6 +41,25 @@ bool rt_fmt_of(abi::PipeFmt f, pvr::rogue::RtFmt& out) {
     case abi::PipeFmt::kR8G8B8A8Srgb: out = R::kSrgba8; return true;
     case abi::PipeFmt::kB8G8R8A8Srgb: out = R::kSbgra8; return true;
     case abi::PipeFmt::kR32Float: out = R::kR32F; return true;
+    case abi::PipeFmt::kR8Uint: out = R::kR8UI; return true;
+    case abi::PipeFmt::kR8Sint: out = R::kR8I; return true;
+    case abi::PipeFmt::kR8G8Uint: out = R::kRg8UI; return true;
+    case abi::PipeFmt::kR8G8Sint: out = R::kRg8I; return true;
+    case abi::PipeFmt::kR8G8B8A8Uint: out = R::kRgba8UI; return true;
+    case abi::PipeFmt::kR8G8B8A8Sint: out = R::kRgba8I; return true;
+    case abi::PipeFmt::kR16Uint: out = R::kR16UI; return true;
+    case abi::PipeFmt::kR16Sint: out = R::kR16I; return true;
+    case abi::PipeFmt::kR16G16Uint: out = R::kRg16UI; return true;
+    case abi::PipeFmt::kR16G16Sint: out = R::kRg16I; return true;
+    case abi::PipeFmt::kR16G16B16A16Uint: out = R::kRgba16UI; return true;
+    case abi::PipeFmt::kR16G16B16A16Sint: out = R::kRgba16I; return true;
+    case abi::PipeFmt::kR32Uint: out = R::kR32UI; return true;
+    case abi::PipeFmt::kR32Sint: out = R::kR32I; return true;
+    case abi::PipeFmt::kR32G32Uint: out = R::kRg32UI; return true;
+    case abi::PipeFmt::kR32G32Sint: out = R::kRg32I; return true;
+    case abi::PipeFmt::kR32G32B32A32Uint: out = R::kRgba32UI; return true;
+    case abi::PipeFmt::kR32G32B32A32Sint: out = R::kRgba32I; return true;
+    case abi::PipeFmt::kR10G10B10A2Uint: out = R::kRgb10A2UI; return true;
     default: return false;
     }
 }
@@ -767,23 +786,45 @@ bool build_copy_program(pvr::rogue::usc::FragProgram& out) {
            out.uses_texture && out.texture_unit == 0u && out.input_count == 1u;
 }
 
-bool build_clear_program(uint8_t color_mask, const pvr::rogue::usc::FragOut& fo, pvr::rogue::usc::FragProgram& out) {
+// integer targets take the colour words as immediates, the others the interpolated colour
+bool build_clear_program(uint8_t color_mask, const pvr::rogue::usc::FragOut& fo, const uint32_t (&bits)[4],
+                         pvr::rogue::usc::FragProgram& out) {
     gpu::shader::Module m;
     m.stage = gpu::shader::Stage::kFragment;
-    const uint32_t in = m.input(gpu::shader::Sem::kColor, 0);
+    const bool ints = fo.fmt == pvr::rogue::usc::OutFmt::kInt;
+    const uint32_t in = ints ? 0u : m.input(gpu::shader::Sem::kColor, 0);
     const uint32_t o = m.output(gpu::shader::Sem::kColor, 0);
-    m.emit(gpu::shader::Op::kMov, gpu::shader::odst(o), gpu::shader::isrc(in));
+    m.emit(gpu::shader::Op::kMov, gpu::shader::odst(o),
+           ints ? gpu::shader::msrc(m.imm_u(bits[0], bits[1], bits[2], bits[3])) : gpu::shader::isrc(in));
     pvr::rogue::usc::FragBlend blend{};
     blend.color_mask = color_mask & 0xfu;
     blend.out = fo;
     out = {};
-    return !m.failed() && pvr::rogue::usc::compile_fragment(m, out, false, blend) &&
-           out.input_count == 1u;
+    return !m.failed() && pvr::rogue::usc::compile_fragment(m, out, false, blend) && out.input_count == (ints ? 0u : 1u);
+}
+
+// Integer clear values saturated to the fields of the target (as sw_pack_clear)
+struct ClearBits { uint32_t v[4]; };
+ClearBits int_clear_bits(abi::PipeFmt f, pvr::rogue::RtFmt rf, const uint32_t (&in)[4]) {
+    ClearBits o{{in[0], in[1], in[2], in[3]}};
+    const uint32_t fb = pvr::rogue::rt_format(rf).bits;
+    for (uint32_t k = 0; k < 4u && fb; ++k) {
+        const uint32_t bits = fb == 10u && k == 3u ? 2u : fb;
+        if (bits >= 32u) continue;
+        if (P::fmt_info(f).kind == P::kUint) {
+            o.v[k] = in[k] < (1u << bits) - 1u ? in[k] : (1u << bits) - 1u;
+        } else {
+            const int32_t v = static_cast<int32_t>(in[k]), hi = (1 << (bits - 1u)) - 1;
+            o.v[k] = static_cast<uint32_t>(v > hi ? hi : v < -hi - 1 ? -hi - 1 : v);
+        }
+    }
+    return o;
 }
 
 // Clear programs by colour mask and output, least recently used replaced
 struct ClearProg {
     pvr::rogue::usc::FragOut out{};
+    uint32_t bits[4] = {};
     uint8_t mask = 0;
     bool valid = false;
     uint32_t stamp = 0;
@@ -791,13 +832,17 @@ struct ClearProg {
 };
 ClearProg g_clear_progs[16];
 uint32_t g_clear_clock = 0;
-const pvr::rogue::usc::FragProgram* clear_program(uint8_t mask, const pvr::rogue::usc::FragOut& fo) {
+const pvr::rogue::usc::FragProgram* clear_program(uint8_t mask, const pvr::rogue::usc::FragOut& fo, const uint32_t (&color_bits)[4]) {
+    uint32_t bits[4] = {};
+    if (fo.fmt == pvr::rogue::usc::OutFmt::kInt) __builtin_memcpy(bits, color_bits, sizeof(bits));
     ClearProg* slot = &g_clear_progs[0];
     for (ClearProg& c : g_clear_progs) {
-        if (c.valid && c.mask == mask && c.out == fo) return c.stamp = ++g_clear_clock, &c.prog;
+        if (c.valid && c.mask == mask && c.out == fo && !__builtin_memcmp(c.bits, bits, sizeof(bits)))
+            return c.stamp = ++g_clear_clock, &c.prog;
         if (!c.valid || (slot->valid && c.stamp < slot->stamp)) slot = &c;
     }
-    slot->valid = build_clear_program(mask, fo, slot->prog);
+    slot->valid = build_clear_program(mask, fo, bits, slot->prog);
+    __builtin_memcpy(slot->bits, bits, sizeof(bits));
     slot->out = fo, slot->mask = mask, slot->stamp = ++g_clear_clock;
     return slot->valid ? &slot->prog : nullptr;
 }
@@ -1088,13 +1133,13 @@ const char* frag_blend(const P::State& st, uint32_t t, pvr::rogue::RtFmt fmt, pv
     const pvr::rogue::RtFormat rf = pvr::rogue::rt_format(fmt);
     // GL 4.6 17.3.9: no logic op on float and sRGB targets, blending stays disabled
     const bool no_logic = rf.is_float || rf.gamma;
-    // the logic op works on the program's U8 output: exact for 8-bit channels only
+    // the logic op works on the program's U8 output, exact for 8-bit channels only, or on the packed integer words
     if (b.logic && !no_logic && !rf.logic_ok) return "logic op on a target with channels other than 8 bits";
     fb = {};
     fb.color_mask = b.color_mask & 0xfu;
     if (b.logic) {
         if (!no_logic) fb.logic = true, fb.logic_op = static_cast<uint8_t>(b.logic_op);
-    } else if (b.enable) {
+    } else if (b.enable && rf.src != pvr::rogue::RtSrc::kInt) { // no blending of integer targets (GL 4.6 17.3.6)
         const auto factor_ok = [](abi::PipeBlendFactor f) {
             return static_cast<uint32_t>(f) <= static_cast<uint32_t>(abi::PipeBlendFactor::kOneMinusSrc1Alpha);
         };
@@ -1438,7 +1483,7 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
         pvr::rogue::raster::Target tgt{cgva, cs.width, cs.height, cs.pitch, cfmt};
         // one program per colour mask and output format; depth and stencil alone write no colour
         const uint8_t cmask = !want_color ? 0u : nomask ? 0xfu : static_cast<uint8_t>(st.blend[0].color_mask & 0xfu);
-        const pvr::rogue::usc::FragProgram* cp = clear_program(cmask, pvr::rogue::raster::target_output(tgt, 0u, 0u));
+        const pvr::rogue::usc::FragProgram* cp = clear_program(cmask, pvr::rogue::raster::target_output(tgt, 0u, 0u), int_clear_bits(cs.fmt, cfmt, c.color_bits).v);
         if (!cp) return decline("clear shader");
         const pvr::rogue::usc::FragProgram& frag = *cp;
         if (want_depth) {
@@ -1754,7 +1799,7 @@ uint32_t hook_fmt_caps(fb::FbDev*, abi::PipeFmt fmt) {
     case abi::PipeFmt::kEacRg11Unorm:
     case abi::PipeFmt::kEacRg11Snorm:
         return abi::kFmtCapFilter | abi::kFmtCapTexture;
-    case abi::PipeFmt::kR8Uint: // integer: make_texture_state, not filtered
+    case abi::PipeFmt::kR8Uint: // integer: make_texture_state, not filtered; targets packed by the program
     case abi::PipeFmt::kR8Sint:
     case abi::PipeFmt::kR8G8Uint:
     case abi::PipeFmt::kR8G8Sint:
@@ -1773,7 +1818,7 @@ uint32_t hook_fmt_caps(fb::FbDev*, abi::PipeFmt fmt) {
     case abi::PipeFmt::kR32G32B32A32Uint:
     case abi::PipeFmt::kR32G32B32A32Sint:
     case abi::PipeFmt::kR10G10B10A2Uint:
-        return abi::kFmtCapTexture;
+        return abi::kFmtCapRender | abi::kFmtCapTexture;
     case abi::PipeFmt::kZ24UnormS8Uint:
     case abi::PipeFmt::kZ32Float:
     case abi::PipeFmt::kZ16Unorm:

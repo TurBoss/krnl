@@ -1155,6 +1155,42 @@ cube maps) are programmed as clamp to edge and never declined.
 `tex_test` checks the declines and the clamp to edge state, `tpu_test`
 samples GL_CLAMP with nearest filtering against `sw_tex`.
 
+### Integer render targets (round 4)
+
+Integer targets (R, RG and RGBA in 8, 16 and 32 bits, signed and
+unsigned, and RGB10A2UI) use the PBE pack modes of their layout (U8 to
+S32S32S32S32, A2R10B10G10 for RGB10A2UI; Mesa `pvr_arch_formats.c:93-150`)
+with the 8 bits per channel source and norm clear
+(`pvr_arch_job_common.c:50`). The program packs the fields in memory
+order into the output registers (`usc::OutFmt::kInt`, Mesa
+`pco_nir_pvfio.c:177-191`): narrower fields with and, shift and or,
+32-bit fields as they are; RGBA16 takes two registers, RGBA32 all four.
+The low bits of each value are kept, as the software pipe does. The
+load-op reads the target raw through U8, U16, U32, U32U32 or U32x4 with
+`fcnorm` clear and moves the words into the output registers.
+
+Blending does not apply to integer targets (GL 4.6 section 17.3.6):
+the blend state is ignored, as in the software pipe. Logic ops work on
+the packed words (bitwise, so exact per field) against the output
+registers; colour masks keep the masked fields of the destination,
+unpacked by shifts. Clears of integer targets compile a program with the
+colour words as immediates (one cache entry per value), saturated to the
+fields like `sw_pack_clear`. `pipe_fmt_caps` reports render and texture,
+neither blend nor filter.
+
+`prim_test` "integer target formats" draws every format plain, with
+blending enabled, logic ops and colour masks, lines and clears (with
+masks), and "integer and float targets" mixes an RGBA8 or RGBA16F target
+with up to three integer ones; the integer values come from flat inputs
+(F2I of generic 0 scaled into the 32-bit range), compared bit-exact.
+`usc_test` checks the register counts and the refusals.
+
+UNVERIFIED on hardware: the PBE stores the packed words raw for the
+integer pack modes with the identity swizzle (Mesa's arrangement, the
+model's assumption); A2R10B10G10 with norm clear stores the four raw
+fields; U32U32 and U32x4 load-op reads return the words with `fcnorm`
+clear.
+
 ### Mutation checks of round 4
 
 Operators and integer literals of the changed lines of each commit:
@@ -1318,8 +1354,9 @@ pipe notices, never silently. Refused today, with the reason given:
   minimum sample shading (no multisampling).
 - Render targets other than single-sample linear RGBA8, BGRA8, B5G6R5,
   B4G4R4A4, B5G5R5A1, R8, RG8, RGB10A2, R16F, RG16F, RGBA16F, sRGB8_A8
-  (RGBA and BGRA) and R32F up to 4096x4096 ("target layout or format";
-  16-bit fixed point, RG32F, RGBA32F, R11G11B10F, RGB9E5 and integer
+  (RGBA and BGRA), R32F and the integer formats of R, RG and RGBA in
+  8, 16 and 32 bits and RGB10A2UI up to 4096x4096 ("target layout or
+  format"; 16-bit fixed point, RG32F, RGBA32F, R11G11B10F and RGB9E5
   targets are not offered in `pipe_fmt_caps`), colour targets beyond the
   four output registers ("colour targets beyond the output registers"),
   logic ops on fixed point targets with channels other than 8 bits,

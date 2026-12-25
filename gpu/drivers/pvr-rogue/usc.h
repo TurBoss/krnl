@@ -147,15 +147,19 @@ constexpr uint16_t kConstOne = 64u; // 1.0f
 
 // Output of a colour target in the pixel output registers, as the PBE reads it (Mesa pco_nir_pvfio.c pack_to_format):
 // packed U8 in one register, F16 per channel in one or two, one raw F32 channel
-enum class OutFmt : uint8_t { kU8, kF16, kF32 };
+// kInt: integer fields packed into whole registers, low bits kept (pco_nir_pvfio.c pack_to_format)
+enum class OutFmt : uint8_t { kU8, kF16, kF32, kInt };
 struct FragOut {
     OutFmt fmt = OutFmt::kU8;
     uint8_t chans = 4u;
     uint8_t reg = 0xffu; // first output register; 0xff: register t
     bool norm = true;    // fixed point target: colour clamped to [0, 1] before blending
     bool clamp = false;  // clamped to [0, 1] before packing (sRGB)
+    uint8_t bits = 0;    // kInt: bits per field, 10 for 10, 10, 10, 2
     bool operator==(const FragOut&) const = default;
 };
+// Output registers of the packed integer fields
+constexpr uint32_t int_out_regs(const FragOut& o) { return o.bits == 10u ? 1u : (o.bits * o.chans + 31u) / 32u; }
 
 // Raw blend state (numeric values match abi::PipeBlendFactor / PipeBlendEq).
 struct FragBlend {

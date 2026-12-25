@@ -1350,6 +1350,31 @@ inline uint32_t pbe_store(uint64_t word0, uint32_t state_word1, const uint32_t* 
     };
     const bool src8 = state_word1 & (1u << 19), norm = state_word1 & (1u << 13), gamma = word0 & (1u << 4);
     const uint32_t mode = (state_word1 >> 7) & 0x3fu;
+    // integer packs (8 bits per channel source, norm clear): fields of the packed output registers in memory order,
+    // source channel k at the offset of field k, one is the integer 1. UNVERIFIED: the raw store
+    static constexpr struct { uint32_t mode, bytes; uint8_t bits[4]; } kInts[] = {
+        {0x2fu, 1u, {8}}, {0x30u, 1u, {8}}, {0x23u, 2u, {8, 8}}, {0x24u, 2u, {8, 8}}, {0x00u, 4u, {8, 8, 8, 8}},
+        {0x01u, 4u, {8, 8, 8, 8}}, {0x31u, 2u, {16}}, {0x32u, 2u, {16}}, {0x25u, 4u, {16, 16}}, {0x26u, 4u, {16, 16}},
+        {0x08u, 8u, {16, 16, 16, 16}}, {0x09u, 8u, {16, 16, 16, 16}}, {0x34u, 4u, {32}}, {0x35u, 4u, {32}},
+        {0x28u, 8u, {32, 32}}, {0x29u, 8u, {32, 32}}, {0x0bu, 16u, {32, 32, 32, 32}}, {0x0cu, 16u, {32, 32, 32, 32}},
+        {0x0eu, 4u, {10, 10, 10, 2}},
+    };
+    for (const auto& m : kInts) {
+        if (m.mode != mode || norm || !src8) continue;
+        if (gamma) return 0u;
+        uint32_t at[5] = {};
+        for (uint32_t k = 0; k < 4u; ++k) at[k + 1] = at[k] + m.bits[k];
+        std::memset(px, 0, m.bytes);
+        for (uint32_t k = 0; k < 4u && m.bits[k]; ++k) {
+            const uint32_t sel = static_cast<uint32_t>(word0 >> (20u + 3u * k)) & 7u;
+            for (uint32_t i = 0; i < m.bits[k]; ++i) {
+                uint32_t bit = sel == 4u && i == 0u;
+                if (sel <= 3u && i < m.bits[sel]) bit = src[(at[sel] + i) / 32u] >> ((at[sel] + i) % 32u) & 1u;
+                px[(at[k] + i) / 8u] |= static_cast<uint8_t>(bit << ((at[k] + i) % 8u));
+            }
+        }
+        return m.bytes;
+    }
     for (const auto& m : kModes) {
         if (m.mode != mode) continue;
         // fixed point packs normalised, half floats from an F16 source, F32 raw; gamma only into 8 bits from F16
@@ -1398,7 +1423,7 @@ inline bool pbe_write(const Memory& m, uint64_t word0, uint64_t word1, uint32_t 
     const uint32_t minx = static_cast<uint32_t>(word0 >> 6) & 0x3fffu, maxy = static_cast<uint32_t>(word1) & 0x3fffu;
     const uint32_t miny = static_cast<uint32_t>(word1 >> 14) & 0x3fffu, maxx = static_cast<uint32_t>(word1 >> 32) & 0x3fffu;
     if (x < minx || x > maxx || y < miny || y > maxy) return true;
-    uint8_t px[8];
+    uint8_t px[16];
     const uint32_t n = pbe_store(word0, state_word1, src, px);
     const uint64_t va = uint64_t{state_word0} << 2 | uint64_t{state_word1 & 0x3fu} << 34;
     const uint64_t stride = ((word0 >> 34) & 0xffffu) * 2u + 2u;
