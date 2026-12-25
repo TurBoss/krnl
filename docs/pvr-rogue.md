@@ -1209,6 +1209,14 @@ Operators and integer literals of the changed lines of each commit:
 - 3D sizes and projective lookups (`tpu_test`, `usc_test`): `usc.cc` 18
   of 18, `pipe.cc` 1 of 2; the survivor (a base level depth of 0 in
   place of 1) is equivalent, `textureSize` takes `max(1, ...)` anyway.
+- Integer render targets (`prim_test -t`, `usc_test`): `usc.cc` 127 of
+  149, `pipe.cc` 63 of 63, `raster.h` 3 of 3, `usc.h` 5 of 5, the pack
+  mode constants of `target.h` 5 of 5. Survivors: 18 error returns of
+  failed emits and temp allocations, and 4 equivalent mutants (loop
+  bounds one channel further and a divisor of 31 for 32, whose extra
+  bits lie beyond the bytes the PBE stores). The `rt_format` table rows
+  of the integer formats were not mutated (each mutant rebuilds the
+  whole test, about 300 of them); every row is drawn by `prim_test`.
 
 ### Converted primitives
 
