@@ -377,12 +377,13 @@ if [[ " ${TARGETS[*]} " == *" x86_64 "* ]]; then
     echo "PASS (x86_64-swap)"
     # TCG keeps global entries across interrupts and idle, so a missing flush of them shows (KVM may flush on its own).
     # The self-test code is only in the SELFTEST=1 kernel.
-    echo "=== Testing x86_64 kernel TLB shootdown (tlbtest, 4 CPUs) ==="
+    echo "=== Testing x86_64 kernel TLB shootdown and NX (tlbtest nxtest, 4 CPUs) ==="
     make -s ARCH=x86_64 SELFTEST=1 build/x86_64-efi-selftest/krnl.bzImage
     tlb_out="$(timeout 30 qemu-system-x86_64 -accel tcg -machine pc -smp 4 -nographic -no-reboot -m 256M -net none \
-        -kernel build/x86_64-efi-selftest/krnl.bzImage -append "console=ttyS0 tlbtest" < /dev/null 2>&1 || true)"
-    if ! grep -q '\[kern\] tlb self-test: OK' <<<"${tlb_out}"; then
-        echo "FAIL (x86_64-tlb): $(grep -a 'tlb self-test' <<<"${tlb_out}")"
+        -kernel build/x86_64-efi-selftest/krnl.bzImage -append "console=ttyS0 tlbtest nxtest" < /dev/null 2>&1 || true)"
+    if ! grep -q '\[kern\] tlb self-test: OK' <<<"${tlb_out}" || ! grep -q '\[kern\] nx self-test: .*: OK' <<<"${tlb_out}" ||
+       ! grep -q '\[hal\] nx: kernel code .* read-only, the rest not executable' <<<"${tlb_out}"; then
+        echo "FAIL (x86_64-tlb): $(grep -a 'self-test\|\[hal\] nx' <<<"${tlb_out}")"
         exit 1
     fi
     echo "PASS (x86_64-tlb)"

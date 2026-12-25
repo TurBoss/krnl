@@ -1843,6 +1843,10 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         // More devices than the boot CPU has vectors.
         for (PciDevice& d : g_pci_devs) if (!d.msi_enabled) (void)pci_configure_msi(d);
     }
+    if (ops.cpus_started) ops.cpus_started();
+#ifdef KRNL_SELFTEST
+    if (cmdline_word(boot.cmdline, "nxtest")) nx_selftest(boot, held);
+#endif
     release_held_ram(boot, held);
 #ifdef KRNL_SELFTEST
     if (cmdline_word(boot.cmdline, "tlbtest")) tlb_selftest();

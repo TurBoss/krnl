@@ -274,6 +274,17 @@ overwrites slots while pages are out (`swaptest <dev> lose`).
   reaches every online CPU, idle ones too, and waits for each: they drop global entries as well
   (`HalOps::tlb_flush_global_cpu`; x86_64: INVPCID type 2 or a toggle of CR4.PGE). A kernel built with `SELFTEST=1` checks it with the boot option `tlbtest`:
   a global kernel page that every CPU has read must fault on every CPU after the unmap (`scripts/test.sh x86_64`, TCG).
+- W^X for kernel memory on x86_64: the HAL turns on EFER.NXE where the CPU has it. Before the kernel tables are
+  loaded, every leaf of the identity map gets NX, and with it the direct map, which shares those tables. The direct
+  map above 64 GiB, map_mmio and the early framebuffer get NX too. The exception is the kernel's code, from the image
+  start to `hal_text_end` (trap.S, section `.text$~`, sorted last), which is read-only and executable. Large pages
+  across its ends are split down to 4 KiB.
+  - The AP start code at 0x8000 is executable from the first `cpu_start` until `HalOps::cpus_started`. That hook
+    makes it NX and runs `tlb_shootdown_all()`, before pages 1..15 go to the PMM.
+  - `kexec` makes the page of its copied trampoline executable on the boot CPU right before the jump.
+  - The boot log shows `[hal] nx: kernel code <start>..<end> read-only, the rest not executable`.
+  - `SELFTEST=1` with `nxtest` checks every CPU: a fresh RAM page and the held start code pages, each holding a
+    `ret`, must not execute, and a store into the HAL's code must fault.
 
 ### Memory of the UEFI firmware (x86_64)
 

@@ -73,6 +73,56 @@ void tlb_shootdown_all() {
 #ifdef KRNL_SELFTEST
 const void* volatile g_tlb_test_va = nullptr;
 
+// The sum of the replies of the other CPUs to a mailbox request of this kind
+static uint32_t ask_replies(uint32_t kind) {
+    uint32_t n = 0;
+    g_online_cpus.for_each([&](uint32_t c) {
+        if (c == current_cpu()) return;
+        PerCpu& pc = g_per_cpu[c];
+        const uint32_t seq = __atomic_load_n(&pc.reply_seq, __ATOMIC_ACQUIRE);
+        pc.to_cpu.push(InterCoreMsg{.kind = kind, .from_cpu = current_cpu(), .payload = 0, .reserved = 0});
+        g_hal->ipi_send(c);
+        for (uint32_t spin = 0; __atomic_load_n(&pc.reply_seq, __ATOMIC_ACQUIRE) == seq; ++spin) {
+            if (spin % 1000000u == 999999u) g_hal->ipi_send(c);
+            kern::cpu_relax();
+        }
+        n += pc.reply_val;
+    });
+    return n;
+}
+
+static hal::PhysAddr g_nx_page;
+static const hal::MemRegion* g_nx_held;
+static const kern::Vec<uint8_t>* g_nx_held_ok;
+
+// kExecProbe on this CPU: how many of the test pages (each a ret) ran, plus 1 if a store into the kernel's code went
+uint32_t nx_probe_here() {
+    uint32_t ran = g_hal->probe_exec_phys(g_nx_page) ? 1u : 0u;
+    for (size_t i = 0; i < g_nx_held_ok->size(); ++i)
+        for (uint64_t o = 0; (*g_nx_held_ok)[i] && o < g_nx_held[i].size; o += kern::Pmm::kPageSize)
+            ran += g_hal->probe_exec_phys(g_nx_held[i].base + o) ? 1u : 0u;
+    return ran + (g_hal->probe_write_code() ? 1u : 0u);
+}
+
+// nxtest: on every CPU a RAM page and the start code pages (still held) do not execute, the kernel's code takes no
+// store. Each test page holds a ret, so a missing NX shows as a count, not a crash.
+void nx_selftest(const hal::BootInfo& boot, const kern::Vec<uint8_t>& held) {
+    if (!g_hal->probe_exec_phys || !g_hal->probe_write_code || !g_hal->phys_write) return;
+    const uint8_t ret = 0xC3;
+    g_nx_page = g_pmm.alloc_page();
+    if (!g_nx_page) return;
+    g_nx_held = boot.held_ram, g_nx_held_ok = &held;
+    uint32_t pages = 1;
+    g_hal->phys_write(g_nx_page, &ret, 1);
+    for (size_t i = 0; i < held.size(); ++i)
+        for (uint64_t o = 0; held[i] && o < boot.held_ram[i].size; o += kern::Pmm::kPageSize, ++pages)
+            g_hal->phys_write(boot.held_ram[i].base + o, &ret, 1);
+    const uint32_t bad = nx_probe_here() + (g_hal->ipi_send ? ask_replies(5) : 0u);
+    g_pmm.free_page(g_nx_page);
+    kwrite("[kern] nx self-test: %u CPUs, %u pages: %u executed or written: %s\n", g_online_cpu_count, pages, bad,
+           bad == 0 ? "OK" : "FAILED");
+}
+
 // tlbtest: a global kernel page that every CPU has read must fault on every CPU once it is unmapped
 void tlb_selftest() {
     if (!g_hal->test_map_page || !g_hal->test_unmap_page || !g_hal->probe_read || !g_hal->ipi_send) return;
@@ -83,24 +133,10 @@ void tlb_selftest() {
         kwrite("[kern] tlb self-test: no page\n");
         return;
     }
-    // 1 per CPU that reads the page (kProbe), until it answers
+    // 1 per CPU that reads the page (kProbe)
     auto readers = [&] {
-        uint32_t n = 0;
         uint64_t v = 0;
-        if (g_hal->probe_read(va, &v)) ++n;
-        g_online_cpus.for_each([&](uint32_t c) {
-            if (c == current_cpu()) return;
-            PerCpu& pc = g_per_cpu[c];
-            const uint32_t seq = __atomic_load_n(&pc.reply_seq, __ATOMIC_ACQUIRE);
-            pc.to_cpu.push(InterCoreMsg{.kind = 4, .from_cpu = current_cpu(), .payload = 0, .reserved = 0});
-            g_hal->ipi_send(c);
-            for (uint32_t spin = 0; __atomic_load_n(&pc.reply_seq, __ATOMIC_ACQUIRE) == seq; ++spin) {
-                if (spin % 1000000u == 999999u) g_hal->ipi_send(c);
-                kern::cpu_relax();
-            }
-            n += pc.reply_val;
-        });
-        return n;
+        return (g_hal->probe_read(va, &v) ? 1u : 0u) + ask_replies(4);
     };
     // Twice: a CPU loads CR3 at its first flush, which hides stale entries in the first round
     bool ok = true;

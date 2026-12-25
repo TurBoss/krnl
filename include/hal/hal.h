@@ -528,10 +528,16 @@ struct HalOps {
     void (*tlb_flush_global_cpu)() = nullptr;
     // A kernel read that returns false instead of faulting
     bool (*probe_read)(const void* va, uint64_t* out) = nullptr;
+    // After the last cpu_start, every started CPU in the kernel: start code may lose its mappings or rights
+    void (*cpus_started)() = nullptr;
 #ifdef KRNL_SELFTEST
     // TLB self-test (tlbtest): a global kernel mapping of one page, and its removal on this CPU only
     void* (*test_map_page)(PhysAddr pa) = nullptr;
     void (*test_unmap_page)(void* va) = nullptr;
+    // NX self-test (nxtest): call the kernel's mapping of pa, which holds a ret; store into the HAL's own code.
+    // Both return false when it faulted.
+    bool (*probe_exec_phys)(PhysAddr pa) = nullptr;
+    bool (*probe_write_code)() = nullptr;
 #endif
 };
 

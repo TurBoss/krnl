@@ -1210,6 +1210,7 @@ void tlb_shootdown_broadcast(uint32_t aspace);
 void tlb_shootdown_all();
 #ifdef KRNL_SELFTEST
 void tlb_selftest();
+void nx_selftest(const hal::BootInfo& boot, const kern::Vec<uint8_t>& held);
 #endif
 void cache_wb_other_cpus();
 void icache_sync_other_cpus();
@@ -1701,6 +1702,7 @@ inline hal::CpuId current_cpu() {
 // Answers requests of other CPUs; lock-free like the register read below.
 #ifdef KRNL_SELFTEST
 extern const void* volatile g_tlb_test_va;
+uint32_t nx_probe_here();
 #endif
 
 inline void service_mailbox(hal::CpuId cpu_id) {
@@ -1716,6 +1718,8 @@ inline void service_mailbox(hal::CpuId cpu_id) {
         } else if (msg.kind == 4) { // kProbe: 1 if the TLB self-test page can be read here
             uint64_t v = 0;
             pc.reply_val = g_tlb_test_va && g_hal->probe_read && g_hal->probe_read(g_tlb_test_va, &v) ? 1u : 0u;
+        } else if (msg.kind == 5) { // kExecProbe
+            pc.reply_val = nx_probe_here();
 #endif
         } else {
             continue;

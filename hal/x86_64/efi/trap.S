@@ -696,3 +696,8 @@ hal_reboot_start:
     .quad 0
 hal_reboot_end:
 .code64
+
+/* Sorts after every other .text contribution: the end of the kernel's code */
+.section ".text$~", "xr"
+.global hal_text_end
+hal_text_end:

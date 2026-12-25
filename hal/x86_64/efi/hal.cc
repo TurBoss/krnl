@@ -487,6 +487,8 @@ struct AspaceRec {
 };
 hal::AspaceRegistry<AspaceRec> g_aspaces;
 bool g_nxe_enabled = false;
+bool g_nx_kernel = false; // kernel mappings outside the kernel's code are not executable
+constexpr uint64_t kNx = 1ULL << 63;
 bool g_pat_wc = false;
 bool g_pcid_enabled = false;
 bool g_invpcid = false;
@@ -521,7 +523,7 @@ uint64_t boot_memory_end() {
 struct PageFmt {
     bool kGiant;
     uint64_t table(uint64_t pa) const { return pa | 3u; }                            // P | RW
-    uint64_t block(uint64_t pa) const { return pa | 3u | (1u << 7) | (1u << 8); }    // P | RW | PS | G
+    uint64_t block(uint64_t pa) const { return pa | 3u | (1u << 7) | (1u << 8) | (g_nx_kernel ? kNx : 0); } // P|RW|PS|G
     bool valid(uint64_t e) const { return (e & 1u) != 0; }
     uint64_t* next(uint64_t e) const {
         return (e & 0x81u) == 1u ? reinterpret_cast<uint64_t*>(e & 0x000FFFFFFFFFF000ULL) : nullptr;
@@ -529,6 +531,43 @@ struct PageFmt {
 };
 
 bool g_giant_pages = false;
+
+extern "C" const uint8_t hal_text_end[];
+
+// Block entry e (1 << shift bytes) as a table of the next smaller pages with its attributes
+bool split_block(uint64_t& e, uint32_t shift) {
+    auto* t = static_cast<uint64_t*>(g_mem.alloc(4096, 0x100000000ULL));
+    if (!t) return false;
+    const uint64_t base = e & 0x000FFFFFFFFFF000ULL & ~((1ULL << shift) - 1u), attr = e & (kNx | 0x11Fu);
+    for (uint64_t i = 0; i < 512; ++i) t[i] = (base + (i << (shift - 9))) | attr | (shift > 21 ? 0x80u : 0u);
+    e = reinterpret_cast<uint64_t>(t) | 3u;
+    return true;
+}
+
+// NX on the leaves of t (each 1 << shift bytes from va) outside [lo, hi), read-only inside; split across lo and hi
+bool nx_outside(uint64_t* t, uint32_t shift, uint64_t va, uint64_t lo, uint64_t hi) {
+    for (uint64_t i = 0; i < 512; ++i) {
+        uint64_t& e = t[i];
+        if (!(e & 1u) || (shift == 30 && i >= kUserPdptFirst && i < kDevPdptFirst + kDevPdptCount)) continue;
+        const uint64_t a = va + (i << shift), end = a + (1ULL << shift);
+        const bool leaf = shift == 12 || (e & 0x80u);
+        if (leaf && (end <= lo || a >= hi)) e |= kNx;
+        else if (leaf && a >= lo && end <= hi) e &= ~uint64_t{2};
+        else if ((leaf && !split_block(e, shift)) ||
+                 !nx_outside(reinterpret_cast<uint64_t*>(e & 0x000FFFFFFFFFF000ULL), shift - 9, a, lo, hi))
+            return false;
+    }
+    return true;
+}
+
+// W^X for the identity map, and with it the shared part of the direct map: the kernel's code (image start to
+// hal_text_end) read-only and executable, the rest not executable. Runs before the tables are loaded.
+void protect_kernel_code() {
+    if (!g_nxe_enabled) return;
+    const uint64_t lo = reinterpret_cast<uint64_t>(__ImageBase) & ~4095ULL;
+    const uint64_t hi = (reinterpret_cast<uint64_t>(hal_text_end) + 4095u) & ~4095ULL;
+    g_nx_kernel = nx_outside(g_kern_pdpt, 30, 0, lo, hi);
+}
 
 // The first 64 GiB above kDirectBase share the identity map's entries.
 void map_all_ram(bool has_1g) {
@@ -549,9 +588,17 @@ void init_paging() {
     constexpr uint64_t kPs2M    = 1ULL << 7;
     constexpr uint64_t kGlobal  = 1ULL << 8;
 
-    // Cache IA32_EFER.NXE once instead of running rdmsr on every aspace_map_page.
+    // EFER.NXE where the CPU has it (CPUID.80000001H:EDX[20]); the other CPUs copy EFER in cpu_start
     uint32_t efer_lo = 0, efer_hi = 0;
     asm volatile("rdmsr" : "=a"(efer_lo), "=d"(efer_hi) : "c"(hw::kMsrEfer));
+    uint32_t xa = 0x80000000u, xb = 0, xc = 0, xd = 0;
+    asm volatile("cpuid" : "+a"(xa), "=b"(xb), "=c"(xc), "=d"(xd));
+    if (xa >= 0x80000001u) {
+        xa = 0x80000001u;
+        asm volatile("cpuid" : "+a"(xa), "=b"(xb), "=c"(xc), "=d"(xd));
+        if (xd & (1u << 20)) efer_lo |= 1u << 11;
+        asm volatile("wrmsr" : : "a"(efer_lo), "d"(efer_hi), "c"(hw::kMsrEfer));
+    }
     g_nxe_enabled = (efer_lo & (1u << 11)) != 0;
 
     // Probe CPUID.01H for PCID (ECX[17]) and CPUID.80000001H for 1 GiB pages (EDX[26]).
@@ -659,6 +706,7 @@ void init_paging() {
             g_early_fb_va = (kEarlyFbPdptIdx << 30) + (g_gop_fb_phys - aligned);
         }
     }
+    protect_kernel_code();
     map_all_ram(has_1g);
     asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
     uint64_t cr0 = 0;
@@ -956,6 +1004,31 @@ void* test_map_page(hal::PhysAddr pa) {
     }
     t[(kTestPageVa >> 12) & 511u] = (pa & ~4095ULL) | 3u | (1u << 8); // P | RW | G
     return reinterpret_cast<void*>(kTestPageVa);
+}
+
+// hal_probe_exec calls va, which must hold a ret; hal_probe_write stores a byte. Both return 1 after a fault.
+asm(R"(
+    .text
+hal_probe_exec:
+    xor %eax, %eax
+    call *%rcx
+hal_probe_exec_ret:
+    ret
+hal_probe_write:
+hal_probe_write_insn:
+    mov %dl, (%rcx)
+    xor %eax, %eax
+    ret
+)");
+extern "C" int hal_probe_exec(const void* va);
+extern "C" int hal_probe_write(void* va, uint8_t v);
+extern "C" char hal_probe_exec_ret[], hal_probe_write_insn[];
+
+bool probe_exec_phys(hal::PhysAddr pa) { return hal_probe_exec(reinterpret_cast<const void*>(phys_ptr(pa))) == 0; }
+
+bool probe_write_code() {
+    auto* at = reinterpret_cast<uint8_t*>(&probe_write_code);
+    return hal_probe_write(at, *at) == 0;
 }
 
 // Removes the entry and flushes it on this CPU only, as an unmap does before its shootdown
@@ -1931,7 +2004,7 @@ void* map_mmio(hal::PhysAddr pa, size_t len) {
             t = reinterpret_cast<uint64_t*>(phys_ptr(e & kAddr));
         }
         uint64_t& e = t[(b >> 21) & 511u];
-        if (e == 0) e = b | 3u | (1u << 3) | (1u << 4) | (1u << 7) | (1u << 8); // P | RW | PWT | PCD | PS | G
+        if (e == 0) e = b | 3u | (1u << 3) | (1u << 4) | (1u << 7) | (1u << 8) | (g_nx_kernel ? kNx : 0); // P|RW|PWT|PCD|PS|G
         else if ((e & (1u << 4)) == 0) return nullptr;
     }
     return reinterpret_cast<void*>(phys_ptr(pa));
@@ -1954,6 +2027,7 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     const size_t tlen = static_cast<size_t>(hal_ap_trampoline_end - hal_ap_trampoline_start);
     auto* dst = reinterpret_cast<uint8_t*>(kTrampAddr);
     for (size_t i = 0; i < tlen; ++i) dst[i] = hal_ap_trampoline_start[i];
+    g_kern_pt0[kTrampAddr >> 12] &= ~kNx; // until cpus_started; a starting CPU has no old translations
 
     // Populate mailbox at 0x8F00..0x8F5F.
     *reinterpret_cast<volatile uint64_t*>(0x8F00) = reinterpret_cast<uint64_t>(g_ap_pml4);
@@ -1990,6 +2064,13 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     g_lapic.init_assert(c.hw_id);
     g_lapic.init_deassert(c.hw_id);
     return "no answer to the startup IPI";
+}
+
+// The start code is not executable once the started CPUs run the kernel; a CPU that never answered gets a fault
+void cpus_started() {
+    if (!g_nx_kernel || (g_kern_pt0[8] & kNx)) return;
+    g_kern_pt0[8] |= kNx;
+    if (g_callbacks && g_callbacks->tlb_shootdown_all) g_callbacks->tlb_shootdown_all();
 }
 
 void ipi_send(hal::CpuId target_cpu) {
@@ -2060,6 +2141,10 @@ void boot_report(void (*put)(const char* s, size_t len)) {
         r.s(g_atom_probe ? "[hal] atom_c2: probing PIT IRQ0 with HPET timekeeping\n" : "[hal] atom_c2: prerequisites unavailable\n");
     r.s("[hal] timer=").s(g_lapic_timer.active() ? "lapic hz=" : "pit hz=").u(g_lapic_timer.active() ? g_lapic_timer.hz() : kPitBaseHz).s("\n");
     r.s("[hal] kernel page tables at ").x(reinterpret_cast<uintptr_t>(&g_kern_pml4[0])).s("\n");
+    if (g_nx_kernel)
+        r.s("[hal] nx: kernel code ").x(reinterpret_cast<uintptr_t>(__ImageBase)).s("..").x(reinterpret_cast<uintptr_t>(hal_text_end))
+            .s(" read-only, the rest not executable\n");
+    else r.s(g_nxe_enabled ? "[hal] nx: no page tables for the kernel code\n" : "[hal] nx: not supported\n");
     r.s("[hal] rdmsr #GP fixup self-test ").s(g_rdmsr_fixup_ok ? "OK\n" : "FAILED\n");
 }
 
@@ -2466,6 +2551,17 @@ void stop_vmx_for_kexec() {
     }
 }
 
+// The leaf entry of the kernel tables that maps va, or nullptr
+uint64_t* kernel_leaf(uint64_t va) {
+    uint64_t* t = g_kern_pml4;
+    for (uint32_t shift = 39;; shift -= 9) {
+        uint64_t& e = t[(va >> shift) & 511u];
+        if (!(e & 1u)) return nullptr;
+        if (shift == 12 || (shift < 39 && (e & 0x80u))) return &e;
+        t = reinterpret_cast<uint64_t*>(phys_ptr(e & 0x000FFFFFFFFFF000ULL));
+    }
+}
+
 bool kexec(uint32_t entry, hal::PhysAddr scratch, bool execute) {
     if (g_boot_ram_full || !g_boot_ram_count || g_acpi.pci_segments || g_acpi.rsdp >= (1ULL << 32)) return false;
     if (g_unreachable_cpus || g_vtd_unreachable || (g_cpu.count() > 1 && !g_lapic.active())) return false;
@@ -2514,6 +2610,10 @@ bool kexec(uint32_t entry, hal::PhysAddr scratch, bool execute) {
     if (g_lapic.active()) {
         g_lapic.timer_masked(0);
         reset_secondary_cpus();
+    }
+    if (uint64_t* e = kernel_leaf(scratch)) {
+        *e &= ~kNx;
+        asm volatile("invlpg (%0)" : : "r"(scratch) : "memory");
     }
     using Jump = void (*)(uint32_t, uint8_t*);
     reinterpret_cast<Jump>(trampoline)(entry, bp);
@@ -2935,6 +3035,15 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
             frame->rip = reinterpret_cast<uintptr_t>(hal_rdmsr_fault); // returns 1
             return 0;
         }
+#ifdef KRNL_SELFTEST
+        // A fetch fault at the target of hal_probe_exec, or a store fault in hal_probe_write: return 1 to the caller
+        const bool fetch = (frame->error_code & 0x10u) &&
+                           *reinterpret_cast<const uint64_t*>(frame->rsp) == reinterpret_cast<uint64_t>(hal_probe_exec_ret);
+        if (frame->vector == 14 && (fetch || ip == reinterpret_cast<uintptr_t>(hal_probe_write_insn))) {
+            frame->rip = reinterpret_cast<uintptr_t>(hal_rdmsr_fault);
+            return 0;
+        }
+#endif
         report_kernel_fault(*frame, me.id);
         halt();
     }
@@ -3117,9 +3226,12 @@ void hold_low_ram() {
         .random = hal::x86::random_op,
         .tlb_flush_global_cpu = tlb_flush_global_cpu,
         .probe_read = probe_read,
+        .cpus_started = cpus_started,
 #ifdef KRNL_SELFTEST
         .test_map_page = test_map_page,
         .test_unmap_page = test_unmap_page,
+        .probe_exec_phys = probe_exec_phys,
+        .probe_write_code = probe_write_code,
 #endif
     };
 
