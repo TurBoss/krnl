@@ -282,8 +282,6 @@ P::Shader* prog_shader_create(FbDev* self, const S::Module& m) {
     const bool gs = m.stage == S::Stage::kGeometry;
     if (m.stage != S::Stage::kVertex && m.stage != S::Stage::kFragment && !gs)
         return pipe_decline(*self, "shader: stage"), nullptr;
-    if (gs && (m.gs_in == S::GsPrim::kLinesAdj || m.gs_in == S::GsPrim::kTrianglesAdj))
-        return pipe_decline(*self, "geometry shader: adjacency"), nullptr;
     Shader* sh = usr::make<Shader>();
     if (!sh) return nullptr;
     sh->stage = m.stage;
@@ -448,6 +446,10 @@ uint32_t vgt_prim(abi::PipePrim p) {
     case Pr::kQuads: return 19;
     case Pr::kQuadStrip: return 20;
     case Pr::kPolygon: return 21;
+    case Pr::kLinesAdj: return 10; // the adjacency types only with a GS (scenario G), strips with adjacency as lists
+    case Pr::kLineStripAdj: return 11;
+    case Pr::kTrianglesAdj: return 12;
+    case Pr::kTriangleStripAdj: return 13;
     default: return 0;
     }
 }
@@ -461,6 +463,9 @@ bool restarts(const P::State& st, const P::Draw& draw) {
 
 // What the rasterizer gets of a draw of p: the output strips of a geometry shader
 abi::PipePrim raster_prim(const P::State& st, abi::PipePrim p) {
+    using Pr = abi::PipePrim;
+    if (p == Pr::kLinesAdj || p == Pr::kLineStripAdj) p = Pr::kLines;
+    if (p == Pr::kTrianglesAdj || p == Pr::kTriangleStripAdj) p = Pr::kTriangles;
     if (!st.gs || !st.gs_ir) return p;
     const S::GsPrim o = st.gs_ir->gs_out;
     return o == S::GsPrim::kPoints ? abi::PipePrim::kPoints : o == S::GsPrim::kLines ? abi::PipePrim::kLineStrip
@@ -1105,12 +1110,19 @@ uint64_t widen_indices(R600Dev* d, const P::State& st, const P::Draw& draw) {
     return at;
 }
 
-// Draws the VGT does not hand to a GS as GL orders them: line loops, and strips and fans with the first vertex
-// provoking (the VGT's order for those is undocumented); list is the primitive type of their vertex lists
-bool gs_listed(const P::State& st, const P::Draw& draw, abi::PipePrim& list) {
+// Draws converted to index lists (list: their primitive type). With a GS: line loops, strips and fans with the first
+// vertex provoking, and triangle strips with adjacency, whose order the VGT has undocumented (Mesa rotates odd
+// triangles of the latter and gives up with restarts, r600_state_common.c:2925). Without a GS: adjacency primitives
+// as their main vertices, since the VGT takes them only with a GS (scenario G)
+bool listed(const P::State& st, const P::Draw& draw, abi::PipePrim& list) {
     using Pr = abi::PipePrim;
-    if (!st.gs) return false;
+    if (!st.gs) {
+        if (draw.prim == Pr::kLinesAdj || draw.prim == Pr::kLineStripAdj) return list = Pr::kLines, true;
+        if (draw.prim == Pr::kTrianglesAdj || draw.prim == Pr::kTriangleStripAdj) return list = Pr::kTriangles, true;
+        return false;
+    }
     if (draw.prim == Pr::kLineLoop) return list = Pr::kLines, true;
+    if (draw.prim == Pr::kTriangleStripAdj) return list = Pr::kTrianglesAdj, true;
     if ((st.rs.flags & abi::kPipeRsFlatFirst) && (draw.prim == Pr::kTriangleStrip || draw.prim == Pr::kTriangleFan))
         return list = Pr::kTriangles, true;
     return false;
@@ -1125,31 +1137,65 @@ struct IndexList {
     }
 };
 
-// The primitives of a gs_listed() draw as a 32-bit index list in GS input order (that of the software pipe);
-// restarts end primitives, and the primitive ids count on as the VGT counts them across restarts
-void gs_list(const R600Dev* d, const P::State& st, const P::Draw& draw, IndexList& o) {
+// The primitives of a listed() draw as a 32-bit index list, in the order the software pipe gives its GS or
+// rasterizer; restarts end primitives, and primitive ids count on as the VGT counts them across restarts
+void make_list(const R600Dev* d, const P::State& st, const P::Draw& draw, IndexList& o) {
     using Pr = abi::PipePrim;
     const uint32_t ib = draw.indexed ? st.ib.index_bytes : 0u;
-    const bool cuts = restarts(st, draw);
-    uint32_t an = 0, v0 = 0, v1 = 0, vf = 0; // vertices since the last restart, the two before, the first
-    for (uint32_t i = 0; i <= draw.count; ++i) {
-        uint32_t v = i;
-        if (ib && i < draw.count) {
-            const uint64_t at = st.ib.mem.vram + uint64_t{draw.first + i} * ib;
-            v = 0;
-            for (uint32_t k = ib; k--;) v = v << 8 | d->vram[at + k];
+    const bool cuts = restarts(st, draw), gs = st.gs, first = st.rs.flags & abi::kPipeRsFlatFirst;
+    auto src = [&](uint32_t i) {
+        if (!ib) return i;
+        const uint64_t at = st.ib.mem.vram + uint64_t{draw.first + i} * ib;
+        uint32_t v = 0;
+        for (uint32_t k = ib; k--;) v = v << 8 | d->vram[at + k];
+        return v;
+    };
+    // one run of n vertices from r0, between restarts
+    auto run = [&](uint32_t r0, uint32_t n) {
+        auto v = [&](uint32_t k) { return src(r0 + k); };
+        switch (draw.prim) {
+        case Pr::kLineLoop:
+            for (uint32_t k = 1; k < n; ++k) o.put(v(k - 1)), o.put(v(k));
+            if (n >= 2) o.put(v(n - 1)), o.put(v(0));
+            break;
+        case Pr::kTriangleStrip:
+            for (uint32_t t = 0; t + 2 < n; ++t) o.put(v(t)), o.put(v(t + 1 + (t & 1))), o.put(v(t + 2 - (t & 1)));
+            break;
+        case Pr::kTriangleFan:
+            for (uint32_t t = 1; t + 1 < n; ++t) o.put(v(t)), o.put(v(t + 1)), o.put(v(0));
+            break;
+        case Pr::kLinesAdj:
+            for (uint32_t k = 0; k + 4 <= n; k += 4) o.put(v(k + 1)), o.put(v(k + 2));
+            break;
+        case Pr::kLineStripAdj:
+            for (uint32_t k = 1; k + 2 < n; ++k) o.put(v(k)), o.put(v(k + 1));
+            break;
+        case Pr::kTrianglesAdj:
+            for (uint32_t k = 0; k + 6 <= n; k += 6) o.put(v(k)), o.put(v(k + 2)), o.put(v(k + 4));
+            break;
+        case Pr::kTriangleStripAdj: {
+            // triangle t of GL 3.2 table 2.4, counted from 0 (vertices from 0: the table's minus 1)
+            const uint32_t tris = n >= 6 ? n / 2 - 2 : 0;
+            for (uint32_t t = 0; t < tris; ++t) {
+                const uint32_t b = 2 * t, before = t ? b - 2 : 1, after = t + 1 == tris ? b + 5 : b + 6;
+                uint32_t s[6] = {b, before, b + 2, after, b + 4, b + 3};
+                if (t & 1) s[0] = b + 2, s[2] = b, s[3] = b + 3, s[5] = after;
+                if (gs) {
+                    for (uint32_t k : s) o.put(v(k));
+                } else {
+                    const bool rot = (t & 1) && first;
+                    o.put(v(s[rot ? 2 : 0])), o.put(v(s[rot ? 4 : 2])), o.put(v(s[rot ? 0 : 4]));
+                }
+            }
+            break;
         }
-        if (i == draw.count || (cuts && v == st.ib.restart_index)) {
-            if (draw.prim == Pr::kLineLoop && an >= 2) o.put(v1), o.put(vf);
-            an = 0;
-            continue;
+        default: break;
         }
-        if (!an) vf = v;
-        else if (draw.prim == Pr::kLineLoop) o.put(v1), o.put(v);
-        else if (an >= 2 && draw.prim == Pr::kTriangleFan) o.put(v1), o.put(v), o.put(vf);
-        else if (an >= 2) o.put(v0), o.put(an & 1 ? v : v1), o.put(an & 1 ? v1 : v);
-        v0 = v1, v1 = v, ++an;
-    }
+    };
+    uint32_t r0 = 0;
+    for (uint32_t i = 0; i < draw.count; ++i)
+        if (cuts && src(i) == st.ib.restart_index) run(r0, i - r0), r0 = i + 1;
+    run(r0, draw.count - r0);
 }
 
 bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw) {
@@ -1165,7 +1211,10 @@ bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw)
         const bool ok = draw.prim == Pr::kPoints ? in == S::GsPrim::kPoints
                         : draw.prim == Pr::kLines || draw.prim == Pr::kLineStrip || draw.prim == Pr::kLineLoop ? in == S::GsPrim::kLines
                         : draw.prim == Pr::kTriangles || draw.prim == Pr::kTriangleStrip || draw.prim == Pr::kTriangleFan
-                            ? in == S::GsPrim::kTriangles : false;
+                            ? in == S::GsPrim::kTriangles
+                        : draw.prim == Pr::kLinesAdj || draw.prim == Pr::kLineStripAdj ? in == S::GsPrim::kLinesAdj
+                        : draw.prim == Pr::kTrianglesAdj || draw.prim == Pr::kTriangleStripAdj ? in == S::GsPrim::kTrianglesAdj
+                                                                                                 : false;
         if (!ok) return pipe_decline(*self, "draw: primitive type with a geometry shader", static_cast<uint32_t>(draw.prim));
     }
     if ((st.so.nbuf || st.count_prims) && (draw.prim == Pr::kQuads || draw.prim == Pr::kQuadStrip || draw.prim == Pr::kPolygon))
@@ -1303,12 +1352,12 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     uint64_t ib = 0;
     uint32_t index_bytes = 0, count = draw.count;
     abi::PipePrim prim = draw.prim;
-    const bool listed = gs_listed(st, draw, prim);
-    if (listed) {
+    const bool listed_ = listed(st, draw, prim);
+    if (listed_) {
         if (draw.indexed && (uint64_t{draw.first} + draw.count) * st.ib.index_bytes > st.ib.mem.size)
             return pipe_decline(*self, "draw: index buffer");
         IndexList l;
-        gs_list(d, st, draw, l);
+        make_list(d, st, draw, l);
         if (!l.n) return true;
         // short lists in the vertex area, long ones in VRAM of their own until the draw is done
         const uint64_t bytes = uint64_t{l.n} * 4;
@@ -1319,7 +1368,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         }
         if (!ib) return pipe_decline(*self, "draw: index list room");
         count = l.n, l.n = 0, index_bytes = 4;
-        gs_list(d, st, draw, l);
+        make_list(d, st, draw, l);
     } else if (draw.indexed) {
         index_bytes = st.ib.index_bytes;
         if (index_bytes == 1) {
@@ -1423,7 +1472,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     c.set(kVgtIndxOffset, static_cast<uint32_t>(draw.indexed ? draw.base_vertex : static_cast<int32_t>(draw.first)));
     c.set(kVgtMinVtxIndx, 0u);
     c.set(kVgtMaxVtxIndx, 0xffffffu);
-    const bool restart = restarts(st, draw) && !listed;
+    const bool restart = restarts(st, draw) && !listed_;
     c.set(kVgtMultiPrimIbResetEn, restart ? 1u : 0u);
     if (restart)
         c.set(kVgtMultiPrimIbResetIndx, st.ib.index_bytes == 1 ? 0xffffu : st.ib.restart_index);
@@ -1433,7 +1482,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     c.emit(index_bytes == 4 ? 1u : 0u);
     c.packet(kPm4NumInstances, 1);
     c.emit(draw.instances);
-    if (draw.indexed || listed) {
+    if (draw.indexed || listed_) {
         c.packet(kPm4DrawIndex, 4);
         c.emit(static_cast<uint32_t>(ib));
         c.emit(static_cast<uint32_t>(ib >> 32 & 0xff));

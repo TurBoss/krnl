@@ -1802,6 +1802,56 @@ void case_geometry() {
         compare(lp, "line loops", 12);
     }
     {
+        // adjacency: the outputs depend on the adjacent vertices and the primitive id; strips with adjacency as lists
+        Prog pl, pt;
+        if (!program(pl, kVsGs, kFsGs,
+                     "#version 150\nlayout(lines_adjacency) in; layout(line_strip, max_vertices = 2) out; in vec4 vc[]; out vec4 v;\n"
+                     "void main() { for (int i = 1; i < 3; ++i) { v = vc[i] * 0.5 + vc[i == 1 ? 0 : 3] * 0.4 +\n"
+                     "  vec4(float(gl_PrimitiveIDIn % 5) * 0.1, 0.0, 0.0, 0.0); gl_Position = gl_in[i].gl_Position; EmitVertex(); } }\n") ||
+            !program(pt, kVsGs, kFsGs,
+                     "#version 150\nlayout(triangles_adjacency) in; layout(triangle_strip, max_vertices = 3) out; in vec4 vc[]; out vec4 v;\n"
+                     "void main() { for (int i = 0; i < 6; i += 2) { v = vc[i] * 0.5 + vc[i + 1] * 0.4 +\n"
+                     "  vec4(0.0, 0.0, float(gl_PrimitiveIDIn % 7) / 7.0, 0.0); gl_Position = gl_in[i].gl_Position; EmitVertex(); } }\n"))
+            return;
+        Prog pn; // flat: the provoking vertex of each listed primitive shows
+        if (!program(pn, "#version 130\nin vec4 pos; in vec4 col; flat out vec4 v;\nvoid main() { v = col; gl_Position = pos; }\n",
+                     "#version 130\nflat in vec4 v; out vec4 c;\nvoid main() { c = v; }\n"))
+            return;
+        const struct {
+            Prog* pr;
+            PipePrim prim;
+            const char* name;
+            uint32_t count;
+            bool first, restart;
+        } kAdj[] = {{&pl, PipePrim::kLinesAdj, ", lines with adjacency", 24, false, false},
+                    {&pl, PipePrim::kLineStripAdj, ", line strips with adjacency", 30, false, true},
+                    {&pt, PipePrim::kTrianglesAdj, ", triangles with adjacency", 36, false, true},
+                    {&pt, PipePrim::kTriangleStripAdj, ", triangle strip with adjacency", 14, false, false},
+                    {&pt, PipePrim::kTriangleStripAdj, ", triangle strip with adjacency, odd count", 15, false, false},
+                    {&pt, PipePrim::kTriangleStripAdj, ", triangle strips with adjacency, restart", 34, false, true},
+                    {&pt, PipePrim::kTriangleStripAdj, ", triangle strip with adjacency, first vertex", 16, true, false},
+                    {&pn, PipePrim::kLinesAdj, ", lines with adjacency, no GS", 24, false, false},
+                    {&pn, PipePrim::kLineStripAdj, ", line strips with adjacency, no GS", 30, true, true},
+                    {&pn, PipePrim::kTrianglesAdj, ", triangles with adjacency, no GS", 36, true, false},
+                    {&pn, PipePrim::kTriangleStripAdj, ", triangle strips with adjacency, no GS", 34, false, true},
+                    {&pn, PipePrim::kTriangleStripAdj, ", triangle strip with adjacency, no GS, first vertex", 16, true, false}};
+        for (const auto& dr : kAdj) {
+            g_where = base + dr.name;
+            Scene sc;
+            scene(sc, *dr.pr);
+            if (dr.first) sc.st.rs.flags |= abi::kPipeRsFlatFirst;
+            if (dr.restart) {
+                std::vector<uint16_t> idx;
+                for (uint32_t i = 0; i < dr.count; ++i) idx.push_back(i % 11 == 10 ? 0xffff : static_cast<uint16_t>(rnd() % 40));
+                sc.st.ib.mem = buf(idx), sc.st.ib.index_bytes = 2, sc.st.ib.restart = true, sc.st.ib.restart_index = 0xffff;
+                sc.draw(dr.prim, dr.count, 0, 2, true);
+            } else {
+                sc.draw(dr.prim, dr.count, 2, 2);
+            }
+            compare(sc, "adjacency", 12);
+        }
+    }
+    {
         g_where = base + ", texels, vertex limit, invocations";
         Prog pr;
         if (!program(pr, kVsGs, kFsGs,

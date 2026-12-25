@@ -2042,9 +2042,10 @@ private:
     // --- geometry shaders (scenario G) ---
 
     // The input primitives of a GS: positions in ids. UNVERIFIED order: odd strip triangles i + 1, i, i + 2 and fans
-    // 0, i + 1, i + 2, as the software pipe feeds its GS with the last vertex provoking, which the driver requires.
-    // The primitive id counts the primitives of an instance across restarts, as there
-    bool gs_prims(uint32_t prim, size_t first, size_t end, std::vector<std::array<size_t, 3>>& out, uint32_t& nv) {
+    // 0, i + 1, i + 2, as the software pipe feeds its GS with the last vertex provoking, which the driver requires;
+    // adjacency lists and line strips with adjacency in vertex order (GL 3.2 tables 2.3, 2.4). The primitive id
+    // counts the primitives of an instance across restarts, as there
+    bool gs_prims(uint32_t prim, size_t first, size_t end, std::vector<std::array<size_t, 6>>& out, uint32_t& nv) {
         const size_t n = end - first;
         switch (prim) {
         case 1: nv = 1; for (size_t i = 0; i < n; ++i) out.push_back({first + i}); break;
@@ -2057,6 +2058,13 @@ private:
             for (size_t i = 0; i + 3 <= n; ++i)
                 out.push_back({first + (i & 1 ? i + 1 : i), first + (i & 1 ? i : i + 1), first + i + 2});
             break;
+        case 10: nv = 4; for (size_t i = 0; i + 4 <= n; i += 4) out.push_back({first + i, first + i + 1, first + i + 2, first + i + 3}); break;
+        case 11: nv = 4; for (size_t i = 0; i + 4 <= n; ++i) out.push_back({first + i, first + i + 1, first + i + 2, first + i + 3}); break;
+        case 12:
+            nv = 6;
+            for (size_t i = 0; i + 6 <= n; i += 6)
+                out.push_back({first + i, first + i + 1, first + i + 2, first + i + 3, first + i + 4, first + i + 5});
+            break;
         default: return fail("VGT primitive type " + std::to_string(prim) + " with a geometry shader is not modelled"), false;
         }
         return true;
@@ -2068,7 +2076,7 @@ private:
     // primitive id (Mesa sfn_shader_gs.cpp:133); copy shader R0.x the GSVS dword offset (Mesa r600_shader.c:727)
     void geometry(uint32_t prim, const std::vector<uint32_t>& ids, const std::vector<size_t>& ends, uint32_t inst) {
         using namespace mm;
-        std::vector<std::array<size_t, 3>> prims;
+        std::vector<std::array<size_t, 6>> prims;
         uint32_t nv = 0;
         size_t first = 0;
         for (size_t e : ends) {
@@ -2297,7 +2305,12 @@ private:
     bool prim_modelled(uint32_t prim) {
         switch (prim) {
         case 1: case 2: case 3: case 4: case 5: case 6: case 18: case 19: case 20: case 21: return true;
-        case 10: case 11: case 12: case 13: fail("VGT primitive type " + std::to_string(prim) + " (adjacency) is not modelled"); break;
+        // UNVERIFIED: adjacency only in scenario G (the R6xx registers do not say what the VGT does with it otherwise)
+        case 10: case 11: case 12:
+            if ((R(mm::kVgtGsMode) & 3) == 3) return true;
+            fail("VGT primitive type " + std::to_string(prim) + " (adjacency) without a geometry shader");
+            break;
+        case 13: fail("VGT primitive type 13 (triangle strip with adjacency) is not modelled"); break;
         case 7: case 8: case 9: case 14: case 15: fail("VGT primitive type " + std::to_string(prim) + " is reserved"); break;
         default: fail("VGT primitive type " + std::to_string(prim) + " is not modelled"); break;
         }
