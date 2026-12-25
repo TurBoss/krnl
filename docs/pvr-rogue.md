@@ -986,7 +986,7 @@ target from the output register its state word names.
 
 Mutation checks against `prim_test` "colour targets" (`usc_test` for the
 load-op's target count): the load-op program, the `unpck` source and the
-per-target selection in `usc.cc` 44 of 71 killed (62.0 %; survivors:
+per-target selection in `usc.cc` 42 of 71 killed (59.2 %; survivors:
 fixed encoding bits, the `wdf` padding and `olchk` flag the model does
 not decode, error returns), the `raster.h` target words 43 of 49
 (87.8 %; survivors: the MRT index field, which the model does not use,
