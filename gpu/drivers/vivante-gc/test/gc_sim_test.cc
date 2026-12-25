@@ -49,13 +49,13 @@ enum : uint32_t {
     MOV = 0x09, MOVAR = 0x0a, RCP = 0x0c, RSQ = 0x0d, SELECT = 0x0f, SET = 0x10, EXP = 0x11, LOG = 0x12,
     FRC = 0x13, CALL = 0x14, RET = 0x15, BRANCH = 0x16, TEXKILL = 0x17, TEXLD = 0x18, TEXLDB = 0x19,
     SQRT = 0x21, SIN = 0x22, COS = 0x23, FLOOR = 0x25, CEIL = 0x26, SIGN = 0x27, I2F = 0x2d, F2I = 0x2e,
-    CMP = 0x31, LOAD = 0x32, IMULLO0 = 0x3c, TXF = 0x49, MOVAI = 0x56, IABS = 0x57, LEADZERO = 0x58, LSHIFT = 0x59,
+    CMP = 0x31, LOAD = 0x32, STORE = 0x33, ATOM_ADD = 0x65, ATOM_CMPXCHG = 0x67, ATOM_MIN = 0x68, IMULLO0 = 0x3c, TXF = 0x49, MOVAI = 0x56, IABS = 0x57, LEADZERO = 0x58, LSHIFT = 0x59,
     RSHIFT = 0x5a, OR = 0x5c, AND = 0x5d, XOR = 0x5e, NOT = 0x5f, POPCOUNT = 0x61, DIV = 0x64,
     BITREV = 0x6d, DP2 = 0x73
 };
 enum : uint32_t { F32 = 0, S32 = 1, S8 = 2, U16 = 3, S16 = 5, U32 = 6, U8 = 7 };
 enum : uint32_t { GT = 1, LT = 2, GE = 3, LE = 4, EQ = 5, NE = 6, NOTC = 10, NZ = 11, GZ = 13, LZ = 15 };
-enum : uint32_t { XYZW = 0xe4, XXXX = 0x00, YYYY = 0x55, ZZZZ = 0xaa, WWWW = 0xff, WZYX = 0x1b };
+enum : uint32_t { XYZW = 0xe4, XXXX = 0x00, YYYY = 0x55, ZZZZ = 0xaa, WWWW = 0xff, WZYX = 0x1b, YZWX = 0x39, ZYYY = 0x56 };
 constexpr uint32_t swz(uint32_t x, uint32_t y, uint32_t z, uint32_t w) { return x | y << 2 | z << 4 | w << 6; }
 
 struct S {
@@ -905,6 +905,79 @@ void test_disasm() {
 
 } // namespace
 
+// STORE: COMPS dwords of SRC2 at SRC0.x + SRC1.x, holes skipped, u32 with DENORM and no destination; atomics on one
+// dword lane by lane, the old value to one component, SRC2.y the new value of compare-exchange, min/max by type
+void test_store() {
+    Config c;
+    c.halti = 2;
+    Machine m = machine(c);
+    std::vector<uint32_t> mem(64, 5);
+    m.mem = [&](uint32_t a, uint32_t& v) {
+        if (a < 0x400 || a - 0x400 >= mem.size() * 4) return false;
+        v = mem[(a - 0x400) / 4];
+        return true;
+    };
+    m.store = [&](uint32_t a, uint32_t v) {
+        if (a < 0x400 || a - 0x400 >= mem.size() * 4) return false;
+        mem[(a - 0x400) / 4] = v;
+        return true;
+    };
+    m.uniforms[0] = 0x400;
+    for (uint32_t l = 0; l < 4; ++l)
+        for (uint32_t k = 0; k < 4; ++k) m.reg(1, k, l) = k ? 10 * k + l : 16 * l;
+    auto store = [](uint32_t mask, uint32_t t) {
+        I i;
+        op(i, STORE);
+        i.set(23, 26, mask).set(42, 42, 1);
+        src(i, 0, U(0, XXXX)), src(i, 1, T(1, XXXX)), src(i, 2, T(1, YZWX));
+        type(i, t);
+        return i;
+    };
+    Prog p;
+    p << store(0xb, U32);
+    m.errors.clear();
+    check(run(m, p, 0xf), "store runs");
+    bool ok = true;
+    for (uint32_t l = 0; l < 4; ++l)
+        for (uint32_t k = 0; k < 4; ++k) ok &= mem[4 * l + k] == (k == 2 ? 5 : k == 3 ? 16 * l : 10 * (k + 1) + l);
+    check(ok, "store dwords of the mask per lane, holes kept");
+    Prog f;
+    f << store(0x1, F32);
+    expect_error(m, f, "u32", "store of type f32");
+    I nd = store(0x1, U32);
+    nd.set(42, 42, 0);
+    Prog n;
+    n << nd;
+    expect_error(m, n, "DENORM", "store without DENORM");
+    I wd = store(0x1, U32);
+    wd.set(16, 22, 3);
+    Prog w;
+    w << wd;
+    expect_error(m, w, "destination", "store with a destination register");
+    // atomics at dword 32 (byte offset 128 in SRC1): lanes in order
+    for (uint32_t l = 0; l < 4; ++l) m.reg(2, 0, l) = 128, m.reg(2, 1, l) = l == 2 ? 0xfffffffeu : 1 + l, m.reg(2, 2, l) = 99 + l;
+    mem[32] = 7;
+    Prog a;
+    a << alu(ATOM_ADD, 3, 0x2, {{0, U(0, XXXX)}, {1, T(2, XXXX)}, {2, T(2, YYYY)}}, U32);
+    check(run(m, a, 0xf) && mem[32] == 7 + 1 + 2 - 2 + 4 && m.reg(3, 1, 0) == 7 && m.reg(3, 1, 1) == 8 && m.reg(3, 1, 3) == 8,
+          "atomic add lane by lane, old values");
+    Prog mn;
+    mem[32] = 3;
+    mn << alu(ATOM_MIN, 3, 0x1, {{0, U(0, XXXX)}, {1, T(2, XXXX)}, {2, T(2, YYYY)}}, S32);
+    check(run(m, mn, 0xf) && mem[32] == 0xfffffffeu, "signed atomic min");
+    mem[32] = 3;
+    Prog mu;
+    mu << alu(ATOM_MIN, 3, 0x1, {{0, U(0, XXXX)}, {1, T(2, XXXX)}, {2, T(2, YYYY)}}, U32);
+    check(run(m, mu, 0xf) && mem[32] == 1, "unsigned atomic min");
+    mem[32] = 100;
+    Prog cx;
+    cx << alu(ATOM_CMPXCHG, 3, 0x1, {{0, U(0, XXXX)}, {1, T(2, XXXX)}, {2, T(2, ZYYY)}}, U32);
+    check(run(m, cx, 0xf) && mem[32] == 2 && m.reg(3, 0, 1) == 100, "compare-exchange: comparand x, new value y");
+    Prog two;
+    two << alu(ATOM_ADD, 3, 0x3, {{0, U(0, XXXX)}, {1, T(2, XXXX)}, {2, T(2, YYYY)}}, U32);
+    expect_error(m, two, "more than one", "atomic writing two components");
+}
+
 // LOAD: dwords x.. of the write mask from SRC1.x + SRC0.x per lane, u32 only, masks from x without holes, HALTI2;
 // unaligned or unmapped addresses are errors
 void test_load() {
@@ -965,6 +1038,7 @@ int main(int argc, char** argv) {
     test_fast_transcendentals();
     test_disasm();
     test_load();
+    test_store();
     std::printf("vivante-gc shader simulator: %u checks, %u failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

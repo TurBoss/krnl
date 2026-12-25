@@ -742,6 +742,20 @@ void encodings() {
     cs.push_back({br, {0x00000016, 0, 0, 0x00001080}, "disasm.cpp:143 branch"});
     br.cond = I::Cond::kGt, br.target = 5, br.src[0] = I::uniform(0, xxxx), br.src[1] = I::temp(1, xxxx);
     cs.push_back({br, {0x00000056, 0x00000800, 0x000000d0, 0x00000280}, "disasm.cpp:220 branch.gt"});
+    // the blob's STORE (type f32; Mesa's xfb stores and the compiler's take u32) and atomics
+    const uint8_t zzzz = I::swiz_rep(2);
+    I::Inst st = mk(I::Opc::kStore, {}, I::uniform(0, xxxx), I::immediate(I::ImmKind::kS20, 0), I::temp(0, xxxx));
+    st.dst.mask = 0x1, st.skphp = st.denorm = true;
+    cs.push_back({st, {0x00800033, 0x00000c84, 0x10000050, 0x0000000f}, "disasm.cpp store.skpHp.denorm"});
+    I::Inst at = mk(I::Opc::kAtomicAdd, I::temp_dst(0, 1), I::uniform(0, zzzz), I::immediate(I::ImmKind::kS20, 0), I::temp(0, xxxx));
+    at.type = I::Type::kS32, at.skphp = true;
+    cs.push_back({at, {0x00801025, 0x2a800884, 0x50010050, 0x0000000f}, "disasm.cpp atomic_add.skpHp.s32"});
+    at = mk(I::Opc::kAtomicAdd, I::temp_dst(6, 2), I::uniform(0, zzzz), I::immediate(I::ImmKind::kU20, 0), I::immediate(I::ImmKind::kU20, 1));
+    at.type = I::Type::kU32;
+    cs.push_back({at, {0x01061025, 0x2aa00804, 0xa0010050, 0x7800001f}, "disasm.cpp atomic_add.u32"});
+    at = mk(I::Opc::kAtomicCmpXchg, I::temp_dst(0, 1), I::uniform(0, zzzz), I::immediate(I::ImmKind::kS20, 0), I::temp(0, I::swiz(0, 1, 1, 1)));
+    at.type = I::Type::kS32, at.skphp = true;
+    cs.push_back({at, {0x00801027, 0x2a800884, 0x50010050, 0x0015000f}, "disasm.cpp atomic_cmp_xchg.skpHp.s32"});
     for (const Case& c : cs) {
         uint32_t got[4];
         I::encode(c.in, got);
@@ -1347,13 +1361,112 @@ void load_cases() {
                     }
         }
     }
-    sh::Module st;
-    st.stage = sh::Stage::kVertex;
-    st.sbuf(0, true);
-    st.emit(sh::Op::kStG, sh::Dst{}, sh::msrc(st.imm_u(0, 0, 0, 0)), sh::msrc(st.imm_u(1, 2, 3, 4))).unit = 0;
-    st.emit(sh::Op::kMov, sh::odst(st.output(sh::Sem::kPosition)), sh::msrc(st.imm_f(0.0f, 0.0f, 0.0f, 1.0f)));
-    Shader ss;
-    check(fb::viv::cg_compile(cores().back().lim, st, ss) != nullptr, "storage buffer stores declined");
+}
+
+// StG and AtomG (HALTI2): STORE of the mask's dwords at the address uniform plus the offset, holes included; atomics
+// on one dword from all lanes in lane order, their old values to any one component; SKPHP in fragment shaders
+void store_cases() {
+    constexpr uint32_t kBase = 0x20000;
+    static constexpr sh::AtomOp kAtoms[] = {sh::AtomOp::kAdd, sh::AtomOp::kIMin, sh::AtomOp::kIMax, sh::AtomOp::kUMin,
+                                            sh::AtomOp::kUMax, sh::AtomOp::kAnd, sh::AtomOp::kOr, sh::AtomOp::kXor,
+                                            sh::AtomOp::kXchg, sh::AtomOp::kCmpXchg};
+    constexpr uint32_t kAtomAt = 64, kNa = sizeof kAtoms / sizeof kAtoms[0];
+    const uint32_t start[kNa] = {5, 0xfffffff0u, 0xfffffff0u, 0x80000000u, 7, 0xff0fu, 0x10u, 0x3cu, 9, 201};
+    for (const Core& core : cores()) {
+        for (const bool fs : {false, true}) {
+            sh::Module m;
+            m.stage = fs ? sh::Stage::kFragment : sh::Stage::kVertex;
+            m.sbuf(1, true);
+            const uint32_t i0 = m.input(fs ? sh::Sem::kTexCoord : sh::Sem::kGeneric, 0), t = m.temp(1);
+            uint32_t o[3];
+            for (uint32_t k = 0; k < 3; ++k) o[k] = m.output(fs ? sh::Sem::kColor : sh::Sem::kGeneric, static_cast<uint8_t>(k));
+            if (fs && core.lim.rts < 3) continue;
+            if (!fs) m.emit(sh::Op::kMov, sh::odst(m.output(sh::Sem::kPosition)), sh::msrc(m.imm_f(0.0f, 0.0f, 0.0f, 1.0f)));
+            // i0 = (16 l, 100 + l, 200 + l, 300 + l): dwords 4l.. get yzwx, 16 + 4l.. y and w of the mask .y_w
+            sh::Dst sd;
+            m.emit(sh::Op::kStG, sd, sh::isrc(i0), sh::isrc(i0, sh::swz(1, 2, 3, 0))).unit = 1;
+            m.emit(sh::Op::kIAdd, sh::rdst(t, 0x1), sh::isrc(i0), sh::msrc(m.imm_u(64, 0, 0, 0)));
+            sd.mask = 0xa;
+            m.emit(sh::Op::kStG, sd, sh::rsrc(t), sh::isrc(i0)).unit = 1;
+            for (uint32_t k = 0; k < 3; ++k) m.emit(sh::Op::kMov, sh::odst(o[k]), sh::msrc(m.imm_u(7, 7, 7, 7)));
+            for (uint32_t k = 0; k < kNa; ++k) {
+                // xor's old value unused: no destination
+                sh::Inst& a = m.emit(sh::Op::kAtomG, k == 7 ? sh::Dst{} : sh::odst(o[k / 4], static_cast<uint8_t>(1u << k % 4)),
+                                     sh::msrc(m.imm_u(4 * (kAtomAt + k), 0, 0, 0)), sh::isrc(i0, sh::swz(1, 2, 3, 0)), sh::isrc(i0, sh::swz(2, 3, 0, 1)));
+                a.unit = 1, a.atom = kAtoms[k];
+            }
+            const std::string name = std::string(core.name) + (fs ? ": fs" : ": vs") + " storage buffer stores and atomics";
+            Shader s;
+            const char* why = fb::viv::cg_compile(core.lim, m, s);
+            if (!core.lim.ints()) {
+                check(why != nullptr, name + " declined before HALTI2");
+                continue;
+            }
+            if (!check(!why, name + " compile" + (why ? std::string(": ") + why : std::string()))) continue;
+            uint32_t skphp = 0, mem_ops = 0;
+            for (uint32_t i = 0; i < s.instructions(); ++i) {
+                const uint32_t* w = &s.code[4 * i];
+                const uint32_t op = (w[0] & 63) | (w[2] >> 16 & 1) << 6;
+                if (op != 0x33 && (op < 0x65 || op > 0x6c)) continue;
+                ++mem_ops, skphp += w[1] >> 7 & 1;
+            }
+            check(mem_ops == 2 + kNa && skphp == (fs ? mem_ops : 0), name + ": SKPHP only in fragment shaders");
+            std::vector<uint32_t> buf(kAtomAt + kNa), want(buf.size());
+            for (uint32_t i = 0; i < buf.size(); ++i) buf[i] = want[i] = 0xdead0000u + i;
+            for (uint32_t k = 0; k < kNa; ++k) buf[kAtomAt + k] = want[kAtomAt + k] = start[k];
+            gcsim::Machine sim;
+            sim.cfg = sim_config(core.lim);
+            sim.uniforms.assign(size_t{s.uniforms} * 4, 0);
+            sim.uniforms[size_t{s.drv_base} * 4] = kBase;
+            for (uint32_t i = 0; i < s.imm.size(); ++i) sim.uniforms[size_t{s.imm_base} * 4 + i] = s.imm[i];
+            sim.mem = [&](uint32_t addr, uint32_t& v) {
+                if (addr < kBase || addr - kBase >= buf.size() * 4) return false;
+                v = buf[(addr - kBase) / 4];
+                return true;
+            };
+            sim.store = [&](uint32_t addr, uint32_t v) {
+                if (addr < kBase || addr - kBase >= buf.size() * 4) return false;
+                buf[(addr - kBase) / 4] = v;
+                return true;
+            };
+            sim.reset();
+            for (uint32_t l = 0; l < 4; ++l)
+                for (uint32_t c = 0; c < 4; ++c) sim.reg(s.in_reg[i0], c, l) = c ? 100 * c + l : 16 * l;
+            const bool ran = sim.run(s.code.data(), s.instructions(), 0xf);
+            if (!check(ran, name + " runs" + (sim.errors.empty() ? "" : ": " + sim.errors[0])))
+                continue;
+            uint32_t old[kNa][4];
+            for (uint32_t l = 0; l < 4; ++l) {
+                want[4 * l] = 100 + l, want[4 * l + 1] = 200 + l, want[4 * l + 2] = 300 + l, want[4 * l + 3] = 16 * l;
+                want[16 + 4 * l + 1] = 100 + l, want[16 + 4 * l + 3] = 300 + l;
+            }
+            // the atomics run after both stores, lane by lane
+            for (uint32_t l = 0; l < 4; ++l)
+                for (uint32_t k = 0; k < kNa; ++k) {
+                    uint32_t& w = want[kAtomAt + k];
+                    const uint32_t v = 100 + l, c = 200 + l;
+                    old[k][l] = w;
+                    switch (kAtoms[k]) {
+                    case sh::AtomOp::kAdd: w += v; break;
+                    case sh::AtomOp::kIMin: w = static_cast<int32_t>(v) < static_cast<int32_t>(w) ? v : w; break;
+                    case sh::AtomOp::kIMax: w = static_cast<int32_t>(v) > static_cast<int32_t>(w) ? v : w; break;
+                    case sh::AtomOp::kUMin: w = v < w ? v : w; break;
+                    case sh::AtomOp::kUMax: w = v > w ? v : w; break;
+                    case sh::AtomOp::kAnd: w &= v; break;
+                    case sh::AtomOp::kOr: w |= v; break;
+                    case sh::AtomOp::kXor: w ^= v; break;
+                    case sh::AtomOp::kXchg: w = v; break;
+                    default: w = w == c ? v : w; break;
+                    }
+                }
+            for (uint32_t i = 0; i < buf.size(); ++i)
+                check(buf[i] == want[i], name + ": dword " + std::to_string(i) + " " + std::to_string(buf[i]) + " want " + std::to_string(want[i]));
+            for (uint32_t k = 0; k < 12; ++k)
+                for (uint32_t l = 0; l < 4; ++l)
+                    check(sim.reg(s.out_reg[o[k / 4]], k % 4, l) == (k < kNa && k != 7 ? old[k][l] : 7u),
+                          name + ": old value of atomic " + std::to_string(k) + " lane " + std::to_string(l));
+        }
+    }
 }
 
 int main(int argc, char** argv) {
@@ -1371,6 +1484,7 @@ int main(int argc, char** argv) {
     imul_alias_case();
     texture_cases();
     load_cases();
+    store_cases();
     uint32_t seed = 1;
     Stats total;
     for (const Core& core : cores()) {

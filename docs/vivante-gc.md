@@ -339,8 +339,27 @@ Declined: gather, LOD queries, texel offsets, integer and cube map array targets
 Storage buffer loads (LdG, HALTI2) become LOAD (opcode 0x32, Mesa's load_ubo, etnaviv_compiler_nir.c; operands per
 the newer etnaviv.xml): src0.x the byte offset, src1.x the buffer's address (a driver uniform per binding,
 Shader::kDrvSbufAddr), type u32, the dwords x up to the highest one the mask takes, written through a scratch
-register where the mask has holes. Stores, atomics and images stay declined; the pipe reports no storage buffers to
-GL, so only the driver's own shaders load (indexed expanded lines).
+register where the mask has holes. Stores (StG) become STORE (0x33, Mesa's transform feedback stores,
+etnaviv_nir_lower_xfb.c): src0.x the address uniform, src1.x the offset, src2 the data, COMPS the mask, type u32,
+DENORM set as Mesa and the blob do. Atomics (AtomG) become ATOMIC_ADD to ATOMIC_XOR (0x65 to 0x6c, the blob's encodings
+in Mesa's disasm.cpp, which the encoder tests match): the same three operands, src2.x the operand, the old dword to
+the one component the IR names (any, the blob's code writes .y too), to scratch where the value is unused; s32 for
+signed min and max, u32 otherwise; compare-exchange takes
+the comparand in src2.x and the new value in src2.y. Fragment shaders set SKPHP on both, as the blob does, taken to skip
+helper pixels.
+
+Draws with stores stay declined (`gfx_stores`) and the caps report no graphics storage buffers
+(`max_gfx_storage_bufs` 0):
+- GL offers storage buffers only from GLSL 1.40, and the GC has no buffer textures here. It also needs fragment
+  stores, eight bindings per stage and 16 MiB ranges.
+- the ordering of SH stores against the PE, TX and FE reading the same memory, and the flush making them visible, is
+  undocumented.
+- BARRIER (0x2a) has no documented semantics. LOAD and STORE take no bounds (UNVERIFIED), so the shader would have to
+  clamp every offset to the binding.
+- the operand order of compare-exchange and the meaning of SKPHP are UNVERIFIED.
+So only the driver's own shaders load (indexed expanded lines), and the stores and atomics are compiled and tested
+but not reached. Images are declined: IMG_LOAD/IMG_STORE (0x79/0x7a, 0x34/0x35 for 3D) and IMG_ADDR exist in the
+newer ISA, but the image descriptor they read is undocumented, and Mesa's etnaviv does not emit them.
 
 Relative addressing (indexed temp arrays and constant buffers) goes through the address register a.xyzw. HALTI2
 cores with SUPPORT_MOVAI (chipMinorFeatures7 bit 12) load it from integers with MOVAI; other HALTI2 cores convert
@@ -382,7 +401,7 @@ CgOptions::two_side it selects each colour input between its varying and that of
 Not yet compiled (declined with a reason): relative addressing of overlapping temp arrays, of inputs and
 outputs, and before HALTI2 of indices that are not F2I results moved by immediates; system values other than
 vertex id, instance id, FragCoord, front face and point coordinate, colour outputs past the core's render targets,
-doubles, stores and atomics, images, the other stages.
+doubles, storage of other kinds than buffers (shared memory, images), the other stages.
 
 ## Host tests
 
@@ -620,6 +639,10 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
 - Integer division (UNVERIFIED): RCP's error within +2^-12 and -2^-9 of 1/d (the simulator's RCP is exact, the
   tests run it off by both bounds), F2I.u32 truncating, I2F.u32 rounding to nearest, IMULLO0 giving the low 32 bits
   for operands up to 2^32 − 1, ADD.s32 with a neg temp source subtracting.
+- STORE and atomics (UNVERIFIED, not drawn): address src0.x + src1.x for both as for LOAD, dword c of src2 at + 4c
+  for each COMPS bit with holes skipped, u32 stores as Mesa's (the blob's are f32), the lanes' atomics on one
+  dword taking effect one after another with each lane's old value, compare-exchange's comparand in src2.x and new
+  value in src2.y (the blob's code reads src2.xyyy), SKPHP skipping helper pixels.
 - Not implemented:
   - the BLT engine (GC7000 copies and clears; these cores have no RS and are not attached yet);
   - the PPU flop reset of some cores;

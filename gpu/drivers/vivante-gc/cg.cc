@@ -180,6 +180,8 @@ private:
     bool tex(const sh::Inst& in);
     bool txs(const sh::Inst& in, sh::TexTarget bt);
     bool load(const sh::Inst& in);
+    bool store(const sh::Inst& in);
+    bool atomic(const sh::Inst& in);
     Src drv_src(uint8_t kind, uint8_t unit);
     void prologue();
     void epilogue();
@@ -273,7 +275,8 @@ bool Cg::layout() {
         return fail("out of memory");
     for (const sh::Inst& in : _m.code) {
         if (sh::op_info(in.op).cls != sh::OpClass::kMem) continue;
-        if (in.op != sh::Op::kLdG) return fail("memory operation other than a storage buffer load");
+        if (in.op != sh::Op::kLdG && in.op != sh::Op::kStG && in.op != sh::Op::kAtomG)
+            return fail("memory operation other than on a storage buffer");
         if (!_l.ints()) return fail("storage buffers before HALTI2");
         if (!need(Shader::kDrvSbufAddr, in.unit)) return fail("out of memory");
     }
@@ -1343,6 +1346,48 @@ bool Cg::load(const sh::Inst& in) {
     return !_err;
 }
 
+// StG: STORE of the components in the mask, dword c at the buffer's address plus s0.x plus 4c (Mesa's xfb stores:
+// src0 the base, src1 the offset, src2 the data, DENORM); fragment shaders skip helper pixels (SKPHP, the blob's)
+bool Cg::store(const sh::Inst& in) {
+    if (!in.dst.mask) return true;
+    Src a = opnd(in.src[0], false);
+    Inst st = alu(Opc::kStore, Type::kU32, {}, with_swz(drv_src(Shader::kDrvSbufAddr, in.unit), isa::swiz_rep(0)),
+                  with_swz(a, rep_of(a.swz, 0)), opnd(in.src[1], false));
+    st.dst.mask = in.dst.mask, st.denorm = true, st.skphp = _m.stage == sh::Stage::kFragment;
+    emit(st);
+    return !_err;
+}
+
+// AtomG: the old dword to one component, any as in the blob's code (src0 the base, src1 the offset, src2.x the
+// operand); compare-exchange takes the comparand in src2.x and the new value in src2.y (UNVERIFIED)
+bool Cg::atomic(const sh::Inst& in) {
+    static constexpr Opc kOpc[] = {Opc::kAtomicAdd, Opc::kAtomicMin, Opc::kAtomicMax, Opc::kAtomicMin, Opc::kAtomicMax,
+                                   Opc::kAtomicAnd, Opc::kAtomicOr,  Opc::kAtomicXor, Opc::kAtomicXchg, Opc::kAtomicCmpXchg};
+    const uint32_t k = static_cast<uint32_t>(in.atom);
+    if (k >= sizeof kOpc / sizeof kOpc[0]) return fail("atomic operation");
+    const bool sgn = in.atom == sh::AtomOp::kIMin || in.atom == sh::AtomOp::kIMax;
+    Dst d;
+    if (in.dst.file != sh::File::kNone && in.dst.mask && !dst(in.dst, d)) return false;
+    const uint8_t m = in.dst.file != sh::File::kNone ? in.dst.mask : 0;
+    const bool direct = m && !(m & (m - 1));
+    const uint32_t t = direct ? d.reg : scratch();
+    Src a = opnd(in.src[0], false), v = opnd(in.src[1], false);
+    v = with_swz(v, rep_of(v.swz, 0));
+    if (in.atom == sh::AtomOp::kCmpXchg) {
+        const uint32_t p = scratch();
+        const Src c = opnd(in.src[2], false);
+        emit(alu(Opc::kMov, Type::kU32, isa::temp_dst(p, 0x1), {}, {}, with_swz(c, rep_of(c.swz, 0))));
+        emit(alu(Opc::kMov, Type::kU32, isa::temp_dst(p, 0x2), {}, {}, v));
+        v = isa::temp(p, isa::swiz(0, 1, 1, 1));
+    }
+    Inst at = alu(kOpc[k], sgn ? Type::kS32 : Type::kU32, isa::temp_dst(t, direct ? m : 0x1),
+                  with_swz(drv_src(Shader::kDrvSbufAddr, in.unit), isa::swiz_rep(0)), with_swz(a, rep_of(a.swz, 0)), v);
+    at.skphp = _m.stage == sh::Stage::kFragment;
+    emit(at);
+    if (!direct && m) emit(alu(Opc::kMov, Type::kU32, d, {}, {}, isa::temp(t, isa::swiz_rep(0))));
+    return !_err;
+}
+
 Src Cg::drv_src(uint8_t kind, uint8_t unit) {
     for (uint32_t i = 0; i < _s.drv.size(); ++i)
         if (_s.drv[i].kind == kind && _s.drv[i].unit == unit) return isa::uniform(_s.drv_base + i);
@@ -1372,6 +1417,8 @@ bool Cg::inst(const sh::Inst& in) {
 bool Cg::inst_body(const sh::Inst& in, sh::OpClass cls) {
     if (cls == sh::OpClass::kTex) return tex(in);
     if (in.op == sh::Op::kLdG) return load(in);
+    if (in.op == sh::Op::kStG) return store(in);
+    if (in.op == sh::Op::kAtomG) return atomic(in);
     if (cls != sh::OpClass::kF && cls != sh::OpClass::kI && cls != sh::OpClass::kAny) return fail("operation class");
     if (sh::is_interp(in.op) || in.op == sh::Op::kVoteAny) return fail("operation");
     if (!in.dst.mask) return true;

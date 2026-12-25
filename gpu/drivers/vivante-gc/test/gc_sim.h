@@ -47,6 +47,8 @@ struct TexReq {                       // one texture instruction for the lanes i
 using TexFn = std::function<void(const TexReq&, uint32_t out[4][kLanes])>;
 // LOAD: the dword at a GPU address, false where nothing is mapped
 using MemFn = std::function<bool(uint32_t addr, uint32_t& out)>;
+// STORE and atomics: write the dword at a GPU address, false where nothing is mapped
+using StoreFn = std::function<bool(uint32_t addr, uint32_t v)>;
 
 inline bool g_trace = false; // print every write of lane 0
 namespace detail {
@@ -94,7 +96,7 @@ enum class Form : uint8_t {
 enum Cls : uint8_t {
     NOP, ADD, MAD, MUL, DP2, DP3, DP4, DSX, DSY, MOV, MOVAR, RCP, RSQ, SELECT, SET, EXP, LOG, FRC,
     CALL, RET, BRANCH, KILL, TEX, SQRT, SIN, COS, FLOOR, CEIL, SIGN, I2F, F2I, CMP, IMULLO0, MOVAI,
-    IABS, LEADZERO, LSHIFT, RSHIFT, OR, AND, XOR, NOT, POPCOUNT, DIV, BITREV, LOAD, UNSIM
+    IABS, LEADZERO, LSHIFT, RSHIFT, OR, AND, XOR, NOT, POPCOUNT, DIV, BITREV, LOAD, STORE, ATOMIC, UNSIM
 };
 
 enum : uint16_t {
@@ -159,6 +161,7 @@ inline const OpInfo* op_table() {
         d(0x2e, "f2i", Form::Src0, F2I, F_INT | F_F2I | F_DST);
         d(0x31, "cmp", Form::CondSrc0Src1Src2, CMP, F_ANY | F_DST);
         d(0x32, "load", Form::Src0Src1, LOAD, F_INT | F_DST);
+        d(0x33, "store", Form::Src0Src1Src2, STORE, F_INT);
         d(0x3c, "imullo0", Form::Src0Src1, IMULLO0, F_INT | F_SCALAR | F_DST);
         d(0x49, "txf", Form::TexAll, TEX, F_ANY | F_DST);
         d(0x56, "movai", Form::Src2, MOVAI, F_INT);
@@ -167,6 +170,14 @@ inline const OpInfo* op_table() {
         d(0x59, "lshift", Form::Src0Src2, LSHIFT, F_INT | F_DST);
         d(0x5a, "rshift", Form::Src0Src2, RSHIFT, F_INT | F_DST);
         d(0x5c, "or", Form::Src0Src2, OR, F_INT | F_DST);
+        d(0x65, "atomic_add", Form::Src0Src1Src2, ATOMIC, F_INT | F_DST);
+        d(0x66, "atomic_xchg", Form::Src0Src1Src2, ATOMIC, F_INT | F_DST);
+        d(0x67, "atomic_cmp_xchg", Form::Src0Src1Src2, ATOMIC, F_INT | F_DST);
+        d(0x68, "atomic_min", Form::Src0Src1Src2, ATOMIC, F_INT | F_DST);
+        d(0x69, "atomic_max", Form::Src0Src1Src2, ATOMIC, F_INT | F_DST);
+        d(0x6a, "atomic_or", Form::Src0Src1Src2, ATOMIC, F_INT | F_DST);
+        d(0x6b, "atomic_and", Form::Src0Src1Src2, ATOMIC, F_INT | F_DST);
+        d(0x6c, "atomic_xor", Form::Src0Src1Src2, ATOMIC, F_INT | F_DST);
         d(0x5d, "and", Form::Src0Src2, AND, F_INT | F_DST);
         d(0x5e, "xor", Form::Src0Src2, XOR, F_INT | F_DST);
         d(0x5f, "not", Form::Src2, NOT, F_INT | F_DST);
@@ -179,12 +190,10 @@ inline const OpInfo* op_table() {
         // in etnaviv.xml, not simulated
         const std::pair<uint32_t, const char*> unsim[] = {
             {0x24, "branch_any"}, {0x2b, "swizzle"}, {0x2c, "i2i"}, {0x2f, "f2irnd"},
-            {0x33, "store"}, {0x34, "img_load_3d"}, {0x35, "img_store_3d"}, {0x36, "clamp0_max"},
+            {0x34, "img_load_3d"}, {0x35, "img_store_3d"}, {0x36, "clamp0_max"},
             {0x37, "img_addr"}, {0x38, "img_addr_3d"}, {0x3b, "iaddsat"}, {0x40, "imulhi0"},
             {0x44, "idiv0"}, {0x48, "imod"}, {0x4c, "imadlo0"}, {0x4e, "imadlosat0"},
-            {0x55, "bit_insert"}, {0x5b, "rotate"}, {0x60, "bit_extract"}, {0x65, "atomic_add"},
-            {0x66, "atomic_xchg"}, {0x67, "atomic_cmp_xchg"}, {0x68, "atomic_min"}, {0x69, "atomic_max"},
-            {0x6a, "atomic_or"}, {0x6b, "atomic_and"}, {0x6c, "atomic_xor"}, {0x72, "conv"},
+            {0x55, "bit_insert"}, {0x5b, "rotate"}, {0x60, "bit_extract"}, {0x72, "conv"},
             {0x74, "norm_dp2"}, {0x75, "norm_dp3"}, {0x76, "norm_dp4"}, {0x77, "norm_mul"},
             {0x79, "img_load"}, {0x7a, "img_store"}, {0x7d, "tg4"}, {0x7f, "extended"}};
         for (auto& [op, name] : unsim) t[op] = {name, Form::None, UNSIM, 0};
@@ -431,6 +440,18 @@ struct Decoder {
             if (in.type != T_U32) fail("load with a type other than u32");
             if (in.mask != 1 && in.mask != 3 && in.mask != 7 && in.mask != 15) fail("load write mask not contiguous from x");
             need0("SKPHP, LOCAL, DENORM", 39, 42);
+        }
+        if (oi.cls == STORE) {
+            // the blob's and Mesa's stores: u32, DST_USE clear, the dwords in COMPS, DENORM set (disasm.cpp, xfb)
+            if (in.type != T_U32) fail("store with a type other than u32");
+            if (in.dst_use || in.dst_amode || in.dst_reg) fail("store with a destination register");
+            if (!in.mask) fail("store with empty COMPS");
+            if (!field(v, 42, 42)) fail("store without DENORM");
+        }
+        if (oi.cls == ATOMIC) {
+            // UNVERIFIED: one destination component receives the old value (the blob's atomics write one)
+            if (in.mask & (in.mask - 1)) fail("atomic writing more than one component");
+            need0("DENORM", 42, 42);
         }
 
         if (has_cond) {
@@ -684,6 +705,7 @@ struct Machine {
     std::vector<uint32_t> uniforms;   // 4 words per vec4
     TexFn tex;
     MemFn mem;
+    StoreFn store;
     uint32_t internal[4][kLanes] = {}; // register group 1 (internal), reg 0, e.g. the front face
     uint32_t killed = 0;              // lanes killed by TEXKILL
     uint64_t executed = 0;            // instructions executed, summed over lanes
@@ -916,6 +938,59 @@ private:
                 for (uint32_t c = 0; c < 4; ++c)
                     if ((in.mask >> c & 1) && !mem(a + 4 * c, res[l][c]))
                         return error(pc, "load from unmapped address " + std::to_string(a + 4 * c)), false;
+                return true;
+            });
+            if (!ok) return false;
+            ok = lanes_of([&](uint32_t l) { return write(in, l, res[l], pc); });
+            if (!ok) return false;
+            advance();
+            return true;
+        }
+        case STORE: {
+            // UNVERIFIED: address SRC0.x + SRC1.x (Mesa's xfb stores: SRC0 the base), component c of SRC2 at + 4c for
+            // each COMPS bit, the lanes in order
+            return lanes_of([&](uint32_t l) {
+                uint32_t base, off;
+                if (!fetch(in, 0, l, 0, false, pc, base) || !fetch(in, 1, l, 0, false, pc, off)) return false;
+                const uint32_t a = base + off;
+                if (a & 3) return error(pc, "unaligned store address " + std::to_string(a)), false;
+                if (!store) return error(pc, "store without a StoreFn"), false;
+                for (uint32_t c = 0; c < 4; ++c) {
+                    uint32_t v;
+                    if (!(in.mask >> c & 1)) continue;
+                    if (!fetch(in, 2, l, c, false, pc, v)) return false;
+                    if (!store(a + 4 * c, v)) return error(pc, "store to unmapped address " + std::to_string(a + 4 * c)), false;
+                }
+                return true;
+            }) && (advance(), true);
+        }
+        case ATOMIC: {
+            // UNVERIFIED: address SRC0.x + SRC1.x, operand SRC2.x, compare-exchange's new value in SRC2.y; the old dword
+            // to the destination, lanes in order
+            uint32_t res[kLanes][4] = {};
+            bool ok = lanes_of([&](uint32_t l) {
+                uint32_t base, off, v, nv = 0, old;
+                if (!fetch(in, 0, l, 0, false, pc, base) || !fetch(in, 1, l, 0, false, pc, off) || !fetch(in, 2, l, 0, false, pc, v))
+                    return false;
+                if (in.op == 0x67 && !fetch(in, 2, l, 1, false, pc, nv)) return false;
+                const uint32_t a = base + off;
+                if (a & 3) return error(pc, "unaligned atomic address " + std::to_string(a)), false;
+                if (!mem || !store) return error(pc, "atomic without MemFn and StoreFn"), false;
+                if (!mem(a, old)) return error(pc, "atomic on unmapped address " + std::to_string(a)), false;
+                const bool sg = in.type == T_S32;
+                uint32_t r = old;
+                switch (in.op) {
+                case 0x65: r = old + v; break;
+                case 0x66: r = v; break;
+                case 0x67: r = old == v ? nv : old; break;
+                case 0x68: r = (sg ? int32_t(v) < int32_t(old) : v < old) ? v : old; break;
+                case 0x69: r = (sg ? int32_t(v) > int32_t(old) : v > old) ? v : old; break;
+                case 0x6a: r = old | v; break;
+                case 0x6b: r = old & v; break;
+                default: r = old ^ v; break;
+                }
+                store(a, r);
+                for (uint32_t c = 0; c < 4; ++c) res[l][c] = old;
                 return true;
             });
             if (!ok) return false;
