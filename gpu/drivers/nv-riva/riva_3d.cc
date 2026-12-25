@@ -462,6 +462,11 @@ uint64_t riva_pipe_tex_size(FbDev* self, const pipe::Texture& t) {
     if (t.target == PipeTexTarget::kRect && is_celsius(dev_of(self)) && t.depth == 1 && t.samples <= 1 && t.levels == 1 && rect_format(t.fmt) &&
         t.width <= kMaxCoord && t.height <= kMaxCoord)
         return uint64_t{rect_pitch(t)} * t.height;
+    if (t.target == PipeTexTarget::kCube && is_kelvin(dev_of(self)) && t.depth == 6 && t.samples <= 1 && t.width == t.height && tex_format(t.fmt) &&
+        t.width <= 1u << kMaxTexLog2 && t.levels <= fixed::log2_floor(t.width) + 1) {
+        Layout l;
+        return l.init(t.fmt, t.width, t.height, t.levels) ? uint64_t{l.face()} * 6 : 0;
+    }
     if (t.depth != 1 || t.samples > 1 || (t.target != PipeTexTarget::k2D && t.target != PipeTexTarget::k1D)) return 0;
     if (is_depth(t.fmt)) { // render targets only: swizzled where a texture can be their colour, else linear
         const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
@@ -500,7 +505,10 @@ bool tex_rows(RivaDev* d, const pipe::Texture& t, uint32_t level, uint32_t layer
     } else {
         Layout l;
         if (!l.init(t.fmt, t.width, t.height, t.levels) || level >= t.levels) return false;
-        base = l.off[level], swz = true, lw = fm::max(t.width >> level, 1u), lh = fm::max(t.height >> level, 1u);
+        const bool cube = t.target == PipeTexTarget::kCube;
+        if (layer >= (cube ? 6u : 1u)) return false;
+        base = layer * (cube ? l.face() : 0u) + l.off[level], swz = true, lw = fm::max(t.width >> level, 1u), lh = fm::max(t.height >> level, 1u);
+        layer = 0;
     }
     if (layer || !w || !h || (swz && (x + w > lw || y + h > lh))) return false;
     const uint64_t start = t.mem.vram + base, end = swz ? start + uint64_t{lw} * lh * cpp : start + uint64_t{y + h - 1} * pitch + uint64_t{x + w} * cpp;
@@ -574,10 +582,10 @@ bool riva_fixed_exact(FbDev* self, const pipe::State& st) {
 }
 
 // A texel of a swizzled level through the aperture
-void swizzled_texel(const pipe::TexelView& v, uint32_t x, uint32_t y, uint32_t, float out[4]) {
+void swizzled_texel(const pipe::TexelView& v, uint32_t x, uint32_t y, uint32_t z, float out[4]) {
     const uint32_t cpp = pipe::fmt_info(v.fmt).bytes;
     uint8_t px[4];
-    vram_bytes(static_cast<RivaDev*>(const_cast<void*>(v.ctx)), static_cast<uint32_t>(v.off + uint64_t{swizzle(v.width, v.height, x, y)} * cpp), px, cpp, false);
+    vram_bytes(static_cast<RivaDev*>(const_cast<void*>(v.ctx)), static_cast<uint32_t>(v.off + z * v.slice + uint64_t{swizzle(v.width, v.height, x, y)} * cpp), px, cpp, false);
     if (!gpu::sw::texel_unpack(v.fmt, px, out)) out[0] = out[1] = out[2] = 0.0f, out[3] = 1.0f;
 }
 
@@ -590,8 +598,9 @@ bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::Tex
     Layout l;
     if (!t.driver_layout || t.pitch || is_depth(t.fmt) || !l.init(t.fmt, t.width, t.height, t.levels) || level >= t.levels) return false;
     v.off = t.mem.vram + l.off[level], v.width = t.width >> level ? t.width >> level : 1u, v.height = t.height >> level ? t.height >> level : 1u, v.fmt = t.fmt;
-    v.slice = l.off[level + 1] - l.off[level], v.texel = swizzled_texel, v.ctx = dev_of(self);
-    return v.off + v.slice <= self->vram_bytes;
+    const bool cube = t.target == PipeTexTarget::kCube;
+    v.slice = cube ? l.face() : l.off[level + 1] - l.off[level], v.texel = swizzled_texel, v.ctx = dev_of(self);
+    return v.off + v.slice * (cube ? 6u : 1u) <= self->vram_bytes;
 }
 
 } // namespace

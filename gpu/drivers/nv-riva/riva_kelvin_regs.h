@@ -66,6 +66,9 @@ constexpr uint32_t kTfLog2UShift = 20, kTfLog2VShift = 24, kTfLog2PShift = 28;
 constexpr uint32_t kTeEnable = 0x40000000, kTeMaxLodShift = 6, kTeMinLodShift = 18, kTeLodMask = 0xfff;
 constexpr uint32_t kTfiKernel = 0x2000, kTfiBiasMask = 0x1fff, kTfiMinShift = 16, kTfiMagShift = 24;
 constexpr uint32_t kShaderTexture2d = 1;
+// TEX_FORMAT CUBIC (nv20_3d.xml:441); TEXTURE_CUBE_MAP between rnndb's TEXTURE_2D 1 and PASS_THROUGH 4, in the order of
+// NV2A's texture modes (xemu pgraph/glsl/psh.c: NONE, PROJECT2D, PROJECT3D, CUBEMAP, PASSTHRU), UNVERIFIED
+constexpr uint32_t kTfCubic = 0x4, kShaderTextureCube = 3;
 
 // Register combiners of kelvin
 constexpr uint32_t kRcAbBlueToAlpha = 0x80000; // RGB portion: the dot product of A and B to alpha as well (NV2A)

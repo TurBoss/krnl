@@ -152,18 +152,28 @@ bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
     const pipe::Sampler& sm = tb.samp;
     Layout l;
     const uint32_t fmt = tcl::tex_code(t.fmt);
-    if (!fmt || (t.target != PipeTexTarget::k2D && t.target != PipeTexTarget::k1D) || !t.driver_layout || !l.init(t.fmt, t.width, t.height, t.levels) ||
+    const bool cube = t.target == PipeTexTarget::kCube;
+    if (!fmt || (t.target != PipeTexTarget::k2D && t.target != PipeTexTarget::k1D && !cube) || !t.driver_layout || !l.init(t.fmt, t.width, t.height, t.levels) ||
         t.mem.vram > UINT32_MAX)
         return pipe_decline(*dev, "riva kelvin: texture", static_cast<uint32_t>(t.fmt));
     uint32_t base = fm::min(t.base_level, t.levels - 1u), last = fm::min(t.max_level, t.levels - 1u);
     if (last < base) last = base;
+    // the faces of a cube map lie apart by their whole chains: its levels stay from 0 on, a base level without mipmaps
+    // and with one filter is the level of detail clamped to it with the nearest mipmap
+    uint32_t pick = 0;
+    if (cube && base) {
+        if ((sm.mip != abi::PipeMipFilter::kNone && last > base) || tnl::min_filter(sm) != sm.mag) return pipe_decline(*dev, "riva kelvin: cube map base level");
+        pick = base, base = 0, last = t.levels - 1u;
+    }
+    if (cube && (t.mem.vram & (kTexAlign - 1))) return pipe_decline(*dev, "riva kelvin: cube map alignment");
     // the clamped level of detail picks the filter for magnification or minification, with mipmaps or without
-    const bool mip = sm.mip != abi::PipeMipFilter::kNone && last > base;
-    const float shift = mip ? fm::clamp(fm::floor(sm.min_lod), 0.0f, static_cast<float>(last - base)) : 0.0f; // moves the base
+    const bool mip = (sm.mip != abi::PipeMipFilter::kNone && last > base) || pick;
+    const float shift = mip && !cube ? fm::clamp(fm::floor(sm.min_lod), 0.0f, static_cast<float>(last - base)) : 0.0f; // moves the base
     base += static_cast<uint32_t>(shift);
     const uint32_t levels = last - base + 1;
     const float top = static_cast<float>(levels - 1);
-    const float min_lod = fm::clamp(sm.min_lod - shift, 0.0f, top), max_lod = fm::clamp(sm.max_lod - shift, 0.0f, top);
+    const float min_lod = pick ? static_cast<float>(pick) : fm::clamp(sm.min_lod - shift, 0.0f, top);
+    const float max_lod = pick ? static_cast<float>(pick) : fm::clamp(sm.max_lod - shift, 0.0f, top);
     const uint32_t w = fm::max(t.width >> base, 1u), h = fm::max(t.height >> base, 1u);
     uint32_t at = static_cast<uint32_t>(t.mem.vram) + l.off[base];
     if (at & (kTexAlign - 1)) { // the levels from the base on in the tail area of the unit
@@ -173,22 +183,23 @@ bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
         at = d->scratch_off + u * kTailBytes;
     }
     const uint32_t ws = wrap_code(sm.wrap[0]), wt = t.target == PipeTexTarget::k1D ? kv::kWrapEdge : wrap_code(sm.wrap[1]);
-    if (!ws || !wt) return pipe_decline(*dev, "riva kelvin: wrap mode");
+    const uint32_t wr = cube ? wrap_code(sm.wrap[2]) : kv::kWrapEdge;
+    if (!ws || !wt || !wr) return pipe_decline(*dev, "riva kelvin: wrap mode");
     Unit& o = c.unit[u];
     o.offset = at;
-    o.format = kv::kTfDma0 | kv::kTfBorderColor | kv::kTf2d | fmt << kv::kTfFmtShift | levels << kv::kTfLevelsShift |
-               fixed::log2_floor(w) << kv::kTfLog2UShift | fixed::log2_floor(h) << kv::kTfLog2VShift;
-    o.wrap = ws | wt << 8 | kv::kWrapEdge << 16;
+    o.format = kv::kTfDma0 | kv::kTfBorderColor | kv::kTf2d | (cube ? kv::kTfCubic : 0u) | fmt << kv::kTfFmtShift |
+               (cube ? t.levels : levels) << kv::kTfLevelsShift | fixed::log2_floor(w) << kv::kTfLog2UShift | fixed::log2_floor(h) << kv::kTfLog2VShift;
+    o.wrap = ws | wt << 8 | wr << 16;
     o.enable = kv::kTeEnable | lod_fixed(max_lod) << kv::kTeMaxLodShift | lod_fixed(min_lod) << kv::kTeMinLodShift;
     uint32_t minf = tnl::min_filter(sm) == abi::PipeFilter::kLinear ? kv::kFilterLinear : kv::kFilterNearest;
-    if (mip) minf += sm.mip == abi::PipeMipFilter::kNearest ? 2 : 4;
+    if (mip) minf += pick || sm.mip == abi::PipeMipFilter::kNearest ? 2 : 4;
     const uint32_t magf = sm.mag == abi::PipeFilter::kLinear ? kv::kFilterLinear : kv::kFilterNearest;
     const int32_t bias = fm::iround(fm::clamp(sm.lod_bias, -16.0f, 15.99f) * 256.0f);
     o.filter = (static_cast<uint32_t>(bias) & kv::kTfiBiasMask) | kv::kTfiKernel | minf << kv::kTfiMinShift | magf << kv::kTfiMagShift;
     const float* bc = sm.border;
     const float border[4] = {bc[0], bc[1], bc[2], t.fmt == PipeFmt::kB5G6R5Unorm ? 1.0f : bc[3]};
     o.border = fixed::pack_constant(border);
-    c.shader_op |= kv::kShaderTexture2d << 5 * u;
+    c.shader_op |= (cube ? kv::kShaderTextureCube : kv::kShaderTexture2d) << 5 * u;
     return true;
 }
 
@@ -444,7 +455,7 @@ bool kelvin_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
 
 void kelvin_pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
-    c.features = abi::kPipeFeatHw;
+    c.features = abi::kPipeFeatHw | abi::kPipeFeatTexCube;
     c.max_tex_size = 1u << kMaxTexLog2, c.max_fs_units = kv::kUnits, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
     c.max_point_size = c.max_line_width = fm::bits(64.0f);
     c.env_ops = bit(PipeEnvOp::kReplace) | bit(PipeEnvOp::kModulate) | bit(PipeEnvOp::kAdd) | bit(PipeEnvOp::kAddSigned) | bit(PipeEnvOp::kInterpolate) |

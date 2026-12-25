@@ -30,6 +30,9 @@ struct Layout {
         off[n] = at, bytes = fixed::align_to(at, 64);
         return true;
     }
+    // NV2x cube maps: the faces +X -X +Y -Y +Z -Z one after the other, each with its levels, 128 byte aligned (xemu
+    // NV2A_CUBEMAP_FACE_ALIGNMENT, UNVERIFIED)
+    uint32_t face() const { return fixed::align_to(off[levels], 128); }
 };
 
 // Texel index of x, y in a swizzled image: the low bits of both interleaved, the rest of the longer side above
@@ -49,8 +52,10 @@ struct Place {
 // that leaves the regions alone
 inline bool place_of(RivaDev* d, const pipe::Surface& s, Place& p, bool touch = true) {
     const uint32_t cpp = pipe::fmt_info(s.fmt).bytes;
-    if ((s.tiling && s.tiling != kTilingRegion) || s.samples > 1 || s.layer || s.mem.vram > UINT32_MAX || !s.width || !s.height) return false;
+    const bool cube = s.target == abi::PipeTexTarget::kCube;
+    if ((s.tiling && s.tiling != kTilingRegion) || s.samples > 1 || s.layer >= (cube ? 6u : 1u) || s.mem.vram > UINT32_MAX || !s.width || !s.height) return false;
     if (s.pitch) {
+        if (s.layer) return false;
         p.off = static_cast<uint32_t>(s.mem.vram), p.pitch = s.driver_zs ? tile_pitch(d, s.width * cpp) : s.pitch;
         if ((p.off & 63u) || (p.pitch & 63u) || p.pitch < s.width * cpp || p.pitch >= 65536) return false;
         if (touch && (s.tiling || s.driver_zs)) tile_touch(d, s.mem.vram, s.mem.size, p.pitch, s.driver_zs ? tile_zeta(s.fmt) : 0u);
@@ -62,7 +67,7 @@ inline bool place_of(RivaDev* d, const pipe::Surface& s, Place& p, bool touch = 
     }
     Layout l;
     if (!l.init(s.fmt, s.tex_width, s.tex_height, s.levels) || s.level >= s.levels) return false;
-    p.off = static_cast<uint32_t>(s.mem.vram) + l.off[s.level], p.swz = true;
+    p.off = static_cast<uint32_t>(s.mem.vram) + s.layer * (cube ? l.face() : 0u) + l.off[s.level], p.swz = true;
     p.log2w = fixed::log2_floor(s.width), p.log2h = fixed::log2_floor(s.height), p.pitch = s.width * cpp;
     return !(p.off & 63u);
 }

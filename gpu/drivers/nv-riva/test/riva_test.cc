@@ -147,7 +147,7 @@ void open_card() {
         };
     }
     if (kelvin()) { // four units with register combiners, every environment, a colour each, the polygon stipple
-        g_rig.units = 4, g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 16;
+        g_rig.units = 4, g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 16, g_rig.cube_levels = true;
         // the model sums the colours after the interpolators rounded them to 8 bits: a logic operation turns that step into other bits
         g_rig.scene = [](P::State& st, P::Fixed& f) {
             if (st.blend[0].logic) f.frag_flags &= ~abi::kPipeFragColorSum;
@@ -256,6 +256,18 @@ void test_notes() {
         run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_a = abi::PipeBlendEq::kMax; });
         run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kBump); });
         run("depth buffer of another size than the colour pixels", false, [](P::State& s, P::Fixed&) { s.zs = window(PipeFmt::kZ16Unorm, kDepthAt), s.ds.depth_test = true; });
+        { // cube maps with all their levels
+            check(g_rig.caps.features & abi::kPipeFeatTexCube, "%s: cube maps", card_name());
+            const P::Texture cube = make_texture(PipeTexTarget::kCube, 32, 32, PipeFmt::kB8G8R8A8Unorm, 6, kTexAt);
+            auto f = std::make_unique<P::Fixed>();
+            std::unique_ptr<P::State> st(new_state(*f));
+            st->ncolor = 1, st->color[0] = window(g_rig.window_fmt, kColorAt), plain_env(f->unit[0].env);
+            f->unit[0].flags = abi::kPipeEnvEnable, st->tex[1][0].tex = cube;
+            P::Sampler& m = st->tex[1][0].samp;
+            m.wrap[0] = m.wrap[1] = m.wrap[2] = abi::PipeWrap::kClampToEdge, m.mip = abi::PipeMipFilter::kLinear;
+            g_notes.clear();
+            check(cube.mem.size && dev()->fixed_exact(dev(), *st) && g_notes.empty(), "%s: cube map without a note", card_name());
+        }
         printf("notes: %u states drawn in software\n", g_note_software);
         return;
     }

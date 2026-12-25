@@ -129,6 +129,8 @@ template <class D> struct Tcl {
         double min_lod, max_lod, bias;
         bool rect = false; // rows of pitch bytes, texel coordinates
         uint32_t pitch = 0, rw = 0, rh = 0;
+        bool cube = false; // six faces of face bytes each, s, t, r a direction
+        uint32_t face = 0;
     };
     static bool tex_fmt_ok(uint32_t f) { return f == TC::kTfA8R8G8B8 || f == TC::kTfX8R8G8B8 || f == TC::kTfR5G6B5 || f == TC::kTfA4R4G4B4 || f == TC::kTfA1R5G5B5; }
     static uint32_t tex_cpp(uint32_t f) { return f == TC::kTfA8R8G8B8 || f == TC::kTfX8R8G8B8 ? 4 : 2; }
@@ -361,11 +363,29 @@ template <class D> struct Tcl {
             if (persp)
                 for (int i = 0; i < 3; ++i) w[i] /= sum;
         };
-        auto stq = [&](double x, double y, uint32_t u, double& s, double& tt) {
-            double w[3], ns = 0, nt = 0, nq = 0;
+        auto strq = [&](double x, double y, uint32_t u, double* o) {
+            double w[3];
             weights(x, y, w, true);
-            for (int i = 0; i < 3; ++i) ns += w[i] * v[i].tex[u][0], nt += w[i] * v[i].tex[u][1], nq += w[i] * v[i].tex[u][3];
-            s = ns / nq, tt = nt / nq;
+            for (int k = 0; k < 4; ++k) {
+                o[k] = 0;
+                for (int i = 0; i < 3; ++i) o[k] += w[i] * v[i].tex[u][k];
+            }
+        };
+        auto stq = [&](double x, double y, uint32_t u, double& s, double& tt) {
+            double o[4];
+            strq(x, y, u, o);
+            s = o[0] / o[3], tt = o[1] / o[3];
+        };
+        // A cube map direction (GL 2.1 table 3.21): the face of the largest component, coordinates on it of that face
+        auto cube_face = [](const double* r) {
+            const double ax = std::fabs(r[0]), ay = std::fabs(r[1]), az = std::fabs(r[2]);
+            return ax >= ay && ax >= az ? (r[0] >= 0 ? 0 : 1) : ay >= az ? (r[1] >= 0 ? 2 : 3) : (r[2] >= 0 ? 4 : 5);
+        };
+        auto cube_st = [](const double* r, int face, double& s, double& tt) {
+            static const int kSc[6] = {-3, 3, 1, 1, 1, -1}, kTc[6] = {-2, -2, 3, -3, -2, -2}; // +-axis + 1
+            const double ma = std::fabs(r[face >> 1]);
+            auto comp = [&](int k) { return (k < 0 ? -1.0 : 1.0) * r[std::abs(k) - 1]; };
+            s = (comp(kSc[face]) / ma + 1) / 2, tt = (comp(kTc[face]) / ma + 1) / 2;
         };
         for (int y = y0; y <= y1; ++y)
             for (int x = x0; x <= x1; ++x) {
@@ -402,10 +422,19 @@ template <class D> struct Tcl {
                     if (!used[u]) continue;
                     const double qx = (x & ~1) + 0.5, qy = (y & ~1) + 0.5, tw = tex[u].rect ? 1.0 : 1u << tex[u].lw, th = tex[u].rect ? 1.0 : 1u << tex[u].lh;
                     double s, tt, s0, t0, sx, tx, sy, ty;
-                    stq(cx, cy, u, s, tt), stq(qx, qy, u, s0, t0), stq(qx + 1, qy, u, sx, tx), stq(qx, qy + 1, u, sy, ty);
+                    Tex tu = tex[u];
+                    if (tu.cube) { // the face of the pixel, the derivatives on its plane
+                        double r[4], r0[4], rx[4], ry[4];
+                        strq(cx, cy, u, r), strq(qx, qy, u, r0), strq(qx + 1, qy, u, rx), strq(qx, qy + 1, u, ry);
+                        const int face = cube_face(r);
+                        cube_st(r, face, s, tt), cube_st(r0, face, s0, t0), cube_st(rx, face, sx, tx), cube_st(ry, face, sy, ty);
+                        tu.off += static_cast<uint32_t>(face) * tu.face;
+                    } else {
+                        stq(cx, cy, u, s, tt), stq(qx, qy, u, s0, t0), stq(qx + 1, qy, u, sx, tx), stq(qx, qy + 1, u, sy, ty);
+                    }
                     const double rho = std::max(std::hypot((sx - s0) * tw, (tx - t0) * th), std::hypot((sy - s0) * tw, (ty - t0) * th));
                     double o[4];
-                    sample(tex[u], s, tt, rho, o);
+                    sample(tu, s, tt, rho, o);
                     for (int k = 0; k < 4; ++k) g.r[TC::kRcTexture0 + u].c[k] = o[k] / 255;
                     if (c->dbg && c->dbg(x, y)) fprintf(stderr, "DBG unit %u s %.5f t %.5f rho %.4f -> %.0f %.0f %.0f %.0f\n", u, s, tt, rho, o[0], o[1], o[2], o[3]);
                 }

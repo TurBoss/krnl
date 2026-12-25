@@ -127,9 +127,15 @@ struct Kelvin : Tcl<Kelvin> {
         t.max_lod = (en >> KV::kTeMaxLodShift & 0xfff) / 256.0, t.min_lod = (en >> KV::kTeMinLodShift & 0xfff) / 256.0;
         t.bias = static_cast<int32_t>((fl & 0x1fff) << 19) / (256.0 * 524288.0);
         const bool fmt_ok = t.fmt == KV::kTfA8R8G8B8 || t.fmt == KV::kTfX8R8G8B8 || t.fmt == KV::kTfR5G6B5 || t.fmt == KV::kTfA4R4G4B4 || t.fmt == KV::kTfA1R5G5B5;
-        if (!(en & KV::kTeEnable) || (fm & 0xff) != (KV::kTfDma0 | KV::kTfBorderColor | KV::kTf2d) || !fmt_ok || (fm >> 28) || !t.levels ||
+        // cube maps (CUBIC, nv20_3d.xml:441): square, faces +X -X +Y -Y +Z -Z each with all levels, 128 byte aligned
+        // (xemu, UNVERIFIED), wrap R as S and T
+        t.cube = fm & KV::kTfCubic;
+        const uint32_t last = t.levels ? t.levels - 1 : 0;
+        if (t.cube) t.face = (level_at(t, last) + std::max(1u << t.lw >> last, 1u) * std::max(1u << t.lh >> last, 1u) * t.cpp - t.off + 127) & ~127u;
+        if (t.cube && (t.lw != t.lh || (wr >> 16 & 15) < 1 || (wr >> 16 & 15) > 5)) return fail("texture %u: cube map %x", u, fm), false;
+        if (!(en & KV::kTeEnable) || (fm & 0xfb) != (KV::kTfDma0 | KV::kTfBorderColor | KV::kTf2d) || !fmt_ok || (fm >> 28) || !t.levels ||
             t.levels > std::max(t.lw, t.lh) + 1 || (t.off & 127) || !dma_tex || (fl & 0xe000) != KV::kTfiKernel || !t.minf || t.minf > 6 || !t.magf ||
-            t.magf > 2 || !t.ws || t.ws > 5 || !t.wt || t.wt > 5 || (wr >> 16 & 15) != KV::kWrapEdge || (en & 0x8000003f))
+            t.magf > 2 || !t.ws || t.ws > 5 || !t.wt || t.wt > 5 || (!t.cube && (wr >> 16 & 15) != KV::kWrapEdge) || (en & 0x8000003f))
             return fail("texture %u: format %x", u, fm), false;
         if (t.max_lod > t.levels - 1) fail("texture %u: largest level of detail beyond its levels", u);
         return true;
@@ -139,7 +145,8 @@ struct Kelvin : Tcl<Kelvin> {
         if (op >> 20) fail("texture shader %x", op);
         for (uint32_t u = 0; u < KV::kUnits; ++u) {
             const uint32_t o = op >> 5 * u & 31;
-            if (o && (o != KV::kShaderTexture2d || !tex_of(u, tex[u]))) return fail("texture shader %x", op), false;
+            const bool cube = m[KV::tex_format(u) / 4] & KV::kTfCubic;
+            if (o && (o != (cube ? KV::kShaderTextureCube : KV::kShaderTexture2d) || !tex_of(u, tex[u]))) return fail("texture shader %x", op), false;
             if (!o && (m[KV::tex_enable(u) / 4] & KV::kTeEnable)) fail("unit %u enabled without a shader", u);
             used[u] = o;
         }
