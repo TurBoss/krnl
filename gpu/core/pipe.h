@@ -54,6 +54,7 @@ inline uint32_t gfx_images(const abi::PipeCaps& c, bool fragment) {
     return fragment || !(c.features2 & abi::kPipeFeat2FragmentStorage) ? c.max_gfx_images : 0;
 }
 constexpr uint32_t kMaxSamples = 16;
+constexpr float kMaxLodBias = 16.0f; // highest LOD bias limit of a sampler (kPipeSetSampler)
 // x, y of each sample in the pixel for 1, 2, 4, 8 or 16 samples: the standard locations of Vulkan and Direct3D
 const float (*sample_positions(uint32_t samples))[2];
 // Location of sample i of a samples-count pattern on the device (PipeCaps::sample_pos, else the standard one)
@@ -147,6 +148,7 @@ struct Sampler {
     abi::PipeFilter min = abi::PipeFilter::kNearest, mag = abi::PipeFilter::kLinear;
     abi::PipeMipFilter mip = abi::PipeMipFilter::kLinear;
     float lod_bias = 0.0f, min_lod = -1000.0f, max_lod = 1000.0f;
+    float max_lod_bias = kMaxLodBias; // the sampler's and the shader's bias together are clamped to +-this
     uint32_t max_aniso = 1;
     uint32_t compare = abi::kPipeNone; // PipeCompare for shadow samplers
     float border[4] = {}; // the bits of integers for integer formats and stencil, so any value

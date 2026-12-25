@@ -508,6 +508,9 @@ float lod_from(const float dx[3], const float dy[3], uint32_t n) {
     return 0.5f * fm::log2(sx > sy ? sx : sy);
 }
 
+// Bias of the sampler plus the shader's, clamped to the API's limit (GL 4.6 equation 8.6, Vulkan maxSamplerLodBias)
+float lod_bias(const pipe::Sampler& s, float shader = 0.0f) { return fm::clamp(s.lod_bias + shader, -s.max_lod_bias, s.max_lod_bias); }
+
 // Filter and levels for the LOD lam: l1 is weighted by frac
 struct Levels {
     bool linear;
@@ -618,8 +621,9 @@ void tex_quad(const TexUnit& u, bool rect, const TexReq& q) {
     const float sw = extent(b0.w), sh = extent(b0.h);
     const float dx[3] = {(x[1] - x[0]) * sw, (y[1] - y[0]) * sh}, dy[3] = {(x[2] - x[0]) * sw, (y[2] - y[0]) * sh};
     // Magnified lookups do not depend on the exact LOD
-    const bool mag = dx[0] * dx[0] + dx[1] * dx[1] <= 1.0f && dy[0] * dy[0] + dy[1] * dy[1] <= 1.0f && sp.lod_bias <= 0.0f && sp.min_lod <= 0.0f;
-    const float lam = mag ? 0.0f : fm::clamp(lod_from(dx, dy, 2) + sp.lod_bias, sp.min_lod, sp.max_lod);
+    const float bias = lod_bias(sp);
+    const bool mag = dx[0] * dx[0] + dx[1] * dx[1] <= 1.0f && dy[0] * dy[0] + dy[1] * dy[1] <= 1.0f && bias <= 0.0f && sp.min_lod <= 0.0f;
+    const float lam = mag ? 0.0f : fm::clamp(lod_from(dx, dy, 2) + bias, sp.min_lod, sp.max_lod);
     const Levels lev = select_levels(u, rect, lam);
     const auto at = [&](uint32_t l, VF o[4]) { u.quad(u, l, x * extent(u.lv[l].w), y * extent(u.lv[l].h), lev.linear, o); };
     VF v[6];
@@ -787,7 +791,7 @@ void tex_sample(void* stage, const TexReq& q) {
                 const float dux = (u4[1] - u4[0]) * sx, dvx = (v4[1] - v4[0]) * sy;
                 const float duy = (u4[2] - u4[0]) * sx, dvy = (v4[2] - v4[0]) * sy;
                 const float r2 = fm::max(dux * dux + dvx * dvx, duy * duy + dvy * dvy);
-                lod = (r2 > 0.0f ? 0.5f * fm::log2(r2) : -128.0f) + u.samp.lod_bias;
+                lod = (r2 > 0.0f ? 0.5f * fm::log2(r2) : -128.0f) + lod_bias(u.samp);
             }
             // magnification or minification by the clamped LOD, as select_levels()
             const float cl = fm::clamp(lod, u.samp.min_lod, u.samp.max_lod);
@@ -909,8 +913,8 @@ void tex_sample(void* stage, const TexReq& q) {
         const float lq = lod_from(dx, dy, nd);
         for (uint32_t l = 0; l < kLanes; ++l) lam[l] = lq;
     }
-    if (q.op == Op::kTxb)
-        for (uint32_t l = 0; l < kLanes; ++l) lam[l] += f(q.src[1]->v[0][l]);
+    float bias[kLanes];
+    for (uint32_t l = 0; l < kLanes; ++l) bias[l] = lod_bias(u.samp, q.op == Op::kTxb ? f(q.src[1]->v[0][l]) : 0.0f);
     if (q.op == Op::kTg4) {
         for (uint32_t l = 0; l < kLanes; ++l) {
             if (q.lanes >> l & 1) gather_lane(u, rect, c[l], off, layer[l], ref[l], q.src[1]->v[0][l], q.ret, o, l);
@@ -923,7 +927,7 @@ void tex_sample(void* stage, const TexReq& q) {
         const pipe::Sampler& sp = u.samp;
         const float q_last = static_cast<float>(u.last_level - u.base_level);
         for (uint32_t l = 0; l < kLanes; ++l) {
-            const float lb = lam[l] + sp.lod_bias, lm = fm::clamp(lb, sp.min_lod, sp.max_lod);
+            const float lb = lam[l] + bias[l], lm = fm::clamp(lb, sp.min_lod, sp.max_lod);
             float acc = 0.0f;
             if (!rect && sp.mip == PipeMipFilter::kNearest)
                 acc = lm <= 0.5f ? 0.0f : fm::ceil((lm < 64.0f ? lm : 64.0f) + 0.5f) - 1.0f;
@@ -937,7 +941,7 @@ void tex_sample(void* stage, const TexReq& q) {
 
     for (uint32_t l = 0; l < kLanes; ++l) {
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        const float lm = fm::clamp(lam[l] + u.samp.lod_bias, u.samp.min_lod, u.samp.max_lod);
+        const float lm = fm::clamp(lam[l] + bias[l], u.samp.min_lod, u.samp.max_lod);
         if (u.fetch_i) {
             uint32_t vi[4] = {0, 0, 0, 0};
             if (q.lanes >> l & 1) sample_lane_i(u, rect, c[l], off, layer[l], lm, vi);

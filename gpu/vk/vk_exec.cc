@@ -1142,7 +1142,7 @@ struct Exec {
             const bool white = sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_WHITE;
             const uint32_t one = ints ? 1u : f32_bits(1.0f), rgb = white ? one : 0u;
             const uint32_t alpha = white || sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK ? one : 0u;
-            const uint32_t sw[19] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetSampler, 19), stage, t.unit,
+            const uint32_t sw[20] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetSampler, 20), stage, t.unit,
                                      static_cast<uint32_t>(sc.addressModeU), static_cast<uint32_t>(sc.addressModeV),
                                      static_cast<uint32_t>(sc.addressModeW), sc.minFilter == VK_FILTER_LINEAR ? 1u : 0u,
                                      sc.magFilter == VK_FILTER_LINEAR ? 1u : 0u,
@@ -1151,7 +1151,7 @@ struct Exec {
                                      sc.anisotropyEnable ? static_cast<uint32_t>(sc.maxAnisotropy) : 1u,
                                      sc.compareEnable ? static_cast<uint32_t>(sc.compareOp) & 7u : abi::kPipeNone,
                                      rgb, rgb, rgb, alpha,
-                                     sc.unnormalizedCoordinates ? abi::kPipeSamplerUnnormalized : 0u};
+                                     sc.unnormalizedCoordinates ? abi::kPipeSamplerUnnormalized : 0u, f32_bits(kMaxSamplerLodBias)};
             emit(sw);
         }
     }

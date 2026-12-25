@@ -42,7 +42,32 @@ static void test_conf_snorm_blend() {
     CHECKM(p[0] == std::lround(e * 127) && p[3] == -127, "snorm blend %d %d, expect %ld -127", p[0], p[3], std::lround(e * 127));
 }
 
+// GL 4.6 section 8.14.1, equation 8.6: the sampler's and the shader's bias are clamped together to the limit
+static void test_conf_lod_bias_limit() {
+    vreset();
+    TexEnv te;
+    te.tb[0].tex = mktex(PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k2D, 64, 64, 1, 7, [](uint32_t l, uint32_t, uint32_t, uint32_t, uint8_t* p) {
+        p[0] = uint8_t(30 * l), p[1] = 0, p[2] = 0, p[3] = 255;
+    });
+    pipe::Sampler& sm = te.tb[0].samp;
+    sm.min = sm.mag = abi::PipeFilter::kNearest, sm.mip = abi::PipeMipFilter::kNearest;
+    sm.max_lod_bias = 2.0f;
+    // lambda base 0 (one texel per pixel) and 4 (16 texels per pixel); sampler bias, shader bias, level
+    static const float kCases[][4] = {{1.0f / 64, 1.0f, 2.0f, 2}, {1.0f / 64, 0.5f, 1.0f, 1}, {16.0f / 64, -1.0f, -3.0f, 2}, {16.0f / 64, 3.0f, -4.0f, 3}};
+    for (const auto& k : kCases) {
+        sm.lod_bias = k[1];
+        te.init();
+        const float d = k[0];
+        float c[4][4] = {{0.25f, 0.25f}, {0.25f + d, 0.25f}, {0.25f, 0.25f + d}, {0.25f + d, 0.25f + d}}, o[4][4];
+        const float b[4] = {k[2], k[2], k[2], k[2]};
+        te.sample(Op::kTxb, TexTarget::k2D, c, o, b, true);
+        CHECKM(std::lround(o[0][0] * 255 / 30) == std::lround(k[3]), "lambda base %g, biases %g + %g limited to 2: level %g, expected %g",
+               k[0] == 1.0f / 64 ? 0.0 : 4.0, k[1], k[2], o[0][0] * 255 / 30, k[3]);
+    }
+}
+
 static void test_frag_conformance() {
     test_conf_mip_nearest();
+    test_conf_lod_bias_limit();
     test_conf_snorm_blend();
 }

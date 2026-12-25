@@ -275,7 +275,8 @@ enum class GpuCmdOp : uint16_t {
                                   //  target, range and format form a view
     kPipeSetSampler     = 0x0211, // [hdr, stage, unit, wrap_s, wrap_t, wrap_r, min, mag, mip, lod_bias, min_lod, max_lod (f32),
                                   //  max_aniso, compare (kPipeNone = off), border r, g, b, a (f32; u32/i32 for integer
-                                  //  formats and stencil), optional kPipeSampler*]
+                                  //  formats and stencil), optional kPipeSampler*, optional limit of the summed
+                                  //  sampler and shader LOD bias (f32, at most 16; default 16)]
     kPipeDraw           = 0x0212, // [hdr, prim, first, count, instances, base_instance]
     kPipeDrawIndexed    = 0x0213, // [hdr, prim, first_index, count, base_vertex (i32), instances, base_instance,
                                   //  optional min_index, max_index: the index values used, before base_vertex]

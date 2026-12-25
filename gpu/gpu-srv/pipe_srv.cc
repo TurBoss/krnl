@@ -3459,7 +3459,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
         for (uint32_t k = 0; k < 3; ++k) s.wrap[k] = static_cast<abi::PipeWrap>(arg(3 + k));
         s.min = static_cast<abi::PipeFilter>(arg(6)), s.mag = static_cast<abi::PipeFilter>(arg(7));
         s.mip = static_cast<abi::PipeMipFilter>(arg(8));
-        s.lod_bias = clampf(argf(9), -16.0f, 16.0f), s.min_lod = clampf(argf(10), -1000.0f, 1000.0f);
+        s.lod_bias = clampf(argf(9), -pipe::kMaxLodBias, pipe::kMaxLodBias), s.min_lod = clampf(argf(10), -1000.0f, 1000.0f);
         s.max_lod = clampf(argf(11), -1000.0f, 1000.0f);
         s.max_aniso = arg(12) < 1 ? 1 : (arg(12) > 16 ? 16 : arg(12));
         s.compare = arg(13);
@@ -3468,6 +3468,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
         if (need(19) && (arg(18) & ~(abi::kPipeSamplerUnnormalized | abi::kPipeSamplerCubeFaces))) return abi::kErrInval;
         s.cube_faces = need(19) && (arg(18) & abi::kPipeSamplerCubeFaces);
         s.unnormalized = need(19) && (arg(18) & abi::kPipeSamplerUnnormalized);
+        s.max_lod_bias = need(20) ? clampf(argf(19), 0.0f, pipe::kMaxLodBias) : pipe::kMaxLodBias;
         st.dirty |= pipe::kDirtyTextures;
         return 0;
     }

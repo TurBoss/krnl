@@ -378,7 +378,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.mipmapPrecisionBits = 4;
     l.maxDrawIndexedIndexValue = 0xffffffffu;
     l.maxDrawIndirectCount = 0xffffffffu;
-    l.maxSamplerLodBias = 16.0f;
+    l.maxSamplerLodBias = kMaxSamplerLodBias;
     l.maxSamplerAnisotropy = c.max_aniso >= 2 ? static_cast<float>(c.max_aniso) : 1.0f;
     l.maxViewports = (c.features2 & abi::kPipeFeat2MultiViewport) ? abi::kPipeMaxViewports : 1;
     l.maxViewportDimensions[0] = l.maxViewportDimensions[1] = tex;

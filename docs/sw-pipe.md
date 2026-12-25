@@ -35,9 +35,6 @@ Kept deviations:
   can be the neighbour of the exact one for scale factors that are not exact in 16 bits. Section 18.3.1 names only the
   "method of interpolation"; the generic blit path takes the texel under the pixel center. Fix cost: wider steps in
   the 2D JIT, which the 2D paths share.
-- **Shader LOD bias beyond the limit**: the bias operand of TXB is added to the sampler's bias without the common clamp
-  to ±MAX_TEXTURE_LOD_BIAS of equation 8.6; libGL clamps the sampler's bias alone. Only shader biases above 15 differ.
-  Fix cost: the API's limit (GL 15, Vulkan 16) as a field of pipe::Sampler.
 - **Multisampled lines**: with multisample rasterization they are the parallelograms of aliased lines with the
   rounded width, not the rectangles of the unrounded width of GL 4.6 section 14.5.4. Fix cost: a line setup of its
   own for sample planes, and new references for every driver test with such lines.

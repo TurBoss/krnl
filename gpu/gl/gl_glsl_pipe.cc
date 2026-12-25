@@ -564,8 +564,9 @@ void emit_textures(const ProgObj& p) {
             }
             // Faces of cube maps filter by themselves without GL_TEXTURE_CUBE_MAP_SEAMLESS
             const bool faces = (k == kTgtCube || k == kTgtCubeArray) && (g.pipe_caps.features & abi::kPipeFeatCubeFaces) && !misc_cap_on<GL_TEXTURE_CUBE_MAP_SEAMLESS>();
-            if (faces) hdr(w, GpuCmdOp::kPipeSetSampler, 19), w[18] = abi::kPipeSamplerCubeFaces;
-            emit(kKeySamp + s * kMaxUnits + at, w, faces ? 19u : 18u);
+            hdr(w, GpuCmdOp::kPipeSetSampler, 20);
+            w[18] = faces ? abi::kPipeSamplerCubeFaces : 0u, w[19] = fbits(kMaxTexLodBias);
+            emit(kKeySamp + s * kMaxUnits + at, w, 20);
         }
     }
 }

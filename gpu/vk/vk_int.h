@@ -294,6 +294,7 @@ struct Pipeline {
 
 // Translated shader stages by SPIR-V, entry, stage and specialization; records are
 // {u64 key[2], u32 bytes, blob padded to 4 bytes}, the blob is the reflection and the IR wire format.
+constexpr float kMaxSamplerLodBias = 16.0f; // VkPhysicalDeviceLimits::maxSamplerLodBias, the limit of every sampler
 constexpr uint8_t kCacheFormat = 5; // pipelineCacheUUID[11]: bumped when the record blob layout changes
 struct PipelineCache {
     uint8_t uuid[VK_UUID_SIZE]{};
