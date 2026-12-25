@@ -407,6 +407,14 @@ volume or clip planes cut. The facing of triangles with a vertex at w <= 0 comes
 snapped clipped polygon (slivers only). The stipple counter of smooth strips is a float sum in the scan's order, not
 the software pipe's from the first segment on (last bits).
 
+Performance deviations of polygon modes line and point, kept since the GS draws each triangle within D3D10's 1024
+output values: polygons that cross a clip plane get no edges along it (GL 2.1 section 2.14.8 flags edges introduced by
+clipping as boundary edges; drawing them needs the clipped polygon in the GS), and a quad or polygon is drawn as its
+triangles, so the line stipple counter restarts at each triangle and each triangle has its own facing and polygon
+offset slope (GL 4.6 compatibility sections 10.1.13 to 10.1.15 make it one polygon). Strictly convex planar quads and
+polygons without stipple give the same pixels. `svga_test` fills the draws of these cases (`dx-unfilled`), and quads
+and polygons that are not strictly convex, which GL 4.6 section 14.6.1 leaves undefined.
+
 Next:
 
 1. Depth bounds stay off: SVGA3D has no devcap for them (D3D11 has no depth bounds test), and an FS discard by the

@@ -885,10 +885,59 @@ struct DrawStats {
     uint64_t samples = 0, samples_off = 0; // counted by the reference, the driver's difference
     uint32_t tex_buffers = 0;               // scenes with a buffer texture
     uint32_t gs_draws = 0, gs_declined = 0, gs_adj = 0, gs_layer = 0; // draws with a GL program's GS
+    uint32_t clip_edges = 0, poly_whole = 0; // unfilled draws filled: clip edges, quads and polygons as one polygon
     uint32_t cube_faces = 0; // scenes with a cube map without seamless filtering
 };
 
 // One scene: targets, a texture, vertices and indices, then a few draws with random state on both sides
+// Polygons of a draw as vertex numbers (GL 4.6 section 10.1): triangles of lists, strips and fans (the own vertices
+// of adjacency ones), quads and quads of strips in order around them, polygons; a restart ends a run
+std::vector<std::vector<uint32_t>> draw_polys(const P::Draw& dr, const std::vector<uint8_t>& ib, uint32_t ib_bytes, bool use_restart,
+                                              uint32_t restart) {
+    using Q = abi::PipePrim;
+    std::vector<std::vector<uint32_t>> out;
+    std::vector<uint32_t> run;
+    auto flush = [&]() {
+        const size_t n = run.size();
+        switch (dr.prim) {
+        case Q::kTriangles: for (size_t i = 0; i + 3 <= n; i += 3) out.push_back({run[i], run[i + 1], run[i + 2]}); break;
+        case Q::kTriangleStrip: for (size_t i = 0; i + 3 <= n; ++i) out.push_back({run[i], run[i + 1], run[i + 2]}); break;
+        case Q::kTriangleFan: for (size_t i = 1; i + 2 <= n; ++i) out.push_back({run[0], run[i], run[i + 1]}); break;
+        case Q::kTrianglesAdj: for (size_t i = 0; i + 6 <= n; i += 6) out.push_back({run[i], run[i + 2], run[i + 4]}); break;
+        case Q::kTriangleStripAdj: for (size_t i = 0; i + 6 <= n; i += 2) out.push_back({run[i], run[i + 2], run[i + 4]}); break;
+        case Q::kQuads: for (size_t i = 0; i + 4 <= n; i += 4) out.push_back({run[i], run[i + 1], run[i + 2], run[i + 3]}); break;
+        case Q::kQuadStrip: for (size_t i = 0; i + 4 <= n; i += 2) out.push_back({run[i], run[i + 1], run[i + 3], run[i + 2]}); break;
+        case Q::kPolygon: if (n >= 3) out.push_back(run); break;
+        default: break;
+        }
+        run.clear();
+    };
+    for (uint32_t i = 0; i < dr.count; ++i) {
+        if (!dr.indexed) {
+            run.push_back(dr.first + i);
+            continue;
+        }
+        uint32_t v = 0;
+        memcpy(&v, &ib[size_t{dr.first + i} * ib_bytes], ib_bytes);
+        if (use_restart && v == restart) flush();
+        else run.push_back(v + static_cast<uint32_t>(dr.base_vertex));
+    }
+    flush();
+    return out;
+}
+
+// Clip position of vertex v of instance inst as make_vs(kind) computes it; vc: its constants
+std::array<float, 4> clip_pos(const std::vector<uint8_t>& vb, uint32_t stride, uint32_t nv, uint32_t v, uint32_t kind, const float* vc,
+                              uint32_t inst) {
+    float p[4] = {};
+    if (v < nv) memcpy(p, &vb[size_t{v} * stride], 16);
+    if (kind & 16) p[0] += static_cast<float>(inst) * p[3] * 0.13f, p[1] -= static_cast<float>(inst) * p[3] * 0.07f;
+    std::array<float, 4> o = {p[0], p[1], p[2], p[3]};
+    if (kind & 1)
+        for (int r = 0; r < 4; ++r) o[r] = p[0] * vc[4 * r] + p[1] * vc[4 * r + 1] + p[2] * vc[4 * r + 2] + p[3] * vc[4 * r + 3];
+    return o;
+}
+
 void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     S::SvgaDev& d = S::dev(b);
     Scene sc{b, d, {}, {}};
@@ -1406,6 +1455,70 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
                 st.edge = rs.edge = P::EdgeFlags{};
             }
             ds.gs_adj += dr.prim >= Q::kLinesAdj, ds.gs_layer += gsm->outputs.back().sem == SH::Sem::kLayer;
+        }
+        // Deviations docs/vmware-svga.md documents, drawn filled: unfilled polygons crossing a clip plane (no edges along
+        // it), and quads and polygons with an unfilled mode (one polygon to the software pipe, its facing culled whole)
+        // the driver's triangles draw otherwise: stippled, with an offset slope, not strictly convex (GL 4.6 14.6.1)
+        {
+            using M = abi::PipePolyMode;
+            const P::Raster& r = st.rs;
+            const bool fcull = r.cull == abi::PipeCull::kFront || r.cull == abi::PipeCull::kFrontAndBack;
+            const bool bcull = r.cull == abi::PipeCull::kBack || r.cull == abi::PipeCull::kFrontAndBack;
+            const bool line = (!fcull && r.poly_front == M::kLine) || (!bcull && r.poly_back == M::kLine);
+            const bool point = (!fcull && r.poly_front == M::kPoint) || (!bcull && r.poly_back == M::kPoint);
+            const bool tri_out = gsm ? gsm->gs_out == SH::GsPrim::kTriangles : dr.prim >= Q::kTriangles && dr.prim <= Q::kPolygon;
+            const bool whole_poly = split && (r.poly_front != M::kFill || r.poly_back != M::kFill);
+            if (((line || point) && tri_out) || whole_poly) {
+                const auto polys = draw_polys(dr, ib, ib_bytes, use_restart, restart);
+                const bool copy = gsm && gsm->gs_max_vertices == 6; // make_gs mode 3: a moved copy of each triangle
+                const bool zclip = !(r.flags & abi::kPipeRsDepthClamp), half = r.flags & abi::kPipeRsClipHalfZ;
+                const bool ucd = (vk & 2) && (r.clip_mask & 1);
+                const bool slope = r.offset_factor != 0.0f && ((line && (r.flags & abi::kPipeRsOffsetLine)) ||
+                                                               (point && (r.flags & abi::kPipeRsOffsetPoint)));
+                const bool whole = split && (slope || (line && (r.flags & abi::kPipeRsLineStipple)));
+                bool cross = false, concave = false;
+                for (uint32_t in = 0; in < std::max(dr.instances, 1u) && !cross; ++in)
+                    for (const auto& pl : polys)
+                        for (int c = 0; c < (copy ? 2 : 1); ++c) {
+                            const size_t n = pl.size();
+                            std::vector<std::array<float, 4>> q(n);
+                            uint32_t any_out = 0, all_out = ~0u;
+                            for (size_t i = 0; i < n; ++i) {
+                                q[i] = clip_pos(vb, stride, nv, pl[i], vk, vconst, in);
+                                if (c) q[i][0] += 0.15f * q[i][3], q[i][1] -= 0.1f * q[i][3];
+                                float x0 = 0;
+                                if (pl[i] < nv) memcpy(&x0, &vb[size_t{pl[i]} * stride], 4);
+                                const float dist[7] = {q[i][3] + q[i][0], q[i][3] - q[i][0], q[i][3] + q[i][1], q[i][3] - q[i][1],
+                                                       zclip ? (half ? q[i][2] : q[i][3] + q[i][2]) : 1.0f, zclip ? q[i][3] - q[i][2] : 1.0f,
+                                                       ucd ? x0 + 0.5f : 1.0f};
+                                uint32_t o = 0;
+                                for (int k = 0; k < 7; ++k) o |= (dist[k] < 0.0f) << k;
+                                any_out |= o, all_out &= o;
+                            }
+                            cross |= (line || point) && any_out && !all_out;
+                            if (!whole_poly || cross || all_out) continue;
+                            // strictly convex: every turn of the window positions the same way, once around
+                            double turn = 0;
+                            int sign = 0;
+                            for (size_t i = 0; i < n; ++i) {
+                                const auto& a = q[i];
+                                const auto& b2 = q[(i + 1) % n];
+                                const auto& c2 = q[(i + 2) % n];
+                                const double ax = b2[0] / b2[3] - a[0] / a[3], ay = b2[1] / b2[3] - a[1] / a[3];
+                                const double bx = c2[0] / c2[3] - b2[0] / b2[3], by = c2[1] / c2[3] - b2[1] / b2[3];
+                                const double cr = ax * by - ay * bx;
+                                const int sg = cr > 1e-9 ? 1 : cr < -1e-9 ? -1 : 0;
+                                concave |= !sg || (sign && sg != sign);
+                                sign = sg ? sg : sign;
+                                turn += std::atan2(cr, ax * bx + ay * by);
+                            }
+                            concave |= std::fabs(std::fabs(turn) - 2 * M_PI) > 1e-3;
+                        }
+                if (cross || (whole_poly && (whole || concave))) {
+                    for (P::State* q : {&st, &rs}) q->rs.poly_front = q->rs.poly_back = M::kFill;
+                    ds.clip_edges += cross, ds.poly_whole += !cross;
+                }
+            }
         }
         if (so_on && xs() % 5 == 0) st.rs.flags |= abi::kPipeRsDiscard, rs.rs.flags |= abi::kPipeRsDiscard, ++ds.so_discards;
         st.count_samples = qs[0] != nullptr, st.count_prims = qs[1] || qs[2];
@@ -2267,6 +2380,8 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
            "device), %llu of %llu samples apart\n", "dx-xfb", ds.so_scenes, ds.so_draws, ds.so_appends, ds.so_discards, ds.so_full,
            ds.query_scenes, dx.query_ends, static_cast<unsigned long long>(ds.samples_off), static_cast<unsigned long long>(ds.samples));
     printf("%-12s %u scenes with a buffer texture\n", "dx-texbuf", ds.tex_buffers);
+    printf("%-12s %u unfilled draws filled: %u crossing a clip plane, %u quads or polygons\n", "dx-unfilled",
+           ds.clip_edges + ds.poly_whole, ds.clip_edges, ds.poly_whole);
     printf("%-12s %u draws with a GL program's GS (%u on adjacency, %u writing a layer), %u declined\n", "dx-gs", ds.gs_draws,
            ds.gs_adj, ds.gs_layer, ds.gs_declined);
     check(ds.gs_draws || scenes < 16, "geometry shaders drawn");
