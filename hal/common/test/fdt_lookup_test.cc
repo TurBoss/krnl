@@ -795,6 +795,41 @@ void test_aic_irqs() {
     aic_case({.cells = 2}, 0, 0, __LINE__);
 }
 
+// The bank and line of the controller of the Raspberry Pi 0 to 3, also where the property has the length of GIC ones
+void test_bcm2835_irqs() {
+    for (const char* ctl : {"brcm,bcm2835-armctrl-ic", "brcm,bcm2836-armctrl-ic", "arm,gic-400"}) {
+        const bool bcm = ctl[0] == 'b';
+        Builder b;
+        b.begin("");
+        b.cells("interrupt-parent", {7});
+        const auto dev = [&](const char* name, std::initializer_list<uint32_t> irqs) {
+            b.begin(name);
+            b.cells("interrupts", irqs);
+            b.end();
+        };
+        dev("usb", {1, 9});
+        dev("uart", {2, 25});
+        dev("mailbox", {0, 1});
+        dev("dma", {1, 16, 1, 17, 1, 18});
+        dev("wrong", {3, 1});
+        b.begin("intc");
+        b.str("compatible", ctl);
+        b.cells("phandle", {7});
+        b.end();
+        b.end();
+        Blob blob(b.finish());
+        hal::fdt::FdtView fdt;
+        EXPECT(blob.parse(fdt));
+        std::map<std::string, uint32_t> got;
+        fdt.walk([&](const hal::fdt::Node& n) {
+            uint32_t irq = 0;
+            if (n.first_irq(irq)) got[n.name] = irq;
+        });
+        EXPECT(!bcm || (got["usb"] == 9 && got["uart"] == 57 && got["mailbox"] == 65 && got["dma"] == 16 && !got.count("wrong")));
+        EXPECT(bcm || got["dma"] == 32);
+    }
+}
+
 int main(int argc, char** argv) {
     const Tree t = make_tree();
     Blob b(t.blob);
@@ -810,6 +845,7 @@ int main(int argc, char** argv) {
     test_malformed();
     test_user(t, fdt);
     test_aic_irqs();
+    test_bcm2835_irqs();
     test_random(argc > 1 ? static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0)) : 20000u);
     return fake::result("fdt_lookup_test");
 }

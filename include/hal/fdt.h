@@ -531,9 +531,33 @@ struct Node {
         return true;
     }
 
-    // Decode first interrupt number from standard 1-cell (PLIC) or 3-cell (ARM GIC) interrupts property.
+    // The node with that phandle, with its own properties as of at()
+    bool by_phandle(uint32_t want, Node& out) const {
+        if (!want || !struct_base) return false;
+        const detail::Block b = block();
+        uint32_t depth_at = 0, tok = 0;
+        for (uint32_t off = 0, next = 0; (next = b.next(off, tok)) != ~0u && tok != 0x9u; off = next) {
+            if (tok == kTokBeginNode) {
+                out = at(b, off, depth_at++);
+                if (out.phandle == want) return true;
+            } else if (tok == 0x2u) {
+                --depth_at;
+            }
+        }
+        return false;
+    }
+
+    // Decode first interrupt number from the 1-cell (PLIC), 3-cell (ARM GIC) or BCM2835 bank and line property.
     bool first_irq(uint32_t& out_irq) const {
         if (!interrupts_data || interrupts_len < 4u) return false;
+        Node ctl;
+        if (interrupts_len >= 8u && interrupts_len % 8u == 0u && by_phandle(interrupt_parent, ctl) &&
+            (ctl.has_compatible("brcm,bcm2835-armctrl-ic") || ctl.has_compatible("brcm,bcm2836-armctrl-ic"))) {
+            const uint32_t bank = abi::rd_be32(interrupts_data), line = abi::rd_be32(interrupts_data + 4u);
+            if (bank > 2u || line > 31u) return false;
+            out_irq = bank ? (bank - 1u) * 32u + line : 64u + line; // hal::bcm::Bcm2835Intc
+            return true;
+        }
         if (interrupts_len >= 12u && (interrupts_len % 12u) == 0u) {
             const uint32_t type = abi::rd_be32(interrupts_data);
             const uint32_t num  = abi::rd_be32(interrupts_data + 4u);
