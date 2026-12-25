@@ -22,11 +22,15 @@ objs=""
         objs="$objs $o"
         extra=""
         case "$f" in *r600_test.cc) extra="-Wno-unused-function" ;; esac
-        printf '%s: %s\n\t%s %s %s -MD -MP -c %s -o %s\n' "$o" "$f" "${CXX:-g++}" "$flags" "$extra" "$f" "$o"
+        printf '%s: %s %s\n\t%s %s %s -MD -MP -c %s -o %s\n' "$o" "$f" "$mk" "${CXX:-g++}" "$flags" "$extra" "$f" "$o"
     done
     printf '%s/r600_test:%s rivr/build/librivr.a\n\t%s -fsanitize=address,undefined %s rivr/build/librivr.a -lpthread -o $@\n' "$out" "$objs" "${CXX:-g++}" "$objs"
     printf -- '-include %s/*.d\n' "$out"
-} > $mk
+} > $mk.new
+# the objects depend on the makefile, which changes only with a compiler, flags or sources of its own
+cmp -s $mk.new $mk && rm $mk.new || mv $mk.new $mk
+# objects without their .d (an older script, an interrupted compile) miss the header dependencies
+for o in $objs; do [ -f "$o" ] && [ ! -f "${o%.o}.d" ] && rm -f "$o"; done
 nice -n 10 make -s -j4 -f $mk $out/r600_test || exit 1
 [ $# -gt 2 ] && export FIXED_SCENE="$3"
 [ $# -gt 3 ] && export FIXED_RNG="$4"
