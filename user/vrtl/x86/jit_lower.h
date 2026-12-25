@@ -173,11 +173,12 @@ private:
     const JitInsn* _insn = nullptr;
     Value _state = nullptr;
     Value _gpr_slot[kGprs]{};
+    Value _xmm_slot[kGprs]{};
     Value _budget_slot = nullptr, _x87_top_slot = nullptr, _x87_tmp_slot = nullptr;
     Value _flag_slot[4]{};
     Value _direct_ram = nullptr, _direct_end = nullptr, _high_end = nullptr, _code_map = nullptr, _page_map = nullptr, _vga_direct = nullptr, _lines_base = nullptr;
     Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
-    uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF;
+    uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0;
     bool _uses_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _has_loop = false, _pure_leaf = false, _fast_tier = false;
     HoistedBase _hoisted[kMaxHoisted]{};
     uint32_t _num_hoisted = 0;

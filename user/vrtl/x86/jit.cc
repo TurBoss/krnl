@@ -349,14 +349,17 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
 
 void Jit::connect(Region& r, const std::unordered_map<uint64_t, uint32_t>& at, const std::unordered_map<uint64_t, uint64_t>& inlined_calls,
                   const std::unordered_map<uint64_t, uint64_t>& inlined_rets) {
+    r.has_loop = false;
     auto edge = [&](const JitBlock& from, uint64_t rip, bool check_loop) {
         const auto it = at.find(rip);
         if (it == at.end()) return -1;
         const auto to = std::upper_bound(r.blocks.begin(), r.blocks.end(), it->second, [](uint32_t i, const JitBlock& b) { return i < b.first; }) - 1;
         ++to->edges;
         const uint64_t source = r.insns[from.first + from.count - 1u].rip;
-        if (check_loop && rip <= source) // each loop has such an edge
+        if (check_loop && rip <= source) { // each loop has such an edge
             to->loop = std::max(to->loop, static_cast<uint32_t>(std::count_if(r.insns.begin(), r.insns.end(), [&](const JitInsn& n) { return n.rip >= rip && n.rip <= source; })));
+            r.has_loop = true;
+        }
         return static_cast<int32_t>(to - r.blocks.begin());
     };
     r.blocks[0].edges = 1;
@@ -550,7 +553,7 @@ bool Jit::enter(Region& r) {
             return false;
         }
     }
-    if (r.tier == 1 && r.executed >= kTier2Insns) {
+    if (r.tier == 1 && r.executed >= tier2_threshold(r)) {
         r.tier = 2;
         if (explore(r, kRegionInsns)) {
             keep_code(r);

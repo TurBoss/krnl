@@ -77,7 +77,7 @@ struct Region {
     uint32_t changed = 0, wait = 0, entries = 0, retries = 0; // how often its code has, requests until retranslate, tier-1 entries, and direct-RAM bailouts
     uint64_t executed = 0;
     uint8_t tier = 0;
-    bool no_bail = false;
+    bool no_bail = false, has_loop = false;
     uint64_t verified_gen = 0;
 };
 
@@ -127,10 +127,11 @@ public:
         if (d.code == r.code) d = JitState::Dispatch{};
         unlink_rip(r.rip);
     }
+    static uint64_t tier2_threshold(const Region& r) { return r.has_loop ? kTier2LoopInsns : kTier2Insns; }
     void account(Region& entry, const Region* last, uint32_t insns) {
         Region& r = last ? *const_cast<Region*>(last) : entry;
         r.executed += insns;
-        if (r.tier == 1 && r.executed >= kTier2Insns) evict_dispatch(r);
+        if (r.tier == 1 && r.executed >= tier2_threshold(r)) evict_dispatch(r);
     }
     uintptr_t dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& shape);
     void register_dispatch(const Region& r, uint32_t cs_limit);
@@ -145,7 +146,7 @@ public:
         const CacheEntry& e = _cache[cache_index(va, base)];
         Region* const r = e.region;
         if (e.gen != _code_gen || e.cr3 != cr3 || !r || e.key.va != va || e.key.base != base || !(e.key.shape == shape) || r->verified_gen != _code_gen || (shape.mode != 8 && r->last > cs_limit)) return nullptr;
-        if (r->tier == 1 && r->executed >= kTier2Insns) return nullptr; // promote to Tier 2 via enter()
+        if (r->tier == 1 && r->executed >= tier2_threshold(*r)) return nullptr; // promote to Tier 2 via enter()
         if (!r->no_bail && (r->shape.direct & 3u) == 3u && r->retries >= 256u) return nullptr; // recompile with inline slow calls via enter()
         JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
         d.tag = shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip));
@@ -188,7 +189,7 @@ public:
 
 private:
     static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 48, kRegionInsns = 128, kCacheSize = 8192;
-    static constexpr uint64_t kTier2Insns = 4194304;
+    static constexpr uint64_t kTier2LoopInsns = 1048576, kTier2Insns = 4194304;
     static constexpr size_t kMaxRegions = 16384, kMaxPatched = 2048;
 
     struct Key {

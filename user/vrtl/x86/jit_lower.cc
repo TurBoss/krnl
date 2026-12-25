@@ -89,6 +89,8 @@ void Lowering::sync_slots_to_state() {
         const uint32_t gb = gpr_bytes();
         for (uint32_t i = 0; i < gpr_count(); ++i)
             if (_written_gprs >> i & 1u) keep(gb, kRegs + kGprOffset[i], _b.load(gb, _gpr_slot[i]));
+        for (uint32_t i = 0; i < kGprs; ++i)
+            if (_xmm_slots_written >> i & 1u) _b.fstore(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.fload(8, _xmm_slot[i]));
         if (_budget_slot) keep(4, offsetof(JitState, budget), _b.load(4, _budget_slot));
     }
     sync_x87_top();
@@ -110,6 +112,8 @@ void Lowering::sync_state() {
     const uint32_t gb = gpr_bytes();
     for (uint32_t i = 0; i < gpr_count(); ++i)
         if (_written_gprs >> i & 1u) keep(gb, kRegs + kGprOffset[i], _env.gpr[i] ? _env.gpr[i] : _b.load(gb, _gpr_slot[i]));
+    for (uint32_t i = 0; i < kGprs; ++i)
+        if (_xmm_slots_written >> i & 1u) _b.fstore(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.fload(8, _xmm_slot[i]));
     if (_budget_slot) keep(4, offsetof(JitState, budget), _b.load(4, _budget_slot));
     sync_x87_top();
     sync_flags();
@@ -274,6 +278,8 @@ void Lowering::step(const JitInsn& n) {
         const uint32_t gb = gpr_bytes(), fb = flag_bytes();
         for (uint32_t i = 0; i < gpr_count(); ++i)
             if (_gpr_slot[i]) _b.store(gb, _gpr_slot[i], kept(gb, kRegs + kGprOffset[i]));
+        for (uint32_t i = 0; i < kGprs; ++i)
+            if (_xmm_slot[i]) _b.fstore(8, _xmm_slot[i], _b.fload(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
         if (_flag_slot[0]) {
             _b.store(4, _flag_slot[0], kept(4, offsetof(JitState, flags)));
             _b.store(fb, _flag_slot[1], kept(fb, offsetof(JitState, a)));
@@ -422,7 +428,7 @@ void Lowering::analyze() {
         return static_cast<uint16_t>(1u << (r & 15u));
     };
 
-    uint16_t used = 0, written = 0;
+    uint16_t used = 0, written = 0, xmm_sd_used = 0, xmm_sd_written = 0, xmm_other = 0;
     bool uses_mem = false, uses_flags = false, writes_flags = false, uses_x87 = false;
 
     struct Info {
@@ -458,6 +464,7 @@ void Lowering::analyze() {
 
         auto fallback = [&] {
             used = written = all_gprs();
+            xmm_other = 0xFFFFu;
             uses_mem = uses_flags = writes_flags = true;
             inf.reads = kAllFlags, inf.writes = 0, inf.retry = true;
         };
@@ -523,6 +530,21 @@ void Lowering::analyze() {
                 if ((op2 == 0x2A || op2 == 0x6E) && in.mod == 3) used |= gpr_bit(in.rm, in.size == 8 ? 8u : 4u, in.rex);
                 if (op2 == 0x7E && in.mod == 3) written |= gpr_bit(in.rm, in.size == 8 ? 8u : 4u, in.rex);
                 if (op2 == 0x2E || op2 == 0x2F) inf.writes = kAllFlags, writes_flags = true;
+                const uint16_t rb = static_cast<uint16_t>(1u << (in.reg & 15u)), rmb = static_cast<uint16_t>(1u << (in.rm & 15u));
+                const bool f2 = in.rep == 0xF2, f3 = in.rep == 0xF3, p66 = in.p66 && !f2 && !f3;
+                const bool sd_arith = f2 && (op2 == 0x10 || op2 == 0x11 || op2 == 0x2A || op2 == 0x51 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5C || op2 == 0x5E);
+                const bool sd_cmp = p66 && (op2 == 0x2E || op2 == 0x2F);
+                const bool sd_zero = ((op2 == 0x57 && !f2 && !f3) || (op2 == 0xEF && p66)) && in.mod == 3 && rb == rmb;
+                const bool sd_mov = (op2 == 0x28 || op2 == 0x29) && !f2 && !f3 && in.mod == 3;
+                if (sd_arith || sd_cmp || sd_zero || sd_mov) {
+                    xmm_sd_used |= rb;
+                    if (in.mod == 3 && op2 != 0x2A) xmm_sd_used |= rmb;
+                    if (sd_zero || (sd_arith && op2 != 0x11) || (sd_mov && op2 == 0x28)) xmm_sd_written |= rb;
+                    else if (((f2 && op2 == 0x11) || (sd_mov && op2 == 0x29)) && in.mod == 3) xmm_sd_written |= rmb;
+                } else {
+                    xmm_other |= rb;
+                    if (in.mod == 3 && op2 != 0x6E && op2 != 0x7E) xmm_other |= rmb;
+                }
             } else if (op2 == 0xA0 || op2 == 0xA8) { // PUSH FS / GS
                 used |= 1u << 4, written |= 1u << 4, uses_mem = true, inf.retry = true;
             } else if (op2 == 0xA1 || op2 == 0xA9) { // POP FS / GS (same-selector fast path)
@@ -778,6 +800,8 @@ void Lowering::analyze() {
 
     _used_gprs = static_cast<uint16_t>(used | written);
     _written_gprs = written;
+    _xmm_slots_mask = _fast_tier ? 0u : static_cast<uint16_t>(xmm_sd_used & ~xmm_other);
+    _xmm_slots_written = static_cast<uint16_t>(xmm_sd_written & _xmm_slots_mask);
     _uses_mem = uses_mem;
     _uses_flags = uses_flags;
     _writes_flags = writes_flags;
@@ -868,6 +892,30 @@ void Lowering::block(uint32_t i) {
                 continue;
             }
         }
+        if (k + 2u == b.first + b.count && (_shape.direct & 8u) && !n.in.rep &&
+            (n.in.op == (kOp0F | 0x2E) || n.in.op == (kOp0F | 0x2F)) && _live_flags[k + 1u] == 0) {
+            const JitInsn& nx = _region.insns[k + 1u];
+            const uint32_t cc = nx.in.op & 15u;
+            if (region_flow(nx.in) == Flow::kBranch && (nx.in.op < 0xE0 || nx.in.op > 0xE3) &&
+                (cc == 2 || cc == 3 || cc == 6 || cc == 7)) {
+                const bool is_sd = n.in.p66, mem = n.in.mod != 3;
+                const uint32_t r = n.in.reg & 15u, rm = n.in.rm & 15u;
+                auto xmm_p = [&](uint32_t idx) {
+                    return (is_sd && _xmm_slot[idx]) ? _xmm_slot[idx]
+                                                     : _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + idx * 16u));
+                };
+                const Value a = _b.fload(is_sd ? 8u : 4u, xmm_p(r));
+                const Value bv = mem ? (is_sd ? load_f64(n.in.seg, offset(n.in)) : _b.fload(4, access(n.in.seg, offset(n.in), 4, false, retry())))
+                                     : _b.fload(is_sd ? 8u : 4u, xmm_p(rm));
+                const Value cmp = _b.fcmp((cc == 6 || cc == 7) ? ::Op::FLt : ::Op::FLe, bv, a);
+                const bool flip = cc == 2 || cc == 6;
+                if (joins(b.taken) || joins(b.next)) flush(false);
+                const uint32_t cost = b.loop ? 0 : b.count;
+                Block *const taken = target(b.taken, b.taken_rip, cost), *const next = target(b.next, b.next_rip, cost);
+                flip ? _b.br(cmp, next, taken) : _b.br(cmp, taken, next);
+                break;
+            }
+        }
         const bool last = k + 1u == b.first + b.count;
         const uint8_t live = _live_flags[k];
         if (region_flow(n.in) == Flow::kPlain && !(n.in.op & kOp0F ? plain_0f(n, live) : plain(n, live))) step(n);
@@ -889,6 +937,11 @@ void Lowering::run() {
             const Value init = kept(gb, kRegs + kGprOffset[i]);
             _b.store(gb, _gpr_slot[i], init);
             _env.gpr[i] = init;
+        }
+        for (uint32_t i = 0; i < kGprs; ++i) {
+            if (!(_xmm_slots_mask >> i & 1u)) continue;
+            _xmm_slot[i] = _b.slot(8, 8);
+            _b.fstore(8, _xmm_slot[i], _b.fload(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
         }
         _budget_slot = _b.slot(4, 4);
         _b.store(4, _budget_slot, kept(4, offsetof(JitState, budget)));
