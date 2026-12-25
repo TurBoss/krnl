@@ -1486,7 +1486,10 @@ void case_shadow(PipeFmt zfmt, bool swz) {
             const float y0 = -1.0f + 0.25f * float(i), y1 = y0 + 0.25f;
             std::vector<float> pos = {-1, y0, 0, 1, 1, y0, 0, 1, 1, y1, 0, 1, -1, y0, 0, 1, 1, y1, 0, 1, -1, y1, 0, 1};
             std::vector<float> tc;
-            const float r0 = frand(0.05f, 0.95f), r1 = frand(0.05f, 0.95f), r2 = frand(0.05f, 0.95f);
+            float r0 = frand(0.05f, 0.95f), r1 = frand(0.05f, 0.95f), r2 = frand(0.05f, 0.95f);
+            // EQUAL and NOTEQUAL: an interpolated r equal to a stored depth is a tie of float rounding (Z16 seed 15849
+            // round, r 0.678797603 on the texel); a constant r below (above, projected) all depths of 0.23 .. 0.87
+            if (i == uint32_t(abi::PipeCompare::kEqual) || i == uint32_t(abi::PipeCompare::kNotEqual)) r0 = r1 = r2 = proj ? 0.95f : 0.1f;
             // corners off the texel grid: pixel centres exactly on a texel edge flip the nearest texel on rounding
             const float corner[4][3] = {{-0.1537f, -0.0917f, r0}, {1.1291f, -0.0917f, r1}, {1.1291f, 1.1063f, r2}, {-0.1537f, 1.1063f, r0 + r2 - r1}};
             for (int k : {0, 1, 2, 0, 2, 3}) {
