@@ -12,6 +12,7 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
+#include "../../common/usercopy.h"
 #include "../../common/fdt_cpus.h"
 #include "../../common/fdt_platform.h"
 #include "../../common/percpu.h"
@@ -55,7 +56,6 @@ constexpr uint32_t kPteD = 1u << 7;
 constexpr uint32_t kSstatusSpie = 1u << 5;
 constexpr uint32_t kSstatusFsInitial = 1u << 13;
 constexpr uint32_t kSstatusFsDirty = 3u << 13;
-constexpr uint32_t kSstatusSum = 1u << 18;
 constexpr uint32_t kSieSsie = 1u << 1;
 constexpr uint32_t kSieStie = 1u << 5;
 constexpr uint32_t kSieSeie = 1u << 9;
@@ -435,24 +435,30 @@ void icache_sync(hal::PhysAddr, size_t) {
     asm volatile("fence.i" ::: "memory");
 }
 
-bool copy_from_user(void* dst, hal::VirtAddr src, size_t n) {
-    if (src >= kRamVirtBase || n > kRamVirtBase - src) return false;
-    auto* d = static_cast<uint8_t*>(dst);
-    const auto* s = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(src));
-    asm volatile("csrs sstatus, %0" :: "r"(kSstatusSum) : "memory");
-    for (size_t i = 0; i < n; ++i) d[i] = s[i];
-    asm volatile("csrc sstatus, %0" :: "r"(kSstatusSum) : "memory");
+// The page tables of the loaded address space decide: a page that is not there yet is reported, and the kernel
+// faults it in and copies again. A direct access would trap in S-mode instead.
+bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
+    const AspaceRec* rec = g_aspaces.get(this_cpu().cur_aspace);
+    if (!rec || !rec->l1 || va >= kRamVirtBase) return false;
+    const uint32_t l1 = rec->l1[static_cast<uint32_t>(va >> 22) & 0x3FFu];
+    // User memory has 4 KiB pages only: a megapage leaf at L1 is not a table.
+    if ((l1 & kPteV) == 0u || (l1 & (kPteR | kPteW | kPteX)) != 0u) return false;
+    const auto* l0 = reinterpret_cast<const uint32_t*>(phys_ptr(static_cast<hal::PhysAddr>(l1 >> 10) << 12));
+    const uint32_t pte = l0[static_cast<uint32_t>(va >> 12) & 0x3FFu];
+    if ((pte & (kPteV | kPteU)) != (kPteV | kPteU)) return false;
+    if (write && (pte & (kPteW | kPteD)) != (kPteW | kPteD)) return false;
+    *out_pa = static_cast<hal::PhysAddr>(pte >> 10) << 12; // Sv32 physical addresses have 34 bits
     return true;
 }
 
+bool copy_from_user(void* dst, hal::VirtAddr src, size_t n) {
+    return hal::user_range_valid(src, n, 0, kRamVirtBase) &&
+           hal::copy_from_user_pages<4096u>(dst, src, n, translate_user_page, phys_ptr);
+}
+
 bool copy_to_user(hal::VirtAddr dst, const void* src, size_t n) {
-    if (dst >= kRamVirtBase || n > kRamVirtBase - dst) return false;
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dst));
-    const auto* s = static_cast<const uint8_t*>(src);
-    asm volatile("csrs sstatus, %0" :: "r"(kSstatusSum) : "memory");
-    for (size_t i = 0; i < n; ++i) d[i] = s[i];
-    asm volatile("csrc sstatus, %0" :: "r"(kSstatusSum) : "memory");
-    return true;
+    return hal::user_range_valid(dst, n, 0, kRamVirtBase) &&
+           hal::copy_to_user_pages<4096u>(dst, src, n, translate_user_page, phys_ptr);
 }
 
 // Task context & FP (RV32D)
@@ -718,6 +724,20 @@ void discover(uint32_t boot_hart, uint32_t dtb_pa, char* cmdline, size_t cmdline
 
 } // namespace
 
+// A fault in the kernel is a bug: it is reported before the CPU stops, a silent halt looks like a hang.
+[[noreturn]] void kernel_fault(const TrapFrame& f) {
+    const auto hex = [](const char* name, uint32_t v) {
+        while (*name) console_putc(*name++);
+        for (int s = 28; s >= 0; s -= 4) console_putc("0123456789abcdef"[(v >> s) & 0xFu]);
+    };
+    hex("\n[hal] kernel fault scause=0x", f.scause);
+    hex(" sepc=0x", f.sepc);
+    hex(" stval=0x", f.stval);
+    hex(" ra=0x", f.ra);
+    console_putc('\n');
+    halt();
+}
+
 extern "C" void hal_trap_handler(TrapFrame* frame) {
     Cpu& me = this_cpu();
     const bool from_user = (frame->sstatus & (1u << 8)) == 0;
@@ -761,7 +781,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
-    if (!from_user) halt();
+    if (!from_user) kernel_fault(*frame);
 
     if (frame->scause == 3u && caller && g_callbacks &&
         g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
