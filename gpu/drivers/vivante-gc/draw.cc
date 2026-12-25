@@ -407,6 +407,14 @@ bool plan_varyings(FbDev* self, const P::State& st, const S::Module& vs_ir, cons
         if (p.nvar >= kMaxVaryings || p.nvar >= g_lim.varyings) return decline(self, "varyings", p.nvar + 1);
         p.var_pcoord[p.nvar] = true, p.sprite = true, p.var_out[p.nvar] = p.pos_reg, p.var_flat[p.nvar] = false, ++p.nvar;
     }
+    // then the clip distances the FS kills by
+    for (uint8_t n = 0; n < 2; ++n) {
+        if (!(p.fs->sh.clip_extra >> n & 1)) continue;
+        if (p.nvar >= kMaxVaryings || p.nvar >= g_lim.varyings) return decline(self, "varyings", p.nvar + 1);
+        const int32_t out = find(S::Sem::kClipDist, n);
+        if (out < 0) return decline(self, "clip distances the vertex shader does not write");
+        p.var_out[p.nvar] = p.vs->sh.out_reg[static_cast<uint32_t>(out)], p.var_flat[p.nvar] = false, p.var_pcoord[p.nvar] = false, ++p.nvar;
+    }
     // Each slot takes the FS output of its index; none at all leaves the components unwritten
     uint32_t outs = 0;
     for (uint32_t k = 0; k < p.ncolor; ++k) {
@@ -668,7 +676,6 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p, bool line
     constexpr uint32_t kRsOff = abi::kPipeRsDiscard;
     if (st.rs.flags & kRsOff) return decline(self, "raster state", st.rs.flags & kRsOff);
     if (st.rs.offset_clamp != 0.0f) return decline(self, "polygon offset clamp");
-    if (st.rs.clip_mask) return decline(self, "clip distances");
     if (st.ds.bounds) return decline(self, "depth bounds");
     if (st.blend[0].dual_source()) return decline(self, "dual source blending");
     if (st.stencil.valid()) return decline(self, "separate stencil target");
@@ -725,6 +732,7 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p, bool line
     if (p.prim == r3::kPrimPoints && (st.rs.flags & abi::kPipeRsProgPointSize)) vo.psize_max = kMaxPointSize;
     if (p.smooth) vo.psize_add = 2.0f, fo.point_smooth = true;
     vo.depth_clamp = fo.depth_clamp = st.rs.flags & abi::kPipeRsDepthClamp;
+    fo.clip = static_cast<uint8_t>(st.rs.clip_mask);
     fo.depth_offset = fo.depth_clamp && p.tris && (st.rs.flags & abi::kPipeRsOffsetFill);
     fo.stipple = p.tris && (st.rs.flags & abi::kPipeRsPolyStipple);
     fo.face_front = !p.tris && reads(*st.fs_ir, S::Sem::kFrontFace);
@@ -1499,6 +1507,8 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.max_cbuf_vec4s = g_lim.uniforms;
     c.max_vs_insts = c.max_fs_insts = d.id.instruction_count > 256 ? d.id.instruction_count / 2 : 256;
     c.max_temps = g_lim.temps;
+    // no core clips by distances: the FS kills by them (CgOptions::clip), two varyings at most
+    c.max_clip_distances = 8;
     c.max_point_size = fbits(kMaxPointSize);
     c.max_line_width = fbits(d.id.has(Feat::kWideLine) && !d.id.has(Feat::kWidelineTriangleEmu) ? kMaxPointSize : 1.0f);
     // 2x and 4x on MSAA cores, no 2x on SMALL_MSAA ones (Mesa etnaviv_screen.c gpu_supports_msaa); 2x samples at

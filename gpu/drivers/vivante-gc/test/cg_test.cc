@@ -959,6 +959,43 @@ void exact_cases() {
     }
 }
 
+// Clip distances (CgOptions::clip): lanes where an enabled distance is below 0 are killed, distances the FS reads
+// itself take no varying of their own
+void clip_cases() {
+    for (const Core& core : cores()) {
+        for (bool reads : {false, true}) {
+            sh::Module m;
+            m.stage = sh::Stage::kFragment;
+            const uint32_t in = m.input(sh::Sem::kTexCoord, 0), out = m.output(sh::Sem::kColor, 0);
+            if (reads) m.emit(sh::Op::kAdd, sh::odst(out), sh::isrc(in), sh::isrc(m.input(sh::Sem::kClipDist, 1)));
+            else m.emit(sh::Op::kMov, sh::odst(out), sh::isrc(in));
+            fb::viv::CgOptions opt;
+            opt.clip = 0x25; // distances 0, 2 and 5
+            Shader s;
+            const std::string name = std::string(core.name) + (reads ? ": clip distances read by the FS" : ": clip distances");
+            const char* why = fb::viv::cg_compile(core.lim, m, s, opt);
+            if (!check(!why, name + " compile")) continue;
+            check(s.clip_extra == (reads ? 1u : 3u) && s.clip_reg[0] != Shader::kNoReg && s.clip_reg[1] != Shader::kNoReg && s.kills,
+                  name + ": varyings and kills");
+            if (reads) check(s.clip_reg[1] == s.in_reg[1], name + ": the FS input serves");
+            gcsim::Machine sim;
+            sim.cfg = sim_config(core.lim);
+            sim.uniforms.assign(size_t{s.uniforms} * 4, 0);
+            for (uint32_t i = 0; i < s.imm.size(); ++i) sim.uniforms[s.imm_base * 4 + i] = s.imm[i];
+            sim.reset();
+            // lane 0 inside, lane 1 out by distance 0, lane 2 by 5, lane 3 only by disabled ones (inside)
+            const float d0[4] = {0.5f, -0.25f, 1, 2}, d2[4] = {0, 3, 4, 1}, d5[4] = {1, 1, -0.5f, 1};
+            for (uint32_t l = 0; l < 4; ++l)
+                for (uint32_t c = 0; c < 4; ++c) {
+                    sim.reg(s.clip_reg[0], c, l) = f2u(c == 0 ? d0[l] : c == 2 ? d2[l] : -2.0f);
+                    sim.reg(s.clip_reg[1], c, l) = f2u(c == 1 ? d5[l] : -3.0f);
+                }
+            const bool ran = sim.run(s.code.data(), s.instructions(), 0xf);
+            check(ran && sim.killed == 0x6, name + ": killed lanes " + std::to_string(sim.killed));
+        }
+    }
+}
+
 // Texture instructions: the simulator's TexFn returns what reached the TE (coordinate, LOD in .w, opcode and unit),
 // which must be what the IR asked for: TEXLD, TEXLDB / TEXLDL with bias or LOD in .w, TXP divided, 1D at t = 0.5,
 // vertex shaders TEXLDL with LOD 0 from the vertex units
@@ -1214,6 +1251,7 @@ int main(int argc, char** argv) {
     encodings();
     fixed_cases();
     rel_cases();
+    clip_cases();
     exact_cases();
     texture_cases();
     load_cases();

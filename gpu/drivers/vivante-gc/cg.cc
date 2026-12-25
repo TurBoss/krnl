@@ -219,6 +219,12 @@ bool Cg::layout() {
     }
     if (fs && _o.depth_clamp) _s.zw_reg = static_cast<uint8_t>(regs++);
     if (fs && _o.point_smooth) _s.smooth_reg = static_cast<uint8_t>(regs++);
+    for (uint32_t n = 0; fs && n < 2; ++n) {
+        if (!(_o.clip >> 4 * n & 15u)) continue;
+        for (uint32_t i = 0; i < _m.inputs.size(); ++i)
+            if (_m.inputs[i].sem == sh::Sem::kClipDist && _m.inputs[i].index == n) _s.clip_reg[n] = _s.in_reg[i];
+        if (_s.clip_reg[n] == Shader::kNoReg) _s.clip_reg[n] = static_cast<uint8_t>(regs++), _s.clip_extra |= static_cast<uint8_t>(1u << n);
+    }
     if (fs && regs - 1 > _l.varyings) return fail("too many varyings");
     for (uint32_t i = 0; fs && i < _m.inputs.size(); ++i)
         if (_m.inputs[i].sem == sh::Sem::kFrontFace) _s.in_reg[i] = static_cast<uint8_t>(regs++);
@@ -228,7 +234,7 @@ bool Cg::layout() {
         if (fs && !(io.sem == sh::Sem::kColor && io.index < _l.rts) && io.sem != sh::Sem::kDepth) return fail("fragment output");
         if (!fs && io.sem != sh::Sem::kPosition && io.sem != sh::Sem::kGeneric && io.sem != sh::Sem::kColor &&
             io.sem != sh::Sem::kBackColor && io.sem != sh::Sem::kTexCoord && io.sem != sh::Sem::kFog &&
-            io.sem != sh::Sem::kPointSize)
+            io.sem != sh::Sem::kPointSize && io.sem != sh::Sem::kClipDist)
             return fail("vertex output");
         _s.out_reg[o] = static_cast<uint8_t>(regs++);
     }
@@ -1379,6 +1385,14 @@ void Cg::prologue() {
         else emit(alu(Opc::kSet, Type::kF32, d, face, konst(0), {}, front));
     }
     if (_o.depth_clamp) depth_prologue();
+    for (uint32_t c = 0; c < 8; ++c) {
+        if (!(_o.clip >> c & 1u)) continue;
+        Inst k;
+        k.op = Opc::kTexkill, k.cond = Cond::kLz, k.type = Type::kF32;
+        k.src[0] = isa::temp(_s.clip_reg[c / 4], isa::swiz_rep(static_cast<uint8_t>(c % 4)));
+        emit(k);
+        _s.kills = true;
+    }
     if (_o.stipple) {
         const uint32_t t = scratch();
         emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(t, 0x3), isa::temp(0), konst(0x3d000000u), {}));

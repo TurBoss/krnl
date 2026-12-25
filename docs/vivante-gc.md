@@ -268,7 +268,7 @@ same plan. A draw:
 
 Declined with a reason (no software path): BLT engine and instruction cache cores, other stages, quads and
 polygons, polygon modes, queries, stream output and stores, multisampling on cores without MSAA, several viewports,
-rasterizer discard, polygon offset clamp, clip distances, depth bounds,
+rasterizer discard, polygon offset clamp, clip distances on expanded (smooth or stippled) lines, depth bounds,
 dual source blending, separate stencil targets, FragCoord from the bottom, 32-bit indices without the feature, primitive
 restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
 Textures: 3D and array textures before HALTI0 (Mesa etnaviv_screen.c:423-428), cube map arrays, seamless cube map
@@ -354,6 +354,14 @@ constant file is ever addressed:
   the array holding it is written, and at every branch target or branch. Constant buffers are indexed through
   a.y to a.w only, a.x is left to temps (the blob's SH_NO_INDEX_CONST_ON_A0, below). Up to four distinct relative
   operands fit in one instruction; more are declined.
+
+Clip distances: no GC core clips by them (the blob's feature database has CLIP_DISTANCE_SUPPORT clear on every
+listed core, rnndb has no PA state for user planes, Mesa's etnaviv does not offer them). The FS variant of a draw
+with enabled distances (CgOptions::clip, the raster state's clip_mask) kills the pixels where one of them
+interpolates below 0, as Mesa's nir_lower_clip_fs: the VS's kClipDist outputs become one or two varyings behind the
+others unless the FS reads them itself. Triangles and lines match geometric clipping at the pixel centres, points
+are dropped whole as GL does. The caps report 8 (`max_clip_distances`); draws whose varyings then exceed the core's
+are declined.
 
 The vertex id input (HALTI2 and later) holds the float the FE fetched; the prologue converts it with F2I.
 The front face comes from internal register 0, 1.0 on the PA's CW faces (Mesa etnaviv_compiler_nir.c,
