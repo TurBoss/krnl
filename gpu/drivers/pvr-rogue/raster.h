@@ -106,21 +106,45 @@ struct Target {
 // Maximum vertices (multiple of 3) accepted by one submit call.
 constexpr uint32_t kMaxVertices = 8192u;
 
-// Background load-op image of the target and the PBE words that store it (raster.cc, test/prim_test.cc)
-inline uint64_t target_tex_image_word0(const Target& tgt) {
-    const RtFormat f = rt_format(tgt.fmt);
+// Colour target t of the draw, 0 the first
+inline ColorTarget target_color(const Target& tgt, uint32_t t) {
+    return t ? tgt.extra_targets[t - 1u] : ColorTarget{tgt.gpu_va, tgt.pitch, tgt.fmt};
+}
+
+// Background load-op image of target t and the PBE words that store it (raster.cc, test/prim_test.cc)
+inline uint64_t target_tex_image_word0(const Target& tgt, uint32_t t = 0u) {
+    const RtFormat f = rt_format(target_color(tgt, t).fmt);
     return tex_image_word0(tgt.width, tgt.height, f.tex_fmt, f.tex_swiz[0], f.tex_swiz[1], f.tex_swiz[2], f.tex_swiz[3]);
 }
-inline uint64_t target_tex_image_word1(const Target& tgt) {
-    const RtFormat f = rt_format(tgt.fmt);
-    return tex_image_word1(tgt.pitch / f.bpp, tgt.gpu_va, f.alpha_msb, 1u);
+inline uint64_t target_tex_image_word1(const Target& tgt, uint32_t t = 0u) {
+    const ColorTarget c = target_color(tgt, t);
+    const RtFormat f = rt_format(c.fmt);
+    return tex_image_word1(c.pitch / f.bpp, c.gpu_va, f.alpha_msb, 1u);
 }
 inline uint64_t target_pbe_word0(RtFmt fmt, uint32_t pitch, bool downsample) {
     const RtFormat f = rt_format(fmt);
     return pbe_word0(pitch / f.bpp, f.pbe_swiz[0], f.pbe_swiz[1], f.pbe_swiz[2], f.pbe_swiz[3], 0u, downsample);
 }
 inline uint64_t target_pbe_word1(const Target& tgt) { return pbe_word1(tgt.width, tgt.height); }
-inline uint32_t target_pbe_state_word1(const Target& tgt) { return pbe_state_word1(tgt.gpu_va, rt_format(tgt.fmt).packmode); }
+// Target t from output register o t, MRT index t (Mesa pbestate.xml:357-362)
+inline uint32_t target_pbe_state_word1(const Target& tgt, uint32_t t = 0u) {
+    const ColorTarget c = target_color(tgt, t);
+    return pbe_state_word1(c.gpu_va, rt_format(c.fmt).packmode) | (t & 7u) << 16 | (t & 3u) << 14;
+}
+
+// Sampler words of the load-op (captured at USC +0x540: unnormalised, nearest, clamped)
+constexpr uint32_t kBackgroundSampler[4] = {0u, 0x00022400u, 0u, 0u};
+// Shared registers of the load-op of every target (usc::compile_background): sampler and image words per target
+inline uint32_t background_state(const Target& tgt, uint32_t (&w)[8u * usc::kMaxColorTargets]) {
+    const uint32_t n = tgt.num_targets >= 1u && tgt.num_targets <= usc::kMaxColorTargets ? tgt.num_targets : 1u;
+    for (uint32_t t = 0; t < n; ++t) {
+        const uint64_t i0 = target_tex_image_word0(tgt, t), i1 = target_tex_image_word1(tgt, t);
+        for (uint32_t k = 0; k < 4u; ++k) w[8u * t + k] = kBackgroundSampler[k];
+        w[8u * t + 4u] = static_cast<uint32_t>(i0), w[8u * t + 5u] = static_cast<uint32_t>(i0 >> 32);
+        w[8u * t + 6u] = static_cast<uint32_t>(i1), w[8u * t + 7u] = static_cast<uint32_t>(i1 >> 32);
+    }
+    return 8u * n;
+}
 
 bool init(abi::IoRing& ring);
 bool ready();

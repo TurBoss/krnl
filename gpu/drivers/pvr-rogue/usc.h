@@ -49,7 +49,7 @@ uint32_t enc_smp2d(uint8_t* out, Reg dst, uint32_t drc, Reg coord, Reg image,
 // 16-byte repeat-4 unpck.u8888.scale group: unpacks the packed PIXOUT
 // destination colour into four consecutive float temps starting at dst.
 // Returns 0 if dst is not a temp register with number <= 63.
-uint32_t enc_unpck_u8888(uint8_t* out, Reg dst);
+uint32_t enc_unpck_u8888(uint8_t* out, Reg dst, Reg src = pixout(0));
 
 uint32_t enc_max(uint8_t* out, Reg dst, Reg src0, Reg src1);
 uint32_t enc_min(uint8_t* out, Reg dst, Reg src0, Reg src1);
@@ -252,7 +252,18 @@ bool compile_vertex(const gpu::shader::Module& ir, VertProgram& out,
 bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out,
                       bool perspective = false, const FragBlend& blend = {},
                       const FragConsts* consts = nullptr, uint32_t np_mask = 0);
+// The same with blending, colour mask and logic op per colour target
+bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out, bool perspective,
+                      const FragBlend (&blends)[kMaxColorTargets], const FragConsts* consts = nullptr,
+                      uint32_t np_mask = 0);
 
 bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out);
+
+// Background object (load-op) of targets colour targets: target t sampled at the pixel position (special registers
+// x_p, y_p, Mesa pco_isa.py:68-71) with sampler and image state in shared registers 8 t and 8 t + 4, packed U8 into o t
+// (after Mesa pvr_uscgen_loadop); 1 to kMaxColorTargets
+constexpr Reg kSrPixelX = {0u, 97u}, kSrPixelY = {0u, 100u};
+constexpr uint32_t kBackgroundMaxBytes = 1024u, kBackgroundTemps = 8u;
+bool compile_background(uint32_t targets, gpu::Vec<uint8_t>& code);
 
 } // namespace pvr::rogue::usc

@@ -15,7 +15,7 @@ SW="gpu/core/util/sw_pipe.cc gpu/core/util/sw_pipe_blit.cc gpu/core/util/sw_pipe
 "${CXX:-g++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fno-rtti -fsanitize=address,undefined -fno-sanitize=vptr \
     -fno-sanitize-recover=undefined -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -Iinclude -Iuser -Igpu -I. -isystem rivr -isystem rivr/comp \
-    gpu/drivers/pvr-rogue/test/prim_test.cc gpu/drivers/pvr-rogue/usc.cc gpu/drivers/pvr-rogue/pds.cc \
+    gpu/drivers/pvr-rogue/test/prim_test.cc gpu/drivers/pvr-rogue/usc.cc gpu/drivers/pvr-rogue/pds.cc gpu/drivers/pvr-rogue/tri_capture.cc \
     gpu/core/util/prim_aa.cc gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc \
     tests/host/shader-test/host_usr.cc $SW rivr/build/librivr.a -lpthread -o $O/prim_test
 exec $O/prim_test "$@"

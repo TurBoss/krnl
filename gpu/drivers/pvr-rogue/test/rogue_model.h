@@ -143,6 +143,8 @@ private:
         case 0:
             if (konst(r.num, v)) return true;
             if (r.num >= 32u && r.num < 36u) return v = q_.pixout[r.num - 32u][lane], true;
+            // x_p, y_p (Mesa pco_isa.py:68-71): FragCoord.xy of single sampled draws (pco_trans_nir.c:538), the pixel centre
+            if (r.num == 97u || r.num == 100u) return v = u32((r.num == 97u ? q_.x[lane] : q_.y[lane]) + 0.5f), true;
             return fail("read of special register " + std::to_string(r.num));
         case 1:
             if (r.num >= 256u) return fail("temp out of range");

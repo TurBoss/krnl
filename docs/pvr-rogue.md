@@ -376,9 +376,9 @@ self-test passes:
 
 - `hw_sys_take/give` hand out system BOs with `sys_used` accounting and
   `sys_reach = 512 MiB`; OOM is declined before writes.
-- `pipe_raster_clear` accepts single-sample 16-aligned linear RGBA8/BGRA8
-  targets without a partial scissor.  It prefers one hardware raster draw for
-  colour clear, depth/stencil clear or combined colour+depth clear, and keeps
+- `pipe_raster_clear` accepts single-sample 16-aligned linear targets of the
+  render formats without a partial scissor.  It prefers one hardware raster
+  draw for colour clear, depth/stencil clear or combined colour+depth clear, and keeps
   the synchronous TQ_3D colour clear plus CPU packed depth/stencil clear as
   fallbacks for surfaces or masks the raster clear cannot cover.  Anything
   else returns `kDeclined` with a reason and gpu-srv refuses the clear.
@@ -944,9 +944,58 @@ unsupported format and odd pitch declines were added; survivors: the
 surface size and memory limits no case reaches, the colour target
 checks, the TQ clear fallback).
 
+Still refused: RGB10A2, the F16 formats and sRGB need the F16 source
+format (`pvr_arch_job_common.c:71-79`: two output dwords per target in
+F16 per channel, a load-op that packs F16, sRGB through the PBE gamma),
+R32F the raw 32-bit source (packmode F32, not normalised); the fragment
+epilogue packs only U8 so far. `kPipeFeat2SrgbRender` is advertised
+although no sRGB format carries the Render cap in `pipe_fmt_caps`; draws
+into sRGB targets are declined ("target layout or format"), an
+inconsistency left for the F16 source work.
+
 UNVERIFIED on hardware: the 8 to N bit rounding of the PBE (the model
 rounds to nearest), the load-op of 16-bit and one or two channel
 targets, the packmodes other than U8U8U8U8.
+
+**Several colour targets:** blending, colour mask and logic op run per
+target in the fragment epilogue (`usc::compile_fragment` with a
+`FragBlend` per target, `pipe.cc` `frag_blend`): the destination of
+target t comes from output register o t (`unpck` from `o t`, the
+encoding of `enc_unpck` for o0..o3), the source from temps 4 t..4 t+3;
+`kPipeFeatIndepBlend` is advertised. The captured load-op fills o0
+only, so with several targets the driver generates its own
+(`usc::compile_background`, after Mesa `pvr_uscgen_loadop`): per target
+the pixel centre from the special registers `x_p`/`y_p`
+(`pco_isa.py:68-71`), an unnormalised `smp` of the target with sampler
+and image words in shared registers 8 t and 8 t+4 (`raster.h`
+`background_state`), `pck.u8888` into o t. The program sits at USC
++0x700 and its shared words at +0x600 of page 0, the captured DOUTU
+(PDS +0x40) and DOUTD (PDS +0x80) data words point at them and
+`PDS_BGRND3_SIZEINFO.usc_sharedsize` covers 8 dwords per target
+(`cr.xml:543-546`). Before, the EOT of three or four targets at +0x480
+ran over the captured load-op at +0x4d0, the extra targets were never
+loaded (background pixels undefined) and their PBE state words selected
+the F16 source format; the state words now carry the 8-bit source,
+output register and MRT index of the target (`target_pbe_state_word1`,
+`pbestate.xml:354-363`). `test/prim_test.sh` "colour targets" draws two
+to four RGBA8/BGRA8 targets with blend kinds, masks and logic ops per
+target through the generated load-op on the model and the PBE per
+target from the output register its state word names.
+
+Mutation checks against `prim_test` "colour targets" (`usc_test` for the
+load-op's target count): the load-op program, the `unpck` source and the
+per-target selection in `usc.cc` 44 of 71 killed (62.0 %; survivors:
+fixed encoding bits, the `wdf` padding and `olchk` flag the model does
+not decode, error returns), the `raster.h` target words 43 of 49
+(87.8 %; survivors: the MRT index field, which the model does not use,
+and clamps of target counts no draw has), `pipe.cc` 37 of 60 (61.7 %;
+survivors: the compiled program cache key, which no case reuses with
+other state, array sizes, untested factor and size limits).
+
+UNVERIFIED on hardware: the generated load-op (`x_p`/`y_p` as the
+pixel centre, the PDS words patched into the captured background
+program, the shared size), PBE state words with MRT index and output
+register, the per-target epilogue on the board.
 
 UNVERIFIED on hardware: fragment programs above 4 KiB (USC pages 2..7 of
 the buffer, the instruction cache across them) and compute code at
@@ -1089,9 +1138,8 @@ pipe notices, never silently. Refused today, with the reason given:
   primitives").
 - Draws with an active primitive or statistics query ("primitive or
   statistics queries").
-- Dual-source blending, blending with several colour targets
-  ("blending or colour mask", "MRT blending not supported"), logic ops
-  with several colour targets, depth bounds, separate stencil surfaces
+- Dual-source blending ("blending or colour mask"), depth bounds,
+  separate stencil surfaces
   (the ISP has two-sided stencil state; only a Z24S8 surface is drawn),
   minimum sample shading (no multisampling).
 - Render targets other than single-sample linear RGBA8, BGRA8, B5G6R5,
@@ -1182,6 +1230,13 @@ facing) and compare with the runs above; the decline counters
 `vertex_or_primitive_setup` and `fragment_shader_inputs` should drop to
 the cases of "Refused state".
 
+Several colour targets: piglit `fbo-mrt-alphatest`,
+`fbo-drawbuffers-blend-add`, `fbo-drawbuffers2-blend` and
+`fbo-drawbuffers2-colormask` (two to four RGBA8 targets,
+blending and masks per target, a partly covered target) read back
+against the software pipe; the untouched pixels of every target must
+keep their contents (the generated load-op).
+
 Render target formats: `glsuite`/piglit draws into B5G6R5, B4G4R4A4,
 B5G5R5A1, R8 and RG8 framebuffers (plain, blended, masked, cleared), read
 back against the software pipe; a 565 framebuffer on the board's
@@ -1192,9 +1247,8 @@ large programs, or a long shader of `glsuite`) against the software
 result, and a compute dispatch with code at `+0x8000` of the arena.
 
 Blending and colour mask stay on hardware for the supported factors and
-equations; logic ops run in the fragment program on single targets;
-dual-source factors and blending with several colour targets are
-refused.  Texture support is limited to float samplers of 1D,
+equations; logic ops run in the fragment program, per colour target as
+blending; dual-source factors are refused.  Texture support is limited to float samplers of 1D,
 2D, rectangle, 3D, cube, 1D array and 2D array targets, with texel
 offsets except on cube maps; gather is refused and not advertised.
 The layered twiddled layout, array sampling, cube and layer views and the

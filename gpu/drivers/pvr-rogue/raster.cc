@@ -31,6 +31,12 @@ constexpr uint64_t kUscCsVa = fw::kUscExecHeapBase + 0x0000020000ULL;
 // USC buffer: vertex and EOT programs in page 0, the fragment program behind it up to the context-switch page
 constexpr uint32_t kUscPages = 8u;
 constexpr uint32_t kUscFragOff = 0x1000u;
+// Load-op of several targets in the free end of page 0: shared words, then the program (the captured one at +0x4d0
+// stays for one target, the EOT of several targets at +0x480 runs over it)
+constexpr uint32_t kUscBgStateOff = 0x600u, kUscBgOff = 0x700u, kUscBgEnd = kUscFragOff;
+static_assert(kUscBgStateOff + 32u * usc::kMaxColorTargets <= kUscBgOff);
+// Captured background PDS: DOUTU data at +0x40, DOUTD data at +0x80 (PDS_BGRND0/1)
+constexpr uint32_t kPdsBgKickOff = 0x40u, kPdsBgTexDataOff = 0x80u;
 static_assert(kUscCapVa + kUscPages * 0x1000ull == kUscCsVa);
 static_assert(kUscFragOff + usc::FragProgram::kMaxBytes == kUscPages * 0x1000u);
 constexpr uint64_t kGenVdmStateVa = kGeneralVa + 0x34000ULL;
@@ -417,9 +423,8 @@ void setup_aux(const RogueDevice& d, const Dma& gen,
     const bool downsample = tgt.samples > 1u;
     const uint64_t pbe1 = target_pbe_word1(tgt);
     for (uint32_t rt_i = 0; rt_i < num_rt; ++rt_i) {
-        const uint64_t pbe0 = rt_i == 0u ? target_pbe_word0(tgt.fmt, tgt.pitch, downsample)
-                                         : target_pbe_word0(tgt.extra_targets[rt_i - 1u].fmt,
-                                                            tgt.extra_targets[rt_i - 1u].pitch, downsample);
+        const ColorTarget c = target_color(tgt, rt_i);
+        const uint64_t pbe0 = target_pbe_word0(c.fmt, c.pitch, downsample);
         wr64(ccb3d, base + 0x78u + rt_i * 24u, pbe0);
         wr64(ccb3d, base + 0x80u + rt_i * 24u, pbe1);
         wr64(ccb3d, base + 0x88u + rt_i * 24u, 0u);
@@ -439,6 +444,10 @@ void setup_aux(const RogueDevice& d, const Dma& gen,
         wr32(ccb3d, base + 0x134u, 0u);
         wr32(ccb3d, base + 0x138u, 0u); // ui32SLSStride
     }
+    // PDS_BGRND3_SIZEINFO: shared registers of the load-op in units of 16 dwords (Mesa cr.xml:543-546), texture state
+    // and temps as captured
+    const uint64_t bg_shared = (8u * num_rt + 15u) / 16u;
+    wr64(ccb3d, base + 0x128u, 0x0000000000010001ull | bg_shared << 55);
     // Mirror PDS_PR_BGND into PDS_BGND for the minimal firmware path.
     __builtin_memcpy(ccb3d + base + 0x100u, ccb3d + base + 0x118u, 24u);
     write_update(ccb3d, 0x10u + cap::kCapCmd3d_size, k3dUfoOff, k3dUfoVal);
@@ -729,7 +738,7 @@ bool write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
         uint8_t ins[16]{};
         for (uint32_t rt_i = 0u; rt_i < num_rt; ++rt_i) {
             const uint32_t w0 = pbe_state_word0(vas[rt_i]);
-            const uint32_t w1 = pbe_state_word1_mrt(vas[rt_i], rt_i, rt_i, false);
+            const uint32_t w1 = target_pbe_state_word1(tgt, rt_i);
             const uint32_t n0 = usc::enc_mov_imm(ins, usc::temp(0u), w0);
             for (uint32_t k = 0; k < n0; ++k) usc.cpu[eot_at++] = ins[k];
             const uint32_t n1 = usc::enc_mov_imm(ins, usc::temp(1u), w1);
@@ -742,6 +751,17 @@ bool write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
         }
         const uint32_t ne = usc::enc_end_frag(ins);
         for (uint32_t k = 0; k < ne; ++k) usc.cpu[eot_at++] = ins[k];
+        // The load-op of every target replaces the captured one of target 0: program, shared words, DOUTU and DOUTD
+        gpu::Vec<uint8_t> bg;
+        uint32_t words[8u * usc::kMaxColorTargets];
+        const uint32_t nw = background_state(tgt, words);
+        if (!usc::compile_background(num_rt, bg) || eot_at > kUscBgStateOff || bg.size() > kUscBgEnd - kUscBgOff) return false;
+        for (uint32_t i = 0; i < nw; ++i) wr32(usc.cpu, kUscBgStateOff + 4u * i, words[i]);
+        __builtin_memcpy(usc.cpu + kUscBgOff, bg.data(), bg.size());
+        const pds::Program kick = pds::pixel_kick(static_cast<uint32_t>(kUscCapVa - fw::kUscExecHeapBase) + kUscBgOff, usc::kBackgroundTemps);
+        wr32(pds.cpu, kPdsBgKickOff, kick.data[0]), wr32(pds.cpu, kPdsBgKickOff + 4u, kick.data[1]);
+        const pds::Program tex = pds::shared_state_data(kUscCapVa + kUscBgStateOff, nw);
+        for (uint32_t i = 0; i < tex.data_words(); ++i) wr32(pds.cpu, kPdsBgTexDataOff + 4u * i, tex.data[i]);
     } else {
         wr32(pds.cpu, 0x08u, pbe_state_word0(tgt.gpu_va));
         wr32(pds.cpu, 0x0cu, target_pbe_state_word1(tgt));
@@ -1828,7 +1848,7 @@ bool selftest(abi::IoRing& ring) {
             consts.data[0] = reinterpret_cast<const uint8_t*>(cw);
             consts.bytes[0] = sizeof(cw);
             usc::FragProgram pcb{};
-            const bool comp = !mcb.failed() && usc::compile_fragment(mcb, pcb, false, {}, &consts) &&
+            const bool comp = !mcb.failed() && usc::compile_fragment(mcb, pcb, false, usc::FragBlend{}, &consts) &&
                               pcb.input_count == 0u;
             gpu::sw::RasterVertex vc[6]{};
             const float pcp[6][2] = {{0, 0}, {float(W), 0}, {float(W), float(H)},

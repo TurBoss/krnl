@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "drivers/pvr-rogue/pipe.cc"
 #include "drivers/pvr-rogue/test/rogue_model.h"
+#include "drivers/pvr-rogue/tri_capture.h"
 #include "core/util/geom_rules.h"
 #include "core/util/sw_fmt.h"
 
@@ -129,9 +130,9 @@ Sh* vs_shader(bool psize) {
 }
 
 // kTex2: the product of units 0 and 1 at generic 0; kTexU1: unit 1 alone times the colour; kAllUnits: samplers declared on
-// every unit of the driver
-enum class Fs { kColor, kPointCoord, kMixed, kFragCoord, kFrontFace, kTex2, kTexU1, kAllUnits };
-Sh* fs_shader(Fs k, S::Interp gen = S::Interp::kSmooth, bool early = false) {
+// every unit of the driver; kMrt: targets colour, colour.zxyw, generic 0, colour times generic 0
+enum class Fs { kColor, kPointCoord, kMixed, kFragCoord, kFrontFace, kTex2, kTexU1, kAllUnits, kMrt };
+Sh* fs_shader(Fs k, S::Interp gen = S::Interp::kSmooth, bool early = false, uint32_t targets = 1) {
     Sh* s = new Sh;
     S::Module& m = s->m;
     m.stage = S::Stage::kFragment;
@@ -176,6 +177,14 @@ Sh* fs_shader(Fs k, S::Interp gen = S::Interp::kSmooth, bool early = false) {
         m.emit(S::Op::kMul, S::odst(out), S::rsrc(a), S::isrc(col));
         break;
     }
+    case Fs::kMrt: {
+        const uint32_t g = m.input(S::Sem::kGeneric, 0, gen);
+        m.emit(S::Op::kMov, S::odst(out), S::isrc(col));
+        if (targets > 1) m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kColor, 1)), S::isrc(col, S::swz(2, 0, 1, 3)));
+        if (targets > 2) m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kColor, 2)), S::isrc(g));
+        if (targets > 3) m.emit(S::Op::kMul, S::odst(m.output(S::Sem::kColor, 3)), S::isrc(col), S::isrc(g));
+        break;
+    }
     case Fs::kAllUnits:
         for (uint8_t u = 0; u < R::usc::kMaxTextureUnits; ++u) m.sampler(u, S::TexTarget::k2D);
         m.emit(S::Op::kMov, S::odst(out), S::isrc(col));
@@ -215,7 +224,16 @@ struct Case {
     const char* decline = nullptr; // the reason hook_raster has to decline with
     bool early = false;            // early fragment tests
     uint32_t pitch_pad = 0;        // pixels past the width in a row
+    uint32_t targets = 1;          // colour targets of kMrt, each with a blend kind (0 none, 1 alpha, 2 add, 3 modulate)
+    uint8_t kinds[4]{}, masks[4] = {0xf, 0xf, 0xf, 0xf};
 };
+
+// Blending of a colour target of kind k (Case::kinds)
+void target_blend(P::Blend& b, uint32_t k) {
+    using F = abi::PipeBlendFactor;
+    static const F kSrc[4] = {F::kOne, F::kSrcAlpha, F::kOne, F::kDstColor}, kDst[4] = {F::kZero, F::kOneMinusSrcAlpha, F::kOne, F::kZero};
+    b.enable = k != 0, b.src_rgb = b.src_a = kSrc[k & 3], b.dst_rgb = b.dst_a = kDst[k & 3];
+}
 
 // Linear RGBA8 8x8 textures of the kTex2 program on units 0 and 1, nearest and repeating, in the model's memory
 uint32_t* g_texels[2];
@@ -244,8 +262,23 @@ bool model_draw(uint8_t* target, uint32_t bytes, const char* name) {
         const rogue_model::Memory tmem{reinterpret_cast<uintptr_t>(target) & 0xffffffffffu, target, bytes, target};
         const uint64_t tw0 = R::raster::target_tex_image_word0(j.tgt), tw1 = R::raster::target_tex_image_word1(j.tgt);
         const uint32_t iw[4] = {uint32_t(tw0), uint32_t(tw0 >> 32), uint32_t(tw1), uint32_t(tw1 >> 32)};
-        const uint64_t pbe0 = R::raster::target_pbe_word0(j.tgt.fmt, j.tgt.pitch, false), pbe1 = R::raster::target_pbe_word1(j.tgt);
-        const uint32_t sw0 = R::pbe_state_word0(j.tgt.gpu_va), sw1 = R::raster::target_pbe_state_word1(j.tgt);
+        const uint32_t nt = j.tgt.num_targets > 1u ? j.tgt.num_targets : 1u;
+        uint64_t pbe0[R::usc::kMaxColorTargets];
+        uint32_t sw0[R::usc::kMaxColorTargets], sw1[R::usc::kMaxColorTargets];
+        for (uint32_t t = 0; t < nt; ++t) {
+            const R::raster::ColorTarget ct = R::raster::target_color(j.tgt, t);
+            pbe0[t] = R::raster::target_pbe_word0(ct.fmt, ct.pitch, false);
+            sw0[t] = R::pbe_state_word0(ct.gpu_va), sw1[t] = R::raster::target_pbe_state_word1(j.tgt, t);
+        }
+        const uint64_t pbe1 = R::raster::target_pbe_word1(j.tgt);
+        // several targets: the generated load-op program with the driver's shared words
+        gpu::Vec<uint8_t> bgp;
+        uint32_t bgw[8u * R::usc::kMaxColorTargets];
+        const uint32_t nbgw = R::raster::background_state(j.tgt, bgw);
+        if (nt > 1u && !R::usc::compile_background(nt, bgp)) {
+            std::printf("FAIL %s: load-op program\n", name);
+            return false;
+        }
         const uint32_t nin = j.frag.input_count;
         const uint32_t cx0 = j.tgt.clip_w ? j.tgt.clip_x : 0u, cy0 = j.tgt.clip_h ? j.tgt.clip_y : 0u;
         const uint32_t cx1 = j.tgt.clip_w ? cx0 + j.tgt.clip_w : j.tgt.width, cy1 = j.tgt.clip_h ? cy0 + j.tgt.clip_h : j.tgt.height;
@@ -309,7 +342,21 @@ bool model_draw(uint8_t* target, uint32_t bytes, const char* name) {
                     if (!any) continue;
                     rogue_model::Quad q = base;
                     rogue_model::Usc lop(q, tmem);
-                    for (uint32_t l = 0; l < 4; ++l) {
+                    if (nt > 1u) {
+                        rogue_model::Quad bq{};
+                        for (uint32_t i = 0; i < nbgw; ++i) bq.shared[i] = bgw[i];
+                        for (uint32_t l = 0; l < 4; ++l) bq.x[l] = float(qx + int32_t(l & 1)), bq.y[l] = float(qy + int32_t(l >> 1));
+                        rogue_model::Usc bu(bq, tmem);
+                        if (!bu.run(bgp.data(), uint32_t(bgp.size()))) {
+                            std::printf("FAIL %s: load-op program: %s\n", name, bu.error.c_str());
+                            return false;
+                        }
+                        for (uint32_t l = 0; l < 4; ++l) {
+                            q.x[l] = bq.x[l], q.y[l] = bq.y[l];
+                            for (uint32_t t = 0; t < nt; ++t) q.pixout[t][l] = bq.pixout[t][l];
+                        }
+                    }
+                    for (uint32_t l = 0; l < 4 && nt == 1u; ++l) {
                         const int32_t x = qx + int32_t(l & 1), y = qy + int32_t(l >> 1);
                         q.x[l] = float(x), q.y[l] = float(y);
                         float bg[4];
@@ -332,10 +379,12 @@ bool model_draw(uint8_t* target, uint32_t bytes, const char* name) {
                     for (uint32_t l = 0; l < 4; ++l) {
                         const int32_t x = qx + int32_t(l & 1), y = qy + int32_t(l >> 1);
                         if (!cov[l] || (q.feedback && !q.fed[l])) continue;
-                        if (!rogue_model::pbe_write(tmem, pbe0, pbe1, sw0, sw1, uint32_t(x), uint32_t(y), q.pixout[0][l])) {
-                            std::printf("FAIL %s: PBE store at %d,%d\n", name, x, y);
-                            return false;
-                        }
+                        for (uint32_t t = 0; t < nt; ++t)
+                            if (!rogue_model::pbe_write(tmem, pbe0[t], pbe1, sw0[t], sw1[t], uint32_t(x), uint32_t(y),
+                                                        q.pixout[sw1[t] >> 14 & 3u][l])) {
+                                std::printf("FAIL %s: PBE store of target %u at %d,%d\n", name, t, x, y);
+                                return false;
+                            }
                         ++g_pixels;
                     }
                 }
@@ -359,24 +408,27 @@ void ppm(const char* name, const uint8_t* img) {
 bool run_case(const Case& c, const std::vector<float>& verts) {
     if (const char* only = getenv("PRIM_ONLY"); only && std::strcmp(only, c.name)) return true;
     ++g_checks;
-    const uint32_t bpp = fmt_bytes(c.fmt), pitch = (kW + c.pitch_pad) * bpp;
-    std::vector<uint8_t> ref(kH * pitch), hw(kH * pitch);
-    for (uint32_t y = 0; y < kH; ++y)
-        for (uint32_t x = 0; x < kW; ++x) {
-            const uint32_t b = background(x, y);
-            const float bc[4] = {float(b & 255) / 255.0f, float(b >> 8 & 255) / 255.0f, float(b >> 16 & 255) / 255.0f, float(b >> 24) / 255.0f};
-            px_conv(c.fmt, true, bc, &ref[y * pitch + x * bpp], nullptr);
-            std::memcpy(&hw[y * pitch + x * bpp], &ref[y * pitch + x * bpp], bpp);
-        }
+    const uint32_t bpp = fmt_bytes(c.fmt), pitch = (kW + c.pitch_pad) * bpp, plane = kH * pitch, nt = c.targets;
+    std::vector<uint8_t> ref(nt * plane), hw(nt * plane);
+    for (uint32_t t = 0; t < nt; ++t)
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x) {
+                const uint32_t b = background(x + 13 * t, y + 7 * t), at = t * plane + y * pitch + x * bpp;
+                const float bc[4] = {float(b & 255) / 255.0f, float(b >> 8 & 255) / 255.0f, float(b >> 16 & 255) / 255.0f, float(b >> 24) / 255.0f};
+                px_conv(c.fmt, true, bc, &ref[at], nullptr);
+                std::memcpy(&hw[at], &ref[at], bpp);
+            }
     P::State st;
-    st.ncolor = 1;
-    st.color[0].fmt = c.fmt, st.color[0].width = kW, st.color[0].height = kH, st.color[0].pitch = pitch;
-    st.color[0].mem = {reinterpret_cast<uintptr_t>(ref.data()), ref.size()};
+    st.ncolor = nt;
+    for (uint32_t t = 0; t < nt; ++t) {
+        st.color[t].fmt = c.fmt, st.color[t].width = kW, st.color[t].height = kH, st.color[t].pitch = pitch;
+        st.color[t].mem = {reinterpret_cast<uintptr_t>(ref.data() + t * plane), plane};
+    }
     st.vp = {0, 0, float(kW), float(kH), 0, 1};
     st.rs = c.rs;
     st.rs.subpixel_bits = 4; // the reference on the card's grid
     Sh* vs = vs_shader(c.psize);
-    Sh* fs = fs_shader(c.fs, c.gen, c.early);
+    Sh* fs = fs_shader(c.fs, c.gen, c.early, nt);
     if (c.fs == Fs::kTex2)
         for (uint32_t u = 0; u < 2; ++u) st.tex[1][u] = user_texture(u);
     if (c.fs == Fs::kTexU1) st.tex[1][1] = user_texture(1);
@@ -391,15 +443,17 @@ bool run_case(const Case& c, const std::vector<float>& verts) {
         b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha;
         b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
     }
-    if (c.logic) st.blend[0].logic = true, st.blend[0].logic_op = static_cast<abi::PipeLogicOp>(c.logic - 1u);
-    st.blend[0].color_mask = c.mask;
+    for (uint32_t t = 1; t < nt; ++t) target_blend(st.blend[t], c.kinds[t]), st.blend[t].color_mask = c.masks[t];
+    if (nt > 1) target_blend(st.blend[0], c.kinds[0]);
+    for (uint32_t t = 0; t < nt && c.logic; ++t) st.blend[t].logic = true, st.blend[t].logic_op = static_cast<abi::PipeLogicOp>(c.logic - 1u);
+    st.blend[0].color_mask = nt > 1 ? c.masks[0] : c.mask;
     P::Draw d;
     d.prim = c.prim, d.count = c.count;
     if (!gpu::sw::sw_pipe_draw(nullptr, UINT64_MAX, st, d)) {
         std::printf("FAIL %s: software pipe\n", c.name);
         return ++g_fail, false;
     }
-    st.color[0].mem = {reinterpret_cast<uintptr_t>(hw.data()), hw.size()};
+    for (uint32_t t = 0; t < nt; ++t) st.color[t].mem = {reinterpret_cast<uintptr_t>(hw.data() + t * plane), plane};
     st.rs.subpixel_bits = 0; // the driver brings its grid
     fb::FbDev dev{};
     g_jobs.clear();
@@ -419,12 +473,13 @@ bool run_case(const Case& c, const std::vector<float>& verts) {
     // channels in steps of the target format: tol for 8 bits, one step for 4 to 6 bits (8 to N bit rounding twice)
     gpu::sw::ChanLayout lay{};
     gpu::sw::chan_layout(c.fmt, lay);
-    std::vector<uint8_t> ref8(kW * kH * 4), hw8(kW * kH * 4);
+    std::vector<uint8_t> ref8(nt * kW * kH * 4), hw8(nt * kW * kH * 4);
     uint32_t bad = 0, worst = 0, wx = 0, wy = 0;
-    for (uint32_t i = 0; i < kW * kH; ++i) {
+    for (uint32_t i = 0; i < nt * kW * kH; ++i) {
         float fr[4], fh[4];
-        px_conv(c.fmt, false, nullptr, &ref[(i / kW) * pitch + (i % kW) * bpp], fr);
-        px_conv(c.fmt, false, nullptr, &hw[(i / kW) * pitch + (i % kW) * bpp], fh);
+        const uint32_t at = (i / (kW * kH)) * plane + (i / kW % kH) * pitch + (i % kW) * bpp;
+        px_conv(c.fmt, false, nullptr, &ref[at], fr);
+        px_conv(c.fmt, false, nullptr, &hw[at], fh);
         uint32_t dmax = 0, over = 0;
         for (uint32_t k = 0; k < 4; ++k) {
             ref8[i * 4 + k] = uint8_t(std::nearbyint(fr[k] * 255.0f)), hw8[i * 4 + k] = uint8_t(std::nearbyint(fh[k] * 255.0f));
@@ -618,6 +673,24 @@ void mixed_inputs() {
     }
 }
 
+// Several colour targets: blending and colour masks per target, logic ops on all, the load-op of every target
+void color_targets() {
+    for (int i = 0; i < 48; ++i) {
+        Case c("colour targets");
+        c.fs = Fs::kMrt, c.targets = 2 + rnd(3), c.count = 3 * (1 + rnd(4));
+        c.fmt = rnd(2) ? abi::PipeFmt::kR8G8B8A8Unorm : abi::PipeFmt::kB8G8R8A8Unorm;
+        for (uint32_t t = 0; t < c.targets; ++t) {
+            c.kinds[t] = i % 4 ? static_cast<uint8_t>(rnd(4)) : 0;
+            c.masks[t] = i % 3 == 2 ? static_cast<uint8_t>(rnd(16)) : 0xf;
+        }
+        if (i % 8 == 7) c.logic = 1 + rnd(16);
+        run_case(c, random_verts(c.count, true, 1.0f, 1, 1));
+    }
+    Case n("colour targets of a 16-bit format");
+    n.fs = Fs::kMrt, n.targets = 2, n.count = 3, n.fmt = abi::PipeFmt::kB5G6R5Unorm, n.decline = "MRT target layout or format";
+    run_case(n, random_verts(3, true, 1.0f, 1, 1));
+}
+
 // Colour clear through the raster path against the software pipe's packed clear value, one format step
 bool run_clear(abi::PipeFmt fmt, uint32_t pitch_pad = 0, const char* decline = nullptr) {
     ++g_checks;
@@ -705,6 +778,9 @@ int main(int argc, char** argv) {
     mixed_inputs();
     formats();
     stipple_units();
+    color_targets();
+    if (std::memcmp(R::raster::kBackgroundSampler, R::cap::kCapUsc + 0x540, sizeof R::raster::kBackgroundSampler))
+        std::printf("FAIL load-op sampler words against the capture\n"), ++g_fail;
     for (Sh* s : g_shaders) gpu::sw::sw_shader_destroy(s->h), delete s;
     std::printf("prim_test: %d cases, %d failed, %llu quads, %llu pixels on the model\n", g_checks, g_fail,
                 static_cast<unsigned long long>(g_quads), static_cast<unsigned long long>(g_pixels));

@@ -229,11 +229,12 @@ uint32_t enc_pack_u8888(uint8_t* out, Reg dst, Reg src) {
     return 16;
 }
 
-uint32_t enc_unpck_u8888(uint8_t* out, Reg dst) {
-    if (dst.bank != 1u || dst.num > 63u) return 0u;
+uint32_t enc_unpck_u8888(uint8_t* out, Reg dst, Reg src) {
+    if (dst.bank != 1u || dst.num > 63u || src.bank != 0u || src.num < 32u || src.num > 35u) return 0u;
     static constexpr uint8_t kBase[16] = {0x38, 0x8a, 0x06, 0x9c, 0x20, 0x20, 0x00, 0x00,
                                           0x00, 0xff, 0xf3, 0xff, 0xff, 0xff, 0xff, 0xff};
     copy_base(out, kBase, 16);
+    out[5] = static_cast<uint8_t>(src.num); // s0 as enc_unpck encodes o0..o3 (behind the one byte longer header)
     out[8] = static_cast<uint8_t>(0x40u | dst.num);
     return 16;
 }
@@ -1101,7 +1102,8 @@ bool is_scalar_op(gpu::shader::Op op) {
 struct Compiler {
     const gpu::shader::Module& ir;
     FragProgram& out;
-    const FragBlend& blend;
+    const FragBlend* blends; // per colour target
+    FragBlend blend{};       // of the target whose epilogue is emitted
     const FragConsts* consts = nullptr;
     uint8_t temp_map[kMaxIrTemps][4]{};
     uint32_t temp_last_use[kMaxIrTemps][4]{};
@@ -2195,9 +2197,9 @@ struct Compiler {
         return true;
     }
 
-    bool blend_factor(uint32_t factor, uint32_t c, uint8_t dst_base,
+    bool blend_factor(uint32_t factor, uint32_t c, uint8_t src_base, uint8_t dst_base,
                       uint8_t one_t, uint8_t& out_t) {
-        const uint8_t src_c = static_cast<uint8_t>(c);
+        const uint8_t src_c = static_cast<uint8_t>(src_base + c), src_a = static_cast<uint8_t>(src_base + 3u);
         const uint8_t dst_c = static_cast<uint8_t>(dst_base + c);
         switch (factor) {
         case 0: out_t = zero_tmp; return true;                   // Zero
@@ -2206,8 +2208,8 @@ struct Compiler {
         case 3: return blend_one_minus(src_c, one_t, out_t);     // OneMinusSrcColor
         case 4: out_t = dst_c; return true;                      // DstColor
         case 5: return blend_one_minus(dst_c, one_t, out_t);     // OneMinusDstColor
-        case 6: out_t = 3u; return true;                         // SrcAlpha
-        case 7: return blend_one_minus(3u, one_t, out_t);        // OneMinusSrcAlpha
+        case 6: out_t = src_a; return true;                      // SrcAlpha
+        case 7: return blend_one_minus(src_a, one_t, out_t);     // OneMinusSrcAlpha
         case 8: out_t = static_cast<uint8_t>(dst_base + 3u); return true; // DstAlpha
         case 9: return blend_one_minus(static_cast<uint8_t>(dst_base + 3u), one_t, out_t);
         case 10: return blend_const_temp(blend.color[c], out_t); // ConstColor
@@ -2230,7 +2232,7 @@ struct Compiler {
             v = alloc_temp();
             if (v == 0xffu) return false;
             uint8_t ins[16];
-            const uint32_t n = enc_min(ins, temp(v), temp(3u), temp(inv_da));
+            const uint32_t n = enc_min(ins, temp(v), temp(src_a), temp(inv_da));
             if (!emit(ins, n)) return false;
             out_t = v;
             return true;
@@ -2241,9 +2243,9 @@ struct Compiler {
         }
     }
 
-    // Logic op of the packed colour s_t with the packed target (unpacked and packed again: exact for UNORM8) and the
+    // Logic op of the packed colour s_t with packed target t (unpacked and packed again: exact for UNORM8) and the
     // colour mask by bytes, component c in byte c
-    bool emit_logic(uint8_t s) {
+    bool emit_logic(uint8_t s, uint32_t target) {
         const uint32_t base = (next_temp + 3u) & ~3u;
         if (base > 63u || base + 6u >= kMaxTempRegs) {
             fail("logic op temp range");
@@ -2253,7 +2255,7 @@ struct Compiler {
         if (bump_temps(6u) == 0xffu) return false;
         const uint8_t d = static_cast<uint8_t>(base + 4u), x = static_cast<uint8_t>(base + 5u);
         uint8_t b[16];
-        if (!emit(b, enc_unpck_u8888(b, temp(static_cast<uint16_t>(base)))) ||
+        if (!emit(b, enc_unpck_u8888(b, temp(static_cast<uint16_t>(base)), pixout(static_cast<uint16_t>(target)))) ||
             !emit(b, enc_pack_u8888(b, temp(d), temp(static_cast<uint16_t>(base)))))
             return false;
         auto op = [&](uint8_t r, uint8_t p, uint8_t q, LogicOp o) { return emit(b, enc_logical(b, temp(r), temp(p), temp(q), o)); };
@@ -2287,8 +2289,11 @@ struct Compiler {
                op(s, s, x, LogicOp::kOr);
     }
 
-    bool emit_blend() {
+    // Blending and colour mask of target t: the program's colour in temps 4 t.., the target in o t
+    bool emit_blend(uint32_t t) {
+        blend = blends[t];
         if (!blend.active() || blend.logic) return true;
+        const uint32_t src = 4u * t;
         // Keep the four destination registers as a 4-aligned temp group.
         const uint32_t base = (next_temp + 3u) & ~3u;
         if (base > 63u || base + 4u >= kMaxTempRegs) {
@@ -2300,7 +2305,7 @@ struct Compiler {
         if (bump_temps(4u) == 0xffu) return false;
         {
             uint8_t ins[16];
-            const uint32_t n0 = enc_unpck_u8888(ins, temp(static_cast<uint16_t>(base)));
+            const uint32_t n0 = enc_unpck_u8888(ins, temp(static_cast<uint16_t>(base)), pixout(static_cast<uint16_t>(t)));
             if (!n0 || !emit(ins, n0)) {
                 fail("blend unpack");
                 return false;
@@ -2315,7 +2320,7 @@ struct Compiler {
             const uint32_t mask_bit = 1u << c;
             if (!(blend.color_mask & mask_bit)) {
                 uint8_t ins[16];
-                const uint32_t n = enc_mov(ins, temp(static_cast<uint16_t>(c)),
+                const uint32_t n = enc_mov(ins, temp(static_cast<uint16_t>(src + c)),
                                            temp(static_cast<uint16_t>(base + c)));
                 if (!emit(ins, n)) return false;
                 continue;
@@ -2333,20 +2338,20 @@ struct Compiler {
                 result = alloc_temp();
                 if (result == 0xffu) return false;
                 const uint32_t n = eq == 3u
-                    ? enc_min(ins, temp(result), temp(static_cast<uint16_t>(c)),
+                    ? enc_min(ins, temp(result), temp(static_cast<uint16_t>(src + c)),
                               temp(static_cast<uint16_t>(base + c)))
-                    : enc_max(ins, temp(result), temp(static_cast<uint16_t>(c)),
+                    : enc_max(ins, temp(result), temp(static_cast<uint16_t>(src + c)),
                               temp(static_cast<uint16_t>(base + c)));
                 if (!emit(ins, n)) return false;
             } else {
                 uint8_t sf = 0, df = 0;
-                if (!blend_factor(sf_factor, c, static_cast<uint8_t>(base), one_t, sf) ||
-                    !blend_factor(df_factor, c, static_cast<uint8_t>(base), one_t, df))
+                if (!blend_factor(sf_factor, c, static_cast<uint8_t>(src), static_cast<uint8_t>(base), one_t, sf) ||
+                    !blend_factor(df_factor, c, static_cast<uint8_t>(src), static_cast<uint8_t>(base), one_t, df))
                     return false;
                 if (eq == 0u) { // Add: dst*df + src*sf
                     const uint8_t ps = alloc_temp();
                     if (ps == 0xffu) return false;
-                    uint32_t n = enc_mul(ins, temp(ps), temp(static_cast<uint16_t>(c)), temp(sf));
+                    uint32_t n = enc_mul(ins, temp(ps), temp(static_cast<uint16_t>(src + c)), temp(sf));
                     if (!emit(ins, n)) return false;
                     result = alloc_temp();
                     if (result == 0xffu) return false;
@@ -2357,9 +2362,9 @@ struct Compiler {
                     // Add: src*sf + dst*df; Subtract: src*sf - dst*df;
                     // ReverseSubtract: dst*df - src*sf.
                     const bool rev = eq == 2u;
-                    const uint32_t a = rev ? static_cast<uint32_t>(base + c) : c;
+                    const uint32_t a = rev ? static_cast<uint32_t>(base + c) : src + c;
                     const uint32_t af = rev ? df : sf;
-                    const uint32_t b = rev ? c : static_cast<uint32_t>(base + c);
+                    const uint32_t b = rev ? src + c : static_cast<uint32_t>(base + c);
                     const uint32_t bf = rev ? sf : df;
                     const uint8_t neg = alloc_temp();
                     if (neg == 0xffu) return false;
@@ -2376,7 +2381,7 @@ struct Compiler {
                     return false;
                 }
             }
-            const uint32_t nm = enc_mov(ins, temp(static_cast<uint16_t>(c)), temp(result));
+            const uint32_t nm = enc_mov(ins, temp(static_cast<uint16_t>(src + c)), temp(result));
             if (!emit(ins, nm)) return false;
         }
         return true;
@@ -2404,10 +2409,6 @@ struct Compiler {
         }
         out.num_targets = num_targets;
         next_temp = 4u * num_targets;
-        if (num_targets > 1u && blend.active()) {
-            fail("MRT blending not supported");
-            return false;
-        }
         if (ir.inputs.size() > 4u) {
             fail("unsupported number of fragment inputs");
             return false;
@@ -2622,7 +2623,10 @@ struct Compiler {
             }
             out.target_mask |= 1u << t;
         }
-        if (!emit_blend()) return false;
+        for (uint32_t t = 0; t < num_targets; ++t) {
+            if (!emit_blend(t)) return false;
+            recycle_scratch();
+        }
         if (kill_t != 0xffu) {
             uint8_t b[32];
             if (!emit_u(b, enc_tstz_p0(b, temp(kill_t), TstType::kU32), "discard operand") ||
@@ -2636,7 +2640,8 @@ struct Compiler {
         for (uint32_t t = 0; t < num_targets; ++t) {
             uint32_t n = enc_pack_u8888(ins, temp(pack_t), temp(static_cast<uint16_t>(4u * t)));
             if (!emit(ins, n)) return false;
-            if (blend.logic && (num_targets > 1u || !emit_logic(pack_t))) {
+            blend = blends[t];
+            if (blend.logic && !emit_logic(pack_t, t)) {
                 fail("logic op");
                 return false;
             }
@@ -2948,12 +2953,37 @@ bool compile_vertex(const gpu::shader::Module& ir, VertProgram& out,
     return true;
 }
 
+bool compile_background(uint32_t targets, gpu::Vec<uint8_t>& code) {
+    code = gpu::Vec<uint8_t>{};
+    if (!targets || targets > kMaxColorTargets) return false;
+    Sink s{code, kBackgroundMaxBytes};
+    uint8_t b[32];
+    for (uint32_t t = 0; t < targets; ++t) {
+        Smp smp;
+        smp.dst = temp(4), smp.data = temp(0), smp.dim = 2u, smp.nncoords = true;
+        smp.image = shared(static_cast<uint16_t>(kTexStateDwords * t + 4u)), smp.sampler = shared(static_cast<uint16_t>(kTexStateDwords * t));
+        if (!s.put(b, enc_mov(b, temp(0), kSrPixelX)) || !s.put(b, enc_mov(b, temp(1), kSrPixelY)) || !s.put(b, enc_smp(b, smp)))
+            return false;
+        const uint32_t pad = (8u - ((s.size() + 4u) & 7u)) & 7u;
+        if (!s.put(b, enc_wdf(b, 0u, pad)) || !s.put(b, enc_pack_u8888(b, temp(0), temp(4))) ||
+            !s.put(b, enc_mov(b, pixout(static_cast<uint16_t>(t)), temp(0), t + 1u == targets)))
+            return false;
+    }
+    return s.put(b, enc_end_frag(b)) && s.pad16();
+}
+
 bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out, bool perspective,
                       const FragBlend& blend, const FragConsts* consts, uint32_t np_mask) {
+    const FragBlend all[kMaxColorTargets] = {blend, blend, blend, blend};
+    return compile_fragment(ir, out, perspective, all, consts, np_mask);
+}
+
+bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out, bool perspective,
+                      const FragBlend (&blends)[kMaxColorTargets], const FragConsts* consts, uint32_t np_mask) {
     out = {};
     out.perspective = perspective;
     out.np_mask = perspective ? np_mask & 0xfu : 0u;
-    Compiler c{ir, out, blend, consts};
+    Compiler c{ir, out, blends, {}, consts};
     c.init();
     return c.run();
 }

@@ -746,7 +746,7 @@ struct FragCacheEntry {
     uint32_t ir_insts = 0;
     bool perspective = false;
     uint32_t np_mask = 0;
-    pvr::rogue::usc::FragBlend blend{};
+    pvr::rogue::usc::FragBlend blend[pvr::rogue::usc::kMaxColorTargets]{};
     uint64_t const_hash = 0;
     pvr::rogue::usc::FragProgram prog{};
 };
@@ -769,6 +769,8 @@ uint64_t hash_frag_consts(const pvr::rogue::usc::FragConsts& c) {
     return h;
 }
 
+using FragBlends = pvr::rogue::usc::FragBlend[pvr::rogue::usc::kMaxColorTargets];
+
 bool blend_eq(const pvr::rogue::usc::FragBlend& a, const pvr::rogue::usc::FragBlend& b) {
     if (a.enable != b.enable || a.color_mask != b.color_mask || a.logic != b.logic || a.logic_op != b.logic_op) return false;
     if (!a.enable) return true;
@@ -779,7 +781,7 @@ bool blend_eq(const pvr::rogue::usc::FragBlend& a, const pvr::rogue::usc::FragBl
 
 const pvr::rogue::usc::FragProgram* get_or_compile_frag(
     const gpu::shader::Module& ir, bool perspective, uint32_t np_mask,
-    const pvr::rogue::usc::FragBlend& fb, const pvr::rogue::usc::FragConsts& consts,
+    const FragBlends& fb, const pvr::rogue::usc::FragConsts& consts,
     const char*& why) {
     const uint64_t chash = hash_frag_consts(consts);
     const uint32_t ninst = static_cast<uint32_t>(ir.code.size());
@@ -788,7 +790,8 @@ const pvr::rogue::usc::FragProgram* get_or_compile_frag(
         auto& e = g_frag_cache[i];
         if (e.valid && e.ir == &ir && e.ir_insts == ninst &&
             e.perspective == perspective && e.np_mask == np_mask && e.const_hash == chash &&
-            blend_eq(e.blend, fb)) {
+            blend_eq(e.blend[0], fb[0]) && blend_eq(e.blend[1], fb[1]) && blend_eq(e.blend[2], fb[2]) &&
+            blend_eq(e.blend[3], fb[3])) {
             e.stamp = ++g_frag_cache_clock;
             return &e.prog;
         }
@@ -810,7 +813,7 @@ const pvr::rogue::usc::FragProgram* get_or_compile_frag(
     slot.ir_insts = ninst;
     slot.perspective = perspective;
     slot.np_mask = np_mask;
-    slot.blend = fb;
+    for (uint32_t t = 0; t < pvr::rogue::usc::kMaxColorTargets; ++t) slot.blend[t] = fb[t];
     slot.const_hash = chash;
     slot.stamp = ++g_frag_cache_clock;
     slot.valid = true;
@@ -943,6 +946,33 @@ const P::TexBinding* stipple_texture(const uint32_t (&pattern)[32]) {
     return &g_stipple[g_stipple.size() - 1].tb;
 }
 
+// Blending, colour mask and logic op of colour target t in format fmt; the reason when the program cannot do them
+const char* frag_blend(const P::State& st, uint32_t t, pvr::rogue::RtFmt fmt, pvr::rogue::usc::FragBlend& fb) {
+    const P::Blend& b = st.blend[t];
+    // the logic op works on the program's U8 output: exact for 8-bit channels only
+    if (b.logic && !pvr::rogue::rt_format(fmt).logic_ok) return "logic op on a target with channels other than 8 bits";
+    fb = {};
+    fb.color_mask = b.color_mask & 0xfu;
+    // the targets are UNORM: the logic op replaces blending
+    if (b.logic) {
+        fb.logic = true, fb.logic_op = static_cast<uint8_t>(b.logic_op);
+    } else if (b.enable) {
+        const auto factor_ok = [](abi::PipeBlendFactor f) {
+            return static_cast<uint32_t>(f) <= static_cast<uint32_t>(abi::PipeBlendFactor::kSrcAlphaSaturate);
+        };
+        if (b.dual_source() || !factor_ok(b.src_rgb) || !factor_ok(b.dst_rgb) || !factor_ok(b.src_a) || !factor_ok(b.dst_a) ||
+            static_cast<uint32_t>(b.eq_rgb) > static_cast<uint32_t>(abi::PipeBlendEq::kMax) ||
+            static_cast<uint32_t>(b.eq_a) > static_cast<uint32_t>(abi::PipeBlendEq::kMax))
+            return "blending or colour mask";
+        fb.enable = true;
+        fb.src_rgb = static_cast<uint8_t>(b.src_rgb), fb.dst_rgb = static_cast<uint8_t>(b.dst_rgb);
+        fb.eq_rgb = static_cast<uint8_t>(b.eq_rgb);
+        fb.src_a = static_cast<uint8_t>(b.src_a), fb.dst_a = static_cast<uint8_t>(b.dst_a), fb.eq_a = static_cast<uint8_t>(b.eq_a);
+        for (uint32_t k = 0; k < 4u; ++k) fb.color[k] = st.blend_color[k];
+    }
+    return nullptr;
+}
+
 Result hook_raster(fb::FbDev* self, const P::State& st_in, const P::Draw& d) {
     auto decline = [&](const char* why) {
         self->pipe_reason = why;
@@ -987,37 +1017,9 @@ Result hook_raster(fb::FbDev* self, const P::State& st_in, const P::Draw& d) {
             pvr::rogue::rt_format(fmt).bpp != 4u)
             return decline("MRT target layout or format");
     }
-    const P::Blend& b = st.blend[0];
-    if (b.logic && st.ncolor > 1u) return decline("logic op with several colour targets");
-    // the logic op works on the program's U8 output: exact for 8-bit channels only
-    if (b.logic && !pvr::rogue::rt_format(fmt).logic_ok) return decline("logic op on a target with channels other than 8 bits");
-    if (st.ncolor > 1u && (b.enable || (b.color_mask & 0xfu) != 0xfu))
-        return decline("MRT blending not supported");
-    pvr::rogue::usc::FragBlend fb{};
-    fb.color_mask = b.color_mask & 0xfu;
-    // the targets are UNORM8: the logic op replaces blending
-    if (b.logic) {
-        fb.logic = true, fb.logic_op = static_cast<uint8_t>(b.logic_op);
-    } else if (b.enable) {
-        const auto factor_ok = [](abi::PipeBlendFactor f) {
-            return static_cast<uint32_t>(f) <= static_cast<uint32_t>(abi::PipeBlendFactor::kSrcAlphaSaturate);
-        };
-        if (b.dual_source()) return decline("blending or colour mask");
-        if (!factor_ok(b.src_rgb) || !factor_ok(b.dst_rgb) ||
-            !factor_ok(b.src_a) || !factor_ok(b.dst_a))
-            return decline("blending or colour mask");
-        if (static_cast<uint32_t>(b.eq_rgb) > static_cast<uint32_t>(abi::PipeBlendEq::kMax) ||
-            static_cast<uint32_t>(b.eq_a) > static_cast<uint32_t>(abi::PipeBlendEq::kMax))
-            return decline("blending or colour mask");
-        fb.enable = true;
-        fb.src_rgb = static_cast<uint8_t>(b.src_rgb);
-        fb.dst_rgb = static_cast<uint8_t>(b.dst_rgb);
-        fb.eq_rgb = static_cast<uint8_t>(b.eq_rgb);
-        fb.src_a = static_cast<uint8_t>(b.src_a);
-        fb.dst_a = static_cast<uint8_t>(b.dst_a);
-        fb.eq_a = static_cast<uint8_t>(b.eq_a);
-        for (uint32_t k = 0; k < 4u; ++k) fb.color[k] = st.blend_color[k];
-    }
+    FragBlends fb{};
+    for (uint32_t t = 0; t < st.ncolor; ++t)
+        if (const char* why = frag_blend(st, t, t ? extra_fmts[t - 1u] : fmt, fb[t])) return decline(why);
     if (st.ds.bounds) return decline("depth bounds");
     if (st.stencil.valid()) return decline("separate stencil target");
     pvr::rogue::raster::Target tgt{gva, s.width, s.height, s.pitch, fmt};
@@ -1534,7 +1536,7 @@ void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
                        abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                        abi::kPipeFeatTexFloat | abi::kPipeFeatTexCompressed |
                        abi::kPipeFeatTexRgtc | abi::kPipeFeatDepthFloat |
-                       abi::kPipeFeatSrgb | abi::kPipeFeatShadow | abi::kPipeFeatTexOffset;
+                       abi::kPipeFeatSrgb | abi::kPipeFeatShadow | abi::kPipeFeatTexOffset | abi::kPipeFeatIndepBlend;
     c.features2      = abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2 | abi::kPipeFeat2SrgbRender;
     c.max_tex_size   = has_8k ? 8192u : 4096u;
     c.max_tex3d_size = 2048u;

@@ -231,7 +231,7 @@ void test_fragment_ir() {
         fc.data[0] = reinterpret_cast<const uint8_t*>(words);
         fc.bytes[0] = sizeof(words);
         usc::FragProgram pk{};
-        assert(usc::compile_fragment(mk, pk, false, {}, &fc));
+        assert(usc::compile_fragment(mk, pk, false, usc::FragBlend{}, &fc));
         assert(pk.bytes() > 0);
 
         gpu::shader::Module mi;
@@ -240,7 +240,7 @@ void test_fragment_ir() {
         const uint32_t im = mi.imm_f(vals[0], vals[1], vals[2], vals[3]);
         mi.emit(gpu::shader::Op::kMov, gpu::shader::odst(io), gpu::shader::msrc(im));
         usc::FragProgram pi{};
-        assert(usc::compile_fragment(mi, pi, false, {}, &fc));
+        assert(usc::compile_fragment(mi, pi, false, usc::FragBlend{}, &fc));
         assert(pk.bytes() == pi.bytes() &&
                std::memcmp(pk.code.data(), pi.code.data(), pk.bytes()) == 0);
 
@@ -249,7 +249,7 @@ void test_fragment_ir() {
         assert(!usc::compile_fragment(mk, pm));
         assert(std::strcmp(pm.why, "unsupported source file") == 0);
         fc.bytes[0] = 8u;
-        assert(!usc::compile_fragment(mk, pm, false, {}, &fc));
+        assert(!usc::compile_fragment(mk, pm, false, usc::FragBlend{}, &fc));
         assert(std::strcmp(pm.why, "constant buffer out of range") == 0);
     }
 
@@ -679,6 +679,15 @@ void test_pds() {
 }
 
 void test_modern_usc_and_compute() {
+    // Load-op of 1..4 colour targets (prim_test runs it on the model); none or five refused
+    {
+        gpu::Vec<uint8_t> bg;
+        assert(!usc::compile_background(0u, bg) && !usc::compile_background(5u, bg));
+        for (uint32_t n = 1, last = 0; n <= 4u; last = static_cast<uint32_t>(bg.size()), ++n)
+            assert(usc::compile_background(n, bg) && bg.size() % 16u == 0u && bg.size() > last &&
+                   bg.size() <= usc::kBackgroundMaxBytes);
+    }
+
     // MRT fragment shader (3 colour targets) + kCeil + kKill (discard).
     {
         gpu::shader::Module m;
