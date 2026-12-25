@@ -100,6 +100,8 @@ constexpr uint32_t kEdgeLineTris[6] = {5u, 9u, 9u, 5u, 10u /* L-out R-in HT-out 
 constexpr uint32_t kEdgePointGrid = 10u /* L-out R-in HT-out HB-in */, kEdgePointGridLower = 9u /* L-out R-in HT-in HB-out */;
 // non-AA sample positions at the pixel centre, 8/16; MSBD0_X takes 7 for a distance of 8 (r5xx 10.4.6)
 constexpr uint32_t kMsPosCentre0 = 0x78888888u, kMsPosCentre1 = 0x08888888u;
+// GB_AA_CONFIG AA_ENABLE and NUM_AA_SUBSAMPLES of 2 and 4; FG_ALPHA_FUNC AM_EN (alpha to mask, AM_CFG 0: 2 or 4 samples)
+constexpr uint32_t kAaEnable = 1u, kAaSamples4 = 2u << 1, kFgAlphaToMask = 1u << 16, kAaResolve = 1u;
 constexpr uint32_t kSubpixels = 16;
 constexpr float kMaxPointSize = 64.0f; // pipe_caps of points and lines
 // Mesa adds 1440 to scissor and clip rectangle coordinates on the R300 and R400 (r300_emit.c:416-424); UNVERIFIED
@@ -147,7 +149,7 @@ constexpr uint32_t kAlphaTestEn = 1u << 11, kAlphaTest8Bit = 1u << 12;
 constexpr uintptr_t kRegRb3dCctl = 0x4e00, kRegRb3dBlendCntl = 0x4e04, kRegRb3dAblendCntl = 0x4e08;
 constexpr uintptr_t kRegRb3dColorChannelMask = 0x4e0c, kRegRb3dConstantColor = 0x4e10, kRegRb3dRopCntl = 0x4e18;
 constexpr uintptr_t kRegRb3dColorOffset0 = 0x4e28, kRegRb3dColorPitch0 = 0x4e38, kRegRb3dDstCacheCtlstat = 0x4e4c;
-constexpr uintptr_t kRegRb3dDitherCtl = 0x4e50, kRegRb3dAaresolveCtl = 0x4e88;
+constexpr uintptr_t kRegRb3dDitherCtl = 0x4e50, kRegRb3dAaresolveOffset = 0x4e80, kRegRb3dAaresolvePitch = 0x4e84, kRegRb3dAaresolveCtl = 0x4e88;
 constexpr uint32_t kDitherRound = 1u | 1u << 2; // RB3D_DITHER_CTL: colour and alpha rounded, not truncated
 constexpr uintptr_t kRegRb3dConstantColorAr = 0x4ef8, kRegRb3dConstantColorGb = 0x4efc;
 constexpr uint32_t kBlendEnable = 1u << 0, kBlendSepAlpha = 1u << 1, kBlendReadEnable = 1u << 2;

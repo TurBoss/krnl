@@ -44,14 +44,21 @@ bool target_of(const R300Dev* d, const pipe::Surface& s, Target& t) {
         t.macro = l.macro(s.level), t.micro = l.tiled_micro(s.level);
     }
     const bool depth = depth_fmt(s.fmt);
+    if (s.samples > 1) t.pitch = ms_pitch(t.pitch, s.samples);
     return !(t.off & 31u) && !(t.pitch % cpp) && !(t.pitch / cpp % (depth ? 4u : 2u)) && s.width <= max_dim(d) && s.height <= max_dim(d) &&
-           uint64_t{t.off} + uint64_t{t.pitch} * s.height <= d->base.vram_bytes;
+           uint64_t{t.off} + ms_bytes(t.pitch, s.height, s.samples) <= d->base.vram_bytes;
 }
 
 // Colour targets 0 to n - 1 and the depth target; without a colour buffer the depth buffer is in the place of target 0
 // with no channels written
 bool target_regs(const R300Dev* d, const pipe::Surface* color, uint32_t n, const pipe::Surface& zs, Regs& r) {
     Target t;
+    // a subsample buffer of 2 or 4 samples for each target, 32-bit colour only (r5xx 10.8.1)
+    const uint32_t ns = n ? color[0].samples : zs.samples;
+    for (uint32_t i = 0; i < n; ++i)
+        if (color[i].samples != ns || (ns > 1 && pipe::fmt_info(color[i].fmt).bytes != 4u)) return pipe_decline(d->base, "draw: samples of the colour targets", color[i].samples);
+    if ((zs.valid() && zs.samples != ns) || (ns > 1 && ns != 2u && ns != 4u)) return pipe_decline(d->base, "draw: samples of the depth target", zs.samples);
+    r[kGbAaConfig] = ns > 1 ? kAaEnable | (ns == 4u ? kAaSamples4 : 0u) : 0u;
     if (zs.valid()) {
         if (!target_of(d, zs, t)) return pipe_decline(d->base, "draw: depth buffer", zs.width);
         r[kDepthOffset] = d->mc_fb_base + t.off;
@@ -236,6 +243,14 @@ void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r,
     }
     if (st.ff && st.ff->alpha_func != abi::PipeCompare::kAlways)
         r[kFgAlphaFunc] = unorm8(st.ff->alpha_ref) | static_cast<uint32_t>(st.ff->alpha_func) << 8 | kAlphaTestEn | kAlphaTest8Bit;
+    // multisampling: without kPipeRsMultisample every sample at the centre and no mask (GL 4.6 14.3.1, 14.9.3)
+    const uint32_t n = target_samples(st);
+    if (n > 1 && (st.rs.flags & abi::kPipeRsMultisample)) {
+        ms_pos(n, r);
+        const uint32_t m = st.ms.mask & ((1u << n) - 1u);
+        r[kScScreenDoor] = m | m << 6 | m << 12 | m << 18; // the six samples of each pixel of a quad (Mesa r300_emit.c:960)
+        if (st.ms.alpha_to_coverage) r[kFgAlphaFunc] |= kFgAlphaToMask;
+    }
 }
 
 bool face_refs(const R300Dev* d, const pipe::State& st, const Regs& r, uint32_t* refs) {
@@ -246,6 +261,20 @@ bool face_refs(const R300Dev* d, const pipe::State& st, const Regs& r, uint32_t*
 
 // --- Emission ---
 
+// GB_MSPOS0/1 of n samples, 1: all at the centre. X0 Y0 X1 Y1 X2 Y2 D0_Y D0_X and X3 Y3 X4 Y4 X5 Y5 D1 in 1/16 pixel;
+// unused samples repeat used ones; least distances of the samples to the pixel edge (r5xx 10.4.6, Mesa r300_emit.c:582)
+void ms_pos(uint32_t n, Regs& r) {
+    uint32_t p[12], dx = 11u, dy = 11u;
+    for (uint32_t i = 0; i < 6; ++i) {
+        const float* xy = pipe::sample_positions(n)[i % n];
+        p[2 * i] = static_cast<uint32_t>(xy[0] * 16.0f), p[2 * i + 1] = static_cast<uint32_t>(xy[1] * 16.0f);
+        dx = p[2 * i] < dx ? p[2 * i] : dx, dy = p[2 * i + 1] < dy ? p[2 * i + 1] : dy;
+    }
+    const uint32_t d1 = dx < dy ? dx : dy;
+    r[kMsPos0] = p[0] | p[1] << 4 | p[2] << 8 | p[3] << 12 | p[4] << 16 | p[5] << 20 | dy << 24 | (dx == 8u ? 7u : dx) << 28;
+    r[kMsPos1] = p[6] | p[7] << 4 | p[8] << 8 | p[9] << 12 | p[10] << 16 | p[11] << 20 | d1 << 24;
+}
+
 // Sends what the card does not have yet: the targets with idle caches, the program if it changed
 // The VAP without the vertex shader: vertices in window space with 1/w, no clipping or culling
 void bypass_regs(const R300Dev* d, Regs& r) {
@@ -254,6 +283,7 @@ void bypass_regs(const R300Dev* d, Regs& r) {
     r[kVapStatus] = kVapPvsBypass, r[kVteCntl] = kVteXyFmt | kVteZFmt, r[kClipCntl] = kVapClipDisable, r[kCullMode] = 0u;
     for (uint32_t i = kGaPointS0; i < kVtxSize; ++i) r[i] = 0u;
     r[kGaColorCntl] = kGouraud, r[kGaColorPs3] = kGouraudPs3, r[kScEdgeRule] = kEdgeRules;
+    ms_pos(1, r), r[kScScreenDoor] = 0xffffffu;
 }
 
 // --- Occlusion queries: per-pipe counts of ZB_ZPASS_DATA written to the reserved VRAM (r3xx ZB_ZPASS_ADDR) ---
@@ -406,7 +436,7 @@ uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1u) / a * a; }
 
 bool same_zs(const pipe::Surface& a, const pipe::Surface& b) {
     return a.valid() && a.mem.vram == b.mem.vram && a.pitch == b.pitch && a.level == b.level && a.layer == b.layer && a.width == b.width &&
-           a.height == b.height && a.fmt == b.fmt;
+           a.height == b.height && a.fmt == b.fmt && a.samples == b.samples;
 }
 bool zs_overlaps(const pipe::Surface& s, uint64_t at, uint64_t bytes) {
     return s.valid() && at < s.mem.vram + (s.mem.size ? s.mem.size : 1u) && s.mem.vram < at + bytes;
@@ -414,7 +444,7 @@ bool zs_overlaps(const pipe::Surface& s, uint64_t at, uint64_t bytes) {
 
 // Micro-tiled Z24S8 only: compressed 16-bit depth hangs with one or two samples (r5xx 10.4.4)
 bool hyperz_target(const R300Dev* d, const pipe::Surface& zs, Target& t) {
-    return d->pipe->hyperz && zs.valid() && zs.fmt == PipeFmt::kZ24UnormS8Uint && target_of(d, zs, t) && t.micro;
+    return d->pipe->hyperz && zs.valid() && zs.samples <= 1u && zs.fmt == PipeFmt::kZ24UnormS8Uint && target_of(d, zs, t) && t.micro;
 }
 
 // A dword of each pipe holds 16 tiles of 4x4 or 8x8 pixels, in blocks of the pipes (Mesa r300_texture_desc.c:329-401)
@@ -551,6 +581,9 @@ bool prepare(R300Dev* d, const pipe::State& st, const tnl::Batch& b, Draw& dr, b
     const pipe::Surface &zs = st.zs, none{}, &color = st.ncolor ? st.color[0] : none;
     failed = true;
     if (!color.valid() && !zs.valid()) return pipe_decline(d->base, "draw: no target");
+    const bool ms = target_samples(st) > 1 && (st.rs.flags & abi::kPipeRsMultisample);
+    if (ms && st.ms.alpha_to_one) return pipe_decline(d->base, "draw: alpha to one");
+    if (ms && st.ms.per_sample(target_samples(st))) return pipe_decline(d->base, "draw: sample shading");
     uint32_t w = max_dim(d), h = w;
     if (color.valid()) w = color.width, h = color.height;
     if (zs.valid()) w = w < zs.width ? w : zs.width, h = h < zs.height ? h : zs.height;
@@ -710,6 +743,8 @@ bool pipe_blit(FbDev* self, const pipe::Surface& dzs, const pipe::Rect& drr, con
     }
     if (ds.fmt != ss.fmt || drr.w != sr.w || drr.h != sr.h || !cb_format(ds.fmt) || !sampled_fmt(ss.fmt))
         return pipe_decline(*self, "blit: scaled or converting");
+    // into a subsample buffer every sample of a pixel takes the texel (GL 4.6 18.3.2); colour only, the ZB's layout differs
+    if (ss.samples > 1 || (ds.samples > 1 && dzs.fmt != ds.fmt)) return pipe_decline(*self, "blit: subsample buffer");
     Target src;
     const uint32_t cpp = pipe::fmt_info(ss.fmt).bytes;
     // stride addressing of macro tiles: an even number of them in a row (Mesa r300_texture_desc.c:137-143)
@@ -743,6 +778,45 @@ bool pipe_blit(FbDev* self, const pipe::Surface& dzs, const pipe::Rect& drr, con
     send_rect(d, drr, 0.0f, dr.vsize, [&](uint32_t c, auto& put) {
         put(fm::bits(c & 1u ? s1 : s0)), put(fm::bits(c >> 1 ? t1 : t0)), put(fm::bits(0.0f)), put(fm::bits(1.0f));
     });
+    return true;
+}
+
+// Colour resolves of a subsample buffer (r5xx 10.8.2): the CB in resolve mode over the region, the samples at the pixel
+// centre, no depth; red, green and blue averaged, alpha of sample 0. Depth and stencil have no path: the ZB's subsample
+// buffer is no texture and the CB averages, where GL 4.6 18.3.2 wants depth within the range of the pixel's samples
+bool pipe_blit_region(FbDev* self, const pipe::Surface& ds, const pipe::Surface& ss, const pipe::Blit& b) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    if (ss.samples <= 1u) return false; // single-sampled sources take pipe_blit
+    if (b.mask != abi::kPipeBlitColor) return pipe_decline(*self, "resolve: depth or stencil of a subsample buffer (r5xx 10.8.2)");
+    if (ds.samples > 1u || ds.fmt != ss.fmt || !cb_format(ds.fmt) || pipe::fmt_info(ds.fmt).bytes != 4u) return pipe_decline(*self, "resolve: formats or samples");
+    for (uint32_t i = 0; i < 4; ++i)
+        if (b.dst[i] != b.src[i]) return pipe_decline(*self, "resolve: moved, scaled or mirrored");
+    auto lo = [](int64_t a, int64_t b) { return a < b ? a : b; };
+    auto hi = [](int64_t a, int64_t b) { return a > b ? a : b; };
+    const int64_t x0 = hi(hi(b.dst[0], b.clip.x), 0), y0 = hi(hi(b.dst[1], b.clip.y), 0);
+    const int64_t x1 = lo(lo(b.dst[2], int64_t{b.clip.x} + b.clip.w), lo(ds.width, ss.width));
+    const int64_t y1 = lo(lo(b.dst[3], int64_t{b.clip.y} + b.clip.h), lo(ds.height, ss.height));
+    if (x0 >= x1 || y0 >= y1) return true;
+    Target dt;
+    if (!target_of(d, ds, dt) || dt.pitch / 4u % 2u) return pipe_decline(*self, "resolve: destination layout");
+    const pipe::Rect to{static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
+    Draw dr;
+    Regs& r = dr.regs;
+    base_regs(d, to, r);
+    if (!target_regs(d, ss, {}, r)) return false;
+    // the tiling of the resolve buffer from RB3D_COLORPITCH0, which the subsample buffer does not follow (r5xx 10.8.1)
+    r[kColorPitch] = (r[kColorPitch] & ~(kColorTile | kColorMicroTile)) | (dt.macro ? kColorTile : 0u) | (dt.micro ? kColorMicroTile : 0u);
+    r[kAaResolveOffset] = d->mc_fb_base + dt.off, r[kAaResolvePitch] = dt.pitch / 4u, r[kAaResolveCtl] = kAaResolve;
+    dr.vsize = vertex_regs(d, 0, false, r);
+    rs_inst(d, 0, nullptr, false, r);
+    us::Program& p = d->pipe->prog;
+    copy_program(p, us::cnst(0));
+    const float k[4] = {};
+    (void)p.add_const(k);
+    if (!program_regs(d, p, r)) return false;
+    r[kChannelMask] = 15u, r[kZsCntl] = 7u | 7u << 3;
+    send_state(d, r);
+    send_rect(d, to, 0.0f, dr.vsize, [](uint32_t, auto&) {});
     return true;
 }
 
@@ -781,7 +855,14 @@ uint64_t pipe_tex_size(FbDev* self, const pipe::Texture& t) {
     const bool volume = t.target == PipeTexTarget::k3D && !depth && !pipe::fmt_info(t.fmt).compressed && t.depth <= max_dim(d) && pow2(t.depth) &&
                         pow2(t.width) && pow2(t.height);
     if (!(flat && t.depth == 1) && !(cube && t.depth == 6 && !depth) && !volume) return 0;
-    if (t.samples > 1 || t.width > max_dim(d) || t.height > max_dim(d) || !(sampled_fmt(t.fmt) || (depth && t.levels == 1u))) return 0;
+    if (t.width > max_dim(d) || t.height > max_dim(d) || !(sampled_fmt(t.fmt) || (depth && t.levels == 1u))) return 0;
+    if (t.samples > 1) {
+        const bool ok = (t.samples == 2u || t.samples == 4u) && t.target == PipeTexTarget::k2D && t.levels == 1u &&
+                        (depth || (cb_format(t.fmt) && pipe::fmt_info(t.fmt).bytes == 4u));
+        pipe::Texture one = t;
+        one.samples = 1;
+        return ok ? ms_bytes(ms_pitch(layout_of(d, one).pitch(0), t.samples), t.height, t.samples) : 0u;
+    }
     // NPOT levels padded to powers of two (TX_FORMAT0.TXWIDTH, TXHEIGHT)
     if ((!pow2(t.width) || !pow2(t.height)) && ((t.levels > 1 && !d->pipe->npot_mips) || cube || pipe::fmt_info(t.fmt).compressed)) return 0;
     return layout_of(d, t).size();
@@ -792,6 +873,7 @@ uint64_t pipe_zs_size(FbDev*, PipeFmt f, uint32_t, uint32_t h, uint32_t pitch) {
 // Region of a level through the CPU's linear view of its tiles
 bool tex_rows(R300Dev* d, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t* data,
               bool write) {
+    if (t.samples > 1) return pipe_decline(d->base, "texels of a subsample buffer");
     const Layout l = layout_of(d, t);
     const uint32_t block = l.block, cpp = l.cpp, pitch = l.pitch(level);
     const uint32_t row = (w + block - 1u) / block * cpp, rows = (h + block - 1u) / block;
@@ -882,7 +964,7 @@ struct CpuViews {
 } g_cpu_views;
 bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
     auto* d = reinterpret_cast<R300Dev*>(self);
-    if (!(t.driver_layout || t.driver_zs) || level >= (t.levels ? t.levels : 1u) || (t.driver_zs && level)) return false;
+    if (!(t.driver_layout || t.driver_zs) || t.samples > 1 || level >= (t.levels ? t.levels : 1u) || (t.driver_zs && level)) return false;
     const Layout l = layout_of(d, t);
     const uint64_t start = t.mem.vram + (l.zs_pitch ? 0u : l.offset(level)), span = uint64_t{l.face_size(level)} * l.layers(level);
     if (start + span > self->vram_bytes) return false;
@@ -1019,7 +1101,7 @@ bool r300_init_pipe(R300Dev* d) {
     b.pipe_caps = pipe_caps, b.pipe_fmt_caps = pipe_fmt_caps;
     b.pipe_tex_size = pipe_tex_size, b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read;
     b.pipe_zs_size = pipe_zs_size;
-    b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
+    b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.pipe_blit_region = pipe_blit_region, b.draw_tris = draw_tris;
     b.hw_vram_free = vram_free, b.hw_set = hw_set;
     b.pipe_query_create = query_create, b.pipe_query_destroy = query_destroy, b.pipe_query_begin = query_begin;
     b.pipe_query_end = query_end, b.pipe_query_result = query_result;

@@ -627,7 +627,7 @@ struct Card {
                                             0x4008, 0x4010, 0x4014, 0x4018, 0x401c, 0x4020, 0x4274, 0x4278, 0x4288, 0x428c, 0x4290, 0x42a0, 0x42b4,
                                             0x42b8, 0x42c0, 0x42c4, 0x43a4, 0x43a8, 0x43d0, 0x43e0, 0x43e4, 0x43e8, 0x4300, 0x4304, 0x4100, 0x4104,
                                             0x4600, 0x4604, 0x46b4, 0x4bc0, 0x4bd4, 0x4bd8, 0x4e00, 0x4e04, 0x4e08, 0x4e0c, 0x4e10, 0x4e18, 0x4e28,
-                                            0x4e38, 0x4e4c, 0x4e50, 0x4e88, 0x4f00, 0x4f04, 0x4f08, 0x4f10, 0x4f14, 0x4f18, 0x4f1c, 0x4f20, 0x4f24,
+                                            0x4e38, 0x4e4c, 0x4e50, 0x4e80, 0x4e84, 0x4e88, 0x4f00, 0x4f04, 0x4f08, 0x4f10, 0x4f14, 0x4f18, 0x4f1c, 0x4f20, 0x4f24,
                                             0x4f28, 0x4f30, 0x4f34, 0x4f44, 0x4f54, 0x4028,
                                             // points, lines, polygon offset (GA, SU)
                                             0x4200, 0x4204, 0x4208, 0x420c, 0x421c, 0x4230, 0x4234, 0x4238, 0x4260, 0x4264, 0x4268,
@@ -1367,12 +1367,16 @@ struct Card {
         };
         if (!tcl) want(0x4288, 0), want(0x42b4, 0), want(0x4008, 0);
         if (!tcl && (R(0x42b8) & ~7u)) fail("SU_CULL_MODE %x", R(0x42b8));
-        want(0x4290, 0), want(0x43d0, 0xffff), want(0x43e8, 0xffffff), want(0x42c0, 0x4b7fffff), want(0x42c4, 0);
+        want(0x4290, 0), want(0x43d0, 0xffff), want(0x42c0, 0x4b7fffff), want(0x42c4, 0);
+        if (R(0x4020) & ~7u) fail("GB_AA_CONFIG %x", R(0x4020));
+        if (aa_samples() == 1) want(0x43e8, 0xffffff), want(0x4e88, 0);
+        else if ((R(0x43e8) >> 24) || (R(0x4e88) & ~1u)) fail("SC_SCREENDOOR %x, RB3D_AARESOLVE_CTL %x (the model has no resolve gamma)", R(0x43e8), R(0x4e88));
         if (!tcl && (R(0x4278) & 0xffff) != 0xaaaa) fail("GA_COLOR_CONTROL %x", R(0x4278));
         if (tcl) check_tcl_state();
         if ((R(0x43a8) & 31) > 15) fail("SC_EDGERULE %x", R(0x43a8));
         if ((R(0x4bd8) & ~1u) || R(0x4bc0)) fail("fog or depth source of the FG");
-        if (R(0x4e00) || R(0x4e88) || R(0x4020)) fail("multiple targets, resolve or AA");
+        if (R(0x4e00)) fail("multiple targets");
+        if (aa_samples() > 1 && ((R(0x43a4) & 1) || R(0x4f1c))) fail("HiZ or zmask with AA");
         // depth from the program: FG_DEPTH_SRC from the shader with US_W_FMT W24 of the US (Mesa r300_fs.c:448-453)
         const uint32_t wf = R(0x46b4);
         if (wf & ~1u) fail("US_W_FMT %x: the model has W24 from the program or no W", wf);
@@ -1403,7 +1407,15 @@ struct Card {
         const int sx0 = static_cast<int>(s0 & 0x1fff) - static_cast<int>(off), sy0 = static_cast<int>(s0 >> 13 & 0x1fff) - static_cast<int>(off);
         const int sx1 = static_cast<int>(s1 & 0x1fff) - static_cast<int>(off), sy1 = static_cast<int>(s1 >> 13 & 0x1fff) - static_cast<int>(off);
         if (sx0 < 0 || sy0 < 0 || sx1 > 4095 || sy1 > 4095) return fail("scissor %x %x", s0, s1);
-        const double sub = this->sub(), ox = (R(0x4010) & 15) / sub, oy = (R(0x4010) >> 4 & 15) / sub; // the sample of a pixel
+        // the samples of a pixel (GB_MSPOS0/1: X0 Y0 X1 Y1 X2 Y2, X3 Y3 ...); one without AA, values there at sample 0,
+        // with AA at the pixel's centre (UNVERIFIED) and depth at each sample
+        const uint32_t ns = aa_samples();
+        double sxo[6], syo[6];
+        for (uint32_t k = 0; k < ns; ++k) {
+            const uint32_t r = R(k < 3 ? 0x4010 : 0x4014) >> (8 * (k % 3));
+            sxo[k] = (r & 15) / sub(), syo[k] = (r >> 4 & 15) / sub();
+        }
+        const double ox = ns > 1 ? 0.5 : sxo[0], oy = ns > 1 ? 0.5 : syo[0];
         double lx = v[0].x, hx = v[0].x, ly = v[0].y, hy = v[0].y, lz = v[0].z, hz = v[0].z;
         for (size_t i = 1; i < n; ++i)
             lx = std::min(lx, v[i].x), hx = std::max(hx, v[i].x), ly = std::min(ly, v[i].y), hy = std::max(hy, v[i].y), lz = std::min(lz, v[i].z), hz = std::max(hz, v[i].z);
@@ -1418,29 +1430,47 @@ struct Card {
         const double sign = area > 0 ? 1 : -1;
         for (int qy = y0; qy <= y1; qy += 2)
             for (int qx = x0; qx <= x1; qx += 2) {
-                bool cover[kLanes];
-                double w[kLanes][3];
+                uint32_t cover[kLanes];
+                double w[kLanes][3], zs[kLanes][6];
                 bool any = false;
                 for (int l = 0; l < kLanes; ++l) {
                     const int x = qx + (l & 1), y = qy + (l >> 1);
                     for (int i = 0; i < 3; ++i) w[l][i] = edge(v[(i + 1) % 3], v[(i + 2) % 3], x + ox, y + oy) / area;
-                    bool in = x >= sx0 && x <= sx1 && y >= sy0 && y <= sy1;
-                    for (size_t i = 0; i < n && in; ++i) {
-                        const Vtx &a = v[i], &b = v[(i + 1) % n];
-                        const double e = edge(a, b, x + ox, y + oy) * sign, ex = (b.x - a.x) * sign, ey = (b.y - a.y) * sign;
-                        in = e > 0 || (e == 0 && keep(ex, ey));
+                    cover[l] = 0;
+                    for (uint32_t k = 0; k < ns; ++k) {
+                        const double px = x + sxo[k], py = y + syo[k];
+                        bool in = x >= sx0 && x <= sx1 && y >= sy0 && y <= sy1;
+                        for (size_t i = 0; i < n && in; ++i) {
+                            const Vtx &a = v[i], &b = v[(i + 1) % n];
+                            const double e = edge(a, b, px, py) * sign, ex = (b.x - a.x) * sign, ey = (b.y - a.y) * sign;
+                            in = e > 0 || (e == 0 && keep(ex, ey));
+                        }
+                        zs[l][k] = 0;
+                        for (int i = 0; i < 3; ++i) zs[l][k] += edge(v[(i + 1) % 3], v[(i + 2) % 3], px, py) / area * v[i].z;
+                        cover[l] |= uint32_t{in} << k;
                     }
-                    cover[l] = in, any |= in;
+                    // SC_SCREENDOOR: six bits per pixel of the quad (Mesa r300_emit.c:960, UNVERIFIED order)
+                    if (ns > 1) cover[l] &= R(0x43e8) >> (6 * l);
+                    any |= cover[l] != 0;
                 }
                 if (!any) continue;
                 if (hiz_prunes(lz, hz, qx, qy)) {
                     ++pruned;
                     continue;
                 }
-                shade_quad(v, w, cover, qx, qy);
+                shade_quad(v, w, zs, cover, qx, qy);
             }
     }
     double sub() const { return R(0x4018) & 1u << 16 ? 16 : 12; } // subpixels of a pixel (GB_TILE_CONFIG)
+    uint32_t aa_samples() const { // GB_AA_CONFIG AA_ENABLE, NUM_AA_SUBSAMPLES
+        static constexpr uint32_t kN[4] = {2, 3, 4, 6};
+        return R(0x4020) & 1 ? kN[R(0x4020) >> 1 & 3] : 1;
+    }
+    // Byte offset of sample s of (x, y) in a subsample buffer of n samples and pitch bytes per row of single pixels
+    // (layout "proprietary to the CB", r5xx 10.8.1; the model's own: the samples of a pixel side by side, always tiled)
+    static uint64_t sample_at(int x, int y, uint32_t s, uint32_t n, uint32_t pitch, uint32_t bytes) {
+        return tile_at(uint64_t(y) * pitch * n + (uint64_t(x) * n + s) * bytes, pitch * n, true, true);
+    }
     // The fragment program of the registers. R300/R400: US_CONFIG.NLEVEL levels in US_CODE_ADDR_(3-NLEVEL) to 3, each its
     // TEX then its ALU instructions; FIRST_TEX enables the first level's TEX (r3xx US_CONFIG, US_CODE_ADDR_0-3).
     bool us_prog(R300Prog& p) {
@@ -1469,7 +1499,7 @@ struct Card {
     }
     // The rasterizer's values to the registers of the fragment program, the program, the pixels that are covered and not
     // killed with the colour of target A and the depth of the program or of the rasterizer
-    void shade_quad(const Vtx* v, const double (*w)[3], const bool* cover, int qx, int qy) {
+    void shade_quad(const Vtx* v, const double (*w)[3], const double (*zs)[6], const uint32_t* cover, int qx, int qy) {
         ++quads;
         UsQuad& q = quad;
         for (int l = 0; l < kLanes; ++l) std::fill(std::begin(q.t[l]), std::end(q.t[l]), Vec4{});
@@ -1532,10 +1562,18 @@ struct Card {
             if (!us_prog(p)) return;
             us_r300(p, q), w_out = p.w;
         }
+        const uint32_t ns = aa_samples(), am = R(0x4bd4);
+        if ((am >> 16 & 1) && (ns == 1 || (am >> 17 & 1) != (ns == 3 || ns == 6))) return fail("FG_ALPHA_FUNC %x with %u samples", am, ns);
         for (int l = 0; l < kLanes; ++l) {
-            if (!cover[l] || q.killed[l]) continue;
-            const double z = w_out ? q.depth[l] : w[l][0] * v[0].z + w[l][1] * v[1].z + w[l][2] * v[2].z;
-            fragment(qx + (l & 1), qy + (l >> 1), z, q.out[l]);
+            uint32_t m = cover[l];
+            if (!m || q.killed[l]) continue;
+            // alpha to mask: round(alpha n) samples in order (UNVERIFIED: the hardware's pattern is undocumented)
+            if (am >> 16 & 1) m &= (1u << static_cast<uint32_t>(std::floor(sat(q.out[l].v[3]) * ns + 0.5))) - 1;
+            for (uint32_t k = 0; k < ns; ++k) {
+                if (!(m >> k & 1)) continue;
+                const double z = w_out ? q.depth[l] : ns > 1 ? zs[l][k] : w[l][0] * v[0].z + w[l][1] * v[1].z + w[l][2] * v[2].z;
+                fragment(qx + (l & 1), qy + (l >> 1), z, q.out[l], k);
+            }
         }
     }
 
@@ -2368,7 +2406,30 @@ struct Card {
         default: return s;
         }
     }
-    void fragment(int x, int y, double z01, const Vec4& c) {
+    // Resolve mode (r5xx 10.8.2): a pixel drawn (all its samples at the centre, no depth) takes the mean of red, green
+    // and blue of its samples and the alpha of sample 0 into the resolve buffer, tiled as RB3D_COLORPITCH0 says
+    void resolve(int x, int y, uint32_t sample) {
+        const uint32_t ns = aa_samples(), cp = R(0x4e38), rp = R(0x4e84);
+        if (ns == 1 || (R(0x4f00) & 3) || (cp >> 21 & 15) != 6 || (rp & ~0x3ffeu) || (R(0x4e80) & 31)) return fail("resolve: RB3D_COLORPITCH0 %x, AARESOLVE_PITCH %x", cp, rp);
+        const uint32_t p0 = R(0x4010) & 0xff;
+        if ((R(0x4010) >> 8 & 0xff) != p0 || (R(0x4010) >> 16 & 0xff) != p0 || (R(0x4014) & 0xff) != p0)
+            return fail("resolve with samples 0 to 3 apart, GB_MSPOS %x %x", R(0x4010), R(0x4014));
+        if (sample) return;
+        const uint32_t pitch = (cp & 0x3ffe) * 4;
+        uint32_t sum[3] = {}, a = 0;
+        for (uint32_t k = 0; k < ns; ++k) {
+            const uint32_t v = load(R(0x4e28) + sample_at(x, y, k, ns, pitch, 4), 4);
+            for (int c = 0; c < 3; ++c) sum[c] += v >> (8 * c) & 255;
+            if (!k) a = v >> 24;
+        }
+        uint32_t o = a << 24;
+        for (int c = 0; c < 3; ++c) o |= (sum[c] + ns / 2) / ns << (8 * c); // rounded to nearest (UNVERIFIED)
+        const uint32_t rpitch = (rp & 0x3ffe) * 4;
+        store(R(0x4e80) + tile_at(uint64_t(y) * rpitch + uint64_t(x) * 4, rpitch, cp >> 16 & 1, (cp >> 17 & 3) != 0), o, 4), color_dirty = true;
+    }
+    void fragment(int x, int y, double z01, const Vec4& c, uint32_t sample = 0) {
+        const uint32_t ns = aa_samples();
+        if (R(0x4e88) & 1) return resolve(x, y, sample);
         const uint32_t af = R(0x4bd4);
         if (af & 1u << 11) {
             if (!(af & 1u << 12)) return fail("alpha test without 8 bits");
@@ -2385,7 +2446,8 @@ struct Card {
             const uint32_t zn = z24 ? 4 : 2, max = z24 ? 0xffffff : 0xffff, pitch = (zp & 0x3ffc) * zn;
             if (!pitch || (zp & ~0x7fffcu)) return fail("ZB_DEPTHPITCH %x", zp);
             if ((zc & 0x40) && !r500()) return fail("STENCIL_REFMASK_FRONT_BACK on the R300/R400");
-            const uint64_t at = R(0x4f20) + tile_at(uint64_t(y) * pitch + uint64_t(x) * zn, pitch, zp >> 16 & 1, (zp >> 17 & 3) != 0);
+            const uint64_t at = R(0x4f20) + (ns > 1 ? sample_at(x, y, sample, ns, pitch, zn)
+                                                    : tile_at(uint64_t(y) * pitch + uint64_t(x) * zn, pitch, zp >> 16 & 1, (zp >> 17 & 3) != 0));
             ztouch(x, y);
             // back-facing quads: STENCILFUNC_BF to STENCILZFAIL_BF at 17:15 to 26:24 (the field table of r3xx/r5xx
             // ZB_ZSTENCILCNTL lists names and bits apart; Mesa r300_reg.h:2568-2575), ZB_STENCILREFMASK_BF on the R500
@@ -2414,7 +2476,9 @@ struct Card {
         const uint32_t n = cf == 6 ? 4 : cf == 3 || cf == 4 || cf == 15 ? 2 : 0, pitch = (cp & 0x3ffe) * n;
         if (!n || !pitch || (cp & 0xfe1c0001u)) return fail("RB3D_COLORPITCH0 %x", cp);
         if ((of & 31) || (of >> 16)) return fail("US_OUT_FMT_0 %x", of);
-        const uint64_t at = R(0x4e28) + tile_at(uint64_t(y) * pitch + uint64_t(x) * n, pitch, cp >> 16 & 1, (cp >> 17 & 3) != 0);
+        if (ns > 1 && cf != 6) return fail("AA of a colour format below 32 bits (r5xx 10.8.1), RB3D_COLORPITCH0 %x", cp);
+        const uint64_t at = R(0x4e28) + (ns > 1 ? sample_at(x, y, sample, ns, pitch, n)
+                                                : tile_at(uint64_t(y) * pitch + uint64_t(x) * n, pitch, cp >> 16 & 1, (cp >> 17 & 3) != 0));
         // C0 to C3 of the output, of the target and of the constant
         double src[4], dst[4], k[4];
         static constexpr int kComp[4] = {3, 0, 1, 2}; // selects A, R, G, B

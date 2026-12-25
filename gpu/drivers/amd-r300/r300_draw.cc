@@ -192,7 +192,11 @@ bool check(R300Dev* d, const pipe::State& st, PipePrim prim, const char*& why, V
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (!st.color[i].valid() || !cb_format(st.color[i].fmt)) return why = "draw: colour target", false;
     if (st.zs.valid() && !depth_fmt(st.zs.fmt)) return why = "draw: depth format", false;
-    if (st.views > 1 || target_samples(st) > 1) return why = "draw: viewports or samples", false;
+    if (st.views > 1) return why = "draw: viewports", false;
+    // alpha to one after alpha to mask: the FG takes alpha from the program for both (r3xx FG_ALPHA_FUNC)
+    if (target_samples(st) > 1 && (st.rs.flags & abi::kPipeRsMultisample) && st.ms.alpha_to_one) return why = "draw: alpha to one", false;
+    // one invocation per pixel (r5xx 10.8)
+    if ((st.rs.flags & abi::kPipeRsMultisample) && st.ms.per_sample(target_samples(st))) return why = "draw: sample shading", false;
     v = variant(*obj(st.fs), *st.fs_ir, key_of(d, st, prim, cpu));
     if (!v) return why = "draw: out of memory", false;
     if (!v->ok) return why = v->why ? v->why : "draw: fragment program", false;

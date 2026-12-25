@@ -127,6 +127,13 @@ struct Layout {
     uint32_t size() const { return offset(levels); }
 };
 
+// Subsample buffers (r5xx 10.8.1, layout proprietary): pitch bytes of a row of single pixels, so that the rows of all
+// samples fill whole macro tiles, and their bytes in rows of 16 (UNVERIFIED: Mesa r300_texture_desc.c:254)
+inline uint32_t ms_pitch(uint32_t pitch, uint32_t samples) { return align_to(pitch, 256u / samples); }
+inline uint64_t ms_bytes(uint32_t pitch, uint32_t h, uint32_t samples) {
+    return samples > 1u ? uint64_t{pitch} * samples * align_to(h, 16u) : uint64_t{pitch} * h;
+}
+
 // Bytes the zs layout takes for a window of h rows of pitch bytes, 0: rows of other sizes stay linear
 inline uint64_t zs_bytes(PipeFmt f, uint32_t h, uint32_t pitch) {
     if (!depth_fmt(f) || !pitch) return 0;
@@ -137,8 +144,9 @@ inline uint64_t zs_bytes(PipeFmt f, uint32_t h, uint32_t pitch) {
 
 enum RegId : uint32_t {
     // targets, unpipelined: they change with idle caches
-    kColorOffset, kColorPitch = kColorOffset + kTargets, kDepthOffset = kColorPitch + kTargets, kDepthPitch, kZbFormat, kZbBwCntl, kZPeqConfig, kZmaskPitch, kHizPitch, kTargetRegs,
-    kScissor0 = kTargetRegs, kScissor1, kScEdgeRule,
+    kColorOffset, kColorPitch = kColorOffset + kTargets, kDepthOffset = kColorPitch + kTargets, kDepthPitch, kZbFormat, kZbBwCntl, kZPeqConfig, kZmaskPitch, kHizPitch,
+    kGbAaConfig, kAaResolveOffset, kAaResolvePitch, kAaResolveCtl, kTargetRegs,
+    kScissor0 = kTargetRegs, kScissor1, kScEdgeRule, kMsPos0, kMsPos1, kScScreenDoor,
     kVapCntl, kVapStatus, kVteCntl, kClipCntl, kCullMode, kVport0, // VAP mode, viewport scale and offset of x, y, z
     kGaPointS0 = kVport0 + 6, kGaPointSize = kGaPointS0 + 4, kGaPointMinmax, kGaLineCntl, kGaLineStipple, kGaColorCntl, kGaColorPs3, kTexToColor, kGaPolyMode,
     kSuOffsetEnable, kSuOffset0, kGbEnable = kSuOffset0 + 4, // points, lines, shading, polygon mode, offset, coordinate stuffing
@@ -181,6 +189,13 @@ inline uint32_t reg_addr(uint32_t i, bool r500, bool us_format) {
     case kScissor0: return kRegScScissor0;
     case kScissor1: return kRegScScissor1;
     case kScEdgeRule: return kRegScEdgeRule;
+    case kGbAaConfig: return kRegGbAaConfig;
+    case kAaResolveOffset: return kRegRb3dAaresolveOffset;
+    case kAaResolvePitch: return kRegRb3dAaresolvePitch;
+    case kAaResolveCtl: return kRegRb3dAaresolveCtl;
+    case kMsPos0: return kRegGbMsPos0;
+    case kMsPos1: return kRegGbMsPos1;
+    case kScScreenDoor: return kRegScScreenDoor;
     case kVapCntl: return kRegVapCntl;
     case kVapStatus: return kRegVapCntlStatus;
     case kVteCntl: return kRegVapVteCntl;
@@ -326,7 +341,7 @@ inline void tx_levels(const pipe::TexBinding& b, uint32_t& first, uint32_t& last
 inline bool texture_ok(const pipe::TexBinding& b, uint32_t max_dim, bool npot_mips) {
     const pipe::Texture& t = b.tex;
     const bool rect = t.target == PipeTexTarget::kRect, volume = t.target == PipeTexTarget::k3D, cube = t.target == PipeTexTarget::kCube;
-    if (t.stencil || (depth_fmt(t.fmt) && (volume || cube))) return false;
+    if (t.stencil || t.samples > 1 || (depth_fmt(t.fmt) && (volume || cube))) return false; // subsample buffers are no textures
     if (!sampled_fmt(t.fmt) || t.width > max_dim || t.height > max_dim || (volume && (t.depth > max_dim || !pow2(t.depth)))) return false;
     if (t.tiling) return t.tiling == kTilingMacroMicro && !volume;
     if (!t.driver_layout) return false;

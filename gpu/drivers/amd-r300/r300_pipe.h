@@ -78,6 +78,7 @@ inline bool r400_up(const R300Dev* d) { return d->gen != R300Gen::kR300; }
 
 bool target_of(const R300Dev* d, const pipe::Surface& s, Target& t);
 bool target_regs(const R300Dev* d, const pipe::Surface* color, uint32_t n, const pipe::Surface& zs, Regs& r);
+void ms_pos(uint32_t n, Regs& r);
 void scissor_regs(const R300Dev* d, const pipe::Rect& c, Regs& r);
 void bypass_regs(const R300Dev* d, Regs& r);
 // Registers of the program p, its code and constants to R300Pipe::upload

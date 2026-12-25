@@ -1081,6 +1081,157 @@ void test_queries(CardKind kind) {
     check(g_emu.zpass_writes - writes == 2 * qs.size() * g_emu.pipes(), "%s: counts of every pipe", g_where.c_str());
 }
 
+// Subsample buffers of 2 and 4 samples (r5xx 10.8): each sample against the software pipe, with the sample mask, alpha
+// to coverage and the depth of each sample; then colour resolves of a part into a single-sampled target
+void test_msaa(CardKind kind) {
+    open_card(kind);
+    fb::r300::r300_init_programmable(&g_r300);
+    constexpr uint32_t kMsAt = 6u << 20, kMsZAt = 8u << 20, kVbAt = 10u << 20, kF = 16, kTris = 24;
+    const std::unique_ptr<soft::Prog> pr = soft::build(kProgVs, "void main() { gl_FragColor = gl_Color; }");
+    // workaround until early_depth is split into explicit and inferred early tests: the software pipe takes the linker's
+    // hint as forced early tests also with alpha to coverage, where GL 4.6 17.3.1 drops samples before the depth test
+    pr->p.fs.early_depth = false;
+    P::Shader* hw[2] = {dev()->pipe_shader_create(dev(), pr->p.vs), dev()->pipe_shader_create(dev(), pr->p.fs)};
+    void* sw[2] = {gpusrv::g_sw_backend.shader_create(pr->p.vs), gpusrv::g_sw_backend.shader_create(pr->p.fs)};
+    auto f = std::make_unique<P::Fixed>();
+    for (const uint32_t n : {2u, 4u})
+        for (uint32_t round = 0; round < 4; ++round) {
+            g_where = std::string(kCard[kind].name) + ", " + std::to_string(n) + " samples, round " + std::to_string(round);
+            const CaseStream stream(g_where);
+            // the card's subsample buffers and the reference's planes of samples
+            P::Surface ms[2], ref[2];
+            std::vector<uint8_t> planes[2];
+            for (uint32_t i = 0; i < 2; ++i) {
+                P::Texture t;
+                t.fmt = i ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kB8G8R8A8Unorm, t.width = kW, t.height = kH, t.samples = n, t.driver_layout = true;
+                const uint64_t bytes = dev()->pipe_tex_size(dev(), t);
+                check(bytes && bytes <= (2u << 20), "%s: size of the subsample buffer %u", g_where.c_str(), i);
+                P::Surface& c = ms[i];
+                c.fmt = t.fmt, c.width = c.tex_width = kW, c.height = c.tex_height = kH, c.samples = n, c.mem = {i ? kMsZAt : kMsAt, bytes};
+                planes[i].assign(size_t{kW} * kH * 4 * n, 0);
+                P::Surface& r = ref[i];
+                r.fmt = t.fmt, r.width = kW, r.height = kH, r.samples = n, r.pitch = kW * 4, r.sample_stride = uint64_t{kW} * kH * 4;
+                r.mem = {reinterpret_cast<uintptr_t>(planes[i].data()), planes[i].size()};
+            }
+            std::unique_ptr<P::State> st(new_state(*f));
+            st->ff = nullptr, st->ncolor = 1, st->color[0] = ms[0], st->zs = ms[1];
+            st->vp = {0, 0, 512, 256, 0, 1};
+            st->rs.flags |= abi::kPipeRsMultisample;
+            st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = PipeCompare::kLess;
+            st->ms.mask = round & 1 ? static_cast<uint32_t>(rnd(1u << n)) | 1u << rnd(n) : ~0u;
+            st->ms.alpha_to_coverage = round & 2;
+            auto rs = std::make_unique<P::State>(*st);
+            rs->color[0] = ref[0], rs->zs = ref[1];
+            rs->vs = static_cast<P::Shader*>(sw[0]), rs->fs = static_cast<P::Shader*>(sw[1]);
+            P::Clear c;
+            c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks, c.depth = 1.0f;
+            for (float& v : c.color) v = static_cast<float>(rnd(256)) / 255.0f;
+            check(dev()->pipe_clear(dev(), *st, c), "%s: clear", g_where.c_str());
+            check(gpusrv::g_sw_backend.clear(nullptr, ~uint64_t{0}, *rs, c), "%s: reference clear", g_where.c_str());
+            // triangles of one colour and depth each, apart in depth: no ties of the depth test; corners on the 1/16 grid in the
+            // target, as clipping moves them off it
+            std::vector<float> data(size_t{kTris} * 3 * kF);
+            for (uint32_t i = 0; i < kTris * 3; ++i) {
+                float* o = &data[size_t{i} * kF];
+                const float* first = &data[size_t{i / 3 * 3} * kF];
+                o[0] = grid(0.0f, kW) / 256.0f - 1.0f, o[1] = grid(0.0f, kH) / 128.0f - 1.0f, o[3] = 1.0f;
+                o[2] = i % 3 ? first[2] : 0.9f - 1.6f * static_cast<float>(rnd(kTris * 4)) / static_cast<float>(kTris * 4);
+                for (int k = 4; k < 8; ++k) o[k] = i % 3 ? first[k] : static_cast<float>(rnd(256)) / 255.0f;
+                if (!st->ms.alpha_to_coverage && i % 3 == 0) o[7] = 1.0f;
+                for (int k = 8; k < 16; ++k) o[k] = 0.0f;
+            }
+            memcpy(g_emu.vram.data() + kVbAt, data.data(), data.size() * 4);
+            st->nattrib = rs->nattrib = 4;
+            for (uint32_t a = 0; a < 4; ++a) st->attrib[a] = {static_cast<uint8_t>(a == 0 ? 0 : a == 1 ? 3 : 6 + a), 0, PipeFmt::kR32G32B32A32Float, 16u * a};
+            for (uint32_t a = 0; a < 4; ++a) rs->attrib[a] = st->attrib[a];
+            st->vs = hw[0], st->fs = hw[1], st->vs_ir = rs->vs_ir = &pr->p.vs, st->fs_ir = rs->fs_ir = &pr->p.fs;
+            st->vb[0] = {{kVbAt, data.size() * 4}, kF * 4, 0};
+            rs->vb[0] = {{reinterpret_cast<uintptr_t>(data.data()), data.size() * 4}, kF * 4, 0};
+            P::Draw d;
+            d.prim = PipePrim::kTriangles, d.count = kTris * 3;
+            check(dev()->pipe_draw(dev(), *st, d), "%s: draw", g_where.c_str());
+            check(gpusrv::g_sw_backend.draw(nullptr, ~uint64_t{0}, *rs, d, nullptr, nullptr), "%s: reference", g_where.c_str());
+            g_rig.finish();
+            // each sample in the model's layout of the buffers (emu.h sample_at), the pitch as the card took it
+            const uint32_t cpitch = (g_emu.R(0x4e38) & 0x3ffe) * 4, zpitch = (g_emu.R(0x4f24) & 0x3ffc) * 4;
+            uint32_t differ[2] = {}, covered = 0;
+            for (uint32_t s = 0; s < n; ++s)
+                for (uint32_t y = 0; y < kH; ++y)
+                    for (uint32_t x = 0; x < kW; ++x) {
+                        uint32_t got[2], want[2];
+                        for (uint32_t i = 0; i < 2; ++i) {
+                            memcpy(&got[i], &g_emu.vram[ms[i].mem.vram + emu::Card::sample_at(x, y, s, n, i ? zpitch : cpitch, 4)], 4);
+                            memcpy(&want[i], &planes[i][s * ref[i].sample_stride + (size_t{y} * kW + x) * 4], 4);
+                        }
+                        // depth within a step of 24 bits: the card's interpolation against the reference's
+                        const int64_t dz = int64_t{got[1] >> 8} - int64_t{want[1] & 0xffffff};
+                        differ[0] += got[0] != want[0], differ[1] += dz < -1 || dz > 1;
+                        covered += (want[1] & 0xffffff) != 0xffffff;
+                    }
+            check(!differ[0] && !differ[1] && covered > kW * kH * n / 8, "%s: %u colour and %u depth samples of %u differ, %u drawn", g_where.c_str(),
+                  differ[0], differ[1], kW * kH * n, covered);
+            // a resolve of a part: red, green and blue the mean of the samples (rounding UNVERIFIED), alpha of sample 0
+            // into tiled or linear rows, whose pitch RB3D_AARESOLVE_PITCH gives
+            P::Surface dst = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+            if (round & 1) dst.tiling = 0, dst.pitch = kW * 4 + 32 * static_cast<uint32_t>(rnd(4)), dst.mem.size = uint64_t{dst.pitch} * kH;
+            std::unique_ptr<P::State> ds(new_state(*f));
+            ds->ncolor = 1, ds->color[0] = dst;
+            P::Clear dc;
+            dc.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks, dc.color[1] = 1.0f;
+            check(clear_both(*ds, dc), "%s: clear of the resolve target", g_where.c_str());
+            P::Blit b;
+            const int32_t x0 = static_cast<int32_t>(rnd(kW / 2)), y0 = static_cast<int32_t>(rnd(kH / 2));
+            b.dst[0] = b.src[0] = x0, b.dst[1] = b.src[1] = y0, b.dst[2] = b.src[2] = x0 + 1 + static_cast<int32_t>(rnd(kW - x0)), b.dst[3] = b.src[3] = kH;
+            b.clip = {0, 0, kW, static_cast<uint32_t>(y0 + 1 + rnd(kH - y0))};
+            check(dev()->pipe_blit_region(dev(), dst, ms[0], b), "%s: resolve", g_where.c_str());
+            g_rig.finish();
+            const std::vector<uint32_t> got = pixels(dst, true), before = pixels(dst, false);
+            uint32_t wrong = 0;
+            for (uint32_t y = 0; y < kH; ++y)
+                for (uint32_t x = 0; x < kW; ++x) {
+                    const bool in = int32_t(x) >= x0 && int32_t(x) < b.dst[2] && int32_t(y) >= y0 && y < b.clip.h;
+                    uint32_t want = before[size_t{y} * kW + x];
+                    if (in) {
+                        uint32_t sum[3] = {}, a = 0;
+                        for (uint32_t s = 0; s < n; ++s) {
+                            uint32_t v;
+                            memcpy(&v, &planes[0][s * ref[0].sample_stride + (size_t{y} * kW + x) * 4], 4);
+                            for (int k = 0; k < 3; ++k) sum[k] += v >> (8 * k) & 255;
+                            if (!s) a = v >> 24;
+                        }
+                        want = a << 24;
+                        for (int k = 0; k < 3; ++k) want |= (sum[k] + n / 2) / n << (8 * k);
+                    }
+                    wrong += got[size_t{y} * kW + x] != want;
+                }
+            check(!wrong, "%s: %u pixels of the resolve differ", g_where.c_str(), wrong);
+            // back into the subsample buffer: each sample the pixel's colour (GL 4.6 18.3.2)
+            const P::Rect all{0, 0, kW, kH};
+            check(dev()->pipe_blit(dev(), ms[0], all, dst, all, abi::PipeFilter::kNearest, false, false), "%s: blit into the samples", g_where.c_str());
+            g_rig.finish();
+            wrong = 0;
+            for (uint32_t s = 0; s < n; ++s)
+                for (uint32_t y = 0; y < kH; ++y)
+                    for (uint32_t x = 0; x < kW; ++x) {
+                        uint32_t v;
+                        memcpy(&v, &g_emu.vram[ms[0].mem.vram + emu::Card::sample_at(x, y, s, n, cpitch, 4)], 4);
+                        wrong += v != got[size_t{y} * kW + x];
+                    }
+            check(!wrong, "%s: %u samples of the blit differ", g_where.c_str(), wrong);
+            // no path: depth and stencil of a subsample buffer, moved or scaled resolves
+            b.mask = abi::kPipeBlitDepth;
+            check(!dev()->pipe_blit_region(dev(), window(PipeFmt::kZ24UnormS8Uint, kDepthAt), ms[1], b), "%s: depth resolve declined", g_where.c_str());
+            b.mask = abi::kPipeBlitColor, b.dst[2] += b.dst[2] > b.dst[0] + 1 ? -1 : 1;
+            check(!dev()->pipe_blit_region(dev(), dst, ms[0], b), "%s: scaled resolve declined", g_where.c_str());
+            // alpha to one: the FG has no path after alpha to mask
+            st->ms.alpha_to_one = true;
+            check(!dev()->pipe_draw(dev(), *st, d), "%s: alpha to one declined", g_where.c_str());
+            (void)stream;
+        }
+    for (P::Shader* s : hw) dev()->pipe_shader_destroy(dev(), s);
+    for (void* s : sw) gpusrv::g_sw_backend.shader_destroy(s);
+}
+
 // The copies of driver layouts through pipe_tex_read and pipe_tex_write
 uint32_t g_tex_copies;
 decltype(fb::FbDev::pipe_tex_read) g_tex_read;
@@ -1444,6 +1595,7 @@ int main(int argc, char** argv) {
         for (const PipeFmt zf : {PipeFmt::kZ24UnormS8Uint, PipeFmt::kZ16Unorm}) test_sw_derivatives(k, zf);
     for (const CardKind k : {kR300, kRv350, kR420}) test_sw_feedback(k, true), test_sw_feedback(k, false);
     for (const CardKind k : {kR300, kR420}) test_view_layout(k);
+    for (const CardKind k : {kR300, kR420, kRv515, kRs480}) test_msaa(k);
     test_vertex_caps();
     const int only = argc > 4 ? atoi(argv[4]) : -1;
     for (int i = 0; i < kCards; ++i) {
