@@ -42,7 +42,8 @@ struct Stats {
     uint32_t scenes = 0, smooth = 0, stipple = 0, both = 0, clipped = 0, pixels = 0, differ = 0, worst = 0, declined = 0, instanced = 0;
     uint32_t counted = 0; // stippled with kLineCountVarying
     uint32_t indexed = 0, restarts = 0;
-    uint32_t gs = 0, gs_clipped = 0, gs_dropped = 0, gs_differ = 0; // geometry shader strips through line_gs()
+    uint32_t gs = 0, gs_clipped = 0, gs_dropped = 0, gs_differ = 0;
+    uint32_t gs_smooth = 0, gs_smooth_differ = 0, gs_smooth_worst = 0; // line_gs() quads // geometry shader strips through line_gs()
 };
 
 // VS: position from attribute 0, colour from attribute 1 scaled by a uniform and a branch; FS: the colour, a flat
@@ -669,8 +670,9 @@ void pulls(std::mt19937& rng) {
 } // namespace
 
 // Geometry shader strips of line_gs() / line_fs(count) against the software pipe's stippled strips: strips of several
-// segments with EndPrim between, vertices past max_vertices, some beyond the view
-void gs_scene(std::mt19937& rng, Stats& stats) {
+// segments with EndPrim between, vertices past max_vertices, some beyond the view; smooth: the quads of line_gs() and
+// line_fs(quad), stippled or not, a flat output from the provoking vertex
+void gs_scene(std::mt19937& rng, Stats& stats, bool smooth = false) {
     auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
     auto unit = [&]() { return static_cast<float>(rng() % 1024) / 1023.0f; };
     std::vector<uint8_t> ref(kVram, 0), got(kVram, 0);
@@ -679,8 +681,16 @@ void gs_scene(std::mt19937& rng, Stats& stats) {
     st.color[0].width = kW, st.color[0].height = kH, st.color[0].pitch = kW * 4, st.ncolor = 1;
     st.vp = {0, 0, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
     st.rs.subpixel_bits = 4;
-    st.rs.flags = abi::kPipeRsLineStipple | (rnd(4) == 0 ? abi::kPipeRsClipHalfZ : 0u) | (rnd(5) == 0 ? abi::kPipeRsDepthClamp : 0u);
-    st.rs.line_width = static_cast<float>(1 + rnd(3));
+    const bool stipple = !smooth || rnd(2);
+    st.rs.flags = (stipple ? abi::kPipeRsLineStipple : 0u) | (rnd(4) == 0 ? abi::kPipeRsClipHalfZ : 0u) |
+                  (rnd(5) == 0 ? abi::kPipeRsDepthClamp : 0u) | (smooth ? abi::kPipeRsLineSmooth : 0u) |
+                  (smooth && rnd(3) == 0 ? abi::kPipeRsFlatFirst : 0u);
+    st.rs.line_width = smooth ? 0.25f + unit() * 6.75f : static_cast<float>(1 + rnd(3));
+    if (smooth && rnd(3)) {
+        P::Blend& b = st.blend[0];
+        b.enable = true, b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha;
+        b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+    }
     st.rs.line_factor = static_cast<uint16_t>(1 + (rnd(2) ? rnd(3) : rnd(256))), st.rs.line_pattern = static_cast<uint16_t>(rng() | 1);
     S::Module vs, gs, fs;
     vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment, gs.stage = S::Stage::kGeometry;
@@ -690,10 +700,16 @@ void gs_scene(std::mt19937& rng, Stats& stats) {
     vs.emit(S::Op::kMov, S::odst(vcol), S::isrc(a1));
     const uint32_t fc = fs.input(S::Sem::kGeneric, 0), fo = fs.output(S::Sem::kColor, 0);
     fs.emit(S::Op::kMov, S::odst(fo), S::isrc(fc));
+    // smooth: a flat second varying added to red
+    if (smooth) {
+        const uint32_t ff = fs.input(S::Sem::kGeneric, 1, S::Interp::kFlat, 0x1);
+        fs.emit(S::Op::kMad, S::odst(fo, 0x1), S::isrc(ff, S::swz_rep(0)), S::msrc(fs.imm_f(0.25f, 0.25f, 0.25f, 0.25f)), S::isrc(fc, S::swz_rep(0)));
+    }
     const bool far = rnd(4) == 0;
     gs.gs_in = S::GsPrim::kLines, gs.gs_out = S::GsPrim::kLines, gs.gs_max_vertices = static_cast<uint16_t>(2 + rnd(7));
     const uint32_t ipos = gs.input(S::Sem::kPosition), icol = gs.input(S::Sem::kGeneric, 0);
     const uint32_t opos = gs.output(S::Sem::kPosition), ocol = gs.output(S::Sem::kGeneric, 0);
+    const uint32_t ofl = smooth ? gs.output(S::Sem::kGeneric, 1, 0x1) : 0;
     const uint32_t ne = gs.gs_max_vertices + rnd(3);
     stats.gs_dropped += ne > gs.gs_max_vertices;
     for (uint32_t e = 0; e < ne; ++e) {
@@ -702,6 +718,7 @@ void gs_scene(std::mt19937& rng, Stats& stats) {
         const uint32_t j = rnd(2);
         gs.emit(S::Op::kAdd, S::odst(opos), S::gsrc(j, ipos), S::msrc(gs.imm_f(dx, dy, 0.0f, 0.0f)));
         gs.emit(S::Op::kMul, S::odst(ocol), S::gsrc(j, icol), S::msrc(gs.imm_f(unit(), unit(), unit(), 1.0f)));
+        if (smooth) gs.emit(S::Op::kMov, S::odst(ofl, 0x1), S::msrc(gs.imm_f(unit(), 0.0f, 0.0f, 0.0f), S::swz_rep(0)));
         gs.emit(S::Op::kEmit);
         if (rnd(4) == 0) gs.emit(S::Op::kEndPrim);
     }
@@ -727,26 +744,36 @@ void gs_scene(std::mt19937& rng, Stats& stats) {
     check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), st, dr), "gs reference draw");
     U::LineGs lo;
     lo.halfz = st.rs.flags & abi::kPipeRsClipHalfZ, lo.zclip = !(st.rs.flags & abi::kPipeRsDepthClamp), lo.subpixel_bits = 4;
+    lo.quad = smooth, lo.zclamped = smooth, lo.flat = smooth ? 1u << 2 : 0u, lo.first = st.rs.flags & abi::kPipeRsFlatFirst;
     S::Module xgs, xfs;
     uint16_t fb = 0;
-    if (!U::line_gs(gs, lo, xgs) || !U::line_fs(fs, false, true, xfs, &fb, true)) return check(false, "gs line modules");
+    if (!U::line_gs(gs, lo, xgs) || !U::line_fs(fs, smooth, stipple, xfs, &fb, stipple)) return check(false, "gs line modules");
     check(S::validate(xgs) && S::validate(xfs), "gs line modules validate");
     uint32_t vp[4 * U::kLineVsVec4s], fp[4 * U::kLineFsVec4s];
     U::line_vs_params(st.vp, st.rs.line_width, vp);
     U::line_fs_params(st.rs.line_factor, st.rs.line_pattern, st.rs.line_width, fp);
     P::State xs = st;
-    xs.gs_ir = &xgs, xs.fs_ir = &xfs, xs.rs.flags &= ~abi::kPipeRsLineStipple;
+    xs.gs_ir = &xgs, xs.fs_ir = &xfs, xs.rs.flags &= ~(abi::kPipeRsLineStipple | abi::kPipeRsLineSmooth);
+    if (smooth) xs.rs.flags |= abi::kPipeRsDepthClamp;
     xs.cb[P::kStageGs][0].cpu = reinterpret_cast<const uint8_t*>(vp), xs.cb[P::kStageGs][0].bytes = sizeof(vp);
     xs.cb[P::kStageFs][fb].cpu = reinterpret_cast<const uint8_t*>(fp), xs.cb[P::kStageFs][fb].bytes = sizeof(fp);
     check(gpu::sw::sw_pipe_draw(got.data(), got.size(), xs, dr), "gs draw");
+    // quads: colour within 3, a few pixels of coverage about 0 apart (as the line_vs scenes)
     uint32_t bad = 0, first = ~0u;
-    for (uint32_t i = 0; i < kW * kH; ++i)
-        if (std::memcmp(&got[kColor + 4 * i], &ref[kColor + 4 * i], 4)) bad += 1, first = first == ~0u ? i : first;
-    ++stats.gs, stats.gs_differ += bad;
-    check(bad == 0, "line_gs strips match", bad, first);
-    if (bad && g_fails <= 20)
-        std::printf("  gs scene %u: width %g factor %u pattern 0x%x flags 0x%x max %u emits %u far %u, first (%u, %u) got 0x%08x want 0x%08x\n",
-                    stats.gs, st.rs.line_width, st.rs.line_factor, st.rs.line_pattern, st.rs.flags, gs.gs_max_vertices, ne, far,
+    for (uint32_t i = 0; i < kW * kH; ++i) {
+        bool ok = true;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const int d = int{got[kColor + 4 * i + c]} - int{ref[kColor + 4 * i + c]};
+            ok &= smooth ? d >= -3 && d <= 3 : d == 0;
+        }
+        if (!ok) bad += 1, first = first == ~0u ? i : first;
+    }
+    if (smooth) ++stats.gs_smooth, stats.gs_smooth_differ += bad, stats.gs_smooth_worst = std::max(stats.gs_smooth_worst, bad);
+    else ++stats.gs, stats.gs_differ += bad;
+    check(bad <= (smooth ? 4u : 0u), "line_gs strips match", bad, first);
+    if (bad > (smooth ? 4u : 0u) && g_fails <= 20)
+        std::printf("  gs scene %u smooth %u: width %g factor %u pattern 0x%x flags 0x%x max %u emits %u far %u, first (%u, %u) got 0x%08x want 0x%08x\n",
+                    stats.gs + stats.gs_smooth, smooth, st.rs.line_width, st.rs.line_factor, st.rs.line_pattern, st.rs.flags, gs.gs_max_vertices, ne, far,
                     first % kW, first / kW, *reinterpret_cast<const uint32_t*>(&got[kColor + 4 * first]),
                     *reinterpret_cast<const uint32_t*>(&ref[kColor + 4 * first]));
 }
@@ -761,12 +788,13 @@ int main(int argc, char** argv) {
     for (uint32_t i = 0; i < n; ++i) scene(rng, st);
     directed(rng, st);
     for (uint32_t i = 0; i < n / 2; ++i) gs_scene(rng, st);
+    for (uint32_t i = 0; i < n / 2; ++i) gs_scene(rng, st, true);
     std::printf("scenes %u (smooth %u, stippled %u, both %u, counted %u, beyond the view %u, instanced %u, indexed %u, restarted %u): %u of %u "
                 "pixels apart, at most %u\n",
                 st.scenes, st.smooth, st.stipple, st.both, st.counted, st.clipped, st.instanced, st.indexed, st.restarts, st.differ,
                 st.pixels, st.worst);
-    std::printf("geometry shader strips %u (beyond the view %u, vertices dropped %u): %u pixels apart\n", st.gs, st.gs_clipped, st.gs_dropped,
-                st.gs_differ);
+    std::printf("geometry shader strips %u, smooth %u (beyond the view %u, vertices dropped %u): %u pixels apart, smooth %u, at most %u\n",
+                st.gs, st.gs_smooth, st.gs_clipped, st.gs_dropped, st.gs_differ, st.gs_smooth_differ, st.gs_smooth_worst);
     std::printf("%s: %d checks, %d failed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

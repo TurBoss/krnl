@@ -252,6 +252,98 @@ void clip_segment(S::Module& m, Clip& k, S::Src pa, S::Src pb, S::Src c0, bool z
     m.emit(Op::kMul, S::rdst(w), S::rsrc(w), S::msrc(kg, S::swz_rep(1)));
 }
 
+// Quad corner e (e.x end, e.y side, booleans) of the segment clipped in k: q.x its t along the clipped segment,
+// q.y its 1 / w, q.z its clip parameter, q.w its w; returns the temp of its clip position. No length rejects (rj).
+// c0, c1: the vec4s of line_vs_params()
+uint32_t quad_corner(S::Module& m, const Clip& cl, uint32_t e, uint32_t k, S::Src c0, S::Src c1, bool zclip, bool halfz, bool zclamped) {
+    const uint32_t x = cl.x, rj = cl.rj, w = cl.w, r = cl.r, kg = cl.kg, q0 = cl.q0, q1 = cl.q1;
+    const uint32_t k01 = m.imm_f(0.0f, 1.0f, 0.5f, -1.0f);
+    const S::Src zero = S::msrc(k01, S::swz_rep(0)), one = S::msrc(k01, S::swz_rep(1)), half = S::msrc(k01, S::swz_rep(2));
+    const S::Src end = rs(e, 0);
+    // u = unit direction, n = normal times (half width + 1); no length rejects
+    const uint32_t d = m.temp(), n = m.temp(), p = m.temp();
+    m.emit(Op::kAdd, S::rdst(d, 0x3), S::rsrc(w, S::swz(2, 3, 2, 3)), S::neg(S::rsrc(w)));
+    m.emit(Op::kDp2, S::rdst(d, 0x4), S::rsrc(d), S::rsrc(d));
+    m.emit(Op::kSeq, S::rdst(x, 0x1), rs(d, 2), zero);
+    m.emit(Op::kSel, S::rdst(x, 0x1), rs(x, 0), one, zero);
+    m.emit(Op::kMax, S::rdst(rj, 0x1), rs(rj, 0), rs(x, 0));
+    m.emit(Op::kSqrt, S::rdst(d, 0x4), rs(d, 2));
+    m.emit(Op::kDiv, S::rdst(d, 0x3), S::rsrc(d), rs(d, 2));
+    m.emit(Op::kAdd, S::rdst(x, 0x1), S::swizzled(c1, S::swz_rep(2)), one);
+    m.emit(Op::kMul, S::rdst(n, 0x3), S::rsrc(d, S::swz(1, 0, 1, 0)), rs(x, 0));
+    m.emit(Op::kMov, S::rdst(n, 0x1), S::neg(rs(n, 0)));
+    // 1 / w (iw.x start, iw.y end) and normalized z (iw.z start, iw.w end) of the clipped ends
+    const uint32_t iw = m.temp();
+    m.emit(Op::kDiv, S::rdst(iw, 0x1), one, rs(q0, 3));
+    m.emit(Op::kDiv, S::rdst(iw, 0x2), one, rs(q1, 3));
+    m.emit(Op::kMul, S::rdst(iw, 0x4), rs(q0, 2), rs(iw, 0));
+    m.emit(Op::kMul, S::rdst(iw, 0x8), rs(q1, 2), rs(iw, 1));
+    // window corner: end + u or start - u, then -n (right) or +n (left), on the grid; not past an end where 1 / w
+    // falls below 1/64 of the end's (w > 0 clip) or, with clipped quads, the depth leaves the clip range
+    const bool zcut = zclip && !zclamped;
+    const uint32_t zt = m.temp(), kh = m.imm_f(1.0f / 64.0f, halfz ? 0.0f : -1.0f, 1.0f, 0.0f);
+    m.emit(Op::kSel, S::rdst(x, 0x3), end, S::rsrc(d), S::neg(S::rsrc(d)));
+    m.emit(Op::kDiv, S::rdst(zt, 0x1), one, rs(d, 2));
+    m.emit(Op::kAdd, S::rdst(zt, 0x2), rs(zt, 0), one);
+    m.emit(Op::kSel, S::rdst(zt, 0x1), end, rs(zt, 1), S::neg(rs(zt, 0)));
+    m.emit(Op::kAdd, S::rdst(zt, 0x2), rs(iw, 1), S::neg(rs(iw, 0)));
+    m.emit(Op::kMad, S::rdst(zt, 0x2), rs(zt, 0), rs(zt, 1), rs(iw, 0));
+    m.emit(Op::kSel, S::rdst(zt, 0x4), end, rs(iw, 1), rs(iw, 0));
+    m.emit(Op::kMul, S::rdst(zt, 0x4), rs(zt, 2), S::msrc(kh, S::swz_rep(0)));
+    m.emit(Op::kSlt, S::rdst(zt, 0x8), rs(zt, 1), rs(zt, 2));
+    if (zcut) {
+        m.emit(Op::kAdd, S::rdst(zt, 0x2), rs(iw, 3), S::neg(rs(iw, 2)));
+        m.emit(Op::kMad, S::rdst(zt, 0x1), rs(zt, 0), rs(zt, 1), rs(iw, 2));
+        m.emit(Op::kSlt, S::rdst(zt, 0x2), rs(zt, 0), S::msrc(kh, S::swz_rep(1)));
+        m.emit(Op::kSlt, S::rdst(zt, 0x4), S::msrc(kh, S::swz_rep(2)), rs(zt, 0));
+        // or by selects: booleans only as conditions on cores without integers
+        m.emit(Op::kSel, S::rdst(zt, 0x8), rs(zt, 3), one, zero);
+        m.emit(Op::kSel, S::rdst(zt, 0x8), rs(zt, 1), one, rs(zt, 3));
+        m.emit(Op::kSel, S::rdst(zt, 0x8), rs(zt, 2), one, rs(zt, 3));
+    }
+    m.emit(Op::kSel, S::rdst(x, 0x3), rs(zt, 3), zero, S::rsrc(x));
+    m.emit(Op::kSel, S::rdst(p, 0x3), end, S::rsrc(w, S::swz(2, 3, 2, 3)), S::rsrc(w));
+    m.emit(Op::kAdd, S::rdst(p, 0x3), S::rsrc(p), S::rsrc(x));
+    m.emit(Op::kSel, S::rdst(x, 0x3), rs(e, 1), S::rsrc(n), S::neg(S::rsrc(n)));
+    m.emit(Op::kAdd, S::rdst(p, 0x3), S::rsrc(p), S::rsrc(x));
+    m.emit(Op::kMul, S::rdst(x), S::rsrc(p, S::swz(0, 1, 0, 1)), S::msrc(kg, S::swz_rep(0)));
+    round_away(m, p, x, r, half);
+    m.emit(Op::kMul, S::rdst(p, 0x3), S::rsrc(p), S::msrc(kg, S::swz_rep(1)));
+    // the corner's t = (p - start).u / length (GL 4.6 equation 14.5); 1 / w and window z are linear in t, the
+    // values at the clip parameter t (1 / w end) / (1 / w corner)
+    m.emit(Op::kAdd, S::rdst(x, 0x3), S::rsrc(p), S::neg(S::rsrc(w)));
+    m.emit(Op::kDp2, S::rdst(k, 0x1), S::rsrc(x), S::rsrc(d));
+    m.emit(Op::kDiv, S::rdst(k, 0x1), rs(k, 0), rs(d, 2));
+    m.emit(Op::kAdd, S::rdst(x, 0x1), rs(iw, 1), S::neg(rs(iw, 0)));
+    m.emit(Op::kMad, S::rdst(k, 0x2), rs(k, 0), rs(x, 0), rs(iw, 0));
+    m.emit(Op::kMul, S::rdst(x, 0x1), rs(k, 0), rs(iw, 1));
+    m.emit(Op::kDiv, S::rdst(k, 0x4), rs(x, 0), rs(k, 1));
+    m.emit(Op::kDiv, S::rdst(k, 0x8), one, rs(k, 1));
+    m.emit(Op::kAdd, S::rdst(x, 0x1), rs(iw, 3), S::neg(rs(iw, 2)));
+    m.emit(Op::kMad, S::rdst(iw, 0x4), rs(k, 0), rs(x, 0), rs(iw, 2));
+    // the grid may leave such a corner just past the plane
+    if (zcut) {
+        m.emit(Op::kMax, S::rdst(iw, 0x4), rs(iw, 2), S::msrc(kh, S::swz_rep(1)));
+        m.emit(Op::kMin, S::rdst(iw, 0x4), rs(iw, 2), S::msrc(kh, S::swz_rep(2)));
+    }
+    // clip position of the corner at its own z and w
+    m.emit(Op::kAdd, S::rdst(p, 0x3), S::rsrc(p), S::neg(S::swizzled(c0, S::swz(2, 3, 2, 3))));
+    m.emit(Op::kMul, S::rdst(p, 0x3), S::rsrc(p), c1);
+    m.emit(Op::kMul, S::rdst(p, 0x3), S::rsrc(p), rs(k, 3));
+    m.emit(Op::kMul, S::rdst(p, 0x4), rs(iw, 2), rs(k, 3));
+    m.emit(Op::kMov, S::rdst(p, 0x8), rs(k, 3));
+    return p;
+}
+
+// dst = the value of a / b at the quad corner of q (quad_corner), perspective-correct unless noperspective
+void quad_value(S::Module& m, const Clip& cl, uint32_t q, S::Dst dst, S::Src a, S::Src b, bool noperspective) {
+    const uint8_t mask = dst.mask;
+    lerp_at(m, cl.x, cl.t, cl.r, a, b, 0, cl.lo, mask);
+    lerp_at(m, cl.x, cl.t, cl.c, a, b, 1, cl.hi, mask);
+    m.emit(Op::kAdd, S::rdst(cl.x, mask), S::rsrc(cl.c), S::neg(S::rsrc(cl.r)));
+    m.emit(Op::kMad, dst, S::rsrc(cl.x), rs(q, noperspective ? 0 : 2), S::rsrc(cl.r));
+}
+
 } // namespace
 
 bool line_pull_format(abi::PipeFmt f) {
@@ -391,12 +483,10 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
     const S::Src c0 = S::csrc(o.binding, 0), c1 = S::csrc(o.binding, 1);
     const S::Src pa = S::rsrc(oa[pos]), pb = S::rsrc(ob[pos]);
     const uint32_t k01 = m.imm_f(0.0f, 1.0f, 0.5f, -1.0f);
-    const S::Src zero = S::msrc(k01, S::swz_rep(0)), one = S::msrc(k01, S::swz_rep(1)), half = S::msrc(k01, S::swz_rep(2));
+    const S::Src zero = S::msrc(k01, S::swz_rep(0)), half = S::msrc(k01, S::swz_rep(2));
     Clip cl = clip_temps(m);
     clip_segment(m, cl, pa, pb, c0, o.zclip, o.halfz, o.subpixel_bits);
-    const uint32_t t = cl.t, c = cl.c, x = cl.x, lo = cl.lo, hi = cl.hi, rj = cl.rj, w = cl.w, r = cl.r, kg = cl.kg;
-    const uint32_t q0 = cl.q0, q1 = cl.q1;
-    auto lerp = [&](uint32_t dst, S::Src a, S::Src b, uint32_t at, uint32_t moved, uint8_t mask) { lerp_at(m, x, t, dst, a, b, at, moved, mask); };
+    const uint32_t x = cl.x, rj = cl.rj, w = cl.w;
     m.emit(Op::kMov, S::odst(seg), S::rsrc(w));
 
     // corner: e.x end, e.y side (quads: c = end + 2 side), as booleans
@@ -414,78 +504,7 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
     // quads: k.x = the corner's t along the clipped segment, k.y = its 1 / w, k.z = its clip parameter, k.w = its w
     const uint32_t k = m.temp();
     if (o.quad) {
-        // u = unit direction, n = normal times (half width + 1); no length rejects
-        const uint32_t d = m.temp(), n = m.temp(), p = m.temp();
-        m.emit(Op::kAdd, S::rdst(d, 0x3), S::rsrc(w, S::swz(2, 3, 2, 3)), S::neg(S::rsrc(w)));
-        m.emit(Op::kDp2, S::rdst(d, 0x4), S::rsrc(d), S::rsrc(d));
-        m.emit(Op::kSeq, S::rdst(x, 0x1), rs(d, 2), zero);
-        m.emit(Op::kSel, S::rdst(x, 0x1), rs(x, 0), one, zero);
-        m.emit(Op::kMax, S::rdst(rj, 0x1), rs(rj, 0), rs(x, 0));
-        m.emit(Op::kSqrt, S::rdst(d, 0x4), rs(d, 2));
-        m.emit(Op::kDiv, S::rdst(d, 0x3), S::rsrc(d), rs(d, 2));
-        m.emit(Op::kAdd, S::rdst(x, 0x1), S::swizzled(c1, S::swz_rep(2)), one);
-        m.emit(Op::kMul, S::rdst(n, 0x3), S::rsrc(d, S::swz(1, 0, 1, 0)), rs(x, 0));
-        m.emit(Op::kMov, S::rdst(n, 0x1), S::neg(rs(n, 0)));
-        // 1 / w (iw.x start, iw.y end) and normalized z (iw.z start, iw.w end) of the clipped ends
-        const uint32_t iw = m.temp();
-        m.emit(Op::kDiv, S::rdst(iw, 0x1), one, rs(q0, 3));
-        m.emit(Op::kDiv, S::rdst(iw, 0x2), one, rs(q1, 3));
-        m.emit(Op::kMul, S::rdst(iw, 0x4), rs(q0, 2), rs(iw, 0));
-        m.emit(Op::kMul, S::rdst(iw, 0x8), rs(q1, 2), rs(iw, 1));
-        // window corner: end + u or start - u, then -n (right) or +n (left), on the grid; not past an end where 1 / w
-        // falls below 1/64 of the end's (w > 0 clip) or, with clipped quads, the depth leaves the clip range
-        const bool zcut = o.zclip && !o.zclamped;
-        const uint32_t zt = m.temp(), kh = m.imm_f(1.0f / 64.0f, o.halfz ? 0.0f : -1.0f, 1.0f, 0.0f);
-        m.emit(Op::kSel, S::rdst(x, 0x3), end, S::rsrc(d), S::neg(S::rsrc(d)));
-        m.emit(Op::kDiv, S::rdst(zt, 0x1), one, rs(d, 2));
-        m.emit(Op::kAdd, S::rdst(zt, 0x2), rs(zt, 0), one);
-        m.emit(Op::kSel, S::rdst(zt, 0x1), end, rs(zt, 1), S::neg(rs(zt, 0)));
-        m.emit(Op::kAdd, S::rdst(zt, 0x2), rs(iw, 1), S::neg(rs(iw, 0)));
-        m.emit(Op::kMad, S::rdst(zt, 0x2), rs(zt, 0), rs(zt, 1), rs(iw, 0));
-        m.emit(Op::kSel, S::rdst(zt, 0x4), end, rs(iw, 1), rs(iw, 0));
-        m.emit(Op::kMul, S::rdst(zt, 0x4), rs(zt, 2), S::msrc(kh, S::swz_rep(0)));
-        m.emit(Op::kSlt, S::rdst(zt, 0x8), rs(zt, 1), rs(zt, 2));
-        if (zcut) {
-            m.emit(Op::kAdd, S::rdst(zt, 0x2), rs(iw, 3), S::neg(rs(iw, 2)));
-            m.emit(Op::kMad, S::rdst(zt, 0x1), rs(zt, 0), rs(zt, 1), rs(iw, 2));
-            m.emit(Op::kSlt, S::rdst(zt, 0x2), rs(zt, 0), S::msrc(kh, S::swz_rep(1)));
-            m.emit(Op::kSlt, S::rdst(zt, 0x4), S::msrc(kh, S::swz_rep(2)), rs(zt, 0));
-            // or by selects: booleans only as conditions on cores without integers
-            m.emit(Op::kSel, S::rdst(zt, 0x8), rs(zt, 3), one, zero);
-            m.emit(Op::kSel, S::rdst(zt, 0x8), rs(zt, 1), one, rs(zt, 3));
-            m.emit(Op::kSel, S::rdst(zt, 0x8), rs(zt, 2), one, rs(zt, 3));
-        }
-        m.emit(Op::kSel, S::rdst(x, 0x3), rs(zt, 3), zero, S::rsrc(x));
-        m.emit(Op::kSel, S::rdst(p, 0x3), end, S::rsrc(w, S::swz(2, 3, 2, 3)), S::rsrc(w));
-        m.emit(Op::kAdd, S::rdst(p, 0x3), S::rsrc(p), S::rsrc(x));
-        m.emit(Op::kSel, S::rdst(x, 0x3), rs(e, 1), S::rsrc(n), S::neg(S::rsrc(n)));
-        m.emit(Op::kAdd, S::rdst(p, 0x3), S::rsrc(p), S::rsrc(x));
-        m.emit(Op::kMul, S::rdst(x), S::rsrc(p, S::swz(0, 1, 0, 1)), S::msrc(kg, S::swz_rep(0)));
-        round_away(m, p, x, r, half);
-        m.emit(Op::kMul, S::rdst(p, 0x3), S::rsrc(p), S::msrc(kg, S::swz_rep(1)));
-        // the corner's t = (p - start).u / length (GL 4.6 equation 14.5); 1 / w and window z are linear in t, the
-        // values at the clip parameter t (1 / w end) / (1 / w corner)
-        m.emit(Op::kAdd, S::rdst(x, 0x3), S::rsrc(p), S::neg(S::rsrc(w)));
-        m.emit(Op::kDp2, S::rdst(k, 0x1), S::rsrc(x), S::rsrc(d));
-        m.emit(Op::kDiv, S::rdst(k, 0x1), rs(k, 0), rs(d, 2));
-        m.emit(Op::kAdd, S::rdst(x, 0x1), rs(iw, 1), S::neg(rs(iw, 0)));
-        m.emit(Op::kMad, S::rdst(k, 0x2), rs(k, 0), rs(x, 0), rs(iw, 0));
-        m.emit(Op::kMul, S::rdst(x, 0x1), rs(k, 0), rs(iw, 1));
-        m.emit(Op::kDiv, S::rdst(k, 0x4), rs(x, 0), rs(k, 1));
-        m.emit(Op::kDiv, S::rdst(k, 0x8), one, rs(k, 1));
-        m.emit(Op::kAdd, S::rdst(x, 0x1), rs(iw, 3), S::neg(rs(iw, 2)));
-        m.emit(Op::kMad, S::rdst(iw, 0x4), rs(k, 0), rs(x, 0), rs(iw, 2));
-        // the grid may leave such a corner just past the plane
-        if (zcut) {
-            m.emit(Op::kMax, S::rdst(iw, 0x4), rs(iw, 2), S::msrc(kh, S::swz_rep(1)));
-            m.emit(Op::kMin, S::rdst(iw, 0x4), rs(iw, 2), S::msrc(kh, S::swz_rep(2)));
-        }
-        // clip position of the corner at its own z and w
-        m.emit(Op::kAdd, S::rdst(p, 0x3), S::rsrc(p), S::neg(S::swizzled(c0, S::swz(2, 3, 2, 3))));
-        m.emit(Op::kMul, S::rdst(p, 0x3), S::rsrc(p), c1);
-        m.emit(Op::kMul, S::rdst(p, 0x3), S::rsrc(p), rs(k, 3));
-        m.emit(Op::kMul, S::rdst(p, 0x4), rs(iw, 2), rs(k, 3));
-        m.emit(Op::kMov, S::rdst(p, 0x8), rs(k, 3));
+        const uint32_t p = quad_corner(m, cl, e, k, c0, c1, o.zclip, o.halfz, o.zclamped);
         if (rr != S::kNoRel) m.emit(Op::kMax, S::rdst(rj, 0x1), rs(rj, 0), rs(rr, 0));
         m.emit(Op::kSlt, S::rdst(x, 0x1), zero, rs(rj, 0));
         m.emit(Op::kSel, S::odst(pos), rs(x, 0), S::msrc(k01, S::swz(0, 0, 0, 3)), S::rsrc(p));
@@ -506,10 +525,7 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
             m.emit(Op::kSel, S::odst(i, io.mask), end, S::rsrc(ob[i]), S::rsrc(oa[i]));
             continue;
         }
-        lerp(r, S::rsrc(oa[i]), S::rsrc(ob[i]), 0, lo, io.mask);
-        lerp(c, S::rsrc(oa[i]), S::rsrc(ob[i]), 1, hi, io.mask);
-        m.emit(Op::kAdd, S::rdst(x, io.mask), S::rsrc(c), S::neg(S::rsrc(r)));
-        m.emit(Op::kMad, S::odst(i, io.mask), S::rsrc(x), rs(k, io.interp == S::Interp::kNoPerspective ? 0 : 2), S::rsrc(r));
+        quad_value(m, cl, k, S::odst(i, io.mask), S::rsrc(oa[i]), S::rsrc(ob[i]), io.interp == S::Interp::kNoPerspective);
     }
     return !m.failed();
 }
@@ -533,9 +549,10 @@ bool line_gs(const S::Module& in, const LineGs& o, S::Module& m) {
         if (io.sem == S::Sem::kGeneric && (io.index == kLineSegVarying || io.index == kLineCountVarying)) return false;
         if (io.sem == S::Sem::kPosition) pos = i;
     }
-    const uint32_t mv = nv > 1 ? 2 * (nv - 1) : 2;
+    const uint32_t per = o.quad ? 4 : 2, mv = nv > 1 ? per * (nv - 1) : per;
     if (pos == S::kNoRel || n + 2 > S::kMaxIo || mv > S::kMaxGsVertices) return false;
     m.gs_max_vertices = static_cast<uint16_t>(mv);
+    if (o.quad) m.gs_out = S::GsPrim::kTriangles;
     const uint32_t seg = m.output(S::Sem::kGeneric, kLineSegVarying), cnt = m.output(S::Sem::kGeneric, kLineCountVarying, 0x1);
     m.cbuf(o.binding, kLineVsVec4s);
     // the user's outputs go to cur; prev holds the vertex before; v.x = a vertex before, .y counter, .z vertices
@@ -562,13 +579,62 @@ bool line_gs(const S::Module& in, const LineGs& o, S::Module& m) {
             m.emit(Op::kAdd, S::rdst(v, 0x4), rs(v, 2), one);
             m.emit(Op::kIf, {}, rs(v, 0));
             clip_segment(m, cl, S::rsrc(prev + pos), S::rsrc(cur + pos), S::csrc(o.binding, 0), o.zclip, o.halfz, o.subpixel_bits);
+            const uint32_t w = cl.w;
+            if (o.quad) { // no length rejects
+                m.emit(Op::kAdd, S::rdst(a, 0x3), S::rsrc(w, S::swz(2, 3, 2, 3)), S::neg(S::rsrc(w)));
+                m.emit(Op::kDp2, S::rdst(a, 0x4), S::rsrc(a), S::rsrc(a));
+                m.emit(Op::kSeq, S::rdst(a, 0x1), rs(a, 2), zero);
+                m.emit(Op::kSel, S::rdst(a, 0x1), rs(a, 0), one, zero);
+                m.emit(Op::kMax, S::rdst(cl.rj, 0x1), rs(cl.rj, 0), rs(a, 0));
+            }
             m.emit(Op::kSlt, S::rdst(a, 0x1), rs(cl.rj, 0), half);
             m.emit(Op::kIf, {}, rs(a, 0));
+            if (o.quad) {
+                // corners 0 to 3: c = end + 2 side, a triangle strip as line_vs's
+                const uint32_t cc = m.temp(), e = m.temp(), q = m.temp();
+                m.emit(Op::kMov, S::rdst(cc, 0x1), zero);
+                m.emit(Op::kLoop);
+                m.emit(Op::kSlt, S::rdst(e, 0x1), S::msrc(m.imm_f(3.5f, 3.5f, 3.5f, 3.5f), S::swz_rep(0)), rs(cc, 0));
+                m.emit(Op::kIf, {}, rs(e, 0));
+                m.emit(Op::kBreak);
+                m.emit(Op::kEndIf);
+                m.emit(Op::kMul, S::rdst(e, 0x3), rs(cc, 0), half);
+                m.emit(Op::kFract, S::rdst(e, 0x1), rs(e, 0));
+                m.emit(Op::kAdd, S::rdst(e, 0x1), rs(e, 0), rs(e, 0));
+                m.emit(Op::kFloor, S::rdst(e, 0x2), rs(e, 1));
+                m.emit(Op::kSlt, S::rdst(e, 0x3), half, S::rsrc(e));
+                const uint32_t cp = quad_corner(m, cl, e, q, S::csrc(o.binding, 0), S::csrc(o.binding, 1), o.zclip, o.halfz, o.zclamped);
+                for (uint32_t i = 0; i < n; ++i) {
+                    const S::Io& io = gs->outputs[i];
+                    const S::Dst d = S::odst(i, io.mask);
+                    const bool fl = (i < 64 && (o.flat >> i & 1)) || io.sem == S::Sem::kPrimitiveId || io.sem == S::Sem::kLayer ||
+                                    io.sem == S::Sem::kViewport || io.sem == S::Sem::kPointSize;
+                    if (i == pos) m.emit(Op::kMov, d, S::rsrc(cp));
+                    else if (fl) m.emit(Op::kMov, d, S::rsrc((o.first ? prev : cur) + i));
+                    else quad_value(m, cl, q, d, S::rsrc(prev + i), S::rsrc(cur + i), io.interp == S::Interp::kNoPerspective);
+                }
+                m.emit(Op::kMov, S::odst(seg), S::rsrc(w));
+                m.emit(Op::kMov, S::odst(cnt, 0x1), rs(v, 1));
+                m.emit(Op::kEmit);
+                m.emit(Op::kAdd, S::rdst(cc, 0x1), rs(cc, 0), one);
+                m.emit(Op::kEndLoop);
+                m.emit(Op::kEndPrim);
+                // the counter goes on by the segment's length
+                m.emit(Op::kAdd, S::rdst(a, 0x3), S::rsrc(w, S::swz(2, 3, 2, 3)), S::neg(S::rsrc(w)));
+                m.emit(Op::kDp2, S::rdst(a, 0x1), S::rsrc(a), S::rsrc(a));
+                m.emit(Op::kSqrt, S::rdst(a, 0x2), rs(a, 0));
+                m.emit(Op::kAdd, S::rdst(v, 0x2), rs(v, 1), rs(a, 1));
+                m.emit(Op::kEndIf);
+                m.emit(Op::kEndIf);
+                for (uint32_t i = 0; i < n; ++i) m.emit(Op::kMov, S::rdst(prev + i), S::rsrc(cur + i));
+                m.emit(Op::kMov, S::rdst(v, 0x1), one);
+                m.emit(Op::kEndIf);
+                continue;
+            }
             outs(prev);
             outs(cur);
             m.emit(Op::kEndPrim);
             // the counter goes on by the segment's major axis pixels (geom_rules line_span)
-            const uint32_t w = cl.w;
             m.emit(Op::kAdd, S::rdst(a, 0x3), S::rsrc(w, S::swz(2, 3, 2, 3)), S::neg(S::rsrc(w)));
             m.emit(Op::kSlt, S::rdst(a, 0x4), S::abs(rs(a, 0)), S::abs(rs(a, 1)));
             m.emit(Op::kSel, S::rdst(p, 0x3), rs(a, 2), S::rsrc(w, S::swz(1, 3, 1, 3)), S::rsrc(w, S::swz(0, 2, 0, 2)));
