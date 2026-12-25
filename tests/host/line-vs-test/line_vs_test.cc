@@ -42,6 +42,7 @@ struct Stats {
     uint32_t scenes = 0, smooth = 0, stipple = 0, both = 0, clipped = 0, pixels = 0, differ = 0, worst = 0, declined = 0, instanced = 0;
     uint32_t counted = 0; // stippled with kLineCountVarying
     uint32_t indexed = 0, restarts = 0;
+    uint32_t gs = 0, gs_clipped = 0, gs_dropped = 0, gs_differ = 0; // geometry shader strips through line_gs()
 };
 
 // VS: position from attribute 0, colour from attribute 1 scaled by a uniform and a branch; FS: the colour, a flat
@@ -667,6 +668,89 @@ void pulls(std::mt19937& rng) {
 
 } // namespace
 
+// Geometry shader strips of line_gs() / line_fs(count) against the software pipe's stippled strips: strips of several
+// segments with EndPrim between, vertices past max_vertices, some beyond the view
+void gs_scene(std::mt19937& rng, Stats& stats) {
+    auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
+    auto unit = [&]() { return static_cast<float>(rng() % 1024) / 1023.0f; };
+    std::vector<uint8_t> ref(kVram, 0), got(kVram, 0);
+    P::State st;
+    st.color[0].mem = {kColor, uint64_t{kW} * kH * 4}, st.color[0].fmt = F::kB8G8R8A8Unorm;
+    st.color[0].width = kW, st.color[0].height = kH, st.color[0].pitch = kW * 4, st.ncolor = 1;
+    st.vp = {0, 0, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
+    st.rs.subpixel_bits = 4;
+    st.rs.flags = abi::kPipeRsLineStipple | (rnd(4) == 0 ? abi::kPipeRsClipHalfZ : 0u) | (rnd(5) == 0 ? abi::kPipeRsDepthClamp : 0u);
+    st.rs.line_width = static_cast<float>(1 + rnd(3));
+    st.rs.line_factor = static_cast<uint16_t>(1 + (rnd(2) ? rnd(3) : rnd(256))), st.rs.line_pattern = static_cast<uint16_t>(rng() | 1);
+    S::Module vs, gs, fs;
+    vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment, gs.stage = S::Stage::kGeometry;
+    const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1);
+    const uint32_t vpos = vs.output(S::Sem::kPosition), vcol = vs.output(S::Sem::kGeneric, 0);
+    vs.emit(S::Op::kMov, S::odst(vpos), S::isrc(a0));
+    vs.emit(S::Op::kMov, S::odst(vcol), S::isrc(a1));
+    const uint32_t fc = fs.input(S::Sem::kGeneric, 0), fo = fs.output(S::Sem::kColor, 0);
+    fs.emit(S::Op::kMov, S::odst(fo), S::isrc(fc));
+    const bool far = rnd(4) == 0;
+    gs.gs_in = S::GsPrim::kLines, gs.gs_out = S::GsPrim::kLines, gs.gs_max_vertices = static_cast<uint16_t>(2 + rnd(7));
+    const uint32_t ipos = gs.input(S::Sem::kPosition), icol = gs.input(S::Sem::kGeneric, 0);
+    const uint32_t opos = gs.output(S::Sem::kPosition), ocol = gs.output(S::Sem::kGeneric, 0);
+    const uint32_t ne = gs.gs_max_vertices + rnd(3);
+    stats.gs_dropped += ne > gs.gs_max_vertices;
+    for (uint32_t e = 0; e < ne; ++e) {
+        const float m = far ? 1.0f : 0.25f;
+        const float dx = (static_cast<float>(rnd(129)) / 64.0f - 1.0f) * m, dy = (static_cast<float>(rnd(129)) / 64.0f - 1.0f) * m;
+        const uint32_t j = rnd(2);
+        gs.emit(S::Op::kAdd, S::odst(opos), S::gsrc(j, ipos), S::msrc(gs.imm_f(dx, dy, 0.0f, 0.0f)));
+        gs.emit(S::Op::kMul, S::odst(ocol), S::gsrc(j, icol), S::msrc(gs.imm_f(unit(), unit(), unit(), 1.0f)));
+        gs.emit(S::Op::kEmit);
+        if (rnd(4) == 0) gs.emit(S::Op::kEndPrim);
+    }
+    gs.emit(S::Op::kRet);
+    const uint32_t nv = 2 * (1 + rnd(4));
+    std::vector<Vtx> v(nv);
+    for (Vtx& x : v) {
+        const float m = far ? 1.4f : 0.7f;
+        x.pos[0] = (static_cast<float>(rnd(1025)) / 512.0f - 1.0f) * m, x.pos[1] = (static_cast<float>(rnd(1025)) / 512.0f - 1.0f) * m;
+        x.pos[2] = unit() * 1.6f - 0.8f, x.pos[3] = 1.0f;
+        for (float& c : x.col) c = unit();
+    }
+    stats.gs_clipped += far;
+    std::memcpy(ref.data() + kVb, v.data(), nv * sizeof(Vtx)), std::memcpy(got.data() + kVb, v.data(), nv * sizeof(Vtx));
+    st.vb[0].mem = {kVb, uint64_t{nv} * sizeof(Vtx)}, st.vb[0].stride = sizeof(Vtx);
+    st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.attrib[1] = {1, 0, F::kR32G32B32A32Float, 16}, st.nattrib = 2;
+    st.vs_ir = &vs, st.gs_ir = &gs, st.fs_ir = &fs;
+    P::Draw dr;
+    dr.prim = abi::PipePrim::kLines, dr.count = nv;
+    P::Clear cl;
+    cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+    check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), st, cl) && gpu::sw::sw_pipe_clear(got.data(), got.size(), st, cl), "gs clear");
+    check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), st, dr), "gs reference draw");
+    U::LineGs lo;
+    lo.halfz = st.rs.flags & abi::kPipeRsClipHalfZ, lo.zclip = !(st.rs.flags & abi::kPipeRsDepthClamp), lo.subpixel_bits = 4;
+    S::Module xgs, xfs;
+    uint16_t fb = 0;
+    if (!U::line_gs(gs, lo, xgs) || !U::line_fs(fs, false, true, xfs, &fb, true)) return check(false, "gs line modules");
+    check(S::validate(xgs) && S::validate(xfs), "gs line modules validate");
+    uint32_t vp[4 * U::kLineVsVec4s], fp[4 * U::kLineFsVec4s];
+    U::line_vs_params(st.vp, st.rs.line_width, vp);
+    U::line_fs_params(st.rs.line_factor, st.rs.line_pattern, st.rs.line_width, fp);
+    P::State xs = st;
+    xs.gs_ir = &xgs, xs.fs_ir = &xfs, xs.rs.flags &= ~abi::kPipeRsLineStipple;
+    xs.cb[P::kStageGs][0].cpu = reinterpret_cast<const uint8_t*>(vp), xs.cb[P::kStageGs][0].bytes = sizeof(vp);
+    xs.cb[P::kStageFs][fb].cpu = reinterpret_cast<const uint8_t*>(fp), xs.cb[P::kStageFs][fb].bytes = sizeof(fp);
+    check(gpu::sw::sw_pipe_draw(got.data(), got.size(), xs, dr), "gs draw");
+    uint32_t bad = 0, first = ~0u;
+    for (uint32_t i = 0; i < kW * kH; ++i)
+        if (std::memcmp(&got[kColor + 4 * i], &ref[kColor + 4 * i], 4)) bad += 1, first = first == ~0u ? i : first;
+    ++stats.gs, stats.gs_differ += bad;
+    check(bad == 0, "line_gs strips match", bad, first);
+    if (bad && g_fails <= 20)
+        std::printf("  gs scene %u: width %g factor %u pattern 0x%x flags 0x%x max %u emits %u far %u, first (%u, %u) got 0x%08x want 0x%08x\n",
+                    stats.gs, st.rs.line_width, st.rs.line_factor, st.rs.line_pattern, st.rs.flags, gs.gs_max_vertices, ne, far,
+                    first % kW, first / kW, *reinterpret_cast<const uint32_t*>(&got[kColor + 4 * first]),
+                    *reinterpret_cast<const uint32_t*>(&ref[kColor + 4 * first]));
+}
+
 int main(int argc, char** argv) {
     const uint32_t n = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 400;
     std::mt19937 rng(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 5);
@@ -676,10 +760,13 @@ int main(int argc, char** argv) {
     pulls(rng);
     for (uint32_t i = 0; i < n; ++i) scene(rng, st);
     directed(rng, st);
+    for (uint32_t i = 0; i < n / 2; ++i) gs_scene(rng, st);
     std::printf("scenes %u (smooth %u, stippled %u, both %u, counted %u, beyond the view %u, instanced %u, indexed %u, restarted %u): %u of %u "
                 "pixels apart, at most %u\n",
                 st.scenes, st.smooth, st.stipple, st.both, st.counted, st.clipped, st.instanced, st.indexed, st.restarts, st.differ,
                 st.pixels, st.worst);
+    std::printf("geometry shader strips %u (beyond the view %u, vertices dropped %u): %u pixels apart\n", st.gs, st.gs_clipped, st.gs_dropped,
+                st.gs_differ);
     std::printf("%s: %d checks, %d failed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

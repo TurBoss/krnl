@@ -70,6 +70,19 @@ void line_vs_params(const pipe::Viewport& vp, float width, uint32_t* w, uint32_t
 // relative input or output addressing, returns inside loops.
 bool line_vs(const gpu::shader::Module& vs, const LineVs& o, gpu::shader::Module& out);
 
+// Geometry module of gs for stippled line strips drawn with line_fs(count) by a rasterizer whose counter does not
+// restart per strip: each segment of an output strip is a strip of its own, both ends with the flat kLineSegVarying
+// of the clipped segment (as line_vs) and kLineCountVarying, the major axis pixels of the strip's segments before it
+// (geom_rules line_span). Its max_vertices are 2 (max_vertices - 1). Constants of line_vs_params() at binding.
+// False for other output primitives than line strips, output reads, relative output addressing, too many outputs or
+// vertices.
+struct LineGs {
+    bool halfz = false, zclip = true;
+    uint32_t subpixel_bits = 4; // as LineVs
+    uint16_t binding = 0;
+};
+bool line_gs(const gpu::shader::Module& gs, const LineGs& o, gpu::shader::Module& out);
+
 // vec4 0-3: the 16 stipple pattern bits as 0.0 / 1.0, vec4 4 = (factor, 1 / factor, half width, 0); factor at least 1
 void line_fs_params(uint32_t factor, uint32_t pattern, float width, uint32_t* w);
 

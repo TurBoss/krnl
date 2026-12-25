@@ -159,6 +159,99 @@ bool pull_attr(S::Module& m, abi::PipeFmt f, uint8_t unit, S::Src vtx, S::Src c,
     return true;
 }
 
+struct Clip {
+    uint32_t da, db, t, c, x, lo, hi, rj, q0, q1, w, r, kg;
+};
+
+Clip clip_temps(S::Module& m) {
+    Clip k;
+    k.da = m.temp(), k.db = m.temp(), k.t = m.temp(), k.c = m.temp(), k.x = m.temp(), k.lo = m.temp(), k.hi = m.temp();
+    k.rj = m.temp(), k.q0 = m.temp(), k.q1 = m.temp(), k.w = m.temp(), k.r = m.temp(), k.kg = 0;
+    return k;
+}
+
+// dst = a + (b - a) t.at of each value at a clipped end (moved.z), else the end
+void lerp_at(S::Module& m, uint32_t x, uint32_t t, uint32_t dst, S::Src a, S::Src b, uint32_t at, uint32_t moved, uint8_t mask) {
+    m.emit(Op::kAdd, S::rdst(x, mask), b, S::neg(a));
+    m.emit(Op::kMul, S::rdst(x, mask), S::rsrc(x), rs(t, static_cast<uint8_t>(at)));
+    m.emit(Op::kAdd, S::rdst(x, mask), S::rsrc(x), a);
+    m.emit(Op::kSel, S::rdst(dst, mask), rs(moved, 2), S::rsrc(x), at ? b : a);
+}
+
+// Segment pa-pb clipped in the temps of k as GL clips lines: rj.x > 0 rejects, t.xy the parameters of the clipped
+// ends, lo.z / hi.z whether they moved, q0 / q1 their clip positions, w their window positions on the grid (start
+// .xy, end .zw); c0 the viewport vec4 of line_vs_params()
+void clip_segment(S::Module& m, Clip& k, S::Src pa, S::Src pb, S::Src c0, bool zclip, bool halfz, uint32_t subpixel_bits) {
+    const uint32_t k01 = m.imm_f(0.0f, 1.0f, 0.5f, -1.0f), ksg = m.imm_f(1.0f, -1.0f, 1.0f, -1.0f);
+    const S::Src zero = S::msrc(k01, S::swz_rep(0)), one = S::msrc(k01, S::swz_rep(1)), half = S::msrc(k01, S::swz_rep(2));
+    const uint32_t da = k.da, db = k.db, t = k.t, c = k.c, x = k.x, lo = k.lo, hi = k.hi, rj = k.rj;
+    const uint32_t q0 = k.q0, q1 = k.q1, w = k.w, r = k.r;
+    uint32_t& kg = k.kg;
+    // Plane distances of both ends, (x + w, w - x, y + w, w - y), then (near, far, w - min, w - min); a segment
+    // outside one plane is rejected, else clipped to [lo, hi] along it (the software pipe's line_prim)
+    for (uint32_t g = 0; g < 2; ++g) {
+        for (uint32_t e = 0; e < 2; ++e) {
+            const S::Src p = e ? pb : pa;
+            const uint32_t d = e ? db : da;
+            if (!g) {
+                m.emit(Op::kMad, S::rdst(d), S::swizzled(p, S::swz(0, 0, 1, 1)), S::msrc(ksg), rep(p, 3));
+                continue;
+            }
+            if (zclip && halfz) m.emit(Op::kMov, S::rdst(d, 0x1), rep(p, 2));
+            else if (zclip) m.emit(Op::kAdd, S::rdst(d, 0x1), rep(p, 2), rep(p, 3));
+            if (zclip) m.emit(Op::kAdd, S::rdst(d, 0x2), rep(p, 3), S::neg(rep(p, 2)));
+            else m.emit(Op::kMov, S::rdst(d, 0x3), one);
+            m.emit(Op::kAdd, S::rdst(d, 0xc), rep(p, 3), S::msrc(m.imm_f(-kWMin, -kWMin, -kWMin, -kWMin)));
+        }
+        m.emit(Op::kMax, S::rdst(x), S::rsrc(da), S::rsrc(db));
+        m.emit(Op::kSlt, S::rdst(x), S::rsrc(x), zero);
+        m.emit(Op::kSel, S::rdst(x), S::rsrc(x), one, zero);
+        if (g) m.emit(Op::kMax, S::rdst(rj), S::rsrc(rj), S::rsrc(x));
+        else m.emit(Op::kMov, S::rdst(rj), S::rsrc(x));
+        m.emit(Op::kAdd, S::rdst(c), S::rsrc(da), S::neg(S::rsrc(db)));
+        m.emit(Op::kDiv, S::rdst(c), S::rsrc(da), S::rsrc(c));
+        m.emit(Op::kSlt, S::rdst(x), S::rsrc(da), zero);
+        m.emit(Op::kSel, S::rdst(x), S::rsrc(x), S::rsrc(c), zero);
+        if (g) m.emit(Op::kMax, S::rdst(lo), S::rsrc(lo), S::rsrc(x));
+        else m.emit(Op::kMov, S::rdst(lo), S::rsrc(x));
+        m.emit(Op::kSlt, S::rdst(x), S::rsrc(db), zero);
+        m.emit(Op::kSel, S::rdst(x), S::rsrc(x), S::rsrc(c), one);
+        if (g) m.emit(Op::kMin, S::rdst(hi), S::rsrc(hi), S::rsrc(x));
+        else m.emit(Op::kMov, S::rdst(hi), S::rsrc(x));
+    }
+    // t.x = start parameter, t.y = end parameter; rj.x > 0 rejects
+    m.emit(Op::kMax, S::rdst(lo, 0x3), S::rsrc(lo), S::rsrc(lo, S::swz(2, 3, 2, 3)));
+    m.emit(Op::kMax, S::rdst(t, 0x1), rs(lo, 0), rs(lo, 1));
+    m.emit(Op::kMin, S::rdst(hi, 0x3), S::rsrc(hi), S::rsrc(hi, S::swz(2, 3, 2, 3)));
+    m.emit(Op::kMin, S::rdst(t, 0x2), rs(hi, 0), rs(hi, 1));
+    m.emit(Op::kMax, S::rdst(rj, 0x3), S::rsrc(rj), S::rsrc(rj, S::swz(2, 3, 2, 3)));
+    m.emit(Op::kMax, S::rdst(rj, 0x1), rs(rj, 0), rs(rj, 1));
+    m.emit(Op::kSlt, S::rdst(x, 0x1), rs(t, 0), rs(t, 1));
+    m.emit(Op::kSel, S::rdst(x, 0x1), rs(x, 0), zero, one);
+    m.emit(Op::kMax, S::rdst(rj, 0x1), rs(rj, 0), rs(x, 0));
+    // clipped: lo.zw / hi.zw say whether the start / end moved
+    m.emit(Op::kSlt, S::rdst(lo, 0x4), zero, rs(t, 0));
+    m.emit(Op::kSlt, S::rdst(hi, 0x4), rs(t, 1), one);
+    lerp_at(m, x, t, q0, pa, pb, 0, lo, 0xf);
+    lerp_at(m, x, t, q1, pa, pb, 1, hi, 0xf);
+    // window positions (o + c (1 / w) s) w.xy start, w.zw end, clamped and on the grid; 1 / w divided, as reciprocals
+    // may be approximate, and window positions on a tie of the grid snap either way
+    m.emit(Op::kDiv, S::rdst(x, 0x1), one, rs(q0, 3));
+    m.emit(Op::kDiv, S::rdst(x, 0x2), one, rs(q1, 3));
+    m.emit(Op::kMul, S::rdst(w, 0x3), S::rsrc(q0), rs(x, 0));
+    m.emit(Op::kMul, S::rdst(w, 0xc), S::rsrc(q1, S::swz(0, 1, 0, 1)), rs(x, 1));
+    m.emit(Op::kMul, S::rdst(w), S::rsrc(w), S::swizzled(c0, S::swz(0, 1, 0, 1)));
+    m.emit(Op::kAdd, S::rdst(w), S::rsrc(w), S::swizzled(c0, S::swz(2, 3, 2, 3)));
+    const uint32_t kc = m.imm_f(kSnapMax, -kSnapMax, 0.0f, 0.0f);
+    m.emit(Op::kMin, S::rdst(w), S::rsrc(w), S::msrc(kc, S::swz_rep(0)));
+    m.emit(Op::kMax, S::rdst(w), S::rsrc(w), S::msrc(kc, S::swz_rep(1)));
+    const float grid = static_cast<float>(1u << (subpixel_bits >= 1 && subpixel_bits <= 7 ? subpixel_bits : 8));
+    kg = m.imm_f(grid, 1.0f / grid, 0.0f, 0.0f);
+    m.emit(Op::kMul, S::rdst(x), S::rsrc(w), S::msrc(kg, S::swz_rep(0)));
+    round_away(m, w, x, r, half);
+    m.emit(Op::kMul, S::rdst(w), S::rsrc(w), S::msrc(kg, S::swz_rep(1)));
+}
+
 } // namespace
 
 bool line_pull_format(abi::PipeFmt f) {
@@ -297,80 +390,13 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
 
     const S::Src c0 = S::csrc(o.binding, 0), c1 = S::csrc(o.binding, 1);
     const S::Src pa = S::rsrc(oa[pos]), pb = S::rsrc(ob[pos]);
-    const uint32_t k01 = m.imm_f(0.0f, 1.0f, 0.5f, -1.0f), ksg = m.imm_f(1.0f, -1.0f, 1.0f, -1.0f);
+    const uint32_t k01 = m.imm_f(0.0f, 1.0f, 0.5f, -1.0f);
     const S::Src zero = S::msrc(k01, S::swz_rep(0)), one = S::msrc(k01, S::swz_rep(1)), half = S::msrc(k01, S::swz_rep(2));
-    const uint32_t da = m.temp(), db = m.temp(), t = m.temp(), c = m.temp(), x = m.temp(), lo = m.temp(), hi = m.temp(), rj = m.temp();
-    // Plane distances of both ends, (x + w, w - x, y + w, w - y), then (near, far, w - min, w - min); a segment
-    // outside one plane is rejected, else clipped to [lo, hi] along it (the software pipe's line_prim)
-    for (uint32_t g = 0; g < 2; ++g) {
-        for (uint32_t e = 0; e < 2; ++e) {
-            const S::Src p = e ? pb : pa;
-            const uint32_t d = e ? db : da;
-            if (!g) {
-                m.emit(Op::kMad, S::rdst(d), S::swizzled(p, S::swz(0, 0, 1, 1)), S::msrc(ksg), rep(p, 3));
-                continue;
-            }
-            if (o.zclip && o.halfz) m.emit(Op::kMov, S::rdst(d, 0x1), rep(p, 2));
-            else if (o.zclip) m.emit(Op::kAdd, S::rdst(d, 0x1), rep(p, 2), rep(p, 3));
-            if (o.zclip) m.emit(Op::kAdd, S::rdst(d, 0x2), rep(p, 3), S::neg(rep(p, 2)));
-            else m.emit(Op::kMov, S::rdst(d, 0x3), one);
-            m.emit(Op::kAdd, S::rdst(d, 0xc), rep(p, 3), S::msrc(m.imm_f(-kWMin, -kWMin, -kWMin, -kWMin)));
-        }
-        m.emit(Op::kMax, S::rdst(x), S::rsrc(da), S::rsrc(db));
-        m.emit(Op::kSlt, S::rdst(x), S::rsrc(x), zero);
-        m.emit(Op::kSel, S::rdst(x), S::rsrc(x), one, zero);
-        if (g) m.emit(Op::kMax, S::rdst(rj), S::rsrc(rj), S::rsrc(x));
-        else m.emit(Op::kMov, S::rdst(rj), S::rsrc(x));
-        m.emit(Op::kAdd, S::rdst(c), S::rsrc(da), S::neg(S::rsrc(db)));
-        m.emit(Op::kDiv, S::rdst(c), S::rsrc(da), S::rsrc(c));
-        m.emit(Op::kSlt, S::rdst(x), S::rsrc(da), zero);
-        m.emit(Op::kSel, S::rdst(x), S::rsrc(x), S::rsrc(c), zero);
-        if (g) m.emit(Op::kMax, S::rdst(lo), S::rsrc(lo), S::rsrc(x));
-        else m.emit(Op::kMov, S::rdst(lo), S::rsrc(x));
-        m.emit(Op::kSlt, S::rdst(x), S::rsrc(db), zero);
-        m.emit(Op::kSel, S::rdst(x), S::rsrc(x), S::rsrc(c), one);
-        if (g) m.emit(Op::kMin, S::rdst(hi), S::rsrc(hi), S::rsrc(x));
-        else m.emit(Op::kMov, S::rdst(hi), S::rsrc(x));
-    }
-    // t.x = start parameter, t.y = end parameter; rj.x > 0 rejects
-    m.emit(Op::kMax, S::rdst(lo, 0x3), S::rsrc(lo), S::rsrc(lo, S::swz(2, 3, 2, 3)));
-    m.emit(Op::kMax, S::rdst(t, 0x1), rs(lo, 0), rs(lo, 1));
-    m.emit(Op::kMin, S::rdst(hi, 0x3), S::rsrc(hi), S::rsrc(hi, S::swz(2, 3, 2, 3)));
-    m.emit(Op::kMin, S::rdst(t, 0x2), rs(hi, 0), rs(hi, 1));
-    m.emit(Op::kMax, S::rdst(rj, 0x3), S::rsrc(rj), S::rsrc(rj, S::swz(2, 3, 2, 3)));
-    m.emit(Op::kMax, S::rdst(rj, 0x1), rs(rj, 0), rs(rj, 1));
-    m.emit(Op::kSlt, S::rdst(x, 0x1), rs(t, 0), rs(t, 1));
-    m.emit(Op::kSel, S::rdst(x, 0x1), rs(x, 0), zero, one);
-    m.emit(Op::kMax, S::rdst(rj, 0x1), rs(rj, 0), rs(x, 0));
-    // clipped: lo.zw / hi.zw say whether the start / end moved
-    m.emit(Op::kSlt, S::rdst(lo, 0x4), zero, rs(t, 0));
-    m.emit(Op::kSlt, S::rdst(hi, 0x4), rs(t, 1), one);
-    // a + (b - a) t of each value at the clipped ends, else the end
-    auto lerp = [&](uint32_t dst, S::Src a, S::Src b, uint32_t at, uint32_t moved, uint8_t mask) {
-        m.emit(Op::kAdd, S::rdst(x, mask), b, S::neg(a));
-        m.emit(Op::kMul, S::rdst(x, mask), S::rsrc(x), rs(t, static_cast<uint8_t>(at)));
-        m.emit(Op::kAdd, S::rdst(x, mask), S::rsrc(x), a);
-        m.emit(Op::kSel, S::rdst(dst, mask), rs(moved, 2), S::rsrc(x), at ? b : a);
-    };
-    const uint32_t q0 = m.temp(), q1 = m.temp(), w = m.temp(), r = m.temp();
-    lerp(q0, pa, pb, 0, lo, 0xf);
-    lerp(q1, pa, pb, 1, hi, 0xf);
-    // window positions (o + c (1 / w) s) w.xy start, w.zw end, clamped and on the grid; 1 / w divided, as reciprocals
-    // may be approximate, and window positions on a tie of the grid snap either way
-    m.emit(Op::kDiv, S::rdst(x, 0x1), one, rs(q0, 3));
-    m.emit(Op::kDiv, S::rdst(x, 0x2), one, rs(q1, 3));
-    m.emit(Op::kMul, S::rdst(w, 0x3), S::rsrc(q0), rs(x, 0));
-    m.emit(Op::kMul, S::rdst(w, 0xc), S::rsrc(q1, S::swz(0, 1, 0, 1)), rs(x, 1));
-    m.emit(Op::kMul, S::rdst(w), S::rsrc(w), S::swizzled(c0, S::swz(0, 1, 0, 1)));
-    m.emit(Op::kAdd, S::rdst(w), S::rsrc(w), S::swizzled(c0, S::swz(2, 3, 2, 3)));
-    const uint32_t kc = m.imm_f(kSnapMax, -kSnapMax, 0.0f, 0.0f);
-    m.emit(Op::kMin, S::rdst(w), S::rsrc(w), S::msrc(kc, S::swz_rep(0)));
-    m.emit(Op::kMax, S::rdst(w), S::rsrc(w), S::msrc(kc, S::swz_rep(1)));
-    const float grid = static_cast<float>(1u << (o.subpixel_bits >= 1 && o.subpixel_bits <= 7 ? o.subpixel_bits : 8));
-    const uint32_t kg = m.imm_f(grid, 1.0f / grid, 0.0f, 0.0f);
-    m.emit(Op::kMul, S::rdst(x), S::rsrc(w), S::msrc(kg, S::swz_rep(0)));
-    round_away(m, w, x, r, half);
-    m.emit(Op::kMul, S::rdst(w), S::rsrc(w), S::msrc(kg, S::swz_rep(1)));
+    Clip cl = clip_temps(m);
+    clip_segment(m, cl, pa, pb, c0, o.zclip, o.halfz, o.subpixel_bits);
+    const uint32_t t = cl.t, c = cl.c, x = cl.x, lo = cl.lo, hi = cl.hi, rj = cl.rj, w = cl.w, r = cl.r, kg = cl.kg;
+    const uint32_t q0 = cl.q0, q1 = cl.q1;
+    auto lerp = [&](uint32_t dst, S::Src a, S::Src b, uint32_t at, uint32_t moved, uint8_t mask) { lerp_at(m, x, t, dst, a, b, at, moved, mask); };
     m.emit(Op::kMov, S::odst(seg), S::rsrc(w));
 
     // corner: e.x end, e.y side (quads: c = end + 2 side), as booleans
@@ -484,6 +510,90 @@ bool line_vs(const S::Module& vs, const LineVs& o, S::Module& m) {
         lerp(c, S::rsrc(oa[i]), S::rsrc(ob[i]), 1, hi, io.mask);
         m.emit(Op::kAdd, S::rdst(x, io.mask), S::rsrc(c), S::neg(S::rsrc(r)));
         m.emit(Op::kMad, S::odst(i, io.mask), S::rsrc(x), rs(k, io.interp == S::Interp::kNoPerspective ? 0 : 2), S::rsrc(r));
+    }
+    return !m.failed();
+}
+
+bool line_gs(const S::Module& in, const LineGs& o, S::Module& m) {
+    m = S::Module{};
+    if (in.stage != S::Stage::kGeometry || in.gs_out != S::GsPrim::kLines) return false;
+    S::Module low;
+    const S::Module* gs = &in;
+    if (in.gs_invocations > 1) {
+        if (S::lower_gs_invocations(in, low)) return false;
+        gs = &low;
+    }
+    if (!m.copy_header(*gs)) return false;
+    for (const S::ConstBuf& cb : gs->cbufs)
+        if (cb.binding == o.binding) return false;
+    uint32_t pos = S::kNoRel;
+    const uint32_t n = static_cast<uint32_t>(gs->outputs.size()), nv = gs->gs_max_vertices;
+    for (uint32_t i = 0; i < n; ++i) {
+        const S::Io& io = gs->outputs[i];
+        if (io.sem == S::Sem::kGeneric && (io.index == kLineSegVarying || io.index == kLineCountVarying)) return false;
+        if (io.sem == S::Sem::kPosition) pos = i;
+    }
+    const uint32_t mv = nv > 1 ? 2 * (nv - 1) : 2;
+    if (pos == S::kNoRel || n + 2 > S::kMaxIo || mv > S::kMaxGsVertices) return false;
+    m.gs_max_vertices = static_cast<uint16_t>(mv);
+    const uint32_t seg = m.output(S::Sem::kGeneric, kLineSegVarying), cnt = m.output(S::Sem::kGeneric, kLineCountVarying, 0x1);
+    m.cbuf(o.binding, kLineVsVec4s);
+    // the user's outputs go to cur; prev holds the vertex before; v.x = a vertex before, .y counter, .z vertices
+    const uint32_t cur = m.temp(n), prev = m.temp(n), v = m.temp(), a = m.temp(), p = m.temp();
+    Clip cl = clip_temps(m);
+    const uint32_t k01 = m.imm_f(0.0f, 1.0f, 0.5f, -0.5f), kn = m.imm_f(static_cast<float>(nv), 0.0f, 0.0f, 0.0f);
+    const S::Src zero = S::msrc(k01, S::swz_rep(0)), one = S::msrc(k01, S::swz_rep(1)), half = S::msrc(k01, S::swz_rep(2));
+    const S::Src mhalf = S::msrc(k01, S::swz_rep(3));
+    m.emit(Op::kMov, S::rdst(v, 0x7), zero);
+    auto outs = [&](uint32_t from) {
+        for (uint32_t i = 0; i < n; ++i) m.emit(Op::kMov, S::odst(i, gs->outputs[i].mask), S::rsrc(from + i));
+        m.emit(Op::kMov, S::odst(seg), S::rsrc(cl.w));
+        m.emit(Op::kMov, S::odst(cnt, 0x1), rs(v, 1));
+        m.emit(Op::kEmit);
+    };
+    for (const S::Inst& src : gs->code) {
+        for (const S::Src& s : src.src)
+            if (s.file == S::File::kOutput) return false;
+        if (src.dst.file == S::File::kOutput && src.dst.rel != S::kNoRel) return false;
+        if (src.op == Op::kEmit) {
+            // vertices past max_vertices are dropped; a segment from the one before, unless it is rejected
+            m.emit(Op::kSlt, S::rdst(a, 0x1), rs(v, 2), S::msrc(kn, S::swz_rep(0)));
+            m.emit(Op::kIf, {}, rs(a, 0));
+            m.emit(Op::kAdd, S::rdst(v, 0x4), rs(v, 2), one);
+            m.emit(Op::kIf, {}, rs(v, 0));
+            clip_segment(m, cl, S::rsrc(prev + pos), S::rsrc(cur + pos), S::csrc(o.binding, 0), o.zclip, o.halfz, o.subpixel_bits);
+            m.emit(Op::kSlt, S::rdst(a, 0x1), rs(cl.rj, 0), half);
+            m.emit(Op::kIf, {}, rs(a, 0));
+            outs(prev);
+            outs(cur);
+            m.emit(Op::kEndPrim);
+            // the counter goes on by the segment's major axis pixels (geom_rules line_span)
+            const uint32_t w = cl.w;
+            m.emit(Op::kAdd, S::rdst(a, 0x3), S::rsrc(w, S::swz(2, 3, 2, 3)), S::neg(S::rsrc(w)));
+            m.emit(Op::kSlt, S::rdst(a, 0x4), S::abs(rs(a, 0)), S::abs(rs(a, 1)));
+            m.emit(Op::kSel, S::rdst(p, 0x3), rs(a, 2), S::rsrc(w, S::swz(1, 3, 1, 3)), S::rsrc(w, S::swz(0, 2, 0, 2)));
+            m.emit(Op::kSlt, S::rdst(a, 0x1), rs(p, 0), rs(p, 1));
+            m.emit(Op::kAdd, S::rdst(p, 0x3), S::rsrc(p), mhalf);
+            m.emit(Op::kCeil, S::rdst(p, 0xc), S::rsrc(p, S::swz(0, 1, 0, 1)));
+            m.emit(Op::kFloor, S::rdst(p, 0x3), S::rsrc(p));
+            m.emit(Op::kAdd, S::rdst(a, 0x2), rs(p, 3), S::neg(rs(p, 2)));
+            m.emit(Op::kAdd, S::rdst(a, 0x4), rs(p, 0), S::neg(rs(p, 1)));
+            m.emit(Op::kSel, S::rdst(a, 0x2), rs(a, 0), rs(a, 1), rs(a, 2));
+            m.emit(Op::kAdd, S::rdst(v, 0x2), rs(v, 1), rs(a, 1));
+            m.emit(Op::kEndIf);
+            m.emit(Op::kEndIf);
+            for (uint32_t i = 0; i < n; ++i) m.emit(Op::kMov, S::rdst(prev + i), S::rsrc(cur + i));
+            m.emit(Op::kMov, S::rdst(v, 0x1), one);
+            m.emit(Op::kEndIf);
+            continue;
+        }
+        if (src.op == Op::kEndPrim) {
+            m.emit(Op::kMov, S::rdst(v, 0x3), zero);
+            continue;
+        }
+        S::Inst c = src;
+        if (c.dst.file == S::File::kOutput) c.dst.file = S::File::kTemp, c.dst.index += cur;
+        if (!m.code.push(c)) return false;
     }
     return !m.failed();
 }
