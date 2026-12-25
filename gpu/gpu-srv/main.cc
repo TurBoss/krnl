@@ -477,7 +477,7 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
     // need conversion or may be shown directly by a display engine.
     // A flippable VRAM scanout BO will be flushed directly by hw_set_scanout (with dead Z/S discard).
     const bool flip_defer = for_present && dev->pipe_raster_present && dev->hw_set_scanout &&
-                            bo->in_vram && dev->hw_present && !bo->color.tiling &&
+                            bo->in_vram && !bo->sys && dev->hw_present && !bo->color.tiling &&
                             (dev->bpp == 32 ? bo->bpp == 32 : gpu::fmt2d_same_layout(bo->fmt, dev->fmt)) && bo->pitch == dev->pitch && bo->height >= dev->height;
     out->raster_present = for_present && dev->pipe_raster_present && !flip_defer &&
                           !g_scanout &&

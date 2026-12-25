@@ -565,11 +565,11 @@ KickResult kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_f
     wr32(cmd, fw::kKccbKickCleanupOffset, aux_fw(kHwrtOff) + 0xc0u);
     uint32_t slot = 0, rtn = 0;
     const uint64_t pds_before_kick = read_cr64(d, fw::kRegPdsExecBase);
-    if (!rogue_kccb_submit(ring, cmd, sizeof(cmd), 500u, &slot, &rtn)) {
-        usr::KlogLine(ring).s("[pvr-rogue] raster ").s(name).s(" kick failed")
-            .s(" slot=").u(slot).s(" rtn=0x").x(rtn);
+    if (!rogue_kccb_post(ring, cmd, sizeof(cmd))) {
+        usr::KlogLine(ring).s("[pvr-rogue] raster ").s(name).s(" kick post failed");
         return KickResult::kFailed;
     }
+    rt::program_bases();
     auto now_us = [&]() -> uint64_t {
         uint64_t us = 0;
         if (abi::vdso_monotonic_us(&us)) return us;
@@ -579,10 +579,14 @@ KickResult kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_f
     {
         const uint64_t t0 = now_us();
         uint64_t last_work = t0;
+        uint32_t iter = 0;
         for (;;) {
             if (!flush_range(d.aux + ufo_off, 4u)) break;
             ufo = rd32(d.aux, ufo_off);
             if (ufo == ufo_val) break;
+            // Re-program the execution bases while the firmware starts the job:
+            // an idle power/context transition may reset them after the initial write.
+            if ((++iter & 15u) == 0u) rt::program_bases();
             const uint64_t now = now_us();
             if (now - t0 >= 1000000u) { ms = 1000u; break; }
             if (now - last_work >= 100000u) {
@@ -1185,9 +1189,6 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
             return false;
         }
         ++g_r.draws;
-        // Let the firmware finish its post-job context switch and the tile
-        // pipeline drain before the next submission rewrites the shared state.
-        usr::sleep_ms(ring, 2u);
         return true;
     }
 }
@@ -1195,6 +1196,7 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
 uint32_t draw_count() { return g_r.draws; }
 uint32_t failure_count() { return g_r.failures; }
 uint32_t retry_count() { return g_r.retries; }
+
 
 void reset_ocquery(uint16_t slot) {
     if (!g_r.ready || !g_r.gen.cpu || slot >= kMaxOcQuerySlots) return;

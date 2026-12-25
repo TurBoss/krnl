@@ -354,7 +354,7 @@ bool slc_flush_inval() {
     cmd[13] = 0u;              // bDMContext
     wr64(cmd, 16, 0u);         // ui64Address
     wr64(cmd, 24, 0u);         // ui64Size
-    return rogue_kccb_submit(*g_rt.ring, cmd, sizeof(cmd), 1000u, nullptr, nullptr);
+    return rogue_kccb_post(*g_rt.ring, cmd, sizeof(cmd));
 }
 
 void program_bases() {

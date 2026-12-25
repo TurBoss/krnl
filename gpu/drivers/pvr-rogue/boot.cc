@@ -2688,6 +2688,34 @@ void boot_firmware(abi::IoRing& ring, uintptr_t mmio_va, uint32_t mmio_size,
     runtime_selftest(ring);
 }
 
+// Posts a KCCB command without waiting for the firmware to consume it.
+bool rogue_kccb_post(abi::IoRing& ring, const uint8_t* cmd_data, uint32_t len) {
+    if (!g_ram.booted || !g_ram.kccb_ctl || !g_ram.kccb || !g_ram.kccb_rtn ||
+        !cmd_data || len == 0 || len > fw::kKccbCmdSize)
+        return false;
+    const Mmio mmio{g_ram.mmio_va};
+    (void)flush_range(ring, g_ram.kccb_ctl, fw::kCcbCtlSize);
+    const uint32_t write_off = volatile_get32(g_ram.kccb_ctl, fw::kCcbCtlWriteOffset);
+    const uint32_t read_off = volatile_get32(g_ram.kccb_ctl, fw::kCcbCtlReadOffset);
+    const uint32_t wrap_mask = volatile_get32(g_ram.kccb_ctl, fw::kCcbCtlWrapMask);
+    const uint32_t ctl_cmd_size = volatile_get32(g_ram.kccb_ctl, fw::kCcbCtlCmdSize);
+    if (wrap_mask != fw::kKccbNumCmds - 1u || ctl_cmd_size != fw::kKccbCmdSize) return false;
+    const uint32_t next = (write_off + 1u) & wrap_mask;
+    if (next == read_off) return false;
+    uint8_t* const cmd = g_ram.kccb + write_off * ctl_cmd_size;
+    __builtin_memset(cmd, 0, ctl_cmd_size);
+    __builtin_memcpy(cmd, cmd_data, len);
+    put32(g_ram.kccb_rtn, write_off * 4u, fw::kCcbRtnNoResponse);
+    put32(g_ram.kccb_ctl, fw::kCcbCtlWriteOffset, next);
+    (void)flush_range(ring, cmd, ctl_cmd_size);
+    (void)flush_range(ring, g_ram.kccb_rtn + write_off * 4u, 4u);
+    (void)flush_range(ring, g_ram.kccb_ctl, fw::kCcbCtlSize);
+    mmio_fence();
+    mmio.wr32(fw::kRegMtsSchedule, fw::kMtsScheduleDmGp);
+    (void)mmio.rd32(fw::kRegMtsSchedule);
+    return true;
+}
+
 const RogueDevice* rogue_device() { return g_dev_valid ? &g_dev : nullptr; }
 
 bool rogue_kccb_submit(abi::IoRing& ring, const uint8_t* cmd, uint32_t len,

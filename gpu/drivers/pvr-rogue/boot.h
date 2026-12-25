@@ -162,6 +162,7 @@ struct RogueDevice {
 const RogueDevice* rogue_device();
 bool rogue_kccb_submit(abi::IoRing& ring, const uint8_t* cmd, uint32_t len,
                        uint32_t timeout_ms, uint32_t* slot, uint32_t* rtn);
+bool rogue_kccb_post(abi::IoRing& ring, const uint8_t* cmd, uint32_t len);
 void rogue_fwccb_drain(abi::IoRing& ring);
 bool rogue_stop(abi::IoRing& ring);
 uint32_t rogue_reset_count();

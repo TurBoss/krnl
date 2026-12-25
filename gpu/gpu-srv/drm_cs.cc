@@ -13,7 +13,6 @@ bool pineview_finish_latch();
 
 namespace gpusrv_int {
 
-
 // Makes the display read a surface; false if it cannot
 bool show(fb::FbDev* dev, const SurfaceView& s, bool vsync) {
     if (vsync && (pnvtime::options & 64) && !s.color.tiling && s.is_vram && s.bpp == 32 &&

@@ -1538,11 +1538,22 @@ Result hook_raster(fb::FbDev* self, const P::State& st_in, const P::Draw& d) {
         consts.bytes[var->cb] = sizeof(line_consts);
     }
     uint32_t np_mask = 0;
-    for (uint32_t i = 0; i < batch.ninputs && i < gpu::sw::kMaxRasterInputs; ++i)
-        if (batch.inputs[i].np) np_mask |= 1u << i;
+    bool perspective = batch.perspective;
+    for (uint32_t i = 0; i < batch.ninputs && i < gpu::sw::kMaxRasterInputs; ++i) {
+        if (batch.inputs[i].flat) {
+            // prepare_triangles already put the provoking vertex value on all
+            // three vertices of every triangle for flat inputs.  Interpolating
+            // that constant as a regular perspective varying gives the same
+            // result, lets flat and smooth draws share one fragment program and
+            // thus batch into one submit.
+            perspective = true;
+        } else if (batch.inputs[i].np) {
+            np_mask |= 1u << i;
+        }
+    }
     const char* frag_why = nullptr;
     const pvr::rogue::usc::FragProgram* const frag =
-        get_or_compile_frag(*st.fs_ir, batch.perspective, np_mask, fb, consts, frag_why);
+        get_or_compile_frag(*st.fs_ir, perspective, np_mask, fb, consts, frag_why);
     if (!frag) return decline(frag_why ? frag_why : "fragment shader");
     if (frag->input_count != nin) return decline("fragment shader inputs");
     for (uint32_t i = 0; i < pvr::rogue::usc::kMaxTextureUnits; ++i)
@@ -1686,6 +1697,59 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
     const bool want_color = (bits & abi::kPipeClearColor) != 0u;
     const bool want_depth = cd && zs != nullptr;
     if (!want_color && !want_depth && smask == 0u) return Result::kSubmitted;
+
+    // Full linear 32-bit clears use the fixed-function TQ_3D clear register:
+    // a raw 32-bit fill, several times faster than a full-screen raster
+    // shader.  A Z24S8 depth buffer is also 4 bytes per pixel, so the raw fill
+    // writes the depth clear value (low 24 bits) and stencil 0 (high byte).
+    {
+        const P::Surface& csl = st.color[0];
+        const bool full_clear = !st.scissor_en ||
+            (st.scissor.x == 0u && st.scissor.y == 0u &&
+             st.scissor.w >= csl.width && st.scissor.h >= csl.height);
+        const bool color_ok = !want_color ||
+            (csl.width && csl.height && csl.pitch == csl.width * 4u &&
+             gpu::pipe::fmt_info(csl.fmt).bytes == 4u && !gpu::pipe::fmt_info(csl.fmt).compressed &&
+             !gpu::pipe::fmt_is_integer(csl.fmt));
+        bool depth_ok = !want_depth;
+        if (want_depth) {
+            const P::Surface& z = *zs;
+            if (z.width == csl.width && z.height == csl.height && z.width && z.pitch == z.width * 4u &&
+                zfmt == pvr::rogue::raster::DepthFormat::kZ24Unorm && smask == 0u &&
+                clipx == 0u && clipy == 0u && clipw == z.width && cliph == z.height)
+                depth_ok = true;
+        }
+        if (full_clear && color_ok && depth_ok) {
+            if (want_color) {
+                uint8_t px[16]{};
+                if (!gpu::sw::sw_pack_clear(csl.fmt, c, px)) return decline("clear format pack");
+                uint32_t word = 0;
+                __builtin_memcpy(&word, px, sizeof(word));
+                const uint64_t bytes = uint64_t{csl.pitch} * csl.height;
+                uint64_t gva = 0;
+                if (csl.mem.vram == g_scanout_host_va) gva = g_scanout_gpu_va;
+                else if (!pvr::rogue::rt::host_to_gpu(csl.mem.vram, bytes, gva))
+                    return decline("clear target mapping");
+                if (!pvr::rogue::rt::submit_clear_rgba8(gva, csl.width, csl.height, csl.pitch, word)) {
+                    self->pipe_reason = "TQ_3D colour clear failed";
+                    return Result::kFailed;
+                }
+            }
+            if (want_depth) {
+                const P::Surface& z = *zs;
+                const float d = close_f(c.depth, c.depth)
+                    ? (c.depth < 0.0f ? 0.0f : c.depth > 1.0f ? 1.0f : c.depth) : 0.0f;
+                const float dc = d <= 0.0f ? 0.0f : d >= 1.0f ? 1.0f : d;
+                const uint32_t bits24 =
+                    static_cast<uint32_t>(static_cast<double>(dc) * 16777215.0 + 0.5) & 0xffffffu;
+                if (!pvr::rogue::rt::submit_clear_rgba8(zgva, z.width, z.height, z.pitch, bits24)) {
+                    self->pipe_reason = "TQ_3D depth clear failed";
+                    return Result::kFailed;
+                }
+            }
+            return Result::kSubmitted;
+        }
+    }
 
     // Prefer one full-screen hardware raster draw for the colour and depth
     // clear (the TQ_3D colour clear stays as a fallback).
@@ -2191,6 +2255,13 @@ void hook_sys_unmap(fb::FbDev*, uint64_t off) { pvr::rogue::rt::sys_unmap(off); 
 
 namespace pvr::rogue {
 
+namespace {
+// The boot framebuffer is the fixed scanout: offset 0 is the only address
+// the DE2 mixer shows.  Reporting it lets the GL client use the direct
+// single-buffer scanout path (no present copy on a display that cannot flip).
+bool scanout_alias_show(fb::FbDev*, uint32_t off, bool) { return off == 0u; }
+}
+
 void pipe_attach(fb::FbDev& display) {
     if (!rt::ready()) return;
     display.pipe_caps          = hook_caps;
@@ -2238,6 +2309,7 @@ void pipe_attach(fb::FbDev& display) {
         }
     }
     display.pipe_raster_present = kEnableGpuPresent && g_screen.ready ? hook_present : nullptr;
+    if (g_screen.ready && !display.hw_set_scanout) display.hw_set_scanout = scanout_alias_show;
     display.sys_used           = 0;
     display.sys_max_addr       = uint64_t{1} << 40;
     display.sys_reach          = rt::sys_va_size();
