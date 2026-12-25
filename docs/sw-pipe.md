@@ -62,6 +62,10 @@ Corrected on 2026-12-24 (commits name the section):
 Choices the specifications leave open:
 - Window coordinates are snapped to 1/256 pixel (SUBPIXEL_BITS 8). Facing, culling, coverage and the depth slope come
   from the snapped positions; a driver's coarser grid (`pipe::Raster::subpixel_bits`) replaces it.
+- Rig knob `pipe::Raster::line_major` (1: aliased line inputs and depth at the major axis coordinate's t instead of
+  equation 14.5): models a card whose line quad corners carry their end vertex's values (amd-r600 pipe test, the R6xx
+  PA as its model has it; UNVERIFIED, the R6xx documents say nothing on line attributes). libGL, libvk and gpu-srv
+  never set it. It goes away once hardware shows the projection (checklist: amd-r600 pipe_test case_line_params).
 - Filled polygons are clipped to a guard band of ±65536 pixels instead of the x and y planes of the view volume; the
   viewport rectangle bounds their fragments, which gives the same pixels and values.
 - The fill rule is the top-left rule on the snapped positions (GL 4.6 14.6.1 asks for exactly one of two polygons on a

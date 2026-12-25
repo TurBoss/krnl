@@ -873,9 +873,11 @@ void Ctx::edge(Vtx* a, Vtx* b, bool front, float offset, const float* flat) {
     scratch_used = mark;
 }
 
-// Window parameter of the position (x, y) on a line: (p - pa) . (pb - pa) / |pb - pa|^2 (GL 4.6 equation 14.5)
+// Window parameter of the position (x, y) on a line: (p - pa) . (pb - pa) / |pb - pa|^2 (GL 4.6 equation 14.5), or
+// by the major axis coordinate alone with Raster::line_major
 static float line_t(const Tri& t, float x, float y) {
     const double dx = t.ldx, dy = t.ldy;
+    if (t.lmajor) return static_cast<float>(t.ymajor ? (double(y) - t.ly) / dy : (double(x) - t.lx) / dx);
     return static_cast<float>(((double(x) - t.lx) * dx + (double(y) - t.ly) * dy) / (dx * dx + dy * dy));
 }
 
@@ -902,6 +904,7 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
     t.flat = flat, t.front = front, t.kind = kPrimLine, t.offset = offset, t.rect = &views[cur_view].line;
     t.px = t.py = t.psize = 0.0f;
     t.lx = xa, t.ly = ya, t.ldx = dx, t.ldy = dy, t.lcount = static_cast<uint32_t>(stip), t.ymajor = ox != 0.0f;
+    t.lmajor = st->rs.line_major && !line_aa;
     if (line_aa) {
         // Antialiased: the rectangle of the line's width around the segment, grown one pixel for partial coverage
         const float len = fm::sqrt(dx * dx + dy * dy), ux = dx / len, uy = dy / len, ah = line_aw * 0.5f;
