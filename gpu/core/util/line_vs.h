@@ -17,6 +17,9 @@ namespace gpu::core::util {
 inline constexpr uint8_t kLineEndLoc = 0x80, kLineCornerLoc = 0x7f, kLineVidLoc = 0x7e;
 // Flat varying: the window positions of the clipped segment's start (.xy) and end (.zw) on the rasterizer's grid
 inline constexpr uint8_t kLineSegVarying = 0xfe;
+// Flat varying of line_fs() with count: .x the stipple counter at the segment's start (pixels along the major axis,
+// with quad the length), for the segments of a strip or outline drawn apart (a geometry stage's strips)
+inline constexpr uint8_t kLineCountVarying = 0xfd;
 inline constexpr uint32_t kLineVsVec4s = 2, kLineFsVec4s = 5;
 
 // Indexed draws and vertex data the vertex stage reads from memory (LdG, offsets and strides multiples of 4): the
@@ -75,7 +78,8 @@ void line_fs_params(uint32_t factor, uint32_t pattern, float width, uint32_t* w)
 // the line. With stipple, pixels are killed by the pattern (aliased: one counter step per pixel along the major axis,
 // GL 2.1 section 3.4.2) or their coverage weighted with it, the counter restarting at each segment. Constants at
 // binding *b (the first free one). FragCoord has to be the window position of line_vs_params' viewport (y down).
-// False when in reads kLineSegVarying or addresses colour outputs relatively.
-bool line_fs(const gpu::shader::Module& in, bool quad, bool stipple, gpu::shader::Module& out, uint16_t* b);
+// With count the counter starts at kLineCountVarying instead of 0. False when in reads kLineSegVarying or
+// kLineCountVarying or addresses colour outputs relatively.
+bool line_fs(const gpu::shader::Module& in, bool quad, bool stipple, gpu::shader::Module& out, uint16_t* b, bool count = false);
 
 } // namespace gpu::core::util

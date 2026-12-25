@@ -499,7 +499,7 @@ namespace {
 
 struct FsCtx {
     uint16_t bind;
-    bool quad, stipple;
+    bool quad, stipple, count;
 };
 
 // dst.x = pattern bit of the integer in idx.x (0 to 15) as 0.0 / 1.0: compared with each index, no integers
@@ -526,6 +526,8 @@ uint32_t line_cov(S::Module& o, const void* ctx) {
     const uint32_t fci = o.input(S::Sem::kFragCoord, 0, S::Interp::kSmooth, 0x3);
     const uint32_t sgi = o.input(S::Sem::kGeneric, kLineSegVarying, S::Interp::kFlat, 0xf);
     const S::Src fc = S::isrc(fci), sg = S::isrc(sgi), c4 = S::csrc(x.bind, 4);
+    const bool count = x.stipple && x.count;
+    const S::Src cnt = count ? rep(S::isrc(o.input(S::Sem::kGeneric, kLineCountVarying, S::Interp::kFlat, 0x1)), 0) : S::Src{};
     const uint32_t kh = o.imm_f(0.5f, -0.5f, 0.0f, 1.0f);
     const S::Src half = S::msrc(kh, S::swz_rep(0)), zero = S::msrc(kh, S::swz_rep(2)), one = S::msrc(kh, S::swz_rep(3));
     const uint32_t cov = o.temp(), d = o.temp(), p = o.temp(), a = o.temp(), s = o.temp(), k = o.temp(), b = o.temp(), tmp = o.temp();
@@ -550,6 +552,7 @@ uint32_t line_cov(S::Module& o, const void* ctx) {
             return cov;
         }
         // bit floor(i / factor) & 15 of the pattern; i + 1/2 keeps the quotient off the integers
+        if (count) o.emit(Op::kAdd, S::rdst(p, 0x1), rs(p, 0), cnt);
         o.emit(Op::kAdd, S::rdst(p, 0x1), rs(p, 0), half);
         o.emit(Op::kMul, S::rdst(p, 0x1), rs(p, 0), rep(c4, 1));
         o.emit(Op::kFloor, S::rdst(p, 0x1), rs(p, 0));
@@ -582,6 +585,7 @@ uint32_t line_cov(S::Module& o, const void* ctx) {
         o.emit(Op::kMax, S::rdst(s, 0x4), rs(s, 2), zero);
     } else {
         // the at most two pattern units k0, k0 + 1 the range meets, each weighted by its share
+        if (count) o.emit(Op::kAdd, S::rdst(s, 0x3), S::rsrc(s), cnt);
         o.emit(Op::kMul, S::rdst(k, 0x1), rs(s, 0), rep(c4, 1));
         o.emit(Op::kFloor, S::rdst(k, 0x1), rs(k, 0));
         o.emit(Op::kAdd, S::rdst(k, 0x2), rs(k, 0), one);
@@ -603,16 +607,16 @@ uint32_t line_cov(S::Module& o, const void* ctx) {
 
 } // namespace
 
-bool line_fs(const S::Module& in, bool quad, bool stipple, S::Module& out, uint16_t* b) {
+bool line_fs(const S::Module& in, bool quad, bool stipple, S::Module& out, uint16_t* b, bool count) {
     out = S::Module{};
     if (in.stage != S::Stage::kFragment || !out.copy_header(in)) return false;
     for (const S::Io& io : in.inputs)
-        if (io.sem == S::Sem::kGeneric && io.index == kLineSegVarying) return false;
+        if (io.sem == S::Sem::kGeneric && (io.index == kLineSegVarying || io.index == kLineCountVarying)) return false;
     uint16_t bind = 0;
     for (const S::ConstBuf& cb : in.cbufs)
         if (cb.binding >= bind) bind = static_cast<uint16_t>(cb.binding + 1);
     *b = bind;
-    const FsCtx ctx{bind, quad, stipple};
+    const FsCtx ctx{bind, quad, stipple, count};
     CovVariant cv;
     cv.front_true = true, cv.scale = quad, cv.kill = quad || stipple;
     return coverage_variant(in, out, cv, line_cov, &ctx);

@@ -40,6 +40,7 @@ struct Vtx {
 
 struct Stats {
     uint32_t scenes = 0, smooth = 0, stipple = 0, both = 0, clipped = 0, pixels = 0, differ = 0, worst = 0, declined = 0, instanced = 0;
+    uint32_t counted = 0; // stippled with kLineCountVarying
     uint32_t indexed = 0, restarts = 0;
 };
 
@@ -220,7 +221,13 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     cl.depth = rnd(2) ? 1.0f : unit();
     check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), st, cl), "reference clear");
     check(gpu::sw::sw_pipe_clear(got.data(), got.size(), st, cl), "clear");
+    // a counter start of m pattern units (kLineCountVarying) is the pattern rotated by m in the reference
+    const uint16_t pattern = st.rs.line_pattern;
+    const uint32_t m = stipple && rnd(2) ? 1 + rnd(15) : 0;
+    stats.counted += m != 0;
+    st.rs.line_pattern = static_cast<uint16_t>((pattern >> m | pattern << (16 - m)) & 0xffff);
     check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), st, dr), "reference draw");
+    st.rs.line_pattern = pattern;
 
     // The instances: one per segment, the corners from a buffer of 0, 1, 2, 3
     P::State xs = st;
@@ -240,9 +247,14 @@ void scene(std::mt19937& rng, Stats& stats, const Directed* dir = nullptr) {
     }
     S::Module xvs, xfs;
     uint16_t fb = 0;
-    if (!U::line_vs(vs, lo, xvs) || !U::line_fs(fs, smooth, stipple, xfs, &fb)) {
+    if (!U::line_vs(vs, lo, xvs) || !U::line_fs(fs, smooth, stipple, xfs, &fb, m != 0)) {
         check(false, "line modules");
         return;
+    }
+    if (m) { // the count as the vertex stage's first instruction
+        const float c = static_cast<float>(m * st.rs.line_factor);
+        xvs.emit(S::Op::kMov, S::odst(xvs.output(S::Sem::kGeneric, U::kLineCountVarying), 0x1), S::msrc(xvs.imm_f(c, c, c, c)));
+        std::rotate(xvs.code.data(), xvs.code.data() + xvs.code.size() - 1, xvs.code.data() + xvs.code.size());
     }
     check(S::validate(xvs) && S::validate(xfs), "line modules validate");
     std::vector<uint32_t> vpv(U::line_vs_vec4s(lo) * 4);
@@ -370,6 +382,10 @@ void declines() {
     fs.emit(S::Op::kMov, S::odst(fs.output(S::Sem::kColor, 0)), S::isrc(fs.input(S::Sem::kGeneric, U::kLineSegVarying)));
     uint16_t b = 0;
     check(!U::line_fs(fs, true, false, out, &b), "segment varying read declined");
+    S::Module fc;
+    fc.stage = S::Stage::kFragment;
+    fc.emit(S::Op::kMov, S::odst(fc.output(S::Sem::kColor, 0)), S::isrc(fc.input(S::Sem::kGeneric, U::kLineCountVarying)));
+    check(!U::line_fs(fc, false, true, out, &b, true), "count varying read declined");
     // a vertex module of position and n inputs, changed by f
     auto vs_of = [](uint32_t n, auto f) {
         S::Module m;
@@ -660,8 +676,10 @@ int main(int argc, char** argv) {
     pulls(rng);
     for (uint32_t i = 0; i < n; ++i) scene(rng, st);
     directed(rng, st);
-    std::printf("scenes %u (smooth %u, stippled %u, both %u, beyond the view %u, instanced %u, indexed %u, restarted %u): %u of %u pixels apart, at most %u\n",
-                st.scenes, st.smooth, st.stipple, st.both, st.clipped, st.instanced, st.indexed, st.restarts, st.differ, st.pixels, st.worst);
+    std::printf("scenes %u (smooth %u, stippled %u, both %u, counted %u, beyond the view %u, instanced %u, indexed %u, restarted %u): %u of %u "
+                "pixels apart, at most %u\n",
+                st.scenes, st.smooth, st.stipple, st.both, st.counted, st.clipped, st.instanced, st.indexed, st.restarts, st.differ,
+                st.pixels, st.worst);
     std::printf("%s: %d checks, %d failed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }
