@@ -129,10 +129,6 @@ void test_notes() {
     run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kSubtract); });
     run("texture environment scale", true, [](P::State&, P::Fixed& f) { f.unit[0].env.shift_rgb = 1; });
     run("texture wrap mode", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToBorder; });
-    run("linear magnification with nearest mipmaps", true, [](P::State& s, P::Fixed&) {
-        P::Sampler& m = s.tex[1][0].samp;
-        m.mip = abi::PipeMipFilter::kNearest, m.min = abi::PipeFilter::kNearest, m.mag = abi::PipeFilter::kLinear;
-    });
     // without the stencil test the pattern goes to the stencil bytes; with it these stay closest modes
     run("polygon stipple with a texture or fog", true, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple, s.ds.stencil = true; });
     run("polygon stipple of shaded triangles", false, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple, s.ds.stencil = true; });
@@ -307,6 +303,42 @@ void test_sum_pass() {
     }
 }
 
+// A quad of 40 x 40 pixels at x 8 drawn and compared with the reference and those of its level of detail error
+// (lod_check): the pixels off the reference that lie within them, within those of skewed triangles, outside
+struct LodQuad {
+    uint32_t narrow = 0, wide = 0, bad = 0;
+    size_t tiers = 0;
+};
+LodQuad lod_quad(P::State& st, const P::Texture& t, const float (*tc)[3], float far) {
+    std::vector<float> d;
+    quad(d, 1, 8, 48, 40, 0.5f, 0xffffffffu, tc);
+    fb::tnl::Batch b;
+    b.data = d.data(), b.verts = 6, b.stride = 10, b.units = 1, b.fill = true;
+    for (uint32_t i = 0; i < 6; ++i)
+        if (d[size_t{i} * 10] > 8) d[size_t{i} * 10 + 3] = far;
+    st.ncolor = 1, st.color[0] = window(PipeFmt::kR8G8B8A8Unorm, kColorAt), st.tex[1][0].tex = t;
+    P::Clear c;
+    c.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+    check(clear_both(st, c), "%s: clear", g_where.c_str());
+    const LodCheck lod = lod_check(st, 1, b, lod_scene(b), [&] { on_reference(st, nullptr, &b); });
+    g_notes.clear();
+    check(dev()->draw_tris(dev(), st, b), "%s: draw", g_where.c_str());
+    on_reference(st, nullptr, &b);
+    g_rig.finish();
+    const std::vector<uint32_t> hw = pixels(st.color[0], true), sw = pixels(st.color[0], false);
+    LodQuad q;
+    q.tiers = lod.tiers.size();
+    for (uint32_t i = 0; i < kW * kH; ++i) {
+        const auto near = [&](const LodRefs& r) { return !r.c[0].empty() && (distance(st.color[0].fmt, hw[i], sw[i], r.c[0][i]) <= 5 || distance(st.color[0].fmt, hw[i], sw[i], r.c[1][i]) <= 5); };
+        if (distance(st.color[0].fmt, hw[i], sw[i]) <= 5) continue;
+        if (near(lod.narrow)) { ++q.narrow; continue; }
+        bool in = false;
+        for (const LodTier& w : lod.tiers) in |= w.mask[i] && near(w.refs);
+        in ? ++q.wide : ++q.bad;
+    }
+    return q;
+}
+
 // A minified mipmapped quad, affine and with 1/w from 1 to 0.3 and 0.1 over its 40 pixels, of one colour a level: crimesim's
 // forward differences pass the rig's level of detail check (the narrow references, those of the skewed triangles)
 void test_lod_skew() {
@@ -322,37 +354,40 @@ void test_lod_skew() {
         g_where = "level of detail with 1/w from 1 to " + std::to_string(far).substr(0, 3);
         auto f = std::make_unique<P::Fixed>();
         std::unique_ptr<P::State> st(new_state(*f));
-        st->ncolor = 1, st->color[0] = window(PipeFmt::kR8G8B8A8Unorm, kColorAt);
-        plain_env(f->unit[0].env), f->unit[0].flags = abi::kPipeEnvEnable, st->tex[1][0].tex = t;
+        plain_env(f->unit[0].env), f->unit[0].flags = abi::kPipeEnvEnable;
         P::Sampler& m = st->tex[1][0].samp;
         m.min = m.mag = abi::PipeFilter::kLinear, m.mip = abi::PipeMipFilter::kNearest;
         const float tc[4][3] = {{0, 0, 0}, {4, 0, 0}, {0, 4, 0}, {4, 4, 0}};
-        std::vector<float> d;
-        quad(d, 1, 8, 48, 40, 0.5f, 0xffffffffu, tc);
-        fb::tnl::Batch b;
-        b.data = d.data(), b.verts = 6, b.stride = 10, b.units = 1, b.fill = true;
-        for (uint32_t i = 0; i < 6; ++i)
-            if (d[size_t{i} * 10] > 8) d[size_t{i} * 10 + 3] = far;
-        P::Clear c;
-        c.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
-        check(clear_both(*st, c), "%s: clear", g_where.c_str());
-        const LodCheck lod = lod_check(*st, 1, b, lod_scene(b), [&] { on_reference(*st, nullptr, &b); });
-        check(dev()->draw_tris(dev(), *st, b), "%s: draw", g_where.c_str());
-        on_reference(*st, nullptr, &b);
-        g_rig.finish();
-        const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
-        uint32_t narrow = 0, wide = 0, bad = 0;
-        for (uint32_t i = 0; i < kW * kH; ++i) {
-            const auto near = [&](const LodRefs& r) { return !r.c[0].empty() && (distance(st->color[0].fmt, hw[i], sw[i], r.c[0][i]) <= 5 || distance(st->color[0].fmt, hw[i], sw[i], r.c[1][i]) <= 5); };
-            if (distance(st->color[0].fmt, hw[i], sw[i]) <= 5) continue;
-            if (near(lod.narrow)) { ++narrow; continue; }
-            bool in = false;
-            for (const LodTier& w : lod.tiers) in |= w.mask[i] && near(w.refs);
-            in ? ++wide : ++bad;
-        }
-        printf("%s: %u pixels within the level of detail error, %u within that of %zu tiers of skewed triangles, %u off\n", g_where.c_str(), narrow, wide, lod.tiers.size(), bad);
-        check(!bad && (far == 1 ? lod.tiers.empty() : !lod.tiers.empty()), "%s: %u pixels off", g_where.c_str(), bad);
+        const LodQuad q = lod_quad(*st, t, tc, far);
+        printf("%s: %u pixels within the level of detail error, %u within that of %zu tiers of skewed triangles, %u off\n", g_where.c_str(), q.narrow, q.wide, q.tiers, q.bad);
+        check(!q.bad && (far == 1 ? q.tiers == 0 : q.tiers > 0), "%s: %u pixels off", g_where.c_str(), q.bad);
     }
+}
+
+// Linear magnification with nearest mipmaps of a 32 x 32 texture, magnified, at a level of detail of 0.32 and minified:
+// GL 4.6 magnifies up to 0 like the RE (GL 2.1 had c = 0.5 there), drawn without notes
+void test_mag_nearest_mip() {
+    open_card();
+    const P::Texture t = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 6, kTexAt);
+    struct Case {
+        const char* name;
+        float span;
+    };
+    // steps of 1.25 texels a pixel keep the samples of nearest filters 1/8 texel off the texel edges
+    const Case cases[] = {{"magnified", 0.5f}, {"level of detail 0.32", 1.5625f}, {"minified", 3.125f}};
+    for (const Case& k : cases)
+        for (const abi::PipeMipFilter mip : {abi::PipeMipFilter::kNearest, abi::PipeMipFilter::kLinear}) {
+            g_where = std::string("linear magnification with nearest mipmaps, ") + k.name + (mip == abi::PipeMipFilter::kLinear ? ", mipmaps linear" : "");
+            auto f = std::make_unique<P::Fixed>();
+            std::unique_ptr<P::State> st(new_state(*f));
+            plain_env(f->unit[0].env), f->unit[0].flags = abi::kPipeEnvEnable;
+            P::Sampler& m = st->tex[1][0].samp;
+            m.min = abi::PipeFilter::kNearest, m.mag = abi::PipeFilter::kLinear, m.mip = mip;
+            const float tc[4][3] = {{0, 0, 0}, {k.span, 0, 0}, {0, k.span, 0}, {k.span, k.span, 0}};
+            const LodQuad q = lod_quad(*st, t, tc, 1);
+            printf("%s: %u pixels within the level of detail error, %u off\n", g_where.c_str(), q.narrow, q.bad);
+            check(g_notes.empty() && !q.bad, "%s: %u pixels off, %zu notes", g_where.c_str(), q.bad, g_notes.size());
+        }
 }
 
 } // namespace
@@ -378,6 +413,7 @@ int main(int argc, char** argv) {
     check(!g_tile_refused && (g_tile_views || !gpusrv::g_fixed_exact_sw), "CPU views within the tiles");
     test_sum_pass(); // after the pictures, whose scenes their textures would move
     test_lod_skew();
+    test_mag_nearest_mip();
     printf("CRIME 3D TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);
