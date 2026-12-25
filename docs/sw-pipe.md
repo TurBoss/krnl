@@ -23,7 +23,9 @@ their result is undefined (section 8.14.2). libGL's CPU pixel paths (TexImage, R
 CopyPixels, pixel store and transfer) keep no deviation.
 The native ROP code (sw_pipe_rast_jit: colour, depth, vertex fetch and 2D texel paths) rounds float and unorm
 conversions exactly as the interpreter, in float arithmetic without doubles; tests/host/swpipe-test/jit_conv.inc
-compares both bit for bit.
+compares both bit for bit. The alpha test compares in the fixed point of the draw buffer (compatibility section
+17.3.2) with m = max(alpha bits, 8) bits: m has only the lower bound 2, and 8 bits are what common hardware compares
+in, also for targets without alpha such as 565.
 
 Kept deviations:
 

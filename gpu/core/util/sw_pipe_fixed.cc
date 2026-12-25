@@ -273,7 +273,7 @@ float alpha_test_steps(abi::PipeFmt fmt) {
     if (fi.kind != pipe::kUnorm && fi.kind != pipe::kSnorm) return 0.0f;
     ChanLayout l;
     uint32_t b = chan_layout(fmt, l) ? l.bits[3] : fi.comps == 4 ? 8u * fi.bytes / 4u : 0u;
-    b = b < 2 ? 2 : b;
+    b = b < 8 ? 8 : b; // m >= 2 is the minimum; 8 as the hardware compares
     return fi.kind == pipe::kSnorm ? -static_cast<float>((1u << (b - 1)) - 1u) : static_cast<float>((1u << b) - 1u);
 }
 

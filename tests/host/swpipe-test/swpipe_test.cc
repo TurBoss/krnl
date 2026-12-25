@@ -6,6 +6,7 @@
 #include "core/util/geom_rules.h"
 #include "core/util/sw_fmt.h"
 #include "core/util/sw_pipe.h"
+#include "core/util/sw_pipe_fixed.h"
 #include "core/util/sw_tex.h"
 #include <chrono>
 #include <cmath>

@@ -66,7 +66,18 @@ static void test_conf_lod_bias_limit() {
     }
 }
 
+// GL 4.6 compatibility section 17.3.2: the alpha test compares in m bits of at least the target's alpha bits; 8 at
+// least, as common hardware, also for targets without alpha
+static void test_conf_alpha_test_bits() {
+    CHECK(sw::alpha_test_steps(PipeFmt::kB5G6R5Unorm) == 255.0f);
+    CHECK(sw::alpha_test_steps(PipeFmt::kB5G5R5A1Unorm) == 255.0f);
+    CHECK(sw::alpha_test_steps(PipeFmt::kR8G8B8A8Snorm) == -127.0f);
+    CHECK(sw::alpha_test_steps(PipeFmt::kR16G16B16A16Unorm) == 65535.0f);
+    CHECK(sw::alpha_test_steps(PipeFmt::kR32G32B32A32Float) == 0.0f);
+}
+
 static void test_frag_conformance() {
+    test_conf_alpha_test_bits();
     test_conf_mip_nearest();
     test_conf_lod_bias_limit();
     test_conf_snorm_blend();

@@ -28,7 +28,8 @@ constexpr uint32_t kFixedFogSlot = abi::kPipeFixedUnits, kFixedAlphaSlot = kFixe
 void fixed_constants(const pipe::Fixed& f, float (*out)[4], float steps);
 
 // Largest fixed-point alpha of colour target fmt the alpha test compares in (GL 4.6 compatibility section 17.3.2):
-// 2^b - 1 of b >= 2 alpha bits, 255 without a target; negated 2^(b - 1) - 1 when signed normalized; 0 for floating point
+// 2^m - 1 of m = max(alpha bits, 8) (the spec's minimum is 2; 8 as common hardware), 255 without a target; negated
+// 2^(m - 1) - 1 when signed normalized; 0 for floating point
 float alpha_test_steps(abi::PipeFmt fmt);
 
 // The fragment stage of GL 1.3 with ARB_texture_env_crossbar (sections 3.8.13 to 3.10, 4.1.4): texture environments of

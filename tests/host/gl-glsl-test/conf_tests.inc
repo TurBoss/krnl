@@ -21,10 +21,11 @@ void test_conf_alpha_test_fixed() {
         float ref, alpha;
         bool pass;
     };
-    // RGBA8: 0.5 and 0.5015 are both 128; RGB8 has no alpha, 2 bits: 0.5 and 0.6 are both 2, 0.4 is 1
+    // RGBA8: 0.5 and 0.5015 are both 128; without alpha bits 8 as on common hardware, more than the 2 of the minimum
     const Case cs[] = {{GL_RGBA8, GL_EQUAL, 0.5f, 0.5015f, true},    {GL_RGBA8, GL_GREATER, 0.5f, 0.5015f, false},
                        {GL_RGBA8, GL_LEQUAL, 0.5f, 0.5015f, true},   {GL_RGBA8, GL_NOTEQUAL, 0.5f, 0.5015f, false},
-                       {GL_RGB8, GL_EQUAL, 0.5f, 0.6f, true},        {GL_RGB8, GL_EQUAL, 0.5f, 0.4f, false},
+                       {GL_RGB8, GL_EQUAL, 0.5f, 0.5015f, true},     {GL_RGB8, GL_EQUAL, 0.5f, 0.6f, false},
+                       {GL_RGB565, GL_GREATER, 0.5f, 0.6f, true},    {GL_RGB565, GL_GREATER, 0.5f, 0.5015f, false},
                        {GL_RGBA32F, GL_EQUAL, 0.5f, 0.5015f, false}, {GL_RGBA32F, GL_GREATER, 0.5f, 0.5015f, true}};
     for (int prog = 0; prog < 2; ++prog)
         for (const Case& c : cs) {
