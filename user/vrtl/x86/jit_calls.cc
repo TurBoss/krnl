@@ -176,6 +176,21 @@ uintptr_t JitCalls::invlpg(JitState* s, uintptr_t seg, uintptr_t off) {
 
 uintptr_t JitCalls::rdtsc(JitState*) { return static_cast<uintptr_t>(vrtl::rdtsc()); }
 
+uintptr_t JitCalls::port_in(JitState* s, uintptr_t port, uintptr_t bytes) {
+    Interpreter& i = *s->interpreter;
+    const uint16_t p = static_cast<uint16_t>(port);
+    if (!i.ports_allowed() || p == kFirmwarePort || p == kVideoPort) return s->retry = 1, 0;
+    uint32_t v = 0;
+    const bool changed = i._machine.port_io(p, true, static_cast<uint32_t>(bytes), v);
+    s->io_val = v;
+    i._device = Vga::has(p);
+    if (changed) {
+        i.flush();
+        return s->retry = 0, 0;
+    }
+    return 1;
+}
+
 uintptr_t JitCalls::port_out(JitState* s, uintptr_t port, uintptr_t val, uintptr_t bytes) {
     Interpreter& i = *s->interpreter;
     const uint16_t p = static_cast<uint16_t>(port);

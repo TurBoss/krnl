@@ -1719,7 +1719,8 @@ bool Interpreter::run(uint64_t until, bool masked) {
         clock += n;
         if (shared || (_g.rflags & kEflagsTf)) break;
         if (clock >= clock_limit) {
-            if (now_ns() >= until) break;
+            const uint64_t now = now_ns();
+            if (now >= until || ((_g.rflags & kEflagsIf) && (now >= _machine.next_tick_ns() || now >= _cpu.lapic().deadline() || _machine.pic_pending() || _cpu.lapic().pending() >= 0))) break;
             clock = 0;
         }
     }

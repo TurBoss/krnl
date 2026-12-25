@@ -613,6 +613,9 @@ void Lowering::analyze() {
             if (in.mod == 3) used |= gpr_bit(in.rm, 2, in.rex);
             inf.retry = true;
             break;
+        case 0xEC: case 0xED:
+            used |= 1u << 2, written |= 1u << 0, inf.retry = true;
+            break;
         case 0xEE: case 0xEF:
             used |= (1u << 0) | (1u << 2), inf.retry = true;
             break;
@@ -1280,6 +1283,7 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
             {"vrtl_sys_flow", IT_W, 2, reinterpret_cast<void*>(&JitCalls::sys_flow)},
             {"vrtl_invlpg", IT_W, 3, reinterpret_cast<void*>(&JitCalls::invlpg)},
             {"vrtl_port_out", IT_W, 4, reinterpret_cast<void*>(&JitCalls::port_out)},
+            {"vrtl_port_in", IT_W, 3, reinterpret_cast<void*>(&JitCalls::port_in)},
             {"vrtl_rdtsc", IT_W, 1, reinterpret_cast<void*>(&JitCalls::rdtsc)},
         };
         auto& c = *static_cast<HelperCtx*>(raw);

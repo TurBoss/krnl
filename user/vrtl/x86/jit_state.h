@@ -59,6 +59,7 @@ struct JitState {
     int32_t budget = 0;  // instructions until the code returns, counted in loops
     uint32_t failed = 0; // the access has to be left to the interpreter
     uint32_t retry = 0;  // the code returned before an instruction that the interpreter has to carry out
+    uint32_t io_val = 0; // result of JitCalls::port_in
     Segment segments[6]{};
     Line* lines = tlb[0];       // active CPL TLB (tlb[0]=supervisor, tlb[1]=user)
     Line64* lines64 = tlb64[0]; // active CPL 64-bit TLB (overlaid on tlb)
@@ -97,6 +98,7 @@ struct JitCalls {
     static uintptr_t sys_flow(JitState* s, const void* insn);
     static uintptr_t invlpg(JitState* s, uintptr_t seg, uintptr_t off);
     static uintptr_t port_out(JitState* s, uintptr_t port, uintptr_t val, uintptr_t bytes);
+    static uintptr_t port_in(JitState* s, uintptr_t port, uintptr_t bytes);
     static uintptr_t rdtsc(JitState* s);
 };
 

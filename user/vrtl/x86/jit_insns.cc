@@ -163,6 +163,20 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         _b.bb = same;
         return true;
     }
+    case 0xEC: case 0xED: {
+        const Value ok = _b.call(helper(Helper::kPortIn), {_state, reg(kDx, 2, true), _b.c(bytes)}, true);
+        Block *const next = _b.block(), *const fail = _b.block();
+        _b.br(ok, next, fail, RirBuilder::kLikely);
+        _b.bb = fail;
+        Block* const done = _b.block();
+        _b.br(kept(4, offsetof(JitState, retry)), retry(), done, RirBuilder::kLikely);
+        _b.bb = done;
+        set_reg(kAx, bytes, kept(bytes, offsetof(JitState, io_val)), true);
+        _b.br(leaving(rip_const(n.rip + in.len), false));
+        _b.bb = next;
+        set_reg(kAx, bytes, kept(bytes, offsetof(JitState, io_val)), true);
+        return true;
+    }
     case 0xEE: case 0xEF: {
         const Value ok = _b.call(helper(Helper::kPortOut), {_state, reg(kDx, 2, true), reg(kAx, bytes, true), _b.c(bytes)}, true);
         Block *const next = _b.block(), *const fail = _b.block();

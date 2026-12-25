@@ -115,6 +115,8 @@ public:
         return tick_slow(now, due);
     }
     void request_tick() { __atomic_store_n(&_tick_pending, true, __ATOMIC_RELEASE); }
+    uint64_t next_tick_ns() const { return __atomic_load_n(&_next_tick_ns, __ATOMIC_ACQUIRE); }
+    bool pic_pending() const { return __atomic_load_n(&_pic_pending, __ATOMIC_ACQUIRE); }
     bool irq_pending() const { return __atomic_load_n(&_pic_pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&_tick_pending, __ATOMIC_ACQUIRE); }
     int32_t pic_ack();                      // its vector, or -1
     void cpu_halted();                      // for ever, unless another one wakes it

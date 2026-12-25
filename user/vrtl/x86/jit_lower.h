@@ -13,7 +13,7 @@ namespace vrtl {
 
 class Lowering {
 public:
-    enum class Helper : uint8_t { kLoad, kStore, kCondition, kStep, kRepString, kSysFlow, kInvlpg, kPortOut, kRdtsc, kCount };
+    enum class Helper : uint8_t { kLoad, kStore, kCondition, kStep, kRepString, kSysFlow, kInvlpg, kPortOut, kPortIn, kRdtsc, kCount };
     struct Calls { // lazy external helper resolver + indirect tail-call signature
         uint32_t (*resolve)(void*, Helper) = nullptr;
         void* ctx = nullptr;
