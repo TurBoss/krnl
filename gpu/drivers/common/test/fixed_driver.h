@@ -682,7 +682,7 @@ void test_2d(uint32_t rounds) {
 }
 
 struct Totals {
-    uint64_t scenes = 0, drawn = 0, differ = 0, software = 0, closest = 0;
+    uint64_t scenes = 0, drawn = 0, differ = 0, software = 0, closest = 0, closest_sat = 0; // closest_sat: compared
 };
 
 void random_sampler(P::Sampler& s, P::Texture& t) {
@@ -957,11 +957,18 @@ void test_pictures(uint32_t rounds) {
         if (soft) ++t.software, inexact = false;
         if (caps.stencil_ops != 0xff && st->ds.stencil) check(g_notes.count("stencil operation") == inexact, "%s: note of the stencil operation", g_where.c_str());
         const bool op_note = g_notes.erase("stencil operation");
-        if (!gpusrv::g_fixed_exact_sw && dev()->fixed_exact) { // FIXED_CLOSEST: a closest mode is drawn and logged, not compared
+        if (!gpusrv::g_fixed_exact_sw && dev()->fixed_exact) { // FIXED_CLOSEST: a closest mode is drawn and logged, compared only when it saturates stencil
             check(!g_notes.empty() || op_note || dev()->fixed_exact(dev(), *st), "%s: closest mode without a note", g_where.c_str());
-            if (!g_notes.empty() || op_note) { // the closest stencil operation changes later stencil tests and so the colours
-                ++t.closest;
+            if (!g_notes.empty()) { // the copies as a skipped scene has them: FIXED_SCENE reaches the same numbers
+                ++t.closest, copies();
                 continue;
+            }
+            // the drivers' closest wrapping stencil operation saturates: the reference draws it so, compared in full
+            if (op_note) {
+                using O = abi::PipeStencilOp;
+                for (P::Stencil* s : {&st->ds.front, &st->ds.back})
+                    for (O* o : {&s->fail, &s->zfail, &s->zpass}) *o = *o == O::kIncrWrap ? O::kIncrSat : *o == O::kDecrWrap ? O::kDecrSat : *o;
+                inexact = false, ++t.closest_sat;
             }
         }
         for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
@@ -1142,8 +1149,10 @@ void test_pictures(uint32_t rounds) {
         fflush(stdout);
         _Exit(g_fail ? 1 : 0);
     }
-    printf("%-18s %lu scenes (%lu in software, %lu closest), %lu pixels drawn, %lu differ; %s\n", g_rig.name.c_str(), static_cast<unsigned long>(t.scenes),
-           static_cast<unsigned long>(t.software), static_cast<unsigned long>(t.closest), static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),
+    char sat[64] = "";
+    if (t.closest_sat) snprintf(sat, sizeof(sat), ", %lu of saturating stencil operations", static_cast<unsigned long>(t.closest_sat));
+    printf("%-18s %lu scenes (%lu in software, %lu closest%s), %lu pixels drawn, %lu differ; %s\n", g_rig.name.c_str(), static_cast<unsigned long>(t.scenes),
+           static_cast<unsigned long>(t.software), static_cast<unsigned long>(t.closest), sat, static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),
            g_rig.counts().c_str());
 }
 
