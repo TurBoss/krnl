@@ -6,6 +6,7 @@
 #include "drivers/pvr-rogue/test/rogue_model.h"
 #include "core/util/sw_tex.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,7 +49,7 @@ struct Case {
     abi::PipeWrap wrap[2] = {abi::PipeWrap::kRepeat, abi::PipeWrap::kRepeat};
     float bias = 0.0f;
     // per coordinate component c: value at (x, y) = a[c] x + b[c] y + c0[c]
-    float a[3]{}, b[3]{}, c0[3]{};
+    float a[4]{}, b[4]{}, c0[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // component 3: q of TXP
     float lod = 0.0f;               // TXB bias / TXL lod
     float ddx[2]{}, ddy[2]{};       // TXD
     int32_t ilod = 0;               // TXF / TXS
@@ -64,11 +65,12 @@ abi::PipeTexTarget pipe_target(S::TexTarget t) {
     case S::TexTarget::k1D: return abi::PipeTexTarget::k1D;
     case S::TexTarget::k1DArray: return abi::PipeTexTarget::k1DArray;
     case S::TexTarget::k2DArray: return abi::PipeTexTarget::k2DArray;
+    case S::TexTarget::k3D: return abi::PipeTexTarget::k3D;
     default: return abi::PipeTexTarget::k2D;
     }
 }
 
-uint32_t ncoord(S::TexTarget t) { return t == S::TexTarget::k1D || t == S::TexTarget::k1DArray ? 1u : 2u; }
+uint32_t ncoord(S::TexTarget t) { return t == S::TexTarget::k1D || t == S::TexTarget::k1DArray ? 1u : t == S::TexTarget::k3D ? 3u : 2u; }
 bool is_array(S::TexTarget t) { return t == S::TexTarget::k1DArray || t == S::TexTarget::k2DArray; }
 
 uint32_t texel_value(uint32_t level, uint32_t layer, uint32_t x, uint32_t y) {
@@ -112,7 +114,7 @@ bool build_shader(const Case& c, S::Module& m) {
         op.unit = 0, op.target = c.target;
         for (uint32_t k = 0; k < 3; ++k) op.offset[k] = c.off[k];
     } else {
-        auto& op = m.emit(S::Op::kTex, S::rdst(r), S::isrc(uv));
+        auto& op = m.emit(c.op == S::Op::kTxp ? S::Op::kTxp : S::Op::kTex, S::rdst(r), S::isrc(uv));
         op.unit = 0, op.target = c.target;
         for (uint32_t k = 0; k < 3; ++k) op.offset[k] = c.off[k];
     }
@@ -141,7 +143,8 @@ void make_texture(const Case& c, Tex& tx) {
     tx.lin.assign(lin_bytes + 64u, 0u);
     for (uint32_t l = 0; l < t.levels; ++l) {
         const uint32_t lw = std::max(1u, c.w >> l), lh = std::max(1u, c.h >> l);
-        for (uint32_t z = 0; z < c.depth; ++z)
+        const uint32_t lz = c.target == S::TexTarget::k3D ? std::max(1u, c.depth >> l) : c.depth;
+        for (uint32_t z = 0; z < lz; ++z)
             for (uint32_t y = 0; y < lh; ++y)
                 for (uint32_t x = 0; x < lw; ++x) {
                     for (uint32_t b = 0; b < bpp; b += 4u) {
@@ -159,7 +162,8 @@ void make_texture(const Case& c, Tex& tx) {
         t.driver_layout = true;
         for (uint32_t l = 0; l < t.levels; ++l) {
             const uint32_t lw = std::max(1u, c.w >> l), lh = std::max(1u, c.h >> l);
-            for (uint32_t z = 0; z < c.depth; ++z)
+            const uint32_t lz = c.target == S::TexTarget::k3D ? std::max(1u, c.depth >> l) : c.depth;
+            for (uint32_t z = 0; z < lz; ++z)
                 if (!hook_tex_write(nullptr, t, l, z, 0, 0, lw, lh, &tx.lin[gpu::pipe::linear_offset(t, l, z)]))
                     std::printf("FAIL tex write level %u layer %u\n", l, z), ++g_fail;
         }
@@ -219,7 +223,7 @@ bool run_case(const Case& c, const char* name, bool quiet = false) {
     for (uint32_t i = 0; i < sh.dwords; ++i) q.shared[i] = sh.data[i];
     const uint32_t px = 3u + rnd(20u), py = 5u + rnd(20u);
     for (uint32_t l = 0; l < 4u; ++l) q.x[l] = static_cast<float>(px + (l & 1u)), q.y[l] = static_cast<float>(py + (l >> 1));
-    for (uint32_t k = 0; k < 3u; ++k) {
+    for (uint32_t k = 0; k < 4u; ++k) {
         q.coeff[4u * k] = u32(c.a[k]), q.coeff[4u * k + 1u] = u32(c.b[k]);
         q.coeff[4u * k + 2u] = u32(c.c0[k] - c.a[k] * static_cast<float>(px) - c.b[k] * static_cast<float>(py));
     }
@@ -239,7 +243,7 @@ bool run_case(const Case& c, const char* name, bool quiet = false) {
     gpu::sw::tex_stage_init(*stage, tx.lin.data(), tx.lin.size(), binds);
     ip::Reg s0{}, s1{}, s2{}, out{};
     for (uint32_t l = 0; l < 4u; ++l)
-        for (uint32_t k = 0; k < 3u; ++k) {
+        for (uint32_t k = 0; k < 4u; ++k) {
             const float v = f32(u32(f32(q.coeff[4u * k]) * q.x[l] + f32(q.coeff[4u * k + 1u]) * q.y[l] + f32(q.coeff[4u * k + 2u])));
             s0.v[k][l] = c.op == S::Op::kTxf ? static_cast<uint32_t>(static_cast<int32_t>(v)) : u32(v);
         }
@@ -459,6 +463,35 @@ void test_integer(uint32_t n) {
     }
 }
 
+// textureSize of 3D textures: width, height and depth of the level, the level count
+void test_size_3d(uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+        Case c;
+        c.target = S::TexTarget::k3D, c.op = S::Op::kTxs;
+        c.w = 1u + rnd(40u), c.h = 1u + rnd(40u), c.depth = 1u + rnd(40u);
+        uint32_t full = 1u;
+        while ((std::max({c.w, c.h, c.depth}) >> full) > 0u) ++full;
+        c.levels = 1u + rnd(full);
+        c.base_level = rnd(c.levels), c.max_level = c.base_level + rnd(c.levels - c.base_level + 2u);
+        const uint32_t top = std::min(c.max_level, c.levels - 1u) - c.base_level;
+        c.ilod = static_cast<int32_t>(rnd(top + 1u));
+        run_case(c, "3D texture size");
+    }
+}
+
+// Projective lookups of arrays: s and t divided by q, the layer not
+void test_proj_arrays(uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+        const S::TexTarget t = rnd(2u) ? S::TexTarget::k2DArray : S::TexTarget::k1DArray;
+        Case c = random_case(t, S::Op::kTex);
+        c.op = S::Op::kTxp;
+        const float q = rnd(2u) ? rndf(0.5f, 2.0f) : -rndf(0.5f, 2.0f);
+        for (uint32_t k = 0; k < ncoord(t); ++k) c.a[k] *= q, c.b[k] *= q, c.c0[k] *= q;
+        c.c0[3] = q;
+        run_case(c, "projective array lookup");
+    }
+}
+
 int main(int argc, char** argv) {
     const uint32_t n = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 600u;
     if (argc > 2) g_rng.seed(static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 0)));
@@ -467,6 +500,8 @@ int main(int argc, char** argv) {
     test_random(n);
     test_offsets(n / 3u);
     test_integer(n / 2u);
+    test_size_3d(n / 6u);
+    test_proj_arrays(n / 3u);
     std::printf("rogue tpu test: %d checks, %d model runs (%d unaligned declined), %d failed\n", g_checks, g_runs, g_unaligned, g_fail);
     return g_fail ? 1 : 0;
 }

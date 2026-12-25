@@ -1648,13 +1648,13 @@ struct Compiler {
                 return false;
         }
         const bool arr = tt == TT::k1DArray || tt == TT::k2DArray;
-        const uint32_t dims = tt == TT::k1D || tt == TT::k1DArray ? 1u : 2u;
+        const uint32_t dims = tt == TT::k1D || tt == TT::k1DArray ? 1u : tt == TT::k3D ? 3u : 2u;
         Reg one{};
         if (!to_temp(const_reg(kConstOne), one)) return false;
         for (uint32_t c = 0; c < 4u; ++c) {
             const uint8_t r = static_cast<uint8_t>(res + c);
             uint32_t word = 0u;
-            if (c < dims) word = c == 0u ? kMetaWidth : kMetaHeight;
+            if (c < dims) word = c == 0u ? kMetaWidth : c == 1u ? kMetaHeight : kMetaLayers;
             else if (c == dims && arr) word = kMetaLayers;
             else if (c == 3u) word = kMetaLevels;
             else {
@@ -1718,15 +1718,10 @@ struct Compiler {
         out.uses_texture = true;
         out.texture_unit = in.unit;
         out.texture_mask |= 1u << in.unit;
-        if (in.op == O::kTxs) {
-            if (tt == TT::k3D) {
-                fail("3D texture size");
-                return false;
-            }
-            return emit_tex_size(in, tt);
-        }
-        if ((in.op == O::kTxp && (array || tt == TT::kCube)) || (in.op == O::kTxd && tt == TT::kCube) ||
-            (in.op == O::kTxf && tt == TT::kCube)) {
+        if (in.op == O::kTxs) return emit_tex_size(in, tt);
+        // TXP divides the coordinates but not the layer of arrays, and the direction of cube maps (sw_tex); cube
+        // gradients and fetches stay refused (no cube lookup in the model; GLSL has no cube texelFetch)
+        if ((in.op == O::kTxd && tt == TT::kCube) || (in.op == O::kTxf && tt == TT::kCube)) {
             fail("unsupported texture op for the target");
             return false;
         }

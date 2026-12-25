@@ -244,6 +244,28 @@ int main() {
         CHECK(!make_texture_state(bt, a, why));
         bt.samp.wrap[1] = abi::PipeWrap::kClampToEdge, bt.samp.wrap[2] = abi::PipeWrap::kClampToBorder;
         CHECK(make_texture_state(bt, a, why));
+        bt.samp.wrap[0] = abi::PipeWrap::kClampToBorder;
+        CHECK(!make_texture_state(bt, a, why));
+        bt.samp.wrap[0] = abi::PipeWrap::kRepeat, bt.samp.wrap[1] = abi::PipeWrap::kClampToBorder;
+        bt.tex.target = abi::PipeTexTarget::k1D, bt.tex.height = 1;
+        CHECK(make_texture_state(bt, a, why));
+        bt.tex.target = abi::PipeTexTarget::kCube, bt.tex.height = 16, bt.tex.depth = 6, bt.tex.mem.size = 1u << 20;
+        bt.tex.driver_layout = true;
+        bt.samp.wrap[0] = bt.samp.wrap[1] = bt.samp.wrap[2] = abi::PipeWrap::kClampToBorder;
+        CHECK(make_texture_state(bt, a, why));
+    }
+    // maximum anisotropy rounded down to 2, 4, 8 or 16 (sampler word bits 33..35); integer textures none
+    {
+        P::TexBinding bt = tb;
+        bt.tex.fmt = abi::PipeFmt::kR8G8B8A8Unorm;
+        static constexpr uint32_t kAniso[][2] = {{0, 0}, {1, 0}, {2, 1}, {3, 1}, {4, 2}, {7, 2}, {8, 3}, {15, 3}, {16, 4}, {64, 4}};
+        R::raster::TextureState a;
+        for (const auto& e : kAniso) {
+            bt.samp.max_aniso = e[0];
+            CHECK(make_texture_state(bt, a, why) && (a.sampler_word0 >> 33 & 7u) == e[1]);
+        }
+        bt.tex.fmt = abi::PipeFmt::kR8G8B8A8Uint;
+        CHECK(make_texture_state(bt, a, why) && (a.sampler_word0 >> 33 & 7u) == 0u);
     }
     // sRGB rendering only with an sRGB format that renders
     abi::PipeCaps caps{};

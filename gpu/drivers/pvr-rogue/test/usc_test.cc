@@ -504,6 +504,15 @@ void test_fragment_ir() {
         usc::FragProgram pb{};
         assert(usc::compile_fragment(mb, pb));
         assert(pb.uses_texture && pb.bytes() > 0u);
+        // projective: the direction divided by q, one more reciprocal and three multiplies; gradients and fetches
+        // of cube maps refused
+        mb.code[0].op = gpu::shader::Op::kTxp;
+        usc::FragProgram pp{};
+        assert(usc::compile_fragment(mb, pp) && pp.bytes() > pb.bytes());
+        for (const auto o : {gpu::shader::Op::kTxd, gpu::shader::Op::kTxf}) {
+            mb.code[0].op = o;
+            assert(!usc::compile_fragment(mb, pp) && pp.why && !std::strcmp(pp.why, "unsupported texture op for the target"));
+        }
     }
     // Integer samplers: the same program with fcnorm clear in the smp (0xf4 -> 0xe4), for 2D and 3D lookups
     for (const auto target : {gpu::shader::TexTarget::k2D, gpu::shader::TexTarget::k3D}) {

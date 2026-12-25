@@ -603,7 +603,7 @@ Layers and texture views (`FbDev::pipe_tex_views` set):
   `texelFetch` or `textureSize` the shader uses get 12 more shared dwords
   behind the image/sampler state of all units it declares
   (`tex_meta_reg`): layer maximum (float), layer stride, base address
-  lo/hi, base level width and height (+0.5, float), layer count, level
+  lo/hi, base level width and height (+0.5, float), layer count (3D: base level depth + 0.5), level
   count, and a point sampler with all levels and clamp-to-edge for
   `texelFetch`. `raster::build_shared_state` fills them; the shared state
   block moved to General heap `0x17500` (640 bytes, inside the PPP region),
@@ -624,7 +624,12 @@ Layers and texture views (`FbDev::pipe_tex_views` set):
   `rogue_hw_defs.h:198-205`) with the `soo` flag of `smp` (byte 2 bit 1,
   `pco_isa.py:1945`); `kPipeFeatTexOffset` is advertised, so the GLSL
   and SPIR-V frontends pass the offsets instead of shifting coordinates.
-  Gather is declined and not advertised.
+  Gather is declined and not advertised. Since round 4 `textureSize` of
+  3D textures reads the base level depth (+0.5, float) from the layer word
+  of the meta block, and projective lookups of arrays and cube maps divide
+  the coordinates by q, not the layer (GLSL 4.60 section 8.9.2); the 3D
+  size and the projective arrays are checked against `sw_tex` in
+  `tpu_test`, projective cube maps only compile (no cube `smp` in the model).
 - **Conversions:** `F2I`/`F2U` use `pck.s32`/`pck.u32` with round toward
   zero, `I2F`/`U2F` `unpck.s32`/`unpck.u32` (`pco_trans_nir.c:3711-3734`).
   The group assembler (`Group` in `usc.cc`) packs the operand variants of
@@ -1150,6 +1155,25 @@ cube maps) are programmed as clamp to edge and never declined.
 `tex_test` checks the declines and the clamp to edge state, `tpu_test`
 samples GL_CLAMP with nearest filtering against `sw_tex`.
 
+### Mutation checks of round 4
+
+Operators and integer literals of the changed lines of each commit:
+- Render target formats (`prim_test`, `usc_test`): `target.h` 78 of 89,
+  `raster.h` 18 of 27, `pipe.cc` 31 of 63, `usc.cc` 105 of 191. Spot
+  checks after the added tests (blend equation mutants, the sRGB clamp
+  loop, `out_regs`) are killed; the clear program cache flag survives
+  as an equivalent mutant (the program is rebuilt either way). The other
+  survivors were not classified one by one.
+- Dual-source blending (`prim_test`, `usc_test`): `usc.h` and `usc.cc` 77
+  of 77, `pipe.cc` 17 of 17.
+- Integer samplers (`tex_test`, `tpu_test`, `usc_test`): `pipe.cc` 51 of
+  58, `usc.cc` 7 of 7. The survivors, the anisotropy steps and the wrap
+  modes of 1D and cube textures, are killed by the `tex_test` checks of
+  the next commit.
+- 3D sizes and projective lookups (`tpu_test`, `usc_test`): `usc.cc` 18
+  of 18, `pipe.cc` 1 of 2; the survivor (a base level depth of 0 in
+  place of 1) is equivalent, `textureSize` takes `max(1, ...)` anyway.
+
 ### Converted primitives
 
 Points, lines, polygon modes point and line, line stipple, smooth lines and
@@ -1309,8 +1333,11 @@ pipe notices, never silently. Refused today, with the reason given:
   these were sent to the TPU before round 4 and read an unprogrammed
   table. Integer textures in 1 or 2 byte formats whose layers or levels
   are not 4 byte aligned ("texture mapping").
-- Gather, `textureSize` of 3D textures, projective cube and array lookups, cube `texelFetch` and
-  gradients.
+- Gather: the hardware returns the four raw texels with `smp` sbmode rawdata (Mesa
+  `pco_nir_tex.c` TG4_SEL), but `PipeCaps::max_gather_comps` also asks for LOD queries on every
+  target; neither is done yet. Cube `textureGrad` (Mesa lowers it to a level with
+  `nir_lower_txd_cube_map`) and cube `texelFetch` (GLSL has no such overload): the model has no
+  cube `smp`, so neither could be tested.
 - Fragment storage buffers, images and arrays; relative addressing;
   `return` inside control flow; fragment programs above 28 KiB, compute
   programs above 32 KiB, programs out of temps.

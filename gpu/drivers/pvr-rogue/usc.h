@@ -184,7 +184,7 @@ enum TexMeta : uint32_t {
     kMetaBaseHi,
     kMetaWidth,        // f32 base level extent + 0.5
     kMetaHeight,
-    kMetaLayers,       // f32
+    kMetaLayers,       // f32 layers; 3D: base level depth + 0.5
     kMetaLevels,       // f32
     kMetaFetchSampler, // 4 dwords: point sampler over all levels
     kTexMetaDwords = kMetaFetchSampler + 4u,

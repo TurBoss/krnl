@@ -624,7 +624,8 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
     ts.meta[U::kMetaBaseHi] = static_cast<uint32_t>(base_gva >> 32u);
     ts.meta[U::kMetaWidth] = fbits(static_cast<float>(base_w) + 0.5f);
     ts.meta[U::kMetaHeight] = fbits(static_cast<float>(base_h) + 0.5f);
-    ts.meta[U::kMetaLayers] = fbits(static_cast<float>(layers));
+    ts.meta[U::kMetaLayers] = fbits(is_3d ? static_cast<float>((t.depth >> base) ? (t.depth >> base) : 1u) + 0.5f
+                                          : static_cast<float>(layers));
     ts.meta[U::kMetaLevels] = fbits(static_cast<float>(mip_levels));
     const uint64_t fetch = pvr::rogue::tex_sampler_word0(
         pvr::rogue::kTexSamplerZeroBias, 0u, tex_fixed6(static_cast<float>(mip_levels - 1u)),
