@@ -248,7 +248,7 @@ void serve(Runtime& rt, const char* path, const Text& text) {
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) reply_status = static_cast<uint32_t>(abi::kErrPerm);
             continue;
         }
-        if (text.root_only && msg.client_uid != 0) {
+        if (text.root_only && !abi::client_root(msg)) {
             reply_status = static_cast<uint32_t>(abi::kErrPerm);
             continue;
         }

@@ -381,9 +381,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         abi::IpcMsg& msg = svc.at(svc.tail);
         msg = abi::IpcMsg{};
         msg.req_id = new_req_id();
-        msg.client_id = t->pid;
-        msg.client_uid = t->uid;
-        msg.client_gid = t->gid;
+        stamp_client(msg, t);
         msg.op = static_cast<uint32_t>(abi::OpCode::kStat);
         msg.file_offset = 0;
         msg.fid = 0;

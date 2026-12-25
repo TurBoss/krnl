@@ -1161,7 +1161,7 @@ int32_t open_file(const abi::IpcMsg& m) {
     if (!path.ok() || !lookup(path.data(), path.len(), &f)) return abi::kErrNoEnt;
     if (f.text) {
         const bool admin = f.file == File::kCtl || f.file == File::kIfCtl || f.file == File::kFirewall;
-        if (m.client_uid && (f.file == File::kIfCapture || f.file == File::kIfPort || f.file == File::kConnections || (admin && (m.file_offset & abi::kOpenWrite)))) return abi::kErrPerm;
+        if (!abi::client_root(m) && (f.file == File::kIfCapture || f.file == File::kIfPort || f.file == File::kConnections || (admin && (m.file_offset & abi::kOpenWrite)))) return abi::kErrPerm;
         Session* s = make<Session>();
         const int32_t id = s ? take_slot(g_sessions, s) : -1;
         if (id < 0) {

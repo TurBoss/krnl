@@ -210,24 +210,8 @@ void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
     ++restarts;
 }
 
-// Whether the writer holds kCapSuper, by the last "caps=" of its status: its name may contain one, too
-bool writer_has_super(abi::IoRing& ring, uint32_t pid) {
-    char path[32];
-    (void)usr::fmt_buf(path, "/proc/%u/status", static_cast<unsigned>(pid));
-    usr::Vec<char> text;
-    if (pid == 0 || !usr::read_all(ring, path, text)) return false;
-    const char* caps = nullptr;
-    for (const char* p = text.data(); *p; ++p)
-        if (starts_with(p, " caps=0x")) caps = p + 8;
-    uint32_t v = 0;
-    for (const char* p = caps; p && *p && *p != ' '; ++p) {
-        const char c = *p;
-        if (c >= '0' && c <= '9') v = v << 4 | static_cast<uint32_t>(c - '0');
-        else if (c >= 'a' && c <= 'f') v = v << 4 | static_cast<uint32_t>(c - 'a' + 10);
-        else return false;
-    }
-    return (v & abi::kCapSuper) != 0;
-}
+// Whether the writer holds kCapSuper, as the kernel stamped it when it queued the message
+bool writer_has_super(const abi::IpcMsg& msg) { return (msg.client_caps & abi::kCapSuper) != 0; }
 
 bool file_contains(abi::IoRing& ring, const char* path, const char* tag) {
     usr::Vec<char> text;
@@ -1094,7 +1078,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
             bool failed = false;
             // Each command changes services or the kernel: only for kCapSuper. Caps of what init starts come from its tables.
-            if (!writer_has_super(ring, msg.client_id)) {
+            if (!writer_has_super(msg)) {
                 usr::KlogLine(ring).s("[init] /proc/svc: \"").s(cmd).s("\" of #").u(msg.client_id).s(" refused, it has no kCapSuper");
                 error = abi::kErrPerm;
                 failed = true;

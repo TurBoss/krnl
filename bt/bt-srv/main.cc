@@ -1190,7 +1190,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (!buf) {
                 reply_code = abi::kErrInval;
             } else if (node == kNodeCtl) {
-                reply_code = msg.client_uid != 0 ? abi::kErrPerm : g_bt.control(buf, msg.len)
+                reply_code = !abi::client_root(msg) ? abi::kErrPerm : g_bt.control(buf, msg.len)
                                  ? static_cast<int32_t>(msg.len)
                                  : abi::kErrInval;
             } else if (node == kNodeAudio) {

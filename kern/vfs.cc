@@ -570,9 +570,7 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     abi::IpcMsg& msg = svc.at(svc.tail);
     msg = abi::IpcMsg{};
     msg.req_id = new_req_id();
-    msg.client_id = t->pid;
-    msg.client_uid = t->uid;
-    msg.client_gid = t->gid;
+    stamp_client(msg, t);
     msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
     msg.file_offset = masked_mode(t, sqe.op_flags & ~abi::kOpenCloseOnExec, abi::OpCode::kOpen);
     if (tty) {
@@ -1130,9 +1128,7 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
     abi::IpcMsg& msg = svc.at(svc.tail);
     msg = abi::IpcMsg{};
     msg.req_id = new_req_id();
-    msg.client_id = t->pid;
-    msg.client_uid = t->uid;
-    msg.client_gid = t->gid;
+    stamp_client(msg, t);
     msg.file_offset = op == abi::OpCode::kStat ? op_flags & abi::kStatNoFollow
                     : op == abi::OpCode::kMkdir ? masked_mode(t, op_flags, op) : op_flags;
     if (op == abi::OpCode::kFileControl) {
@@ -1320,9 +1316,7 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     abi::IpcMsg& msg = svc.at(svc.tail);
     msg = abi::IpcMsg{};
     msg.req_id = new_req_id();
-    msg.client_id = t->pid;
-    msg.client_uid = t->uid;
-    msg.client_gid = t->gid;
+    stamp_client(msg, t);
     msg.op = sqe.opcode;
     if (!fill_ipc_rename_paths(t, svc, msg, ssub, sslen, dsub, dslen)) {
         return abi::kErrNoMem;
@@ -1838,9 +1832,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     ServiceEndpoint& svc = *server;
     abi::IpcMsg msg{};
     msg.req_id = new_req_id();
-    msg.client_id = t->pid;
-    msg.client_uid = t->uid;
-    msg.client_gid = t->gid;
+    stamp_client(msg, t);
     if (resize && (!svc.is_prefix || svc.remote_cpu != 0)) return abi::kErrNotImpl;
     msg.op = sqe.opcode;
     msg.file_offset = resize ? sqe.offset : sqe.aux[1];
@@ -2762,9 +2754,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         abi::IpcMsg& msg = svc.remote_cpu != 0 ? remote_msg : svc.at(svc.tail);
         msg = {};
         msg.req_id = new_req_id();
-        msg.client_id = t->pid;
-        msg.client_uid = t->uid;
-        msg.client_gid = t->gid;
+        stamp_client(msg, t);
         msg.op = static_cast<uint32_t>(abi::OpCode::kRead);
         msg.len = sqe.len;
         msg.shm_id = shm_id;
@@ -2861,9 +2851,7 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     abi::IpcMsg& msg = svc.at(svc.tail);
     msg = {};
     msg.req_id = new_req_id();
-    msg.client_id = t->pid;
-    msg.client_uid = t->uid;
-    msg.client_gid = t->gid;
+    stamp_client(msg, t);
     msg.op = sqe.opcode;
     msg.fid = fd.server_fid;
     msg.file_offset = sqe.op_flags;

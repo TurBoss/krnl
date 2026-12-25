@@ -584,7 +584,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (g_fids[fid - 1u].is_ctl) {
                     usr::Vec<char> info;
                     OpenFid& f = g_fids[fid - 1u];
-                    reply_status = (f.asks ? fs.read_compression(f.inode, info) && info.push('\n') : describe(fs, scrub, msg.client_uid == 0, info))
+                    reply_status = (f.asks ? fs.read_compression(f.inode, info) && info.push('\n') : describe(fs, scrub, abi::client_root(msg), info))
                         ? static_cast<int32_t>(usr::read_slice(info.data(), info.size(), msg.file_offset, dst + msg.shm_offset, msg.len))
                         : static_cast<int32_t>(abi::kErrNoMem);
                 } else if (g_fids[fid - 1u].lost) {
@@ -631,7 +631,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         for (size_t i = 0; i < g_fids.size(); ++i) {
                             if (g_fids[i].used && (i + 1u) != fid) in_use = true;
                         }
-                        if (msg.client_uid != 0) {
+                        if (!abi::client_root(msg)) {
                             reply_status = abi::kErrPerm;
                         } else if (in_use) {
                             reply_status = abi::kErrBusy;

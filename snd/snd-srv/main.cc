@@ -171,7 +171,7 @@ int32_t Server::answer(const Endpoint& e, const abi::IpcMsg& msg) {
     }
     if (op != abi::OpCode::kWrite) return abi::kErrInval;
     switch (e.node) {
-    case Node::kControl: return card.control(_ring, buf, msg.len, msg.client_uid == 0);
+    case Node::kControl: return card.control(_ring, buf, msg.len, abi::client_root(msg));
     case Node::kSeq: return seq(buf, msg.len);
     case Node::kOpl3: return _fm.write(_ring, msg.fid, buf, msg.len);
     case Node::kMidi: return _midi.write(_ring, msg.fid, reinterpret_cast<const uint8_t*>(buf), msg.len, now_us(_ring));

@@ -67,7 +67,7 @@ struct RxControl {
 
     int32_t request(NicDev* nic, abi::IoRing& ring, usr::ShmVaMap& cache, const abi::IpcMsg& m) {
         const auto op = static_cast<abi::OpCode>(m.op);
-        if (m.client_uid) return abi::kErrPerm;
+        if (!abi::client_root(m)) return abi::kErrPerm;
         if (op == abi::OpCode::kOpen) {
             if (!(m.file_offset & abi::kOpenWrite)) return abi::kErrPerm;
             if (!nic->set_promisc) return abi::kErrNotImpl;
@@ -204,7 +204,7 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
         }
 
         // Raw reads/writes must not bypass the root-only /net capture policy.
-        if (msg.client_uid &&
+        if (!abi::client_root(msg) &&
             (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) ||
              msg.op == static_cast<uint32_t>(abi::OpCode::kWrite))) {
             reply_status = abi::kErrPerm;

@@ -646,9 +646,7 @@ bool try_open_fd_io_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
         abi::IpcMsg& msg = svc.at(svc.tail);
         msg = {};
         msg.req_id = rid;
-        msg.client_id = t->pid;
-        msg.client_uid = t->uid;
-        msg.client_gid = t->gid;
+        stamp_client(msg, t);
         msg.op = sj.opcode;
         msg.len = sj.len;
         msg.shm_id = static_cast<uint32_t>(sj.aux[0]);
@@ -821,9 +819,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     for (uint32_t j = 0; j < n; ++j) {
         const uint32_t rid = new_req_id();
         msgs[j].req_id = rid;
-        msgs[j].client_id = t->pid;
-        msgs[j].client_uid = t->uid;
-        msgs[j].client_gid = t->gid;
+        stamp_client(msgs[j], t);
         t->batch_req_ids[j] = rid;
         t->batch_results[j] = 0;
         svc.at(svc.tail) = msgs[j];

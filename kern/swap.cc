@@ -127,12 +127,9 @@ bool enqueue_swap_io(abi::OpCode op, uint32_t slot, uint32_t shm_id, uint32_t& o
     ServiceEndpoint* svc = swap_service();
     if (!svc || !svc->room()) return false;
     const uint32_t page_sz = g_boot->page_size;
-    abi::IpcMsg& msg = svc->at(svc->tail);
+    abi::IpcMsg& msg = svc->at(svc->tail); // stamped: the kernel's own, client 0 without caps
     msg = abi::IpcMsg{};
     msg.req_id = new_req_id();
-    msg.client_id = 0;
-    msg.client_uid = 0;
-    msg.client_gid = 0;
     msg.op = static_cast<uint32_t>(op);
     msg.fid = g_swap.server_fid;
     msg.file_offset = static_cast<uint64_t>(slot - 1u) * static_cast<uint64_t>(page_sz);

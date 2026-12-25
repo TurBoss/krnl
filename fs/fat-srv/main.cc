@@ -1215,8 +1215,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (usr::str_eq(src, clen, "unmount")) {
                     bool in_use = false;
                     for (size_t i = 0; i < g_fids.size(); ++i) in_use |= g_fids[i].used;
-                    ending = msg.client_uid == 0 && !in_use && fs.fsync_all() && (!fs.ex.dirty || fs.ex.mark(fs, false));
-                    reply_status = ending ? static_cast<int32_t>(clen) : msg.client_uid ? abi::kErrPerm : in_use ? abi::kErrBusy : abi::kErrIo;
+                    ending = abi::client_root(msg) && !in_use && fs.fsync_all() && (!fs.ex.dirty || fs.ex.mark(fs, false));
+                    reply_status = ending ? static_cast<int32_t>(clen) : !abi::client_root(msg) ? abi::kErrPerm : in_use ? abi::kErrBusy : abi::kErrIo;
                 } else {
                     reply_status = abi::kErrInval;
                 }

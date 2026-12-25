@@ -220,7 +220,7 @@ int32_t Card::capture(abi::IoRing& ring, const abi::IpcMsg& msg, char* buf) {
         if (op != abi::OpCode::kRead || !buf || !msg.len) return abi::kErrInval;
     } else {
         if (op == abi::OpCode::kClose) return answer_reading(ring, abi::kErrIo), drv->stop_capture(drv, ring), _capture_open = false, 0;
-        if (msg.client_uid != 0) return abi::kErrPerm;
+        if (!abi::client_root(msg)) return abi::kErrPerm;
         if (op == abi::OpCode::kOpen) {
             if (msg.file_offset & abi::kOpenWrite) return abi::kErrInval;
             if (_capture_open) return abi::kErrBusy;

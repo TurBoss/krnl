@@ -615,10 +615,15 @@ struct IpcMsg {
     uint32_t fid;        // Server-assigned file handle for prefix-mounted VFS
     uint16_t client_uid; // Caller UID credential
     uint16_t client_gid; // Caller GID credential
-    uint32_t pad;        // zero
+    // Caps of the sending thread when the kernel queued the message; set by the kernel, 0 for its own messages
+    // (client_id 0). A server that makes a request for one of its clients sends with its own caps.
+    uint32_t client_caps;
     alignas(8) char data[104]; // Inline fallback payload / subpath for kOpen & kUnlink
 };
 static_assert(offsetof(IpcMsg, data) % 8 == 0 && sizeof(IpcMsg) == 152, "IpcMsg layout");
+
+// Root administration in a server, as the kernel grants it: uid 0, or kCapSuper of a server that changed its uid
+inline bool client_root(const IpcMsg& m) { return m.client_uid == 0 || (m.client_caps & kCapSuper) != 0; }
 
 struct alignas(64) Sqe {
     uint8_t  opcode;

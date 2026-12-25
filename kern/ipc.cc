@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "internal.h"
+#include "ipc_stamp.h"
 
 namespace kern_int {
 
@@ -639,13 +640,16 @@ int32_t handle_bind(Task* t, const abi::Sqe& sqe) {
     return ns && add_bind(*ns, alias.data(), alias.size(), target.data(), target.size()) ? abi::kErrOk : abi::kErrNoMem;
 }
 
+void stamp_client(abi::IpcMsg& msg, const Task* t) { stamp_sender(msg, *t); }
+
 void queue_note(ServiceEndpoint& svc, const ServiceNote& n) {
-    abi::IpcMsg& msg = svc.at(svc.tail);
+    abi::IpcMsg& msg = svc.at(svc.tail); // stamped: the credentials of the note
     msg = abi::IpcMsg{};
     msg.req_id = new_req_id();
     msg.client_id = n.client_id;
     msg.client_uid = n.uid;
     msg.client_gid = n.gid;
+    msg.client_caps = n.caps;
     msg.op = static_cast<uint32_t>(n.op);
     msg.fid = n.fid;
     msg.file_offset = n.token;
@@ -670,7 +674,7 @@ void notify_service_close(Task& t, size_t fd_idx) {
     const ServiceEndpoint& svc = *server;
     if (svc.is_prefix || svc.open_notify) { // the fid belongs to one open, also across tasks
         if (!last && svc.file_control && fd.server_fid)
-            (void)send_note(fd.service_idx, ServiceNote{abi::OpCode::kDropLocks, t.pid, fd.server_fid, 0, t.uid, t.gid});
+            (void)send_note(fd.service_idx, ServiceNote{abi::OpCode::kDropLocks, t.pid, fd.server_fid, 0, t.uid, t.gid, t.caps});
         if (!last || fd.server_fid == 0) return;
     } else {
         for (size_t fi = 0; fi < t.fds.size(); ++fi) {
@@ -680,7 +684,7 @@ void notify_service_close(Task& t, size_t fd_idx) {
     }
     // Different opens of the same PTY end share a fid but have separate poll tokens.
     (void)send_note(fd.service_idx, ServiceNote{abi::OpCode::kClose, svc.file_control ? t.pid : t.id,
-                                               fd.server_fid, svc.polls ? fd.file : 0, t.uid, t.gid});
+                                               fd.server_fid, svc.polls ? fd.file : 0, t.uid, t.gid, t.caps});
 }
 
 // Closes what a descriptor names; tasks that poll it look again.
@@ -730,7 +734,7 @@ Readiness* file_readiness(const Task* t, FdEntry& fd, bool* no_memory) {
     if (*no_memory) return nullptr;
     Readiness& r = f ? f->ready : svc.ready;
     if (r.answer_by == 0) {
-        *no_memory = !send_note(fd.service_idx, ServiceNote{abi::OpCode::kPoll, t->pid, fd.server_fid, fd.file, t->uid, t->gid});
+        *no_memory = !send_note(fd.service_idx, ServiceNote{abi::OpCode::kPoll, t->pid, fd.server_fid, fd.file, t->uid, t->gid, t->caps});
         if (*no_memory) return nullptr;
         r.answer_by = reply_deadline();
     }

@@ -943,7 +943,7 @@ Disk* find_mapped(const char* name, size_t len) {
 }
 
 int32_t open_crypt(const Disk& d, uint64_t first, uint64_t count, const abi::IpcMsg& msg) {
-    if (msg.client_uid != 0) return abi::kErrPerm;
+    if (!abi::client_root(msg)) return abi::kErrPerm;
     char* request = msg.shm_id ? client_data(msg) : nullptr;
     if (!request || !d.dev) return abi::kErrInval;
     const int32_t hold = g_opens.claim(d.number, first, first + count, true);
@@ -1132,7 +1132,7 @@ int32_t write_ctl(const abi::IpcMsg& msg) {
         return r == abi::kErrOk ? len : r;
     }
     if (text && msg.len >= sizeof(kCryptClose) && __builtin_memcmp(text, kCryptClose, sizeof(kCryptClose) - 1u) == 0) {
-        if (msg.client_uid != 0) return abi::kErrPerm;
+        if (!abi::client_root(msg)) return abi::kErrPerm;
         size_t n = msg.len;
         while (text[n - 1u] == '\n' || text[n - 1u] == '\0') --n;
         const int32_t r = n >= sizeof(kCryptClose) ? close_crypt(text + sizeof(kCryptClose) - 1u, n - (sizeof(kCryptClose) - 1u)) : static_cast<int32_t>(abi::kErrInval);
@@ -1206,7 +1206,7 @@ int32_t read_parts(const Disk& d, const abi::IpcMsg& msg) {
 int32_t handle_flash(const Disk& d, const abi::IpcMsg& msg) {
     const auto op = static_cast<abi::OpCode>(msg.op);
     if (op == abi::OpCode::kClose) return abi::kErrOk;
-    if (msg.client_uid != 0) return abi::kErrPerm;
+    if (!abi::client_root(msg)) return abi::kErrPerm;
     char* const data = msg.len && msg.len <= kRequestBytes ? client_data(msg) : nullptr;
     if (!data) return abi::kErrInval;
     if (op == abi::OpCode::kRead) return d.dev->flash->read(d.dev, g_ring, msg.file_offset, data, msg.len);

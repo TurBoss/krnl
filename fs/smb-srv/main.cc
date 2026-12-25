@@ -1423,7 +1423,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = static_cast<int32_t>(n);
                 }
             } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-                if (msg.client_uid != 0) {
+                if (!abi::client_root(msg)) {
                     reply_status = abi::kErrPerm;
                     goto send_reply;
                 }

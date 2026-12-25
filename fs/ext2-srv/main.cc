@@ -2900,7 +2900,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     // Only init can give up the root volume during an orderly reboot.
                     bool in_use = !fs.pages.empty() || (args.root && msg.client_id != 0) || !args.dev;
                     for (size_t i = 0; i < g_fids.size(); ++i) in_use |= g_fids[i].used;
-                    if (msg.client_uid != 0) perm_denied = true;
+                    if (!abi::client_root(msg)) perm_denied = true;
                     else if (in_use) busy = true;
                     else ending = ok_ctl = fs.unmount(), io_error = !ok_ctl;
                 } else if (usr::starts_with(cmd, clen, "readlink ")) {

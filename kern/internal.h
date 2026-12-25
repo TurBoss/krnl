@@ -506,6 +506,7 @@ struct ServiceNote {
     abi::OpCode op;
     uint32_t client_id, fid, token;
     uint16_t uid, gid;
+    uint32_t caps = 0;
 };
 
 struct ServiceEndpoint {
@@ -1181,6 +1182,8 @@ void end_poll_waits(Task& t);
 void wake_pollers(uint32_t& head, uint16_t events);
 Task& process_of(Task* t);
 const Task& process_of(const Task* t);
+// The credentials of the sender in a message to a server, the caps of the calling thread at this moment
+void stamp_client(abi::IpcMsg& msg, const Task* t);
 void note_task_deadline(Task& t, uint64_t at);
 void join_process(Task& thread, Task& leader);
 void leave_process(Task& thread);

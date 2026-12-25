@@ -404,7 +404,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                            starts_with(buf, msg.len, name);
                 };
                 if (starts_with(buf, msg.len, "blank ") || cmd("wake")) {
-                    if (msg.client_uid != 0) reply_code = abi::kErrPerm;
+                    if (!abi::client_root(msg)) reply_code = abi::kErrPerm;
                     else if (!have_panel) reply_code = abi::kErrNotImpl;
                     else if (!cmd("wake") && !idle.configure(buf + 6, msg.len - 6)) reply_code = abi::kErrInval;
                     else {
@@ -412,7 +412,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_code = static_cast<int32_t>(msg.len);
                     }
                 } else if (drv && drv->ps2_aux && (cmd("synprobe") || cmd("syntest") || cmd("synpad") || cmd("synstop"))) {
-                    if (msg.client_uid != 0) {
+                    if (!abi::client_root(msg)) {
                         reply_code = abi::kErrPerm;
                     } else {
                         const int32_t rc = cmd("synprobe") ? hid::probe_synaptics(sink) :
