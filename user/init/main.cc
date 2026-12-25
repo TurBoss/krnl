@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "../common/accounts.h"
+#include "../common/cmdline.h"
 #include "../common/klog.h"
 #include "../common/pci_client.h"
 #include "../common/read_all.h"
@@ -363,6 +364,7 @@ void plan_gpus(abi::IoRing& ring, ManagedSvc& card0, char (&card0_args)[48], usr
     usr::Vec<char> pci;
     usr::Vec<uint32_t> found;
     usr::Vec<init::GpuCand> cand;
+    if (usr::cmdline_has(ring, "gpu=boot")) return; // no driver for any card
     if (!usr::read_all(ring, "/dev/pci", pci)) return;
     usr::for_each_pci_row(pci.data(), [&](const usr::PciRow& r) {
         init::GpuCand c;

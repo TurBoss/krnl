@@ -34,6 +34,13 @@ menuentry "krnl" {
 	echo "Starting krnl"
 	boot
 }
+menuentry "krnl, without graphics driver" {
+	echo "Loading krnl"
+	multiboot /boot/krnl.elf root=UUID=$uuid gpu=boot
+	set gfxpayload=1280x720x32,1366x768x32,1024x768x32,800x600x32,text
+	echo "Starting krnl"
+	boot
+}
 menuentry "krnl, 1024x768" {
 	echo "Loading krnl"
 	multiboot /boot/krnl.elf root=UUID=$uuid

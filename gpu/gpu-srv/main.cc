@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/modinfo.h"
+#include "common/cmdline.h"
 #include "common/pci_client.h"
 #include "common/read_all.h"
 #include "pnv_profile.h"
@@ -585,7 +586,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (scope.bdf != fb::kAnyPci) usr::pci_format_bdf(pci_name, scope.bdf);
 
     fb::FbDev* dev = nullptr;
-    if (auto* dcp_probe = scope.console ? &fb::probe_apple_dcp : nullptr) {
+    const bool native = scope.console && !usr::cmdline_has(ring, "gpu=boot"); // see probe_display()
+    if (auto* dcp_probe = native ? &fb::probe_apple_dcp : nullptr) {
         abi::PlatformDevInfo dcp_dev{};
         if (usr::find_platform_dev(ring, abi::kPlatformAppleDcp, dcp_dev)) {
             dev = dcp_probe(ring, dcp_dev);
@@ -595,7 +597,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     }
     if (!dev) dev = fb::probe_fb(ring);
-    if (auto* agx_probe = scope.console ? &fb::probe_apple_agx : nullptr) {
+    if (auto* agx_probe = native ? &fb::probe_apple_agx : nullptr) {
         abi::PlatformDevInfo agx_dev{};
         if (usr::find_platform_dev(ring, abi::kPlatformAppleAgx, agx_dev)) {
             fb::FbDev* agx_fb = agx_probe(ring, agx_dev, dev);
@@ -606,9 +608,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         cons_log(ring, "no driver for ", nullptr, nullptr, 0, pci_name);
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 0, 0));
     }
+    if (dev && scope.console) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, 6, 0)); // the kernel stops drawing
     if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give, dev->mode_missing = gpusrv::mode_missing;
     if (dev) g_tile_scanout = dev->tile_scanout;
-    if (dev && scope.console) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, 6, 0)); // the kernel stops drawing
     if (dev && (!dev->depth() || gpu::fmt2d(dev->fmt).bpp != dev->bpp) && !dev->set_depth(dev->bpp)) dev = nullptr;
     if (dev && !(dev->depths & fb::depth_bit(dev->depth()))) dev->depths |= fb::depth_bit(dev->depth());
     if (dev) dev->gpu_reset = [](fb::FbDev* d, const fb::GpuReset& r) { g_work.reset(d, r), g_shared.reset(r); };

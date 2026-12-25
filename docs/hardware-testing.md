@@ -62,7 +62,8 @@ sudo dd if=build/x86/usb.img of=/dev/sdX bs=4M conv=fsync
 
 The image has GRUB for a PC BIOS, the kernel and an ext2 root volume with the programs, 256 MiB or `USB_MIB=`.
 `NETWORK=` is optional: the file becomes `/etc/network` ([networking.md](networking.md)), only readable by root. Do not
-pass on an image with a passphrase. The boot menu also has 1024×768 and VGA text, for a display that stays dark.
+pass on an image with a passphrase. The boot menu also has 1024×768 and VGA text, for a display that stays dark, and
+"without graphics driver" (`gpu=boot`), which keeps the picture of the BIOS when the driver of the card does not work.
 Kernel messages appear on the screen from the start, on machines without a serial port as well: `[hal] started` is the
 first line. If nothing follows "Starting krnl" in the VGA text entry either, the kernel did not reach its C++ code.
 Needs `grub-mkimage` with the modules for `i386-pc`, `sfdisk`, `mke2fs` and `debugfs`.
