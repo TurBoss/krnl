@@ -14,6 +14,8 @@ namespace {
 
 constexpr int kMaxRingRetries = 2000;
 constexpr uint32_t kMaxCrashRestarts = 5;
+constexpr uint64_t kStableUs = 60000000;    // a core service that ran this long starts its crash count anew
+constexpr uint32_t kSuperviseMs = 1000; // looks at the servers at least this often while a CPU has work
 constexpr size_t kCoreSvcs = 4;
 
 int32_t ring_call_retry(abi::IoRing& ring, const abi::Sqe& sq, int max_tries = kMaxRingRetries) {
@@ -68,6 +70,7 @@ struct ManagedSvc {
     bool        gave_up = false;
     const char* args = nullptr;
     const char* pci = nullptr; // BB:SS.F bound to it before it runs
+    uint64_t    started_us = 0; // of the last start; 0: at boot
 };
 
 bool str_eq(const char* a, const char* b) {
@@ -173,9 +176,12 @@ void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[kCoreSvcs], uint32_t
             svcs[i].exited_clean = true;
             continue;
         }
-        // Non-zero exit code (crash): apply exponential backoff and cap rapid restarts.
+        // Non-zero exit code (crash): apply exponential backoff and cap rapid restarts; a long run forgives earlier crashes.
+        const uint64_t now = usr::clock_us(ring);
+        if (now - svcs[i].started_us >= kStableUs) svcs[i].crash_count = 0;
         ++svcs[i].crash_count;
         if (svcs[i].crash_count > kMaxCrashRestarts) {
+            usr::KlogLine(ring).s("[init] ").s(svcs[i].name).s(" ended ").u(svcs[i].crash_count).s(" times, not started again");
             svcs[i].pid = -1;
             svcs[i].gave_up = true;
             continue;
@@ -183,7 +189,12 @@ void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[kCoreSvcs], uint32_t
         uint32_t backoff_ms = 50u << (svcs[i].crash_count - 1u);
         if (backoff_ms > 1000u) backoff_ms = 1000u;
         sleep_ms(ring, backoff_ms);
+        const int32_t old = svcs[i].pid;
         svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer, svcs[i].args);
+        svcs[i].started_us = usr::clock_us(ring);
+        usr::KlogLine(ring).s("[init] ").s(svcs[i].name).s(" #").u(static_cast<uint32_t>(old)).s(" ended with ").u(static_cast<uint32_t>(w))
+            .s(", started again as #").u(static_cast<uint32_t>(svcs[i].pid > 0 ? svcs[i].pid : 0)).s(" after ").u(backoff_ms)
+            .s(" ms (").u(svcs[i].crash_count).s(" of ").u(kMaxCrashRestarts).s(")");
         ++restarts;
     }
 }
@@ -958,10 +969,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uintptr_t reply_addr = 0;
     uint32_t reply_len = 0;
 
+    // Its only endpoint; the timeout lets it see servers that ended, and wakes no idle CPU for that.
+    abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
+                                  abi::kIpcRecvTimeout | abi::kIpcRecvLazy, 241);
+    recv.aux[1] = kSuperviseMs;
     for (;;) {
-        const int32_t r = usr::ipc_reply_and_recv(ring, static_cast<uint32_t>(ep), &msg,
-                                                  has_reply, reply_req_id, reply_status,
-                                                  reply_addr, reply_len);
+        const int32_t r = usr::ipc_reply_and_recv(ring, recv, has_reply, reply_req_id, reply_status, reply_addr, reply_len);
         has_reply = false;
         reply_addr = 0;
         reply_len = 0;
@@ -1084,6 +1097,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         svcs[i].exited_clean = false;
                         svcs[i].gave_up = false;
                         svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer, svcs[i].args);
+                        svcs[i].started_us = usr::clock_us(ring);
                         ++restarts;
                         break;
                     }
@@ -1100,6 +1114,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const uint32_t fl = ((d->caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u;
                     d->pid = spawn_daemon(ring, *d, fl);
                     d->gave_up = false;
+                }
+            } else if (starts_with(cmd, "kill ")) {
+                // Ends a core service as a crash would, for tests of its supervision and of its clients
+                failed = true;
+                for (size_t i = 0; i < kCoreSvcs; ++i) {
+                    const int32_t live = str_eq(svcs[i].name, cmd + 5) ? find_live_pid(ring, svcs[i].name, svcs[i].pid) : -1;
+                    if (live > 0) failed = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(live), 0, 0, 0, 24)) != abi::kErrOk;
                 }
             } else if (starts_with(cmd, "stop ")) {
                 usr::Vec<ManagedSvc*> targets;
