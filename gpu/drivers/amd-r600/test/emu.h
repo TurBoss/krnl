@@ -996,6 +996,11 @@ private:
         if (type < 2) {
             // UNVERIFIED: the outline of the unclipped polygon, points only at its vertices; the inner edges of quads
             // and polygons are not drawn, nor the edges along clip planes, which GL draws (GL 4.6 section 13.7)
+            // USE_VTX_EDGE_FLAG: an edge is drawn when the vertex it starts at has a non-zero flag in VS_OUT_MISC_VEC y
+            // (UNVERIFIED: GL's rule, GL 4.6 compatibility 10.1.17; the documents only name the flag)
+            if (R(mm::kPaClVsOutCntl) >> 17 & 1)
+                for (uint32_t e = 0; e < 3; ++e)
+                    if (!sqi::fu(in[e]->misc[1])) edges &= static_cast<uint8_t>(~(1u << e));
             for (uint32_t e = 0; e < 3; ++e)
                 if (edges >> e & 1) {
                     if (type && R(mm::kPaScModeCntl) >> 2 & 1) fail("line stipple of polygon edges is not modelled");
@@ -2487,7 +2492,8 @@ private:
         using namespace mm;
         const uint32_t clip = R(kPaClClipCntl), out = R(kPaClVsOutCntl);
         cl_ = ClipState{};
-        if (out & 0x1a0000u) fail("PA_CL_VS_OUT_CNTL USE_VTX_EDGE_FLAG, _VIEWPORT_INDX and _KILL_FLAG are not modelled");
+        if (out & 0x180000u) fail("PA_CL_VS_OUT_CNTL USE_VTX_VIEWPORT_INDX and _KILL_FLAG are not modelled");
+        if (out >> 17 & 1 && !(out >> 21 & 1)) fail("PA_CL_VS_OUT_CNTL USE_VTX_EDGE_FLAG without VS_OUT_MISC_VEC_ENA");
         if (out >> 16 & 1 && !(out >> 21 & 1)) fail("PA_CL_VS_OUT_CNTL USE_VTX_POINT_SIZE without VS_OUT_MISC_VEC_ENA");
         for (uint32_t i = 0; i < 8; ++i)
             if (out >> i & 0x101 && !(out >> (22 + i / 4) & 1))

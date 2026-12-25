@@ -2234,6 +2234,45 @@ void case_raster() {
     g_where = base;
 }
 
+// Polygon edge flags: separate triangles, quads and polygons as lines and points keep the edges whose first vertex
+// has its flag; strips ignore them. Inside the view volume (the model does not draw the edges along clip planes)
+void case_edge_flags() {
+    const std::string base = g_where;
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t k = 0; k < 36; ++k) {
+        float x, y;
+        ndc(frand(3.0f, 61.0f), frand(3.0f, 45.0f), 64, 48, x, y);
+        pos.insert(pos.end(), {x, y, frand(-0.5f, 0.5f), 1.0f});
+        col.push_back(rnd() | 0xff000000u);
+    }
+    // stride 3: the flag in the first byte of each vertex's three
+    std::vector<uint8_t> flags(36 * 3);
+    for (uint32_t k = 0; k < 36; ++k) flags[3 * k] = rnd() % 3 ? static_cast<uint8_t>(1 + rnd() % 255) : 0, flags[3 * k + 1] = 0xff;
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.st.edge.mem = buf(flags), sc.st.edge.stride = 3, sc.st.edge.on = true;
+    const struct {
+        PipePrim prim;
+        uint32_t count;
+    } draws[] = {{PipePrim::kTriangles, 12}, {PipePrim::kQuads, 12}, {PipePrim::kPolygon, 6}, {PipePrim::kTriangleStrip, 6}};
+    for (uint32_t mode = 0; mode < 2; ++mode) {
+        g_where = base + (mode ? ", edge flags, points" : ", edge flags, lines");
+        sc.st.rs.poly_front = sc.st.rs.poly_back = mode ? abi::PipePolyMode::kPoint : abi::PipePolyMode::kLine;
+        sc.st.rs.point_size = 3;
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        uint32_t first = 0;
+        for (const auto& d : draws) sc.draw(d.prim, d.count, first), first += d.count;
+        compare(sc, "edge flags");
+    }
+    g_where = base;
+}
+
 // Linear filtering of a float32 texture, blending into the 1 and 2 component, packed float, float32 and sRGB targets
 void case_formats() {
     const std::string base = g_where;
@@ -3224,6 +3263,7 @@ int main(int argc, char** argv) {
             run(case_point_grid);
             run(case_line_params);
             run(case_line_stipple);
+            run(case_edge_flags);
             run(case_instancing);
             run(case_uniforms);
             run(case_textures);

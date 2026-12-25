@@ -65,6 +65,7 @@ struct CompileOptions {
     uint8_t point_grid = 0, point_resource = 0;
     uint8_t layer_pass = 0; // copy shader: VS resource of {pass, layers}, vertices of other layers culled
     uint8_t instance_base = 0; // VS: resource of {first instance} added to R0.w, draws of a packet per instance
+    uint8_t edge_resource = 0; // VS: resource of the vertices' edge flag bytes, for VS_OUT_MISC_VEC y
 };
 
 // SPI_PS_INPUT_CNTL_n and the GPR n of a fragment shader input slot
@@ -97,6 +98,7 @@ struct ShaderInfo {
     // VS
     gpu::Vec<uint8_t> params; // SPI_VS_OUT_ID semantic of each PARAM export, at least one
     bool point_size = false;  // POS 61 .x
+    bool edge_flag = false;   // POS 61 .y: the vertex's edge flag, 0 or 1 (PA_CL_VS_OUT_CNTL USE_VTX_EDGE_FLAG)
     bool layer = false;       // POS 61 .z: RenderTargetArrayIndx, copy shaders only
     uint8_t clip_vecs = 0;    // POS 62, 63: clip distances 0-3, 4-7
     bool vertex_id = false, instance_id = false; // R0.x, R0.w

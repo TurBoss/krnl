@@ -150,7 +150,7 @@ private:
     uint32_t voff_ = 0;
     const S::Inst* in_ = nullptr;
     gpu::Vec<uint8_t> in_gpr_;
-    uint32_t temp_base_ = 0, out_base_ = 0, flag_ = 0, pid_ = 0, scratch_base_ = 0, scratch_top_ = 0;
+    uint32_t temp_base_ = 0, out_base_ = 0, flag_ = 0, pid_ = 0, edge_ = 0, scratch_base_ = 0, scratch_top_ = 0;
     int32_t pre_[3] = {-1, -1, -1};
     bool wrap_ = false, flag_used_ = false;
     gpu::Vec<Flow> flow_;
@@ -287,7 +287,8 @@ private:
         flag_ = out_base_ + static_cast<uint32_t>(m_.outputs.size());
         ebase_ = flag_ + (flag_used_ ? 1u : 0u);
         pid_ = ebase_ + (gs_ ? 1u : 0u);
-        scratch_base_ = scratch_top_ = pid_ + (vs_ && o_.prim_id ? 1u : 0u);
+        edge_ = pid_ + (vs_ && o_.prim_id ? 1u : 0u);
+        scratch_base_ = scratch_top_ = edge_ + (vs_ && o_.edge_resource && !o_.copy_shader ? 1u : 0u);
         if (scratch_base_ > o_.max_gprs) return "too many registers";
         for (const S::ConstBuf& c : m_.cbufs) {
             ConstPlace cp;
@@ -679,6 +680,15 @@ private:
                 f.format = 34, f.num_format = 1; // FMT_32_32_32_32 integer
                 p_.fetch(f, true);
                 o2(isa::kAddInt, R{0, 3}, isa::gpr(0, 3), isa::gpr(g, 0));
+            }
+            if (o_.edge_resource && !o_.copy_shader) { // the edge flag byte of vertex R0.x as 0 or 1
+                info_.edge_flag = true;
+                isa::Fetch f;
+                f.resource = o_.edge_resource, f.dst = static_cast<uint8_t>(edge_), f.src = 0, f.src_sel[0] = 0;
+                f.format = 1, f.num_format = 1; // FMT_8 integer
+                p_.fetch(f, true);
+                o2(isa::kSetNeInt, R{edge_, 0}, isa::gpr(edge_, 0), isa::zero());
+                o2(isa::kAndInt, R{edge_, 0}, isa::gpr(edge_, 0), imm(1));
             }
             // UNVERIFIED: the VS of scenario A finds the primitive id in R0.z (Mesa sfn_shader_vs.cpp:524)
             if (o_.prim_id) o1(isa::kMov, R{pid_, 0}, isa::gpr(0, 2));
@@ -1431,7 +1441,14 @@ private:
                 if (m_.outputs[o].sem == Sem::kPointSize) psize = static_cast<int32_t>(o);
                 if (m_.outputs[o].sem == Sem::kLayer) layer = static_cast<int32_t>(o);
             }
-            if (psize >= 0 && layer >= 0) { // one MISC vector: the size in x, the layer in z
+            if (info_.edge_flag) { // the size in x, the edge flag in y (Mesa sfn_shader_vs.cpp:199: an integer), the layer in z
+                const uint32_t g = scratch();
+                uint8_t sel[4] = {7, 1, 7, 7};
+                if (psize >= 0) p_.mov(g, 0, isa::gpr(out_base_ + static_cast<uint32_t>(psize), 0)), sel[0] = 0;
+                p_.mov(g, 1, isa::gpr(edge_, 0));
+                if (layer >= 0) p_.mov(g, 2, isa::gpr(out_base_ + static_cast<uint32_t>(layer), 0)), sel[2] = 2;
+                add_export(isa::Export::kPos, next++, g, sel);
+            } else if (psize >= 0 && layer >= 0) { // one MISC vector: the size in x, the layer in z
                 const uint32_t g = scratch();
                 p_.mov(g, 0, isa::gpr(out_base_ + static_cast<uint32_t>(psize), 0));
                 p_.mov(g, 2, isa::gpr(out_base_ + static_cast<uint32_t>(layer), 0));

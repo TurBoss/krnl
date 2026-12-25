@@ -29,6 +29,7 @@ constexpr uint32_t kGsRing = kProgUnits, kGsCbufBase = kProgUnits + 1, kVsGsvsRi
 constexpr uint32_t kVsPointRows = kVsGsvsRing + 1; // PointRow of points without sprites
 constexpr uint32_t kVsLayerPass = kVsGsvsRing + 2; // {pass, layers} of multisampled layered targets
 constexpr uint32_t kVsInstanceBase = kVsGsvsRing + 3; // {first instance} of draws a packet per instance
+constexpr uint32_t kVsEdgeFlags = kVsGsvsRing + 4;    // the edge flag bytes (pipe::EdgeFlags)
 constexpr uint32_t kPm4DrawIndex = 0x2b, kFmt32_32_32 = 47;
 constexpr uint32_t kRegPaSuPolyOffsetFrontScale = 0x28e00;
 constexpr uint32_t kFsTwoSide = 1, kFsAlphaOne = 2, kFsAlphaCoverage = 4;
@@ -45,6 +46,7 @@ struct Program {
     bool prim_id = false;         // VS key: the primitive id for the fragment shader (scenario A)
     bool layer_pass = false;      // copy shader key: culls the vertices of other layers
     bool inst_base = false;       // VS key: CompileOptions::instance_base
+    bool edges = false;           // VS key: CompileOptions::edge_resource
     uint32_t key = 0;             // FS key
     uint8_t grid = 0;             // VS and copy shader key: CompileOptions::point_grid
 };
@@ -378,20 +380,21 @@ Program* es_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* la
 }
 
 Program* vs_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* layout, const gpu::Vec<StreamOut>& so,
-                    bool prim_id, uint8_t grid, bool inst_base, const char*& why) {
+                    bool prim_id, uint8_t grid, bool inst_base, bool edges, const char*& why) {
     for (Program* p : sh->variants)
-        if (!p->es && p->prim_id == prim_id && p->grid == grid && p->inst_base == inst_base && same_layout(p->attrs, layout) &&
-            same_so(p->so, so))
+        if (!p->es && p->prim_id == prim_id && p->grid == grid && p->inst_base == inst_base && p->edges == edges &&
+            same_layout(p->attrs, layout) && same_so(p->so, so))
             return p;
     CompileOptions o;
     o.prim_id = prim_id, o.instance_base = inst_base ? static_cast<uint8_t>(kVsInstanceBase) : 0;
+    o.edge_resource = edges ? static_cast<uint8_t>(kVsEdgeFlags) : 0;
     o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
     o.cbuf_resource_base = kVsCbufBase, o.so = so.data(), o.nso = static_cast<uint32_t>(so.size());
     o.point_grid = grid, o.point_resource = kVsPointRows;
     Program* p = build(d, m, o, why);
     if (!p) return nullptr;
     __builtin_memcpy(p->attrs, layout, sizeof(p->attrs));
-    p->grid = grid, p->inst_base = inst_base;
+    p->grid = grid, p->inst_base = inst_base, p->edges = edges;
     if (!p->so.copy_from(so)) return why = "out of memory", free_program(d, p), nullptr;
     p->prim_id = prim_id;
     if (!sh->variants.push(p)) return why = "out of memory", free_program(d, p), nullptr;
@@ -1005,7 +1008,8 @@ void emit_raster(Commands& c, const P::State& st, const P::Draw& draw, const Fra
     uint32_t out = rs.clip_mask & have;
     if (vs.info.clip_vecs >= 1) out |= 1u << 22;
     if (vs.info.clip_vecs >= 2) out |= 1u << 23;
-    if (vs.info.point_size || vs.info.layer) out |= 1u << 21; // the vector is exported either way
+    if (vs.info.point_size || vs.info.layer || vs.info.edge_flag) out |= 1u << 21; // the vector is exported either way
+    if (vs.info.edge_flag) out |= 1u << 17; // USE_VTX_EDGE_FLAG
     if (vs.info.layer) out |= 1u << 18;                       // USE_VTX_RENDER_TARGET_INDX
     if (vs.info.point_size && (rs.flags & abi::kPipeRsProgPointSize)) out |= 1u << 16;
     c.set(kPaClVsOutCntl, out);
@@ -1323,6 +1327,14 @@ bool restart_runs(const R600Dev* d, const P::State& st, const P::Draw& draw, gpu
     return runs.push({r0, draw.count - r0});
 }
 
+// Edge flags mark the boundary edges of separate triangles, quads and polygons drawn as lines or points (GL 4.6
+// compatibility 10.1.17); strips and fans ignore them, as do geometry shader outputs
+bool edge_flags(const P::State& st, const P::Draw& draw) {
+    using Pr = abi::PipePrim;
+    const bool unfilled = st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill;
+    return st.edge.on && unfilled && (draw.prim == Pr::kTriangles || draw.prim == Pr::kQuads || draw.prim == Pr::kPolygon);
+}
+
 // Line stipple restarts with each primitive (GL 4.6 compatibility 14.5.2.1); PA_SC_LINE_STIPPLE resets per line or
 // per packet, so restarted strips and instances get packets of their own
 bool stipple_lines(const P::State& st, const P::Draw& draw) {
@@ -1362,7 +1374,6 @@ bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw)
         if (st.gs) return pipe_decline(*self, "draw: line stipple after a geometry shader");
     }
     if (st.ds.bounds) return pipe_decline(*self, "draw: depth bounds");
-    if (st.edge.on) return pipe_decline(*self, "draw: edge flags");
     // one target with dual source factors (MAX_DUAL_SOURCE_DRAW_BUFFERS), libGL refuses others
     for (uint32_t i = 1; i < P::kMaxTargets; ++i)
         if ((st.blend[0].dual_source() && i < st.ncolor && st.color[i].valid()) || (i < st.ncolor && st.blend[i].dual_source()))
@@ -1421,6 +1432,9 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (gsh && !st.gs_ir) return pipe_decline(*self, "draw: geometry shader without its module");
     const uint8_t grid = point_grid(st, draw, gsh ? *st.gs_ir : *st.vs_ir);
     const bool per_instance = !gsh && draw.instances > 1 && stipple_lines(st, draw);
+    const bool edges = !gsh && edge_flags(st, draw);
+    if (edges && (st.edge.mem.vram + st.edge.mem.size > d->base.vram_bytes || st.edge.stride > 0x7ff || !st.edge.mem.size))
+        return pipe_decline(*self, "draw: edge flag buffer");
     Program *vs = nullptr, *gp = nullptr, *out = nullptr;
     if (gsh) {
         vs = es_program(d, vsh, *st.vs_ir, layout, gsh->ring, why);
@@ -1431,7 +1445,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         out = vs ? copy_program(d, gsh, decls, grid, f.passes > 1, why) : nullptr;
     } else {
         f.passes = 1;
-        vs = out = vs_program(d, vsh, *st.vs_ir, layout, decls, reads_prim_id(*st.fs_ir), grid, per_instance, why);
+        vs = out = vs_program(d, vsh, *st.vs_ir, layout, decls, reads_prim_id(*st.fs_ir), grid, per_instance, edges, why);
     }
     Program* fs = out ? fs_program(d, fsh, *st.fs_ir, key, why) : nullptr;
     if (!out || !fs) return pipe_decline(*self, why ? why : "draw: shader");
@@ -1673,6 +1687,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         if (vb[i].on) emit_vtx_resource(c, i, vb[i].at, vb[i].bytes, vb[i].stride);
     if (defaults) emit_vtx_resource(c, kResDefaults, defaults_at, P::kMaxAttribs * 16, 0);
     if (grid) emit_vtx_resource(c, kVsPointRows, points_at, kPointRows * 16, 0);
+    if (edges) emit_vtx_resource(c, kVsEdgeFlags, mc(d, st.edge.mem.vram), st.edge.mem.size, st.edge.stride);
 
     // VGT: R0.x is the index plus VGT_INDX_OFFSET (base vertex, or the first vertex of an array draw)
     c.set(kVgtPrimitiveType, vgt_prim(prim));
