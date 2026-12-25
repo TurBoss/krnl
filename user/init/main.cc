@@ -199,6 +199,42 @@ void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[kCoreSvcs], uint32_t
     }
 }
 
+// After a server was started again, for up to a minute: a swap area that the old server left detached goes on with the
+// new one; the kernel checks that it is the same area. Init is never swapped out, so it cannot wait for that itself.
+void reattach_swap(abi::IoRing& ring, uint32_t restarts, uint32_t& seen, uint64_t& until_us) {
+    constexpr uint64_t kTryUs = 60000000u;
+    const uint64_t now = usr::clock_us(ring);
+    if (restarts != seen) seen = restarts, until_us = now + kTryUs;
+    if (now >= until_us) return;
+    usr::Vec<char> text;
+    if (!usr::read_all(ring, "/proc/swaps", text) || !text.push('\0')) return;
+    const char* line = text.data();
+    while (*line && *line != '\n') ++line; // the header
+    if (*line) ++line;
+    const char* end = line;
+    while (*end && *end != '\n') ++end;
+    const char* tab = line;
+    while (tab < end && *tab != '\t') ++tab;
+    static constexpr char kDetached[] = "\tdetached";
+    const size_t n = sizeof(kDetached) - 1u;
+    if (end - line < static_cast<ptrdiff_t>(n) || __builtin_memcmp(end - n, kDetached, n) != 0) {
+        if (end == line || (end - line >= 7 && __builtin_memcmp(end - 7, "\tactive", 7) == 0)) until_us = 0; // nothing left to do
+        return;
+    }
+    usr::Vec<char> dev;
+    for (const char* p = line; p < tab; ++p) if (!dev.push(*p)) return;
+    if (!dev.push('\0')) return;
+    const int32_t fd = usr::p9_open(ring, dev.data(), abi::kOpenRead | abi::kOpenWrite | abi::kOpenExclusive);
+    if (fd < 0) return; // the new server does not serve it yet
+    const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSwap, static_cast<uint32_t>(fd), 0, 0, abi::kSwapReattach, 36));
+    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 36));
+    usr::KlogLine log(ring);
+    log.s("[init] swap: ").s(dev.data());
+    if (r == abi::kErrOk) log.s(" goes on with its new server");
+    else log.s(" not reattached (").s(r < 0 ? "-" : "").u(static_cast<uint32_t>(r < 0 ? -r : r)).s(")");
+    if (r == abi::kErrOk || r == abi::kErrExists) until_us = 0; // another area does not become the same by trying again
+}
+
 // Respawn a crashed resident daemon (non-zero exit) with the same backoff cap as the core servers.
 void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
     if (d.pid <= 0) return;
@@ -977,7 +1013,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
                                   abi::kIpcRecvTimeout | abi::kIpcRecvLazy, 241);
     recv.aux[1] = kSuperviseMs;
+    uint32_t swap_seen = restarts;
+    uint64_t swap_until = 0;
     for (;;) {
+        reattach_swap(ring, restarts, swap_seen, swap_until);
         const int32_t r = usr::ipc_reply_and_recv(ring, recv, has_reply, reply_req_id, reply_status, reply_addr, reply_len);
         has_reply = false;
         reply_addr = 0;

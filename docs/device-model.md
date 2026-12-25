@@ -328,8 +328,9 @@ To move device register I/O completely out of the HAL into standalone user-space
   failed. A flush in progress thus returns only once the writes before it are on the disk again, and a read in progress sees them. When the
   copies exceed 4 MiB (`BlkLink::kLogLimit`), the link flushes by itself and drops them, so the bound does not depend on the size of the
   cache of blk-srv. A server that ends again during the replay gets the whole copy anew; after 16 servers for one request it fails.
-- Not covered: kernel swap on a block device ends with its server (`swap_on_service_close()` in `kern/swap.cc`); cdda-srv, `cdburn`,
-  `bench_disk` and `vrtl` keep plain descriptors.
+- Kernel swap on a block device with a swap header waits for the next blk-srv, which init hands over with `kSwapReattach`; swapfiles and
+  areas without a header end with their server ([memory-management.md](memory-management.md), `swap_on_service_close()` in `kern/swap.cc`).
+- Not covered: cdda-srv, `cdburn`, `bench_disk` and `vrtl` keep plain descriptors.
 - Tests: in `scripts/test-ext4-journal.cc` the volumes `ext4-blk-srv-ends`, `ext4-4k-blk-srv-ends` and `ext2-blk-srv-ends` end blk-srv after
   random requests, also in the flush after a commit block, in other flushes and again during the replay, and lose the writes since the last
   flush, all of them or the newer ones; the files, the states the requests allow, and `e2fsck` must agree. Without the replay these fail.

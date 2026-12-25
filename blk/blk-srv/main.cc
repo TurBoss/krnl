@@ -1225,6 +1225,7 @@ int32_t handle_flash(const Disk& d, const abi::IpcMsg& msg) {
 
 int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::IpcMsg& msg) {
     const bool write = msg.op == static_cast<uint32_t>(abi::OpCode::kWrite);
+    const bool through = write && (msg.reserved & abi::kIpcFlagWriteThrough) != 0; // swap: no write-back
     if (write && msg.file_offset == abi::kBlkCrypt) return open_crypt(d, first, count, msg);
     if (write && d.dev && !d.dev->write_sector) return abi::kErrPerm;
     if (write && msg.file_offset == abi::kBlkDiscard) {
@@ -1249,7 +1250,7 @@ int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::Ipc
     if (!mem) return abi::kErrInval;
     auto* data = reinterpret_cast<uint8_t*>(mem);
 
-    if (len <= kPageBytes && g_cache.ready())
+    if (len <= kPageBytes && g_cache.ready() && !through)
         return cached_io(d, write, byte_off, data, len) ? static_cast<int32_t>(len) : static_cast<int32_t>(abi::kErrIo);
     if ((byte_off | len) & ss_mask) {
         if (g_cache.ready())
@@ -1267,7 +1268,7 @@ int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::Ipc
 }
 
 int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
-    const auto ep = static_cast<int32_t>(msg.reserved);
+    const auto ep = static_cast<int32_t>(msg.reserved & 0xFFFFu); // flags above
     const auto op = static_cast<abi::OpCode>(msg.op);
     const bool read = op == abi::OpCode::kRead, write = op == abi::OpCode::kWrite, close = op == abi::OpCode::kClose;
     if (ep == ep_ctl) return read ? read_ctl(msg) : write ? write_ctl(msg) : close ? abi::kErrOk : abi::kErrInval;
@@ -1329,8 +1330,9 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
 bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
                               const Disk*& out_disk, blk::SgSeg* seg_buf, size_t max_segs,
                               blk::SgBatchReq& out_sg, uint32_t& out_len) {
-    const auto ep = static_cast<int32_t>(msg.reserved);
+    const auto ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
     if (ep == ep_ctl) return false;
+    if ((msg.reserved & abi::kIpcFlagWriteThrough) != 0) return false; // read_write() writes it past the cache
     const auto op = static_cast<abi::OpCode>(msg.op);
     const bool write = (op == abi::OpCode::kWrite);
     if (op != abi::OpCode::kRead && !write) return false;

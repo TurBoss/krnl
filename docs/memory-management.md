@@ -204,9 +204,33 @@ kCapSuper) and their forks are marked `no_swap` at spawn, and the victim
 selection skips them, the backing server and every task with kCapServer, which
 serving a path needs (users have only kCapSpawn and kCapBind). `/proc/<pid>/status`
 shows `swapped=` (pages in swap) and `noswap`.
+
+**When the server of an area ends.** An area on a block device with a swap
+header stays when its blk-srv ends: it is detached (`/proc/swaps` State),
+keeps its pages and slots, and swap-outs pause. The kernel writes swap pages
+with `kIpcFlagWriteThrough`, so blk-srv answers only once a page went to the
+drive, past its own cache (any client may set the flag, it only costs speed);
+the one write without an
+answer stays in the kernel's buffer. After a restart init finds the area
+detached and hands the device over with `kSwapReattach` (an exclusive writable
+descriptor). The kernel reads the first page: another UUID or size refuses the
+server and the area stays detached; otherwise the unanswered page is written
+again before any page-in of its slot, then swapping goes on. A page-in waits
+for a successor up to `swapon -w <ms>` (`kSwapWait`, default 30 s, 0.1 s to
+1 h); then the call fails with `kErrIo` or the task faults. A server that ends
+during the reattach leaves the area detached. Every state change and timeout
+is logged. Swapfiles and areas without a header end with their server as
+before; their entries are lost, and each swap entry carries the generation of
+its area, so an old entry never resolves against a new swapon of the same
+device. Pages are lost only there: an area on a file or without a header, a
+swapoff of a detached area, or an expired wait.
+
 `scripts/test-swap.py`, part of `scripts/test.sh x86_64`, runs `swaptest` and
 `oomtest` on a 64 MiB machine with a mkswap area, a raw area and an ext2
-volume, and last overwrites slots while pages are out (`swaptest <dev> lose`).
+volume, starts programs while `swaptest <dev> hold <s>` keeps memory full, ends
+blk-srv under pressure (twice in a row, with another UUID or size in the
+header, with a 2 s wait, on the raw area followed by a new swapon) and last
+overwrites slots while pages are out (`swaptest <dev> lose`).
 
 ## Physical memory (`kern::Pmm`)
 

@@ -17,6 +17,9 @@ constexpr uint64_t kSwapWaitOn      = 4u;
 constexpr size_t   kSwapEmergencyReserve = 32u;
 constexpr uint32_t kMaxCopy = 1u << 18; // of one read or write while there is swap space
 constexpr uint32_t kMaxSwapSlots  = 1u << 20; // up to 4 GiB (4 KiB pages) or 8 GiB (8 KiB pages)
+constexpr uint32_t kLostSlot = ~0u; // of a page whose area went away: its owner faults on it
+uint32_t g_swap_wait_ms = 30000;   // of a page-in from a detached area (kSwapWait)
+uint32_t g_swap_gen = 0;           // of the last swapon: entries of another area never resolve
 
 struct SwapArea {
     bool active = false;
@@ -26,6 +29,8 @@ struct SwapArea {
     uint32_t server_fid = 0;
     uint32_t owner_task_idx = kNoTask;
     FdEntry backed_fd{};
+    bool backed_block = false; // by a block device (kServeBlock), which writes kIpcFlagWriteThrough past its cache
+    uint32_t gen = 0;
     kern::ByteBuf label;
 
     uint32_t total_slots = 0;
@@ -67,6 +72,14 @@ struct SwapArea {
     hal::VirtAddr call_ring = 0;
     abi::Sqe call{};
 
+    // An area of a block device with a swap header outlives its server: detached, its slots stay until a successor
+    // serves the same area (kSwapReattach). It is the same if the header has the same UUID and last page.
+    bool has_identity = false;
+    uint8_t identity[20] = {}; // swap header bytes 1028..1031 (last page) and 1036..1051 (UUID)
+    bool detached = false;
+    bool reattaching = false;
+    uint64_t detached_at = 0;
+
     // Before swapon: the start of the area is read, it must not hold a file system without a swap header.
     bool probing = false;
     uint32_t probe_step = 0;
@@ -89,6 +102,17 @@ struct SwapArea {
 };
 
 SwapArea g_swap;
+
+// The slot of the area that an entry has, kLostSlot if it is of another area or lost with one
+uint32_t live_slot(const kern::SwapEntry& e) {
+    return g_swap.active && e.gen == g_swap.gen && e.slot >= 1u && e.slot <= g_swap.total_slots ? e.slot : kLostSlot;
+}
+
+// 0 without an entry at va
+uint32_t slot_at(const kern::VmMap& vm, hal::VirtAddr va) {
+    const size_t i = vm.swap_index(va);
+    return i < vm.swaps.size() && vm.swaps[i].va == va ? live_slot(vm.swaps[i]) : 0u;
+}
 
 void phys_copy_page(hal::PhysAddr dst_pa, hal::PhysAddr src_pa, uint32_t page_sz) {
     g_hal->phys_write(dst_pa, kern::PageHeap::ptr(src_pa), page_sz);
@@ -158,6 +182,7 @@ bool enqueue_swap_io_at(abi::OpCode op, uint64_t offset, uint32_t shm_id, uint32
     msg.len = page_sz;
     msg.shm_id = shm_id;
     msg.shm_offset = 0;
+    if (op == abi::OpCode::kWrite) msg.reserved = abi::kIpcFlagWriteThrough; // acknowledged is on the device then
     ++svc->tail;
     wake_service_waiters(g_swap.svc_idx);
     out_req_id = msg.req_id;
@@ -218,8 +243,30 @@ void wake_reclaim_waiters() {
     });
 }
 
+void swap_pump();
+
+uint64_t wait_deadline() { return g_hal->timer_now() + uint64_t{g_swap_wait_ms} * g_boot->timer_freq_hz / 1000u; }
+
+const char* swap_label() { return g_swap.label.size() ? g_swap.label.data() : "<swap>"; }
+
+// The area goes away with pages in it: they are lost, and their owners fault on them
+void mark_swapped_lost() {
+    size_t lost = 0;
+    for (size_t i = 0; i < g_task_count; ++i) {
+        Task& p = g_tasks[i];
+        if (p.state == TaskState::kUnused || p.is_thread) continue;
+        for (kern::SwapEntry& e : p.vm.swaps) {
+            if (live_slot(e) == kLostSlot) continue;
+            e.slot = kLostSlot;
+            ++lost;
+        }
+    }
+    if (lost) klog_fmt_unlocked_kern("[kern] swap: %s is gone, %u swapped-out pages are lost\n", swap_label(), static_cast<unsigned>(lost));
+}
+
 void swap_finish_teardown() {
     if (!g_swap.active) return;
+    mark_swapped_lost();
     if (g_swap.backed_fd.kind == FdKind::kService) {
         const bool last = release_open(g_swap.backed_fd);
         if (last && g_swap.server_fid != 0) {
@@ -244,6 +291,9 @@ void swap_finish_teardown() {
     g_swap.label.release();
     g_swap.probe_buf.release();
     g_swap.probing = false;
+    g_swap.has_identity = false;
+    g_swap.detached = false;
+    g_swap.reattaching = false;
     g_swap.active = false;
     g_swap.stopping = false;
     g_swap.svc_idx = 0;
@@ -272,7 +322,67 @@ uint64_t probe_offset(uint32_t step) {
     return step == 0 ? 0 : btrfs::kSuperblockOffset / page_sz * page_sz;
 }
 
+void wake_on_waiters(int32_t err) {
+    g_swap.probe_err = err;
+    g_swap.probe_done = true;
+    for_waiters(WaitOn::kSwap, kSwapWaitOn, [&](Task& t) {
+        t.blocked_deadline = 0;
+        t.set_state(TaskState::kRunnable);
+        kick_idle_cpu_for(t.slot);
+        return true;
+    });
+}
+
+// Lets the server go, or the successor that was not the same area: the area stays (or is again) detached
+void unbind_server(bool close) {
+    if (g_swap.backed_fd.kind == FdKind::kService && release_open(g_swap.backed_fd) && close && g_swap.server_fid != 0 && swap_service())
+        (void)send_note(g_swap.svc_idx, ServiceNote{abi::OpCode::kClose, 0, g_swap.server_fid, 0, 0, 0});
+    if (g_swap.owner_task_idx != kNoTask) {
+        shm_revoke(g_swap.owner_task_idx, g_swap.in_shm_id);
+        shm_revoke(g_swap.owner_task_idx, g_swap.out_shm_id);
+    }
+    g_swap.backed_fd = FdEntry{};
+    g_swap.svc_idx = ~0u;
+    g_swap.server_fid = 0;
+    g_swap.owner_task_idx = kNoTask;
+}
+
+unsigned detached_ms() { return static_cast<unsigned>((g_hal->timer_now() - g_swap.detached_at) * 1000u / g_boot->timer_freq_hz); }
+
+void reattach_finish(int32_t err) {
+    g_swap.probe_buf.release();
+    g_swap.probing = false;
+    g_swap.reattaching = false;
+    g_swap.in_busy = false; // a late reply of the check is not taken
+    g_swap.in_req_id = 0;
+    if (err != abi::kErrOk) {
+        unbind_server(err == abi::kErrExists || err == abi::kErrTimedOut);
+        if (err == abi::kErrExists)
+            klog_fmt_unlocked_kern("[kern] swap: refused to reattach %s: its swap header has another UUID or size\n", swap_label());
+        else
+            klog_fmt_unlocked_kern("[kern] swap: reattach of %s failed (%d), it stays detached\n", swap_label(), static_cast<int>(err));
+        wake_on_waiters(err);
+        return;
+    }
+    g_swap.detached = false;
+    for_waiters(WaitOn::kSwap, kSwapWaitFault, [&](Task& t) {
+        t.blocked_deadline = 0;
+        return true;
+    });
+    // The swap-out that was not confirmed goes first, its page is still in out_shm; reads of its slot wait for it
+    const bool replay = g_swap.out_busy && g_swap.out_req_id == 0;
+    if (replay && !enqueue_swap_io(abi::OpCode::kWrite, g_swap.out_slot, g_swap.out_shm_id, g_swap.out_req_id)) g_swap.out_req_id = 0;
+    klog_fmt_unlocked_kern("[kern] swap: %s reattached after %u ms, %u pages in it, %u written again\n", swap_label(), detached_ms(),
+                           static_cast<unsigned>(g_swap.used_slots), replay ? 1u : 0u);
+    wake_on_waiters(abi::kErrOk);
+    swap_pump();
+}
+
 void probe_finish(int32_t err) {
+    if (g_swap.reattaching) {
+        reattach_finish(err);
+        return;
+    }
     g_swap.probe_buf.release();
     g_swap.probing = false;
     if (err == abi::kErrOk) {
@@ -283,26 +393,32 @@ void probe_finish(int32_t err) {
     } else {
         swap_finish_teardown();
     }
-    g_swap.probe_err = err;
-    g_swap.probe_done = true;
-    for_waiters(WaitOn::kSwap, kSwapWaitOn, [&](Task& t) {
-        t.set_state(TaskState::kRunnable);
-        kick_idle_cpu_for(t.slot);
-        return true;
-    });
+    wake_on_waiters(err);
 }
 
 // The next read of the check, or its verdict once all are done. False if the service has no room for the read.
 bool probe_next() {
     const uint64_t at = probe_offset(g_swap.probe_step);
-    if (g_swap.probe_step == 0 || (g_swap.probe_step == 1 && at != 0 && at < g_swap.probe_bytes)) {
+    if (g_swap.probe_step == 0 || (g_swap.probe_step == 1 && !g_swap.reattaching && at != 0 && at < g_swap.probe_bytes)) {
         uint32_t req_id = 0;
         if (!enqueue_swap_io_at(abi::OpCode::kRead, at, g_swap.in_shm_id, req_id)) return false;
         g_swap.in_busy = true;
         g_swap.in_req_id = req_id;
         return true;
     }
-    const char* there = volume::swap_refusal(reinterpret_cast<const uint8_t*>(g_swap.probe_buf.data()));
+    const auto* b = reinterpret_cast<const uint8_t*>(g_swap.probe_buf.data());
+    if (g_swap.reattaching) {
+        const bool same = volume::has_swap_header(b) && __builtin_memcmp(b + 1028, g_swap.identity, 4) == 0 &&
+                          __builtin_memcmp(b + 1036, g_swap.identity + 4, 16) == 0;
+        probe_finish(same ? abi::kErrOk : abi::kErrExists);
+        return true;
+    }
+    const char* there = volume::swap_refusal(b);
+    g_swap.has_identity = !there && volume::has_swap_header(b) && g_swap.backed_block; // swapfiles end with their server
+    if (g_swap.has_identity) {
+        __builtin_memcpy(g_swap.identity, b + 1028, 4);
+        __builtin_memcpy(g_swap.identity + 4, b + 1036, 16);
+    }
     if (there) {
         klog_fmt_unlocked_kern("[kern] swap: %s has %s and no swap header, not swapping on it\n",
                                g_swap.label.size() ? g_swap.label.data() : "<swap>", there);
@@ -327,7 +443,7 @@ void probe_reply(int32_t status) {
 }
 
 void swap_pump() {
-    if (!g_swap.active || g_swap.probing) return;
+    if (!g_swap.active || g_swap.probing || g_swap.detached) return;
 
     // 1. Service any pending demand fault-ins first.
     if (g_swap.in_after_out && !g_swap.out_busy) g_swap.in_after_out = false;
@@ -337,11 +453,12 @@ void swap_pump() {
         uint32_t target_slot = 0;
         for_waiters(WaitOn::kSwap, kSwapWaitFault, [&](Task& t) {
             Task& vt = process_of(&t);
-            const uint32_t slot = vt.vm.swap_find(t.swap_wait_va);
-            if (slot == 0) {
-                // Already paged in (or unmapped) by another thread.
+            const uint32_t slot = slot_at(vt.vm, t.swap_wait_va);
+            if (slot == 0 || slot == kLostSlot) {
+                // Already paged in (or unmapped) by another thread, or of an area that went away
                 t.swap_wait_va = 0;
-                t.swap_wait_err = false;
+                t.swap_wait_err = slot == kLostSlot;
+                t.blocked_deadline = 0;
                 t.set_state(TaskState::kRunnable);
                 kick_idle_cpu_for(t.slot);
                 return true;
@@ -374,7 +491,7 @@ void swap_pump() {
             if (p.state == TaskState::kUnused || p.is_thread || p.vm.swaps.empty()) continue;
             for (size_t k = 0; k < p.vm.swaps.size(); ++k) {
                 const kern::SwapEntry e = p.vm.swaps[k];
-                if (g_swap.out_busy && g_swap.out_slot == e.slot) continue;
+                if (live_slot(e) == kLostSlot || (g_swap.out_busy && g_swap.out_slot == e.slot)) continue;
                 uint32_t req_id = 0;
                 if (enqueue_swap_io(abi::OpCode::kRead, e.slot, g_swap.in_shm_id, req_id)) {
                     g_swap.in_busy = true;
@@ -423,14 +540,14 @@ void swap_drop_range(Task& p, hal::VirtAddr start_va, hal::VirtAddr end_va) {
     if (p.vm.swaps.empty() || start_va >= end_va) return;
     size_t i = p.vm.swap_index(start_va);
     while (i < p.vm.swaps.size() && p.vm.swaps[i].va < end_va) {
-        swap_slot_release(p.vm.swaps[i].slot);
+        if (live_slot(p.vm.swaps[i]) != kLostSlot) swap_slot_release(p.vm.swaps[i].slot);
         p.vm.swaps.erase(i);
     }
 }
 
 void swap_drop_all(Task& p) {
     for (const kern::SwapEntry& e : p.vm.swaps) {
-        swap_slot_release(e.slot);
+        if (live_slot(e) != kLostSlot) swap_slot_release(e.slot);
     }
     p.vm.swaps.clear();
 }
@@ -458,8 +575,8 @@ bool swap_remap_range(Task& p, hal::VirtAddr old_va, hal::VirtAddr new_va, size_
     }
     for (const kern::SwapEntry& e : moved) {
         const hal::VirtAddr dst_va = new_va + (e.va - old_va);
-        if (!p.vm.swap_set(dst_va, e.slot)) {
-            swap_slot_release(e.slot);
+        if (!p.vm.swap_set(dst_va, e.slot, e.gen)) {
+            if (live_slot(e) != kLostSlot) swap_slot_release(e.slot);
             moved.release();
             return false;
         }
@@ -476,13 +593,13 @@ bool swap_clone_vmas(Task& parent, Task& child) {
             swap_drop_all(child);
             return false;
         }
-        swap_slot_retain(e.slot);
+        if (live_slot(e) != kLostSlot) swap_slot_retain(e.slot);
     }
     return true;
 }
 
 bool swap_try_reclaim_one() {
-    if (!g_swap.active || g_swap.stopping || g_swap.out_busy) return false;
+    if (!g_swap.active || g_swap.stopping || g_swap.out_busy || g_swap.detached) return false;
     if (g_swap.used_slots >= g_swap.total_slots) return false;
     if (!g_hal || !g_hal->aspace_query_page) return false;
     ServiceEndpoint* svc = swap_service();
@@ -523,7 +640,7 @@ bool swap_try_reclaim_one() {
                 tlb_shootdown_broadcast(p.aspace);
                 phys_copy_page(g_swap.out_shm_pa, pa, page_sz);
                 g_swap.slot_hash[slot] = page_hash(g_swap.out_shm_pa);
-                (void)p.vm.swap_set(va, slot);
+                (void)p.vm.swap_set(va, slot, g_swap.gen);
                 ++p.page_changes;
                 g_pmm.free_page(pa);
 
@@ -555,23 +672,27 @@ bool swap_try_reclaim_one() {
 }
 
 void swap_maybe_reclaim() {
-    if (!g_swap.active || g_swap.stopping || g_swap.out_busy) return;
+    if (!g_swap.active || g_swap.stopping || g_swap.out_busy || g_swap.detached) return;
     if (g_pmm.free_pages() >= swap_low_watermark()) return;
     (void)swap_try_reclaim_one();
 }
 
 bool swap_begin_fault_in(Task* t, hal::VirtAddr page_va) {
-    if (!t || !g_swap.active) return false;
+    if (!t || !g_swap.active || slot_at(process_of(t).vm, page_va) == kLostSlot) return false;
     t->swap_wait_va = page_va;
     t->swap_wait_err = false;
     t->wait_on(WaitOn::kSwap, kSwapWaitFault);
+    if (g_swap.detached) { // until a successor serves the area, or the deadline
+        t->blocked_deadline = wait_deadline();
+        note_task_deadline(*t, t->blocked_deadline);
+    }
     swap_pump();
     return true;
 }
 
 // no_page: an allocation for it failed already, also above the emergency reserve (the allocator keeps reserves of its own)
 bool swap_should_throttle(const Task* t, bool no_page) {
-    if (!t || !g_swap.active || g_swap.stopping) return false;
+    if (!t || !g_swap.active || g_swap.stopping || g_swap.detached) return false;
     if (g_swap.used_slots >= g_swap.total_slots && !g_swap.out_busy) return false;
     const Task& p = process_of(t);
     if (p.no_swap || p.is_server || (p.caps & kCapServer) != 0 || p.slot == g_swap.owner_task_idx) return false;
@@ -581,7 +702,7 @@ bool swap_should_throttle(const Task* t, bool no_page) {
 // Waits hold g_kern_lock only (fault entry, or ring dispatch between two calls), which schedule_next() gives up: the
 // reply of the swap-out from the backing server takes that lock. No wait while a copy runs (swap_copy_missed()).
 bool swap_wait_reclaim(Task* t) {
-    if (!t || !g_swap.active || g_swap.stopping) return false;
+    if (!t || !g_swap.active || g_swap.stopping || g_swap.detached) return false;
     if (!g_swap.out_busy && swap_try_reclaim_one()) return false; // reclaimed synchronously; retry immediately
     if (!g_swap.out_busy) return false; // nothing swappable left
     t->wait_on(WaitOn::kSwap, kSwapWaitReclaim);
@@ -609,7 +730,7 @@ bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe) {
                 hal::PhysAddr pa = 0;
                 uint32_t flags = 0;
                 const bool there = g_hal->aspace_query_page(t->aspace, va, &pa, &flags) && pa != 0;
-                if (vm.swap_find(va) != 0 || (there && (op != abi::OpCode::kRead || (flags & hal::kMapWrite) != 0))) continue;
+                if (slot_at(vm, va) != 0 || (there && (op != abi::OpCode::kRead || (flags & hal::kMapWrite) != 0))) continue;
                 const PageFault res = fault_user_page(t, va, op == abi::OpCode::kRead);
                 if (res == PageFault::kResolved) ++process_of(t).page_changes;
                 if (res == PageFault::kSwapReclaim && swap_wait_reclaim(t)) return true;
@@ -710,7 +831,7 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
         if (ok && vm_slot < g_task_count) {
             Task& vt = g_tasks[vm_slot];
             if (vt.state != TaskState::kUnused && !vt.ending && !vt.exiting &&
-                vt.aspace != hal::kInvalidAspace && vt.vm.swap_find(va) == slot) {
+                vt.aspace != hal::kInvalidAspace && slot_at(vt.vm, va) == slot) {
                 const Vma* v = vt.vm.find(va);
                 if (v != nullptr) {
                     hal::PhysAddr pa = g_pmm.alloc_page(kern::PageUse::kUser);
@@ -761,8 +882,32 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
 
 void swap_on_service_close(uint32_t svc_idx) {
     if (!g_swap.active || g_swap.svc_idx != svc_idx) return;
-    if (g_swap.probing) {
-        probe_finish(abi::kErrIo);
+    if (g_swap.probing) { // a successor that ends during the check leaves the area detached
+        probe_finish(g_swap.reattaching ? abi::kErrReset : abi::kErrIo);
+        return;
+    }
+    if (g_swap.has_identity) {
+        // Detached: the slots stay for a successor. The read in flight is asked again then; the write in flight
+        // (out_req_id 0) too, its page is still in out_shm. What was confirmed is on the device (kIpcFlagWriteThrough).
+        unbind_server(false);
+        g_swap.detached = true;
+        g_swap.detached_at = g_hal->timer_now();
+        g_swap.in_busy = g_swap.in_after_out = false;
+        g_swap.in_req_id = 0;
+        g_swap.out_req_id = 0;
+        if (g_swap.stopping) {
+            g_swap.stopping = false;
+            wake_swapoff_waiter(abi::kErrIo);
+        }
+        const uint64_t at = wait_deadline();
+        for_waiters(WaitOn::kSwap, kSwapWaitFault, [&](Task& t) {
+            t.blocked_deadline = at;
+            note_task_deadline(t, at);
+            return true;
+        });
+        wake_reclaim_waiters();
+        klog_fmt_unlocked_kern("[kern] swap: %s detached, its server ended; %u pages wait for a successor, page-ins up to %u ms\n",
+                               swap_label(), static_cast<unsigned>(g_swap.used_slots), static_cast<unsigned>(g_swap_wait_ms));
         return;
     }
     // Backing service died unexpectedly: fail all waiting tasks and tear down swap state.
@@ -779,6 +924,25 @@ void swap_on_service_close(uint32_t svc_idx) {
     if (was_stopping) wake_swapoff_waiter(abi::kErrIo);
 }
 
+// From expire_deadlines(): a page-in from the detached area waited too long, the task faults (a copy: kErrIo)
+bool swap_deadline_over(Task& t) {
+    if (t.wait_kind == WaitOn::kSwap && t.wait_id == kSwapWaitOn && g_swap.reattaching && g_swap.probe_waiter_slot == t.slot) {
+        klog_fmt_unlocked_kern("[kern] swap: the new server of %s did not answer in %u ms\n", swap_label(),
+                               static_cast<unsigned>(g_swap_wait_ms));
+        t.blocked_deadline = 0;
+        reattach_finish(abi::kErrTimedOut); // wakes the caller with it
+        return true;
+    }
+    if (t.wait_kind != WaitOn::kSwap || t.wait_id != kSwapWaitFault) return false;
+    klog_fmt_unlocked_kern("[kern] swap: task #%u waited %u ms for a page of the detached %s, it faults\n", static_cast<unsigned>(t.id),
+                           static_cast<unsigned>(g_swap_wait_ms), swap_label());
+    t.swap_wait_va = 0;
+    t.swap_wait_err = true;
+    t.blocked_deadline = 0;
+    t.set_state(TaskState::kRunnable);
+    return true;
+}
+
 bool swap_out_running() { return g_swap.active && g_swap.out_busy; }
 
 bool swap_has_pending_io() {
@@ -786,7 +950,7 @@ bool swap_has_pending_io() {
 }
 
 size_t swap_free_slots() {
-    if (!g_swap.active || g_swap.stopping || g_swap.total_slots <= g_swap.used_slots) return 0u;
+    if (!g_swap.active || g_swap.stopping || g_swap.detached || g_swap.total_slots <= g_swap.used_slots) return 0u;
     return static_cast<size_t>(g_swap.total_slots - g_swap.used_slots);
 }
 
@@ -868,6 +1032,9 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         g_swap.server_fid = fd.server_fid;
         g_swap.owner_task_idx = svc->owner_task_idx;
         g_swap.backed_fd = fd;
+        g_swap.backed_block = svc->block;
+        g_swap.gen = ++g_swap_gen;
+        g_swap.detached = g_swap.reattaching = g_swap.has_identity = false;
         g_swap.label.release();
         (void)g_swap.label.assign(label.data(), label.size());
         label.release();
@@ -911,6 +1078,63 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrAgain;
     }
 
+    if (sqe.op_flags == abi::kSwapWait) {
+        if (sqe.handle < 100u || sqe.handle > 3600000u) return abi::kErrInval;
+        g_swap_wait_ms = sqe.handle;
+        klog_fmt_unlocked_kern("[kern] swap: page-ins of a detached area wait up to %u ms\n", static_cast<unsigned>(g_swap_wait_ms));
+        return abi::kErrOk;
+    }
+
+    if (sqe.op_flags == abi::kSwapReattach) {
+        if (g_swap.probe_done && g_swap.probe_waiter_slot == t->slot) {
+            const int32_t rc = g_swap.probe_err;
+            g_swap.probe_done = false;
+            g_swap.probe_waiter_slot = kNoTask;
+            g_swap.probe_err = abi::kErrOk;
+            return rc;
+        }
+        if (!g_swap.active || !g_swap.detached) return abi::kErrInval;
+        if (g_swap.reattaching) return abi::kErrBusy;
+        if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
+        FdEntry& fd = process_of(t).fds[sqe.handle];
+        if (fd.kind != FdKind::kService || (fd.flags & abi::kOpenWrite) == 0 || (fd.flags & abi::kOpenExclusive) == 0) return abi::kErrInval;
+        ServiceEndpoint* svc = service_of(fd);
+        if (!svc || !svc->active || svc->remote_cpu != 0 || !svc->block) return abi::kErrInval;
+        if (sqe.offset != 0 && sqe.offset < g_swap.probe_bytes) {
+            klog_fmt_unlocked_kern("[kern] swap: refused to reattach %s: the device is smaller than the area\n", swap_label());
+            return abi::kErrExists;
+        }
+        if (!g_swap.probe_buf.reserve(volume::kProbeBytes) || !retain_open(fd)) {
+            g_swap.probe_buf.release();
+            return abi::kErrNoMem;
+        }
+        g_swap.svc_idx = fd.service_idx;
+        g_swap.svc_epoch = svc->epoch;
+        g_swap.server_fid = fd.server_fid;
+        g_swap.owner_task_idx = svc->owner_task_idx;
+        g_swap.backed_fd = fd;
+        shm_grant(g_swap.owner_task_idx, g_swap.in_shm_id);
+        shm_grant(g_swap.owner_task_idx, g_swap.out_shm_id);
+        g_swap.probe_buf.set_size(volume::kProbeBytes);
+        for (size_t i = 0; i < volume::kProbeBytes; ++i) g_swap.probe_buf.data()[i] = 0;
+        g_swap.probe_step = 0;
+        g_swap.probing = g_swap.reattaching = true;
+        g_swap.probe_waiter_slot = t->slot;
+        g_swap.probe_done = false;
+        g_swap.probe_err = abi::kErrOk;
+        if (!probe_next()) {
+            g_swap.probing = g_swap.reattaching = false;
+            g_swap.probe_buf.release();
+            unbind_server(true);
+            return abi::kErrBusy;
+        }
+        t->wait_on(WaitOn::kSwap, kSwapWaitOn);
+        t->blocked_deadline = wait_deadline(); // a successor that does not answer does not hold the caller (init)
+        note_task_deadline(*t, t->blocked_deadline);
+        *should_resched = true;
+        return abi::kErrAgain;
+    }
+
     if (sqe.op_flags == abi::kSwapOff) {
         if (g_swap.swapoff_done && g_swap.swapoff_waiter_slot == t->slot) {
             const int32_t rc = g_swap.swapoff_err;
@@ -921,6 +1145,20 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         if (!g_swap.active) return abi::kErrNoEnt;
         if (g_swap.probing || (g_swap.stopping && g_swap.swapoff_waiter_slot != t->slot)) return abi::kErrBusy;
+        if (g_swap.detached) { // no server to bring the pages in: they are lost
+            if (g_swap.reattaching) return abi::kErrBusy;
+            klog_fmt_unlocked_kern("[kern] swap: %s dropped while detached\n", swap_label());
+            for_waiters(WaitOn::kSwap, kSwapWaitFault, [&](Task& w) {
+                w.swap_wait_va = 0;
+                w.swap_wait_err = true;
+                w.blocked_deadline = 0;
+                w.set_state(TaskState::kRunnable);
+                kick_idle_cpu_for(w.slot);
+                return true;
+            });
+            swap_finish_teardown();
+            return abi::kErrOk;
+        }
 
         g_swap.stopping = true;
         g_swap.swapoff_waiter_slot = t->slot;
@@ -943,18 +1181,18 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 }
 
 void swap_format_swaps(kern::String& out) {
-    out += "Device\tSizeKiB\tUsedKiB\tPagesIn\tPagesOut\tErrors\n";
+    out += "Device\tSizeKiB\tUsedKiB\tPagesIn\tPagesOut\tErrors\tState\n";
     if (!g_swap.active || g_swap.probing) return;
     const uint64_t psz = g_boot->page_size;
     const uint64_t size_kib = (static_cast<uint64_t>(g_swap.total_slots) * psz) >> 10;
     const uint64_t used_kib = (static_cast<uint64_t>(g_swap.used_slots) * psz) >> 10;
-    out.fmt("%s\t%llu\t%llu\t%llu\t%llu\t%llu\n",
+    out.fmt("%s\t%llu\t%llu\t%llu\t%llu\t%llu\t%s\n",
             g_swap.label.size() ? g_swap.label.data() : "<swap>",
             static_cast<unsigned long long>(size_kib),
             static_cast<unsigned long long>(used_kib),
             static_cast<unsigned long long>(g_swap.pages_in),
             static_cast<unsigned long long>(g_swap.pages_out),
-            static_cast<unsigned long long>(g_swap.io_errors));
+            static_cast<unsigned long long>(g_swap.io_errors), g_swap.reattaching ? "reattaching" : g_swap.detached ? "detached" : "active");
 }
 
 void swap_format_meminfo(kern::String& out) {

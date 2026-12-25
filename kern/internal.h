@@ -1397,6 +1397,7 @@ constexpr size_t kShmBlock = (2u << 20) / kern::Pmm::kPageSize; // pages of a la
 hal::VirtAddr shm_user_va(Task* t, uint32_t sid);
 bool shm_can_access(uint32_t task_slot, uint32_t shm_id);
 void shm_grant(uint32_t task_slot, uint32_t shm_id);
+void shm_revoke(uint32_t task_slot, uint32_t shm_id);
 void shm_grant_core1(uint32_t shm_id);
 bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap = nullptr);
 void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t len);
@@ -1619,7 +1620,8 @@ void swap_drop_all(Task& p);
 bool swap_remap_range(Task& p, hal::VirtAddr old_va, hal::VirtAddr new_va, size_t old_bytes, size_t new_bytes);
 bool swap_clone_vmas(Task& parent, Task& child);
 bool swap_has_pending_io();
-bool swap_out_running(); // a page is written out; more can go once it is done
+bool swap_out_running();
+bool swap_deadline_over(Task& t); // a page-in of the detached area waited too long: the task faults // a page is written out; more can go once it is done
 size_t swap_free_slots();
 void swap_format_swaps(kern::String& out);
 void swap_format_meminfo(kern::String& out);

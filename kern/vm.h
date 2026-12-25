@@ -44,6 +44,7 @@ struct ShmRef {
 struct SwapEntry {
     hal::VirtAddr va;
     uint32_t      slot; // 1-based swap slot index
+    uint32_t      gen;  // of the swap area: an entry of another area never resolves there
 };
 
 // VMAs are sorted by start and never overlap including their guard pages,
@@ -150,13 +151,14 @@ public:
         return (i < swaps.size() && swaps[i].va == va) ? swaps[i].slot : 0u;
     }
 
-    bool swap_set(hal::VirtAddr va, uint32_t slot) {
+    bool swap_set(hal::VirtAddr va, uint32_t slot, uint32_t gen) {
         const size_t i = swap_index(va);
         if (i < swaps.size() && swaps[i].va == va) {
             swaps[i].slot = slot;
+            swaps[i].gen = gen;
             return true;
         }
-        return swaps.insert(i, SwapEntry{va, slot}) != nullptr;
+        return swaps.insert(i, SwapEntry{va, slot, gen}) != nullptr;
     }
 
     uint32_t swap_erase(hal::VirtAddr va) {

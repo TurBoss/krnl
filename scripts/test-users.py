@@ -16,7 +16,7 @@ import time
 
 from rivr_console import RivrConsole
 
-TOOLS = "sh cat ls tail chmod id rm mv mkdir ln touch cp stat login su passwd whoami sync readlink env usertest chown chgrp".split()
+TOOLS = "sh cat ls tail chmod id rm mv mkdir ln touch cp stat login su passwd whoami sync readlink env usertest chown chgrp swapon".split()
 # "secret-ann" and "secret-root" by `openssl passwd -6`
 PASSWD = "root:x:0:0:root:/root:/boot/sh\nann:x:1000:100:Ann:/home/ann:/bin/bash\nbob:x:1001:100::/home/bob:/boot/sh\n"
 GROUP = "root:x:0:\nusers:x:100:\naudio:x:17:bob\nproject:x:500:ann,bob\n"
@@ -264,6 +264,7 @@ def test_files(g):
     g.user("ann", "dbg -c c /bin/env", True, "ended, code 0")
     g.user("ann", "cat /dev/drivers > /dev/null", True)
     g.user("ann", "echo stop ext2-srv > /proc/svc", False)
+    g.user("ann", "swapon -w 3600000", False, "failed (err=-4)")  # how long tasks wait for swap: kErrPerm as kSwapOn
     # Ending a server needs kCapSuper, which uid 0 alone does not give: cat, started by the shell, has none
     svc = lambda: re.search(r"tmpfs-srv:#(\d+)", g.run("cat /proc/svc")[0])
     before = svc()

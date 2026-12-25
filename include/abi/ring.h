@@ -162,9 +162,14 @@ enum GroupOp : uint32_t {
     kGroupsTest = 2, // handle = process id, len = gid -> 1 if the process is in that supplementary group, else 0
 };
 
+// Every SwapOp needs uid 0 or kCapSuper (kErrPerm), kSwapWait too: it sets how long faulting tasks wait.
 enum SwapOp : uint32_t {
     kSwapOn  = 0,
     kSwapOff = 1,
+    // An area whose server ended (detached in /proc/swaps) goes on with a successor: handle = descriptor of the same
+    // area (writable, exclusive), offset = its size or 0. kErrExists if its swap header has another UUID or size.
+    kSwapReattach = 2,
+    kSwapWait = 3, // handle = ms (100..3600000) that page-ins of a detached area wait, then kErrIo (default 30000)
 };
 
 enum CapOp : uint32_t {
@@ -615,6 +620,8 @@ enum IpcMsgFlags : uint32_t {
     kIpcFlagNonBlock = 1u << 19, // kServePoll servers: reply kErrWouldBlock instead of waiting
     kIpcFlagAppend  = 1u << 20, // kServeFiles servers: write at the end of the file, file_offset does not count
     kIpcFlagPassFd  = 1u << 21, // kWrite carried a kernel cap fd; msg.file_offset holds the server's new local fd
+    kIpcFlagWriteThrough = 1u << 22, // kWrite: reply once the data went to the device, past the server cache (kernel swap; any
+                                     // client may set it, it only costs speed)
 };
 
 // data starts at a multiple of 8: servers read 64-bit fields of inline payloads, and strict-alignment CPUs

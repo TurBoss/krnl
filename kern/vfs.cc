@@ -1428,6 +1428,11 @@ void shm_grant(uint32_t task_slot, uint32_t shm_id) {
     if (o) (void)o->allowed.add(task_slot); // out of memory leaves the access denied
 }
 
+void shm_revoke(uint32_t task_slot, uint32_t shm_id) {
+    kern::SpinLockGuard sg(g_shm_lock);
+    if (ShmObject* o = shm_obj_locked(shm_id)) o->allowed.remove(task_slot);
+}
+
 void shm_grant_core1(uint32_t shm_id) {
     kern::SpinLockGuard sg(g_shm_lock);
     if (ShmObject* o = shm_obj_locked(shm_id)) (void)o->allowed.add(kShmCore1);

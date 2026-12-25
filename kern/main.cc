@@ -1197,7 +1197,9 @@ void expire_deadlines(bool busy) {
         }
         if (g_tasks[i].state == TaskState::kBlocked &&
             over(g_tasks[i].blocked_deadline)) {
-            if (waits_for_debugged(g_tasks[i])) {
+            if (swap_deadline_over(g_tasks[i])) {
+                woke = true;
+            } else if (waits_for_debugged(g_tasks[i])) {
                 await_reply(g_tasks[i]);
             } else if (const uint64_t at = working_deadline(g_tasks[i], now)) {
                 g_tasks[i].blocked_deadline = at;

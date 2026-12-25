@@ -472,7 +472,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     {
         KlogBuf log;
         log.fmt("%s%u (%s) cause=0x%llx pc=0x%llx addr=0x%llx\n",
-                prev_swap_err              ? "[kern] swapped-out page lost: killing task #"
+                prev_swap_err || res == PageFault::kSwapIn ? "[kern] swapped-out page lost: killing task #"
                 : res == PageFault::kNoPage ? "[kern] no free page: killing task #"
                                             : "[kern] user fault isolated! killing task #",
                 static_cast<unsigned>(t->id), t->name,

@@ -48,8 +48,15 @@ extern "C" int main(int argc, char** argv) {
         return show_swaps();
     }
     if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
-        fprintf(stderr, "usage: swapon [-s] <device-or-file> [size]\n");
+        fprintf(stderr, "usage: swapon [-s] <device-or-file> [size] | -w <ms>\n");
         return 0;
+    }
+    if (strcmp(argv[1], "-w") == 0 && argc == 3) { // how long page-ins wait for a successor of the server of an area
+        abi::IoRing ring{};
+        usr::ring_init(ring);
+        const int32_t rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSwap, static_cast<uint32_t>(strtoul(argv[2], nullptr, 10)), 0, 0, abi::kSwapWait, 2));
+        if (rc != 0) fprintf(stderr, "swapon: -w %s failed (err=%d)\n", argv[2], static_cast<int>(rc));
+        return rc != 0;
     }
     const char* path = argv[1];
     uint64_t bytes = 0;

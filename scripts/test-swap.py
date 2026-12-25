@@ -20,6 +20,31 @@ SWAP_MIB = 40
 PAGE0 = b"krnl swap test: page 0 stays\n" * 141  # 4089 bytes
 
 
+def body(g, line, timeout=60):
+    """Output with the kernel log lines, which the console takes out of command()'s output"""
+    _, text = g.console.command(line, timeout)
+    return text.decode(errors="replace")
+
+
+def expect(g, what, text, *patterns):
+    for pattern in patterns:
+        good = re.search(pattern, text) is not None
+        g.passed += good
+        g.failed += not good
+        if not good:
+            print(f"FAIL: {what}: no {pattern!r} in {text[-1500:]!r}")
+
+
+def page0(image, patch=None):
+    with image.open("r+b") as f:
+        old = f.read(4096)
+        if patch:
+            f.seek(0)
+            f.write(patch(bytearray(old)))
+            f.flush()
+    return old
+
+
 def check(g, line, ok, expected, timeout, kills=False):
     if kills:  # the console takes a kill in the log for a failure
         g.console.send(line.encode() + b"\r")
@@ -35,7 +60,7 @@ def check(g, line, ok, expected, timeout, kills=False):
 
 
 def main():
-    users.TOOLS += PROGRAMS
+    users.TOOLS += [name for name in PROGRAMS if name not in users.TOOLS]
     subprocess.run(["make", "--no-print-directory", "-j4", "ARCH=x86_64", "INTERACTIVE=1", "all"] +
                    [f"build/x86_64/user/ext2_{name}.elf" for name in users.TOOLS], check=True, stdout=subprocess.DEVNULL)
     with tempfile.TemporaryDirectory(dir=Path("tmp").resolve() if Path("tmp").is_dir() else Path("build").resolve()) as tmp:
@@ -101,6 +126,48 @@ def main():
             check(g, "oomtest", True, "oomtest: PASS", 180, kills=True)
             g.check("swapoff /dev/blk3 && echo alive", True, "alive")
             g.run("sync")
+
+            # Its server ends under memory pressure: the area is detached and goes on with the next blk-srv, which
+            # init starts; swaptest's pages come back
+            g.check("swapon /dev/blk1", True)
+            g.run("swaptest /dev/blk1 hold 10 > /tmp/r.log &")
+            out = body(g, "sleep 4; echo kill blk-srv > /proc/svc; sleep 3; echo kill blk-srv > /proc/svc; sleep 4; cat /proc/swaps", 60)
+            out += body(g, "wait; cat /tmp/r.log", 120)
+            expect(g, "reattach", out, r"swap: /dev/blk1 detached", r"swap: /dev/blk1 reattached after \d+ ms",
+                   r"\[init\] swap: /dev/blk1 goes on with its new server", r"swaptest: PASS!")
+
+            # Another UUID: refused, the area stays detached; the right header again: reattached, nothing lost
+            g.check("swapon /dev/blk1", True)  # swaptest ends with swapoff
+            g.run("swaptest /dev/blk1 hold 16 > /tmp/u.log &")
+            out = body(g, "sleep 4", 30)
+            header0 = page0(swap, lambda b: b[:1036] + bytes([b[1036] ^ 0xFF]) + b[1037:])
+            out += body(g, "echo restart blk-srv > /proc/svc; sleep 3; cat /proc/swaps", 60)
+            page0(swap, lambda b: header0)
+            out += body(g, "echo restart blk-srv > /proc/svc; sleep 3; cat /proc/swaps", 60)
+            out += body(g, "wait; cat /tmp/u.log", 120)
+            expect(g, "another UUID", out, r"refused to reattach /dev/blk1: its swap header has another UUID or size",
+                   r"/dev/blk1\t.*\tdetached", r"swap: /dev/blk1 reattached", r"swaptest: PASS!")
+
+            # Another size and a deadline of 2 s: refused, the page-in waits 2 s, then the task faults; the area
+            # goes on once the header is right again
+            g.check("swapon -w 2000", True)
+            g.check("swapon /dev/blk1", True)  # swaptest ends with swapoff
+            g.run("swaptest /dev/blk1 hold 6 > /tmp/s.log &")
+            out = body(g, "sleep 4", 30)
+            page0(swap, lambda b: b[:1028] + (int.from_bytes(b[1028:1032], "little") - 1).to_bytes(4, "little") + b[1032:])
+            out += body(g, "echo restart blk-srv > /proc/svc; wait; cat /tmp/s.log", 120)
+            page0(swap, lambda b: header0)
+            out += body(g, "echo restart blk-srv > /proc/svc; sleep 3; swapon -w 30000; swapoff /dev/blk1; cat /proc/swaps", 60)
+            expect(g, "another size, deadline", out, r"refused to reattach /dev/blk1",
+                   r"task #\d+ waited 2000 ms for a page of the detached /dev/blk1, it faults",
+                   r"swapped-out page lost: killing task #\d+ \(swaptest\)", r"swap: /dev/blk1 reattached")
+
+            # An area without a header ends with its server; a new swapon of it never resolves the old entries
+            g.run("swapon /dev/blk3 40M && swaptest /dev/blk3 hold 12 > /tmp/g.log &")
+            out = body(g, "sleep 4; echo kill blk-srv > /proc/svc; sleep 3; swapon /dev/blk3 40M", 60)
+            out += body(g, "swaptest /dev/blk3 hold 14 > /tmp/g2.log & wait; cat /tmp/g.log /tmp/g2.log; swapoff /dev/blk3", 120)
+            expect(g, "old entries", out, r"swap: /dev/blk3 is gone, \d+ swapped-out pages are lost",
+                   r"swapped-out page lost: killing task #\d+ \(swaptest\)", r"swaptest: PASS!")
             # Last, as the session may end: a writer beside the kernel overwrites the slots, also those of login, whose
             # pages are lost then, not loaded
             g.check("swapon /dev/blk1", True)
