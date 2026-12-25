@@ -27,8 +27,8 @@ constexpr uint32_t kTexAlign = 128, kTailBytes = 256; // texture bases; levels b
 
 void inst_w(RivaDev* d, uint32_t at, uint32_t v) { wr(d, kPramin + at, v); }
 void rdi(RivaDev* d, uint32_t index, uint32_t v) { wr(d, kGrRdiIndex, index), wr(d, kGrRdiData, v); }
-void k1(RivaDev* d, uint32_t m, uint32_t v) { push1(d, kScKelvin, m, v); }
-void kn(RivaDev* d, uint32_t m, const uint32_t* v, uint32_t n) { push(d, kScKelvin, m, v, n); }
+void k1(RivaDev* d, uint32_t m, uint32_t v) { push1(d, kScTcl, m, v); }
+void kn(RivaDev* d, uint32_t m, const uint32_t* v, uint32_t n) { push(d, kScTcl, m, v, n); }
 uint32_t fbits(float f) { return fm::bits(f); }
 
 // The graphics context nouveau's nv20_gr_chan_new and nv25_gr_chan_new give a new channel, for channel 0
@@ -343,31 +343,8 @@ void emit(RivaDev* d, const Ctx& c) {
 }
 
 // Window positions times w through the identity: the engine divides and interpolates with w
-void draw(RivaDev* d, const Ctx& c, const tnl::Batch& b) {
-    k1(d, kv::kBeginEnd, kv::kBeginTriangles);
-    const uint32_t tris = b.verts / 3;
-    for (uint32_t i = 0; i < 3 * tris; ++i) {
-        const tnl::Vertex& v = b.vertex(i);
-        const uint32_t a = v.argb, s = v.spec;
-        k1(d, kv::kVtxCol4i, (a & 0xff00ff00u) | (a >> 16 & 0xffu) | (a & 0xffu) << 16);
-        k1(d, kv::kVtxCol23i, (s >> 16 & 0xffu) | (s & 0xff00u) | (s & 0xffu) << 16);
-        for (uint32_t u = 0; u < kv::kUnits; ++u)
-            if (c.units >> u & 1u) {
-                uint32_t q[4] = {0, 0, 0, fbits(1.0f)};
-                if (u < b.units) {
-                    const float* t = b.tex(i, u);
-                    for (uint32_t k = 0; k < 4; ++k) q[k] = fbits(t[k]);
-                }
-                kn(d, kv::vtx_tex4f(u), q, 4);
-            }
-        if (c.fog_on) k1(d, kv::kVtxFog1f, fbits(1.0f - static_cast<float>(s >> 24) / 255.0f));
-        const float w = v.rhw > 0.0f ? 1.0f / v.rhw : 65536.0f;
-        const uint32_t p[4] = {fbits(v.x * w), fbits(v.y * w), fbits(fm::clamp(v.z, 0.0f, 1.0f) * c.zmax * w), fbits(w)};
-        kn(d, kv::kVtxPos4f, p, 4);
-    }
-    k1(d, kv::kBeginEnd, kv::kBeginStop);
-    d->triangles += tris;
-}
+constexpr tcl::VtxMethods kVtx = {kv::kBeginEnd, kv::kVtxCol4i, kv::kVtxCol23i, kv::kVtxFog1f, kv::kVtxPos4f, kv::vtx_tex4f};
+void draw(RivaDev* d, const Ctx& c, const tnl::Batch& b) { tcl::draw_tris(d, kVtx, c.units, c.fog_on, c.zmax, b); }
 
 bool kelvin_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     RivaDev* d = dev_of(self);

@@ -360,10 +360,34 @@ bool riva_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     return true;
 }
 
-// A swizzled target cleared by two triangles: colour, depth and stencil with their masks
-bool clear_3d(RivaDev* d, pipe::State& st, const pipe::Clear& clr, bool color, bool depth, bool stencil) {
-    auto f = pipe::Fixed{};
-    pipe::State s = st;
+// Two triangles over a swizzled target: colour, depth and stencil with their masks
+bool clear_tris(RivaDev* d, const pipe::State& st, const pipe::Clear& clr, bool color, bool depth, bool stencil) {
+    pipe::State s;
+    pipe::Fixed f;
+    tnl::Batch b;
+    float data[6 * 6];
+    clear_state(st, clr, color, depth, stencil, s, f, data, b);
+    Ctx c;
+    if (!build(d, s, c)) return false;
+    if (c.none) return true;
+    if (!depth) c.ctrl0 &= ~kC0ZWrite;
+    emit(d, c);
+    draw(d, c, b);
+    push_kick(d);
+    ++d->clears_3d;
+    return true;
+}
+
+bool riva_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) { return riva_clear(self, st, clr, clear_tris); }
+
+} // namespace
+
+// The state of a clear by two triangles: depth ALWAYS, stencil REPLACE, the colour as vertex colour, no blending;
+// data holds the six vertices of b
+void clear_state(const pipe::State& st, const pipe::Clear& clr, bool color, bool depth, bool stencil, pipe::State& s, pipe::Fixed& f, float* data,
+                 tnl::Batch& b) {
+    f = pipe::Fixed{};
+    s = st;
     s.ff = &f;
     s.ds = {};
     s.ds.depth_test = depth || stencil, s.ds.depth_write = depth, s.ds.depth_func = depth ? PipeCompare::kAlways : PipeCompare::kNever;
@@ -376,30 +400,21 @@ bool clear_3d(RivaDev* d, pipe::State& st, const pipe::Clear& clr, bool color, b
     }
     s.blend[0] = {};
     s.blend[0].color_mask = static_cast<uint8_t>(!color ? 0u : clr.mask & abi::kPipeClearNoMasks ? 15u : st.blend[0].color_mask);
-    Ctx c;
-    if (!build(d, s, c)) return false;
-    if (c.none) return true;
-    if (!depth) c.ctrl0 &= ~kC0ZWrite;
     float rgba[4];
     for (uint32_t i = 0; i < 4; ++i) rgba[i] = clr.color[i];
     const uint32_t argb = fixed::pack_constant(rgba);
     const float w = static_cast<float>(st.color[0].width), h = static_cast<float>(st.color[0].height), z = clr.depth;
-    float data[6 * 6];
     static constexpr uint8_t kCorner[6] = {0, 1, 2, 2, 1, 3};
     for (uint32_t i = 0; i < 6; ++i) {
         const tnl::Vertex vx = {kCorner[i] & 1 ? w : 0.0f, kCorner[i] & 2 ? h : 0.0f, z, 1.0f, argb, 0xff000000u};
         __builtin_memcpy(&data[i * 6], &vx, sizeof(vx));
     }
-    tnl::Batch b;
+    b = {};
     b.data = data, b.verts = 6, b.stride = 6;
-    emit(d, c);
-    draw(d, c, b);
-    push_kick(d);
-    ++d->clears_3d;
-    return true;
 }
 
-bool riva_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
+// Clears of linear buffers by 2D fills, of swizzled ones by the 3D class's triangles (tris)
+bool riva_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr, ClearTris tris) {
     RivaDev* d = dev_of(self);
     if (d->dead) return pipe_decline(*self, "riva: engine locked up");
     const bool all = clr.mask & abi::kPipeClearNoMasks;
@@ -412,7 +427,7 @@ bool riva_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
     if ((want_z || want_s) && !place_of(d, st.zs, zp)) return pipe_decline(*self, "riva: clear depth target");
     if ((want_c && cp.swz) || ((want_z || want_s) && zp.swz)) {
         if (!want_c && !st.ncolor) return pipe_decline(*self, "riva: depth clear of a swizzled buffer without colour");
-        return clear_3d(d, st, clr, want_c, want_z, want_s);
+        return tris(d, st, clr, want_c, want_z, want_s);
     }
     pipe::Rect r;
     if (want_c) {
@@ -436,6 +451,8 @@ bool riva_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
     }
     return true;
 }
+
+namespace {
 
 uint64_t riva_pipe_tex_size(FbDev*, const pipe::Texture& t) {
     if (t.depth != 1 || t.samples > 1 || (t.target != PipeTexTarget::k2D && t.target != PipeTexTarget::k1D)) return 0;

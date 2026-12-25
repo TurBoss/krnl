@@ -31,7 +31,7 @@ constexpr uint32_t kFetch32 = 0x00010018; // 32 byte fetches, one at a time: lon
 constexpr uint32_t kGrCtxCtl04 = 0x400170, kGrCtxCtl10 = 0x400144;
 
 // Objects: handle kHandle + index, at kObjBase + 16 * index
-enum Obj : uint32_t { kObjVram, kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjBlit, kObjGdi, kObjSurf3d, kObjTri, kObjKelvin, kObjPush, kObjCount };
+enum Obj : uint32_t { kObjVram, kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjBlit, kObjGdi, kObjSurf3d, kObjTri, kObjTcl, kObjPush, kObjCount };
 constexpr uint32_t kHandle = 0x80000010;
 constexpr uint32_t kCtxGraph = 0x00010000;   // RAMHT context word: PGRAPH
 constexpr uint32_t kObjFlags2d = 0x01008000; // valid, operation ROP_AND
@@ -39,8 +39,8 @@ constexpr uint32_t kObjFlags2d = 0x01008000; // valid, operation ROP_AND
 // Classes
 constexpr uint32_t kClsSurf3d04 = 0x53, kClsSurf3d10 = 0x93, kClsTri04 = 0x55, kClsTri10 = 0x95;
 
-// The triangle class of NV04 to NV1x on subchannel 7, NV2x the kelvin class
-constexpr uint32_t kScTri = kSc3d, kScKelvin = kSc3d;
+// The triangle class of NV04 and NV05 on subchannel 7, NV1x celsius, NV2x kelvin
+constexpr uint32_t kScTri = kSc3d, kScTcl = kSc3d;
 
 // 3D surface
 constexpr uint32_t kS3DmaColor = 0x184, kS3DmaZeta = 0x188, kS3Format = 0x300, kS3Pitch = 0x308, kS3OffColor = 0x30c, kS3OffZeta = 0x310;

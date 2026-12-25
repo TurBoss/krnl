@@ -1,5 +1,5 @@
 // Host test of the RIVA 128 to GeForce4 driver: the push buffer or PIO methods it writes run on a model of the card
-// (RIVA 128ZX, TNT2, GeForce2 MX, GeForce3 and GeForce4 Ti) and give the picture the software pipe draws from the same
+// (RIVA 128ZX, TNT2, GeForce 256, GeForce2 MX, GeForce4 MX, GeForce3 and GeForce4 Ti) and give the picture the software pipe draws from the same
 // state and triangles; mode setting, PLL and DDC against the registers; the vertex slot results of nv03-3dtest
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
@@ -10,12 +10,14 @@
 #include "drivers/nv-riva/driver.cc"
 #include "drivers/nv-riva/riva_display.cc"
 #include "drivers/nv-riva/riva_3d.cc"
+#include "drivers/nv-riva/riva_celsius.cc"
 #include "drivers/nv-riva/riva_kelvin.cc"
 #include "drivers/nv-riva/riva_tile.cc"
 #include "drivers/nv-riva/test/emu.h"
 #include "drivers/nv-riva/riva_nv3.cc"
 #include "drivers/nv-riva/riva_nv3_3d.cc"
 #include "drivers/nv-riva/test/emu_nv3.h"
+#include "drivers/nv-riva/test/emu_celsius.h"
 #include "drivers/nv-riva/test/emu_kelvin.h"
 #include "drivers/common/test/fixed_driver.h"
 
@@ -27,6 +29,7 @@ static emu::Card g_emu;
 static emu::Nv3Card g_emu3;
 static bool g_nv03 = false; // the registers are g_emu3's
 static emu::DdcSlave g_ddc; // the monitor on the DDC lines
+static emu::Celsius g_celsius;
 static emu::Kelvin g_kelvin;
 
 namespace fb::riva {
@@ -57,10 +60,11 @@ namespace R = fb::riva;
 uint32_t g_chipset = 0x05;
 uint64_t g_base_seed = 1;
 bool kelvin() { return g_chipset >= 0x20; }
+bool celsius() { return g_chipset >= 0x10 && g_chipset < 0x20; }
 uint32_t vram_size() { return (kelvin() ? 64u : 16u) << 20; } // the hierarchical depth buffer of NV25 below the cursor
 
 const char* card_name() {
-    return g_chipset == 0x03 ? "RIVA 128ZX" : g_chipset < 0x10 ? "TNT2" : g_chipset == 0x10 ? "GeForce 256" : g_chipset < 0x20 ? "GeForce2 MX" : g_chipset == 0x20 ? "GeForce3" : "GeForce4 Ti";
+    return g_chipset == 0x03 ? "RIVA 128ZX" : g_chipset < 0x10 ? "TNT2" : g_chipset == 0x10 ? "GeForce 256" : g_chipset < 0x17 ? "GeForce2 MX" : g_chipset < 0x20 ? "GeForce4 MX" : g_chipset == 0x20 ? "GeForce3" : "GeForce4 Ti";
 }
 void open_nv3();
 
@@ -71,7 +75,9 @@ void open_card() {
     g_emu.chipset = g_chipset, g_emu.ddc = &g_ddc;
     const uint32_t kVram = vram_size();
     g_emu.vram.assign(kVram, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
-    g_kelvin = emu::Kelvin{}, g_kelvin.attach(g_emu);
+    g_celsius = emu::Celsius{}, g_kelvin = emu::Kelvin{};
+    if (kelvin()) g_kelvin.attach(g_emu);
+    else if (celsius()) g_celsius.attach(g_emu);
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
     if (const char* e = getenv("RIVA_DBG")) { // scene,x,y
         static std::string scene;
@@ -116,6 +122,19 @@ void open_card() {
         }
     };
     g_rig.place = nullptr;
+    if (celsius()) { // two units with register combiners, every environment, a colour each, whole levels of detail
+        g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 1;
+        // GL_CLAMP takes a border colour celsius has none of; the model sums the colours after the interpolators rounded them
+        g_rig.scene = [](P::State& st, P::Fixed& f) {
+            for (uint32_t u = 0; u < 2; ++u) {
+                P::Sampler& s = st.tex[1][u].samp;
+                const bool linear = s.mag == abi::PipeFilter::kLinear || fb::tnl::min_filter(s) == abi::PipeFilter::kLinear;
+                for (abi::PipeWrap& w : s.wrap)
+                    if (w == abi::PipeWrap::kClamp && linear) w = abi::PipeWrap::kClampToEdge;
+            }
+            if (st.blend[0].logic) f.frag_flags &= ~abi::kPipeFragColorSum;
+        };
+    }
     if (kelvin()) { // four units with register combiners, every environment, a colour each, the polygon stipple
         g_rig.units = 4, g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 16;
         // the model sums the colours after the interpolators rounded them to 8 bits: a logic operation turns that step into other bits
@@ -226,6 +245,17 @@ void test_notes() {
         run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_a = abi::PipeBlendEq::kMax; });
         run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kBump); });
         run("depth buffer of another size than the colour pixels", false, [](P::State& s, P::Fixed&) { s.zs = window(PipeFmt::kZ16Unorm, kDepthAt), s.ds.depth_test = true; });
+        printf("notes: %u states drawn in software\n", g_note_software);
+        return;
+    }
+    if (celsius()) {
+        run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].dst_rgb = s.blend[0].dst_a = abi::PipeBlendFactor::kSrcAlphaSaturate; });
+        run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_a = abi::PipeBlendEq::kMax; });
+        run("polygon stipple", false, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple; });
+        run("texture border colour", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToBorder; });
+        run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kBump); });
+        run("depth buffer of another size than the colour pixels", false, [](P::State& s, P::Fixed&) { s.zs = window(PipeFmt::kZ16Unorm, kDepthAt), s.ds.depth_test = true; });
+        if (g_chipset == 0x10) run("logic operation", false, [](P::State& s, P::Fixed&) { s.blend[0].logic = true, s.blend[0].logic_op = abi::PipeLogicOp::kXor; });
         printf("notes: %u states drawn in software\n", g_note_software);
         return;
     }
@@ -381,7 +411,7 @@ int main(int argc, char** argv) {
     const char* only = getenv("RIVA_ONLY"); // chipset of the cards alone
     g_chipset = 0x05;
     run("PLL", test_pll, false), run("NV03 PLL", test_pll_nv3, false);
-    for (const uint32_t chipset : {0x03u, 0x05u, 0x11u, 0x20u, 0x25u}) {
+    for (const uint32_t chipset : {0x03u, 0x05u, 0x10u, 0x11u, 0x17u, 0x20u, 0x25u}) {
         g_chipset = chipset;
         if (only && strtoul(only, nullptr, 16) != chipset) continue;
         auto pictures = [rounds] { test_pictures(rounds); };

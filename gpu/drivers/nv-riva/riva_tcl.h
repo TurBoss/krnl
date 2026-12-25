@@ -6,6 +6,8 @@
 #pragma once
 
 #include "abi/drm.h"
+#include "core/shader/fmath.h"
+#include "drivers/nv-riva/riva_internal.h"
 #include "drivers/nv-riva/riva_tcl_regs.h"
 
 namespace fb::riva {
@@ -46,6 +48,41 @@ inline uint32_t blend_code(abi::PipeBlendFactor f) {
 }
 constexpr uint32_t kBlendFactors = (1u << 14) - 1; // kZero to kOneMinusConstAlpha
 constexpr uint32_t kSrcFactors = kBlendFactors | 1u << static_cast<uint32_t>(abi::PipeBlendFactor::kSrcAlphaSaturate);
+
+// The immediate vertex methods of a class
+struct VtxMethods {
+    uint32_t begin_end, col, col2, fog, pos;
+    uint32_t (*tex)(uint32_t unit);
+};
+
+// Triangles of window positions times w, which identity matrices leave so: the engine divides and interpolates with w;
+// units: those with coordinates, zmax: the largest depth value
+inline void draw_tris(RivaDev* d, const VtxMethods& mt, uint32_t units, bool fog, float zmax, const tnl::Batch& b) {
+    namespace fm = gpu::fmath;
+    push1(d, kSc3d, mt.begin_end, kBeginTriangles);
+    const uint32_t tris = b.verts / 3;
+    for (uint32_t i = 0; i < 3 * tris; ++i) {
+        const tnl::Vertex& v = b.vertex(i);
+        const uint32_t a = v.argb, s = v.spec;
+        push1(d, kSc3d, mt.col, (a & 0xff00ff00u) | (a >> 16 & 0xffu) | (a & 0xffu) << 16);
+        push1(d, kSc3d, mt.col2, (s >> 16 & 0xffu) | (s & 0xff00u) | (s & 0xffu) << 16);
+        for (uint32_t u = 0; units >> u; ++u)
+            if (units >> u & 1u) {
+                uint32_t q[4] = {0, 0, 0, fm::bits(1.0f)};
+                if (u < b.units) {
+                    const float* t = b.tex(i, u);
+                    for (uint32_t k = 0; k < 4; ++k) q[k] = fm::bits(t[k]);
+                }
+                push(d, kSc3d, mt.tex(u), q, 4);
+            }
+        if (fog) push1(d, kSc3d, mt.fog, fm::bits(1.0f - static_cast<float>(s >> 24) / 255.0f));
+        const float w = v.rhw > 0.0f ? 1.0f / v.rhw : 65536.0f;
+        const uint32_t p[4] = {fm::bits(v.x * w), fm::bits(v.y * w), fm::bits(fm::clamp(v.z, 0.0f, 1.0f) * zmax * w), fm::bits(w)};
+        push(d, kSc3d, mt.pos, p, 4);
+    }
+    push1(d, kSc3d, mt.begin_end, kBeginStop);
+    d->triangles += tris;
+}
 
 } // namespace tcl
 

@@ -1,6 +1,6 @@
 // Model of the RIVA TNT/TNT2, GeForce 256/2 MX and GeForce3/4 Ti (NV04, NV05, NV1x, NV2x) for the host test: instance
 // memory and RAMHT, the DMA pusher of channel 0, the 2D objects the driver uses, the 3D surfaces and the DX6
-// multitexture triangle, VGA and DDC; kelvin in emu_kelvin.h
+// multitexture triangle, VGA and DDC; celsius and kelvin in emu_celsius.h and emu_kelvin.h
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -26,9 +26,12 @@ struct Card : Nv04_2d<Card> {
     uint32_t chipset = 0x05;
     std::function<void(const std::string&)> error;
     std::function<bool(int, int)> dbg;
-    // the kelvin class of NV2x (emu_kelvin.h): its methods, object methods with the instance, the first bind
-    std::function<void(uint32_t, uint32_t)> kelvin_method, kelvin_dma;
-    std::function<void()> kelvin_bind;
+    // the celsius or kelvin class of NV1x and NV2x (emu_tcl.h): its methods, object methods with the instance, the first bind
+    std::function<void(uint32_t, uint32_t)> tcl_method, tcl_dma;
+    std::function<void()> tcl_bind;
+    // the transform pipe of NV1x as PGRAPH's PIPE_ADDRESS and PIPE_DATA load it (nouveau gr nv10.c:422-428)
+    std::vector<uint32_t> xf_pipe = std::vector<uint32_t>(0x8000 / 4);
+    uint32_t xf_addr = 0;
     DdcSlave* ddc = nullptr;
     // VGA
     uint8_t sr[256] = {}, gr[256] = {}, cr[256] = {}, ar[32] = {}, misc = 0, sr_i = 0, gr_i = 0, cr_i = 0, ar_i = 0, pel_mask = 0;
@@ -180,6 +183,11 @@ struct Card : Nv04_2d<Card> {
         if (chipset >= 0x20 && off >= R::kPfbZcomp && off < R::kPfbZcomp + 4 * R::kTileRegions) zcomp(off, v);
         if (off >= R::kGrClipMinX && off <= R::kGrClipMaxY) uclip[(off - R::kGrClipMinX) / 4] = v;
         if (off == R::kCache1DmaPut || off == R::kCache1DmaGet) get = put = v;
+        if (chipset >= 0x10 && chipset < 0x20 && off == 0x400f50) xf_addr = v;
+        if (chipset >= 0x10 && chipset < 0x20 && off == 0x400f54) {
+            if (xf_addr >= xf_pipe.size() * 4 || (xf_addr & 3)) return fail("transform pipe address %x", xf_addr);
+            xf_pipe[xf_addr / 4] = v, xf_addr += 4;
+        }
         if (off == R::kUser + R::kUserPut) return kick(v);
         if (off == R::kPcrtcStart && (v & 31)) fail("start address %x", v);
         reg[off / 4] = v;
@@ -292,6 +300,9 @@ struct Card : Nv04_2d<Card> {
         case R::kClsSurf2d04: case R::kClsSurf3d04: case R::kClsTri04: return !nv10;
         case R::kClsSurf2d10: return nv10;
         case R::kClsSurf3d10: case R::kClsTri10: return nv10 && chipset < 0x20;
+        case 0x0056: return chipset == 0x10;
+        case 0x0096: return chipset == 0x11 || chipset == 0x15 || chipset == 0x1a;
+        case 0x0099: return chipset == 0x17 || chipset == 0x18 || chipset == 0x1f;
         case 0x0097: return chipset == 0x20;
         case 0x0597: return chipset >= 0x25 && chipset < 0x30;
         case R::kClsBlit04: return chipset < 0x11;
@@ -300,7 +311,7 @@ struct Card : Nv04_2d<Card> {
         }
     }
     uint32_t cls(uint32_t subc) { return sub_inst[subc] == ~0u ? 0 : inst(sub_inst[subc]) & 0xfff; }
-    static bool is_kelvin(uint32_t c) { return c == 0x0097 || c == 0x0597; }
+    static bool is_tcl(uint32_t c) { return c == 0x0056 || c == 0x0096 || c == 0x0099 || c == 0x0097 || c == 0x0597; }
 
     void method(uint32_t subc, uint32_t m, uint32_t v) {
         if (m == R::kMthdObject) {
@@ -308,9 +319,9 @@ struct Card : Nv04_2d<Card> {
             if ((ctx >> 16 & 3) != 1) return fail("object %x is not of PGRAPH", v);
             const uint32_t at = (ctx & 0xffff) * 16, c = inst(at) & 0xfff;
             if (!class_ok(c)) return fail("class %x on this chipset", c);
-            if (is_kelvin(c)) {
-                if (inst(at) != c || inst(at + 4) || inst(at + 8) || inst(at + 12)) fail("kelvin object %x: %x", v, inst(at));
-                if (kelvin_bind) kelvin_bind();
+            if (is_tcl(c)) {
+                if (inst(at) != c || inst(at + 4) || inst(at + 8) || inst(at + 12)) fail("3D object %x: %x", v, inst(at));
+                if (tcl_bind) tcl_bind();
             } else if (c != R::kClsSurf3d04 && c != R::kClsSurf3d10 && c != R::kClsTri04 && c != R::kClsTri10 && (inst(at) & 0x01ff0000u) != 0x01000000u) {
                 fail("object %x: context %x", v, inst(at));
             }
@@ -321,7 +332,7 @@ struct Card : Nv04_2d<Card> {
         if (!c) return fail("method %x on an empty subchannel %u", m, subc);
         // methods of objects and operations that NV04 traps to software
         if (m >= 0x180 && m < 0x200) return dma_method(c, m, v);
-        if ((m == 0x2f8 || m == 0x2fc) && !is_kelvin(c)) return fail("software method %x of class %x", m, c);
+        if ((m == 0x2f8 || m == 0x2fc) && !is_tcl(c)) return fail("software method %x of class %x", m, c);
         if (is_2d(c)) return method_2d(c, inst(sub_inst[subc]), m, v);
         switch (c) {
         case R::kClsSurf3d04: case R::kClsSurf3d10:
@@ -333,15 +344,15 @@ struct Card : Nv04_2d<Card> {
             return;
         case R::kClsTri04: case R::kClsTri10:
             return tri_method(m, v);
-        case 0x0097: case 0x0597:
-            if (!kelvin_method) return fail("kelvin method %x without a model", m);
-            return kelvin_method(m, v);
+        case 0x0056: case 0x0096: case 0x0099: case 0x0097: case 0x0597:
+            if (!tcl_method) return fail("3D method %x without a model", m);
+            return tcl_method(m, v);
         default: return fail("class %x", c);
         }
     }
     void dma_method(uint32_t c, uint32_t m, uint32_t v) {
         const uint32_t ctx = lookup(v), at = (ctx & 0xffff) * 16;
-        if (is_kelvin(c)) return kelvin_dma ? kelvin_dma(m, at) : fail("kelvin object method %x without a model", m);
+        if (is_tcl(c)) return tcl_dma ? tcl_dma(m, at) : fail("3D object method %x without a model", m);
         const bool vram_dma = (inst(at) & 0x00033fffu) == 0x3000 && inst(at + 4) + 1 == vram.size();
         if ((c == R::kClsSurf3d04 || c == R::kClsSurf3d10) && (m == R::kS3DmaColor || m == R::kS3DmaZeta)) {
             if (!vram_dma) fail("3D surface DMA object %x", v);
