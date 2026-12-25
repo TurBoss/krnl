@@ -1003,6 +1003,8 @@ private:
         sp.mag = (s0 >> 36) & 3u, sp.min = (s0 >> 38) & 3u, sp.mip_linear = (s0 >> 40) & 1u;
         sp.wrap[0] = (s0 >> 41) & 7u, sp.wrap[1] = (s0 >> 44) & 7u, sp.wrap[2] = (s0 >> 56) & 7u;
         sp.unnorm = (s0 >> 49) & 1u;
+        // no border colour table: clamp to border and GL clamp (4, 5) would read it
+        if (sp.wrap[0] > 3u || sp.wrap[1] > 3u) return fail("wrap mode with the border colour");
         if ((s0 >> 33) & 7u) return fail("anisotropic filtering");
         if ((s0 >> 59) & 7u) return fail("compare");
         if (sw[2] || sw[3]) return fail("sampler word 1");
@@ -1010,14 +1012,34 @@ private:
     }
 
     // U8 0, A4R4G4B4 2, A1R5G5B5 4, R5G6B5 5, U8U8 7, F16 11, U8U8U8U8 12, A2R10B10G10 14, F16F16 17, F32 18,
-    // F16F16F16F16 28, F32F32F32F32 61 (Mesa csbgen/rogue/texstate.xml:155-202)
+    // F16F16F16F16 28, F32F32F32F32 61; integer lookups also S8 1, S8S8 8, U16 9, S16 10, S8S8S8S8 13, U16U16 15,
+    // S16S16 16, U32 24, S32 25, U16U16U16U16 29, S16S16S16S16 30, U32U32 35, S32S32 36, U32x4 62, S32x4 63
+    // (Mesa csbgen/rogue/texstate.xml:155-204)
     static uint32_t bpp_of(uint32_t fmt) {
         switch (fmt) {
-        case 0u: return 1u;
-        case 2u: case 4u: case 5u: case 7u: case 11u: return 2u;
-        case 12u: case 14u: case 17u: case 18u: return 4u;
-        case 28u: return 8u;
-        case 61u: return 16u;
+        case 0u: case 1u: return 1u;
+        case 2u: case 4u: case 5u: case 7u: case 8u: case 9u: case 10u: case 11u: return 2u;
+        case 12u: case 13u: case 14u: case 15u: case 16u: case 17u: case 18u: case 24u: case 25u: return 4u;
+        case 28u: case 29u: case 30u: case 35u: case 36u: return 8u;
+        case 61u: case 62u: case 63u: return 16u;
+        default: return 0u;
+        }
+    }
+
+    // Channels and their bits of the integer lookup formats (fcnorm clear), signed ones sign extended; 0 for others
+    static uint32_t int_layout(uint32_t fmt, uint32_t& bits, bool& sgn) {
+        sgn = false;
+        switch (fmt) {
+        case 0u: case 1u: bits = 8u, sgn = fmt == 1u; return 1u;
+        case 7u: case 8u: bits = 8u, sgn = fmt == 8u; return 2u;
+        case 12u: case 13u: bits = 8u, sgn = fmt == 13u; return 4u;
+        case 9u: case 10u: bits = 16u, sgn = fmt == 10u; return 1u;
+        case 15u: case 16u: bits = 16u, sgn = fmt == 16u; return 2u;
+        case 29u: case 30u: bits = 16u, sgn = fmt == 30u; return 4u;
+        case 24u: case 25u: bits = 32u, sgn = fmt == 25u; return 1u;
+        case 35u: case 36u: bits = 32u, sgn = fmt == 36u; return 2u;
+        case 62u: case 63u: bits = 32u, sgn = fmt == 63u; return 4u;
+        case 14u: bits = 10u; return 4u; // 10, 10, 10, 2
         default: return 0u;
         }
     }
@@ -1027,7 +1049,10 @@ private:
     // four channel formats with alpha last (vk_format_is_alpha_on_msb): A4R4G4B4, A1R5G5B5, U8U8U8U8, A2R10B10G10,
     // F16F16F16F16, U16U16U16U16, F32F32F32F32
     static bool alpha_layout_ok(const Image& im) {
-        return im.alpha_msb || (im.fmt != 2u && im.fmt != 4u && im.fmt != 12u && im.fmt != 14u && im.fmt != 28u && im.fmt != 29u && im.fmt != 61u);
+        static constexpr uint32_t kMsb[] = {2u, 4u, 12u, 13u, 14u, 28u, 29u, 30u, 61u, 62u, 63u};
+        for (const uint32_t f : kMsb)
+            if (im.fmt == f) return im.alpha_msb;
+        return true;
     }
 
     // Level extents of the layout the TPU walks: power of two level 0, minified
@@ -1045,18 +1070,49 @@ private:
         return r;
     }
 
-    bool texel(const Image& im, uint64_t base, uint32_t level, int32_t x, int32_t y, float out[4]) {
+    // Raw channels of an integer lookup: absent ones 0, the constant one an integer 1 (Mesa SRC_ONE, UNVERIFIED)
+    bool texel_raw(const Image& im, uint64_t base, uint32_t level, int32_t x, int32_t y, uint32_t out[4]) {
+        uint32_t bits = 0;
+        bool sgn = false;
+        const uint32_t n = int_layout(im.fmt, bits, sgn);
+        if (!n || im.gamma) return fail("integer lookup format");
+        uint8_t px[16];
+        if (!texel_bytes(im, base, level, x, y, px)) return false;
+        uint32_t ch[6] = {0, 0, 0, 0, 1u, 0u};
+        if (im.fmt == 14u) {
+            uint32_t v;
+            std::memcpy(&v, px, 4);
+            ch[0] = v & 1023u, ch[1] = (v >> 10) & 1023u, ch[2] = (v >> 20) & 1023u, ch[3] = v >> 30;
+        } else {
+            for (uint32_t c = 0; c < n; ++c) {
+                uint32_t v = 0;
+                std::memcpy(&v, px + c * (bits / 8u), bits / 8u);
+                if (sgn && bits < 32u && (v >> (bits - 1u) & 1u)) v |= ~0u << bits;
+                ch[c] = v;
+            }
+        }
+        for (uint32_t c = 0; c < 4u; ++c) out[c] = im.swz[c] <= 5u ? ch[im.swz[c]] : 0u;
+        return true;
+    }
+
+    // The bytes of texel x, y of a level: levels follow each other, twiddled at power of two extents, STRIDE as a
+    // tight chain behind level 0
+    bool texel_bytes(const Image& im, uint64_t base, uint32_t level, int32_t x, int32_t y, uint8_t px[16]) {
         const bool tw = im.type != 4u;
         const uint32_t bpp = bpp_of(im.fmt);
-        // Levels follow each other: twiddled at power of two extents, STRIDE as a tight chain behind level 0
         uint64_t off = 0;
         for (uint32_t l = 0; l < level; ++l)
             off += uint64_t{l ? ext(im.w, l, tw) : tw ? ext(im.w, 0, tw) : im.stride} * (im.type == 0u ? 1u : ext(im.h, l, tw)) * bpp;
         const uint32_t lw = ext(im.w, level, tw), lh = im.type == 0u ? 1u : ext(im.h, level, tw);
         if (tw) off += uint64_t{morton2(static_cast<uint32_t>(x), static_cast<uint32_t>(y), lw, lh)} * bpp;
         else off += (uint64_t{static_cast<uint32_t>(y)} * (level ? lw : im.stride) + static_cast<uint32_t>(x)) * bpp;
+        return m_.read(base + off, px, bpp) || fail("texel outside memory");
+    }
+
+    bool texel(const Image& im, uint64_t base, uint32_t level, int32_t x, int32_t y, float out[4]) {
         uint8_t px[16];
-        if (!m_.read(base + off, px, bpp)) return fail("texel outside memory");
+        if (!texel_bytes(im, base, level, x, y, px)) return false;
+        const uint32_t bpp = bpp_of(im.fmt);
         float ch[6] = {0, 0, 0, 0, 1.0f, 0.0f};
         // packed formats: channel 0 in the low bits, the util_format order Mesa's swizzles use
         const uint32_t v16 = px[0] | uint32_t{px[1]} << 8;
@@ -1106,6 +1162,14 @@ private:
     }
 
     int32_t tex_off_[2]{};
+    bool filter_raw(const Image& im, const Sampler& sp, uint64_t base, uint32_t level, const float c[2], bool nn, uint32_t out[4]) {
+        const int32_t lw = static_cast<int32_t>(ext(im.w, level, false)), lh = im.type == 0u ? 1 : static_cast<int32_t>(ext(im.h, level, false));
+        const float u = nn ? c[0] : c[0] * static_cast<float>(lw), v = im.type == 0u ? 0.5f : nn ? c[1] : c[1] * static_cast<float>(lh);
+        const int32_t x = wrap(static_cast<int32_t>(std::floor(u)) + tex_off_[0], lw, sp.wrap[0]);
+        const int32_t y = im.type == 0u ? 0 : wrap(static_cast<int32_t>(std::floor(v)) + tex_off_[1], lh, sp.wrap[1]);
+        return texel_raw(im, base, level, x, y, out);
+    }
+
     bool filter(const Image& im, const Sampler& sp, uint64_t base, uint32_t level, const float c[2], bool linear,
                 bool nn, float out[4]) {
         const bool tw = im.type != 4u;
@@ -1143,7 +1207,7 @@ private:
         const bool extc = extb && (b[3] & 0x80u);
         const bool integer = extc && (b[4] & 2u), array = extc && (b[4] & 1u);
         if (b[0] & 8u) return fail("smp DRC 1");
-        if (!fcnorm || proj || sno || integer || array || (exta && (b[2] & 0x30u)) || (extb && (b[3] & 0x1fu)))
+        if (proj || sno || integer || array || (exta && (b[2] & 0x30u)) || (extb && (b[3] & 0x1fu)))
             return fail("smp mode");
         if (dmn < 1u || dmn > 2u) return fail("smp dimension");
         if (!lo[0].set || !lo[1].set || !lo[2].set || !up[1].set) return fail("smp operands");
@@ -1160,6 +1224,8 @@ private:
         if ((im.type == 0u) != (dmn == 1u) || (im.type > 1u && im.type != 4u)) return fail("image type for the dimension");
         if (!bpp_of(im.fmt)) return fail("texture format");
         if (!alpha_layout_ok(im)) return fail("alpha MSB flag of a four channel format");
+        // integer lookups: what filtering would make of raw values is not modelled
+        if (!fcnorm && (sp.mag || sp.min || sp.mip_linear)) return fail("filtering of an integer lookup");
         // Data words per lane
         float coord[Quad::kLanes][2]{}, lodw[Quad::kLanes]{}, grad[Quad::kLanes][4]{};
         int32_t off[Quad::kLanes][2]{};
@@ -1231,6 +1297,17 @@ private:
             const bool linear = (mag ? sp.mag : sp.min) == 1u;
             float res[4];
             const float top = static_cast<float>(nlev - 1u);
+            if (!fcnorm) {
+                const uint32_t lv = nlev == 1u || mag ? 0u : static_cast<uint32_t>(std::fmin(std::floor(lambda + 0.5f), top));
+                uint32_t raw[4];
+                if (!filter_raw(im, sp, addr[l], im.base + lv, coord[l], unnorm, raw)) return false;
+                for (uint32_t c = 0; c < chans; ++c) {
+                    Op d = up[1];
+                    d.num += c;
+                    if (!wr(d, l, raw[c])) return false;
+                }
+                continue;
+            }
             if (nlev == 1u || mag) {
                 if (!filter(im, sp, addr[l], im.base, coord[l], linear, unnorm, res)) return false;
             } else if (!sp.mip_linear) {

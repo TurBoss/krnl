@@ -68,13 +68,14 @@ bool draw_target_va(const P::Surface& s, uint64_t& gva, pvr::rogue::RtFmt& fmt) 
     return pvr::rogue::rt::host_to_gpu(s.mem.vram, bytes, gva) && pvr::rogue::target_layout_ok(fmt, s.width, s.pitch, gva);
 }
 
-bool map_tex_wrap(abi::PipeWrap w, uint32_t& hw) {
+// No border colour table yet (CR_TPU_BORDER_COLOUR_TABLE_PDM): no border reads. GL_CLAMP with nearest filtering is
+// clamp to edge (GL 4.6 section 8.14.2), with linear filtering it reads the border.
+bool map_tex_wrap(abi::PipeWrap w, bool linear, uint32_t& hw) {
     switch (w) {
     case abi::PipeWrap::kRepeat: hw = pvr::rogue::kTexWrapRepeat; return true;
     case abi::PipeWrap::kMirroredRepeat: hw = pvr::rogue::kTexWrapFlip; return true;
     case abi::PipeWrap::kClampToEdge: hw = pvr::rogue::kTexWrapClampToEdge; return true;
-    case abi::PipeWrap::kClampToBorder: hw = pvr::rogue::kTexWrapClampToBorder; return true;
-    case abi::PipeWrap::kClamp: hw = pvr::rogue::kTexWrapOglClamp; return true;
+    case abi::PipeWrap::kClamp: hw = pvr::rogue::kTexWrapClampToEdge; return !linear;
     default: return false;
     }
 }
@@ -252,6 +253,7 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
     uint32_t hw_fmt = 0;
     uint32_t gamma = pvr::rogue::kTexGammaNone;
     bool alpha_msb = false;
+    bool integer = false;
     // Logical R,G,B,A -> hardware source channel (low memory field first),
     // or constant zero/one for absent channels.
     uint32_t phys[4] = {0u, 1u, 2u, 3u};
@@ -351,6 +353,103 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
         hw_fmt = pvr::rogue::kTexFmtF32F32F32F32;
         alpha_msb = true;
         break;
+    // integer formats: raw values (smp fcnorm clear), the constant one of absent channels an integer 1 as Mesa's
+    // SRC_ONE (UNVERIFIED); nearest texel of the nearest level
+    case abi::PipeFmt::kR8Uint:
+        hw_fmt = pvr::rogue::kTexFmtU8;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR8Sint:
+        hw_fmt = pvr::rogue::kTexFmtS8;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR8G8Uint:
+        hw_fmt = pvr::rogue::kTexFmtU8U8;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR8G8Sint:
+        hw_fmt = pvr::rogue::kTexFmtS8S8;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR8G8B8A8Uint:
+        hw_fmt = pvr::rogue::kTexFmtU8U8U8U8;
+        alpha_msb = true;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR8G8B8A8Sint:
+        hw_fmt = pvr::rogue::kTexFmtS8S8S8S8;
+        alpha_msb = true;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR16Uint:
+        hw_fmt = pvr::rogue::kTexFmtU16;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR16Sint:
+        hw_fmt = pvr::rogue::kTexFmtS16;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR16G16Uint:
+        hw_fmt = pvr::rogue::kTexFmtU16U16;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR16G16Sint:
+        hw_fmt = pvr::rogue::kTexFmtS16S16;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR16G16B16A16Uint:
+        hw_fmt = pvr::rogue::kTexFmtU16U16U16U16;
+        alpha_msb = true;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR16G16B16A16Sint:
+        hw_fmt = pvr::rogue::kTexFmtS16S16S16S16;
+        alpha_msb = true;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR32Uint:
+        hw_fmt = pvr::rogue::kTexFmtU32;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR32Sint:
+        hw_fmt = pvr::rogue::kTexFmtS32;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR32G32Uint:
+        hw_fmt = pvr::rogue::kTexFmtU32U32;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR32G32Sint:
+        hw_fmt = pvr::rogue::kTexFmtS32S32;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR32G32B32A32Uint:
+        hw_fmt = pvr::rogue::kTexFmtU32U32U32U32;
+        alpha_msb = true;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR32G32B32A32Sint:
+        hw_fmt = pvr::rogue::kTexFmtS32S32S32S32;
+        alpha_msb = true;
+        integer = true;
+        break;
+    case abi::PipeFmt::kR10G10B10A2Uint:
+        hw_fmt = pvr::rogue::kTexFmtA2R10G10B10;
+        alpha_msb = true;
+        integer = true;
+        break;
     // Block-compressed formats (BC1-7, ETC2/EAC).
     case abi::PipeFmt::kBc1Unorm:  hw_fmt = pvr::rogue::kTexFmtBc1; alpha_msb = true; break;
     case abi::PipeFmt::kBc1Srgb:   hw_fmt = pvr::rogue::kTexFmtBc1; gamma = pvr::rogue::kTexGammaSrgb; alpha_msb = true; break;
@@ -449,20 +548,27 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
         return false;
     }
     uint32_t anisoctl = pvr::rogue::kTexAnisoDisabled;
-    if (smp.max_aniso >= 16u) anisoctl = pvr::rogue::kTexAniso16x;
-    else if (smp.max_aniso >= 8u) anisoctl = pvr::rogue::kTexAniso8x;
-    else if (smp.max_aniso >= 4u) anisoctl = pvr::rogue::kTexAniso4x;
-    else if (smp.max_aniso >= 2u) anisoctl = pvr::rogue::kTexAniso2x;
+    const uint32_t aniso = integer ? 0u : smp.max_aniso;
+    if (aniso >= 16u) anisoctl = pvr::rogue::kTexAniso16x;
+    else if (aniso >= 8u) anisoctl = pvr::rogue::kTexAniso8x;
+    else if (aniso >= 4u) anisoctl = pvr::rogue::kTexAniso4x;
+    else if (aniso >= 2u) anisoctl = pvr::rogue::kTexAniso2x;
     const uint32_t cmp_func = smp.compare != abi::kPipeNone ? (smp.compare & 7u) : 0u;
-    uint32_t wrap_u = 0, wrap_v = 0;
-    if (!map_tex_wrap(smp.wrap[0], wrap_u) || !map_tex_wrap(smp.wrap[1], wrap_v)) {
-        why = "unsupported sampler state";
+    uint32_t wrap_u = 0, wrap_v = 0, wrap_w = pvr::rogue::kTexWrapClampToEdge;
+    // integer textures are not filtered (GL 4.6 section 8.17): point sampling, the nearest level
+    const bool mag_lin = !integer && smp.mag == abi::PipeFilter::kLinear, min_lin = !integer && smp.min == abi::PipeFilter::kLinear;
+    const bool linear = mag_lin || min_lin;
+    // wrap modes a target does not use (t of 1D, r of 2D, all of cube maps) clamp to the edge
+    const auto wrap_of = [&](abi::PipeWrap w, bool used, uint32_t& hw) {
+        return map_tex_wrap(w, linear, hw) || (!used && (hw = pvr::rogue::kTexWrapClampToEdge, true));
+    };
+    if (!wrap_of(smp.wrap[0], !is_cube, wrap_u) || !wrap_of(smp.wrap[1], !is_cube && !is_1d, wrap_v) ||
+        !wrap_of(smp.wrap[2], is_3d, wrap_w)) {
+        why = "border colour";
         return false;
     }
-    const uint32_t mag = smp.mag == abi::PipeFilter::kLinear ? pvr::rogue::kTexFilterLinear
-                                                             : pvr::rogue::kTexFilterPoint;
-    const uint32_t min = smp.min == abi::PipeFilter::kLinear ? pvr::rogue::kTexFilterLinear
-                                                             : pvr::rogue::kTexFilterPoint;
+    const uint32_t mag = mag_lin ? pvr::rogue::kTexFilterLinear : pvr::rogue::kTexFilterPoint;
+    const uint32_t min = min_lin ? pvr::rogue::kTexFilterLinear : pvr::rogue::kTexFilterPoint;
     const bool mipmap = t.levels > 1u && smp.mip != abi::PipeMipFilter::kNone && last > base;
     uint32_t maxlod = 0u, minlod = 0u, mipfilter = 0u;
     if (mipmap) {
@@ -471,7 +577,7 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
                                 ? smp.max_lod : static_cast<float>(top_lod));
         minlod = tex_fixed6(smp.min_lod > 0.0f ? smp.min_lod : 0.0f);
         if (minlod > maxlod) minlod = maxlod;
-        mipfilter = smp.mip == abi::PipeMipFilter::kLinear ? 1u : 0u;
+        mipfilter = !integer && smp.mip == abi::PipeMipFilter::kLinear ? 1u : 0u;
     } else {
         // The TPU picks the minification filter by the clamped LOD: keep its sign, the nearest level stays the base
         const float top = smp.max_lod < 0.25f ? smp.max_lod : 0.25f;
@@ -501,8 +607,6 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
         ts.image_word1 = pvr::rogue::tex_image_word1(stride_px, base_gva, alpha_msb,
                                                      mip_levels, t.levels > 1u);
     }
-    uint32_t wrap_w = pvr::rogue::kTexWrapClampToEdge;
-    (void)map_tex_wrap(smp.wrap[2], wrap_w);
     ts.sampler_word0 = pvr::rogue::tex_sampler_word0(
         tex_dadjust(smp.lod_bias), minlod, maxlod, mag, min, mipfilter, wrap_u, wrap_v,
         wrap_w, 0u, cmp_func, false, false, rect, anisoctl);
@@ -1649,6 +1753,26 @@ uint32_t hook_fmt_caps(fb::FbDev*, abi::PipeFmt fmt) {
     case abi::PipeFmt::kEacRg11Unorm:
     case abi::PipeFmt::kEacRg11Snorm:
         return abi::kFmtCapFilter | abi::kFmtCapTexture;
+    case abi::PipeFmt::kR8Uint: // integer: make_texture_state, not filtered
+    case abi::PipeFmt::kR8Sint:
+    case abi::PipeFmt::kR8G8Uint:
+    case abi::PipeFmt::kR8G8Sint:
+    case abi::PipeFmt::kR8G8B8A8Uint:
+    case abi::PipeFmt::kR8G8B8A8Sint:
+    case abi::PipeFmt::kR16Uint:
+    case abi::PipeFmt::kR16Sint:
+    case abi::PipeFmt::kR16G16Uint:
+    case abi::PipeFmt::kR16G16Sint:
+    case abi::PipeFmt::kR16G16B16A16Uint:
+    case abi::PipeFmt::kR16G16B16A16Sint:
+    case abi::PipeFmt::kR32Uint:
+    case abi::PipeFmt::kR32Sint:
+    case abi::PipeFmt::kR32G32Uint:
+    case abi::PipeFmt::kR32G32Sint:
+    case abi::PipeFmt::kR32G32B32A32Uint:
+    case abi::PipeFmt::kR32G32B32A32Sint:
+    case abi::PipeFmt::kR10G10B10A2Uint:
+        return abi::kFmtCapTexture;
     case abi::PipeFmt::kZ24UnormS8Uint:
     case abi::PipeFmt::kZ32Float:
     case abi::PipeFmt::kZ16Unorm:

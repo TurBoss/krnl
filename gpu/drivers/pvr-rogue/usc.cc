@@ -1709,10 +1709,6 @@ struct Compiler {
         case TT::k3D: case TT::kCube: nc = 3u; break;
         default: fail("unsupported sampler target or return type"); return false;
         }
-        if (sm->ret != gpu::shader::TexRet::kFloat) {
-            fail("unsupported sampler target or return type");
-            return false;
-        }
         const bool offset = in.op != O::kTxs && (in.offset[0] || in.offset[1] || in.offset[2]);
         if (offset && tt == TT::kCube) {
             fail("texture offset on a cube texture");
@@ -1822,6 +1818,8 @@ struct Compiler {
         smp.tao = array;
         smp.soo = offset;
         smp.nncoords = fetch || tt == TT::kRect;
+        // integer samplers return the raw values (Mesa pco_nir_tex.c:236)
+        smp.fcnorm = sm->ret == gpu::shader::TexRet::kFloat;
         if (!emit_u(ins, enc_smp(ins, smp), "texture temporary register out of range")) return false;
         const uint32_t pad = (8u - ((out.bytes() + 4u) & 7u)) & 7u;
         if (!emit(ins, enc_wdf(ins, 0u, pad))) return false;
@@ -1836,9 +1834,7 @@ struct Compiler {
             fail("unsupported texture target or unit");
             return false;
         }
-        if ((sm->target != gpu::shader::TexTarget::k2D &&
-             sm->target != gpu::shader::TexTarget::kRect) ||
-            sm->ret != gpu::shader::TexRet::kFloat) {
+        if (sm->target != gpu::shader::TexTarget::k2D && sm->target != gpu::shader::TexTarget::kRect) {
             fail("unsupported sampler target or return type");
             return false;
         }
@@ -1878,7 +1874,7 @@ struct Compiler {
                               in.target == gpu::shader::TexTarget::kRect;
         const uint32_t n = enc_smp2d(ins, temp(res_base), 0u, temp(coord_base),
                                      shared(shared_base + 4u), shared(shared_base),
-                                     4u, true, nncoords);
+                                     4u, sm->ret == gpu::shader::TexRet::kFloat, nncoords);
         if (!n) {
             fail("texture temporary register out of range");
             return false;
@@ -2490,7 +2486,7 @@ struct Compiler {
                  sm.target != gpu::shader::TexTarget::kCube &&
                  sm.target != gpu::shader::TexTarget::k1DArray &&
                  sm.target != gpu::shader::TexTarget::k2DArray) ||
-                sm.ret != gpu::shader::TexRet::kFloat) {
+                static_cast<uint32_t>(sm.ret) > static_cast<uint32_t>(gpu::shader::TexRet::kUint)) {
                 fail("unsupported sampler target or return type");
                 return false;
             }

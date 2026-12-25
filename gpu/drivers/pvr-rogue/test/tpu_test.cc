@@ -32,7 +32,7 @@ namespace ip = gpu::shader::interp;
 using rogue_model::f32;
 using rogue_model::u32;
 
-int g_checks = 0, g_fail = 0, g_runs = 0;
+int g_checks = 0, g_fail = 0, g_runs = 0, g_unaligned = 0;
 std::mt19937 g_rng(20261224u);
 
 uint32_t rnd(uint32_t n) { return n ? static_cast<uint32_t>(g_rng() % n) : 0u; }
@@ -53,6 +53,9 @@ struct Case {
     float ddx[2]{}, ddy[2]{};       // TXD
     int32_t ilod = 0;               // TXF / TXS
     bool tolerate = false;          // filtering differences of one unit
+    abi::PipeFmt fmt = abi::PipeFmt::kR8G8B8A8Unorm;
+    S::TexRet ret = S::TexRet::kFloat; // integer: the raw components through four R32F outputs
+    bool unaligned_ok = false;         // 1 and 2 byte texels: layers or levels off the 4 byte alignment are declined
     int8_t off[3]{};                // texel offsets (textureOffset, texelFetchOffset)
 };
 
@@ -80,7 +83,7 @@ bool build_shader(const Case& c, S::Module& m) {
     m.stage = S::Stage::kFragment;
     const uint32_t uv = m.input(S::Sem::kTexCoord, 0);
     const uint32_t out = m.output(S::Sem::kColor, 0);
-    m.sampler(0, c.target, S::TexRet::kFloat);
+    m.sampler(0, c.target, c.ret);
     const uint32_t t = m.temp(), r = m.temp();
     if (c.op == S::Op::kTxf) {
         // integer coordinates from the varying through F2I
@@ -113,7 +116,12 @@ bool build_shader(const Case& c, S::Module& m) {
         op.unit = 0, op.target = c.target;
         for (uint32_t k = 0; k < 3; ++k) op.offset[k] = c.off[k];
     }
-    m.emit(S::Op::kMov, S::odst(out), S::rsrc(r));
+    if (c.ret == S::TexRet::kFloat) {
+        m.emit(S::Op::kMov, S::odst(out), S::rsrc(r));
+    } else {
+        m.emit(S::Op::kMov, S::odst(out), S::rsrc(r, S::swz_rep(0)));
+        for (uint8_t k = 1; k < 4; ++k) m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kColor, k)), S::rsrc(r, S::swz_rep(k)));
+    }
     return !m.failed();
 }
 
@@ -126,7 +134,8 @@ struct Tex {
 void make_texture(const Case& c, Tex& tx) {
     P::Texture& t = tx.t;
     t = P::Texture{};
-    t.fmt = abi::PipeFmt::kR8G8B8A8Unorm, t.target = pipe_target(c.target);
+    t.fmt = c.fmt, t.target = pipe_target(c.target);
+    const uint32_t bpp = gpu::pipe::fmt_info(c.fmt).bytes;
     t.width = c.w, t.height = c.h, t.depth = c.depth, t.levels = c.levels;
     const uint64_t lin_bytes = gpu::pipe::linear_offset(t, t.levels, 0u);
     tx.lin.assign(lin_bytes + 64u, 0u);
@@ -135,8 +144,10 @@ void make_texture(const Case& c, Tex& tx) {
         for (uint32_t z = 0; z < c.depth; ++z)
             for (uint32_t y = 0; y < lh; ++y)
                 for (uint32_t x = 0; x < lw; ++x) {
-                    const uint32_t v = texel_value(l, z, x, y);
-                    std::memcpy(&tx.lin[gpu::pipe::linear_offset(t, l, z) + (uint64_t{y} * lw + x) * 4u], &v, 4u);
+                    for (uint32_t b = 0; b < bpp; b += 4u) {
+                        const uint32_t v = texel_value(l, z, x + b * 0x1000u, y);
+                        std::memcpy(&tx.lin[gpu::pipe::linear_offset(t, l, z) + (uint64_t{y} * lw + x) * bpp + b], &v, std::min(4u, bpp - b));
+                    }
                 }
     }
     const uint64_t drv_bytes = hook_tex_size(nullptr, t);
@@ -184,6 +195,7 @@ bool run_case(const Case& c, const char* name, bool quiet = false) {
     const char* why = nullptr;
     ++g_checks;
     if (!make_texture_state(tb, tstate[0], why)) {
+        if (c.unaligned_ok && !std::strcmp(why, "texture mapping")) return ++g_unaligned, true;
         std::printf("FAIL %s: texture state declined: %s\n", name, why);
         return ++g_fail, false;
     }
@@ -193,7 +205,9 @@ bool run_case(const Case& c, const char* name, bool quiet = false) {
         return ++g_fail, false;
     }
     R::usc::FragProgram prog{};
-    if (!R::usc::compile_fragment(m, prog, false)) {
+    R::usc::FragBlend outs[R::usc::kMaxColorTargets]{};
+    for (uint8_t k = 0; k < 4u; ++k) outs[k].out = {R::usc::OutFmt::kF32, 1u, k};
+    if (!(c.ret == S::TexRet::kFloat ? R::usc::compile_fragment(m, prog, false) : R::usc::compile_fragment(m, prog, false, outs))) {
         std::printf("FAIL %s: compile: %s\n", name, prog.why ? prog.why : "?");
         return ++g_fail, false;
     }
@@ -234,18 +248,19 @@ bool run_case(const Case& c, const char* name, bool quiet = false) {
         if (c.op == S::Op::kTxs) s0.v[0][l] = static_cast<uint32_t>(c.ilod);
         for (uint32_t k = 0; k < 2u; ++k) s1.v[k][l] = c.op == S::Op::kTxd ? u32(c.ddx[k]) : s1.v[k][l], s2.v[k][l] = u32(c.ddy[k]);
     }
-    const ip::TexReq req{c.op, 0, c.target, S::TexRet::kFloat, ip::kAllLanes, true, {&s0, &s1, &s2}, &out, c.off};
+    const ip::TexReq req{c.op, 0, c.target, c.ret, ip::kAllLanes, true, {&s0, &s1, &s2}, &out, c.off};
     gpu::sw::tex_sample(stage, req);
     std::free(stage);
     bool ok = true;
     for (uint32_t l = 0; l < 4u && ok; ++l)
         for (uint32_t k = 0; k < 4u; ++k) {
-            uint32_t want = 0u;
-            if (c.op == S::Op::kTxs) want = std::min(out.v[k][l], 255u);
+            uint32_t want = 0u, got = 0u;
+            if (c.ret != S::TexRet::kFloat) want = out.v[k][l], got = q.pixout[k][l];
+            else if (c.op == S::Op::kTxs) want = std::min(out.v[k][l], 255u);
             else want = pack(f32(out.v[k][l]));
-            const uint32_t got = (q.pixout[0][l] >> (8u * k)) & 255u;
+            if (c.ret == S::TexRet::kFloat) got = (q.pixout[0][l] >> (8u * k)) & 255u;
             const uint32_t d = got > want ? got - want : want - got;
-            if (d > (c.tolerate ? 1u : 0u)) {
+            if (d > (c.tolerate && c.ret == S::TexRet::kFloat ? 1u : 0u)) {
                 if (!quiet)
                     std::printf("FAIL %s: lane %u comp %u: model %u, reference %u (target %d op %d %ux%ux%u lv %u view %u+%u base %u)\n",
                                 name, l, k, got, want, static_cast<int>(c.target), static_cast<int>(c.op), c.w, c.h, c.depth,
@@ -280,8 +295,11 @@ Case random_case(S::TexTarget target, S::Op op) {
     c.mip = !mips ? abi::PipeMipFilter::kNone : rnd(2u) ? abi::PipeMipFilter::kLinear : abi::PipeMipFilter::kNearest;
     c.mag = rnd(2u) ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
     c.min = rnd(2u) ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
-    static const abi::PipeWrap kWraps[3] = {abi::PipeWrap::kRepeat, abi::PipeWrap::kClampToEdge, abi::PipeWrap::kMirroredRepeat};
-    c.wrap[0] = kWraps[rnd(3u)], c.wrap[1] = kWraps[rnd(3u)];
+    // GL_CLAMP only with nearest filtering (no border colour table)
+    static const abi::PipeWrap kWraps[4] = {abi::PipeWrap::kRepeat, abi::PipeWrap::kClampToEdge, abi::PipeWrap::kMirroredRepeat,
+                                            abi::PipeWrap::kClamp};
+    const uint32_t nwrap = c.mag == abi::PipeFilter::kNearest && c.min == abi::PipeFilter::kNearest ? 4u : 3u;
+    c.wrap[0] = kWraps[rnd(nwrap)], c.wrap[1] = kWraps[rnd(nwrap)];
     c.bias = rnd(3u) ? 0.0f : static_cast<float>(static_cast<int>(rnd(3u)) - 1);
     c.tolerate = c.mag == abi::PipeFilter::kLinear || c.min == abi::PipeFilter::kLinear || c.mip == abi::PipeMipFilter::kLinear;
     const uint32_t bw = std::max(1u, c.w >> std::min(c.base_level, c.levels - 1u));
@@ -365,6 +383,9 @@ void test_offsets(uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) {
         const S::TexTarget t = kTargets[rnd(4u)];
         Case c = random_case(t, kOps[rnd(5u)]);
+        // GL_CLAMP as clamp to edge clamps after the offset, sw_tex before it
+        for (abi::PipeWrap& w : c.wrap)
+            if (w == abi::PipeWrap::kClamp) w = abi::PipeWrap::kClampToEdge;
         for (uint32_t k = 0; k < ncoord(t); ++k) c.off[k] = static_cast<int8_t>(static_cast<int>(rnd(16u)) - 8);
         if (c.op == S::Op::kTxf) {
             // fetches outside the level are undefined: offsets keep the quad's texels inside
@@ -410,6 +431,34 @@ void test_encoders() {
 
 } // namespace
 
+// Integer formats: raw components of every lookup, exact; linear filters requested are point sampled
+void test_integer(uint32_t n) {
+    struct F {
+        abi::PipeFmt f;
+        S::TexRet ret;
+    };
+    static const F kFmts[] = {{abi::PipeFmt::kR8Uint, S::TexRet::kUint},          {abi::PipeFmt::kR8Sint, S::TexRet::kInt},
+                              {abi::PipeFmt::kR8G8Uint, S::TexRet::kUint},        {abi::PipeFmt::kR8G8Sint, S::TexRet::kInt},
+                              {abi::PipeFmt::kR8G8B8A8Uint, S::TexRet::kUint},    {abi::PipeFmt::kR8G8B8A8Sint, S::TexRet::kInt},
+                              {abi::PipeFmt::kR16Uint, S::TexRet::kUint},         {abi::PipeFmt::kR16Sint, S::TexRet::kInt},
+                              {abi::PipeFmt::kR16G16Uint, S::TexRet::kUint},      {abi::PipeFmt::kR16G16Sint, S::TexRet::kInt},
+                              {abi::PipeFmt::kR16G16B16A16Uint, S::TexRet::kUint}, {abi::PipeFmt::kR16G16B16A16Sint, S::TexRet::kInt},
+                              {abi::PipeFmt::kR32Uint, S::TexRet::kUint},         {abi::PipeFmt::kR32Sint, S::TexRet::kInt},
+                              {abi::PipeFmt::kR32G32Uint, S::TexRet::kUint},      {abi::PipeFmt::kR32G32Sint, S::TexRet::kInt},
+                              {abi::PipeFmt::kR32G32B32A32Uint, S::TexRet::kUint}, {abi::PipeFmt::kR32G32B32A32Sint, S::TexRet::kInt},
+                              {abi::PipeFmt::kR10G10B10A2Uint, S::TexRet::kUint}};
+    static const S::Op kOps[] = {S::Op::kTex, S::Op::kTxb, S::Op::kTxl, S::Op::kTxd, S::Op::kTxf};
+    static const S::TexTarget kTargets[] = {S::TexTarget::k2D, S::TexTarget::k1D, S::TexTarget::k2DArray};
+    for (uint32_t i = 0; i < n; ++i) {
+        const F& f = kFmts[i % (sizeof(kFmts) / sizeof(kFmts[0]))];
+        Case c = random_case(kTargets[rnd(3u)], kOps[rnd(5u)]);
+        c.fmt = f.f, c.ret = f.ret, c.tolerate = false, c.unaligned_ok = gpu::pipe::fmt_info(f.f).bytes < 4u;
+        char name[64];
+        std::snprintf(name, sizeof(name), "integer format %u", static_cast<unsigned>(f.f));
+        run_case(c, name);
+    }
+}
+
 int main(int argc, char** argv) {
     const uint32_t n = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 600u;
     if (argc > 2) g_rng.seed(static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 0)));
@@ -417,6 +466,7 @@ int main(int argc, char** argv) {
     test_layer_select();
     test_random(n);
     test_offsets(n / 3u);
-    std::printf("rogue tpu test: %d checks, %d model runs, %d failed\n", g_checks, g_runs, g_fail);
+    test_integer(n / 2u);
+    std::printf("rogue tpu test: %d checks, %d model runs (%d unaligned declined), %d failed\n", g_checks, g_runs, g_unaligned, g_fail);
     return g_fail ? 1 : 0;
 }

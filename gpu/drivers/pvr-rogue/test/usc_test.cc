@@ -505,20 +505,29 @@ void test_fragment_ir() {
         assert(usc::compile_fragment(mb, pb));
         assert(pb.uses_texture && pb.bytes() > 0u);
     }
-    // Unsupported integer sampler return type still declines cleanly.
-    {
-        gpu::shader::Module mi;
-        mi.stage = gpu::shader::Stage::kFragment;
-        const uint32_t uv = mi.input(gpu::shader::Sem::kTexCoord, 0);
-        const uint32_t out = mi.output(gpu::shader::Sem::kColor, 0);
-        mi.sampler(0, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kInt);
-        const uint32_t t = mi.temp();
-        auto& op = mi.emit(gpu::shader::Op::kTex, gpu::shader::rdst(t), gpu::shader::isrc(uv));
-        op.unit = 0; op.target = gpu::shader::TexTarget::k2D;
-        mi.emit(gpu::shader::Op::kMov, gpu::shader::odst(out), gpu::shader::rsrc(t));
-        usc::FragProgram pi{};
-        assert(!usc::compile_fragment(mi, pi));
-        assert(pi.why != nullptr);
+    // Integer samplers: the same program with fcnorm clear in the smp (0xf4 -> 0xe4), for 2D and 3D lookups
+    for (const auto target : {gpu::shader::TexTarget::k2D, gpu::shader::TexTarget::k3D}) {
+        usc::FragProgram pr[3]{};
+        const gpu::shader::TexRet rets[3] = {gpu::shader::TexRet::kFloat, gpu::shader::TexRet::kInt, gpu::shader::TexRet::kUint};
+        for (uint32_t r = 0; r < 3u; ++r) {
+            gpu::shader::Module mi;
+            mi.stage = gpu::shader::Stage::kFragment;
+            const uint32_t uv = mi.input(gpu::shader::Sem::kTexCoord, 0);
+            const uint32_t out = mi.output(gpu::shader::Sem::kColor, 0);
+            mi.sampler(0, target, rets[r]);
+            const uint32_t t = mi.temp();
+            auto& op = mi.emit(gpu::shader::Op::kTex, gpu::shader::rdst(t), gpu::shader::isrc(uv));
+            op.unit = 0; op.target = target;
+            mi.emit(gpu::shader::Op::kMov, gpu::shader::odst(out), gpu::shader::rsrc(t));
+            assert(usc::compile_fragment(mi, pr[r]));
+        }
+        for (uint32_t r = 1; r < 3u; ++r) {
+            assert(pr[r].bytes() == pr[0].bytes());
+            uint32_t diff = 0;
+            for (uint32_t i = 0; i < pr[0].bytes(); ++i)
+                if (pr[r].code[i] != pr[0].code[i]) diff += pr[0].code[i] == 0xf4u && pr[r].code[i] == 0xe4u ? 1u : 100u;
+            assert(diff == 1u);
+        }
     }
 
     // Fixed-function blend and colour mask are lowered into the fragment

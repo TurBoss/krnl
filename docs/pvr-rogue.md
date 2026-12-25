@@ -1109,6 +1109,47 @@ UNVERIFIED on hardware: fragment programs above 4 KiB (USC pages 2..7 of
 the buffer, the instruction cache across them) and compute code at
 `+0x8000` of the arena.
 
+### Integer samplers and wrap modes (round 4)
+
+Integer textures (R, RG and RGBA in 8, 16 and 32 bits, signed and
+unsigned, and RGB10A2UI) use the TPU formats U8 0, S8 1, U8U8 7, S8S8 8,
+U16 9, S16 10, U8U8U8U8 12, S8S8S8S8 13, A2R10B10G10 14, U16U16 15,
+S16S16 16, U32 24, S32 25, U16x4 29, S16x4 30, U32U32 35, S32S32 36,
+U32x4 62 and S32x4 63 (Mesa `pvr_arch_formats.c:93-150`,
+`texstate.xml:155-204`), four channel ones with `alpha_msb`. The shader
+clears `fcnorm` in the smp of an integer sampler (`TexRet::kInt` and
+`kUint`, Mesa `pco_nir_tex.c:236`), so the results are the raw values,
+signed ones sign extended. Integer textures are not filtered (GL 4.6
+section 8.17): the sampler state forces point magnification and
+minification, the nearest mipmap level and no anisotropy, as `sw_tex`
+samples them. `pipe_fmt_caps` reports them as texture without the
+filter capability.
+
+`tpu_test` "integer format" draws 300 lookups (implicit LOD, bias, LOD,
+gradients and texelFetch on 2D, 1D and 2D array textures, linear
+filters requested) and compares the four raw components, written through
+four R32F outputs, exactly with `sw_tex`. `usc_test` checks that the
+integer programs differ from the float one in the fcnorm bit alone.
+
+UNVERIFIED on the board:
+- the constant one of absent channels (`SRC_ONE`) is an integer 1 with
+  fcnorm clear; Mesa relies on it, the model assumes it;
+- A2R10B10G10 returns the four raw fields with fcnorm clear (Mesa
+  samples R10G10B10A2_UINT that way);
+- signed 8 and 16 bit formats are sign extended into the 32 bit result.
+
+Wrap modes: no border colour table is programmed, so clamp to border
+and GL_CLAMP with linear filtering are declined ("border colour"); they
+reached the TPU before round 4. GL_CLAMP with nearest filtering is clamp
+to edge (the pipe ABI's definition). With texel offsets the two differ:
+`sw_tex` clamps the coordinate to [0, size] before adding the offset,
+the hardware clamps the texel after it; which one GL wants for the
+compatibility-only GL_CLAMP is not settled here (GL 2.1 had no
+offsets). Wrap modes a target does not use (t of 1D, r of 2D, all of
+cube maps) are programmed as clamp to edge and never declined.
+`tex_test` checks the declines and the clamp to edge state, `tpu_test`
+samples GL_CLAMP with nearest filtering against `sw_tex`.
+
 ### Converted primitives
 
 Points, lines, polygon modes point and line, line stipple, smooth lines and
@@ -1262,8 +1303,13 @@ pipe notices, never silently. Refused today, with the reason given:
 - Fragment inputs other than generic, colour, texture coordinate, fog,
   fragment and point coordinate and front facing, non-finite varyings or
   positions ("varying or vertex range").
-- Samplers with integer results, gather, `textureSize` of
-  3D textures, projective cube and array lookups, cube `texelFetch` and
+- Clamp to border, and GL_CLAMP with linear filtering ("border
+  colour"): no border colour table is programmed
+  (`CR_TPU_BORDER_COLOUR_TABLE_PDM`, Mesa `pvr_arch_border.c`), so
+  these were sent to the TPU before round 4 and read an unprogrammed
+  table. Integer textures in 1 or 2 byte formats whose layers or levels
+  are not 4 byte aligned ("texture mapping").
+- Gather, `textureSize` of 3D textures, projective cube and array lookups, cube `texelFetch` and
   gradients.
 - Fragment storage buffers, images and arrays; relative addressing;
   `return` inside control flow; fragment programs above 28 KiB, compute
@@ -1359,7 +1405,7 @@ result, and a compute dispatch with code at `+0x8000` of the arena.
 
 Blending and colour mask stay on hardware for the supported factors and
 equations; logic ops run in the fragment program, per colour target as
-blending; dual-source factors with one colour target.  Texture support is limited to float samplers of 1D,
+blending; dual-source factors with one colour target.  Texture support covers float and integer samplers of 1D,
 2D, rectangle, 3D, cube, 1D array and 2D array targets, with texel
 offsets except on cube maps; gather is refused and not advertised.
 The layered twiddled layout, array sampling, cube and layer views and the

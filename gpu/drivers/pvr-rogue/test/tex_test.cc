@@ -226,6 +226,25 @@ int main() {
     assert(!hook_fmt_caps(nullptr, abi::PipeFmt::kB8G8R8Unorm) && !hook_fmt_caps(nullptr, abi::PipeFmt::kB2G3R3Unorm));
     tb.tex.fmt = abi::PipeFmt::kB8G8R8Unorm;
     assert(!make_texture_state(tb, xbgr, why));
+    // no border colour table: clamp to border and GL_CLAMP with linear filtering declined, GL_CLAMP with nearest
+    // filtering is clamp to edge; wrap modes the target does not use are not checked
+    {
+        P::TexBinding bt = tb;
+        bt.tex.fmt = abi::PipeFmt::kR8G8B8A8Unorm, bt.samp.mag = bt.samp.min = abi::PipeFilter::kNearest;
+        R::raster::TextureState a, e;
+        bt.samp.wrap[0] = bt.samp.wrap[1] = bt.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
+        CHECK(make_texture_state(bt, e, why));
+        bt.samp.wrap[1] = abi::PipeWrap::kClampToBorder;
+        CHECK(!make_texture_state(bt, a, why) && why && !std::strcmp(why, "border colour"));
+        bt.samp.wrap[1] = abi::PipeWrap::kClamp;
+        CHECK(make_texture_state(bt, a, why) && a.sampler_word0 == e.sampler_word0);
+        bt.samp.min = abi::PipeFilter::kLinear;
+        CHECK(!make_texture_state(bt, a, why));
+        bt.samp.min = abi::PipeFilter::kNearest, bt.samp.mag = abi::PipeFilter::kLinear;
+        CHECK(!make_texture_state(bt, a, why));
+        bt.samp.wrap[1] = abi::PipeWrap::kClampToEdge, bt.samp.wrap[2] = abi::PipeWrap::kClampToBorder;
+        CHECK(make_texture_state(bt, a, why));
+    }
     // sRGB rendering only with an sRGB format that renders
     abi::PipeCaps caps{};
     hook_caps(nullptr, caps);
