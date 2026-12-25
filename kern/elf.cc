@@ -219,16 +219,19 @@ bool load_segment(const hal::HalOps& ops,
             }
             pa = pmm.alloc_page(PageUse::kUser);
             if (pa == 0) {
+                res.no_mem = true;
                 return false;
             }
             ops.phys_zero(pa, Pmm::kPageSize);
             if (!ops.aspace_map_page(aspace, static_cast<hal::VirtAddr>(page_va), pa, page_flags)) {
                 pmm.free_page(pa);
+                res.no_mem = true;
                 return false;
             }
             if (!res.pages.push(pmm, pa, static_cast<hal::VirtAddr>(page_va), static_cast<uint8_t>(page_flags))) {
                 ops.aspace_map_page(aspace, static_cast<hal::VirtAddr>(page_va), 0, 0);
                 pmm.free_page(pa);
+                res.no_mem = true;
                 return false;
             }
         }

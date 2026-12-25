@@ -14,6 +14,7 @@ struct ElfLoadResult {
     bool ok;
     bool is_pie;
     bool has_interp;
+    bool no_mem;     // failed for want of a page
     uint16_t phent;
     uint16_t phnum;
     hal::VirtAddr load_bias;

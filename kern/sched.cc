@@ -1360,6 +1360,7 @@ bool load_elf_with_interp(const hal::BootInfo& boot, hal::AspaceId aspace,
     *has_dyn_out = false;
     kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, elf_data, elf_size, pie_bias,
                                              boot.user_vbase, boot.user_vsize);
+    out->no_mem = elf.no_mem;
     if (!elf.ok) return false;
     if (!elf.has_interp) {
         icache_sync_other_cpus();
@@ -1385,9 +1386,11 @@ bool load_elf_with_interp(const hal::BootInfo& boot, hal::AspaceId aspace,
     if (!interp.ok || interp.has_interp) {
         interp.pages.free_all_and_clear(g_pmm);
         elf.pages.free_all_and_clear(g_pmm);
+        out->no_mem = interp.no_mem;
         return false;
     }
     if (!elf.pages.reserve(g_pmm, elf.pages.size() + interp.pages.size())) {
+        out->no_mem = true;
         interp.pages.free_all_and_clear(g_pmm);
         elf.pages.free_all_and_clear(g_pmm);
         return false;
@@ -2337,12 +2340,12 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     kern::ElfLoadResult elf{};
     abi::DynStartInfo dyn_info{};
     bool has_dyn = false;
-    if (!load_elf_with_interp(*g_boot, new_aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn) ||
-        !map_vdso_page(new_aspace)) {
+    const bool loaded = load_elf_with_interp(*g_boot, new_aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn);
+    if (!loaded || !map_vdso_page(new_aspace)) {
         elf.pages.free_all_and_clear(g_pmm);
         g_hal->aspace_destroy(new_aspace);
         kern_lock_acquire();
-        return abi::kErrInval;
+        return (!loaded && !elf.no_mem) ? abi::kErrInval : abi::kErrNoMem;
     }
     kern_lock_acquire();
     hal::VirtAddr init_sp = 0, stack_lazy_end = 0, dyn_info_va = 0;

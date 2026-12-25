@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 users = importlib.import_module("test-users")
-PROGRAMS = ["swapon", "swapoff", "swaptest", "oomtest"]
+PROGRAMS = ["swapon", "swapoff", "swaptest", "oomtest", "sleep"]
 SWAP_MIB = 40
 PAGE0 = b"krnl swap test: page 0 stays\n" * 141  # 4089 bytes
 
@@ -83,6 +83,19 @@ def main():
             g.failed += not good
             if not good:
                 print(f"FAIL: the swap chain is not exempt: {out.strip()!r}")
+            # programs start while swaptest holds most of memory: exec waits for pages instead of failing
+            g.check("swapon /dev/blk1", True)
+            g.run("swaptest /dev/blk1 hold 30 > /tmp/h.log &")
+            g.run("sleep 4")
+            for i in range(10):
+                g.check("sleep 2; cat /proc/meminfo", True, "swap_out=")
+            out = g.run("wait; cat /tmp/h.log", 120)[0]
+            for expected in ("holding for 30 s", "swaptest: PASS!"):
+                good = expected in out
+                g.passed += good
+                g.failed += not good
+                if not good:
+                    print(f"FAIL: programs beside a held memory: no {expected!r} in {out[-400:]!r}")
             # swap fills up: the program that touches more than memory and swap ends, the system goes on
             g.check("swapon /dev/blk3 8M", True)
             check(g, "oomtest", True, "oomtest: PASS", 180, kills=True)

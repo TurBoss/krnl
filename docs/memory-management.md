@@ -181,8 +181,8 @@ page it points to comes in as well. Until the next call these pages and the
 ring are not swapped out. A copy that still finds a page missing, through a
 pointer in a structure, fails the call and `swap_repeat_call()` repeats it. If
 the page cannot be read, the call ends with `kErrIo`. While there is swap space
-one `read()` or `write()` moves at most 256 KiB, and `fork()` waits for pages
-instead of failing. `tests/swaptest.cc` checks this; it needs a machine with
+one `read()` or `write()` moves at most 256 KiB, and `fork()` and `exec()` wait
+for pages instead of failing. `tests/swaptest.cc` checks this; it needs a machine with
 little memory (56 MiB) to swap at all.
 
 **Swap areas.** As in Linux, the first page of an area is never written: slot

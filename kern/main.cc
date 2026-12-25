@@ -974,7 +974,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 if (eres == abi::kErrOk) {
                     return static_cast<intptr_t>(exec_arg);
                 }
-                if (swap_repeat_call(t, eres)) {
+                if (swap_repeat_call(t, eres) || (eres == abi::kErrNoMem && swap_wait_for_memory(t))) {
                     const uint32_t prev_sq_head = sq_head_after - 1u;
                     copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &prev_sq_head, sizeof(prev_sq_head));
                     should_resched = true;
@@ -1114,7 +1114,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             if (eres == abi::kErrOk) {
                 return static_cast<intptr_t>(exec_arg);
             }
-            if (swap_repeat_call(t, eres)) {
+            if (swap_repeat_call(t, eres) || (eres == abi::kErrNoMem && swap_wait_for_memory(t))) {
                 should_resched = true;
                 break;
             }

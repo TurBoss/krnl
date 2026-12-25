@@ -139,7 +139,8 @@ extern "C" int main(int argc, char** argv) {
 
     // on: swapon has been done for path; lose: that too, and the area is overwritten while pages are out
     const bool lose = argc >= 3 && strcmp(argv[2], "lose") == 0;
-    const bool on = lose || (argc >= 3 && strcmp(argv[2], "on") == 0);
+    const unsigned hold = argc >= 4 && strcmp(argv[2], "hold") == 0 ? static_cast<unsigned>(atoi(argv[3])) : 0u; // s with pages out
+    const bool on = lose || hold || (argc >= 3 && strcmp(argv[2], "on") == 0);
     if (!on && !is_blk) {
         printf("swaptest: creating %zu MiB swapfile %s\n", kSwapBytes >> 20, path);
         if (!create_swapfile(path, kSwapBytes)) return 1;
@@ -227,6 +228,12 @@ extern "C" int main(int argc, char** argv) {
     char own_path[40], own[512];
     snprintf(own_path, sizeof(own_path), "/proc/%d/status", static_cast<int>(getpid()));
     if (read_proc(own_path, own, sizeof(own))) printf("swaptest: own status: %s\n", own);
+
+    if (hold) {
+        printf("swaptest: holding for %u s\n", hold);
+        fflush(stdout);
+        sleep(hold);
+    }
 
     if (lose) { // a writer beside the kernel: what comes in must not be loaded
         const int fd = open(path, O_RDWR);
