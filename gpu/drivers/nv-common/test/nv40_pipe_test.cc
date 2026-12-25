@@ -1011,7 +1011,7 @@ void case_derivatives() {
 
 // Aliased points, sprites with both origins, lines, strips and loops of widths 1-4. Allowances (lines only): the sw
 // pipe shifts line ends 1/256 pixel back, the model not; maxima over 10 seeds x 8 rounds and the full run of seed
-// 7920, plus one.
+// 7920, plus one; wide lines re-measured over seeds 100-129 x 8 rounds (6).
 void case_points_lines() {
     std::vector<float> pos;
     for (uint32_t i = 0; i < 48; ++i) {
@@ -1041,7 +1041,7 @@ void case_points_lines() {
         sc.draw(PipePrim::kLineLoop, 5, 26);
         sc.st.rs.flags |= abi::kPipeRsFlatShade;
         sc.draw(PipePrim::kLines, 6, 31);
-        compare(sc, "wide lines", 5);
+        compare(sc, "wide lines", 7);
     }
     for (uint32_t lower = 0; lower < 2; ++lower) {
         Prog pr;
