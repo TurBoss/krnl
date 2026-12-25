@@ -145,7 +145,9 @@ enum class OpCode : uint8_t {
     kVm         = 69,  // Hardware virtualization (AMD SVM + NPT + IOMMU, op_flags = VmOp)
     kFileControl = 70, // FileControl in op_flags, path or fd as for kStat, aux[0] = 4 KiB data SHM
     kDropLocks   = 71, // kernel to filesystem only: client closed a descriptor but the fid remains open
-    kSwap        = 72, // kCapSuper / uid 0: op_flags = SwapOp (kSwapOn: handle=open writable fd, offset=bytes, addr/len=optional label; kSwapOff)
+    kSwap        = 72, // kCapSuper / uid 0: op_flags = SwapOp (kSwapOn: handle=open writable fd, offset=bytes, addr/len=optional label;
+                       // the first page is never written, it holds a swap header or a boot sector; kErrExists if the
+                       // start holds a file system, encrypted volume or partition table and no swap header; kSwapOff)
     kGroups      = 73, // supplementary groups, op_flags = GroupOp
     kUmask       = 74, // handle = permissions to leave out of the kCreateMode of new files, or 0xFFFFFFFF to query -> old mask.
                        // 022 at first; children inherit it

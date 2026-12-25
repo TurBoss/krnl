@@ -26,6 +26,7 @@
 #include "../common/ring_client.h"
 #include "../common/session.h"
 #include "../common/tlsf.h"
+#include "fs/volume.h"
 #include "usr/usr.h"
 #include "fltconv.h"
 #include "internal.h"
@@ -2402,10 +2403,19 @@ int swapon(const char* path, int /*swapflags*/) {
     if (fstat(fd, &st) == 0 && st.st_size > 0) {
         bytes = static_cast<uint64_t>(st.st_size);
     }
-    // Check Linux v1 swap header ("SWAPSPACE2" at offset 4086) if present (e.g. raw block devices or mkswap files).
-    unsigned char hdr[4096];
-    if (pread(fd, hdr, sizeof(hdr), 0) == static_cast<ssize_t>(sizeof(hdr)) &&
-        memcmp(hdr + 4086, "SWAPSPACE2", 10) == 0) {
+    uint8_t* const hdr = static_cast<uint8_t*>(calloc(1, volume::kProbeBytes));
+    if (!hdr) {
+        close(fd);
+        errno = ENOMEM;
+        return -1;
+    }
+    for (size_t at = 0; at < volume::kProbeBytes;) {
+        const ssize_t got = pread(fd, hdr + at, volume::kProbeBytes - at, static_cast<off_t>(at));
+        if (got <= 0) break;
+        at += static_cast<size_t>(got);
+    }
+    // Linux v1 swap header: version and last page
+    if (volume::has_swap_header(hdr)) {
         uint32_t version = 0, last_page = 0;
         memcpy(&version, hdr + 1024, sizeof(version));
         memcpy(&last_page, hdr + 1028, sizeof(last_page));
@@ -2414,6 +2424,7 @@ int swapon(const char* path, int /*swapflags*/) {
             if (bytes == 0 || hdr_bytes < bytes) bytes = hdr_bytes;
         }
     }
+    free(hdr);
     if (bytes < 8192u) {
         close(fd);
         errno = EINVAL;

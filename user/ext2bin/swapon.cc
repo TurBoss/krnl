@@ -4,12 +4,13 @@
 
 #include "abi/ring.h"
 #include "common/ring_client.h"
+#include "fs/volume.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
-#include "libc/sys/swap.h"
+#include "libc/sys/stat.h"
 #include "libc/unistd.h"
 
 namespace {
@@ -51,34 +52,57 @@ extern "C" int main(int argc, char** argv) {
         return 0;
     }
     const char* path = argv[1];
-    if (argc >= 3) {
-        const uint64_t bytes = parse_size(argv[2]);
-        if (bytes < 8192u) {
-            fprintf(stderr, "swapon: invalid size '%s'\n", argv[2]);
-            return 1;
-        }
-        const bool is_blk = strncmp(path, "/dev/blk", 8) == 0;
-        const int fd = open(path, O_RDWR | (is_blk ? O_EXCL : 0));
-        if (fd < 0) {
-            fprintf(stderr, "swapon: open %s failed (errno=%d)\n", path, errno);
-            return 1;
-        }
-        abi::IoRing ring{};
-        usr::ring_init(ring);
-        abi::Sqe sq = usr::make_sqe(abi::OpCode::kSwap, static_cast<uint32_t>(fd),
-                                    reinterpret_cast<uintptr_t>(path), static_cast<uint32_t>(strlen(path)),
-                                    abi::kSwapOn, 1);
-        sq.offset = bytes;
-        const int32_t rc = usr::ring_call(ring, sq);
-        close(fd);
-        if (rc != 0) {
-            fprintf(stderr, "swapon: %s failed (err=%d)\n", path, static_cast<int>(rc));
-            return 1;
-        }
-        return 0;
+    uint64_t bytes = 0;
+    if (argc >= 3 && (bytes = parse_size(argv[2])) < 8192u) {
+        fprintf(stderr, "swapon: invalid size '%s'\n", argv[2]);
+        return 1;
     }
-    if (swapon(path, 0) != 0) {
-        fprintf(stderr, "swapon: %s failed (errno=%d)\n", path, errno);
+    const bool is_blk = strncmp(path, "/dev/blk", 8) == 0;
+    const int fd = open(path, O_RDWR | (is_blk ? O_EXCL : 0));
+    if (fd < 0) {
+        fprintf(stderr, "swapon: open %s failed (errno=%d)\n", path, errno);
+        return 1;
+    }
+    uint8_t* const head = static_cast<uint8_t*>(calloc(1, volume::kProbeBytes));
+    if (!head) return 1;
+    for (size_t at = 0; at < volume::kProbeBytes;) {
+        const ssize_t got = pread(fd, head + at, volume::kProbeBytes - at, static_cast<off_t>(at));
+        if (got <= 0) break;
+        at += static_cast<size_t>(got);
+    }
+    if (bytes == 0) { // the size of the swap header, else of the file or device
+        struct stat st{};
+        if (fstat(fd, &st) == 0 && st.st_size > 0) bytes = static_cast<uint64_t>(st.st_size);
+        uint32_t version = 0, last_page = 0;
+        memcpy(&version, head + 1024, sizeof(version));
+        memcpy(&last_page, head + 1028, sizeof(last_page));
+        if (volume::has_swap_header(head) && version == 1u && last_page >= 1u) {
+            const uint64_t hdr_bytes = (static_cast<uint64_t>(last_page) + 1u) * 4096u;
+            if (bytes == 0 || hdr_bytes < bytes) bytes = hdr_bytes;
+        }
+    }
+    const char* there = volume::swap_refusal(head);
+    if (bytes < 8192u) { // the kernel would refuse the size before it looks at the data
+        if (there) fprintf(stderr, "swapon: %s has %s and no swap header, not swapping on it (mkswap makes one)\n", path, there);
+        else fprintf(stderr, "swapon: %s: no swap header and no size, give one\n", path);
+        close(fd);
+        free(head);
+        return 1;
+    }
+    abi::IoRing ring{};
+    usr::ring_init(ring);
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kSwap, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(path),
+                                static_cast<uint32_t>(strlen(path)), abi::kSwapOn, 1);
+    sq.offset = bytes;
+    const int32_t rc = usr::ring_call(ring, sq);
+    close(fd);
+    free(head);
+    if (rc == abi::kErrExists) { // the kernel found a file system, encrypted volume or partition table there
+        fprintf(stderr, "swapon: %s has %s and no swap header, not swapping on it (mkswap makes one)\n", path, there ? there : "data");
+        return 1;
+    }
+    if (rc != 0) {
+        fprintf(stderr, "swapon: %s failed (err=%d)\n", path, static_cast<int>(rc));
         return 1;
     }
     return 0;

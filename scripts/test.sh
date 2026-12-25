@@ -365,6 +365,16 @@ for arch in "${TARGETS[@]}"; do
         test_arch "$arch" 4
     fi
 done
+# Swapping under memory pressure, in an interactive x86_64 build (a console session, as test-users.py)
+if [[ " ${TARGETS[*]} " == *" x86_64 "* ]]; then
+    echo "=== Testing x86_64 swap: 64 MiB, page 0 of the areas, no swap onto ext2, swap full ==="
+    if ! swap_out="$(python3 scripts/test-swap.py 2>&1)"; then
+        echo "FAIL (x86_64-swap)"
+        echo "${swap_out}"
+        exit 1
+    fi
+    echo "PASS (x86_64-swap)"
+fi
 if [[ $ONLY == 1 ]]; then
     exit 0
 fi

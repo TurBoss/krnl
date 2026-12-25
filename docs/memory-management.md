@@ -162,9 +162,14 @@ Processes below 1 MiB (own pages and SHM) and the path buffers of the kernel
 may use the margin (`may_take()`), so that a shell still opens files, starts
 programs and ends the one that took the memory.
 First touches stop at half of the margin (`Pmm::can_touch()`) unless a server
-or a process below 1 MiB makes them, or there is swap space: so the program
-that uses up the memory is the one that ends, not a server that needs its next
-page then. `tests/oomtest.cc` checks this. It is a margin, not accounting.
+or a process below 1 MiB makes them: so the program that uses up the memory is
+the one that ends, not a server that needs its next page then. With swap space
+the program waits instead while a page goes out, and takes from the margin only
+when swapping has nothing to free (all its pages shared). A fault whose page,
+or page table, cannot be allocated waits as well; once swap is full, or the
+area is gone, nothing waits and the program ends. A swap-in without a free page
+waits for the swap-out that runs. `tests/oomtest.cc` checks this, with and
+without swap. It is a margin, not accounting.
 
 **Calls and swapping.** The kernel holds its lock in a copy from or to a
 program and cannot wait for the disk there. `swap_await_operands()` brings in
@@ -179,6 +184,16 @@ the page cannot be read, the call ends with `kErrIo`. While there is swap space
 one `read()` or `write()` moves at most 256 KiB, and `fork()` waits for pages
 instead of failing. `tests/swaptest.cc` checks this; it needs a machine with
 little memory (56 MiB) to swap at all.
+
+**Swap areas.** As in Linux, the first page of an area is never written: slot
+n is page n, so a mkswap header, or the boot sector of a partition, stays. At
+swapon the kernel reads the first page and the one with the btrfs superblock
+(64 KiB) and refuses with `kErrExists` an area that holds a file system, an
+encrypted volume or a partition table and no swap header (`include/fs/volume.h`,
+the detectors of the mkfs tools); the swapon tool names what it found.
+`scripts/test-swap.py`, part of `scripts/test.sh x86_64`, runs `swaptest` and
+`oomtest` on a 64 MiB machine with a mkswap area, a raw area and an ext2
+volume.
 
 ## Physical memory (`kern::Pmm`)
 

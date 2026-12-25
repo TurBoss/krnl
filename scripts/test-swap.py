@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+"""Swap on disks of their own: a mkswap area keeps its header while pages go out and come in, a raw area its first page, the
+kernel refuses a file system without a swap header, and a program that fills memory and swap ends without a lockup.
+
+Builds what it needs (make INTERACTIVE=1, as test-users.py); needs mkswap and mke2fs on the host. scripts/test.sh runs it.
+usage: test-swap.py
+"""
+import importlib
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+users = importlib.import_module("test-users")
+PROGRAMS = ["swapon", "swapoff", "swaptest", "oomtest"]
+SWAP_MIB = 40
+PAGE0 = b"krnl swap test: page 0 stays\n" * 141  # 4089 bytes
+
+
+def check(g, line, ok, expected, timeout, kills=False):
+    if kills:  # the console takes a kill in the log for a failure
+        g.console.send(line.encode() + b"\r")
+        out, status = g.console.receive(timeout).decode(errors="replace"), g.console.status()
+    else:
+        out, status = g.run(line, timeout)
+    good = (status == 0) == ok and expected in out
+    g.passed += good
+    g.failed += not good
+    if not good:
+        print(f"FAIL: {line}\n  expected {'success' if ok else 'failure'} {expected!r}, got status {status}: {out.strip()[-600:]!r}")
+    return out
+
+
+def main():
+    users.TOOLS += PROGRAMS
+    subprocess.run(["make", "--no-print-directory", "-j4", "ARCH=x86_64", "INTERACTIVE=1", "all"] +
+                   [f"build/x86_64/user/ext2_{name}.elf" for name in users.TOOLS], check=True, stdout=subprocess.DEVNULL)
+    with tempfile.TemporaryDirectory(dir=Path("tmp").resolve() if Path("tmp").is_dir() else Path("build").resolve()) as tmp:
+        work = Path(tmp)
+        swap, ext2, raw = work / "swap.img", work / "ext2.img", work / "raw.img"
+        for image in (swap, raw):
+            image.write_bytes(b"")
+            image.open("r+b").truncate(SWAP_MIB << 20)
+        subprocess.run([users.tool("mkswap"), "-q", swap], check=True)
+        header = swap.read_bytes()[:4096]
+        with raw.open("r+b") as f:
+            f.write(PAGE0)
+        subprocess.run([users.tool("mke2fs"), "-q", "-t", "ext2", "-F", ext2, "8M"], check=True)
+        ext2_before = ext2.read_bytes()[:4096]
+        g = users.Guest(users.make_disk(work / "users", {"root": "secret-root"}), users.free_port(), [swap, ext2, raw], ["-m", "64M"])
+        try:
+            g.ready()
+            check(g, "oomtest", True, "oomtest: PASS", 180, kills=True)  # without swap first
+            g.check("swapon /dev/blk2", False, "/dev/blk2 has an ext2, ext3 or ext4 file system and no swap header")
+            g.check("swapon /dev/blk2 4M", False, "no swap header")
+            g.check("swaptest /dev/blk2", False, "kSwapOn(/dev/blk2) failed (err=-9)")  # the kernel's check, without the tool
+            for device, size in (("/dev/blk1", ""), ("/dev/blk3", f" {SWAP_MIB}M")):
+                g.check(f"swapon {device}{size} && cat /proc/swaps", True, device)
+                out = check(g, f"swaptest {device} on", True, "swaptest: PASS!", 120)
+                found = re.search(r"after verify: .* swap_out=(\d+)", out)
+                good = bool(found) and int(found.group(1)) > 0
+                g.passed += good
+                g.failed += not good
+                if not good:
+                    print(f"FAIL: no page went out to {device}: {out[-600:]!r}")
+            # swap fills up: the program that touches more than memory and swap ends, the system goes on
+            g.check("swapon /dev/blk3 8M", True)
+            check(g, "oomtest", True, "oomtest: PASS", 180, kills=True)
+            g.check("swapoff /dev/blk3 && echo alive", True, "alive")
+            g.run("sync")
+        finally:
+            g.vm.terminate()
+            g.vm.wait(timeout=10)
+        for what, good in (("the mkswap header", swap.read_bytes()[:4096] == header),
+                           ("page 0 of the raw area", raw.read_bytes()[:len(PAGE0)] == PAGE0),
+                           ("the ext2 volume", ext2.read_bytes()[:4096] == ext2_before)):
+            g.passed += good
+            g.failed += not good
+            if not good:
+                print(f"FAIL: {what} was overwritten")
+    print(f"test-swap: {g.passed} passed, {g.failed} failed")
+    return 1 if g.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
