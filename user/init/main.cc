@@ -162,6 +162,14 @@ bool stop_service(abi::IoRing& ring, const char* name, int32_t pid) {
     return ended();
 }
 
+// kWait failed: another task reaped it. Unless it still runs, the entry is dropped, so /proc/svc names no gone pid.
+bool gone_elsewhere(abi::IoRing& ring, ManagedSvc& d) {
+    if (find_live_pid(ring, d.name, d.pid) == d.pid) return false;
+    usr::KlogLine(ring).s("[init] ").s(d.name).s(" #").u(static_cast<uint32_t>(d.pid)).s(" ended, another task took its exit status");
+    d.pid = -1;
+    return true;
+}
+
 void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[kCoreSvcs], uint32_t& restarts) {
     for (size_t i = 0; i < kCoreSvcs; ++i) {
         if (svcs[i].pid <= 0 || svcs[i].exited_clean || svcs[i].gave_up) continue;
@@ -169,7 +177,11 @@ void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[kCoreSvcs], uint32_t
         const int32_t w = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait,
                                                              static_cast<uint32_t>(svcs[i].pid),
                                                              0, 0, 1u, 33));
-        if (w == abi::kErrAgain || w < 0) continue;
+        if (w == abi::kErrAgain) continue;
+        if (w < 0) {
+            gone_elsewhere(ring, svcs[i]);
+            continue;
+        }
         if (w == 0) {
             // Clean exit: do not respawn.
             svcs[i].pid = -1;
@@ -239,7 +251,11 @@ void reattach_swap(abi::IoRing& ring, uint32_t restarts, uint32_t& seen, uint64_
 void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
     if (d.pid <= 0) return;
     const int32_t w = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(d.pid), 0, 0, 1u, 34));
-    if (w == abi::kErrAgain || w < 0) return;
+    if (w == abi::kErrAgain) return;
+    if (w < 0) {
+        gone_elsewhere(ring, d);
+        return;
+    }
     d.pid = -1;
     if (w == 0 || d.gave_up || ++d.crash_count > kMaxCrashRestarts) return;
     d.pid = spawn_daemon(ring, d, abi::kSpawnServer);
@@ -1039,10 +1055,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             for (GpuInstance& g : gpus) supervise_daemon(ring, g.svc, restarts);
             size_t pos = 0;
             for (size_t i = 0; i < kCoreSvcs; ++i) {
-                pos = usr::fmt_append(reply_buf, pos, "%s%s:#%u", i > 0 ? " " : "",
-                                      svcs[i].name, static_cast<unsigned>(svcs[i].pid >= 0 ? svcs[i].pid : 0));
+                if (svcs[i].pid > 0) pos = usr::fmt_append(reply_buf, pos, "%s:#%u ", svcs[i].name, static_cast<unsigned>(svcs[i].pid));
             }
-            pos = usr::fmt_append(reply_buf, pos, " restarts=%u", static_cast<unsigned>(restarts));
+            pos = usr::fmt_append(reply_buf, pos, "restarts=%u", static_cast<unsigned>(restarts));
             for (size_t i = 0; i < 3; ++i) {
                 if (daemons[i].pid >= 0) {
                     pos = usr::fmt_append(reply_buf, pos, " %s:#%u",

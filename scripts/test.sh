@@ -191,6 +191,7 @@ test_arch() {
         '\[kern\] killed task #4 \(tmpfs-srv\)' \
         '\[sh\] server_descriptors OK' \
         '\[sh\] server_restart OK \(killed=#4, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
+        '\[init\] tmpfs-srv #4 ended, another task took its exit status' \
         "\[kern\] user fault isolated! killing task #$tmpfs_pid \(tmpfs-srv\)" \
         "\[sh\] watchdog OK \(crashed=#$tmpfs_pid exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)" \
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
@@ -199,7 +200,7 @@ test_arch() {
         '\[sh\] 0:svc\(/dev/cons\) 1:svc\(/dev/cons\) 2:svc\(/dev/cons\)' \
         '#[78]:sh\(R,c=[0-9]+,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
         '\[sh\] cap_audit OK \(init=0x1ff cons=0x3 blk=0x6 net=0xa sh=0x170\)' \
-        '\[sh\] cons-srv:#1 blk-srv:#2 net-srv:#3 tmpfs-srv:#4 restarts=0' \
+        '\[sh\] cons-srv:#1 blk-srv:#2 net-srv:#3 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
         '\[filetest\] POSIX tty OK' \
         '\[sh\] tty_sigint OK \(edit=ac raw=OK sigint_exit=130\)' \

@@ -318,7 +318,8 @@ To move device register I/O completely out of the HAL into standalone user-space
   a service that ran for 60 s starts its count anew. Each start goes to the kernel log:
   `[init] blk-srv #2 ended with 9, started again as #20 after 50 ms (1 of 5)`, and the last `[init] blk-srv ended 6 times, not started again`.
   `init` looks at the core services at least once a second while it waits for requests. From a shell with kCapSuper, `echo restart blk-srv > /proc/svc` ends and
-  starts it at once.
+  starts it at once. `/proc/svc` lists only services that run: when another task took the exit status of one (a test that kills
+  and starts tmpfs-srv itself), init drops it and logs `[init] tmpfs-srv #4 ended, another task took its exit status`.
 - Clients of blk-srv keep their descriptor with `usr::BlkLink` (`user/common/blk_link.h`): ext2-srv (ext2, ext3, ext4), btrfs-srv, fat-srv
   (FAT, exFAT), hfs-srv, iso9660-srv, squashfs-srv, udf-srv, and the mkfs and fsck programs (`usr::BlockDev`). A request that fails with
   `kErrReset` (the server ended) or `kErrInval` (no server of the path yet) opens the path again every 50 ms for up to 30 s, and `kDup2` puts
