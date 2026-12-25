@@ -454,6 +454,11 @@ uint32_t vgt_prim(abi::PipePrim p) {
 
 bool filled(abi::PipePrim p) { return p >= abi::PipePrim::kTriangles && p <= abi::PipePrim::kPolygon; }
 
+// An index restarts where it equals the restart index as is (GL 4.6 section 10.3.6): none of a type too narrow for it
+bool restarts(const P::State& st, const P::Draw& draw) {
+    return draw.indexed && st.ib.restart && (st.ib.index_bytes >= 4 || st.ib.restart_index >> 8 * st.ib.index_bytes == 0);
+}
+
 // What the rasterizer gets of a draw of p: the output strips of a geometry shader
 abi::PipePrim raster_prim(const P::State& st, abi::PipePrim p) {
     if (!st.gs || !st.gs_ir) return p;
@@ -875,7 +880,7 @@ void emit_raster(Commands& c, const P::State& st, const P::Draw& draw, const Fra
     else if (rs.flags & (prim == abi::PipePrim::kPoints ? abi::kPipeRsOffsetPoint : abi::kPipeRsOffsetLine))
         mode |= 1u << 13;
     if (!(rs.flags & abi::kPipeRsFlatFirst)) mode |= 1u << 19; // PROVOKING_VTX_LAST
-    if (draw.indexed && st.ib.restart) mode |= 1u << 21;      // MULTI_PRIM_IB_ENA
+    if (restarts(st, draw)) mode |= 1u << 21;                 // MULTI_PRIM_IB_ENA
     c.set(kPaSuScModeCntl, mode);
     // Polygon offset of the depth format (UNVERIFIED units: Mesa r600_state.c:253 r600_emit_polygon_offset)
     float units = rs.offset_units;
@@ -1091,9 +1096,10 @@ uint64_t widen_indices(R600Dev* d, const P::State& st, const P::Draw& draw) {
     const uint64_t at = vertices(d, draw.count * 2u, cpu);
     if (!at) return 0;
     auto* dst = reinterpret_cast<volatile uint16_t*>(cpu);
+    const bool cuts = restarts(st, draw);
     for (uint32_t i = 0; i < draw.count; ++i) {
         uint32_t v = d->vram[src + i];
-        if (st.ib.restart && v == (st.ib.restart_index & 0xff)) v = 0xffff;
+        if (cuts && v == st.ib.restart_index) v = 0xffff;
         dst[i] = abi::cpu_to_le16(static_cast<uint16_t>(v));
     }
     return at;
@@ -1124,8 +1130,7 @@ struct IndexList {
 void gs_list(const R600Dev* d, const P::State& st, const P::Draw& draw, IndexList& o) {
     using Pr = abi::PipePrim;
     const uint32_t ib = draw.indexed ? st.ib.index_bytes : 0u;
-    const uint32_t cut = ib == 1 ? st.ib.restart_index & 0xff : ib == 2 ? st.ib.restart_index & 0xffff : st.ib.restart_index;
-    const bool restarts = draw.indexed && st.ib.restart;
+    const bool cuts = restarts(st, draw);
     uint32_t an = 0, v0 = 0, v1 = 0, vf = 0; // vertices since the last restart, the two before, the first
     for (uint32_t i = 0; i <= draw.count; ++i) {
         uint32_t v = i;
@@ -1134,7 +1139,7 @@ void gs_list(const R600Dev* d, const P::State& st, const P::Draw& draw, IndexLis
             v = 0;
             for (uint32_t k = ib; k--;) v = v << 8 | d->vram[at + k];
         }
-        if (i == draw.count || (restarts && v == cut)) {
+        if (i == draw.count || (cuts && v == st.ib.restart_index)) {
             if (draw.prim == Pr::kLineLoop && an >= 2) o.put(v1), o.put(vf);
             an = 0;
             continue;
@@ -1418,11 +1423,10 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     c.set(kVgtIndxOffset, static_cast<uint32_t>(draw.indexed ? draw.base_vertex : static_cast<int32_t>(draw.first)));
     c.set(kVgtMinVtxIndx, 0u);
     c.set(kVgtMaxVtxIndx, 0xffffffu);
-    const bool restart = draw.indexed && st.ib.restart && !listed;
+    const bool restart = restarts(st, draw) && !listed;
     c.set(kVgtMultiPrimIbResetEn, restart ? 1u : 0u);
     if (restart)
-        c.set(kVgtMultiPrimIbResetIndx, st.ib.index_bytes == 1 ? 0xffffu : st.ib.index_bytes == 2 ? st.ib.restart_index & 0xffff
-                                                                                                   : st.ib.restart_index);
+        c.set(kVgtMultiPrimIbResetIndx, st.ib.index_bytes == 1 ? 0xffffu : st.ib.restart_index);
     if (kill) c.set(kSxMisc, 1u); // MULTIPASS: kill all primitives
     if (prims) emit_so_begin(c, st, so_slot);
     c.packet(kPm4IndexType, 1);

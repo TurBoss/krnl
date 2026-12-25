@@ -696,7 +696,8 @@ void case_attrib_value() {
     compare(sc, "attribute values", 2);
 }
 
-// Index sizes, base vertex, first index, primitive restart
+// Index sizes, base vertex, first index, primitive restart; restart 2: a restart index wider than the index type,
+// whose low bits appear as indices and must not restart (GL 4.6 section 10.3.6)
 void case_indices() {
     const std::string base = g_where;
     std::vector<float> pos;
@@ -706,9 +707,9 @@ void case_indices() {
         col.push_back(rnd() | 0xff000000u);
     }
     for (uint32_t bytes : {1u, 2u, 4u})
-        for (uint32_t restart = 0; restart < 2; ++restart) {
+        for (uint32_t restart = 0; restart < (bytes < 4 ? 3u : 2u); ++restart) {
             char name[64];
-            snprintf(name, sizeof(name), ", %u-byte indices%s", bytes, restart ? " with restart" : "");
+            snprintf(name, sizeof(name), ", %u-byte indices%s", bytes, restart == 2 ? " with a wider restart index" : restart ? " with restart" : "");
             g_where = base + name;
             Prog pr;
             if (!program(pr, kVsColor, kFsColor)) return;
@@ -717,7 +718,7 @@ void case_indices() {
             sc.color(0, PipeFmt::kR8G8B8A8Unorm);
             sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
             sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
-            const uint32_t n = 30, cut = bytes == 1 ? 0xff : bytes == 2 ? 0xffff : 0xffffffffu;
+            const uint32_t n = 30, cut = restart == 2 ? (1u << 8 * bytes) + 5 : bytes == 1 ? 0xff : bytes == 2 ? 0xffff : 0xffffffffu;
             std::vector<uint8_t> idx(size_t{n + 4} * bytes);
             for (uint32_t i = 0; i < n + 4; ++i) {
                 uint32_t v = rnd() % 30;
