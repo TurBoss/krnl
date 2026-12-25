@@ -1012,6 +1012,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
         // the fragment programs without flow control; depth compare in the program
         // sRGB textures through TX_FORMAT1.GAMMA; no sRGB targets: US_OUT_FMT has C4_10_GAMMA only, no linear blending
     c.features |= abi::kPipeFeatShadow | abi::kPipeFeatSrgb | (d->chip->vert_fpus ? abi::kPipeFeatVertexHw : 0u);
+        if (d->is_r500) c.features |= abi::kPipeFeatTexRgtc; // ATI1N and ATI2N, unsigned and signed
         c.level = c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kSm2);
         const us::Limits& l = d->is_r500 ? us::kR500Limits : us::kR300Limits;
         c.max_tex_size = c.max_cube_size = c.max_tex3d_size = max_dim(d), c.max_fs_units = kTexUnits, c.max_targets = kTargets;

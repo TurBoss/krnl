@@ -1246,6 +1246,9 @@ void test_rgtc(CardKind kind) {
     fb::r300::r300_init_programmable(&g_r300);
     const bool r5xx = kind == kRv515 || kind == kR520;
     constexpr PipeFmt kFmts[4] = {PipeFmt::kBc4Unorm, PipeFmt::kBc4Snorm, PipeFmt::kBc5Unorm, PipeFmt::kBc5Snorm};
+    abi::PipeCaps caps{};
+    dev()->pipe_caps(dev(), caps);
+    check(!(caps.features & abi::kPipeFeatTexRgtc) == !r5xx, "%s: RGTC in the caps", kCard[kind].name);
     for (const PipeFmt f : kFmts) check(supported(PipeTexTarget::k2D, 32, 16, f, 6) == r5xx, "%s: RGTC format %u", kCard[kind].name, static_cast<uint32_t>(f));
     if (!r5xx) return;
     constexpr uint32_t kVbAt = 10u << 20, kF = 16;
