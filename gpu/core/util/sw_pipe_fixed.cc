@@ -329,7 +329,9 @@ bool sw_pipe_fixed_draw(pipe::State& st, uint32_t units, const FixedTris& t) {
         rs.poly_stipple[i] = sx ? r << sx | r >> (32 - sx) : r;
     }
     st.rs = rs, st.ms = {};
-    if (!t.fill) st.ds.back = st.ds.front; // points and lines have no back
+    // points and lines have no facing: the state of the polygon's face
+    if (!t.fill && t.back) st.ds.front = st.ds.back;
+    else if (!t.fill) st.ds.back = st.ds.front;
     st.cb[1][0] = {reinterpret_cast<const uint8_t*>(constants), {}, sizeof(constants)};
     st.vb[0] = {{reinterpret_cast<uintptr_t>(t.data), uint64_t{t.verts} * t.stride * 4}, t.stride * 4, 0, 0};
     st.nattrib = 0;

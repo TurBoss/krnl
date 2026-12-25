@@ -256,7 +256,9 @@ inline void pass_state(P::State& s, const fb::tnl::Batch& b) {
     s.vp = {-kView, -kView, 2 * kView, 2 * kView, 0.0f, 1.0f};
     const uint32_t bits = s.rs.subpixel_bits;
     s.rs = {}, s.rs.flags = abi::kPipeRsClipHalfZ | front_ccw, s.rs.subpixel_bits = bits;
-    if (!b.fill) s.ds.back = s.ds.front; // points and lines have no back
+    // points and lines have no facing: the state of the polygon's face
+    if (!b.fill && b.back) s.ds.front = s.ds.back;
+    else if (!b.fill) s.ds.back = s.ds.front;
     s.vb[0] = {{}, kVertexFloats * 4, 0};
     s.nattrib = 0;
     s.attrib[s.nattrib++] = {0, 0, PipeFmt::kR32G32B32A32Float, 0};

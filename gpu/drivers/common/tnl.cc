@@ -139,6 +139,7 @@ struct Engine {
     gpu::Vec<float> out;
     uint32_t nout;
     bool fill; // kind of the triangles in out
+    bool back, outline_back; // the facing of the out triangles, of the polygon whose outline or vertices are drawn
     uint32_t extra; // work beyond one unit per vertex
     bool ok;
     DirectSink sink;
@@ -348,7 +349,7 @@ bool Engine::setup() {
                  (pos.floats == 2u || pos.floats == 3u) && !sum && !two_side;
 
     for (uint64_t& k : key) k = kNoKey;
-    next = scratch = nout = extra = 0, ok = fill = true, direct = false;
+    next = scratch = nout = extra = 0, ok = fill = true, direct = back = outline_back = false;
     direct_baked_xy = direct_baked_z = direct_simple_uv = direct_no_repeat = direct_nothing = false;
     if (dev->draw_begin && tris == dev->draw_tris && d->prim >= PipePrim::kTriangles &&
         st->rs.poly_front == abi::PipePolyMode::kFill && st->rs.poly_back == abi::PipePolyMode::kFill &&
@@ -777,7 +778,7 @@ bool Engine::flush() {
         if (ok && sink.flush) ok = sink.flush(dev, sink, false);
     }
     if (nout && ok) {
-        const Batch b{out.data(), ostride, nout, units, fill};
+        const Batch b{out.data(), ostride, nout, units, fill, back};
         ok = tris(dev, *st, b);
     }
     nout = 0;
@@ -992,7 +993,8 @@ void Engine::store(float* o, TV* v, uint32_t face, TV* flat, float offset) const
 }
 
 void Engine::kind(bool filled) {
-    if (fill != filled) flush(), fill = filled;
+    const bool bk = !filled && outline_back;
+    if (fill != filled || back != bk) flush(), fill = filled, back = bk;
 }
 
 float* Engine::append() {
@@ -1118,6 +1120,7 @@ void Engine::polygon(TV* const* v, const uint8_t* fl, uint32_t n, TV* prov) {
         return;
     }
     if (mode == abi::PipePolyMode::kLine) at->stipple = 0;
+    outline_back = !front;
     for (uint32_t i = 0; i < n; ++i) {
         if (mode == abi::PipePolyMode::kPoint) {
             if (fl[i] == 3) point(v[i], face, offset, flat ? prov : v[i]);
@@ -1125,6 +1128,7 @@ void Engine::polygon(TV* const* v, const uint8_t* fl, uint32_t n, TV* prov) {
             line(v[i], v[(i + 1) % n], face, offset, flat ? prov : nullptr);
         }
     }
+    outline_back = false;
 }
 
 void Engine::line_prim(uint32_t ia, uint32_t ib) {

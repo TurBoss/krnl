@@ -17,6 +17,7 @@ struct FixedTris {
     uint32_t stride = 0; // floats per vertex
     uint32_t verts = 0, units = 0;
     bool fill = true; // of filled polygons: the polygon stipple applies
+    bool back = false; // outlines or vertices of back faces: the back's stencil state applies
     // The targets of st are the part of the window from (x0, y0) on, which has `height` rows
     int32_t x0 = 0, y0 = 0;
     uint32_t height = 0;

@@ -66,6 +66,7 @@ struct Ctx {
     uint32_t instance = 0, counter = 0;
     float sx = 0, sy = 0, sz = 0, tx = 0, ty = 0, tz = 0;
     bool last = true, front_ccw = true, two_side = false, smooth = false, stipple = false, oom = false;
+    bool outline_back = false; // the polygon whose outline or vertices are put is a back face
 
     Ctx(const P::State& s, const P::Draw& dr, const ip::Program* v, const Params& pa, Output& o)
         : st(s), d(dr), vs(v), p(pa), out(o) {}
@@ -349,8 +350,9 @@ uint32_t Ctx::screen_lerp(uint32_t a, uint32_t b, float t) {
 
 // The vertex for the hardware, its window position moved by (ox, oy)
 void Ctx::put(uint32_t s, Kind k, float ox, float oy, const float* geo) {
-    if (out.runs.empty() || out.runs.back().kind != k) {
-        if (!out.runs.push({k, static_cast<uint32_t>(out.words.size() / out.stride), 0})) return void(oom = true);
+    const bool back = k != Kind::kTriangles && outline_back;
+    if (out.runs.empty() || out.runs.back().kind != k || out.runs.back().back != back) {
+        if (!out.runs.push({k, static_cast<uint32_t>(out.words.size() / out.stride), 0, back})) return void(oom = true);
     }
     const size_t at = out.words.size();
     if (!out.words.resize(at + out.stride)) return void(oom = true);
@@ -575,6 +577,7 @@ void Ctx::polygon(const uint32_t* v, uint32_t n, uint32_t prov) {
         zr = gr::depth_range(st.vp.znear, st.vp.zfar, st.rs.flags & abi::kPipeRsDepthClamp);
         zclamp = !p.clamps_depth;
     }
+    outline_back = !front;
     if (mode == abi::PipePolyMode::kFill) {
         fill();
     } else if (mode == abi::PipePolyMode::kLine) {
@@ -585,7 +588,7 @@ void Ctx::polygon(const uint32_t* v, uint32_t n, uint32_t prov) {
         for (uint32_t i = 0; i < n; ++i)
             if (fl[i]) put(cur[i], Kind::kPoints);
     }
-    zclamp = false;
+    zclamp = outline_back = false;
 }
 
 // The pieces of polygon in with window depth at most d (lo) and at least d (hi), sharing the vertices of the cut at

@@ -53,6 +53,7 @@ struct Rig {
     bool lod_bias = true;
     bool dot3_alpha_scale = true; // the card applies ALPHA_SCALE to the dot product of DOT3_RGBA in alpha
     bool stipple4 = true;    // 4x4 patterns without kPipeFixedPolyStipple
+    bool outline_back = false; // draw_tris takes the stencil state of points and lines from Batch::back (outlines of back faces)
     bool mixed_clamps = true; // one axis to the edge, the other to the border
     uint32_t classics = ~0u; // texture environments of glTexEnv the pictures use, one bit per Classic
     bool one_env_color = false; // the units share one texture environment colour
@@ -1045,6 +1046,7 @@ void test_pictures(uint32_t rounds) {
         const bool sum = f->frag_flags & abi::kPipeFragColorSum;
         random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && (c565 || g_rig.color_start || g_rig.color_mantissa || (sum && g_rig.sum_steps)), sum, false);
         tri.b.fill = stipple || rnd(2);
+        if (g_rig.outline_back && !tri.b.fill && st->ds.stencil) tri.b.back = rnd(2);
         auto copies = [&] {
             if (one_in(3)) { // a depth the CPU cannot read is not checked after a copy either
                 const bool color = rnd(3);

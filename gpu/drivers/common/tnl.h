@@ -48,6 +48,7 @@ struct Batch {
     uint32_t stride = 0; // floats per vertex
     uint32_t verts = 0, units = 0;
     bool fill = true; // of filled polygons, not of points and lines: the polygon stipple applies and kGuard is the reach
+    bool back = false; // outlines or vertices of back faces (unfilled polygon modes): the back's stencil state applies
     const Vertex& vertex(uint32_t i) const { return *reinterpret_cast<const Vertex*>(data + size_t{i} * stride); }
     const float* tex(uint32_t i, uint32_t unit) const {
         return data + size_t{i} * stride + sizeof(Vertex) / sizeof(float) + unit * 4u;

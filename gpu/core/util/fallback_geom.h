@@ -23,6 +23,7 @@ enum class Kind : uint8_t { kTriangles, kLines, kPoints, kAaQuads };
 struct Run {
     Kind kind;
     uint32_t first, count;
+    bool back = false; // outlines or vertices of back faces (unfilled polygon modes): the back's stencil state applies
 };
 
 struct Params {

@@ -2147,7 +2147,7 @@ bool fixed_sw_tris(fb::FbDev* dev, const pipe::State& st, const fb::tnl::Batch& 
     uint64_t units[pipe::kStages] = {};
     units[pipe::kStageFs] = f.units;
     // the stipple's rows count from the colour target's height
-    const gpu::sw::FixedTris tris{b.data, b.stride, b.verts, b.units, b.fill, 0, 0, color.valid() ? color.height : zs.height};
+    const gpu::sw::FixedTris tris{b.data, b.stride, b.verts, b.units, b.fill, b.back, 0, 0, color.valid() ? color.height : zs.height};
     bool ok, back;
     if (f.mem.run(dev, st, s, box, &f.color, units, zs_used(st), zs_writes(st), [&](pipe::State& p, bool) { return gpu::sw::sw_pipe_fixed_draw(p, f.units, tris); },
                   ok, back))
