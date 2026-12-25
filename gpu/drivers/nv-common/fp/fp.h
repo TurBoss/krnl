@@ -70,6 +70,7 @@ struct Key {
     uint16_t unnorm = 0;      // NV3x units of linear textures (rectangle codes): normalized s, t scaled by the size
     ZRead zread[16] = {};     // depth buffers read without comparison, per unit
     TexSwz tswz[16] = {};     // view swizzles the texture unit cannot apply, per unit
+    bool ddy_neg = false;     // NV4x ORIGIN_INVERTED: DDY runs against the inverted window y, its source negated
 };
 
 // Uniform component patched into the program: words[word] takes component comp of vec4 index of buffer buf

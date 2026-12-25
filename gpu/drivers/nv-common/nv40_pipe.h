@@ -225,7 +225,9 @@ struct ShaderObj {
 inline ShaderObj* obj(P::Shader* s) { return reinterpret_cast<ShaderObj*>(s); }
 
 inline bool same_key(const fp::Key& a, const fp::Key& b) {
-    if (a.targets != b.targets || a.pcoord_flip != b.pcoord_flip || a.fp32_out != b.fp32_out || a.unnorm != b.unnorm) return false;
+    if (a.targets != b.targets || a.pcoord_flip != b.pcoord_flip || a.fp32_out != b.fp32_out || a.unnorm != b.unnorm ||
+        a.ddy_neg != b.ddy_neg)
+        return false;
     for (int i = 0; i < 4; ++i)
         if (a.remap[i] != b.remap[i]) return false;
     for (int i = 0; i < 16; ++i)
@@ -648,6 +650,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     bool pcoord = false;
     for (size_t i = 0; i < st.fs_ir->inputs.size(); ++i) pcoord = pcoord || st.fs_ir->inputs[i].sem == S::Sem::kPointCoord;
     key.pcoord_flip = pcoord && (rs.flags & abi::kPipeRsPointSpriteLowerLeft);
+    key.ddy_neg = c40 && lower_left; // RSX, G70: g70-validation.md, ps3 Mesa 7ae5fa905b4
     key.fp32_out = st.ncolor && rt_fp32(t.color[0].fmt); // FP16 exports truncate (g70-validation.md, mesa 6a4762ba93c)
     // depth buffers sampled in the layout they have; NV3x reads rectangles of linear ones only
     for (size_t i = 0; i < st.fs_ir->samplers.size(); ++i) {

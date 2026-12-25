@@ -1058,6 +1058,7 @@ bool Isel::inst(uint32_t i) {
         // DDX / DDY write .xy only (nvfx_shader.h:233): .zw go through .xy of a temp
         const uint8_t opc = in.op == ir::Op::kDdx ? isa::kDdx : isa::kDdy;
         Opnd x = S(0);
+        if (opc == isa::kDdy && key.ddy_neg) x.neg = !x.neg;
         if (mask & 0xc) {
             const uint32_t tm = reg();
             Opnd hi = x;

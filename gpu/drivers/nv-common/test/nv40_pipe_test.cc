@@ -862,6 +862,33 @@ void case_misc() {
     compare(sc, "clears, constant attributes, FragCoord", 0);
 }
 
+// Derivatives with both FragCoord origins: DDY runs along the target's rows either way
+void case_derivatives() {
+    Prog pr;
+    if (!program(pr, kVsColor,
+                 "varying vec4 v;\nvoid main() { gl_FragColor = vec4(dFdx(v.x) * 8.0 + 0.5, dFdy(v.y) * 8.0 + 0.5, "
+                 "dFdy(v.z) * 8.0 + 0.5, fract(gl_FragCoord.y / 9.0)); }\n"))
+        return;
+    for (uint32_t ll = 0; ll < 2; ++ll) {
+        Scene sc(32, 32);
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        if (ll) sc.st.rs.flags |= abi::kPipeRsFragCoordLowerLeft;
+        std::vector<float> pos, col;
+        const float q[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+        const float dx = frand(-1, 1), dy = frand(-1, 1), dz = frand(-1, 1);
+        for (const auto& p : q) {
+            pos.insert(pos.end(), {p[0], p[1], 0, 1});
+            col.insert(col.end(), {0.5f + dx * p[0], 0.5f + dy * p[1], 0.5f + dz * p[1], 1});
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 16);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR32G32B32A32Float);
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 0});
+        sc.draw(PipePrim::kQuads, 4);
+        compare(sc, ll ? "derivatives, FragCoord lower left" : "derivatives", 0);
+    }
+}
+
 // Aliased points, sprites with both origins, lines, strips and loops of widths 1-4. Allowances (lines only): the sw
 // pipe shifts line ends 1/256 pixel back, the model not; maxima over 10 seeds x 8 rounds and the full run of seed
 // 7920, plus one.
@@ -1937,6 +1964,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("blend", case_blend);
     run("textures", case_textures);
     run("uniform index", case_uniform_index);
+    run("derivatives", case_derivatives);
     run("uniforms", case_uniforms);
     run("mrt", case_mrt);
     run("misc", case_misc);

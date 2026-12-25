@@ -966,6 +966,8 @@ private:
         const std::vector<uint32_t>& mem = fp_mem_;
         fpsim::Machine m;
         m.cfg.nv40 = cfg.curie, m.cfg.big_endian = cfg.gpu_be, m.cfg.round_down = cfg.round_down;
+        // RSX and G70 (g70-validation.md, ps3 Mesa 7ae5fa905b4: ddy fragcoord 40404040); NV3x UNVERIFIED
+        m.cfg.ddy_inverted = cfg.curie && (st_[n::kCoordConventions / 4] & 0x1000);
         const fpsim::TexFn tex = [&](uint32_t unit, uint8_t op, const float (*co)[4], const float (*a1)[4], const float (*a2)[4],
                                      float (*res)[4]) { sample(unit, op, co, a1, a2, res); };
         if (!m.run(mem, st_[n::kFpControl / 4], q, tex)) return fail("fragment program: " + m.err);

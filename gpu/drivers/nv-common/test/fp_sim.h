@@ -29,6 +29,7 @@ struct Config {
     bool nv40 = true;
     bool big_endian = false; // a big-endian GPU: the 32-bit words of the image hold halfword swapped program words
     bool round_down = false; // FP16 results rounded toward zero, else to nearest
+    bool ddy_inverted = false; // DDY against the inverted window y: COORD_CONVENTIONS ORIGIN_INVERTED on NV4x
 };
 
 using Vec4 = float[4];
@@ -327,7 +328,7 @@ private:
                 case isa::kStr: r = 1.0f; break;
                 case isa::kSfl: r = 0.0f; break;
                 case isa::kDdx: r = a[l | 1][k] - a[l & 2][k]; break;
-                case isa::kDdy: r = a[(l & 1) | 2][k] - a[l & 1][k]; break;
+                case isa::kDdy: r = (a[(l & 1) | 2][k] - a[l & 1][k]) * (cfg.ddy_inverted ? -1.0f : 1.0f); break;
                 default: break;
                 }
                 res[l][k] = r;
