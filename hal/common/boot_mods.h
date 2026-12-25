@@ -137,7 +137,7 @@ extern const uint8_t g_mod_vkdemo_start[];
 extern const uint8_t g_mod_vkdemo_end[];
 extern const uint8_t g_mod_glgears_start[];
 extern const uint8_t g_mod_glgears_end[];
-#if defined(__riscv)
+#if defined(__riscv) && (__riscv_xlen == 64)
 extern const uint8_t g_mod_bench_rt_start[];
 extern const uint8_t g_mod_bench_rt_end[];
 #endif
