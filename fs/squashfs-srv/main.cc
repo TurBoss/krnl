@@ -5,6 +5,7 @@
 #include "abi/endian.h"
 #include "common/decompress.h"
 #include "common/fs_space.h"
+#include "common/blk_link.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/path_walk.h"
@@ -115,6 +116,7 @@ struct MetaCacheSlot {
 struct SquashFs {
     abi::IoRing*   ring;
     int32_t        blk_fd;
+    usr::BlkLink   link;
     uint32_t       shm_id;
     char*          shm_buf;
     SqfsSuperblock sb;
@@ -164,8 +166,7 @@ struct SquashFs {
         sq.aux[0] = shm_id;
         sq.offset = static_cast<uint32_t>(victim) * 2048u;
         sq.aux[1] = lba2k << 11;
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
+        const int32_t r = link.io(sq, nullptr);
         if (r < 0) return nullptr;
         disk_valid[victim] = true;
         disk_lba[victim] = lba2k;
@@ -184,7 +185,7 @@ struct SquashFs {
                 size_t read_len = (in_sec + want + 511u) & ~static_cast<size_t>(511u);
                 if (read_len > kBulkBytes) read_len = kBulkBytes;
                 const usr::BlkBatchReq req{false, kBulkOff, sec_off, static_cast<uint32_t>(read_len)};
-                if (!usr::blk_batch_io(*ring, blk_fd, shm_id, &req, 1u)) return false;
+                if (!link.batch(shm_id, nullptr, &req, 1u)) return false;
                 size_t take = read_len - in_sec;
                 if (take > want) take = want;
                 __builtin_memcpy(dst + done, shm_buf + kBulkOff + in_sec, take);
@@ -666,8 +667,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     const usr::MountArgs args(ring);
     const char* const at = args.at ? args.at : "/squashfs";
-    const int32_t dev = args.open(ring);
-    if (dev < 0 || !fs.probe_and_mount(dev)) usr::exit(ring, 1);
+    char dev_path[usr::kDevicePath]{};
+    const int32_t dev = args.open(ring, &dev_path);
+    if (dev < 0 || !fs.link.init(ring, dev_path, args.open_flags(), dev) || !fs.probe_and_mount(dev)) usr::exit(ring, 1);
     fs.blk_fd = dev;
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),

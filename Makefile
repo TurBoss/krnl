@@ -779,7 +779,7 @@ DOS_FILES := $(if $(filter x86 x86_64,$(ARCH)),$(wildcard $(DOS_DIR)/*))
 $(DISK_IMG): $(DOS_FILES)
 RIVR_POSIX_CASES := $(wildcard rivr/tests/posix/cases.sh)
 $(DISK_IMG): $(RIVR_POSIX_CASES)
-EXT2_CXX_TOOLS += capturetest swaptest oomtest nettest usertest
+EXT2_CXX_TOOLS += capturetest swaptest oomtest nettest usertest blkload
 else
 TESTS_RIVR_TOOLS :=
 endif
@@ -2482,7 +2482,7 @@ $(USER_DIR)/ext2_cpupower.elf: user/ext2bin/cpupower.cc $(ACPI_HDRS) $(USER_DIR)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_cpupower.o $(USER_DIR)/power_cpu_perf.o $(LIBC_LIB) $(USER_LIB)
 
 VOLUME_TOOLS := $(patsubst %,$(USER_DIR)/ext2_%.elf,mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs fsck.fat fsck.exfat fsck.btrfs)
-$(VOLUME_TOOLS): user/common/block_dev.h user/common/volume_io.h user/common/disk_size.h user/common/parse_num.h user/common/vec.h user/common/sort.h include/fs/btrfs.h include/fs/exfat.h include/fs/upcase.h include/fs/ext2.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(VOLUME_TOOLS): user/common/block_dev.h user/common/blk_link.h user/common/klog.h user/common/volume_io.h user/common/disk_size.h user/common/parse_num.h user/common/vec.h user/common/sort.h include/fs/btrfs.h include/fs/exfat.h include/fs/upcase.h include/fs/ext2.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h
 $(USER_DIR)/ext2_mkfs.fat.elf $(USER_DIR)/ext2_fsck.fat.elf: user/ext2bin/mkfs_fat.h user/ext2bin/fsck_fat.h include/fs/fat.h
 $(USER_DIR)/ext2_mkfs.exfat.elf $(USER_DIR)/ext2_fsck.exfat.elf: user/ext2bin/mkfs_exfat.h user/ext2bin/fsck_exfat.h user/ext2bin/exfat_upcase.h include/fs/fat.h
@@ -2506,6 +2506,11 @@ $(USER_DIR)/ext2_usertest.elf: tests/usertest.cc user/common/ring_client.h user/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_usertest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_usertest.o $(LIBC_LIB)
+
+$(USER_DIR)/ext2_blkload.elf: tests/blkload.cc user/common/block_dev.h user/common/blk_link.h user/common/klog.h user/common/ring_client.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_blkload.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_blkload.o $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/ext2_swaptest.elf: tests/swaptest.cc $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -2586,7 +2591,7 @@ $(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	$(if $(RIVR_TARGET),rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -O2 $< -o $@,rm -f $@ && touch $@)
 
-$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/wake_timer.h user/common/access.h user/common/path_walk.h fs/ext2-srv/journal.h include/fs/jbd2.h user/common/crc32c.h user/common/sort.h user/common/klog.h user/common/lru_cache.h user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/common/vec.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/blk_link.h user/common/wake_timer.h user/common/access.h user/common/path_walk.h fs/ext2-srv/journal.h include/fs/jbd2.h user/common/crc32c.h user/common/sort.h user/common/klog.h user/common/lru_cache.h user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/common/vec.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/ext2-srv/main.cc -o $(USER_DIR)/ext2-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2-srv.o $(USER_LIB)

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/access.h"
+#include "common/blk_link.h"
 #include "common/fs_space.h"
 #include "common/lru_cache.h"
 #include "common/mount_args.h"
@@ -99,6 +100,7 @@ struct Fat32Fs : Geometry {
     int32_t  blk_fd;
     uint32_t shm_id;
     char*    shm_buf;
+    usr::BlkLink link; // a new blk-srv gets the writes its predecessor may have lost
 
     uint32_t alloc_hint;
     bool     mounted;
@@ -168,8 +170,7 @@ struct Fat32Fs : Geometry {
         sq.aux[0] = shm_id;
         sq.offset = at;
         sq.aux[1] = static_cast<uint64_t>(sec) << 9;
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
+        const int32_t r = link.io(sq, is_write ? reinterpret_cast<const uint8_t*>(shm_buf) + at : nullptr);
         // The block server keeps the sector in its write-back cache; fsync_all() flushes
         // the whole cache and the drive once. Flushing here made every evicted 512-byte
         // sector rewrite its whole 4 KiB page.
@@ -220,7 +221,7 @@ struct Fat32Fs : Geometry {
         uint32_t slots[abi::kRingCapacity - 1]{};
         size_t n = 0;
         const auto write_out = [&] {
-            const bool all = usr::blk_batch_io(*ring, blk_fd, shm_id, reqs, n);
+            const bool all = link.batch(shm_id, reinterpret_cast<const uint8_t*>(shm_buf), reqs, n);
             for (size_t k = 0; k < n; ++k) {
                 if (all || sec_io(true, static_cast<uint32_t>(cache.slot_key(slots[k])), reqs[k].shm_offset)) cache.mark_flushed(slots[k]);
                 else ok = false;
@@ -238,7 +239,7 @@ struct Fat32Fs : Geometry {
         sync.flags = abi::kSqeFlagShm;
         sync.aux[0] = shm_id;
         sync.aux[1] = abi::kBlkSyncDrive;
-        return usr::call_service(*ring, sync) >= 0 && ok;
+        return link.flush(sync) >= 0 && ok;
     }
 
     bool probe_and_mount(int32_t fd) {
@@ -373,7 +374,7 @@ struct Fat32Fs : Geometry {
                                    reinterpret_cast<uintptr_t>(&r), sizeof(r), 0, 303);
         q.flags = abi::kSqeFlagWaitReply;
         q.aux[1] = abi::kBlkDiscard;
-        if (usr::call_service(*ring, q) == abi::kErrNotImpl) trim_disabled = true;
+        if (link.io(q, nullptr) == abi::kErrNotImpl) trim_disabled = true;
     }
 
     void discard_clusters(uint32_t start_clus, uint32_t count) {
@@ -1022,8 +1023,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // Serves nothing but the volume that mount names.
     const usr::MountArgs args(ring);
     const char* const at = args.at ? args.at : "/fat";
-    const int32_t dev = args.open(ring);
-    if (dev < 0 || !fs.init_buffers() || !fs.probe_and_mount(dev) || (fs.ex.fat && args.rw && !fs.ex.prepare(fs))) usr::exit(ring, 1);
+    char dev_path[usr::kDevicePath]{};
+    const int32_t dev = args.open(ring, &dev_path);
+    if (dev < 0 || !fs.init_buffers() || !fs.link.init(ring, dev_path, args.open_flags(), dev) || !fs.probe_and_mount(dev) || (fs.ex.fat && args.rw && !fs.ex.prepare(fs))) usr::exit(ring, 1);
     fs.blk_fd = dev;
 
     // op_flags=3: prefix mount + batched linked IPC chains

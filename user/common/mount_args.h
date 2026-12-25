@@ -26,7 +26,7 @@ public:
     }
 
     // The root may be on a disk that takes a while to appear, such as one on USB. Opened exclusively; < 0 without it.
-    int32_t open(abi::IoRing& ring) const {
+    int32_t open(abi::IoRing& ring, char (*path_out)[kDevicePath] = nullptr) const {
         constexpr uint32_t kRootWaitMs = 15000, kStepMs = 100;
         if (!dev) return abi::kErrNoEnt;
         char path[kDevicePath];
@@ -37,10 +37,12 @@ public:
             }
             sleep_ms(ring, kStepMs);
         }
-        const int32_t fd = p9_open(ring, path, abi::kOpenRead | (rw ? abi::kOpenWrite : 0u) | abi::kOpenExclusive);
+        const int32_t fd = p9_open(ring, path, open_flags());
         if (fd < 0) KlogLine(ring).s("[mount] ").s(path).s(": in use");
+        if (path_out) __builtin_memcpy(*path_out, path, sizeof(path));
         return fd;
     }
+    uint32_t open_flags() const { return abi::kOpenRead | (rw ? abi::kOpenWrite : 0u) | abi::kOpenExclusive; }
 
     const char* dev = nullptr;
     const char* at = nullptr;

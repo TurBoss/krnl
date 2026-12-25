@@ -6,6 +6,7 @@
 #include "scrub.h"
 
 #include "abi/ring.h"
+#include "common/blk_link.h"
 #include "common/fs_space.h"
 #include "common/klog.h"
 #include "common/lru_cache.h"
@@ -40,6 +41,7 @@ struct BlkCtx {
     int32_t      blk_fd = -1;
     uint32_t     blk_shm_id = 0;
     uint8_t*     blk_shm = nullptr;
+    usr::BlkLink link;
 };
 
 bool blk_read_phys(void* ctx, uint64_t phys_off, uint8_t* out, size_t len) {
@@ -55,7 +57,7 @@ bool blk_read_phys(void* ctx, uint64_t phys_off, uint8_t* out, size_t len) {
         if (read_len > kBlkShmSize) read_len = kBlkShmSize;
 
         const usr::BlkBatchReq req{false, 0u, sec_off, static_cast<uint32_t>(read_len)};
-        if (!usr::blk_batch_io(*c->ring, c->blk_fd, c->blk_shm_id, &req, 1u)) return false;
+        if (!c->link.batch(c->blk_shm_id, c->blk_shm, &req, 1u)) return false;
 
         size_t take = read_len - in_sec;
         if (take > want) take = want;
@@ -82,11 +84,11 @@ bool blk_write_phys(void* ctx, uint64_t phys_off, const uint8_t* src, size_t len
         // Preserve unaligned head/tail bytes via RMW when not 512-byte aligned.
         if (in_sec != 0u || (in_sec + take) != io_len) {
             const usr::BlkBatchReq rreq{false, 0u, sec_off, static_cast<uint32_t>(io_len)};
-            if (!usr::blk_batch_io(*c->ring, c->blk_fd, c->blk_shm_id, &rreq, 1u)) return false;
+            if (!c->link.batch(c->blk_shm_id, c->blk_shm, &rreq, 1u)) return false;
         }
         __builtin_memcpy(c->blk_shm + in_sec, src + done, take);
         const usr::BlkBatchReq wreq{true, 0u, sec_off, static_cast<uint32_t>(io_len)};
-        if (!usr::blk_batch_io(*c->ring, c->blk_fd, c->blk_shm_id, &wreq, 1u)) return false;
+        if (!c->link.batch(c->blk_shm_id, c->blk_shm, &wreq, 1u)) return false;
         done += take;
     }
     return true;
@@ -99,7 +101,7 @@ bool blk_sync(void* ctx) {
     sq.flags = abi::kSqeFlagShm;
     sq.aux[0] = c->blk_shm_id;
     sq.aux[1] = abi::kBlkSyncDrive;
-    const int32_t r = usr::call_service(*c->ring, sq);
+    const int32_t r = c->link.flush(sq);
     return r >= 0 || r == abi::kErrNotImpl;
 }
 
@@ -397,7 +399,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     const usr::MountArgs args(ring);
     const char* const at = args.at ? args.at : "/btrfs";
-    const int32_t dev = args.open(ring);
+    char dev_path[usr::kDevicePath]{};
+    const int32_t dev = args.open(ring, &dev_path);
     if (dev < 0 || !shm_buf) usr::exit(ring, 1);
 
     static BlkCtx blk{};
@@ -405,6 +408,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     blk.blk_fd = dev;
     blk.blk_shm_id = static_cast<uint32_t>(shm_id);
     blk.blk_shm = shm_buf;
+    if (!blk.link.init(ring, dev_path, args.open_flags(), dev)) usr::exit(ring, 1);
 
     static btrfs::BtrfsFs fs{};
     fs.io = btrfs::BtrfsBlockIo{

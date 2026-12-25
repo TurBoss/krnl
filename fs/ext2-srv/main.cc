@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/blk_link.h"
 #include "common/klog.h"
 #include "common/lru_cache.h"
 #include "common/fs_space.h"
@@ -41,6 +42,9 @@ constexpr uint32_t kExt2RunBytes    = 262144u;
 constexpr uint32_t kExt2RunBytes    = 65536u;
 #endif
 constexpr uint32_t kExt2ClientWindow = usr::kClientShmWindow;
+
+// The volume, which gets the next blk-srv when one ends
+usr::BlkLink g_blk;
 
 uint32_t read_rtc_epoch(abi::IoRing& ring) {
     static uint32_t s_cached_epoch = 0;
@@ -83,9 +87,8 @@ bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* s
     rd.aux[0] = shm_id;
     rd.offset = kSectorBounceOff;
     rd.aux[1] = static_cast<uint64_t>(part_sector) << 9;
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
-    if (r != 512) return false;
+    (void)ring;
+    if (g_blk.io(rd, nullptr) != 512) return false;
     for (size_t i = 0; i < 512; ++i) out[i] = static_cast<uint8_t>(shm_buf[kSectorBounceOff + i]);
     return true;
 }
@@ -108,15 +111,14 @@ bool blk_write_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* 
     wr.aux[0] = shm_id;
     wr.offset = kWriteOff;
     wr.aux[1] = static_cast<uint64_t>(part_sector) << 9;
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
-    if (r < 0) return false;
+    (void)ring;
+    if (g_blk.io(wr, in) < 0) return false;
     // Sync barrier against blk-srv before reusing SHM slot.
     abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
     sync.flags = abi::kSqeFlagShm;
     sync.aux[0] = shm_id;
     sync.offset = 0;
-    return usr::call_service(ring, sync) >= 0;
+    return g_blk.flush(sync) >= 0;
 }
 
 struct Ext2Fs {
@@ -223,7 +225,7 @@ struct Ext2Fs {
         sq.aux[0] = shm_id;
         sq.offset = kBlockBounceOff;
         sq.aux[1] = disk_offset(blk);
-        const int32_t r = usr::call_service(*ring, sq);
+        const int32_t r = g_blk.io(sq, is_write ? bounce : nullptr);
         if (r != static_cast<int32_t>(block_size)) return false;
         if (!is_write) {
             __builtin_memcpy(buf, bounce, block_size);
@@ -267,15 +269,13 @@ struct Ext2Fs {
         sq.aux[0] = run_shm_id;
         sq.offset = 0;
         sq.aux[1] = disk_offset(blk);
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
-        return r == static_cast<int32_t>(bytes);
+        return g_blk.io(sq, nullptr) == static_cast<int32_t>(bytes);
     }
 
     // Requests in run_buf, to or from the disk
     bool transfer(bool is_write, const usr::BlkBatchReq* reqs, size_t n) {
         if (!run_buf || (is_write && read_only)) return false;
-        if (!g_use_mem_disk) return usr::blk_batch_io(*ring, blk_fd, run_shm_id, reqs, n);
+        if (!g_use_mem_disk) return g_blk.batch(run_shm_id, run_buf, reqs, n);
         uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
         for (size_t i = 0; i < n; ++i) {
             const usr::BlkBatchReq& r = reqs[i];
@@ -294,7 +294,7 @@ struct Ext2Fs {
         sync.flags = abi::kSqeFlagShm;
         sync.aux[0] = shm_id;
         sync.aux[1] = abi::kBlkSyncDrive;
-        return usr::call_service(*ring, sync) >= 0;
+        return g_blk.flush(sync) >= 0;
     }
 
     // Cached block lbn of a file; on a miss, batches following uncached blocks up to end_lbn
@@ -356,7 +356,7 @@ struct Ext2Fs {
             }
         }
 
-        if (total_blocks > 1u && usr::blk_batch_io(*ring, blk_fd, run_shm_id, breqs, nruns)) {
+        if (total_blocks > 1u && g_blk.batch(run_shm_id, run_buf, breqs, nruns)) {
             for (size_t r = 0; r < nruns; ++r) {
                 for (uint32_t i = 0; i < runs[r].count; ++i) {
                     const uint32_t s = blk_cache.insert_or_acquire(runs[r].phys_start + i, [&](uint64_t old_blk, uint8_t* old_data) {
@@ -701,7 +701,7 @@ struct Ext2Fs {
                                    reinterpret_cast<uintptr_t>(&r), sizeof(r), 0, 303);
         q.flags = abi::kSqeFlagWaitReply;
         q.aux[1] = abi::kBlkDiscard;
-        if (usr::call_service(*ring, q) == abi::kErrNotImpl) trim_disabled = true;
+        if (g_blk.io(q, nullptr) == abi::kErrNotImpl) trim_disabled = true;
     }
 
     void note_trim(uint32_t blk, uint32_t n) {
@@ -1160,7 +1160,7 @@ struct Ext2Fs {
                         }
                     }
                     if (total_blks >= 2u) {
-                        if (!usr::blk_batch_io(*ring, blk_fd, run_shm_id, breqs, nruns)) return abi::kErrIo;
+                        if (!g_blk.batch(run_shm_id, run_buf, breqs, nruns)) return abi::kErrIo;
                         const size_t bytes = static_cast<size_t>(total_blks) * block_size;
                         __builtin_memcpy(dst + copied, run_buf, bytes);
                         copied += bytes;
@@ -1888,7 +1888,7 @@ struct Ext2Fs {
                     if (nomem_err) break;
                 }
                 if (nruns > 0) {
-                    if (!usr::blk_batch_io(*ring, blk_fd, run_shm_id, breqs, nruns)) {
+                    if (!g_blk.batch(run_shm_id, run_buf, breqs, nruns)) {
                         reply_status = abi::kErrIo;
                         break;
                     }
@@ -2109,7 +2109,7 @@ struct Ext2Fs {
                 used_blocks += run;
                 pos += run;
             }
-            if (!usr::blk_batch_io(*ring, blk_fd, run_shm_id, breqs, nreqs)) return false;
+            if (!g_blk.batch(run_shm_id, run_buf, breqs, nreqs)) return false;
             for (size_t k = batch_start; k < pos; ++k) {
                 blk_cache.mark_flushed(dirty[k].slot);
                 journal.wrote_home(dirty[k].blk);
@@ -2733,8 +2733,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const usr::MountArgs args(ring);
     const char* const at = args.at ? args.at : kRoot;
     const bool tftp = args.dev && usr::volume::same(args.dev, "tftp", 5, false);
-    const int32_t blk_fd = tftp ? -1 : args.open(ring);
+    char blk_path[usr::kDevicePath]{};
+    const int32_t blk_fd = tftp ? -1 : args.open(ring, &blk_path);
     if (args.dev && blk_fd < 0 && !args.root) usr::exit(ring, 1);
+    if (blk_fd >= 0 && !g_blk.init(ring, blk_path, args.open_flags(), blk_fd)) usr::exit(ring, 1);
 
     static Ext2Fs fs{};
     fs.ring = &ring;

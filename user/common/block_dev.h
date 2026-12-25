@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "common/blk_link.h"
 #include "common/disk_size.h"
 #include "common/parse_num.h"
 #include "common/ring_client.h"
@@ -54,6 +55,7 @@ struct BlockDev {
     uint64_t bytes = 0; // 0: unknown
     uint64_t start = 0; // first sector of a partition
     uint32_t sector = 512;
+    BlkLink link; // a new blk-srv gets the writes its predecessor may have lost
 
     // Exclusive: blk-srv refuses while a mounted file system has this or an overlapping disk or partition. Otherwise an error of the ABI
     int32_t open(const char* path, bool writable) {
@@ -63,9 +65,12 @@ struct BlockDev {
         shm_id = static_cast<uint32_t>(id);
         shm = reinterpret_cast<uint8_t*>(shm_map(ring, shm_id, kXferBytes));
         if (!shm) return abi::kErrNoMem;
-        fd = p9_open(ring, path, abi::kOpenRead | (writable ? abi::kOpenWrite : 0u) | abi::kOpenExclusive);
-        if (fd >= 0) bytes = disk_bytes(path, &start, &sector);
-        return fd < 0 ? fd : 0;
+        const uint32_t flags = abi::kOpenRead | (writable ? abi::kOpenWrite : 0u) | abi::kOpenExclusive;
+        fd = p9_open(ring, path, flags);
+        if (fd < 0) return fd;
+        if (!link.init(ring, path, flags, fd)) return abi::kErrNoMem;
+        bytes = disk_bytes(path, &start, &sector);
+        return 0;
     }
 
     bool open_or_tell(const char* program, const char* path, bool writable) {
@@ -80,9 +85,7 @@ struct BlockDev {
         sq.aux[0] = shm_id;
         sq.offset = 0;
         sq.aux[1] = off;
-        int32_t r = abi::kErrAgain;
-        while ((r = ring_call(ring, sq)) == abi::kErrAgain) ring_call(ring, make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 2));
-        return r;
+        return link.io(sq, op == abi::OpCode::kWrite ? shm : nullptr);
     }
 
     // Whole sectors
@@ -110,8 +113,7 @@ struct BlockDev {
         sync.flags = abi::kSqeFlagShm;
         sync.aux[0] = shm_id;
         sync.aux[1] = abi::kBlkSyncDrive;
-        int32_t r = abi::kErrAgain;
-        while ((r = ring_call(ring, sync)) == abi::kErrAgain) {}
+        const int32_t r = link.flush(sync);
         ring_call(ring, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 7));
         fd = -1;
         return r >= 0;

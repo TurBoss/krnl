@@ -311,3 +311,27 @@ To move device register I/O completely out of the HAL into standalone user-space
 - `kIpcRecvAny` hands out the messages of all endpoints of a server in the order of arrival. A read of one file thus
   sees what the same program wrote to another file of the server before, also when it did not wait for the write.
 - Test: `libctest serve`, part of the shell's `libctest` (`[sh] server_descriptors OK`). It needs the right to run servers.
+
+## blk-srv started again
+
+- `init` starts a core service that ended with an error again after 50 ms, twice as long with each further end up to 1 s, at most 5 times;
+  a service that ran for 60 s starts its count anew. Each start goes to the kernel log:
+  `[init] blk-srv #2 ended with 9, started again as #20 after 50 ms (1 of 5)`, and the last `[init] blk-srv ended 6 times, not started again`.
+  `init` looks at the core services at least once a second while it waits for requests. As uid 0, `echo restart blk-srv > /proc/svc` ends and
+  starts it at once.
+- Clients of blk-srv keep their descriptor with `usr::BlkLink` (`user/common/blk_link.h`): ext2-srv (ext2, ext3, ext4), btrfs-srv, fat-srv
+  (FAT, exFAT), hfs-srv, iso9660-srv, squashfs-srv, udf-srv, and the mkfs and fsck programs (`usr::BlockDev`). A request that fails with
+  `kErrReset` (the server ended) or `kErrInval` (no server of the path yet) opens the path again every 50 ms for up to 30 s, and `kDup2` puts
+  the new descriptor at the old number. The message `[blk] /dev/blk0p2: new server, writing 659 writes again` tells it.
+- blk-srv acknowledges writes of up to 4 KiB from its write-back cache, which ends with it. A writer therefore keeps a copy of each write that
+  was acknowledged since its last successful flush. After the reconnect it writes them again and flushes, and only then repeats the request that
+  failed. A flush in progress thus returns only once the writes before it are on the disk again, and a read in progress sees them. When the
+  copies exceed 4 MiB (`BlkLink::kLogLimit`), the link flushes by itself and drops them, so the bound does not depend on the size of the
+  cache of blk-srv. A server that ends again during the replay gets the whole copy anew; after 16 servers for one request it fails.
+- Not covered: kernel swap on a block device ends with its server (`swap_on_service_close()` in `kern/swap.cc`); cdda-srv, `cdburn`,
+  `bench_disk` and `vrtl` keep plain descriptors.
+- Tests: in `scripts/test-ext4-journal.cc` the volumes `ext4-blk-srv-ends`, `ext4-4k-blk-srv-ends` and `ext2-blk-srv-ends` end blk-srv after
+  random requests, also in the flush after a commit block, in other flushes and again during the replay, and lose the writes since the last
+  flush, all of them or the newer ones; the files, the states the requests allow, and `e2fsck` must agree. Without the replay these fail.
+  In QEMU, `blkload` (`tests/blkload.cc`, test image) writes and checks a pattern in files or, through `BlockDev`, on a device while blk-srv is
+  restarted, also twice at once and during an `fsync` of every 4 KiB; the files are checked again after a reboot, and `e2fsck` on the host.

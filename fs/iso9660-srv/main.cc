@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/fs_space.h"
+#include "common/blk_link.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/path_walk.h"
@@ -54,6 +55,7 @@ struct Iso9660Fs {
 
     abi::IoRing* ring;
     int32_t  blk_fd;
+    usr::BlkLink link;
     uint32_t shm_id;
     char*    shm_buf;
 
@@ -91,8 +93,7 @@ struct Iso9660Fs {
         sq.aux[0] = shm_id;
         sq.offset = static_cast<uint32_t>(victim) * 2048u;
         sq.aux[1] = static_cast<uint64_t>(lba) << 11; // 2048 bytes per ISO block
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
+        const int32_t r = link.io(sq, nullptr);
         if (r < 0) return nullptr;
         cache_valid[victim] = true;
         cache_lba[victim] = lba;
@@ -345,8 +346,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // Serves nothing but the volume that mount names.
     const usr::MountArgs args(ring);
     const char* const at = args.at ? args.at : "/iso";
-    const int32_t dev = args.open(ring);
-    if (dev < 0 || !fs.probe_and_mount(dev)) usr::exit(ring, 1);
+    char dev_path[usr::kDevicePath]{};
+    const int32_t dev = args.open(ring, &dev_path);
+    if (dev < 0 || !fs.link.init(ring, dev_path, args.open_flags(), dev) || !fs.probe_and_mount(dev)) usr::exit(ring, 1);
     fs.blk_fd = dev;
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),

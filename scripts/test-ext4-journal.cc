@@ -92,6 +92,43 @@ int run(const std::string& cmd, std::string* out = nullptr) {
     return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
 }
 
+// --- blk-srv ends and is started again: what its cache held since the last flush may be lost ---
+
+struct Crashes {
+    bool on = false, dead = false;
+    uint32_t per = 0;           // one in so many requests ends the server
+    uint32_t refuse = 0, again = 0; // opens before the successor serves; requests until it ends too
+    bool after_commit = false;  // the last write was a commit block of the journal
+    std::vector<std::pair<uint64_t, Bytes>> unflushed; // contents before the writes since the last flush
+    unsigned count = 0, in_flush = 0, commit_flush = 0, twice = 0, lost = 0;
+} g_crash;
+
+constexpr int32_t kFdNewDisk = 23;
+
+// Whether this request finds the server ended
+bool crashes(bool flush) {
+    Crashes& c = g_crash;
+    if (!c.on) return false;
+    if (c.dead) return true;
+    const bool again = c.again && --c.again == 0;
+    bool now = again;
+    if (now) ++c.twice;
+    if (!now && flush && c.after_commit && pick(4) == 0) now = true, ++c.commit_flush;
+    if (!now && c.per && pick(c.per) == 0) now = true;
+    if (!now) return false;
+    ++c.count;
+    c.in_flush += flush;
+    // The cache wrote back the older writes or none
+    const size_t keep = pick(2) ? 0 : pick(static_cast<uint32_t>(c.unflushed.size()) + 1);
+    for (size_t i = c.unflushed.size(); i-- > keep;) memcpy(g_disk.mem + c.unflushed[i].first, c.unflushed[i].second.data(), c.unflushed[i].second.size());
+    c.lost += static_cast<unsigned>(c.unflushed.size() - keep);
+    c.unflushed.clear();
+    c.dead = true;
+    c.refuse = pick(3);
+    c.again = !again && pick(3) == 0 ? 1 + pick(8) : 0; // once more, likely in the replay
+    return true;
+}
+
 // --- The kernel, as far as the server uses it ---
 
 std::map<uint32_t, Bytes*> g_shm;
@@ -147,8 +184,13 @@ bool kernel(const abi::Sqe& q, int32_t& r) {
     case abi::OpCode::kOpen: {
         const std::string path(at, q.len);
         r = path == "/proc/args" ? kFdArgs : path == "/dev/blk0" ? kFdDisk : path == "/proc/meminfo" ? kFdMem : path == "/dev/klog" ? kFdLog : abi::kErrNoEnt;
+        if (r == kFdDisk && g_crash.dead) r = g_crash.refuse ? (--g_crash.refuse, abi::kErrNoEnt) : kFdNewDisk;
         return true;
     }
+    case abi::OpCode::kDup2:
+        CHECK(q.handle == static_cast<uint32_t>(kFdNewDisk) && q.op_flags == static_cast<uint32_t>(kFdDisk) && g_crash.dead);
+        g_crash.dead = false;
+        return r = kFdDisk, true;
     case abi::OpCode::kShmCreate:
         r = static_cast<int32_t>(g_shm.size()) + 1;
         g_shm[static_cast<uint32_t>(r)] = new Bytes(q.len);
@@ -180,7 +222,10 @@ bool kernel(const abi::Sqe& q, int32_t& r) {
             return true;
         }
         if (q.handle != kFdDisk) return false;
+        if (crashes(q.len == 0)) return r = abi::kErrReset, true;
         if (q.len == 0) {
+            g_crash.unflushed.clear();
+            g_crash.after_commit = false;
             if (g_disk.trace && q.aux[1] == abi::kBlkSyncDrive) g_disk.trace->push_back({true, 0, {}, g_disk.op, g_disk.synced});
             return r = 0, true;
         }
@@ -193,7 +238,12 @@ bool kernel(const abi::Sqe& q, int32_t& r) {
         if (q.handle != kFdDisk) return false;
         if (q.aux[1] == abi::kBlkDiscard && !(q.flags & abi::kSqeFlagShm)) return r = abi::kErrNotImpl, true;
         if (q.aux[1] > g_disk.bytes || q.len > g_disk.bytes - q.aux[1]) return r = abi::kErrInval, true;
+        if (crashes(false)) return r = abi::kErrReset, true;
         const uint8_t* data = g_shm.at(static_cast<uint32_t>(q.aux[0]))->data() + q.offset;
+        if (g_crash.on) {
+            g_crash.unflushed.push_back({q.aux[1], Bytes(g_disk.mem + q.aux[1], g_disk.mem + q.aux[1] + q.len)});
+            g_crash.after_commit = q.len >= 1024 && abi::rd_be32(data) == jbd2::kMagic && abi::rd_be32(data + jbd2::kHdrType) == jbd2::kCommit;
+        }
         if (g_disk.trace) g_disk.trace->push_back({false, q.aux[1], Bytes(data, data + q.len), g_disk.op, g_disk.synced});
         g_disk.store(q.aux[1], data, q.len);
         g_disk.written += q.len;
@@ -322,6 +372,7 @@ struct Mounted {
         usr::ring_init(ring);
         fs->ring = &ring;
         fs->blk_fd = kFdDisk;
+        CHECK(g_blk.init(ring, "/dev/blk0", abi::kOpenRead | abi::kOpenWrite | abi::kOpenExclusive, kFdDisk));
         fs->shm_id = 1001, fs->run_shm_id = 1002;
         g_shm[1001] = new Bytes(kExt2ShmBytes), g_shm[1002] = new Bytes(kExt2RunBytes);
         fs->shm_buf = reinterpret_cast<char*>(g_shm[1001]->data());
@@ -618,6 +669,7 @@ struct Volume {
     uint32_t pages;      // memory of the machine, which sets the size of the cache
     uint32_t steps, max_file;
     bool journal, full;
+    uint32_t crash_per = 0; // one in so many disk requests ends blk-srv
 };
 constexpr Volume kVolumes[] = {
     {"ext4-1k", "-t ext4 -b 1024 -J size=1", "24M", 1024, 900, 300000, true, false},
@@ -630,6 +682,9 @@ constexpr Volume kVolumes[] = {
     {"ext4-fast-commit", "-t ext4 -b 4096 -J size=8 -O fast_commit", "64M", 65536, 500, 300000, true, false},
     {"ext4-no-journal", "-t ext4 -b 1024 -O ^has_journal", "24M", 1024, 900, 300000, false, false},
     {"ext2", "-t ext2 -b 1024", "24M", 1024, 900, 300000, false, false},
+    {"ext4-blk-srv-ends", "-t ext4 -b 1024 -J size=1", "24M", 1024, 900, 300000, true, false, 150},
+    {"ext4-4k-blk-srv-ends", "-t ext4 -b 4096 -J size=4", "64M", 1024, 900, 400000, true, false, 100},
+    {"ext2-blk-srv-ends", "-t ext2 -b 1024", "24M", 1024, 900, 300000, false, false, 150},
 };
 
 std::string image(const char* name, const char* what = "") { return g_dir + "/" + name + what + ".img"; }
@@ -1153,6 +1208,8 @@ void test_volume(const Volume& v, uint32_t cuts) {
         c.now().inodes[1] = s.inodes[s.names["lost+found"]];
         c.next_ino = 2;
     }
+    g_crash = {};
+    g_crash.on = v.crash_per != 0, g_crash.per = v.crash_per;
     std::thread server([] { ext2_server_start(0); });
     {
         std::unique_lock lk(g_lock);
@@ -1183,6 +1240,14 @@ void test_volume(const Volume& v, uint32_t cuts) {
     }
     server.join();
     CHECK(g_status == 7);
+    if (g_crash.on) {
+        printf("%s: blk-srv ended %u times, %u in a flush, %u in the flush of a commit, %u times in the replay, %u writes lost\n", v.name, g_crash.count,
+               g_crash.in_flush, g_crash.commit_flush, g_crash.twice, g_crash.lost);
+        CHECK(g_crash.count > 0 && g_crash.twice > 0 && g_crash.lost > 0 && (!v.journal || (g_crash.in_flush > 0 && g_crash.commit_flush > 0)));
+        CHECK(g_blk.reconnects() >= g_crash.count);
+        CHECK(!g_crash.dead);
+        g_crash.on = false;
+    }
     g_disk.trace = nullptr;
 
     std::string why;

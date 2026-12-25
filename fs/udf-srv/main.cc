@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/fs_space.h"
+#include "common/blk_link.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/path_walk.h"
@@ -200,6 +201,7 @@ struct UdfEntry {
 struct UdfFs {
     abi::IoRing* ring;
     int32_t  blk_fd;
+    usr::BlkLink link;
     uint32_t shm_id;
     char*    shm_buf;
 
@@ -282,8 +284,7 @@ struct UdfFs {
         sq.aux[0] = shm_id;
         sq.offset = static_cast<uint32_t>(victim) * kSlotSize;
         sq.aux[1] = byte_off;
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
+        const int32_t r = link.io(sq, nullptr);
         if (r < static_cast<int32_t>(len)) return nullptr;
         cache_valid[victim] = true;
         cache_off[victim] = byte_off;
@@ -965,7 +966,7 @@ struct UdfFs {
                             size_t rlen = (in_sec + rem + 511u) & ~static_cast<size_t>(511u);
                             if (rlen > kBulkBytes) rlen = kBulkBytes;
                             const usr::BlkBatchReq req{false, kBulkOff, sec_off, static_cast<uint32_t>(rlen)};
-                            if (!usr::blk_batch_io(*ring, blk_fd, shm_id, &req, 1u)) return copied + done;
+                            if (!link.batch(shm_id, nullptr, &req, 1u)) return copied + done;
                             size_t take = rlen - in_sec;
                             if (take > rem) take = rem;
                             __builtin_memcpy(dst + copied + done, shm_buf + kBulkOff + in_sec, take);
@@ -1153,8 +1154,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // Serves nothing but the volume that mount names.
     const usr::MountArgs args(ring);
     const char* const at = args.at ? args.at : "/udf";
-    const int32_t dev = args.open(ring);
-    if (dev < 0 || !fs.probe_and_mount(dev)) usr::exit(ring, 1);
+    char dev_path[usr::kDevicePath]{};
+    const int32_t dev = args.open(ring, &dev_path);
+    if (dev < 0 || !fs.link.init(ring, dev_path, args.open_flags(), dev) || !fs.probe_and_mount(dev)) usr::exit(ring, 1);
     fs.blk_fd = dev;
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),

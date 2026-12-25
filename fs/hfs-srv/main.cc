@@ -4,6 +4,7 @@
 
 #include "common/fs_space.h"
 #include "common/lru_cache.h"
+#include "common/blk_link.h"
 #include "common/mount_args.h"
 #include "abi/endian.h"
 #include "abi/ring.h"
@@ -36,6 +37,7 @@ struct HfsState {
     int32_t   blk_fd = -1;
     uint32_t  blk_shm_id = 0;
     uint8_t*  blk_shm = nullptr;
+    usr::BlkLink link;
     bool      mounted = false;
     uint32_t  block_size = 4096u;
     uint32_t  total_blocks = 0u;
@@ -49,7 +51,7 @@ struct HfsState {
 HfsState g_hfs{};
 usr::BlockLruCache g_nodes; // of the catalog
 
-bool blk_read_sectors(abi::IoRing& ring, uint32_t lba, uint32_t count, uint8_t* out) {
+bool blk_read_sectors(abi::IoRing&, uint32_t lba, uint32_t count, uint8_t* out) {
     if (g_hfs.blk_fd < 0 || !g_hfs.blk_shm) return false;
     uint32_t done = 0;
     while (done < count) {
@@ -61,8 +63,7 @@ bool blk_read_sectors(abi::IoRing& ring, uint32_t lba, uint32_t count, uint8_t* 
         sqe.offset = 0; // shm_offset
         sqe.aux[0] = g_hfs.blk_shm_id;
         sqe.aux[1] = static_cast<uint64_t>(lba + done) << 9; // byte offset
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(ring, sqe);
+        const int32_t r = g_hfs.link.io(sqe, nullptr);
         if (r < 0) return false;
         for (uint32_t i = 0; i < chunk * 512u; ++i) out[done * 512u + i] = g_hfs.blk_shm[i];
         done += chunk;
@@ -374,7 +375,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // Serves nothing but the volume that mount names.
     const usr::MountArgs args(ring);
     const char* const at = args.at ? args.at : "/hfs";
-    if (!probe_hfs_dev(ring, args.open(ring))) usr::exit(ring, 1);
+    char dev_path[usr::kDevicePath]{};
+    const int32_t dev = args.open(ring, &dev_path);
+    if (dev < 0 || !g_hfs.link.init(ring, dev_path, args.open_flags(), dev) || !probe_hfs_dev(ring, dev)) usr::exit(ring, 1);
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |

@@ -324,9 +324,9 @@ struct BlkBatchReq {
 
 // Submits 1..count SHM kRead/kWrite SQEs on an open block/service fd in chunks of up to
 // (abi::kRingCapacity - 1) SQEs per sys_ring_enter using kernel try_open_fd_io_batch().
-// Returns true iff every request completed with result == len.
+// Returns true iff every request completed with result == len; err gets the result of a failed one.
 inline bool blk_batch_io(abi::IoRing& ring, int32_t fd, uint32_t shm_id,
-                         const BlkBatchReq* reqs, size_t count) {
+                         const BlkBatchReq* reqs, size_t count, int32_t* err = nullptr) {
     if (!reqs || count == 0) return true;
     constexpr size_t kMaxChunk = abi::kRingCapacity - 1u;
     constexpr uint64_t kTagBase = 0x52420000ULL;
@@ -341,7 +341,10 @@ inline bool blk_batch_io(abi::IoRing& ring, int32_t fd, uint32_t shm_id,
             sq.offset = r.shm_offset;
             sq.aux[0] = shm_id;
             sq.aux[1] = r.file_offset;
-            if (call_service(ring, sq) != static_cast<int32_t>(r.len)) return false;
+            if (const int32_t res = call_service(ring, sq); res != static_cast<int32_t>(r.len)) {
+                if (err) *err = res;
+                return false;
+            }
             ++pos;
             continue;
         }
@@ -363,7 +366,10 @@ inline bool blk_batch_io(abi::IoRing& ring, int32_t fd, uint32_t shm_id,
             while (ring_pop_cqe(ring, cqe)) {
                 if (cqe.user_data >= kTagBase && cqe.user_data < kTagBase + n) {
                     const size_t idx = static_cast<size_t>(cqe.user_data - kTagBase);
-                    if (cqe.result != static_cast<int32_t>(reqs[pos + idx].len)) ok = false;
+                    if (cqe.result != static_cast<int32_t>(reqs[pos + idx].len)) {
+                        if (err && ok) *err = cqe.result;
+                        ok = false;
+                    }
                     ++got;
                 }
             }
