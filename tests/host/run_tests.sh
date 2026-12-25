@@ -169,6 +169,8 @@ built bcm_pwm tests/host/bcm-pwm/build.sh && check bcm_pwm objs/host/bcm-pwm/bcm
 built bcm_hdmi tests/host/bcm-hdmi/build.sh && check bcm_hdmi objs/host/bcm-hdmi/bcm_hdmi_test
 # CI20: clock, supplies and reset of the Wi-Fi chip against register models
 built ci20_wifi_power tests/host/ci20-wifi-power/build.sh && check ci20_wifi_power objs/host/ci20-wifi-power/ci20_wifi_power_test
+# DWC2 USB host: all transfer types, split transactions, errors and unplugging against a register model
+built dwc2 tests/host/dwc2-test/build.sh && check dwc2 objs/host/dwc2-test/dwc2_test
 # AGP: the GART chipset entries of the kernel against register models
 built agp_gart tests/host/agp-gart/build.sh && check agp_gart objs/host/agp-gart/agp_gart_test
 # Open Firmware: the device tree flattener against synthetic trees

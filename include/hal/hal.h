@@ -165,6 +165,7 @@ struct PlatformDevice {
     uint32_t map_flags = kMapDevice; // of phys, as PlatformRegion::map_flags
     const PlatformRegion* regions = nullptr;
     uint32_t region_count = 0;
+    uint64_t dma_offset = 0; // bus address of the device's DMA minus the physical one
 };
 
 // Platform-normalized boot information passed from the pre-loaded HAL to the microkernel. HAL and kernel are linked

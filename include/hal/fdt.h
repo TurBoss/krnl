@@ -806,4 +806,16 @@ inline bool find_memory(const FdtView& fdt, uint64_t expected_base, uint64_t min
     return found;
 }
 
+// The lowest address of the RAM
+inline bool find_memory_base(const FdtView& fdt, uint64_t& out_base) {
+    bool found = false;
+    fdt.walk([&](const Node& n) {
+        uint64_t base = 0, size = 0;
+        if (!n.device_type || !detail::str_eq(n.device_type, "memory") || !n.get_reg(0, base, size) || !size) return;
+        if (!found || base < out_base) out_base = base;
+        found = true;
+    });
+    return found;
+}
+
 } // namespace hal::fdt

@@ -98,6 +98,19 @@ void usb_dma_free(uintptr_t va) {
     }
 }
 
+void usb_dma_sync(const UsbHcd* hcd, uintptr_t va, uint32_t len) {
+    if (hcd->dma_syncs && len) (void)usr::ring_call(*hcd->ring, usr::make_sqe(abi::OpCode::kAdvise, 0, va, len, abi::kAdvCacheFlush, 204));
+}
+
+bool usb_dma_can_sync(abi::IoRing& ring) {
+    uint64_t pa = 0;
+    const uintptr_t va = usb_dma_alloc(ring, 64u, &pa);
+    if (!va) return false;
+    const bool can = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kAdvise, 0, va, 64u, abi::kAdvCacheFlush, 204)) == abi::kErrOk;
+    usb_dma_free(va);
+    return can;
+}
+
 void usb_pipe_endpoint(UsbPipe* p, const UsbDevice& dev, uint8_t ep, bool is_in, uint16_t max_pkt) {
     p->dev_addr    = dev.addr;
     p->speed       = dev.speed;
@@ -155,6 +168,7 @@ bool usb_pipe_submit(UsbHcd* hcd, UsbPipe* p, uint32_t buf, uint32_t len, uint32
     if (p->tail - p->head >= p->slots || (buf != kNoBuf && (buf >= p->bufs || len > p->buf_size)) || stream > p->streams ||
         (p->streams && !stream)) return false;
     p->slot(p->tail) = UsbXfer{buf, buf == kNoBuf ? 0u : len, 0u, XferState::kPending, static_cast<uint16_t>(stream)};
+    if (hcd->dma_syncs && buf != kNoBuf) usb_dma_sync(hcd, reinterpret_cast<uintptr_t>(p->data(buf)), len);
     hcd->pipe_queue(hcd, p, p->tail++);
     return true;
 }
@@ -163,6 +177,7 @@ bool usb_pipe_next(UsbHcd* hcd, UsbPipe* p, UsbXfer* out) {
     if (p->head == p->done) hcd->pipe_poll(hcd, p);
     if (p->head == p->done) return false;
     *out = p->slot(p->head++);
+    if (hcd->dma_syncs && p->is_in && out->buf != kNoBuf) usb_dma_sync(hcd, reinterpret_cast<uintptr_t>(p->data(out->buf)), out->len);
     return true;
 }
 

@@ -386,7 +386,7 @@ static int32_t platform_map(Task* t, const hal::PlatformDevice& dev, uint64_t ph
     if (rc != abi::kErrOk) return rc;
     abi::PlatformDevInfo info{.mmio_va = va + offset, .mmio_size = static_cast<uint32_t>(size), .irq = dev.irq,
                              .kind = dev.kind, .mac = {}, .reserved = {}, .clock_hz = dev.clock_khz * 1000u,
-                             .compat = {}, .mmio_phys = phys};
+                             .compat = {}, .mmio_phys = phys, .dma_offset = dev.dma_offset};
     for (size_t i = 0; i < sizeof(info.mac); ++i) info.mac[i] = dev.mac[i];
     for (size_t i = 0; i < sizeof(info.compat); ++i) info.compat[i] = dev.compat[i];
     info.compat[sizeof(info.compat) - 1u] = '\0';

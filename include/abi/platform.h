@@ -139,8 +139,9 @@ struct PlatformDevInfo {
     uint32_t clock_hz; // Module input clock, or zero if unspecified.
     char compat[32];   // Matched Devicetree compatible string (NUL-terminated, empty if static).
     uint64_t mmio_phys; // Physical address of the first reg entry, which mmio_va maps.
+    uint64_t dma_offset; // The device reaches physical address p at p + dma_offset.
 };
-static_assert(sizeof(PlatformDevInfo) == 72 && offsetof(PlatformDevInfo, mmio_phys) == 64);
+static_assert(sizeof(PlatformDevInfo) == 80 && offsetof(PlatformDevInfo, dma_offset) == 72);
 
 // In/out block of kDevMapPlatformCall; data/data_len: a buffer the op reads or fills, at most kPlatformCallDataMax bytes.
 struct PlatformCall {

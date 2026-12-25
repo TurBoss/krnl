@@ -302,6 +302,7 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"generic-ehci",                  abi::kPlatformEhci},
     {"rockchip,rk3326-usb",           abi::kPlatformDwc2},
     {"rockchip,rk3066-usb",           abi::kPlatformDwc2},
+    {"brcm,bcm2708-usb",              abi::kPlatformDwc2}, // device trees of the firmware
     {"brcm,bcm2835-usb",              abi::kPlatformDwc2},
     {"brcm,bcm2708-usb",              abi::kPlatformDwc2}, // in the trees of the firmware
     {"snps,dwc2",                     abi::kPlatformDwc2},
@@ -501,6 +502,8 @@ inline size_t discover_platform_devices(const FdtView& fdt, hal::PlatformDevice*
                                         size_t& count, AcceptFn&& accept_fn) {
     if (!out || max_devs == 0) return 0;
     size_t added = 0;
+    uint64_t ram = 0;
+    (void)find_memory_base(fdt, ram);
     fdt.walk([&](const Node& n) {
         if (!n.is_okay()) return;
         const char* matched = nullptr;
@@ -524,6 +527,7 @@ inline size_t discover_platform_devices(const FdtView& fdt, hal::PlatformDevice*
         dev.clock_khz = hz / 1000u;
         copy_compat_str(dev.compat, matched);
         dev.fdt_node = n.offset + 1u;
+        dev.dma_offset = n.translate_dma_addr(ram) - ram;
 
         if (!accept_fn(n, dev)) return;
 
