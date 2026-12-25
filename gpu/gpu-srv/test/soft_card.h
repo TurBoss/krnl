@@ -97,6 +97,7 @@ inline void card_caps(fb::FbDev*, abi::PipeCaps& c) {
     c.env_ops = 0xff;
     if (!g_full) return;
     c.features |= abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.max_tex3d_size = 256, c.max_cube_size = 2048;
     c.max_point_size = c.max_line_width = __builtin_bit_cast(uint32_t, 64.0f);
     c.blend_src = c.blend_dst = (1u << static_cast<uint32_t>(abi::PipeBlendFactor::kSrc1Color)) - 1, c.blend_eqs = 0x1f, c.stencil_ops = 0xff, c.tex_wraps = 0x3f;

@@ -529,6 +529,9 @@ constexpr uint32_t kPipeFeat2ProgramBatch = 1u << 23;
 constexpr uint32_t kPipeFeat2FragmentStorage = 1u << 24;
 // sRGB targets encode from and blend in linear space (GL_FRAMEBUFFER_SRGB); without it they take stored values
 constexpr uint32_t kPipeFeat2SrgbRender = 1u << 25;
+// Slices of 3D textures can be drawn to directly; without it libGL draws them through a render target and a copy back
+// (for layouts that interleave z, as NV2x-NV4x Morton boxes; drivers with linear or tiled 3D slices set it)
+constexpr uint32_t kPipeFeat2Tex3dTarget = 1u << 26;
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {

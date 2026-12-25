@@ -1030,6 +1030,20 @@ void case_textures() {
     np.target = abi::PipeTexTarget::k2D, np.width = 12, np.depth = 1;
     check((pc.features & abi::kPipeFeatTexCompressed) && !dev()->pipe_tex_size(dev(), d3) && (g_cfg->curie || !dev()->pipe_tex_size(dev(), np)),
           "DXT caps and layouts");
+    // a slice of a swizzled 3D texture is no colour target: no kPipeFeat2Tex3dTarget (libGL draws through a copy) and
+    // a clear into one declines
+    P::Texture v3;
+    v3.fmt = PipeFmt::kB8G8R8A8Unorm, v3.target = abi::PipeTexTarget::k3D, v3.width = v3.height = 8, v3.depth = 4, v3.levels = 1, v3.driver_layout = true;
+    const uint64_t vb = dev()->pipe_tex_size(dev(), v3);
+    P::State vs;
+    vs.ncolor = 1;
+    P::Surface& sl = vs.color[0];
+    sl.fmt = v3.fmt, sl.target = v3.target, sl.width = sl.tex_width = 8, sl.height = sl.tex_height = 8, sl.depth = 4, sl.layer = 1;
+    sl.mem = {alloc(vb, 128), vb};
+    P::Clear vc;
+    vc.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+    check((pc.features & abi::kPipeFeatTex3d) && !(pc.features2 & abi::kPipeFeat2Tex3dTarget) && vb && !dev()->pipe_clear(dev(), vs, vc),
+          "3D texture slices as colour targets");
 }
 
 // Wrap modes with coordinates beyond [0, 1]: repeats, edge, border colours, GL_CLAMP and the NV4x mirror clamp to

@@ -1007,6 +1007,7 @@ void cpu_views_end(FbDev* self) {
 void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     const auto* d = reinterpret_cast<const R300Dev*>(self);
     c.features = abi::kPipeFeatHw | abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexCompressed | abi::kPipeFeatTex3d;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     if (self->pipe_draw) {
         // the fragment programs without flow control; depth compare in the program
         // sRGB textures through TX_FORMAT1.GAMMA; no sRGB targets: US_OUT_FMT has C4_10_GAMMA only, no linear blending
