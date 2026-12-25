@@ -6,6 +6,7 @@
 
 #include "common/mem.h"
 #include "core/shader/fmath.h"
+#include "core/util/line_vs.h"
 #include "core/util/prim_aa.h"
 #include "core/util/sw_fmt.h"
 #include "drivers/apple-agx/format.h"
@@ -95,7 +96,8 @@ bool same_key(const Key& v, const Key& k) {
         v.alpha_to_coverage != k.alpha_to_coverage || v.alpha_to_one != k.alpha_to_one || v.samples != k.samples ||
         v.sample_mask != k.sample_mask || v.depth_never != k.depth_never || v.img_slice != k.img_slice ||
         v.two_side != k.two_side || v.clamp_color != k.clamp_color || v.poly_stipple != k.poly_stipple ||
-        v.point_smooth != k.point_smooth || v.link.size() != k.link.size() || !same_so(v.so, k.so))
+        v.point_smooth != k.point_smooth || v.line_vs != k.line_vs || v.line_flags != k.line_flags ||
+        v.line_fs != k.line_fs || v.line_flat != k.line_flat || v.link.size() != k.link.size() || !same_so(v.so, k.so))
         return false;
     for (uint32_t i = 0; i < kMaxAttribs; ++i)
         if (!same_attrib(v.attribs[i], k.attribs[i])) return false;
@@ -116,6 +118,7 @@ bool copy_key(Key& d, const Key& k) {
     d.img_slice = k.img_slice, d.alpha_to_coverage = k.alpha_to_coverage, d.alpha_to_one = k.alpha_to_one;
     d.depth_never = k.depth_never, d.two_side = k.two_side, d.clamp_color = k.clamp_color;
     d.poly_stipple = k.poly_stipple, d.point_smooth = k.point_smooth;
+    d.line_vs = k.line_vs, d.line_flags = k.line_flags, d.line_fs = k.line_fs, d.line_flat = k.line_flat;
     d.so.vpp = k.so.vpp, d.so.prim = k.so.prim, d.so.flat_first = k.so.flat_first, d.so.index_bytes = k.so.index_bytes;
     d.so.nbuf = k.so.nbuf, d.so.run_steps = k.so.run_steps;
     bool ok = true;
@@ -123,6 +126,16 @@ bool copy_key(Key& d, const Key& k) {
     for (const SoDecl& sd : k.so.decls) ok &= d.so.decls.push(sd);
     return ok;
 }
+
+// The first constant buffer binding a module leaves free
+uint16_t free_binding(const sh::Module& m) {
+    uint16_t b = 0;
+    for (const sh::ConstBuf& cb : m.cbufs)
+        if (cb.binding >= b) b = static_cast<uint16_t>(cb.binding + 1);
+    return b;
+}
+// Window positions of line_vs() on the grid of 1/256 pixel (UNVERIFIED: the rasterizer's subpixel bits)
+constexpr uint32_t kLineSubpixelBits = 8;
 
 // Compiled once per key; compile errors stay cached so that later draws decline at once
 Variant* variant(const Gpu& g, Shader& s, const sh::Module& m, const Key& k, const char** why) {
@@ -143,6 +156,19 @@ Variant* variant(const Gpu& g, Shader& s, const sh::Module& m, const Key& k, con
         const sh::Module* src = &m;
         if (k.point_smooth) {
             if (!gpu::core::util::point_aa_fs(m, pm)) v->prog.error = "smooth point fragment shader";
+            src = &pm;
+        }
+        if (k.line_vs) {
+            gpu::core::util::LineVs o;
+            o.quad = k.line_vs == 6, o.halfz = k.line_flags & kLineHalfZ, o.zclip = k.line_flags & kLineZClip;
+            o.first = k.line_flags & kLineFirst, o.flat = k.line_flat;
+            o.subpixel_bits = kLineSubpixelBits, o.binding = free_binding(m);
+            if (!gpu::core::util::line_vs(m, o, pm)) v->prog.error = "smooth or stippled line vertex shader";
+            src = &pm;
+        }
+        if (k.line_fs) {
+            uint16_t b = 0;
+            if (!gpu::core::util::line_fs(m, k.line_fs & 1, k.line_fs & 2, pm, &b)) v->prog.error = "smooth or stippled line fragment shader";
             src = &pm;
         }
         if (!v->prog.error && !compile(*src, k, v->prog) && !v->prog.error) v->prog.error = "shader compile";
@@ -703,6 +729,7 @@ struct Remap {
     const pp::Draw* src = nullptr;
     SoArgs so;
     uint8_t run_steps = 0;
+    uint8_t line = 0, line_fs = 0; // line_draw(): Key::line_vs and Key::line_fs
 };
 // grid: compute, the address of the dispatch's three u32 workgroup counts
 bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp::Draw& d, const Program& p,
@@ -1122,10 +1149,11 @@ bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     if (st.rs.clip_mask >> 8) return fail(why, "clip distances past 8");
     if (st.ds.bounds) return fail(why, "depth bounds");
     if (st.zs.valid() && !zs_target(st.zs)) return fail(why, "depth/stencil target not in the driver layout");
-    if (is_lines(d.prim) || poly_lines(st, d.prim)) {
-        if (st.rs.flags & abi::kPipeRsLineSmooth) return fail(why, "smooth lines");
-        if (st.rs.flags & abi::kPipeRsLineStipple) return fail(why, "line stipple");
-    }
+    // Lines draw these through line_draw(); smooth lines on multisampled rasterization are the rasterizer's
+    if (poly_lines(st, d.prim) && (st.rs.flags & (abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple)))
+        return fail(why, "smooth or stippled polygon edges");
+    if (is_lines(d.prim) && (st.rs.flags & abi::kPipeRsLineStipple)) return fail(why, "line stipple");
+    if (is_lines(d.prim) && (st.rs.flags & abi::kPipeRsLineSmooth) && !ms_raster(st)) return fail(why, "smooth lines");
     const uint32_t ns = pp::target_samples(st);
     if (ns != 1 && ns != 2 && ns != 4) return fail(why, "sample count");
     // Round points on multisample rasterization cover the samples inside their circle (GL 2.1 section 3.3.3)
@@ -1169,6 +1197,29 @@ bool writes_memory(const sh::Module& m) {
     return false;
 }
 
+// line_fs() of a fragment shader by Key::line_fs, kept with it
+const sh::Module* line_fs_module(Shader& s, const sh::Module& m, uint8_t lf) {
+    sh::Module*& c = s.line_fs[lf - 1];
+    if (!c) {
+        c = usr::make<sh::Module>();
+        uint16_t b = 0;
+        if (c && !gpu::core::util::line_fs(m, lf & 1, lf & 2, *c, &b)) usr::destroy(c), c = nullptr;
+    }
+    return c;
+}
+
+// Outputs the fragment shader takes flat: line_vs() gives every corner the provoking end's
+bool line_flat(const sh::Module& vs, const gpu::Vec<sh::Io>& link, uint64_t& flat) {
+    flat = 0;
+    for (uint32_t k = 0; k < vs.outputs.size(); ++k)
+        for (const sh::Io& l : link) {
+            if (l.interp != sh::Interp::kFlat || l.sem != vs.outputs[k].sem || l.index != vs.outputs[k].index) continue;
+            if (k >= 64) return false;
+            flat |= uint64_t{1} << k;
+        }
+    return true;
+}
+
 bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr, const char** why, const Remap* rm = nullptr) {
     if (!state_ok(st, d, why) || !tib_of(st, pr.tib, why)) return false;
     Shader& vs = *reinterpret_cast<Shader*>(st.vs);
@@ -1177,7 +1228,10 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     const bool flat_colors = st.rs.flags & abi::kPipeRsFlatShade;
     const uint8_t cm = cull_mask(*st.vs_ir);
     const uint8_t two = st.rs.flags & abi::kPipeRsTwoSide ? two_side_colors(*st.vs_ir, *st.fs_ir) : 0;
-    if (!fs_link(*st.fs_ir, flat_colors, cm, two, pr.link)) return fail(why, "out of memory");
+    const uint8_t lf = rm ? rm->line_fs : 0;
+    const sh::Module* fsm = lf ? line_fs_module(fs, *st.fs_ir, lf) : st.fs_ir;
+    if (!fsm) return fail(why, "smooth or stippled line fragment shader");
+    if (!fs_link(*fsm, flat_colors, cm, two, pr.link)) return fail(why, "out of memory");
     Key vk;
     if (!vs_key(st, *st.vs_ir, vk, why)) return false;
     // Points, also of polygons in point mode
@@ -1191,6 +1245,13 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
         vk.so.vpp = static_cast<uint8_t>(so_vpp(rm->src->prim)), vk.so.prim = rm->src->prim;
         vk.so.flat_first = st.rs.flags & abi::kPipeRsFlatFirst, vk.so.run_steps = rm->run_steps;
         vk.so.index_bytes = static_cast<uint8_t>(rm->src->indexed ? st.ib.index_bytes : 0);
+        vk.line_vs = rm->line;
+    }
+    if (vk.line_vs) {
+        const uint32_t f = st.rs.flags;
+        vk.line_flags = static_cast<uint8_t>((f & abi::kPipeRsClipHalfZ ? kLineHalfZ : 0) | (f & abi::kPipeRsDepthClamp ? 0 : kLineZClip) |
+                                             (f & abi::kPipeRsFlatFirst ? kLineFirst : 0));
+        if (!line_flat(*st.vs_ir, pr.link, vk.line_flat)) return fail(why, "line outputs");
     }
     bool ok = true;
     for (const sh::Io& l : pr.link) ok &= vk.link.push(l);
@@ -1203,6 +1264,7 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     fk.cull_mask = cm;
     fk.two_side = two;
     fk.clamp_color = st.rs.flags & abi::kPipeRsClampFragColor;
+    fk.line_fs = lf;
     if ((st.rs.flags & abi::kPipeRsPolyStipple) && !is_points(d.prim) && !is_lines(d.prim))
         fk.poly_stipple = static_cast<uint8_t>((st.rs.poly_front == abi::PipePolyMode::kFill ? 1 : 0) |
                                                (st.rs.poly_back == abi::PipePolyMode::kFill ? 2 : 0));
@@ -1667,6 +1729,7 @@ void shader_destroy(const Gpu& g, Shader* s) {
         if (v->code && g.code_free) g.code_free(g.ctx, v->code);
         usr::destroy(v);
     }
+    for (sh::Module* m : s->line_fs) usr::destroy(m);
     usr::destroy(s);
 }
 
@@ -1844,12 +1907,65 @@ bool remap_of(const Gpu& g, const pp::State& st, const pp::Draw& d, pp::Draw& li
 
 bool draw_list(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const char** why, const Remap* rm);
 
+// Smooth lines on single-sampled rasterization (GL 2.1 section 3.4.2) as two triangles of their quad, stippled ones
+// as the rasterizer's lines whose fragments line_fs() kills: Key::line_vs vertices per segment
+uint8_t line_corners(const pp::State& st, const pp::Draw& d) {
+    if (!is_lines(d.prim)) return 0;
+    if ((st.rs.flags & abi::kPipeRsLineSmooth) && !ms_raster(st)) return 6;
+    return st.rs.flags & abi::kPipeRsLineStipple ? 2 : 0;
+}
+
+// The segments of a line draw as a list through the stream output pattern of its topology (Remap), the vertex
+// shader from line_vs() with the ends of each, the fragment shader from line_fs(); p null: supported() only
+bool line_draw(const Gpu& g, Pass* p, const pp::State& st, const pp::Draw& d, uint8_t corners, const char** why) {
+    const bool stipple = st.rs.flags & abi::kPipeRsLineStipple, quad = corners == 6;
+    // line_fs() restarts the stipple counter at each segment, which GL does only for separate lines
+    if (stipple && d.prim != abi::PipePrim::kLines) return fail(why, "stippled line strips");
+    pp::Draw list;
+    Remap rm;
+    if (!remap_of(g, st, d, list, rm, p != nullptr, why)) return false;
+    if (uint64_t{rm.so.prims} * corners >> 32) return fail(why, "draw size");
+    list.prim = quad ? abi::PipePrim::kTriangles : abi::PipePrim::kLines, list.count = rm.so.prims * corners;
+    rm.line = corners, rm.line_fs = static_cast<uint8_t>((quad ? 1 : 0) | (stipple ? 2 : 0));
+    const uint16_t vb = free_binding(*st.vs_ir), fb = free_binding(*st.fs_ir);
+    if (vb >= pp::kMaxCbufs || fb >= pp::kMaxCbufs) return fail(why, "constant buffer for line parameters");
+    pp::State* xs = usr::make<pp::State>();
+    if (!xs) return fail(why, "out of memory");
+    *xs = st;
+    uint32_t& f = xs->rs.flags;
+    // Lines face the front: no culling, back face state or two-sided colours (GL 4.6 section 14.6.1)
+    f &= ~(abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple | abi::kPipeRsTwoSide | abi::kPipeRsPolyStipple);
+    if (quad) {
+        xs->rs.cull = abi::PipeCull::kNone;
+        xs->rs.poly_front = xs->rs.poly_back = abi::PipePolyMode::kFill;
+        f = depth_bias_on(st, d.prim) ? f | abi::kPipeRsOffsetFill : f & ~abi::kPipeRsOffsetFill;
+        xs->ds.back = xs->ds.front;
+    }
+    uint32_t vw[4 * gpu::core::util::kLineVsVec4s], fw[4 * gpu::core::util::kLineFsVec4s];
+    gpu::core::util::line_vs_params(st.vp, st.rs.line_width, vw);
+    gpu::core::util::line_fs_params(st.rs.line_factor, st.rs.line_pattern, st.rs.line_width, fw);
+    xs->cb[kStageVs][vb] = {reinterpret_cast<const uint8_t*>(vw), {}, sizeof(vw)};
+    xs->cb[pp::kStageFs][fb] = {reinterpret_cast<const uint8_t*>(fw), {}, sizeof(fw)};
+    bool ok;
+    if (p) {
+        ok = !rm.so.prims || draw_list(g, *p, *xs, list, why, &rm);
+    } else {
+        Prepared pr;
+        ok = prepare(g, *xs, list, pr, why, &rm);
+    }
+    usr::destroy(xs);
+    return ok;
+}
+
 } // namespace
+
+bool line_remap(const pp::State& st, const pp::Draw& d) { return line_corners(st, d) != 0; }
 
 // Adjacency primitives without a geometry shader draw their lines and triangles (GL 3.2 2.6.1); the variant only
 // depends on the run count's power of two, so supported() takes no indices
 bool supported(const Gpu& g, const pp::State& st, const pp::Draw& d, const char** why) {
     Prepared pr;
+    if (const uint8_t c = line_corners(st, d)) return line_draw(g, nullptr, st, d, c, why);
     if (!is_adj(d.prim)) return prepare(g, st, d, pr, why);
     pp::Draw list;
     Remap rm;
@@ -1857,6 +1973,7 @@ bool supported(const Gpu& g, const pp::State& st, const pp::Draw& d, const char*
 }
 
 bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const char** why) {
+    if (const uint8_t c = line_corners(st, d)) return line_draw(g, &p, st, d, c, why);
     if (!is_adj(d.prim)) return draw_list(g, p, st, d, why, nullptr);
     pp::Draw list;
     Remap rm;

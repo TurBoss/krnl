@@ -84,7 +84,9 @@ programs, pass layers and the vertex key in `encode.cc` 25/28, the layer slot in
 in `submit.cc` 2/2, four killed after the descriptor dimension check, garbage registers, the coordinate half and a
 fragment shader without inputs were added; equivalent: the linear test of the PBE (the background descriptor
 declines the same targets), the register count of the end-of-tile program (allocated in groups of 8 halves), and
-the page alignment check of layered depth, removed as layouts of more than one layer are page aligned).
+the page alignment check of layered depth, removed as layouts of more than one layer are page aligned); smooth and
+stippled lines 38/38 (`encode_test` t_lines and t_so_hooks: the list vertex mapping and end fetches in `cg.cc`,
+the line draw state, keys, clip flags, flat outputs and declines in `encode.cc`, the index settling in `hooks.cc`).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -282,9 +284,19 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   stencil, which programs cannot write, is a zeroing draw and one REPLACE draw per bit with that bit as write mask,
   the program discarding where the source bit is clear (util_blitter_stencil_fallback). Overlapping blits are
   declined. The programs are cached per pipe (`BlitProgs`).
-- Smooth lines and line stipple (lines, and faces drawn as lines) are declined: they need geometry expansion
-  (quads per line segment with coverage, `line_aa_gs`, or a stipple counter along strips) that AGX only has
-  through the compute geometry path below; Mesa asahi ignores both (no `lower_line_stipple`/smooth flags). Depth
+- Smooth lines (on single-sampled rasterization; multisampled ones are the rasterizer's, GL 4.6 14.5.4) and
+  stippled separate lines draw through core/util/line_vs (`line_draw`): the segments of lines, strips and loops,
+  indexed with restart, become a list of 6 vertices (two triangles of the quad, `Key::line_vs` 6) or 2 (the
+  rasterizer's line for aliased stipple) per segment. The vertex variant (`line_ids` in `cg.cc`) maps list vertex t
+  to segment t / 6 or t / 2 and fetches the inputs of both ends through the stream output pattern of the source
+  topology (`so_ids`, the adjacency remap machinery) and the corner number, the code of `line_vs()` places the
+  corners on the grid of 1/256 pixel; `line_fs()` covers or kills from FragCoord and the segment's flat window
+  ends. Parameters go in the first free constant buffer of each stage. The line draws are not culled, fill both
+  faces, take the front stencil state and no two-sided colours or polygon stipple, and are offset by
+  `kPipeRsOffsetLine`; flat outputs of the user's shader take the provoking end's value at every corner. Declined:
+  stippled strips and loops (`line_fs()` restarts the counter per segment, GL carries it along a strip, which needs
+  a prefix of the segments' pixel counts), smooth or stippled polygon edges, lines from geometry shaders (their
+  vertex step reads memory, which `line_vs()` refuses); Mesa asahi ignores both flags. Depth
   bounds is not reachable: libGL has no EXT_depth_bounds_test and Vulkan reports `depthBounds` only with
   `kPipeFeat2DepthBounds`, which is not offered (no documented ISP depth bounds state; Honeykrisp reports false).
 - Occlusion queries: draws with `count_samples` set visibility mode "counting" and the FRAGMENT_OCCLUSION_QUERY
@@ -438,7 +450,8 @@ memory (`mem_take`, `mem_give`, `losses`).
   writes through `user_timestamp_pointers` without other setup.
 - GL 4.0: sample shading and interpolation ops, tessellation, doubles; `max_gather_comps` (Tg4 is compiled; libGL
   needs the integer claim for gathers, so it is set with that).
-- Declined draws that a 2.1 context can reach: line stipple and smooth lines (see Draw encoder), smooth points
+- Declined draws that a 2.1 context can reach: stippled line strips and loops, smooth or stippled polygon edges
+  (see Draw encoder), smooth points
   on one polygon face drawn as points, scaled multisampled blits and overlapping blits. gpu-srv takes these to
   software only where software reaches the driver's layouts.
 
@@ -762,6 +775,9 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
   culled and stippled pixels, smooth point coverage from point coordinate derivatives, ZLS addresses and the layer
   stride at a texture's layer and level (Mesa's agx_pipe.c), the S8 plane of a separate stencil target in place
   of the depth target's.
+- Smooth and stippled lines: the rasterizer's subpixel grid that `line_vs()` snaps the segment ends to (1/256
+  assumed), triangles of the quads without seams along their shared diagonal, flat window ends interpolated
+  exactly as `ldcf` returns them.
 - Compute: the CDM block layouts and barrier bits, registers unk 4 (0 in gallium's compute path, 1 in the linked
   path), which SIMD group a thread index lands in (x fastest, 32 threads each assumed by the interpreter),
   threadgroup memory starting undefined, `threadgroup_atomic` bit 40 for cmpxchg (applegpu 0x81, Mesa 0x80 is

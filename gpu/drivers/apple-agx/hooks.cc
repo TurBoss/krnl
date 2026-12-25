@@ -749,7 +749,8 @@ bool draw(FbDev*, pp::State& st, const pp::Draw& d) {
     const char* why = nullptr;
     if (st.gs) return gs_draw(st, d);
     const bool counted = st.count_prims || p.prims[0] || p.prims[1];
-    if ((st.so.nbuf || counted || is_adj(d.prim)) && d.indexed && st.ib.restart && !settle_indices(st, d)) return false;
+    if ((st.so.nbuf || counted || is_adj(d.prim) || enc::line_remap(st, d)) && d.indexed && st.ib.restart && !settle_indices(st, d))
+        return false;
     enc::SoResult r;
     if (st.so.nbuf) {
         if (!p.b.submit_compute || !flush_render() || !enc::stream_out(p.b.gpu, p.cpass, st, d, r, &why)) return false;

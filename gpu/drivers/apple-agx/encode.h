@@ -60,6 +60,7 @@ struct Shader {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
     uint32_t sampled = 0; // texture units of sampled lookups (not texel fetches or size queries)
     Variant* variants = nullptr;
+    gpu::shader::Module* line_fs[3] = {}; // FS: line_fs() of the module by Key::line_fs - 1, for the link
 };
 Shader* shader_create(const gpu::shader::Module& m);
 void shader_destroy(const Gpu& g, Shader* s);
@@ -165,6 +166,8 @@ uint32_t blend_color_word(const gpu::pipe::State& st, const Uniform& u);
 // What draw() accepts: compiles the programs (cached), writes no pass memory
 bool supported(const Gpu& g, const gpu::pipe::State& st, const gpu::pipe::Draw& d, const char** why);
 bool draw(const Gpu& g, Pass& p, const gpu::pipe::State& st, const gpu::pipe::Draw& d, const char** why);
+// Smooth or stippled lines drawn through core/util/line_vs: with restart they read the indices on the CPU
+bool line_remap(const gpu::pipe::State& st, const gpu::pipe::Draw& d);
 // Terminates and uploads the control stream, builds the end-of-tile program storing every target
 bool pass_end(const Gpu& g, Pass& p, PassWords& w, const char** why);
 

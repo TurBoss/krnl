@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/apple-agx/cg_lir.h"
+#include "core/util/line_vs.h"
 
 namespace fb::apple_agx {
 namespace {
@@ -1395,25 +1396,53 @@ struct Isel {
         return true;
     }
 
-    // Vertex shader inputs: the shader loads attributes itself from vertex or instance index
-    bool vs_inputs(uint32_t vid, uint32_t iid) {
+    // Line list vertex t of key.line_vs per segment (line_vs()): the segment's ends 2 s and 2 s + 1 of the source
+    // pattern; quads take corners 0, 1, 2 and 2, 1, 3 as two triangles
+    bool line_ids(uint32_t t, uint32_t i) {
+        uint32_t seg = kNoV, r = kNoV;
+        if (key.line_vs == 2) {
+            seg = asr(ov(t), oimm(1)), r = bitop(kTtAnd, ov(t), oimm(1));
+        } else {
+            if (key.line_vs != 6) return fail("line corners");
+            udivmod(ov(t), kint(6), &seg, &r);
+            const uint32_t c45 = icsel(ICond::kUeq, ov(r), oimm(4), oimm(1), oimm(3));
+            r = icsel(ICond::kUlt, ov(r), oimm(3), ov(r), ov(icsel(ICond::kUeq, ov(r), oimm(3), oimm(2), ov(c45))));
+        }
+        const uint32_t t0 = iadd(ov(seg), ov(seg)), t1 = iadd(ov(t0), oimm(1));
+        uint32_t v0 = kNoV, v1 = kNoV, iid = kNoV;
+        if (!so_ids(v1, iid, t1, i) || !so_ids(v0, iid, t0, i)) return false;
+        return vs_inputs(v0, iid, v1, conv(Conv::kU32ToF, ov(r), isa::Round::kRte));
+    }
+
+    // Vertex shader inputs: the shader loads attributes itself from vertex or instance index; line_vs() variants
+    // those of the segment's end at kLineEndLoc from vid_end, the corner number at kLineCornerLoc
+    bool vs_inputs(uint32_t vid, uint32_t iid, uint32_t vid_end = kNoV, uint32_t corner = kNoV) {
         for (uint32_t i = 0; i < m.inputs.size(); ++i) {
             const sh::Io& io = m.inputs[i];
+            uint32_t loc = io.index, at = vid;
+            if (key.line_vs && io.sem == sh::Sem::kGeneric) {
+                if (io.index == gpu::core::util::kLineCornerLoc) {
+                    ins[i * 4] = corner;
+                    for (uint32_t c = 1; c < 4; ++c) ins[i * 4 + c] = movi(0);
+                    continue;
+                }
+                if (io.index & gpu::core::util::kLineEndLoc) loc = io.index & ~gpu::core::util::kLineEndLoc, at = vid_end;
+            }
             if (io.sem == sh::Sem::kVertexId || io.sem == sh::Sem::kInstanceId) {
                 ins[i * 4] = io.sem == sh::Sem::kVertexId ? vid : iid;
                 for (uint32_t c = 1; c < 4; ++c) ins[i * 4 + c] = movi(0);
                 continue;
             }
             if (io.sem != sh::Sem::kGeneric) return fail("vertex shader input");
-            if (io.index >= kMaxAttribs) return fail("attribute location");
-            const VertexAttrib& a = key.attribs[io.index];
+            if (loc >= kMaxAttribs) return fail("attribute location");
+            const VertexAttrib& a = key.attribs[loc];
             if (!a.used) {
                 for (uint32_t c = 0; c < 4; ++c) ins[i * 4 + c] = movi(c == 3 ? f2u(1.0f) : 0u);
                 continue;
             }
             const uint32_t item = isa::mem_fmt_item(a.fmt);
             if (a.comps < 1 || a.comps > 4 || a.stride % item) return fail("attribute layout");
-            Opd elem = ov(vid);
+            Opd elem = ov(at);
             if (a.divisor) {
                 elem = ov(iid);
                 if (a.divisor > 1) {
@@ -1424,7 +1453,7 @@ struct Isel {
                 // counted from the base instance, which gl_InstanceID leaves out (ARB_base_instance)
                 elem = ov(iadd(elem, ou(uni(UniformKind::kBaseInstance, 0, 0, 0))));
             }
-            const uint32_t base = uni_addr(UniformKind::kAttribAddrLo, UniformKind::kAttribAddrHi, io.index);
+            const uint32_t base = uni_addr(UniformKind::kAttribAddrLo, UniformKind::kAttribAddrHi, loc);
             const uint32_t g = L.new_group(a.comps);
             Opd off;
             if (a.stride) off = ov(imad(elem, kint(a.stride / item), oimm(0)));
@@ -1962,7 +1991,7 @@ struct Isel {
                 t = mov(ophys(kVsVertexIdReg)), i = mov(ophys(kVsInstanceIdReg));
                 L.fixed_until = static_cast<uint32_t>(L.code.size());
             }
-            if (!so_ids(vid, iid, t, i) || !vs_inputs(vid, iid)) return false;
+            if (key.line_vs ? !line_ids(t, i) : !so_ids(vid, iid, t, i) || !vs_inputs(vid, iid)) return false;
         } else if (!fs) {
             const uint32_t vid = mov(ophys(kVsVertexIdReg)), iid = mov(ophys(kVsInstanceIdReg));
             L.fixed_until = static_cast<uint32_t>(L.code.size());

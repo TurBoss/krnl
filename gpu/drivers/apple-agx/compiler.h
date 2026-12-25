@@ -164,7 +164,13 @@ struct Key {
     uint8_t poly_stipple = 0;  // FS: faces (bit 0 front, 1 back) whose pixels the stipple (kStippleAddr) kills at 0
     bool point_smooth = false; // FS: compiled from point_aa_fs() of the module (round antialiased points)
     SoKey so;                  // VS: the stream output variant
+    // Smooth and stippled lines (core/util/line_vs): a VS of line_vs() draws a list of line_vs vertices (2: the
+    // rasterizer's line, 6: two triangles of the quad) per segment of key.so; line_flags kLine*, line_flat its flat
+    // outputs. FS of line_fs(), line_fs bit 0 quad, bit 1 stipple
+    uint8_t line_vs = 0, line_flags = 0, line_fs = 0;
+    uint64_t line_flat = 0;
 };
+inline constexpr uint8_t kLineHalfZ = 1, kLineZClip = 2, kLineFirst = 4;
 
 // Vertex shader output or fragment shader input: 4 coefficient slots from slot
 struct Varying {

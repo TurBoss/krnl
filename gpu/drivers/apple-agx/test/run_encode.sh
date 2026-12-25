@@ -21,6 +21,6 @@ if command -v clang++ >/dev/null 2>&1; then
     done
 fi
 ${CXX:-g++} -std=c++20 -O1 -g -MD -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize=vptr \
-    -fno-sanitize-recover=undefined -Iinclude -Iuser -Igpu $objs $src/test/encode_test.cc gpu/core/shader/ir.cc gpu/core/util/prim_aa.cc \
+    -fno-sanitize-recover=undefined -Iinclude -Iuser -Igpu $objs $src/test/encode_test.cc gpu/core/shader/ir.cc gpu/core/util/prim_aa.cc gpu/core/util/line_vs.cc \
     gpu/core/pipe.cc -o $out/encode_test || exit 1
 exec $out/encode_test "$@"

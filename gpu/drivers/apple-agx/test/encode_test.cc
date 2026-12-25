@@ -11,6 +11,7 @@
 #include "../../../../tests/host/caps_file.h"
 
 #include <array>
+#include <cmath>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -235,7 +236,7 @@ size_t decode_draw(const uint8_t* p, Vdm& v) {
 // PPP update (cmdbuf.xml:419-641): blocks in header bit order
 struct Ppp {
     uint32_t header = 0, views = 0;
-    uint32_t fc = 0, face = 0, face2 = 0, dbs = 0, osel = 0, counts32 = 0, cull = 0, output_size = 0, oq = ~0u;
+    uint32_t fc = 0, face = 0, face2 = 0, bface = 0, dbs = 0, osel = 0, counts32 = 0, cull = 0, output_size = 0, oq = ~0u;
     float vp[6] = {};
     uint32_t region[2] = {};
     uint32_t fs[4] = {};
@@ -252,7 +253,7 @@ Ppp decode_ppp(const uint8_t* p) {
         o += n;
     };
     word(0, &s.fc), word(1, nullptr), word(2, &s.face), word(3, &s.face2), word(4, nullptr);
-    word(5, nullptr), word(6, nullptr), word(7, nullptr), word(8, &s.dbs);
+    word(5, &s.bface), word(6, nullptr), word(7, nullptr), word(8, &s.dbs);
     if (s.header >> 10 & 1) s.region[0] = w32(p + o), s.region[1] = w32(p + o + 4), o += 8 * s.views;
     if (s.header >> 11 & 1) {
         o += 4; // viewport control
@@ -925,7 +926,8 @@ void t_point_smooth() {
     check("round points on multisample rasterization declined", !enc::supported(fx.g, st, d, &why));
 }
 
-// Line smoothing and stipple stay declined for lines and faces drawn as lines; they have no effect on filled faces
+// Line smoothing and stipple stay declined for faces drawn as lines and stipple for strips (t_lines draws the
+// others); they have no effect on filled faces
 void t_line_modes() {
     Fixture fx;
     pp::State& st = *fx.st;
@@ -938,9 +940,11 @@ void t_line_modes() {
     check("smooth faces drawn as lines declined", !enc::supported(fx.g, st, d, &why));
     st.rs.poly_back = abi::PipePolyMode::kFill;
     d.prim = abi::PipePrim::kLineStrip;
-    check("smooth lines declined", !enc::supported(fx.g, st, d, &why));
+    check("smooth stippled strips declined", !enc::supported(fx.g, st, d, &why));
     st.rs.flags &= ~abi::kPipeRsLineSmooth;
-    check("stippled lines declined", !enc::supported(fx.g, st, d, &why));
+    check("stippled strips declined", !enc::supported(fx.g, st, d, &why));
+    st.rs.flags ^= abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple;
+    check("smooth strips", enc::supported(fx.g, st, d, &why));
 }
 
 // Fragment shader: Color = texture unit of TexCoord 0
@@ -3344,6 +3348,272 @@ void t_adjacency_draws() {
     enc::shader_destroy(fx.g, vs);
 }
 
+// Smooth and stippled lines through line_vs(): a list of 6 (two triangles of the quad) or 2 vertices per segment
+// of lines, strips and loops, indexed with restart; corners carry their end's values (the provoking end's when
+// flat) and lie one pixel beyond their end and half the width plus one beside the segment
+void t_lines() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    constexpr uint32_t kN = 24;
+    auto pos = [](uint32_t v, uint32_t c) {
+        const uint32_t h = (v * 2654435761u) >> 7;
+        const float x = float(h % 97) / 60.0f - 0.8f, y = float((h / 97) % 89) / 55.0f - 0.8f, w = v & 1 ? 2.0f : 1.0f;
+        return c == 0 ? x * w : c == 1 ? y * w : c == 2 ? 0.25f * w : w;
+    };
+    auto col = [](uint32_t v, uint32_t c) { return float(v) + 0.25f * float(c); };
+    for (uint32_t v = 0; v < kN; ++v)
+        for (uint32_t c = 0; c < 4; ++c) {
+            const float a = pos(v, c), b = col(v, c);
+            std::memcpy(fx.mock.vram.data() + kSoVb0 + 32 * v + 4 * c, &a, 4);
+            std::memcpy(fx.mock.vram.data() + kSoVb0 + 32 * v + 16 + 4 * c, &b, 4);
+        }
+    // restart at index 9 (indexed strips and loops; lines start after it)
+    for (uint32_t k = 0; k < 2 * kN; ++k) {
+        const uint16_t x = k == 9 ? 0xffff : static_cast<uint16_t>((k * 5 + 1) % kN);
+        std::memcpy(fx.mock.vram.data() + kSoIb + 2 * k, &x, 2);
+    }
+    st.nattrib = 2;
+    st.attrib[0] = {0, 0, abi::PipeFmt::kR32G32B32A32Float, 0}, st.attrib[1] = {1, 0, abi::PipeFmt::kR32G32B32A32Float, 16};
+    st.vb[0].mem = {kSoVb0, kN * 32}, st.vb[0].stride = 32, st.vb[0].divisor = 0;
+    st.ib.mem = {kSoIb, kN * 4}, st.ib.index_bytes = 2, st.ib.restart_index = 0xffff;
+    st.rs.line_width = 3.0f, st.rs.line_factor = 2, st.rs.line_pattern = 0x0f0f;
+    uint32_t bad_draw = 0, bad_vtx = 0, bad_pos = 0, runs = 0;
+    for (int flat = 0; flat < 2; ++flat) {
+        sh::Module vm, fm;
+        vm.stage = sh::Stage::kVertex, fm.stage = sh::Stage::kFragment;
+        const uint32_t a0 = vm.input(sh::Sem::kGeneric, 0), a1 = vm.input(sh::Sem::kGeneric, 1);
+        vm.emit(Op::kMov, O(vm.output(sh::Sem::kPosition, 0)), I(a0));
+        vm.emit(Op::kMov, O(vm.output(sh::Sem::kGeneric, 0)), I(a1));
+        const uint32_t g = fm.input(sh::Sem::kGeneric, 0, flat ? sh::Interp::kFlat : sh::Interp::kSmooth);
+        fm.emit(Op::kMov, O(fm.output(sh::Sem::kColor, 0)), I(g));
+        enc::Shader* vs = enc::shader_create(vm);
+        enc::Shader* fs = enc::shader_create(fm);
+        st.vs = reinterpret_cast<pp::Shader*>(vs), st.vs_ir = &vm, st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &fm;
+        for (abi::PipePrim prim : {abi::PipePrim::kLines, abi::PipePrim::kLineStrip, abi::PipePrim::kLineLoop})
+            for (int mode = 0; mode < 3; ++mode) // smooth, stippled, both
+                for (int ib = 0; ib < 2; ++ib)
+                    for (int ff = 0; ff < 2; ++ff) {
+                        const bool smooth = mode != 1, stipple = mode != 0;
+                        if (stipple && prim != abi::PipePrim::kLines) continue;
+                        st.rs.flags = (st.rs.flags & ~(abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple | abi::kPipeRsFlatFirst)) |
+                                      (smooth ? abi::kPipeRsLineSmooth : 0u) | (stipple ? abi::kPipeRsLineStipple : 0u) |
+                                      (ff ? abi::kPipeRsFlatFirst : 0u);
+                        st.ib.restart = ib && prim != abi::PipePrim::kLines;
+                        pp::Draw d;
+                        d.prim = prim, d.indexed = ib, d.first = !ib ? 1 : st.ib.restart ? 2 : 10, d.count = 17, d.instances = 1;
+                        // the segments' ends: runs between restart indices assembled from their start
+                        std::vector<std::array<uint32_t, 2>> segs;
+                        std::vector<uint32_t> run;
+                        auto flush = [&] {
+                            const uint32_t n = static_cast<uint32_t>(run.size());
+                            if (prim == abi::PipePrim::kLines)
+                                for (uint32_t k = 0; k + 1 < n; k += 2) segs.push_back({run[k], run[k + 1]});
+                            else
+                                for (uint32_t k = 0; k + 1 < n; ++k) segs.push_back({run[k], run[k + 1]});
+                            if (prim == abi::PipePrim::kLineLoop && n > 1) segs.push_back({run[n - 1], run[0]});
+                            run.clear();
+                        };
+                        for (uint32_t k = d.first; k < d.first + d.count; ++k) {
+                            if (ib && st.ib.restart && k == 9) {
+                                flush();
+                                continue;
+                            }
+                            run.push_back(ib ? (k * 5 + 1) % kN : k);
+                        }
+                        flush();
+                        enc::Pass pass;
+                        const char* why = nullptr;
+                        if (!enc::supported(fx.g, st, d, &why) || !enc::pass_begin(st, pass, &why) || !enc::draw(fx.g, pass, st, d, &why)) {
+                            std::printf("  line prim %u mode %d: %s\n", unsigned(prim), mode, why ? why : "?");
+                            ++bad_draw;
+                            continue;
+                        }
+                        enc::PassWords w;
+                        const uint8_t* stream = enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+                        if (!stream) {
+                            std::printf("  line pass end: %s\n", why ? why : "?");
+                            ++bad_draw;
+                            continue;
+                        }
+                        Vdm v;
+                        decode_draw(stream, v);
+                        const uint32_t corners = smooth ? 6 : 2, n = static_cast<uint32_t>(segs.size()) * corners;
+                        bad_draw += v.prim != (smooth ? 6u : 1u) || v.indexed || v.count != n || v.start != 0;
+                        const uint8_t* pw = fx.mock.at(v.ppp, v.ppp_words * 4);
+                        bad_draw += !pw;
+                        if (pw) {
+                            const Ppp pp_ = decode_ppp(pw);
+                            bad_draw += pp_.output_size != 12; // position, generic 0, the segment's window ends
+                            const uint32_t obj = smooth ? uint32_t(desc::ObjectType::kTriangle) : uint32_t(desc::ObjectType::kLine);
+                            bad_draw += (pp_.cull & 3) != 0 || (pp_.face2 >> 28) != obj;
+                        }
+                        const Usc vu = decode_usc(fx.mock, kUscBase + v.vs_pipeline);
+                        const std::vector<uint8_t> code = code_at(fx.mock, kUscBase + vu.code);
+                        for (uint32_t at = 0; at < n; at += 32) {
+                            agxsim::Machine vsim;
+                            vsim.lanes = std::min(32u, n - at);
+                            map_memory(fx.mock, vsim);
+                            load_uniforms(fx.mock, vu, vsim);
+                            for (uint32_t l = 0; l < vsim.lanes; ++l) vsim.s32(2 * kVsVertexIdReg, l, at + l), vsim.s32(2 * kVsInstanceIdReg, l, 0);
+                            ++runs;
+                            if (!vsim.run(code)) {
+                                std::printf("  line sim prim %u mode %d ib %d: %s\n", unsigned(prim), mode, ib, vsim.err.c_str());
+                                ++bad_vtx;
+                                continue;
+                            }
+                            static constexpr uint32_t kCorner[6] = {0, 1, 2, 2, 1, 3};
+                            for (uint32_t l = 0; l < vsim.lanes; ++l) {
+                                const uint32_t t = at + l, sgi = t / corners, c = smooth ? kCorner[t % 6] : t % 2, e = c & 1;
+                                const std::array<uint32_t, 2> sg = segs[sgi];
+                                const uint32_t src = flat ? sg[ff ? 0 : 1] : sg[e];
+                                for (uint32_t k = 0; k < 4; ++k)
+                                    bad_vtx += vsim.vary[l][4 + k] != std::bit_cast<uint32_t>(col(src, k));
+                                float cp[4];
+                                for (uint32_t k = 0; k < 4; ++k) cp[k] = std::bit_cast<float>(vsim.vary[l][k]);
+                                const float wx = float(kW) * 0.5f * (cp[0] / cp[3] + 1.0f), wy = float(kH) * 0.5f * (cp[1] / cp[3] + 1.0f);
+                                float S[2], E[2];
+                                for (uint32_t k = 0; k < 2; ++k) {
+                                    const float sz = k ? float(kH) : float(kW);
+                                    S[k] = sz * 0.5f * (pos(sg[0], k) / pos(sg[0], 3) + 1.0f), E[k] = sz * 0.5f * (pos(sg[1], k) / pos(sg[1], 3) + 1.0f);
+                                }
+                                if (!smooth) {
+                                    const float* P = e ? E : S;
+                                    bad_pos += std::fabs(wx - P[0]) > 1.0f / 64 || std::fabs(wy - P[1]) > 1.0f / 64;
+                                    continue;
+                                }
+                                const float dx = E[0] - S[0], dy = E[1] - S[1], len = std::sqrt(dx * dx + dy * dy);
+                                const float ux = dx / len, uy = dy / len, px = wx - (e ? E[0] : S[0]), py = wy - (e ? E[1] : S[1]);
+                                const float along = px * ux + py * uy, across = std::fabs(px * uy - py * ux);
+                                bad_pos += std::fabs(along - (e ? 1.0f : -1.0f)) > 1.0f / 32 || std::fabs(across - 2.5f) > 1.0f / 32;
+                            }
+                        }
+                    }
+        st.vs = reinterpret_cast<pp::Shader*>(fx.vs), st.vs_ir = &fx.vsm, st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, vs);
+        enc::shader_destroy(fx.g, fs);
+    }
+    check_eq("line list draws", bad_draw, 0);
+    check_eq("line corner values", bad_vtx, 0);
+    check_eq("line corner positions", bad_pos, 0);
+    check("line vertex shaders ran", runs >= 40);
+
+    // One smooth segment: its draw words and the clip positions of corners 0 and 1
+    struct One {
+        bool ok = false;
+        Vdm v;
+        Ppp p;
+        float c[2][4] = {};
+    };
+    auto one = [&](const float (&a)[4], const float (&b)[4]) {
+        One r;
+        for (uint32_t c = 0; c < 4; ++c) {
+            std::memcpy(fx.mock.vram.data() + kSoVb0 + 4 * c, &a[c], 4);
+            std::memcpy(fx.mock.vram.data() + kSoVb0 + 32 + 4 * c, &b[c], 4);
+        }
+        pp::Draw d;
+        d.prim = abi::PipePrim::kLines, d.count = 2;
+        enc::Pass pass;
+        enc::PassWords w;
+        const char* why = nullptr;
+        if (!enc::pass_begin(st, pass, &why) || !enc::draw(fx.g, pass, st, d, &why) || !enc::pass_end(fx.g, pass, w, &why)) {
+            std::printf("  line: %s\n", why ? why : "?");
+            return r;
+        }
+        const uint8_t* stream = fx.mock.at(w.vdm, 8);
+        if (!stream) return r;
+        decode_draw(stream, r.v);
+        const uint8_t* pw = fx.mock.at(r.v.ppp, r.v.ppp_words * 4);
+        if (!pw) return r;
+        r.p = decode_ppp(pw);
+        if (r.v.prim != 6) return r.ok = true, r;
+        const Usc vu = decode_usc(fx.mock, kUscBase + r.v.vs_pipeline);
+        agxsim::Machine vsim;
+        vsim.lanes = 2;
+        map_memory(fx.mock, vsim);
+        load_uniforms(fx.mock, vu, vsim);
+        for (uint32_t l = 0; l < 2; ++l) vsim.s32(2 * kVsVertexIdReg, l, l), vsim.s32(2 * kVsInstanceIdReg, l, 0);
+        if (!vsim.run(code_at(fx.mock, kUscBase + vu.code))) return r;
+        for (uint32_t l = 0; l < 2; ++l)
+            for (uint32_t k = 0; k < 4; ++k) r.c[l][k] = std::bit_cast<float>(vsim.vary[l][k]);
+        return r.ok = true, r;
+    };
+    sh::Module vm, fm;
+    vm.stage = sh::Stage::kVertex, fm.stage = sh::Stage::kFragment;
+    const uint32_t a0 = vm.input(sh::Sem::kGeneric, 0), a1 = vm.input(sh::Sem::kGeneric, 1);
+    vm.emit(Op::kMov, O(vm.output(sh::Sem::kPosition, 0)), I(a0));
+    vm.emit(Op::kMov, O(vm.output(sh::Sem::kColor, 0)), I(a1));
+    vm.emit(Op::kMov, O(vm.output(sh::Sem::kBackColor, 0)), I(a0));
+    fm.emit(Op::kMov, O(fm.output(sh::Sem::kColor, 0)), I(fm.input(sh::Sem::kColor, 0)));
+    enc::Shader* vs = enc::shader_create(vm);
+    enc::Shader* fs = enc::shader_create(fm);
+    st.vs = reinterpret_cast<pp::Shader*>(vs), st.vs_ir = &vm, st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &fm;
+    st.rs.flags = (st.rs.flags & ~(abi::kPipeRsLineStipple | abi::kPipeRsFlatFirst)) | abi::kPipeRsLineSmooth;
+    const float pa[4] = {-0.5f, 0.0f, 0.5f, 1.0f}, pb[4] = {0.5f, 0.0f, 2.5f, 1.0f}, pn[4] = {0.5f, 0.0f, -0.5f, 1.0f};
+    // the end's window x: z beyond the far plane clips at a quarter of the segment (x -0.25) unless clamped
+    auto end_x = [&](const One& r) { return float(kW) * 0.5f * (r.c[1][0] / r.c[1][3] + 1.0f) - 1.0f; };
+    One r = one(pa, pb);
+    check("far plane clips the end", r.ok && std::fabs(end_x(r) - float(kW) * 0.5f * 0.75f) < 1.0f / 32);
+    st.rs.flags |= abi::kPipeRsDepthClamp;
+    r = one(pa, pb);
+    check("depth clamp keeps the end", r.ok && std::fabs(end_x(r) - float(kW) * 0.75f) < 1.0f / 32);
+    st.rs.flags &= ~abi::kPipeRsDepthClamp;
+    // z from 0.5 to -0.5: inside [-w, w], clipped at z 0 in [0, w] (x 0)
+    r = one(pa, pn);
+    check("near plane of [-w, w]", r.ok && std::fabs(end_x(r) - float(kW) * 0.75f) < 1.0f / 32);
+    st.rs.flags |= abi::kPipeRsClipHalfZ;
+    r = one(pa, pn);
+    check("near plane of [0, w]", r.ok && std::fabs(end_x(r) - float(kW) * 0.5f) < 1.0f / 32);
+    st.rs.flags &= ~abi::kPipeRsClipHalfZ;
+    // lines face the front: polygon modes, culling, back stencil, two-sided colours and polygon stipple do not apply
+    r = one(pa, pa);
+    const One plain = one(pa, pb);
+    st.rs.poly_front = abi::PipePolyMode::kPoint, st.rs.poly_back = abi::PipePolyMode::kLine;
+    st.rs.cull = abi::PipeCull::kFrontAndBack;
+    st.ds.stencil = true, st.ds.front.ref = 3, st.ds.back.ref = 7;
+    st.rs.flags |= abi::kPipeRsTwoSide | abi::kPipeRsPolyStipple;
+    for (uint32_t y = 0; y < 32; ++y) st.rs.poly_stipple[y] = 0x5555aaaau;
+    r = one(pa, pb);
+    check("line quads filled, not culled", r.ok && (r.p.face >> 18 & 3) == 0 && (r.p.bface >> 18 & 3) == 0 && (r.p.cull & 3) == 0);
+    check_eq("line quads take the front stencil reference", r.p.bface & 0xff, 3);
+    auto fs_code = [&](const One& o) { return decode_usc(fx.mock, kUscBase + (uint64_t{o.p.fs[1]} >> 6 << 6)).code; };
+    check("line quads without back colours or polygon stipple",
+          r.ok && plain.ok && r.p.output_size == plain.p.output_size && fs_code(r) == fs_code(plain));
+    st.rs.poly_front = st.rs.poly_back = abi::PipePolyMode::kFill, st.rs.cull = abi::PipeCull::kNone;
+    st.ds.stencil = false, st.ds.front.ref = st.ds.back.ref = 0;
+    st.rs.flags &= ~(abi::kPipeRsTwoSide | abi::kPipeRsPolyStipple);
+    // polygon offset: the line flag, not the fill one
+    st.rs.flags |= abi::kPipeRsOffsetFill;
+    r = one(pa, pb);
+    check("no line offset", r.ok && !(r.p.fc >> 17 & 1));
+    st.rs.flags = (st.rs.flags & ~abi::kPipeRsOffsetFill) | abi::kPipeRsOffsetLine;
+    r = one(pa, pb);
+    check("line offset on the quads", r.ok && (r.p.fc >> 17 & 1));
+    st.rs.flags &= ~abi::kPipeRsOffsetLine;
+    // multisampled rasterization draws smooth lines as the rasterizer's
+    const pp::Surface c0 = st.color[0];
+    st.color[0].samples = 4, st.color[0].tiling = 1, st.color[0].pitch = 0;
+    st.color[0].tex_width = kW, st.color[0].tex_height = kH, st.color[0].levels = 1;
+    st.rs.flags |= abi::kPipeRsMultisample;
+    r = one(pa, pb);
+    check("multisampled smooth lines are lines", r.ok && r.v.prim == 1 && r.v.count == 2);
+    st.color[0] = c0;
+    st.rs.flags &= ~abi::kPipeRsMultisample;
+    st.vs = reinterpret_cast<pp::Shader*>(fx.vs), st.vs_ir = &fx.vsm, st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+    enc::shader_destroy(fx.g, vs);
+    enc::shader_destroy(fx.g, fs);
+    // Declined: stippled strips (the counter carries across segments), smooth or stippled polygon edges
+    const char* why = nullptr;
+    pp::Draw d;
+    d.prim = abi::PipePrim::kLineStrip, d.count = 5;
+    st.rs.flags |= abi::kPipeRsLineStipple;
+    check("stippled strip declined", !enc::supported(fx.g, st, d, &why));
+    d.prim = abi::PipePrim::kTriangles, d.count = 3;
+    st.rs.poly_front = st.rs.poly_back = abi::PipePolyMode::kLine;
+    check("stippled polygon edges declined", !enc::supported(fx.g, st, d, &why));
+    st.rs.poly_front = st.rs.poly_back = abi::PipePolyMode::kFill;
+    st.rs.flags &= ~(abi::kPipeRsLineStipple | abi::kPipeRsLineSmooth);
+}
+
 // Hooks: capture as a compute submission ahead of the draw, nothing drawn under rasterizer discard, the position
 // advanced, primitive queries counted on the CPU across intervals
 std::vector<enc::ComputePass> g_so_subs;
@@ -3570,6 +3840,19 @@ void t_so_hooks() {
     d.indexed = true, d.prim = abi::PipePrim::kTriangleStripAdj, d.count = 8;
     check("adjacency draw of captured indices", dev.pipe_draw(&dev, st, d));
     check_eq("adjacency draw waited for the capture", g_so_waits, g_so_order.rfind('c') + 1);
+    dev.hw_flush(&dev);
+    // so do smooth lines
+    st.so = so, st.so.vertices[0] = 0;
+    st.vs = reinterpret_cast<pp::Shader*>(vs), st.vs_ir = &vsm;
+    d.indexed = false, d.prim = abi::PipePrim::kPoints, d.count = 3;
+    check("capture before a smooth line draw", dev.pipe_draw(&dev, st, d));
+    st.so = pp::StreamOut{};
+    st.vs = reinterpret_cast<pp::Shader*>(fx.vs), st.vs_ir = &fx.vsm;
+    st.rs.flags |= abi::kPipeRsLineSmooth;
+    d.indexed = true, d.prim = abi::PipePrim::kLineStrip, d.count = 8;
+    check("smooth line draw of captured indices", dev.pipe_draw(&dev, st, d));
+    check_eq("smooth line draw waited for the capture", g_so_waits, g_so_order.rfind('c') + 1);
+    st.rs.flags &= ~abi::kPipeRsLineSmooth;
     dev.hw_flush(&dev);
     enc::shader_destroy(fx.g, vs);
     g_be = nullptr;
@@ -4424,6 +4707,7 @@ int main() {
     t_so_hooks();
     t_gs_hooks();
     t_adjacency_draws();
+    t_lines();
     t_gs_capture();
     t_integer();
     t_gl30_formats();
