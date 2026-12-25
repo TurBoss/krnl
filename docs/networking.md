@@ -332,6 +332,29 @@ probes. Lost, duplicated and reordered segments are covered by the router test b
 
 ## 5. Wi-Fi
 
+```
+echo 'connect sec=wpa key=<passphrase> ssid=<name>' > /dev/net/wlan0/ctl
+echo disconnect > /dev/net/wlan0/ctl
+```
+
+After a failed or lost connection the station looks for the network again, after 2 s and then at intervals that double
+up to a minute, until `disconnect`; `auto_reconnect off` stops that.
+
+### Atheros AR9280
+
+`ath9k` drives the PCI Express card `168c:002a` without firmware, at 2.4 and 5 GHz, with the rates of 802.11a/b/g
+(data at 24 Mb/s and below). Each channel starts with a full reset, the board values and transmit power of the EEPROM;
+a card whose EEPROM has a wrong checksum is refused. The noise floor is measured again every 30 seconds. 802.11n, the
+adaptive noise immunity and the I/Q calibration are not implemented.
+
+`hw_diag` in the status file has frames received and dropped (checksum, PHY and other errors), frames sent,
+acknowledged and failed, resets, and the noise floor of both chains in dBm. It also says when the radio switch is off.
+
+`tests/host/ath9k-test` compares the registers after a channel change with those that Linux 7.3 sets, and runs the
+rings on a model of the DMA engines. `linux_ref.sh` there renews the comparison from a Linux source tree.
+
+### Intel Wireless-AC 8265
+
 The Intel Wireless-AC 8265 (`8086:24fd`, `iwlmvm`) uses API 36 firmware.
 If the firmware becomes available after the initial probe, place
 `iwlwifi-8265-36.ucode` in `/lib/firmware` and rescan the devices.
@@ -522,6 +545,8 @@ Cost of a small packet in net-srv's IP layer on the build host (`objs/test-firew
 with one rule, about 1.2 ns for each further one that does not match, and 35 to 45 ns more with connection tracking.
 
 ## 8. Tests
+
+`scripts/test-wifi.cc` checks the Wi-Fi station on the host (command in its header).
 
 `scripts/test.sh` covers one interface per architecture, USB ECM on all four USB controllers, RNDIS on xHCI, emulated NCM, ECM
 and RNDIS adapters on xHCI and EHCI, TFTP boot,

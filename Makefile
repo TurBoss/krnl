@@ -1872,9 +1872,10 @@ NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x v
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 INTEL_WIFI_SRCS := driver chips fw trans_pcie ipw2x00 legacy_dvm mvm_mld
+ATH9K_OBJS := $(USER_DIR)/net_ath9k_hw.o $(USER_DIR)/net_ath9k_eeprom.o
 INTEL_WIFI_OBJS := $(INTEL_WIFI_SRCS:%=$(USER_DIR)/net_intel_wifi_%.o)
 BRCM_SDIO_OBJS := $(patsubst %,$(USER_DIR)/net_brcmfmac_%.o,sdio sdio_chip sdio_bus fullmac)
-NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(USER_DIR)/net_usb-lan.o $(NET_WIFI_OBJS) $(INTEL_WIFI_OBJS) $(BRCM_SDIO_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
+NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(USER_DIR)/net_usb-lan.o $(NET_WIFI_OBJS) $(ATH9K_OBJS) $(INTEL_WIFI_OBJS) $(BRCM_SDIO_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
 NET_HDRS := user/common/random.h net/drivers/nic.h net/drivers/usb-net.h net/drivers/usb-lan.h $(NET_WIFI_HDRS) $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
 	user/common/klog.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS) $(wildcard include/crypto/*.h)
@@ -1896,7 +1897,11 @@ $(USER_DIR)/bnx2_firmware.h: net/drivers/bnx2/embed.py FORCE
 
 $(USER_DIR)/net_bnx2.o: private USER_CXXFLAGS += -I$(USER_DIR)
 $(USER_DIR)/net_bnx2.o: $(USER_DIR)/bnx2_firmware.h net/drivers/bnx2/boot.h net/drivers/bnx2/regs.h net/drivers/bnx2/queue.h user/common/read_all.h
-$(USER_DIR)/net_ath9k.o: net/drivers/ath9k/regs.h net/drivers/ath9k/initvals.h
+$(USER_DIR)/net_ath9k.o $(ATH9K_OBJS): $(wildcard net/drivers/ath9k/*.h)
+$(ATH9K_OBJS): $(USER_DIR)/net_ath9k_%.o: net/drivers/ath9k/%.cc $(NET_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
+
 $(USER_DIR)/net_orinoco.o: net/drivers/orinoco/hermes.h include/pcmcia/cis.h user/common/yenta.h
 
 $(INTEL_WIFI_OBJS): $(USER_DIR)/net_intel_wifi_%.o: net/drivers/intel-wifi/%.cc net/drivers/intel-wifi/common.h $(NET_HDRS)

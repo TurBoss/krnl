@@ -177,6 +177,11 @@ built bt_uart tests/host/bt-uart-test/build.sh && check bt_uart objs/host/bt-uar
 # Raspberry Pi 5: the RP1 behind PCI Express and its Ethernet against register models
 built rp1 tests/host/rp1-test/build.sh && check rp1 objs/host/rp1-test/rp1_test
 built cadence_gem tests/host/gem-test/build.sh && check cadence_gem objs/host/gem-test/gem_test
+# Wi-Fi of the AR9280: registers against those of Linux, rings on a model of the DMA engines
+if built ath9k tests/host/ath9k-test/build.sh; then
+    check ath9k objs/host/ath9k-test/ath9k_test
+    check ath9k_dma objs/host/ath9k-test/dma_test
+fi
 # USB Ethernet of the LAN95xx and LAN78xx against models of the chips
 built usb_lan tests/host/usb-lan/build.sh && check usb_lan objs/host/usb-lan/usb_lan_test
 # 3D of the Raspberry Pi 0 to 3: compiler, packets, jobs and pictures on models of the V3D and its QPUs
