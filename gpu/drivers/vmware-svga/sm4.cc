@@ -425,7 +425,8 @@ bool Emitter::declare() {
         if (sm.unit >= kSm4Units) return fail("sampler unit");
         if (!key.sm41 && (sm.target == TexTarget::kCubeArray || sm.target == TexTarget::kShadowCubeArray))
             return fail("cube arrays need SM4.1");
-        const uint32_t dim = dimension(sm.target);
+        const bool faces = (key.cube_faces >> sm.unit & 1) && (sm.target == TexTarget::kCube || sm.target == TexTarget::kCubeArray);
+        const uint32_t dim = dimension(faces ? TexTarget::k2DArray : sm.target);
         size_t at = begin(kDclResource, dim << 11);
         resource(kOpdResource, sm.unit);
         const uint32_t rt = sm.ret == S::TexRet::kInt ? kRetSint : sm.ret == S::TexRet::kUint ? kRetUint : kRetFloat;
@@ -895,10 +896,100 @@ bool Emitter::emit_tex(const S::Inst& in) {
         }
         return tmp(a);
     };
+    // Cube maps without seamless filtering (GL 4.6 section 8.13.1): the image of the face, a layer of a 2D array view
+    const bool faces = (key.cube_faces >> in.unit & 1) && (tt == TexTarget::kCube || tt == TexTarget::kCubeArray);
     switch (in.op) {
     case Op::kTex: case Op::kTxp: case Op::kTxb: case Op::kTxl: case Op::kTxd: {
         if (tt == TexTarget::kBuffer || S::is_ms(tt)) return fail("sampling a buffer or multisampled texture");
         const Opd a = address();
+        if (faces) {
+            if (sh) return fail("shadow cube maps without seamless filtering");
+            const uint32_t dv = scratch(), mk = scratch(), sg = scratch(), ax = scratch(), iv = scratch(), c = scratch();
+            op(kMov, dtmp(dv), {a});
+            Opd ad = tmp(dv);
+            ad.abs = true;
+            // mk: x major, y major over z; sg: the signs of x, y and z as 1 or -1 (table 8.19, ties as sw_tex.cc)
+            op(kGe, dtmp(mk, 0x1), {comp(ad, 0), comp(ad, 1)});
+            op(kGe, dtmp(mk, 0x2), {comp(ad, 0), comp(ad, 2)});
+            op(kAnd, dtmp(mk, 0x1), {comp(tmp(mk), 0), comp(tmp(mk), 1)});
+            op(kGe, dtmp(mk, 0x2), {comp(ad, 1), comp(ad, 2)});
+            op(kGe, dtmp(sg, 0x7), {tmp(dv), imm1(0)});
+            op(kMovc, dtmp(sg, 0x7), {tmp(sg), imm1(f2u(1.0f)), imm1(f2u(-1.0f))});
+            // (sc, tc, ma) of vector v on the face of the direction
+            auto axes = [&](uint32_t out, uint32_t v) {
+                const uint32_t tx = scratch(), ty = scratch();
+                op(kMul, dtmp(tx, 0x7), {tmp(v, S::swz(2, 1, 0, 0)), imm4(f2u(-1.0f), f2u(-1.0f), f2u(1.0f), 0)});
+                op(kMul, dtmp(tx, 0x5), {tmp(tx), comp(tmp(sg), 0)});
+                op(kMov, dtmp(ty, 0x7), {tmp(v, S::swz(0, 2, 1, 1))});
+                op(kMul, dtmp(ty, 0x6), {tmp(ty), comp(tmp(sg), 1)});
+                op(kMul, dtmp(out, 0x7), {tmp(v), imm4(f2u(1.0f), f2u(-1.0f), f2u(1.0f), 0)});
+                op(kMul, dtmp(out, 0x5), {tmp(out), comp(tmp(sg), 2)});
+                op(kMovc, dtmp(out, 0x7), {comp(tmp(mk), 1), tmp(ty), tmp(out)});
+                op(kMovc, dtmp(out, 0x7), {comp(tmp(mk), 0), tmp(tx), tmp(out)});
+            };
+            // s, t = sc, tc * 0.5 / ma + 0.5 (0 for ma 0); iv.y: ma > 0
+            auto project = [&](uint32_t out, uint32_t axs, uint32_t inv) {
+                op(kDiv, dtmp(inv, 0x1), {imm1(f2u(0.5f)), comp(tmp(axs), 2)});
+                op(kLt, dtmp(inv, 0x2), {imm1(0), comp(tmp(axs), 2)});
+                op(kAnd, dtmp(inv, 0x1), {comp(tmp(inv), 0), comp(tmp(inv), 1)});
+                op(kMad, dtmp(out, 0x3), {tmp(axs), comp(tmp(inv), 0), imm1(f2u(0.5f))});
+            };
+            axes(ax, dv);
+            project(c, ax, iv);
+            // the layer: face 0 + (x < 0), 2 + (y < 0) or 4 + (z < 0); 6 per cube of an array, the cube rounded and clamped
+            const uint32_t fc = scratch();
+            op(kLt, dtmp(fc, 0x7), {tmp(sg), imm1(0)});
+            op(kAnd, dtmp(fc, 0x7), {tmp(fc), imm1(f2u(1.0f))});
+            op(kAdd, dtmp(fc, 0x7), {tmp(fc), imm4(0, f2u(2.0f), f2u(4.0f), 0)});
+            op(kMovc, dtmp(c, 0x4), {comp(tmp(mk), 1), comp(tmp(fc), 1), comp(tmp(fc), 2)});
+            op(kMovc, dtmp(c, 0x4), {comp(tmp(mk), 0), comp(tmp(fc), 0), comp(tmp(c), 2)});
+            if (tt == TexTarget::kCubeArray) {
+                const size_t at = begin(kResinfo); // float sizes of level 0: z = 6 cubes
+                dst(dtmp(fc, 0x8));
+                src(scal(imm1(0), 0));
+                resource(kOpdResource, in.unit, S::swz_rep(2));
+                end(at);
+                op(kMad, dtmp(fc, 0x8), {comp(tmp(fc), 3), imm1(f2u(1.0f / 6.0f)), imm1(f2u(-1.0f))});
+                op(kRoundNe, dtmp(sg, 0x8), {comp(tmp(dv), 3)});
+                op(kMax, dtmp(sg, 0x8), {comp(tmp(sg), 3), imm1(0)});
+                op(kMin, dtmp(sg, 0x8), {comp(tmp(sg), 3), comp(tmp(fc), 3)});
+                op(kMad, dtmp(c, 0x4), {comp(tmp(sg), 3), imm1(f2u(6.0f)), comp(tmp(c), 2)});
+            }
+            if (in.op == Op::kTxl || ((in.op == Op::kTex || in.op == Op::kTxb) && !fs)) {
+                emit(kSampleL, {in.op == Op::kTxl ? scal(src_of(in.src[1], mods), 0) : scal(imm1(0), 0)}, tmp(c), true, S::kSwzId);
+                break;
+            }
+            // Gradients on the face: of the quad by the quotient rule, or of the given ones by differences (sw_tex.cc)
+            const uint32_t g[2] = {scratch(), scratch()}, dd = scratch(), da = scratch(), i2 = scratch();
+            op(kMul, dtmp(i2, 0x1), {comp(tmp(ax), 2), comp(tmp(ax), 2)});
+            op(kDiv, dtmp(i2, 0x1), {imm1(f2u(0.5f)), comp(tmp(i2), 0)});
+            op(kAnd, dtmp(i2, 0x1), {comp(tmp(i2), 0), comp(tmp(iv), 1)});
+            for (uint32_t k = 0; k < 2; ++k) {
+                if (in.op == Op::kTxd) {
+                    op(kAdd, dtmp(dd, 0x7), {tmp(dv), src_of(in.src[1 + k], mods)});
+                    axes(da, dd);
+                    project(g[k], da, dd);
+                    Opd cn = tmp(c);
+                    cn.neg = true;
+                    op(kAdd, dtmp(g[k], 0x3), {tmp(g[k]), cn});
+                } else {
+                    op(k ? kDerivRty : kDerivRtx, dtmp(dd, 0x7), {tmp(dv)});
+                    axes(da, dd);
+                    Opd sn = tmp(ax);
+                    sn.neg = true;
+                    op(kMul, dtmp(g[k], 0x3), {tmp(da), comp(tmp(ax), 2)});
+                    op(kMad, dtmp(g[k], 0x3), {sn, comp(tmp(da), 2), tmp(g[k])});
+                    op(kMul, dtmp(g[k], 0x3), {tmp(g[k]), comp(tmp(i2), 0)});
+                }
+                op(kMov, dtmp(g[k], 0x4), {imm1(0)});
+            }
+            if (in.op == Op::kTxb) { // the shader's bias: gradients times 2^bias
+                op(kExp, dtmp(i2, 0x1), {comp(src_of(in.src[1], mods), 0)});
+                for (uint32_t k = 0; k < 2; ++k) op(kMul, dtmp(g[k], 0x3), {tmp(g[k]), comp(tmp(i2), 0)});
+            }
+            emit(kSampleD, {tmp(g[0]), tmp(g[1])}, tmp(c), true, S::kSwzId);
+            break;
+        }
         if (sh) {
             Opd ref = tt == TexTarget::kShadowCubeArray ? scal(src_of(in.src[1], mods), 1) : scal(a, static_cast<uint8_t>(nc));
             if (in.op == Op::kTxb || in.op == Op::kTxd) return fail("shadow sampling with bias or gradients");
@@ -940,6 +1031,11 @@ bool Emitter::emit_tex(const S::Inst& in) {
         bits = 2u << 11; // K:393 resinfo_uint
         emit(kResinfo, {}, scal(s0, 0), false, S::kSwzId);
         bits = 0;
+        if (faces && tt == TexTarget::kCubeArray) { // layers of the faces' view: 6 per cube
+            Dsto none;
+            none.type = kOpdNull;
+            op2d(kUdiv, dtmp(res, 0x4), none, {comp(tmp(res), 2), imm1(6)});
+        }
         break;
     }
     default: return fail("texture operation");
@@ -1240,7 +1336,7 @@ bool Sm4Key::same(const Sm4Key& o) const {
     if (link.size() != o.link.size() || two_side != o.two_side || flat_color != o.flat_color || sm41 != o.sm41 ||
         raw_pos != o.raw_pos || all_front != o.all_front || poly_stipple != o.poly_stipple || line_stipple != o.line_stipple ||
         prim_words != o.prim_words || aa != o.aa || per_sample != o.per_sample || center != o.center || so_raw != o.so_raw ||
-        no_layer != o.no_layer)
+        no_layer != o.no_layer || cube_faces != o.cube_faces)
         return false;
     for (size_t i = 0; i < link.size(); ++i)
         if (link[i].sem != o.link[i].sem || link[i].index != o.link[i].index) return false;
@@ -1254,7 +1350,7 @@ bool Sm4Key::copy(const Sm4Key& o) {
     two_side = o.two_side, flat_color = o.flat_color, sm41 = o.sm41;
     raw_pos = o.raw_pos, all_front = o.all_front, poly_stipple = o.poly_stipple, line_stipple = o.line_stipple;
     prim_words = o.prim_words, aa = o.aa, per_sample = o.per_sample, center = o.center, so_raw = o.so_raw;
-    no_layer = o.no_layer;
+    no_layer = o.no_layer, cube_faces = o.cube_faces;
     return true;
 }
 

@@ -49,6 +49,7 @@ struct Sm4Key {
     bool so_raw = false;     // VS: system value outputs also as written, in plain registers after the others
     bool center = false;     // FS: no multisample rasterization: sample index 0, sample inputs at the pixel centre
     bool no_layer = false;   // GS: the layer goes nowhere (no layered targets, GL 4.6 section 9.8)
+    uint16_t cube_faces = 0; // units of cube maps without seamless filtering: 2D array views of the faces
     bool same(const Sm4Key& o) const;
     bool copy(const Sm4Key& o);
 };

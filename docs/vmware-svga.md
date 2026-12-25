@@ -129,6 +129,12 @@ Done, host-tested, not verified on VMware:
   none), R10G10B10A2 and the 8-, 16- and 32-bit integer formats. What each one does comes from the device's
   `DXFMT` devcaps. Integer targets never blend: GL skips blending for them (GL 4.6 section 17.3.6), D3D leaves it
   undefined, so the blend state turns it off per target.
+- **Cube maps without seamless filtering** (`kPipeFeatCubeFaces`): D3D10 filters cube maps across their faces only.
+  GL's other mode (GL 4.6 section 8.13.1) samples a 2D array view of the faces (`Sm4Key::cube_faces`, the unit's own
+  sampler and wrap modes): the shader picks the face and s, t by table 8.19 with ties as the software pipe, the layer
+  6 cube + face (the cube rounded and clamped), gradients on the face by the quotient rule from `deriv_rtx`/`deriv_rty`
+  (by differences for given gradients, times 2^bias for a bias) into `sample_d`, `sample_l` for levels; sizes of cube
+  arrays divide the view's layers by 6. Declined: shadow cube maps in that mode.
 - **Buffer textures:** a buffer shader resource view from the element where the texture starts in its BO (D:852-874),
   up to 2^27 elements (D3D10_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP); a start inside an element is declined.
 - **Multisampling:** with SM4.1 and `SVGA_CAP2_DX2` the devcaps `MULTISAMPLE_2X` and `_4X` (V:326-328), with SM5 and
@@ -321,7 +327,8 @@ quarter of the scenes a buffer texture (`dx-texbuf`: 12 formats, float, integer 
 in its BO, fetched by the FS), and a fifth one a GL program's GS to a quarter of the draws (`dx-gs`: the primitive,
 its vertices and centre as points, its outline as a line strip, or the primitive and a moved copy; a fourth on
 adjacency topologies, a third writing a layer to targets without layers; three in four with the raster state the
-device draws its output with). Then random blits and copies the same way, half of them through the GL 3.0 and 3.1
+device draws its output with); unit 1 samples by tex, txb, txl or txd, its cube maps without seamless filtering in
+half the scenes (`dx-faces`). Then random blits and copies the same way, half of them through the GL 3.0 and 3.1
 formats (`dx-formats`: from and to the norm, snorm, float and packed float ones, between integer formats of one kind;
 one unit in the last place of the target apart, filtered ones 1/255), a draw to an integer target with blending
 asked for, a 2D array target of three layers cleared whole, cleared through a colour mask and drawn by a GS to the
@@ -353,7 +360,8 @@ UNVERIFIED (only the model answers them):
 - layered views and `SV_RenderTargetArrayIndex`; adjacency topologies; geometryShaderPrimitives of the pipeline
   statistics; translated draws over 512 KiB (declined);
 - destroying state objects and shaders the context binds after unbinding them in the same buffer;
-- 2D array shader resource views of cube map surfaces (blit sources; D3D11 allows them);
+- 2D array shader resource views of cube map surfaces (blit sources, cube maps without seamless filtering; D3D11
+  allows them), and the device's `deriv_rtx` (fine or coarse) in their level of detail;
 - multisampling: `DEFINE_GB_SURFACE_V3` and `DX_RESOLVE_COPY` (layouts C:1189-1200, D:677-683), that
   `multisampleEnable` 0 gives every sample the pixel centre's coverage as GL's MULTISAMPLE off (D3D11 applies it to
   lines only; the model takes GL's meaning), the standard pattern's positions, how the device averages in a resolve
@@ -402,10 +410,10 @@ Next:
    Vulkan reports `depthBounds` VK_FALSE (vk_device.cc), libGL has no EXT_depth_bounds_test, gpu-srv refuses
    `kPipeDsDepthBounds` (pipe_srv.cc), and `pipe_draw_supported` declines the flag.
 2. GL 3.x: libGL on the SM4.1 caps (`SVGA_CAPS_OUT=file svga_test`, then `gl_glsl_test caps file`, run by
-   tests/host/run_tests.sh as `svga_caps`) give GL 3.1 with EXT_transform_feedback, NV_conditional_render,
-   ARB_occlusion_query2, ARB_timer_query, EXT_texture_integer, EXT_packed_float, EXT_texture_shared_exponent,
-   EXT_gpu_shader4, ARB_texture_buffer_object and EXT_texture_snorm. 3.2 waits for user geometry shaders with
-   layered targets and seamless cube maps. Multisampled round points and stippled lines (coverage per sample in the FS
-   through `SV_Coverage`).
+   tests/host/run_tests.sh as `svga_caps`) give GL 3.3 with GLSL 3.30, checked with EXT_transform_feedback,
+   NV_conditional_render, ARB_occlusion_query2, ARB_timer_query, EXT_texture_integer, EXT_packed_float,
+   EXT_texture_shared_exponent, EXT_gpu_shader4, ARB_texture_buffer_object, EXT_texture_snorm and
+   ARB_seamless_cube_map. 4.0 waits for tessellation, sample shading and texture gather (SM5).
+   Multisampled round points and stippled lines (coverage per sample in the FS through `SV_Coverage`).
 3. The shared `fixed_driver.h` rig does not apply: the driver has no fixed-function hooks, libGL's generated shaders
    take that path.

@@ -741,8 +741,9 @@ constexpr SH::TexTarget kUnit1[4] = {SH::TexTarget::k2DArray, SH::TexTarget::kCu
 
 // extra bit 0: blue halved on back faces, bit 1: green from the primitive id
 // tbuf: a texel of a buffer texture on unit 2 (S::TexRet of tret) by the colour's red, averaged into it
+// op1: unit 1 (but shadow) by 0 tex, 1 txb, 2 txl, 3 txd
 SH::Module make_fs(uint32_t kind, uint32_t ncolor, uint32_t top = 0, uint32_t u1 = 4, uint32_t extra = 0, uint32_t tbuf = 0,
-                   SH::TexRet tret = SH::TexRet::kFloat) {
+                   SH::TexRet tret = SH::TexRet::kFloat, uint32_t op1 = 0) {
     SH::Module m;
     m.stage = SH::Stage::kFragment;
     const uint32_t ic = m.input(SH::Sem::kGeneric, 0, kind & 16 ? SH::Interp::kFlat : kind & 64 ? SH::Interp::kNoPerspective : SH::Interp::kSmooth);
@@ -797,13 +798,24 @@ SH::Module make_fs(uint32_t kind, uint32_t ncolor, uint32_t top = 0, uint32_t u1
             m.sampler(1, tg);
             const uint32_t k = m.temp(), r = m.temp();
             static const float kScale[4][4] = {{1, 1, 4, 0}, {2, 2, 0, 0}, {1, 1, 0.7f, 0}, {1, 1, 0.8f, 0}};
-            static const float kBias[4][4] = {{0, 0, 0, 0}, {-1, -1, 0.3f, 0}, {0, 0, 0.1f, 0}, {0, 0, 0.1f, 0}};
+            static const float kBias[4][4] = {{0, 0, 0, 0}, {-1, -1, 0.45f, 0}, {0, 0, 0.1f, 0}, {0, 0, 0.1f, 0}};
             m.emit(SH::Op::kMad, SH::rdst(k), SH::isrc(it, SH::swz(0, 1, 0, 0)),
                    SH::msrc(m.imm_f(kScale[u1][0], kScale[u1][1], kScale[u1][2], kScale[u1][3])),
                    SH::msrc(m.imm_f(kBias[u1][0], kBias[u1][1], kBias[u1][2], kBias[u1][3])));
             if (u1 == 3) m.emit(SH::Op::kMad, SH::rdst(k, 4), SH::isrc(it, SH::swz(1, 1, 1, 1)), SH::msrc(m.imm_f(0, 0, 0.8f, 0)),
                                 SH::msrc(m.imm_f(0, 0, 0.1f, 0)));
-            SH::Inst& j = m.emit(SH::Op::kTex, SH::rdst(r), SH::rsrc(k));
+            SH::Inst* jp;
+            if (u1 == 3 || !op1) jp = &m.emit(SH::Op::kTex, SH::rdst(r), SH::rsrc(k));
+            else if (op1 == 1) jp = &m.emit(SH::Op::kTxb, SH::rdst(r), SH::rsrc(k), SH::msrc(m.imm_f(-0.7f, 0, 0, 0)));
+            else if (op1 == 2) jp = &m.emit(SH::Op::kTxl, SH::rdst(r), SH::rsrc(k), SH::msrc(m.imm_f(1.3f, 0, 0, 0)));
+            else {
+                const uint32_t dx = m.temp(), dy = m.temp();
+                m.emit(SH::Op::kDdx, SH::rdst(dx), SH::rsrc(k));
+                m.emit(SH::Op::kDdy, SH::rdst(dy), SH::rsrc(k));
+                m.emit(SH::Op::kAdd, SH::rdst(dy), SH::rsrc(dy), SH::rsrc(dy));
+                jp = &m.emit(SH::Op::kTxd, SH::rdst(r), SH::rsrc(k), SH::rsrc(dx), SH::rsrc(dy));
+            }
+            SH::Inst& j = *jp;
             j.unit = 1, j.target = tg;
             m.emit(SH::Op::kMad, SH::rdst(c), SH::rsrc(c), SH::rsrc(r), SH::rsrc(r, SH::swz(3, 3, 3, 3)));
             m.emit(SH::Op::kMul, SH::rdst(c), SH::rsrc(c), SH::msrc(m.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
@@ -873,6 +885,7 @@ struct DrawStats {
     uint64_t samples = 0, samples_off = 0; // counted by the reference, the driver's difference
     uint32_t tex_buffers = 0;               // scenes with a buffer texture
     uint32_t gs_draws = 0, gs_declined = 0, gs_adj = 0, gs_layer = 0; // draws with a GL program's GS
+    uint32_t cube_faces = 0; // scenes with a cube map without seamless filtering
 };
 
 // One scene: targets, a texture, vertices and indices, then a few draws with random state on both sides
@@ -1094,7 +1107,12 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         st.tex[P::kStageFs][2] = sb, rs.tex[P::kStageFs][2] = rb;
         ++ds.tex_buffers;
     }
-    SH::Module vs = make_vs(vk), fs = make_fs(fk, ncolor, top, u1, fx, tbn, tret);
+    // Unit 1 by other ops, a cube map there without seamless filtering in half the scenes (side generator)
+    std::mt19937 cf(ds.scenes * 3571u + 1u);
+    const uint32_t op1 = cf() % 4;
+    const bool cube_faces = u1 == 1 && cf() % 2;
+    ds.cube_faces += cube_faces;
+    SH::Module vs = make_vs(vk), fs = make_fs(fk, ncolor, top, u1, fx, tbn, tret, op1);
     const char* err = nullptr;
     check(SH::validate(vs, &err) && SH::validate(fs, &err), "scene shaders: %s", err ? err : "");
     P::Shader* pvs = b->pipe_shader_create(b, vs);
@@ -1127,6 +1145,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         s2.mip = static_cast<abi::PipeMipFilter>(rng() % 3);
         for (auto& w : s2.wrap) w = static_cast<abi::PipeWrap>(rng() % 3);
         if (u1 == 3) s2.compare = rng() % 8;
+        s2.cube_faces = cube_faces;
         if (rng() % 4 == 0) for (uint8_t& w : t2.swizzle) w = static_cast<uint8_t>(rng() % 6);
         memcpy(r2.swizzle, t2.swizzle, 4);
         st.tex[P::kStageFs][1] = {t2, s2}, rs.tex[P::kStageFs][1] = {r2, s2};
@@ -2141,6 +2160,7 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
     printf("%-12s %u draws with a GL program's GS (%u on adjacency, %u writing a layer), %u declined\n", "dx-gs", ds.gs_draws,
            ds.gs_adj, ds.gs_layer, ds.gs_declined);
     check(ds.gs_draws || scenes < 16, "geometry shaders drawn");
+    printf("%-12s %u scenes with a cube map without seamless filtering\n", "dx-faces", ds.cube_faces);
     check(ds.tex_buffers || scenes < 16, "buffer textures drawn");
     printf("%-12s %u scenes (%u exact), %u draws (%u by the driver's GS, %u in two face passes, %u stippled strips, %u with "
            "stream output), %u declined, %u clears, %u shaders decoded, %u of %u pixels differ (%u depth), worst %u\n",

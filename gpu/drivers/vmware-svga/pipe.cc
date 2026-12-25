@@ -483,14 +483,14 @@ uint32_t view_fmt(uint32_t fmt) {
     }
 }
 
-// elem: the first element of a buffer view
-uint32_t srv(SvgaDev& d, const Res& r, const P::Texture& t, uint32_t elem = 0) {
+// elem: the first element of a buffer view; faces: a cube map as the 2D array of its faces
+uint32_t srv(SvgaDev& d, const Res& r, const P::Texture& t, uint32_t elem = 0, bool faces = false) {
     using T = abi::PipeTexTarget;
     uint32_t dim = kResTexture2d, first = t.first_layer, layers = P::view_layers(t);
     switch (t.target) {
     case T::k1D: case T::k1DArray: dim = kResTexture1d; break;
     case T::k3D: dim = kResTexture3d, first = 0, layers = 1; break;
-    case T::kCube: case T::kCubeArray: dim = kResTextureCube; break;
+    case T::kCube: case T::kCubeArray: dim = faces ? kResTexture2d : kResTextureCube; break;
     case T::kBuffer: {
         const uint32_t n = t.width;
         const uint32_t w[] = {r.sid, svga_fmt(t.fmt), kResBuffer, elem, n, 0u, 0u}; // D:852-874 first element, count
@@ -916,7 +916,11 @@ bool bind_textures(SvgaDev& d, const P::State& st, uint32_t stage, const S::Modu
             elem /= es;
         } else r = tex_res(d, tb.tex);
         if (!r || !b.add(r)) return false;
-        views[sm.unit] = srv(d, *r, tb.tex, elem);
+        // D3D10 filters cube maps across their faces only: GL's without seamless filtering sample a face (sm4.cc)
+        const bool faces = tb.samp.cube_faces && (tb.tex.target == abi::PipeTexTarget::kCube ||
+                                                  tb.tex.target == abi::PipeTexTarget::kCubeArray);
+        if (faces) key.cube_faces = static_cast<uint16_t>(key.cube_faces | 1u << sm.unit);
+        views[sm.unit] = srv(d, *r, tb.tex, elem, faces);
         if (sm.target != S::TexTarget::kBuffer && !S::is_ms(sm.target)) samps[sm.unit] = sampler(d, tb.samp);
         if (views[sm.unit] == kInvalidId) return false;
         for (uint32_t c = 0; c < 4; ++c) key.swz[sm.unit][c] = tb.tex.swizzle[c];
@@ -2112,7 +2116,7 @@ void caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatIndepEnable | abi::kPipeFeatDepthClamp |
                  abi::kPipeFeatShadow | abi::kPipeFeatTexOffset | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut | abi::kPipeFeatFmtWide |
-                 abi::kPipeFeatGeometry | (sm41 ? abi::kPipeFeatTexCubeArray : 0u);
+                 abi::kPipeFeatGeometry | abi::kPipeFeatCubeFaces | (sm41 ? abi::kPipeFeatTexCubeArray : 0u);
     c.features2 = abi::kPipeFeat2CullDistance | abi::kPipeFeat2SrgbRender;
     // Multisampled textures fetched with ld2dms (SM4.1 as multisampling itself); no kPipeFeat2SampleShading, whose
     // interpolation ops are SM5
