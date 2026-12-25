@@ -12,14 +12,16 @@ namespace vrtl {
 
 using namespace hw;
 
-constexpr uint64_t kPageBytes = 4096, kPagePresent = 1, kPageWrite = 2, kPageUser = 4, kPageAccessed = 0x20, kPageDirty = 0x40, kPageLarge = 0x80, kPaeAddress = 0x000FFFFFFFFFF000;
+constexpr uint64_t kPageBytes = 4096, kPagePresent = 1, kPageWrite = 2, kPageUser = 4, kPageAccessed = 0x20, kPageDirty = 0x40, kPageLarge = 0x80, kPageGlobal = 0x100, kPaeAddress = 0x000FFFFFFFFFF000;
+constexpr uint32_t kTfWrite = 1, kTfGlobal = 2;
 
 static uint32_t privilege(const abi::x86::VmRegs& g) { return g.ss.attrib >> 5 & 3u; }
 
-bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa) {
+bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa, uint32_t* flags) {
     Vm& vm = _machine.vm();
     if (!(_g.cr0 & kCr0Pg)) {
         gpa = va;
+        if (flags) *flags = kTfWrite;
         return true;
     }
     const bool pae = _g.cr4 & kCr4Pae, long_mode = _g.efer & kEferLma, user = !_supervisor && privilege(_g) == 3;
@@ -33,6 +35,7 @@ bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa) {
     };
     uint8_t* const ram = vm.ram_base() == 0 ? vm.ram_at(0, vm.ram_size()) : nullptr;
     const uint64_t ram_size = vm.ram_size();
+    bool can_write = true;
     for (uint32_t shift = long_mode ? 39 : pae ? 30 : 22;; shift -= bits) {
         const uint64_t at = table + (va >> shift & ((1u << bits) - 1u)) * bytes;
         uint8_t* const pte = (ram && at >= 0x100000u && at + bytes <= ram_size) ? ram + at : vm.at(at, bytes);
@@ -47,6 +50,7 @@ bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa) {
         const bool pointer = shift == 30 && !long_mode; // these have no rights
         if (!(e & kPagePresent)) return pf(false);
         if (!pointer && user && !(e & kPageUser)) return pf(true);
+        if (!pointer && !(e & kPageWrite)) can_write = false;
         if (write && !pointer && !(e & kPageWrite) && (user || (_g.cr0 & kCr0Wp))) return pf(true);
         const bool may_be_large = shift == 21 || (shift == 22 && (_g.cr4 & kCr4Pse)) || (shift == 30 && long_mode), leaf = shift == 12 || (may_be_large && (e & kPageLarge));
         const uint64_t used = e | (pointer ? 0 : kPageAccessed) | (leaf && write ? kPageDirty : 0);
@@ -58,6 +62,11 @@ bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa) {
             const uint64_t within = (1ull << shift) - 1u;
             gpa = (e & kPaeAddress & ~within) | (va & within);
             if (shift == 22) gpa |= (e >> 13 & 0xFFu) << 32; // PSE-36
+            if (flags) {
+                const bool writable = write || ((can_write || (!user && !(_g.cr0 & kCr0Wp))) && (used & kPageDirty));
+                const bool global = ((_g.cr4 & kCr4Pge) != 0) && ((e & kPageGlobal) != 0);
+                *flags = (writable ? kTfWrite : 0u) | (global ? kTfGlobal : 0u);
+            }
             return true;
         }
         table = e & (pae ? kPaeAddress : 0xFFFFF000u);
@@ -70,7 +79,7 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
     const uint32_t ring = _supervisor ? 0u : _cpl;
     const uint32_t idx = JitState::line_index(static_cast<uint32_t>(va));
     Page& p = _pages[ring][idx];
-    if (p.gen == _tlb_gen && p.va == va && (p.write || !write)) {
+    if ((p.global ? p.gen == _global_gen : p.gen == _tlb_gen) && p.va == va && (p.write || !write)) {
         if (p.host) {
             if (_mode != 8) {
                 const uint32_t tag = static_cast<uint32_t>(va);
@@ -81,35 +90,43 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
                     l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
                 }
             } else if constexpr (sizeof(uintptr_t) == 8) {
-                JitState::Line64& l = _state.tlb64[ring][JitState::line64_index(va)];
+                const uint32_t idx64 = JitState::line64_index(va);
+                JitState::Line64& l = _state.tlb64[ring][idx64];
                 if (write ? l.store != va : l.load != va) {
+                    if (!p.global) _state.note_non_global(ring, idx64);
                     l.load = va;
                     l.store = p.write && !_jit.code_page(p.gpa) ? va : JitState::kNoPage64;
                     l.host = reinterpret_cast<uintptr_t>(p.host) - static_cast<uintptr_t>(va);
+                    l.global = p.global ? 1u : 0u;
                 }
             }
         }
         return &p;
     }
     uint64_t gpa = 0;
-    if (!translate(exact_va, write, gpa)) {
+    uint32_t tflags = 0;
+    if (!translate(exact_va, write, gpa, &tflags)) {
         _ok = false;
         return nullptr;
     }
     gpa &= ~(kPageBytes - 1u);
-    p = Page{va, gpa, _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes), _tlb_gen, write, _machine.planes(gpa)};
+    const bool is_write = (tflags & kTfWrite) != 0, is_global = (tflags & kTfGlobal) != 0;
+    p = Page{va, gpa, _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes), is_global ? _global_gen : _tlb_gen, is_write, is_global, _machine.planes(gpa)};
     if (p.host) {
         if (_mode != 8) {
             const uint32_t tag = static_cast<uint32_t>(va);
             JitState::Line& l = _state.tlb[ring][idx];
             l.load = tag;
-            l.store = write && !_jit.code_page(gpa) ? tag : JitState::kNoPage;
+            l.store = is_write && !_jit.code_page(gpa) ? tag : JitState::kNoPage;
             l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
         } else if constexpr (sizeof(uintptr_t) == 8) {
-            JitState::Line64& l = _state.tlb64[ring][JitState::line64_index(va)];
+            const uint32_t idx64 = JitState::line64_index(va);
+            JitState::Line64& l = _state.tlb64[ring][idx64];
+            if (!is_global) _state.note_non_global(ring, idx64);
             l.load = va;
-            l.store = write && !_jit.code_page(gpa) ? va : JitState::kNoPage64;
+            l.store = is_write && !_jit.code_page(gpa) ? va : JitState::kNoPage64;
             l.host = reinterpret_cast<uintptr_t>(p.host) - static_cast<uintptr_t>(va);
+            l.global = is_global ? 1u : 0u;
         }
     }
     return &p;
@@ -230,13 +247,15 @@ void Interpreter::update_cpl() {
     _state.select_tlb(_cpl != 0);
 }
 
-void Interpreter::flush_tlb() {
-    if (_pages[0].empty() || ++_tlb_gen == 0) {
-        _tlb_gen = 1;
+void Interpreter::flush_tlb(bool keep_global) {
+    if (_pages[0].empty() || ++_tlb_gen == 0 || (!keep_global && ++_global_gen == 0)) {
+        _tlb_gen = 1, _global_gen = 1;
         _pages[0].assign(kPages, Page{});
         _pages[1].assign(kPages, Page{});
+        keep_global = false;
     }
-    _state.flush((_g.efer & kEferLma) != 0 || _mode == 8);
+    if (keep_global) _state.flush_non_global();
+    else _state.flush((_g.efer & kEferLma) != 0 || _mode == 8);
     _tlb_map_gen = _machine.vm().map_generation();
 }
 
@@ -250,13 +269,16 @@ void Interpreter::fill(uint64_t va) {
     const uint64_t tag64 = va & ~(kPageBytes - 1u);
     const uint32_t idx = JitState::line_index(static_cast<uint32_t>(tag64));
     const Page& p = _pages[_cpl][idx];
-    if (p.gen != _tlb_gen || p.va != tag64 || !p.host) return;
+    if (!(p.global ? p.gen == _global_gen : p.gen == _tlb_gen) || p.va != tag64 || !p.host) return;
     if (_mode == 8) {
         if constexpr (sizeof(uintptr_t) == 8) {
-            JitState::Line64& l = _state.lines64[JitState::line64_index(tag64)];
+            const uint32_t idx64 = JitState::line64_index(tag64);
+            JitState::Line64& l = _state.lines64[idx64];
+            if (!p.global) _state.note_non_global(_cpl, idx64);
             l.load = tag64;
             l.store = p.write && !_jit.code_page(p.gpa) ? tag64 : JitState::kNoPage64;
             l.host = reinterpret_cast<uintptr_t>(p.host) - static_cast<uintptr_t>(tag64);
+            l.global = p.global ? 1u : 0u;
         }
         return;
     }

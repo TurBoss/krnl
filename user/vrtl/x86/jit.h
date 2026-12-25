@@ -77,8 +77,8 @@ struct Region {
     uint32_t changed = 0, wait = 0, entries = 0, retries = 0; // how often its code has, requests until retranslate, tier-1 entries, and direct-RAM bailouts
     uint64_t executed = 0;
     uint8_t tier = 0;
-    bool no_bail = false, has_loop = false;
-    uint64_t verified_gen = 0;
+    bool no_bail = false, has_loop = false, in_non_global = false;
+    uint64_t verified_gen = 0, marked_gen = 0;
 };
 
 enum class Flow { kPlain, kBranch, kJump, kLeave, kStop };
@@ -169,8 +169,11 @@ public:
         ++_code_gen, ++_counts.invalidations, clear_dispatch();
         _code_vas.clear();
         _gpa_vas.clear();
+        for (Region* const r : _non_global_regions) r->in_non_global = false;
+        _non_global_regions.clear();
         memset(_code_va_bloom, 0, sizeof(_code_va_bloom));
     }
+    void switch_cr3();
     uint32_t translate_gen() const { return _translate_gen; }
     void invalidate_page(uint64_t gpa);
     void clear();
@@ -268,7 +271,8 @@ private:
     std::vector<uint8_t> _code_pages{};                 // by guest physical page
     std::vector<uint8_t> _code_map{};                   // 64-byte code map for direct RAM
     std::unordered_map<uint32_t, std::array<uint64_t, kPage / 64u>> _page_bits{}; // exact 1-bit-per-byte immutable code map
-    std::unordered_map<uint32_t, std::vector<Region*>> _page_regions{};           // regions touching each physical page
+    std::unordered_map<uint32_t, std::vector<Region*>> _page_regions{};
+    std::vector<Region*> _non_global_regions{};           // regions touching each physical page
     std::deque<void (*)(JitState*)> _link_pool{};
     std::unordered_map<uint64_t, std::vector<void (**)(JitState*)>> _links_by_rip{};
     CodeArena _cold_arena{}, _hot_arena{};

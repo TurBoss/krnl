@@ -147,6 +147,7 @@ void Jit::clear() {
     _gpa_vas.clear();
     _page_bits.clear();
     _page_regions.clear();
+    _non_global_regions.clear();
     _links_by_rip.clear();
     _link_pool.clear();
     _cold_arena.reset();
@@ -465,7 +466,7 @@ void Jit::invalidate_page(uint64_t gpa) {
     const auto it = _page_regions.find(pg);
     if (it == _page_regions.end()) return;
     for (Region* const r : it->second) {
-        r->verified_gen = 0;
+        r->verified_gen = 0, r->marked_gen = 0;
         const Key k{r->base + r->rip, r->gpa_page, r->base, r->shape};
         CacheEntry& e = _cache[cache_index(k)];
         if (e.region == r) e.gen = 0, e.region = nullptr;
@@ -550,6 +551,20 @@ void Jit::changed(Region& r) {
     r.wait = (1u << r.changed) - 1u;
 }
 
+void Jit::switch_cr3() {
+    for (Region* const r : _non_global_regions) {
+        r->in_non_global = false;
+        r->verified_gen = 0;
+        const Key k{r->base + r->rip, r->gpa_page, r->base, r->shape};
+        CacheEntry& e = _cache[cache_index(k)];
+        if (e.region == r) e.gen = 0, e.region = nullptr;
+        JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
+        if (d.code == r->code) d = JitState::Dispatch{};
+        unlink_rip(r->rip);
+    }
+    _non_global_regions.clear();
+}
+
 bool Jit::enter(Region& r) {
     const bool mode64 = r.shape.mode == 8;
     if (!r.code || (!mode64 && r.last > _i._g.cs.limit)) return false;
@@ -581,32 +596,46 @@ bool Jit::enter(Region& r) {
         }
     }
     if (r.verified_gen != _code_gen) {
+        bool non_global = false;
+        const bool already_marked = r.marked_gen == _code_gen;
         for (Region::Chunk& c : r.chunks) {
             const Interpreter::Page* const p = _i.page(c.va, false);
             if (!p || !p->host) return _i._ok = true, false;
+            if (!p->global) non_global = true;
+            const uint64_t new_gpa = p->gpa + c.va % kPage;
+            const bool same_gpa = already_marked && c.host && c.gpa == new_gpa;
             c.host = p->host + c.va % kPage;
-            c.gpa = p->gpa + c.va % kPage;
+            c.gpa = new_gpa;
             if (memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
             const uint64_t va_pg = c.va >> JitState::kPageShift, gpa_pg = c.gpa >> JitState::kPageShift;
-            const auto [vit, ins] = _code_vas.emplace(va_pg, gpa_pg);
-            if (ins || vit->second != gpa_pg) {
-                vit->second = gpa_pg;
-                _gpa_vas[static_cast<uint32_t>(gpa_pg)].push_back(va_pg);
+            if (!same_gpa) {
+                const auto [vit, ins] = _code_vas.emplace(va_pg, gpa_pg);
+                if (ins || vit->second != gpa_pg) {
+                    vit->second = gpa_pg;
+                    _gpa_vas[static_cast<uint32_t>(gpa_pg)].push_back(va_pg);
+                }
+                _code_va_bloom[(va_pg & 4095u) >> 6] |= uint64_t{1} << (va_pg & 63u);
+                mark_code_range(r, c.gpa, c.bytes);
             }
-            _code_va_bloom[(va_pg & 4095u) >> 6] |= uint64_t{1} << (va_pg & 63u);
-            mark_code_range(r, c.gpa, c.bytes);
         }
         for (Region::Field& f : r.fields) {
             if (direct_field(r.shape, f.va)) continue; // loaded directly from guest RAM in JIT
             const Interpreter::Page* const p = _i.page(f.va, false);
             if (!p || !p->host) return _i._ok = true, false;
-            f.host = p->host + f.va % kPage;
-            mark_code_range(r, p->gpa + f.va % kPage, f.bytes);
+            if (!p->global) non_global = true;
+            const uint8_t* const new_host = p->host + f.va % kPage;
+            const bool same_host = already_marked && f.host == new_host;
+            f.host = new_host;
+            if (!same_host) mark_code_range(r, p->gpa + f.va % kPage, f.bytes);
             uint64_t v = 0;
             memcpy(&v, f.host, f.bytes);
             *f.value = extend(v, f.bytes);
         }
-        r.verified_gen = _code_gen;
+        if (non_global && !r.in_non_global) {
+            r.in_non_global = true;
+            _non_global_regions.push_back(&r);
+        }
+        r.verified_gen = _code_gen, r.marked_gen = _code_gen;
     }
     _i._state.region = &r;
     _i._state.budget = budget();

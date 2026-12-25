@@ -798,9 +798,7 @@ bool Interpreter::step_0f(const Insn& in) {
                 else if (cr == 4) _g.cr4 = _mode == 8 ? v : (v & 0xFFFFFFFFu);
                 else if (cr == 8 && _mode == 8) break;
                 else return raise_fault(6);
-                if (cr == 3) {
-                    _tlb_cr3 = _g.cr3;
-                    flush_tlb();
+                auto recheck_code_vas = [&]() {
                     uint64_t stale[16]{};
                     uint32_t nstale = 0;
                     bool full = false;
@@ -816,11 +814,21 @@ bool Interpreter::step_0f(const Insn& in) {
                     _supervisor = prev_sup, _pf_fault = prev_pf;
                     if (full) _jit.invalidate_code();
                     else for (uint32_t k = 0; k < nstale; ++k) _jit.invalidate_page(stale[k] << JitState::kPageShift);
+                };
+                if (cr == 3) {
+                    _tlb_cr3 = _g.cr3;
+                    const bool pge64 = (_g.cr4 & kCr4Pge) != 0 && ((_g.efer & kEferLma) != 0 || _mode == 8);
+                    flush_tlb(pge64);
+                    if (pge64) _jit.switch_cr3();
+                    else recheck_code_vas();
                 } else if (cr != 2) {
                     _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4;
                     const bool mode_change = cr == 0 ? ((old_cr0 ^ _g.cr0) & (kCr0Pe | kCr0Pg)) != 0 : ((old_cr4 ^ _g.cr4) & (kCr4Pse | kCr4Pae)) != 0;
                     if (mode_change) flush();
-                    else flush_tlb();
+                    else {
+                        flush_tlb();
+                        if (cr == 4 && ((old_cr4 ^ _g.cr4) & kCr4Pge)) recheck_code_vas();
+                    }
                     set_shape();
                 }
             }

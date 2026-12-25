@@ -50,7 +50,7 @@ private:
         uint64_t va = ~0ull, gpa = 0;
         uint8_t* host = nullptr; // or a device
         uint32_t gen = 0;
-        bool write = false;
+        bool write = false, global = false;
         Vga* planes = nullptr; // the device, if it is the VGA's planes and needs no lock
     };
     struct Cached {
@@ -70,14 +70,14 @@ private:
     };
 
     // Memory; these clear _ok where the CPU would fault.
-    bool translate(uint64_t va, bool write, uint64_t& gpa);
+    bool translate(uint64_t va, bool write, uint64_t& gpa, uint32_t* flags = nullptr);
     const Page* page(uint64_t va, bool write);
     const Page* planes(uint64_t va, uint32_t bytes, bool write); // of an access that is all in the VGA's planes, else nullptr
     uint64_t linear(Seg seg, uint64_t offset, uint32_t bytes, bool write);
     uint64_t load(uint64_t va, uint32_t bytes);
     void store(uint64_t va, uint32_t bytes, uint64_t v);
     void flush();
-    void flush_tlb();
+    void flush_tlb(bool keep_global = false);
     void update_cpl();
     void fill(uint64_t va); // the line of translated code
     size_t code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxInsn]); // bytes of code at p, or 0
@@ -130,7 +130,7 @@ private:
     uint64_t& _cr2 = _state.cr2;
     bool _region_changed = false; // by an instruction that the interpreter carries out for translated code
     uint64_t _tlb_cr0 = 0, _tlb_cr3 = 0, _tlb_cr4 = 0, _tlb_efer = 0;
-    uint32_t _tlb_map_gen = 0, _tlb_gen = 1;
+    uint32_t _tlb_map_gen = 0, _tlb_gen = 1, _global_gen = 1;
     std::vector<Page> _pages[2]{};
     std::vector<Cached> _insns{};
     X87& _x87 = _state.x87;

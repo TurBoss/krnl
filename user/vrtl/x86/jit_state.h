@@ -37,7 +37,7 @@ struct JitState {
     struct alignas(32) Line64 {
         uint64_t load = kNoPage64, store = kNoPage64;
         uintptr_t host = 0;
-        uint64_t pad = 0;
+        uint64_t global = 0;
     };
     static_assert(sizeof(Line) == 16 && sizeof(Line64) == 32);
     // Direct-mapped in-JIT region chaining table (keyed by (shape_id<<32)|rip on 64-bit, rip on 32-bit)
@@ -75,6 +75,8 @@ struct JitState {
     const Region* region = nullptr; // that runs
     X87 x87{};
     Sse sse{};
+    uint32_t ng_count[2]{};
+    uint16_t ng_slots[2][512]{};
     union {
         Line tlb[2][kLines]{};
         Line64 tlb64[2][kLines64];
@@ -85,7 +87,30 @@ struct JitState {
         lines = tlb[user ? 1 : 0];
         lines64 = tlb64[user ? 1 : 0];
     }
-    void flush(bool mode64 = true) { memset(tlb64, 0xFF, mode64 ? sizeof(tlb64) : sizeof(tlb)); }
+    void note_non_global(uint32_t ring, uint32_t idx) {
+        const uint32_t n = ng_count[ring];
+        if (n < 512u) ng_slots[ring][n] = static_cast<uint16_t>(idx);
+        ng_count[ring] = n + 1u;
+    }
+    void flush(bool mode64 = true) {
+        memset(tlb64, 0xFF, mode64 ? sizeof(tlb64) : sizeof(tlb));
+        ng_count[0] = ng_count[1] = 0;
+    }
+    void flush_non_global() {
+        for (uint32_t r = 0; r < 2; ++r) {
+            const uint32_t n = ng_count[r];
+            ng_count[r] = 0;
+            if (n <= 512u) {
+                for (uint32_t k = 0; k < n; ++k) {
+                    Line64& l = tlb64[r][ng_slots[r][k]];
+                    if (!l.global) l.load = l.store = kNoPage64;
+                }
+            } else {
+                for (Line64& l : tlb64[r])
+                    if (l.load != kNoPage64 && !l.global) l.load = l.store = kNoPage64;
+            }
+        }
+    }
 };
 
 // Called by translated code
