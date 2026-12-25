@@ -647,30 +647,67 @@ void Isel::tex_out(const ir::Inst& in, uint32_t r, uint32_t d) {
 
 // Key::f32: GL 2.1 section 3.8.8 in the program as the reference computes it: lambda = log2 of the larger scaled
 // derivative plus the clamped bias, clamped to the sampler's range; the mag / min filter by lambda <= 0; mip nearest
-// ceil(lambda + 0.5) - 1, linear the two levels around lambda; taps of nearest TXL at texel centres, lerped
+// ceil(lambda + 0.5) - 1, linear the two levels around lambda; taps of nearest TXL at texel centres, lerped. Cube maps:
+// the face of the major axis (GL 2.1 table 3.21), each face on its own: the program wraps the taps and turns them back
+// into directions inside their face
 bool Isel::ftex(uint32_t i, const Opnd& c, uint32_t d) {
     const ir::Inst& in = m.code[i];
     const FiltF32& f = key.f32[in.unit];
     if (!nv40()) return fail("32-bit float texture filter (NV30)");
-    if (in.target != ir::TexTarget::k1D && in.target != ir::TexTarget::k2D && in.target != ir::TexTarget::k3D &&
-        in.target != ir::TexTarget::kRect)
+    const bool cube = f.cube;
+    if (cube ? in.target != ir::TexTarget::kCube
+             : in.target != ir::TexTarget::k1D && in.target != ir::TexTarget::k2D && in.target != ir::TexTarget::k3D &&
+                   in.target != ir::TexTarget::kRect)
         return fail("filtered 32-bit float texture target");
-    const uint8_t n = f.dims, xyz = static_cast<uint8_t>((1u << n) - 1);
+    const uint8_t n = cube ? 2 : f.dims, xyz = static_cast<uint8_t>((1u << n) - 1), cn = cube ? 7 : xyz;
     auto uni = [&](uint16_t buf) { // the four components of a patched buffer of this unit
         Opnd o = immop(0.0f);
         for (uint8_t k = 0; k < 4; ++k) o.c[k].uniform = true, o.c[k].buf = buf, o.c[k].bits = in.unit, o.c[k].comp = k;
         return o;
     };
     auto neg = [](Opnd o) { return o.neg = !o.neg, o; };
+    auto x1 = [&](uint32_t r, uint8_t k) { return regop(r, rep(k)); };
     const uint32_t p = reg();
-    put(op(isa::kMov, p, in.op == ir::Op::kTxp ? xyz | 8 : xyz, c));
+    put(op(isa::kMov, p, in.op == ir::Op::kTxp ? cn | 8 : cn, c));
     if (in.op == ir::Op::kTxp) {
         const uint32_t q = reg();
-        put(op(isa::kRcp, q, 1, regop(p, rep(3))));
-        put(op(isa::kMul, p, xyz, regop(p), regop(q, rep(0))));
+        put(op(isa::kRcp, q, 1, x1(p, 3)));
+        put(op(isa::kMul, p, cn, regop(p), x1(q, 0)));
     }
     const uint32_t lvl = reg(); // base level size, last level
     put(op(isa::kMov, lvl, 0xf, uni(kTexLevelBuf)));
+    // cube: sc = S.r, tc = T.r, ma = M.r of the face's signed axes; fc = (sc, tc, ma, 1 / ma); p.xy the face's s, t
+    uint32_t rr = 0, S = 0, T = 0, M = 0, fc = 0;
+    if (cube) {
+        rr = reg(), S = reg(), T = reg(), M = reg(), fc = reg();
+        const uint32_t ab = reg(), fl = reg(), g = reg(), sg = reg();
+        put(op(isa::kMov, rr, 7, regop(p)));
+        Opnd a = regop(rr);
+        a.abs = true;
+        put(op(isa::kMov, ab, 7, a));
+        put(op(isa::kSge, fl, 1, x1(ab, 0), x1(ab, 1))); // x major: |x| >= |y|, |z|; then y: |y| >= |z|; else z
+        put(op(isa::kSge, g, 1, x1(ab, 0), x1(ab, 2)));
+        put(op(isa::kMul, fl, 1, x1(fl, 0), x1(g, 0)));
+        put(op(isa::kSge, fl, 2, x1(ab, 1), x1(ab, 2)));
+        put(op(isa::kMad, fl, 2, x1(fl, 1), neg(x1(fl, 0)), x1(fl, 1)));
+        put(op(isa::kAdd, fl, 4, immop(1.0f), neg(x1(fl, 0))));
+        put(op(isa::kAdd, fl, 4, x1(fl, 2), neg(x1(fl, 1))));
+        put(op(isa::kSge, sg, 7, regop(rr), immop(0.0f)));
+        put(op(isa::kMad, sg, 7, regop(sg), immop(2.0f), immop(-1.0f)));
+        put(op(isa::kMul, M, 7, regop(fl), regop(sg))); // ma: +-x, +-y, +-z
+        put(op(isa::kMov, S, 7, immop(0.0f)));          // sc: -sx z, x, sz x
+        put(op(isa::kMad, S, 1, x1(fl, 2), x1(sg, 2), x1(fl, 1)));
+        put(op(isa::kMov, S, 4, neg(x1(M, 0))));
+        put(op(isa::kMov, T, 7, immop(0.0f))); // tc: -y, sy z, -y
+        put(op(isa::kAdd, T, 2, neg(x1(fl, 0)), neg(x1(fl, 2))));
+        put(op(isa::kMov, T, 4, x1(M, 1)));
+        put(op(isa::kDp3, fc, 1, regop(S), regop(rr)));
+        put(op(isa::kDp3, fc, 2, regop(T), regop(rr)));
+        put(op(isa::kDp3, fc, 4, regop(M), regop(rr)));
+        put(op(isa::kRcp, fc, 8, x1(fc, 2)));
+        put(op(isa::kMul, p, 3, regop(fc), x1(fc, 3)));
+        put(op(isa::kMad, p, 3, regop(p), immop(0.5f), immop(0.5f)));
+    }
     // lambda in lam.x, the sampler's LOD values in lod
     const bool need_lam = (f.mip && !f.texels) || f.min_lin != f.mag_lin;
     const uint32_t lam = reg(), lod = reg();
@@ -684,19 +721,48 @@ bool Isel::ftex(uint32_t i, const Opnd& c, uint32_t d) {
             const uint32_t dx = reg(), dy = reg();
             put(op(isa::kMov, dx, 7, immop(0.0f)));
             put(op(isa::kMov, dy, 7, immop(0.0f)));
+            // derivatives of what p was made of: DDX / DDY write .xy only (nvfx_fragprog.c), z through the .x of a
+            // register of its own
+            const uint32_t from = cube ? rr : p;
+            const uint8_t dn = cube ? 3 : n, dm = cube ? 7 : xyz;
+            const uint32_t ex = cube ? reg() : dx, ey = cube ? reg() : dy;
             if (in.op == ir::Op::kTxd) {
-                put(op(isa::kMov, dx, xyz, src(i, 1, true)));
-                put(op(isa::kMov, dy, xyz, src(i, 2, true)));
+                put(op(isa::kMov, ex, dm, src(i, 1, true)));
+                put(op(isa::kMov, ey, dm, src(i, 2, true)));
             } else {
-                // DDX / DDY write .xy only (nvfx_fragprog.c): z through the .x of a register of its own
-                put(op(isa::kDdx, dx, static_cast<uint8_t>(xyz & 3), regop(p)));
-                put(op(isa::kDdy, dy, static_cast<uint8_t>(xyz & 3), regop(p)));
-                if (n == 3) {
+                put(op(isa::kDdx, ex, static_cast<uint8_t>(dm & 3), regop(from)));
+                put(op(isa::kDdy, ey, static_cast<uint8_t>(dm & 3), regop(from)));
+                if (dn == 3) {
                     const uint32_t zx = reg(), zy = reg();
-                    put(op(isa::kDdx, zx, 1, regop(p, rep(2))));
-                    put(op(isa::kDdy, zy, 1, regop(p, rep(2))));
-                    put(op(isa::kMov, dx, 4, regop(zx, rep(0))));
-                    put(op(isa::kMov, dy, 4, regop(zy, rep(0))));
+                    put(op(isa::kDdx, zx, 1, x1(from, 2)));
+                    put(op(isa::kDdy, zy, 1, x1(from, 2)));
+                    put(op(isa::kMov, ex, 4, x1(zx, 0)));
+                    put(op(isa::kMov, ey, 4, x1(zy, 0)));
+                }
+            }
+            if (cube) {
+                for (int k = 0; k < 2; ++k) {
+                    const uint32_t e = k ? ey : ex, o = k ? dy : dx, t = reg();
+                    if (in.op == ir::Op::kTxd) { // the reference: direction plus gradient on the lane's face
+                        put(op(isa::kAdd, t, 7, regop(rr), regop(e)));
+                        const uint32_t q = reg();
+                        put(op(isa::kDp3, q, 1, regop(S), regop(t)));
+                        put(op(isa::kDp3, q, 2, regop(T), regop(t)));
+                        put(op(isa::kDp3, q, 4, regop(M), regop(t)));
+                        put(op(isa::kRcp, q, 8, x1(q, 2)));
+                        put(op(isa::kMul, q, 3, regop(q), x1(q, 3)));
+                        put(op(isa::kMad, q, 3, regop(q), immop(0.5f), immop(0.5f)));
+                        put(op(isa::kAdd, o, 3, regop(q), neg(regop(p))));
+                    } else { // the quotient rule on the lane's face: (dsc ma - sc dma) / (2 ma^2)
+                        put(op(isa::kDp3, t, 1, regop(S), regop(e)));
+                        put(op(isa::kDp3, t, 2, regop(T), regop(e)));
+                        put(op(isa::kDp3, t, 4, regop(M), regop(e)));
+                        put(op(isa::kMul, o, 3, regop(t), x1(fc, 2)));
+                        put(op(isa::kMad, o, 3, neg(regop(fc)), x1(t, 2), regop(o)));
+                        put(op(isa::kMul, t, 8, x1(fc, 3), x1(fc, 3)));
+                        put(op(isa::kMul, t, 8, x1(t, 3), immop(0.5f)));
+                        put(op(isa::kMul, o, 3, regop(o), x1(t, 3)));
+                    }
                 }
             }
             // rectangles: texel units already; 3D depth scaled as the reference does
@@ -704,25 +770,25 @@ bool Isel::ftex(uint32_t i, const Opnd& c, uint32_t d) {
             if (sm) put(op(isa::kMul, dx, sm, regop(dx), regop(lvl))), put(op(isa::kMul, dy, sm, regop(dy), regop(lvl)));
             put(op(isa::kDp3, dx, 1, regop(dx), regop(dx)));
             put(op(isa::kDp3, dy, 1, regop(dy), regop(dy)));
-            put(op(isa::kMax, dx, 1, regop(dx, rep(0)), regop(dy, rep(0))));
-            put(op(isa::kMax, dx, 1, regop(dx, rep(0)), immop(0x1p-126f))); // log2 0: the reference's -128 is as far off
-            put(op(isa::kLg2, lam, 1, regop(dx, rep(0))));
-            put(op(isa::kMul, lam, 1, regop(lam, rep(0)), immop(0.5f)));
+            put(op(isa::kMax, dx, 1, x1(dx, 0), x1(dy, 0)));
+            put(op(isa::kMax, dx, 1, x1(dx, 0), immop(0x1p-126f))); // log2 0: the reference's -128 is as far off
+            put(op(isa::kLg2, lam, 1, x1(dx, 0)));
+            put(op(isa::kMul, lam, 1, x1(lam, 0), immop(0.5f)));
         }
         const uint32_t b = reg(); // bias of the sampler and the shader, within the max bias
         if (in.op == ir::Op::kTxb) {
             Opnd sb = src(i, 1, true);
             sb.swz = rep(ir::swz_comp(sb.swz, 0));
             put(op(isa::kMov, b, 1, sb));
-            put(op(isa::kAdd, b, 1, regop(b, rep(0)), regop(lod, rep(0))));
+            put(op(isa::kAdd, b, 1, x1(b, 0), x1(lod, 0)));
         } else {
-            put(op(isa::kMov, b, 1, regop(lod, rep(0))));
+            put(op(isa::kMov, b, 1, x1(lod, 0)));
         }
-        put(op(isa::kMax, b, 1, regop(b, rep(0)), neg(regop(lod, rep(3)))));
-        put(op(isa::kMin, b, 1, regop(b, rep(0)), regop(lod, rep(3))));
-        put(op(isa::kAdd, lam, 1, regop(lam, rep(0)), regop(b, rep(0))));
-        put(op(isa::kMax, lam, 1, regop(lam, rep(0)), regop(lod, rep(1))));
-        put(op(isa::kMin, lam, 1, regop(lam, rep(0)), regop(lod, rep(2))));
+        put(op(isa::kMax, b, 1, x1(b, 0), neg(x1(lod, 3))));
+        put(op(isa::kMin, b, 1, x1(b, 0), x1(lod, 3)));
+        put(op(isa::kAdd, lam, 1, x1(lam, 0), x1(b, 0)));
+        put(op(isa::kMax, lam, 1, x1(lam, 0), x1(lod, 1)));
+        put(op(isa::kMin, lam, 1, x1(lam, 0), x1(lod, 2)));
     }
     if (const uint8_t cm = f.clamp & xyz) { // GL_CLAMP after the LOD: s in [0, 1], rectangles [0, size]
         if (f.texels) {
@@ -737,63 +803,130 @@ bool Isel::ftex(uint32_t i, const Opnd& c, uint32_t d) {
     // linear filter flag lin.x (1.0 / 0.0) unless both filters agree
     const bool any_lin = f.min_lin || f.mag_lin, fixed = f.min_lin == f.mag_lin;
     const uint32_t lin = reg();
-    if (!fixed) put(op(f.min_lin ? isa::kSgt : isa::kSle, lin, 1, regop(lam, rep(0)), immop(0.0f)));
+    if (!fixed) put(op(f.min_lin ? isa::kSgt : isa::kSle, lin, 1, x1(lam, 0), immop(0.0f)));
     // levels: lev.x (and lev.y with the weight lev.z for mip linear)
     const uint32_t lev = reg();
     uint32_t nlev = 1;
     if (!f.mip || f.texels) {
         put(op(isa::kMov, lev, 1, immop(0.0f)));
     } else if (f.mip == 1) {
-        put(op(isa::kAdd, lev, 1, neg(regop(lam, rep(0))), immop(-0.5f))); // ceil(lambda + 0.5) - 1 = -floor(-lambda - 0.5) - 1
-        put(op(isa::kFlr, lev, 1, regop(lev, rep(0))));
-        put(op(isa::kAdd, lev, 1, neg(regop(lev, rep(0))), immop(-1.0f)));
+        put(op(isa::kAdd, lev, 1, neg(x1(lam, 0)), immop(-0.5f))); // ceil(lambda + 0.5) - 1 = -floor(-lambda - 0.5) - 1
+        put(op(isa::kFlr, lev, 1, x1(lev, 0)));
+        put(op(isa::kAdd, lev, 1, neg(x1(lev, 0)), immop(-1.0f)));
         const uint32_t g = reg();
-        put(op(isa::kSgt, g, 1, regop(lam, rep(0)), immop(0.5f)));
-        put(op(isa::kMul, lev, 1, regop(lev, rep(0)), regop(g, rep(0))));
-        put(op(isa::kMin, lev, 1, regop(lev, rep(0)), regop(lvl, rep(3))));
+        put(op(isa::kSgt, g, 1, x1(lam, 0), immop(0.5f)));
+        put(op(isa::kMul, lev, 1, x1(lev, 0), x1(g, 0)));
+        put(op(isa::kMin, lev, 1, x1(lev, 0), x1(lvl, 3)));
     } else {
         nlev = 2;
-        put(op(isa::kMax, lev, 4, regop(lam, rep(0)), immop(0.0f)));
-        put(op(isa::kMin, lev, 4, regop(lev, rep(2)), regop(lvl, rep(3))));
-        put(op(isa::kFlr, lev, 1, regop(lev, rep(2))));
-        put(op(isa::kAdd, lev, 4, regop(lev, rep(2)), neg(regop(lev, rep(0)))));
-        put(op(isa::kAdd, lev, 2, regop(lev, rep(0)), immop(1.0f)));
-        put(op(isa::kMin, lev, 2, regop(lev, rep(1)), regop(lvl, rep(3))));
+        put(op(isa::kMax, lev, 4, x1(lam, 0), immop(0.0f)));
+        put(op(isa::kMin, lev, 4, x1(lev, 2), x1(lvl, 3)));
+        put(op(isa::kFlr, lev, 1, x1(lev, 2)));
+        put(op(isa::kAdd, lev, 4, x1(lev, 2), neg(x1(lev, 0))));
+        put(op(isa::kAdd, lev, 2, x1(lev, 0), immop(1.0f)));
+        put(op(isa::kMin, lev, 2, x1(lev, 1), x1(lvl, 3)));
     }
+    bool border = false; // cube: the program reads the border colour
+    for (uint8_t a = 0; a < n; ++a) border = border || (cube && f.wrap[a] == Wrap::kBorder);
+    const uint32_t bord = reg();
+    if (border) put(op(isa::kMov, bord, 0xf, uni(kTexBorderBuf)));
     uint32_t res[2];
     for (uint32_t k = 0; k < nlev; ++k) {
-        const Opnd lk = regop(lev, rep(static_cast<uint8_t>(k)));
+        const Opnd lk = x1(lev, static_cast<uint8_t>(k));
         const uint32_t sz = reg(), rs = reg(), tp = reg(), base = reg(), fr = reg();
         if (!f.texels) { // the level's size: max(floor(base size / 2^level), 1)
             put(op(isa::kEx2, sz, 1, neg(lk)));
-            put(op(isa::kMul, sz, xyz, regop(lvl), regop(sz, rep(0))));
+            put(op(isa::kMul, sz, xyz, regop(lvl), x1(sz, 0)));
             put(op(isa::kFlr, sz, xyz, regop(sz)));
             put(op(isa::kMax, sz, xyz, regop(sz), immop(1.0f)));
-            for (uint8_t a = 0; a < n; ++a) put(op(isa::kRcp, rs, static_cast<uint8_t>(1u << a), regop(sz, rep(a))));
+            for (uint8_t a = 0; a < n; ++a) put(op(isa::kRcp, rs, static_cast<uint8_t>(1u << a), x1(sz, a)));
             put(op(isa::kMul, tp, xyz, regop(p), regop(sz)));
         } else {
             put(op(isa::kMov, sz, xyz, regop(lvl)));
             put(op(isa::kMov, tp, xyz, regop(p)));
         }
         // texel space: tp - 0.5 lin = base + fr, fr weighted by lin; nearest picks floor(tp)
-        if (any_lin) put(fixed ? op(isa::kAdd, tp, xyz, regop(tp), immop(-0.5f)) : op(isa::kMad, tp, xyz, regop(lin, rep(0)), immop(-0.5f), regop(tp)));
+        if (any_lin) put(fixed ? op(isa::kAdd, tp, xyz, regop(tp), immop(-0.5f)) : op(isa::kMad, tp, xyz, x1(lin, 0), immop(-0.5f), regop(tp)));
         put(op(isa::kFrc, fr, xyz, regop(tp)));
         put(op(isa::kAdd, base, xyz, regop(tp), neg(regop(fr))));
-        if (!fixed) put(op(isa::kMul, fr, xyz, regop(fr), regop(lin, rep(0))));
-        put(op(isa::kAdd, base, xyz, regop(base), immop(0.5f)));
+        if (!fixed) put(op(isa::kMul, fr, xyz, regop(fr), x1(lin, 0)));
         if (const uint8_t cm = f.clamp & xyz) { // GL_CLAMP nearest: the last texel at s = 1
             const uint32_t hi = reg();
-            put(op(isa::kAdd, hi, cm, regop(sz), immop(-0.5f)));
+            put(op(isa::kAdd, hi, cm, regop(sz), immop(-1.0f)));
             put(op(isa::kMin, base, cm, regop(base), regop(hi)));
         }
+        if (!cube) put(op(isa::kAdd, base, xyz, regop(base), immop(0.5f)));
         const uint32_t ntap = any_lin ? 1u << n : 1u;
         uint32_t tap[8];
         for (uint32_t t2 = 0; t2 < ntap; ++t2) {
             const uint32_t a = reg();
             put(op(isa::kAdd, a, xyz, regop(base), imm4(float(t2 & 1), float(t2 >> 1 & 1), float(t2 >> 2 & 1), 0.0f)));
+            uint32_t out = 0; // cube: border taps (x != 0)
+            if (cube) {
+                // the face's wrap of texel index a in [0, size), then the direction of its centre: M + S s' + T t'
+                for (uint8_t ax = 0; ax < 2; ++ax) {
+                    const uint8_t mk = static_cast<uint8_t>(1u << ax);
+                    const Opnd szc = x1(sz, ax);
+                    const uint32_t q = reg(), h = reg();
+                    switch (f.wrap[ax]) {
+                    case Wrap::kRepeat:
+                        put(op(isa::kMul, q, mk, regop(a), x1(rs, ax)));
+                        put(op(isa::kFlr, q, mk, regop(q)));
+                        put(op(isa::kMad, a, mk, regop(q), neg(szc), regop(a)));
+                        break;
+                    case Wrap::kMirror: { // m = a mod 2 size; m < size ? m : 2 size - 1 - m
+                        put(op(isa::kMul, q, mk, regop(a), x1(rs, ax)));
+                        put(op(isa::kMul, q, mk, regop(q), immop(0.5f)));
+                        put(op(isa::kFlr, q, mk, regop(q)));
+                        put(op(isa::kMul, h, mk, szc, immop(2.0f)));
+                        put(op(isa::kMad, a, mk, regop(q), neg(regop(h)), regop(a)));
+                        put(op(isa::kSge, q, mk, regop(a), szc));
+                        put(op(isa::kAdd, h, mk, regop(h), immop(-1.0f)));
+                        put(op(isa::kMad, h, mk, regop(a), immop(-2.0f), regop(h)));
+                        put(op(isa::kMad, a, mk, regop(q), regop(h), regop(a)));
+                        break;
+                    }
+                    case Wrap::kMirrorEdge: // -1 - a below 0, then to the edge
+                        put(op(isa::kSlt, q, mk, regop(a), immop(0.0f)));
+                        put(op(isa::kMad, h, mk, regop(a), immop(-2.0f), immop(-1.0f)));
+                        put(op(isa::kMad, a, mk, regop(q), regop(h), regop(a)));
+                        break;
+                    case Wrap::kBorder: { // outside: the border colour; the fetch at the edge
+                        if (!out) put(op(isa::kMov, out = reg(), 1, immop(0.0f)));
+                        put(op(isa::kSlt, q, mk, regop(a), immop(0.0f)));
+                        put(op(isa::kSge, h, mk, regop(a), szc));
+                        put(op(isa::kAdd, q, mk, regop(q), regop(h)));
+                        put(op(isa::kMax, out, 1, x1(out, 0), x1(q, ax)));
+                        break;
+                    }
+                    default: break;
+                    }
+                    if (f.wrap[ax] != Wrap::kRepeat && f.wrap[ax] != Wrap::kMirror) { // to the edge
+                        put(op(isa::kAdd, h, mk, szc, immop(-1.0f)));
+                        put(op(isa::kMin, a, mk, regop(a), regop(h)));
+                        put(op(isa::kMax, a, mk, regop(a), immop(0.0f)));
+                    }
+                }
+                put(op(isa::kAdd, a, 3, regop(a), immop(0.5f)));
+                put(op(isa::kMul, a, 3, regop(a), regop(rs)));
+                put(op(isa::kMad, a, 3, regop(a), immop(2.0f), immop(-1.0f)));
+                const uint32_t dir = reg();
+                put(op(isa::kMad, dir, 7, regop(S), x1(a, 0), regop(M)));
+                put(op(isa::kMad, dir, 7, regop(T), x1(a, 1), regop(dir)));
+                put(op(isa::kMov, dir, 8, lk));
+                Inst x = op(isa::kTxlNv40, tap[t2] = reg(), 0xf, regop(dir), x1(dir, 3));
+                x.unit = in.unit, x.need0 = 0xf;
+                put(x);
+                if (out) { // the border where outside
+                    const uint32_t bt = reg();
+                    put(op(isa::kAdd, bt, 0xf, regop(bord), neg(regop(tap[t2]))));
+                    put(op(isa::kMad, tap[t2], 0xf, regop(bt), x1(out, 0), regop(tap[t2])));
+                }
+                continue;
+            }
             if (!f.texels) put(op(isa::kMul, a, xyz, regop(a), regop(rs)));
             put(op(isa::kMov, a, 8, lk));
-            Inst x = op(isa::kTxlNv40, tap[t2] = reg(), 0xf, regop(a), regop(a, rep(3)));
+            Inst x = op(isa::kTxlNv40, tap[t2] = reg(), 0xf, regop(a), x1(a, 3));
             x.unit = in.unit, x.need0 = static_cast<uint8_t>(xyz | 8);
             put(x);
         }
@@ -802,7 +935,7 @@ bool Isel::ftex(uint32_t i, const Opnd& c, uint32_t d) {
             for (uint32_t j = 0; j < cnt / 2u; ++j) {
                 const uint32_t t0 = tap[2 * j], t1 = tap[2 * j + 1], l2 = reg();
                 put(op(isa::kAdd, l2, 0xf, regop(t1), neg(regop(t0))));
-                put(op(isa::kMad, l2, 0xf, regop(l2), regop(fr, rep(a)), regop(t0)));
+                put(op(isa::kMad, l2, 0xf, regop(l2), x1(fr, a), regop(t0)));
                 tap[j] = l2;
             }
         res[k] = tap[0];
@@ -810,7 +943,7 @@ bool Isel::ftex(uint32_t i, const Opnd& c, uint32_t d) {
     if (nlev == 2) {
         const uint32_t l2 = reg();
         put(op(isa::kAdd, l2, 0xf, regop(res[1]), neg(regop(res[0]))));
-        put(op(isa::kMad, l2, 0xf, regop(l2), regop(lev, rep(2)), regop(res[0])));
+        put(op(isa::kMad, l2, 0xf, regop(l2), x1(lev, 2), regop(res[0])));
         res[0] = l2;
     }
     if (key.tswz[in.unit].identity()) {

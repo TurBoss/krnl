@@ -63,7 +63,9 @@ struct TexSwz {
 };
 
 // A 32-bit float texture filtered in the program (the unit cannot filter them): nearest taps by TXL at texel centres,
-// the LOD from DDX / DDY, the lerps; the unit wraps each tap (GL_CLAMP: the coordinate clamped, taps beyond the border)
+// the LOD from DDX / DDY, the lerps; the unit wraps each tap (GL_CLAMP: the coordinate clamped, taps beyond the border),
+// on cube maps the program (wrap, per face)
+enum class Wrap : uint8_t { kRepeat, kMirror, kEdge, kBorder, kMirrorEdge };
 struct FiltF32 {
     bool on = false;
     uint8_t dims = 2;    // 1-3
@@ -71,9 +73,11 @@ struct FiltF32 {
     bool min_lin = false, mag_lin = false;
     uint8_t mip = 0;   // 0 none, 1 nearest, 2 linear
     uint8_t clamp = 0; // GL_CLAMP axes
+    bool cube = false;
+    Wrap wrap[2] = {}; // cube: of s, t (GL_CLAMP: kBorder)
     bool operator==(const FiltF32& o) const {
         return on == o.on && dims == o.dims && texels == o.texels && min_lin == o.min_lin && mag_lin == o.mag_lin && mip == o.mip &&
-               clamp == o.clamp;
+               clamp == o.clamp && cube == o.cube && wrap[0] == o.wrap[0] && wrap[1] == o.wrap[1];
     }
 };
 
@@ -96,6 +100,7 @@ enum class Conv : uint8_t { kFloat, kInt, kBool }; // as is, i32 to float, non-z
 constexpr uint16_t kTexSizeBuf = 0xfff0; // Patch::buf: width, height, 1 / width, 1 / height (comp 0-3) of unit index
 constexpr uint16_t kTexLevelBuf = 0xfff1; // base level width, height, depth, last level - base level
 constexpr uint16_t kTexLodBuf = 0xfff2;   // sampler LOD bias, min LOD, max LOD, max LOD bias
+constexpr uint16_t kTexBorderBuf = 0xfff3; // sampler border colour
 struct Patch {
     uint32_t word = 0;
     uint16_t buf = 0;

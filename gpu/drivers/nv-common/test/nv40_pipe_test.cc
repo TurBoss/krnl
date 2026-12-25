@@ -1418,10 +1418,12 @@ void case_two_side() {
     }
 }
 
-// 32-bit float textures filtered in the program (NV4x, fp::FiltF32): 1D, 2D, rectangle, 3D; linear, mixed and nearest
+// 32-bit float textures filtered in the program (NV4x, fp::FiltF32): 1D, 2D, rectangle, 3D, cube (directions over
+// several faces, each filtered on its own with the program's wrap); linear, mixed and nearest
 // filters with mipmaps none / nearest / linear; every wrap mode, GL_CLAMP's border included; TEX, TXP, TXB, TXL; LOD
 // bias and clamps; spans from magnified to past the last level; RGBA32F and R32F. The explicit LODs miss the ties of
-// the nearest mipmap (x.5), which a rounding of the interpolation decides either way
+// the nearest mipmap (x.5) and the cube directions the face ties (|x| = |y| through pixel centres), which a rounding of
+// the interpolation decides either way
 void case_fp32_filter() {
     if (!g_cfg->curie) return;
     struct T {
@@ -1429,15 +1431,18 @@ void case_fp32_filter() {
         uint32_t w, h, d, levels;
     };
     const T kinds[] = {{abi::PipeTexTarget::k2D, 16, 8, 1, 5}, {abi::PipeTexTarget::k1D, 32, 1, 1, 6},
-                       {abi::PipeTexTarget::kRect, 20, 12, 1, 1}, {abi::PipeTexTarget::k3D, 8, 8, 4, 4}};
-    const char* look[4][4] = {
+                       {abi::PipeTexTarget::kRect, 20, 12, 1, 1}, {abi::PipeTexTarget::k3D, 8, 8, 4, 4},
+                       {abi::PipeTexTarget::kCube, 8, 8, 6, 4}};
+    const char* look[5][4] = {
         {"texture2D(t, v.xy)", "texture2DProj(t, vec3(v.xy * v.w, v.w))", "texture2D(t, v.xy, v.z * 4.0 - 2.0)", "texture2DLod(t, v.xy, v.z * 5.0 - 1.03)"},
         {"texture1D(t, v.x)", "texture1DProj(t, vec2(v.x * v.w, v.w))", "texture1D(t, v.x, v.z * 4.0 - 2.0)", "texture1DLod(t, v.x, v.z * 5.0 - 1.03)"},
         {"texture2DRect(t, v.xy * vec2(20.0, 12.0))", "texture2DRectProj(t, vec3(v.xy * vec2(20.0, 12.0) * v.w, v.w))", "", ""},
-        {"texture3D(t, v.xyz)", "texture3DProj(t, vec4(v.xyz * v.w, v.w))", "texture3D(t, v.xyz, v.z * 4.0 - 2.0)", "texture3DLod(t, v.xyz, v.z * 5.0 - 1.03)"}};
-    const char* sampler[4] = {"sampler2D", "sampler1D", "sampler2DRect", "sampler3D"};
+        {"texture3D(t, v.xyz)", "texture3DProj(t, vec4(v.xyz * v.w, v.w))", "texture3D(t, v.xyz, v.z * 4.0 - 2.0)", "texture3DLod(t, v.xyz, v.z * 5.0 - 1.03)"},
+        {"textureCube(t, v.xyz * 2.0 - vec3(1.031, 0.913, 0.717))", "textureCube(t, vec3(v.x * 2.0 - 1.0, 0.813 - v.w * 0.41, v.y * 2.0 - 1.097))",
+         "textureCube(t, v.xyz * 2.0 - vec3(1.031, 0.913, 0.717), v.z * 4.0 - 2.0)", "textureCubeLod(t, v.xyz * 2.0 - vec3(1.031, 0.913, 0.717), v.z * 5.0 - 1.03)"}};
+    const char* sampler[5] = {"sampler2D", "sampler1D", "sampler2DRect", "sampler3D", "samplerCube"};
     for (const PipeFmt fmt : {PipeFmt::kR32G32B32A32Float, PipeFmt::kR32Float})
-        for (uint32_t ki = 0; ki < 4; ++ki) {
+        for (uint32_t ki = 0; ki < 5; ++ki) {
             const T& k = kinds[ki];
             const bool rect = k.target == abi::PipeTexTarget::kRect;
             const uint32_t comps = P::fmt_info(fmt).bytes / 4;
@@ -1459,6 +1464,7 @@ void case_fp32_filter() {
                     sc.prog = &pr;
                     sc.color(0, PipeFmt::kB8G8R8A8Unorm);
                     P::Sampler s;
+                    s.cube_faces = true; // GL 2.x cube maps: each face on its own
                     const uint32_t fm = rnd() % 3; // linear both, min only, mag only (the other nearest)
                     s.min = fm != 2 ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
                     s.mag = fm != 1 ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;

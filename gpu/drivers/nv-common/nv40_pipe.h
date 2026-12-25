@@ -630,7 +630,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
     const bool lin_min = unit_filters && !f32 && s.min == abi::PipeFilter::kLinear;
     const bool lin_mag = unit_filters && !f32 && s.mag == abi::PipeFilter::kLinear;
     if (cube && !s.cube_faces && (lin_min || lin_mag)) return refuse(why, "draw: seamless cube map");
-    if (f32 && cube) return refuse(why, "draw: filtered 32-bit float cube map");
+    if (f32 && cube && !s.cube_faces) return refuse(why, "draw: seamless cube map");
     const uint32_t top = t.levels - 1, last = t.max_level < top ? t.max_level : top;
     if (t.base_level > last) return refuse(why, "draw: texture base level");
     if (t.base_level && cube) return refuse(why, "draw: cube base level");
@@ -643,6 +643,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
         if (!(wrap[k] = hw_wrap(s.wrap[k], curie(d)))) return refuse(why, "draw: wrap mode");
         if (wrap[k] == 5 && !filtered) wrap[k] = 3;
         if (wrap[k] == 5 && f32) wrap[k] = 4; // the program clamps the coordinate, taps beyond read the border
+        if (f32 && cube) wrap[k] = 3;          // the program wraps, taps inside their face
     }
     auto border = [&](int k) { return (wrap[k] == 4 || wrap[k] == 5) && (k == 0 || t.target != abi::PipeTexTarget::k1D) && (k < 2 || t.target == abi::PipeTexTarget::k3D); };
     // the border of a depth texture: what the hardware compares against is unknown (RSX piglit texwrap bordercolor)
@@ -973,8 +974,14 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         f.on = p.fp32_filter = true;
         f.dims = t.target == abi::PipeTexTarget::k1D ? 1 : t.target == abi::PipeTexTarget::k3D ? 3 : 2;
         f.texels = t.target == abi::PipeTexTarget::kRect || s.unnormalized;
+        f.cube = t.target == abi::PipeTexTarget::kCube;
         f.min_lin = s.min == abi::PipeFilter::kLinear, f.mag_lin = s.mag == abi::PipeFilter::kLinear;
         f.mip = s.mip == abi::PipeMipFilter::kNone ? 0 : s.mip == abi::PipeMipFilter::kNearest ? 1 : 2;
+        static constexpr fp::Wrap kWrap[6] = {fp::Wrap::kRepeat, fp::Wrap::kMirror, fp::Wrap::kEdge, fp::Wrap::kBorder,
+                                              fp::Wrap::kMirrorEdge, fp::Wrap::kBorder}; // by PipeWrap, GL_CLAMP last
+        for (int k = 0; k < 2; ++k) f.wrap[k] = static_cast<uint32_t>(s.wrap[k]) < 6 ? kWrap[static_cast<uint32_t>(s.wrap[k])] : fp::Wrap::kEdge;
+        for (int k = 0; k < 2; ++k) // GL_CLAMP of nearest filters: to the edge
+            if (s.wrap[k] == abi::PipeWrap::kClamp && !f.min_lin && !f.mag_lin) f.wrap[k] = fp::Wrap::kEdge;
         for (int k = 0; k < 3; ++k) // GL_CLAMP reads the border where texels are filtered (plan_texture)
             if (s.wrap[k] == abi::PipeWrap::kClamp && (f.min_lin || f.mag_lin)) f.clamp = static_cast<uint8_t>(f.clamp | 1u << k);
     }
@@ -1253,6 +1260,7 @@ template <typename D> bool send_fp(D* d, const P::State& st, const FpVariant* fv
             const float sz = float(pt.comp & 1 ? st.tex[1][pt.index].tex.height : st.tex[1][pt.index].tex.width);
             raw = fbits(pt.comp & 2 ? 1.0f / sz : sz);
         }
+        if (pt.buf == fp::kTexBorderBuf && pt.index < 16) raw = fbits(st.tex[1][pt.index].samp.border[pt.comp & 3]);
         if ((pt.buf == fp::kTexLevelBuf || pt.buf == fp::kTexLodBuf) && pt.index < 16) {
             const P::Texture& t = st.tex[1][pt.index].tex;
             const P::Sampler& s = st.tex[1][pt.index].samp;
