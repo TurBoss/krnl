@@ -886,8 +886,7 @@ void case_textures() {
             sc.prog = &pr;
             sc.color(0, PipeFmt::kB8G8R8A8Unorm);
             P::Sampler s;
-            const bool fl = ((c.fmt != PipeFmt::kR16G16B16A16Float && c.fmt != PipeFmt::kR16G16Float) || round != 1) &&
-                            c.fmt != PipeFmt::kR32G32B32A32Float && c.fmt != PipeFmt::kR32Float; // no FP32 filtering
+            const bool fl = (c.fmt != PipeFmt::kR16G16B16A16Float && c.fmt != PipeFmt::kR16G16Float) || round != 1;
             s.min = round == 1 && fl ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
             s.mag = round == 2 && fl ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
             s.mip = c.levels > 1 && c.target != abi::PipeTexTarget::kRect ? (round == 2 ? abi::PipeMipFilter::kNearest : abi::PipeMipFilter::kNone)
@@ -924,11 +923,10 @@ void case_textures() {
         }
         g_where = base;
     }
-    // NV4x floats: FP16 filterable, FP32 not (the item after converts)
-    if (g_cfg->curie) {
-        check(dev()->pipe_fmt_caps(dev(), PipeFmt::kR16G16Float) & abi::kFmtCapFilter, "RG16F filterable in the caps");
-        check(!(dev()->pipe_fmt_caps(dev(), PipeFmt::kR32Float) & abi::kFmtCapFilter), "R32F not filterable in the caps");
-    }
+    // NV4x floats filterable: FP32 in the program (fp32_filter_draws)
+    if (g_cfg->curie)
+        for (const PipeFmt f : {PipeFmt::kR16G16Float, PipeFmt::kR32Float, PipeFmt::kR32G32B32A32Float})
+            check(dev()->pipe_fmt_caps(dev(), f) & abi::kFmtCapFilter, "format %u filterable in the caps", unsigned(f));
     // DXT: advertised; 3D ones (VTC layout) and NV3x linear ones not made
     abi::PipeCaps pc{};
     dev()->pipe_caps(dev(), pc);
@@ -1417,6 +1415,85 @@ void case_two_side() {
         sc.draw(PipePrim::kTriangles, 24);
         compare(sc, k & 1 ? "two-sided colours" : "one-sided colours", 0);
     }
+}
+
+// 32-bit float textures filtered in the program (NV4x, fp::FiltF32): 1D, 2D, rectangle, 3D; linear, mixed and nearest
+// filters with mipmaps none / nearest / linear; every wrap mode, GL_CLAMP's border included; TEX, TXP, TXB, TXL; LOD
+// bias and clamps; spans from magnified to past the last level; RGBA32F and R32F. The explicit LODs miss the ties of
+// the nearest mipmap (x.5), which a rounding of the interpolation decides either way
+void case_fp32_filter() {
+    if (!g_cfg->curie) return;
+    struct T {
+        abi::PipeTexTarget target;
+        uint32_t w, h, d, levels;
+    };
+    const T kinds[] = {{abi::PipeTexTarget::k2D, 16, 8, 1, 5}, {abi::PipeTexTarget::k1D, 32, 1, 1, 6},
+                       {abi::PipeTexTarget::kRect, 20, 12, 1, 1}, {abi::PipeTexTarget::k3D, 8, 8, 4, 4}};
+    const char* look[4][4] = {
+        {"texture2D(t, v.xy)", "texture2DProj(t, vec3(v.xy * v.w, v.w))", "texture2D(t, v.xy, v.z * 4.0 - 2.0)", "texture2DLod(t, v.xy, v.z * 5.0 - 1.03)"},
+        {"texture1D(t, v.x)", "texture1DProj(t, vec2(v.x * v.w, v.w))", "texture1D(t, v.x, v.z * 4.0 - 2.0)", "texture1DLod(t, v.x, v.z * 5.0 - 1.03)"},
+        {"texture2DRect(t, v.xy * vec2(20.0, 12.0))", "texture2DRectProj(t, vec3(v.xy * vec2(20.0, 12.0) * v.w, v.w))", "", ""},
+        {"texture3D(t, v.xyz)", "texture3DProj(t, vec4(v.xyz * v.w, v.w))", "texture3D(t, v.xyz, v.z * 4.0 - 2.0)", "texture3DLod(t, v.xyz, v.z * 5.0 - 1.03)"}};
+    const char* sampler[4] = {"sampler2D", "sampler1D", "sampler2DRect", "sampler3D"};
+    for (const PipeFmt fmt : {PipeFmt::kR32G32B32A32Float, PipeFmt::kR32Float})
+        for (uint32_t ki = 0; ki < 4; ++ki) {
+            const T& k = kinds[ki];
+            const bool rect = k.target == abi::PipeTexTarget::kRect;
+            const uint32_t comps = P::fmt_info(fmt).bytes / 4;
+            const Tex t = texture(fmt, k.target, k.w, k.h, k.d, k.levels, [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
+                for (uint32_t c = 0; c < comps; ++c) {
+                    const float v = float(rnd() >> 8) / 16777216.0f;
+                    std::memcpy(o + 4 * c, &v, 4);
+                }
+            });
+            for (uint32_t op = 0; op < (rect ? 2u : 4u); ++op) {
+                char fs[400];
+                std::snprintf(fs, sizeof(fs), "%suniform %s t; varying vec4 v;\nvoid main() { gl_FragColor = %s; }\n",
+                              rect ? "#extension GL_ARB_texture_rectangle : enable\n" : op == 3 ? "#extension GL_ARB_shader_texture_lod : enable\n" : "",
+                              sampler[ki], look[ki][op]);
+                Prog pr;
+                if (!program(pr, kVsColor, fs)) continue;
+                for (uint32_t round = 0; round < 4; ++round) {
+                    Scene sc(32, 32);
+                    sc.prog = &pr;
+                    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+                    P::Sampler s;
+                    const uint32_t fm = rnd() % 3; // linear both, min only, mag only (the other nearest)
+                    s.min = fm != 2 ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+                    s.mag = fm != 1 ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+                    s.mip = rect ? abi::PipeMipFilter::kNone : static_cast<abi::PipeMipFilter>(rnd() % 3);
+                    if (round == 3 && !rect) s.min = s.mag = abi::PipeFilter::kNearest, s.mip = abi::PipeMipFilter::kLinear;
+                    const abi::PipeWrap wraps[] = {abi::PipeWrap::kRepeat, abi::PipeWrap::kMirroredRepeat, abi::PipeWrap::kClampToEdge,
+                                                   abi::PipeWrap::kClampToBorder, abi::PipeWrap::kMirrorClampToEdge, abi::PipeWrap::kClamp};
+                    const bool r32 = fmt == PipeFmt::kR32Float; // no border wraps: R32F borders UNVERIFIED, declined
+                    for (auto& w : s.wrap)
+                        w = rect ? (rnd() & 1 && !r32 ? abi::PipeWrap::kClamp : abi::PipeWrap::kClampToEdge) : r32 ? wraps[rnd() % 3] : wraps[rnd() % 6];
+                    for (int c = 0; c < 4; ++c) s.border[c] = float(rnd() % 256) / 255.0f;
+                    if (round == 2) s.lod_bias = float(int(rnd() % 9) - 4) * 0.5f, s.min_lod = 0.5f, s.max_lod = 2.5f;
+                    sc.sampler("t", t, s);
+                    // spans from magnified to minified past the last level, a perspective of w 1 to 2.5 for the projections
+                    const float span = rect ? 1.2f : round == 0 ? 0.35f : round == 1 ? 2.3f : 7.0f;
+                    std::vector<float> pos, col;
+                    const float qd[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+                    const float tc[4][2] = {{-0.3f, -0.2f}, {span, -0.25f}, {span * 0.8f, span}, {-0.2f, span * 1.1f}};
+                    for (int j = 0; j < 4; ++j) {
+                        pos.insert(pos.end(), {qd[j][0], qd[j][1], 0, 1});
+                        col.insert(col.end(), {tc[j][0] + 0.013f, tc[j][1] + 0.007f, 0.2f + 0.2f * j, 1.0f + 0.5f * j});
+                    }
+                    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 16);
+                    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR32G32B32A32Float);
+                    sc.clear(abi::kPipeClearColor, {0, 0, 0, 0});
+                    const uint64_t n0 = g_dev->p3d.fp32_filter_draws;
+                    sc.draw(PipePrim::kQuads, 4);
+                    check(g_dev->p3d.fp32_filter_draws == n0 + 1, "filtered in the program");
+                    char what[128];
+                    std::snprintf(what, sizeof(what), "fp32 filter: format %u target %u op %u round %u filters %u%u%u wraps %u%u%u", unsigned(fmt),
+                                  unsigned(k.target), op, round, unsigned(s.min), unsigned(s.mag), unsigned(s.mip), unsigned(s.wrap[0]),
+                                  unsigned(s.wrap[1]), unsigned(s.wrap[2]));
+                    compare(sc, what, 0);
+                }
+            }
+        }
 }
 
 // Signed and 16-bit textures (TEX_FILTER SIGNED bits, A16): the most negative and the next value in texels 0 and 1 of
@@ -2824,6 +2901,7 @@ void run_device(const DevCfg& c, uint32_t seed, bool first) {
     run("blend", case_blend);
     run("logic op", [] { case_logic_op(PipeFmt::kB8G8R8A8Unorm); case_logic_op(PipeFmt::kB5G6R5Unorm); });
     run("textures", case_textures);
+    run("filtered FP32 textures", case_fp32_filter);
     run("blits", case_blits);
     run("depth blits", case_zs_blits);
     run("masked clears", case_masked_clears);

@@ -62,6 +62,21 @@ struct TexSwz {
     bool operator==(const TexSwz& o) const { return s[0] == o.s[0] && s[1] == o.s[1] && s[2] == o.s[2] && s[3] == o.s[3]; }
 };
 
+// A 32-bit float texture filtered in the program (the unit cannot filter them): nearest taps by TXL at texel centres,
+// the LOD from DDX / DDY, the lerps; the unit wraps each tap (GL_CLAMP: the coordinate clamped, taps beyond the border)
+struct FiltF32 {
+    bool on = false;
+    uint8_t dims = 2;    // 1-3
+    bool texels = false; // rectangle: texel coordinates, one level
+    bool min_lin = false, mag_lin = false;
+    uint8_t mip = 0;   // 0 none, 1 nearest, 2 linear
+    uint8_t clamp = 0; // GL_CLAMP axes
+    bool operator==(const FiltF32& o) const {
+        return on == o.on && dims == o.dims && texels == o.texels && min_lin == o.min_lin && mag_lin == o.mag_lin && mip == o.mip &&
+               clamp == o.clamp;
+    }
+};
+
 struct Key {
     uint8_t targets = 1;      // bound colour targets: gl_FragColor goes to each
     bool pcoord_flip = false; // point coordinate origin lower left: t = 1 - t of the hardware's upper left one
@@ -73,11 +88,14 @@ struct Key {
     bool ddy_neg = false;     // NV4x ORIGIN_INVERTED: DDY runs against the inverted window y, its source negated
     bool stipple = false;     // the driver's polygon stipple variant of the program (compiled from that module)
     bool point_aa = false;    // the smooth point variant (prim_aa point_aa_fs)
+    FiltF32 f32[16] = {};     // 32-bit float textures filtered in the program, per unit
 };
 
 // Uniform component patched into the program: words[word] takes component comp of vec4 index of buffer buf
 enum class Conv : uint8_t { kFloat, kInt, kBool }; // as is, i32 to float, non-zero to 1.0
 constexpr uint16_t kTexSizeBuf = 0xfff0; // Patch::buf: width, height, 1 / width, 1 / height (comp 0-3) of unit index
+constexpr uint16_t kTexLevelBuf = 0xfff1; // base level width, height, depth, last level - base level
+constexpr uint16_t kTexLodBuf = 0xfff2;   // sampler LOD bias, min LOD, max LOD, max LOD bias
 struct Patch {
     uint32_t word = 0;
     uint16_t buf = 0;

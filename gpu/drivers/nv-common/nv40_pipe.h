@@ -326,7 +326,7 @@ inline bool same_key(const fp::Key& a, const fp::Key& b) {
     for (int i = 0; i < 4; ++i)
         if (a.remap[i] != b.remap[i]) return false;
     for (int i = 0; i < 16; ++i)
-        if (!(a.zread[i] == b.zread[i]) || !(a.tswz[i] == b.tswz[i])) return false;
+        if (!(a.zread[i] == b.zread[i]) || !(a.tswz[i] == b.tswz[i]) || !(a.f32[i] == b.f32[i])) return false;
     return true;
 }
 
@@ -375,6 +375,7 @@ struct PipeCtx {
     uint64_t stipple_clock = 0;
     bool stipple_hw = false; // set polystipple_hw: POLYGON_STIPPLE_PATTERN rather than the program's discard
     uint64_t stipple_fp_draws = 0, stipple_hw_draws = 0;
+    uint64_t fp32_filter_draws = 0; // 32-bit float textures filtered in the program (fp::FiltF32)
 };
 
 inline bool same_targets(const Targets& a, const Targets& b) {
@@ -437,6 +438,7 @@ struct DrawPlan {
     uint32_t idx_bytes = 0;
     bool idx_cpu = false; // the driver reads the indices: 8-bit ones inline, restart on NV3x by splitting
     bool fp_stipple = false, hw_stipple = false; // polygon stipple: the program's discard, POLYGON_STIPPLE_PATTERN
+    bool fp32_filter = false;                    // a 32-bit float texture filtered in the program
     bool line_smooth = false;                    // LINE_SMOOTH_ENABLE
     bool zs_convert = false;    // the depth buffer goes into the layout of t.swizzled first
     uint32_t zs_swz = 0;        // units sampling a swizzled depth buffer
@@ -549,6 +551,13 @@ constexpr uint8_t kIdentityComp[4] = {2, 1, 0, 3};
 inline bool identity_remap_code(uint32_t code) {
     return code == kTexA16 || code == kTexA16L16 || code == kTexRgba16F || code == kTexRgba32F || code == kTexR32F || code == kTexRg16F;
 }
+// A 32-bit float texture the program filters (fp::FiltF32): the unit takes nearest texels of the nearest level
+inline bool fp32_filtered(const P::TexBinding& b, bool curie) {
+    TexFmt f;
+    if (!curie || b.tex.driver_zs || !tex_format(b.tex.fmt, true, f) || f.filter) return false;
+    const P::Sampler& s = b.samp;
+    return s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear || s.mip == abi::PipeMipFilter::kLinear;
+}
 // The view swizzle of a colour texture the program applies (true) where the unit's identity remap cannot
 template <typename D> bool fp_remap(const D* d, const P::TexBinding& b, fp::TexSwz& ts) {
     TexFmt f;
@@ -610,9 +619,11 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
     if (zread && s.unnormalized && t.target != abi::PipeTexTarget::kRect) return refuse(why, "draw: unnormalized depth texture read");
     // depth bytes filter in the program: the unit takes the nearest texel; X16 filters in the unit
     const bool unit_filters = !zread || f.code == kTexA16;
-    const bool lin_min = unit_filters && s.min == abi::PipeFilter::kLinear, lin_mag = unit_filters && s.mag == abi::PipeFilter::kLinear;
+    const bool f32 = fp32_filtered(b, curie(d)); // the program filters: nearest in the unit, its whole LOD range
+    const bool lin_min = unit_filters && !f32 && s.min == abi::PipeFilter::kLinear;
+    const bool lin_mag = unit_filters && !f32 && s.mag == abi::PipeFilter::kLinear;
     if (cube && !s.cube_faces && (lin_min || lin_mag)) return refuse(why, "draw: seamless cube map");
-    if (!f.filter && (lin_min || lin_mag)) return refuse(why, "draw: filter of a 32-bit float texture");
+    if (f32 && cube) return refuse(why, "draw: filtered 32-bit float cube map");
     const uint32_t top = t.levels - 1, last = t.max_level < top ? t.max_level : top;
     if (t.base_level > last) return refuse(why, "draw: texture base level");
     if (t.base_level && cube) return refuse(why, "draw: cube base level");
@@ -624,6 +635,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
     for (int k = 0; k < 3; ++k) {
         if (!(wrap[k] = hw_wrap(s.wrap[k], curie(d)))) return refuse(why, "draw: wrap mode");
         if (wrap[k] == 5 && !filtered) wrap[k] = 3;
+        if (wrap[k] == 5 && f32) wrap[k] = 4; // the program clamps the coordinate, taps beyond read the border
     }
     auto border = [&](int k) { return (wrap[k] == 4 || wrap[k] == 5) && (k == 0 || t.target != abi::PipeTexTarget::k1D) && (k < 2 || t.target == abi::PipeTexTarget::k3D); };
     // the border of a depth texture: what the hardware compares against is unknown (RSX piglit texwrap bordercolor)
@@ -663,11 +675,12 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
     if (shadow && cmp != 0 && cmp != 7) u.wrap |= uint32_t{kRcomp[cmp]} << 28;
     // min: 1 nearest, 2 linear, 3 / 4 nearest / linear in the nearest level, 5 / 6 in two levels; mag: 1, 2
     uint32_t minf = lin_min ? 2 : 1;
-    if (levels > 1) minf = (lin_min ? 4 : 3) + (s.mip == abi::PipeMipFilter::kLinear ? 2 : 0);
+    if (levels > 1) minf = (lin_min ? 4 : 3) + (s.mip == abi::PipeMipFilter::kLinear && !f32 ? 2 : 0);
     const float hi = static_cast<float>(levels - 1);
-    u.enable = c40 ? kTexEnable40 | lod88(s.min_lod, hi) << 19 | lod88(s.max_lod, hi) << 7
-                   : kTexEnable30 | lod88(s.min_lod, hi) << 18 | lod88(s.max_lod, hi) << 6; // nv30_fragtex.c
-    const float bias = s.lod_bias < -15.0f ? -15.0f : s.lod_bias > 15.0f ? 15.0f : s.lod_bias;
+    const float min_lod = f32 ? 0.0f : s.min_lod, max_lod = f32 ? hi : s.max_lod;
+    u.enable = c40 ? kTexEnable40 | lod88(min_lod, hi) << 19 | lod88(max_lod, hi) << 7
+                   : kTexEnable30 | lod88(min_lod, hi) << 18 | lod88(max_lod, hi) << 6; // nv30_fragtex.c
+    const float bias = f32 ? 0.0f : s.lod_bias < -15.0f ? -15.0f : s.lod_bias > 15.0f ? 15.0f : s.lod_bias;
     u.filter = minf << 16 | (lin_mag ? 2u : 1u) << 24 | 0x2000u | (static_cast<uint32_t>(static_cast<int32_t>(bias * 256.0f)) & 0x1fffu) |
                (f.sign ? 0xf0000000u : 0u);
     uint8_t src[4], comp[4];
@@ -942,6 +955,17 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         const uint32_t u = st.fs_ir->samplers[i].unit;
         fp::TexSwz ts;
         if (u < 16 && st.tex[1][u].bound() && fp_remap(d, st.tex[1][u], ts)) key.tswz[u] = ts;
+        if (u >= 16 || !st.tex[1][u].bound() || !fp32_filtered(st.tex[1][u], c40)) continue;
+        const P::Texture& t = st.tex[1][u].tex;
+        const P::Sampler& s = st.tex[1][u].samp;
+        fp::FiltF32& f = key.f32[u];
+        f.on = p.fp32_filter = true;
+        f.dims = t.target == abi::PipeTexTarget::k1D ? 1 : t.target == abi::PipeTexTarget::k3D ? 3 : 2;
+        f.texels = t.target == abi::PipeTexTarget::kRect || s.unnormalized;
+        f.min_lin = s.min == abi::PipeFilter::kLinear, f.mag_lin = s.mag == abi::PipeFilter::kLinear;
+        f.mip = s.mip == abi::PipeMipFilter::kNone ? 0 : s.mip == abi::PipeMipFilter::kNearest ? 1 : 2;
+        for (int k = 0; k < 3; ++k) // GL_CLAMP reads the border where texels are filtered (plan_texture)
+            if (s.wrap[k] == abi::PipeWrap::kClamp && (f.min_lin || f.mag_lin)) f.clamp = static_cast<uint8_t>(f.clamp | 1u << k);
     }
     const bool all = st.fs_ir->color0_all && st.ncolor > 1;
     if (all && trait_no_rt_broadcast(d)) key.targets = static_cast<uint8_t>(st.ncolor);
@@ -1217,6 +1241,14 @@ template <typename D> bool send_fp(D* d, const P::State& st, const FpVariant* fv
         if (pt.buf == fp::kTexSizeBuf && pt.index < 16) {
             const float sz = float(pt.comp & 1 ? st.tex[1][pt.index].tex.height : st.tex[1][pt.index].tex.width);
             raw = fbits(pt.comp & 2 ? 1.0f / sz : sz);
+        }
+        if ((pt.buf == fp::kTexLevelBuf || pt.buf == fp::kTexLodBuf) && pt.index < 16) {
+            const P::Texture& t = st.tex[1][pt.index].tex;
+            const P::Sampler& s = st.tex[1][pt.index].samp;
+            const uint32_t top = t.levels - 1, last = t.max_level < top ? t.max_level : top, b = t.base_level;
+            const float lv[4] = {float(mip(t.width, b)), float(mip(t.height, b)), float(mip(tex_depth(t), b)), float(last - b)};
+            const float ld[4] = {s.lod_bias, s.min_lod, s.max_lod, s.max_lod_bias};
+            raw = fbits(pt.buf == fp::kTexLevelBuf ? lv[pt.comp & 3] : ld[pt.comp & 3]);
         }
         c.fp_words[pt.word] = fp::patch_value(pt, raw);
     }
@@ -1759,7 +1791,7 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
         draw_indexed(d, p.prim, p.idx_off, p.idx_fmt, dr.first, dr.count);
     } else draw_split(d, st, p, dr);
     drew(d);
-    c.stipple_fp_draws += p.fp_stipple, c.stipple_hw_draws += p.hw_stipple;
+    c.stipple_fp_draws += p.fp_stipple, c.stipple_hw_draws += p.hw_stipple, c.fp32_filter_draws += p.fp32_filter;
     if (!tall_end(d, p.tall, p.t)) return refuse(why, "draw: engine lost");
     note_writes(c, st);
     return !d->dead || refuse(why, "draw: engine lost");
@@ -2366,7 +2398,8 @@ template <typename D> struct PipeHooks {
         if (rt_zeta(f)) caps |= abi::kFmtCapRender;
         if (ms_format(f)) caps |= abi::kFmtCapMultisample;
         TexFmt tf;
-        if (tex_format(f, curie(d), tf) && tf.filter && !(tf.sign && tf.code == kTexA16 && trait_x16_unsigned(d))) caps |= abi::kFmtCapFilter;
+        // 32-bit floats: filtered in the program (fp32_filtered)
+        if (tex_format(f, curie(d), tf) && !(tf.sign && tf.code == kTexA16 && trait_x16_unsigned(d))) caps |= abi::kFmtCapFilter;
         if (vtx_format(f, type, size, elem, fix)) caps |= abi::kFmtCapVertex;
         return caps;
     }
