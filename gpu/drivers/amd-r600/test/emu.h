@@ -1001,12 +1001,17 @@ private:
             if (R(mm::kPaClVsOutCntl) >> 17 & 1)
                 for (uint32_t e = 0; e < 3; ++e)
                     if (!sqi::fu(in[e]->misc[1])) edges &= static_cast<uint8_t>(~(1u << e));
+            // line stipple with AUTO_RESET_CNTL 1: the counter restarts at the triangle and goes on over its edges
+            // (UNVERIFIED: GL 2.1 section 3.5.4 restarts it per polygon; what the PA counts is undocumented)
+            const bool stip = type && R(mm::kPaScModeCntl) >> 2 & 1;
+            if (stip && (R(mm::kPaScLineStipple) >> 29 & 3) != 1) fail("line stipple of polygon edges without AUTO_RESET_CNTL 1 is not modelled");
+            if (stip) stip_count_ = 0, edge_lines_ = true;
             for (uint32_t e = 0; e < 3; ++e)
                 if (edges >> e & 1) {
-                    if (type && R(mm::kPaScModeCntl) >> 2 & 1) fail("line stipple of polygon edges is not modelled");
                     if (type) line(in[e], in[(e + 1) % 3], provoking, front, offset ? &dz : nullptr);
                     else point(in[e], provoking, front, offset ? &dz : nullptr);
                 }
+            edge_lines_ = false;
             return;
         }
         prim_ = PrimCtx{};
@@ -2097,7 +2102,7 @@ private:
         stip_count_ = 0;
         if (R(kPaScModeCntl) >> 2 & 1) {
             if (ends.size() > 1 && (R(kPaScLineStipple) >> 29 & 3) == 2) fail("line stipple across primitive restarts is not modelled");
-            if (num_instances_ > 1) fail("line stipple of several instances is not modelled");
+            if (num_instances_ > 1 && (R(kPaScLineStipple) >> 29 & 3) == 2) fail("line stipple of several instances is not modelled");
             if (scenario == 3) fail("line stipple after a GS is not modelled");
         }
         const bool gs = scenario == 3, vs_pid = scenario == 1;
@@ -2662,6 +2667,7 @@ private:
         uint32_t pattern = 0, factor = 1;
     } stip_;
     uint64_t stip_count_ = 0; // PA_SC_LINE_STIPPLE's pixel counter
+    bool edge_lines_ = false; // the lines are a triangle's edges: the counter goes on across them
 
     void quad_raster(const SVtx* q, bool front, const Vtx* provoking) {
         static const int kTri[2][3] = {{0, 1, 2}, {0, 2, 3}};
@@ -2690,7 +2696,7 @@ private:
         const uint32_t ls = R(kPaScLineStipple);
         if (stip && ls >> 28 & 1) fail("PA_SC_LINE_STIPPLE PATTERN_BIT_ORDER big is not modelled");
         if (stip && !(ls >> 29 & 3)) fail("PA_SC_LINE_STIPPLE AUTO_RESET_CNTL 0 (never) is not modelled");
-        if (stip && (ls >> 29 & 3) == 1) stip_count_ = 0; // at each primitive
+        if (stip && (ls >> 29 & 3) == 1 && !edge_lines_) stip_count_ = 0; // at each primitive
         if (lc >> 8 & 1 || lc >> 10 & 1) fail("PA_SC_LINE_CNTL USE_BRES_CNTL and LAST_PIXEL are not modelled");
         if (ms_.on) fail("multisampled lines are not modelled");
         if ((R(kClipRectRule) & 0xffff) != 0xffff) fail("PA_SC_CLIPRECT_RULE: clip rectangles are not modelled");

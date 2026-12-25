@@ -938,6 +938,27 @@ void case_line_stipple() {
                  sc.st.rs.line_factor, static_cast<uint32_t>(p));
         compare(sc, what);
     }
+    // polygon edges in line mode, the counter restarting per polygon (GL 2.1 section 3.5.4), with edge flags; quads and
+    // polygons only with every pattern bit set: the PA decomposes them, and whether its counter goes on across their
+    // triangles is a hardware check (docs/R600.md)
+    sc.prog = &pr;
+    sc.st.ib = {};
+    std::vector<uint8_t> flags(48);
+    for (uint8_t& f : flags) f = rnd() % 4 ? 1 : 0;
+    sc.st.edge.mem = buf(flags), sc.st.edge.stride = 1;
+    sc.st.rs.poly_front = abi::PipePolyMode::kLine, sc.st.rs.poly_back = abi::PipePolyMode::kLine;
+    for (uint32_t k = 0; k < 3; ++k) {
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.st.rs.line_pattern = static_cast<uint16_t>(rnd() | 1), sc.st.rs.line_factor = static_cast<uint16_t>(1 + rnd() % 4);
+        sc.st.rs.line_width = static_cast<float>(1 + k % 2), sc.st.edge.on = k == 2;
+        sc.draw(PipePrim::kTriangles, 15, 0);
+        sc.st.rs.line_pattern = 0xffff;
+        sc.draw(PipePrim::kQuads, 12, 16), sc.draw(PipePrim::kPolygon, 6, 30);
+        char what[96];
+        snprintf(what, sizeof(what), "line stipple x%u of polygon edges%s", sc.st.rs.line_factor, k == 2 ? ", edge flags" : "");
+        compare(sc, what);
+    }
+    sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kFill, sc.st.edge.on = false;
 }
 
 // Per-instance attributes with divisors, gl_InstanceID, gl_VertexID, base instance
