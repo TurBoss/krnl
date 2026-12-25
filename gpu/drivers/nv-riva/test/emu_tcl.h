@@ -127,6 +127,8 @@ template <class D> struct Tcl {
     struct Tex {
         uint32_t off, fmt, cpp, levels, lw, lh, ws, wt, minf, magf, border;
         double min_lod, max_lod, bias;
+        bool rect = false; // rows of pitch bytes, texel coordinates
+        uint32_t pitch = 0, rw = 0, rh = 0;
     };
     static bool tex_fmt_ok(uint32_t f) { return f == TC::kTfA8R8G8B8 || f == TC::kTfX8R8G8B8 || f == TC::kTfR5G6B5 || f == TC::kTfA4R4G4B4 || f == TC::kTfA1R5G5B5; }
     static uint32_t tex_cpp(uint32_t f) { return f == TC::kTfA8R8G8B8 || f == TC::kTfX8R8G8B8 ? 4 : 2; }
@@ -152,7 +154,7 @@ template <class D> struct Tcl {
     }
     // A texel, or the border colour where the wrap mode leaves the image
     bool texel(const Tex& t, uint32_t level, int x, int y, Card::Rgba& o) {
-        const int w = static_cast<int>(std::max(1u << t.lw >> level, 1u)), h = static_cast<int>(std::max(1u << t.lh >> level, 1u));
+        const int w = static_cast<int>(t.rect ? t.rw : std::max(1u << t.lw >> level, 1u)), h = static_cast<int>(t.rect ? t.rh : std::max(1u << t.lh >> level, 1u));
         auto wrap = [](int v, int n, uint32_t mode, bool& border) {
             switch (mode) {
             case TC::kWrapRepeat: return v & (n - 1);
@@ -169,12 +171,14 @@ template <class D> struct Tcl {
         bool border = false;
         const int tx = wrap(x, w, t.ws, border), ty = wrap(y, h, t.wt, border);
         if (border) return o = Card::argb(t.border), true;
-        o = decode(t, c->load(level_at(t, level) + Card::swz(w, h, tx, ty) * t.cpp, t.cpp));
+        const uint32_t at = t.rect ? t.off + ty * t.pitch + tx * t.cpp : level_at(t, level) + Card::swz(w, h, tx, ty) * t.cpp;
+        o = decode(t, c->load(at, t.cpp));
         return true;
     }
     // GL_CLAMP clamps the coordinate to [0, 1]: a linear filter reaches the border at the edges
     void filter(const Tex& t, uint32_t level, double s, double tt, bool linear, double* o) {
-        const double w = std::max(1u << t.lw >> level, 1u), h = std::max(1u << t.lh >> level, 1u);
+        const double w = t.rect ? t.rw : std::max(1u << t.lw >> level, 1u), h = t.rect ? t.rh : std::max(1u << t.lh >> level, 1u);
+        if (t.rect) s /= w, tt /= h;
         if (t.ws == TC::kWrapClampGl) s = std::clamp(s, 0.0, 1.0);
         if (t.wt == TC::kWrapClampGl) tt = std::clamp(tt, 0.0, 1.0);
         const double x = s * w, y = tt * h;
@@ -396,7 +400,7 @@ template <class D> struct Tcl {
                 }
                 for (uint32_t u = 0; u < D::kUnits; ++u) {
                     if (!used[u]) continue;
-                    const double qx = (x & ~1) + 0.5, qy = (y & ~1) + 0.5, tw = 1u << tex[u].lw, th = 1u << tex[u].lh;
+                    const double qx = (x & ~1) + 0.5, qy = (y & ~1) + 0.5, tw = tex[u].rect ? 1.0 : 1u << tex[u].lw, th = tex[u].rect ? 1.0 : 1u << tex[u].lh;
                     double s, tt, s0, t0, sx, tx, sy, ty;
                     stq(cx, cy, u, s, tt), stq(qx, qy, u, s0, t0), stq(qx + 1, qy, u, sx, tx), stq(qx, qy + 1, u, sy, ty);
                     const double rho = std::max(std::hypot((sx - s0) * tw, (tx - t0) * th), std::hypot((sy - s0) * tw, (ty - t0) * th));

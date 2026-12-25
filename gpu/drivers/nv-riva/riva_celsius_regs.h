@@ -36,6 +36,8 @@ constexpr uint32_t tex_offset(uint32_t u) { return 0x218 + 4 * u; }
 constexpr uint32_t tex_format(uint32_t u) { return 0x220 + 4 * u; }
 constexpr uint32_t tex_enable(uint32_t u) { return 0x228 + 4 * u; }
 constexpr uint32_t tex_filter(uint32_t u) { return 0x248 + 4 * u; }
+constexpr uint32_t tex_npot_pitch(uint32_t u) { return 0x230 + 4 * u; } // pitch << 16
+constexpr uint32_t tex_npot_size(uint32_t u) { return 0x240 + 4 * u; }  // width << 16 | height
 constexpr uint32_t rc_in_alpha(uint32_t s) { return kRcInAlpha + 4 * s; }
 constexpr uint32_t rc_in_rgb(uint32_t s) { return 0x268 + 4 * s; }
 constexpr uint32_t rc_color(uint32_t i) { return 0x270 + 4 * i; } // CONSTANT_COLOR0 and 1 of both stages
@@ -61,6 +63,10 @@ constexpr uint32_t kTfFmtShift = 7, kTfLog2UShift = 16, kTfLog2VShift = 20, kTfW
 // have the whole levels at bits 14, 26 and 8, the fractions below them are kelvin's layout (UNVERIFIED)
 constexpr uint32_t kTeEnable = 0x40000000, kTeMaxLodShift = 6, kTeMinLodShift = 18, kTeLodMask = 0xfff;
 constexpr uint32_t kTfiBiasMask = 0x1fff, kTfiMinShift = 24, kTfiMagShift = 28;
+
+// Rectangle formats of texel coordinates and rows (nv_3ddefs.xml nv10_tex_format); rows 64 byte aligned as nouveau_vieux
+// has them (nouveau_surface.c:66)
+constexpr uint32_t kTfA1R5G5B5Rect = 0x10, kTfR5G6B5Rect = 0x11, kTfA8R8G8B8Rect = 0x12, kRectPitchAlign = 64;
 
 constexpr uint32_t kUnits = 2, kStages = 2;
 

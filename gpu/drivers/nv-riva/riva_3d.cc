@@ -454,7 +454,14 @@ bool riva_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr, ClearTris 
 
 namespace {
 
-uint64_t riva_pipe_tex_size(FbDev*, const pipe::Texture& t) {
+// Rectangle textures of celsius: rows 64 byte aligned (nouveau_vieux nouveau_surface.c:66)
+bool rect_format(PipeFmt f) { return f == PipeFmt::kB8G8R8A8Unorm || f == PipeFmt::kB5G6R5Unorm || f == PipeFmt::kB5G5R5A1Unorm; }
+uint32_t rect_pitch(const pipe::Texture& t) { return t.pitch ? t.pitch : fixed::align_to(t.width * pipe::fmt_info(t.fmt).bytes, 64); }
+
+uint64_t riva_pipe_tex_size(FbDev* self, const pipe::Texture& t) {
+    if (t.target == PipeTexTarget::kRect && is_celsius(dev_of(self)) && t.depth == 1 && t.samples <= 1 && t.levels == 1 && rect_format(t.fmt) &&
+        t.width <= kMaxCoord && t.height <= kMaxCoord)
+        return uint64_t{rect_pitch(t)} * t.height;
     if (t.depth != 1 || t.samples > 1 || (t.target != PipeTexTarget::k2D && t.target != PipeTexTarget::k1D)) return 0;
     if (is_depth(t.fmt)) { // render targets only: swizzled where a texture can be their colour, else linear
         const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
@@ -483,7 +490,9 @@ bool tex_rows(RivaDev* d, const pipe::Texture& t, uint32_t level, uint32_t layer
     const bool zs = t.fmt == PipeFmt::kZ24UnormS8Uint && (t.driver_zs || t.driver_layout);
     uint32_t pitch = 0, base = 0, lw = 0, lh = 0;
     bool swz = false;
-    if (!t.driver_zs && (t.pitch || !t.driver_layout)) {
+    if (t.target == PipeTexTarget::kRect) {
+        pitch = rect_pitch(t);
+    } else if (!t.driver_zs && (t.pitch || !t.driver_layout)) {
         pitch = t.pitch ? t.pitch : t.width * cpp;
     } else if (t.driver_zs || (is_depth(t.fmt) && (!fixed::pow2(t.width) || !fixed::pow2(t.height)))) {
         pitch = t.driver_zs ? tile_pitch(d, t.width * cpp) : fixed::align_to(t.width * cpp, 64);
@@ -574,6 +583,10 @@ void swizzled_texel(const pipe::TexelView& v, uint32_t x, uint32_t y, uint32_t, 
 
 // FbDev::cpu_tex_view of the NV04 to NV2x: swizzled levels, texel by texel; depth stays with pipe_tex_read
 bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    if (t.target == PipeTexTarget::kRect && !level) {
+        v.off = t.mem.vram, v.pitch = rect_pitch(t), v.width = t.width, v.height = t.height, v.fmt = t.fmt, v.slice = uint64_t{v.pitch} * t.height;
+        return v.off + v.slice <= self->vram_bytes;
+    }
     Layout l;
     if (!t.driver_layout || t.pitch || is_depth(t.fmt) || !l.init(t.fmt, t.width, t.height, t.levels) || level >= t.levels) return false;
     v.off = t.mem.vram + l.off[level], v.width = t.width >> level ? t.width >> level : 1u, v.height = t.height >> level ? t.height >> level : 1u, v.fmt = t.fmt;

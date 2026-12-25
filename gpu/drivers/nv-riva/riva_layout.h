@@ -56,7 +56,7 @@ inline bool place_of(RivaDev* d, const pipe::Surface& s, Place& p, bool touch = 
         if (touch && (s.tiling || s.driver_zs)) tile_touch(d, s.mem.vram, s.mem.size, p.pitch, s.driver_zs ? tile_zeta(s.fmt) : 0u);
         return true;
     }
-    if (is_depth(s.fmt) && (!fixed::pow2(s.tex_width) || !fixed::pow2(s.tex_height))) { // linear depth textures
+    if (s.target == abi::PipeTexTarget::kRect || (is_depth(s.fmt) && (!fixed::pow2(s.tex_width) || !fixed::pow2(s.tex_height)))) { // linear depth and rectangles
         p.off = static_cast<uint32_t>(s.mem.vram), p.pitch = fixed::align_to(s.tex_width * cpp, 64);
         return !(p.off & 63u) && !s.level;
     }

@@ -28,7 +28,7 @@ struct Celsius : Tcl<Celsius> {
     // nv10tcl-base (nv10_3d.xml:49-148) and the methods of the class the model knows (:152-478)
     void methods() {
         range(CV::kFlipSetRead, 3), range(TC::kRtHoriz, 6), range(CV::tex_offset(0), 2), range(CV::tex_format(0), 2), range(CV::tex_enable(0), 2);
-        range(CV::tex_filter(0), 2), range(TC::kRcInAlpha, 12), range(TC::kUnk290, 1), range(TC::kLightModel, 2), range(TC::kFogMode, 4);
+        range(CV::tex_npot_pitch(0), 2), range(CV::tex_npot_size(0), 2), range(CV::tex_filter(0), 2), range(TC::kRcInAlpha, 12), range(TC::kUnk290, 1), range(TC::kLightModel, 2), range(TC::kFogMode, 4);
         range(TC::kClipMode, 1), range(CV::kColorMaskEnable, 1), range(TC::kClipHoriz, 2 * TC::kClipWindows), range(TC::kAlphaFuncEnable, 11);
         range(TC::kStencilEnable, (TC::kFrontFace - TC::kStencilEnable) / 4 + 1), range(CV::kNormalizeEnable, 1), range(CV::kSeparateSpecular, 2);
         range(CV::kTexGenMode, 8), range(CV::kTexMatrixEnable, 2), range(CV::kViewMatrixEnable, 2), range(CV::kProvokingVertex, 1);
@@ -109,11 +109,25 @@ struct Celsius : Tcl<Celsius> {
         t.max_lod = (en >> CV::kTeMaxLodShift & CV::kTeLodMask) / 256.0, t.min_lod = (en >> CV::kTeMinLodShift & CV::kTeLodMask) / 256.0;
         t.bias = static_cast<int32_t>((fl & CV::kTfiBiasMask) << 19) / (256.0 * 524288.0);
         auto wrap_ok = [](uint32_t w) { return w >= TC::kWrapRepeat && w <= TC::kWrapClampGl && w != TC::kWrapBorder; };
+        if (t.fmt >= CV::kTfA1R5G5B5Rect && t.fmt <= CV::kTfA8R8G8B8Rect) return rect_of(u, t, fm, en, fl);
         if ((fm & 0x7fu) != (CV::kTfDma0 | CV::kTfOrigins) || (fm & 0x7000u) != CV::kTfLevel1 || !tex_fmt_ok(t.fmt) || !wrap_ok(t.ws) || !wrap_ok(t.wt) ||
             (t.off & 127) || !dma_tex || (en & ~(CV::kTeEnable | CV::kTeLodMask << CV::kTeMaxLodShift | CV::kTeLodMask << CV::kTeMinLodShift)) || (fl & 0x00ffe000u) || !t.minf ||
             t.minf > (mip ? 6u : 2u) || !t.magf || t.magf > 2)
             return fail("texture %u: format %x", u, fm), false;
         if ((mip && t.max_lod > t.levels - 1) || t.min_lod > t.max_lod) fail("texture %u: levels of detail %x", u, en);
+        return true;
+    }
+    // Rectangles (*_RECT, :380): NPOT_PITCH and NPOT_SIZE (:396-401), one level, texel coordinates as nouveau_vieux
+    // passes them; rows 64 byte aligned (nouveau_surface.c:66), clamps only as GL has them
+    bool rect_of(uint32_t u, Tex& t, uint32_t fm, uint32_t en, uint32_t fl) {
+        const uint32_t np = m[CV::tex_npot_pitch(u) / 4], ns = m[CV::tex_npot_size(u) / 4];
+        t.rect = true, t.pitch = np >> 16, t.rw = ns >> 16, t.rh = ns & 0xffff, t.levels = 1, t.min_lod = t.max_lod = t.bias = 0;
+        t.fmt = t.fmt == CV::kTfA8R8G8B8Rect ? TC::kTfA8R8G8B8 : t.fmt == CV::kTfR5G6B5Rect ? TC::kTfR5G6B5 : TC::kTfA1R5G5B5, t.cpp = tex_cpp(t.fmt);
+        auto clamp_ok = [](uint32_t w) { return w == TC::kWrapEdge || w == TC::kWrapClampGl; };
+        if ((fm & 0x7fu) != (CV::kTfDma0 | CV::kTfOrigins) || (fm & 0xf000u) != CV::kTfLevel1 || !clamp_ok(t.ws) || !clamp_ok(t.wt) || (np & 0xffff) ||
+            (t.pitch & 63) || t.pitch < t.rw * t.cpp || !t.rw || !t.rh || (t.off & 127) || !dma_tex || en != CV::kTeEnable || (fl & 0x00ffffffu) ||
+            !t.minf || t.minf > 2 || !t.magf || t.magf > 2)
+            return fail("texture %u: rectangle %x", u, fm), false;
         return true;
     }
     bool textures(Tex* tex, bool* used) {

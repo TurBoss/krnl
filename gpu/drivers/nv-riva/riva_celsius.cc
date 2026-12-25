@@ -33,7 +33,7 @@ bool nv15(const RivaDev* d) { return d->chipset >= 0x11; } // the class of NV11 
 bool nv17(const RivaDev* d) { return d->chipset >= 0x17; }
 
 struct Unit {
-    uint32_t offset = 0, format = 0, enable = 0, filter = 0;
+    uint32_t offset = 0, format = 0, enable = 0, filter = 0, npot_pitch = 0, npot_size = 0;
     uint32_t tail_src = 0, tail_len = 0;
 };
 
@@ -94,11 +94,53 @@ void combiners(const FbDev* dev, const pipe::Fixed& f, uint32_t units, bool sum,
 
 uint32_t lod_fixed(float v) { return static_cast<uint32_t>(fm::iround(fm::clamp(v, 0.0f, 15.0f) * 256.0f)) & cv::kTeLodMask; }
 
+uint32_t rect_code(PipeFmt f) {
+    return f == PipeFmt::kB8G8R8A8Unorm ? cv::kTfA8R8G8B8Rect : f == PipeFmt::kB5G6R5Unorm ? cv::kTfR5G6B5Rect : f == PipeFmt::kB5G5R5A1Unorm ? cv::kTfA1R5G5B5Rect : 0;
+}
+
+uint32_t wrap_code(const FbDev* dev, PipeWrap m, bool nearest) {
+    switch (m) {
+    case PipeWrap::kRepeat: return tcl::kWrapRepeat;
+    case PipeWrap::kMirroredRepeat: return tcl::kWrapMirror;
+    case PipeWrap::kClampToEdge: return tcl::kWrapEdge;
+    case PipeWrap::kClamp:
+        if (!nearest) note(dev, "GL_CLAMP with a linear filter");
+        return tcl::kWrapEdge;
+    default: note(dev, "texture border colour"); return tcl::kWrapEdge;
+    }
+}
+
+// A rectangle texture: one level in rows, texel coordinates; the exact width (nouveau_vieux sends it rounded up to
+// even, nv10_state_tex.c:200, docs/RIVA.md)
+bool rect_texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
+    const FbDev* dev = &d->base;
+    const pipe::Texture& t = tb.tex;
+    const pipe::Sampler& sm = tb.samp;
+    const uint32_t fmt = rect_code(t.fmt), cpp = pipe::fmt_info(t.fmt).bytes;
+    const uint32_t pitch = t.pitch ? t.pitch : fixed::align_to(t.width * cpp, cv::kRectPitchAlign);
+    if (!fmt || t.mem.vram > UINT32_MAX || (t.mem.vram & (kTexAlign - 1)) || (pitch & (cv::kRectPitchAlign - 1)) || pitch >= 65536 || t.width > kMaxCoord ||
+        t.height > kMaxCoord)
+        return pipe_decline(*dev, "riva celsius: rectangle texture", static_cast<uint32_t>(t.fmt));
+    const bool nearest = sm.mag == abi::PipeFilter::kNearest && tnl::min_filter(sm) == abi::PipeFilter::kNearest;
+    const uint32_t ws = wrap_code(dev, sm.wrap[0], nearest), wt = wrap_code(dev, sm.wrap[1], nearest);
+    Unit& o = c.unit[u];
+    o.offset = static_cast<uint32_t>(t.mem.vram);
+    o.format = cv::kTfDma0 | cv::kTfOrigins | cv::kTfLevel1 | fmt << cv::kTfFmtShift | fixed::log2_floor(t.width) << cv::kTfLog2UShift |
+               fixed::log2_floor(t.height) << cv::kTfLog2VShift | ws << cv::kTfWrapSShift | wt << cv::kTfWrapTShift;
+    o.enable = cv::kTeEnable;
+    const uint32_t minf = tnl::min_filter(sm) == abi::PipeFilter::kLinear ? tcl::kFilterLinear : tcl::kFilterNearest;
+    const uint32_t magf = sm.mag == abi::PipeFilter::kLinear ? tcl::kFilterLinear : tcl::kFilterNearest;
+    o.filter = minf << cv::kTfiMinShift | magf << cv::kTfiMagShift;
+    o.npot_pitch = pitch << 16, o.npot_size = t.width << 16 | t.height;
+    return true;
+}
+
 // Texture of a unit: the base level by the offset, its levels with the clamps of the level of detail
 bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
     const FbDev* dev = &d->base;
     const pipe::Texture& t = tb.tex;
     const pipe::Sampler& sm = tb.samp;
+    if (t.target == PipeTexTarget::kRect) return rect_texture(d, c, u, tb);
     Layout l;
     const uint32_t fmt = tcl::tex_code(t.fmt);
     if (!fmt || (t.target != PipeTexTarget::k2D && t.target != PipeTexTarget::k1D) || !t.driver_layout || !l.init(t.fmt, t.width, t.height, t.levels) ||
@@ -121,18 +163,7 @@ bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
         at = d->scratch_off + u * kTailBytes;
     }
     const bool nearest = sm.mag == abi::PipeFilter::kNearest && tnl::min_filter(sm) == abi::PipeFilter::kNearest;
-    auto wrap = [&](PipeWrap m) {
-        switch (m) {
-        case PipeWrap::kRepeat: return tcl::kWrapRepeat;
-        case PipeWrap::kMirroredRepeat: return tcl::kWrapMirror;
-        case PipeWrap::kClampToEdge: return tcl::kWrapEdge;
-        case PipeWrap::kClamp:
-            if (!nearest) note(dev, "GL_CLAMP with a linear filter");
-            return tcl::kWrapEdge;
-        default: note(dev, "texture border colour"); return tcl::kWrapEdge;
-        }
-    };
-    const uint32_t ws = wrap(sm.wrap[0]), wt = t.target == PipeTexTarget::k1D ? tcl::kWrapRepeat : wrap(sm.wrap[1]);
+    const uint32_t ws = wrap_code(dev, sm.wrap[0], nearest), wt = t.target == PipeTexTarget::k1D ? tcl::kWrapRepeat : wrap_code(dev, sm.wrap[1], nearest);
     Unit& o = c.unit[u];
     o.offset = at;
     o.format = cv::kTfDma0 | cv::kTfOrigins | cv::kTfLevel1 | (mip ? cv::kTfMipmap : 0u) | fmt << cv::kTfFmtShift | fixed::log2_floor(w) << cv::kTfLog2UShift |
@@ -259,13 +290,15 @@ void emit(RivaDev* d, const Ctx& c) {
     cn(d, tcl::kFogMode, c.fog, 4);
     const uint32_t k[3] = {fbits(c.fog_k[0]), fbits(c.fog_k[1]), fbits(c.fog_k[2])};
     cn(d, cv::kFogCoeff, k, 3);
-    uint32_t off[2], fmt[2], en[2], fil[2];
+    uint32_t off[2], fmt[2], en[2], fil[2], np[2], ns[2];
     for (uint32_t u = 0; u < cv::kUnits; ++u) {
         const Unit& o = c.unit[u];
         const bool on = c.units >> u & 1u;
         off[u] = on ? o.offset : 0, fmt[u] = on ? o.format : 0, en[u] = on ? o.enable : 0, fil[u] = on ? o.filter : 0;
+        np[u] = on ? o.npot_pitch : 0, ns[u] = on ? o.npot_size : 0;
     }
     cn(d, cv::tex_offset(0), off, 2), cn(d, cv::tex_format(0), fmt, 2), cn(d, cv::tex_enable(0), en, 2), cn(d, cv::tex_filter(0), fil, 2);
+    cn(d, cv::tex_npot_pitch(0), np, 2), cn(d, cv::tex_npot_size(0), ns, 2);
     cn(d, tcl::kRcInAlpha, c.rc, 12);
 }
 
@@ -314,7 +347,7 @@ void celsius_pipe_caps(FbDev* self, abi::PipeCaps& c) {
     c.blend_eqs = 0x1f;
     c.stencil_ops = 0xff;
     c.tex_wraps = bit(PipeWrap::kRepeat) | bit(PipeWrap::kMirroredRepeat) | bit(PipeWrap::kClampToEdge) | bit(PipeWrap::kClamp);
-    c.fixed_flags = abi::kPipeFixedColorMask | abi::kPipeFixedCrossbar | (nv15(dev_of(self)) ? abi::kPipeFixedLogicOp : 0u);
+    c.fixed_flags = abi::kPipeFixedColorMask | abi::kPipeFixedCrossbar | abi::kPipeFixedRect | (nv15(dev_of(self)) ? abi::kPipeFixedLogicOp : 0u);
 }
 
 // FbDev::fixed_exact: the notes of build, except closest modes of common paths (docs/gpu-3d-interface.md)

@@ -277,6 +277,18 @@ void test_notes() {
             g_notes.clear();
             check(dev()->fixed_exact(dev(), *st) && g_notes.empty(), "%s: fractional levels of detail without a note", card_name());
         }
+        { // rectangle textures of texel coordinates, with an odd width
+            check(g_rig.caps.fixed_flags & abi::kPipeFixedRect, "%s: rectangle textures", card_name());
+            const P::Texture rect = make_texture(PipeTexTarget::kRect, 75, 51, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
+            auto f = std::make_unique<P::Fixed>();
+            std::unique_ptr<P::State> st(new_state(*f));
+            st->ncolor = 1, st->color[0] = window(g_rig.window_fmt, kColorAt), plain_env(f->unit[0].env);
+            f->unit[0].flags = abi::kPipeEnvEnable, st->tex[1][0].tex = rect;
+            P::Sampler& m = st->tex[1][0].samp;
+            m.wrap[0] = m.wrap[1] = abi::PipeWrap::kClampToEdge, m.mip = abi::PipeMipFilter::kNone;
+            g_notes.clear();
+            check(dev()->fixed_exact(dev(), *st) && g_notes.empty(), "%s: rectangle texture without a note", card_name());
+        }
         if (g_chipset == 0x10) run("logic operation", false, [](P::State& s, P::Fixed&) { s.blend[0].logic = true, s.blend[0].logic_op = abi::PipeLogicOp::kXor; });
         printf("notes: %u states drawn in software\n", g_note_software);
         return;
