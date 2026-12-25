@@ -255,7 +255,12 @@ void find_devices(const hal::fdt::FdtView* fdt) {
     if (fdt) fdt->walk([&](const hal::fdt::Node& n) { nodes += hal::fdt::match_platform_kind(n, nullptr) != 0u; });
     g_platform_devs = static_cast<hal::PlatformDevice*>(g_mem.alloc(nodes * sizeof(hal::PlatformDevice), ~0u));
     if (!g_platform_devs) return;
-    if (fdt) (void)hal::fdt::discover_platform_devices(*fdt, g_platform_devs, nodes, g_platform_dev_count);
+    if (fdt) (void)hal::fdt::discover_platform_devices(*fdt, g_platform_devs, nodes, g_platform_dev_count, [](const hal::fdt::Node&, hal::PlatformDevice& dev) {
+        // The firmware changes the core clock with the load, so the card gets the divider for its maximum.
+        uint32_t clock[2] = {hal::bcm::kClockCore, 0};
+        if (dev.kind == abi::kPlatformBcmSdhost && mbox_tag(hal::bcm::kTagGetMaxClockRate, clock)) dev.clock_khz = clock[1] / 1000u;
+        return true;
+    });
     if (g_platform_dev_count) return;
     g_platform_devs[g_platform_dev_count++] = {.phys = g_chip->peri + kSdhciOffset, .size = 0x1000u, .irq = kSdhciIrq, .kind = abi::kPlatformSdhci};
     g_platform_devs[g_platform_dev_count++] = {.phys = g_chip->peri + kDwc2Offset, .size = 0x10000u, .irq = kDwc2Irq, .kind = abi::kPlatformDwc2};

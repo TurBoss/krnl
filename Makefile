@@ -1637,6 +1637,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_sdhci.o \
 	$(USER_DIR)/blk_dw_mmc.o \
 	$(USER_DIR)/blk_ingenic_mmc.o \
+	$(USER_DIR)/blk_bcm_sdhost.o \
 	$(USER_DIR)/blk_ingenic_nand.o \
 	$(USER_DIR)/blk_nand.o \
 	$(USER_DIR)/blk_nand_id.o \
@@ -1715,6 +1716,10 @@ $(USER_DIR)/blk_sdhci.o: blk/drivers/sdhci/driver.cc user/common/sdhci.h user/co
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/blk_dw_mmc.o: blk/drivers/dw-mmc/driver.cc $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_bcm_sdhost.o: blk/drivers/bcm-sdhost/driver.cc user/common/hwio.h blk/drivers/sd_common.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 

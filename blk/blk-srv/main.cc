@@ -17,6 +17,7 @@ KRNL_MATCH_DT("snps,dw-mshc");
 KRNL_MATCH_DT("starfive,jh7110-mmc");
 KRNL_MATCH_DT("allwinner,sun50i-a64-mmc");
 KRNL_MATCH_DT("brcm,bcm2711-emmc2");
+KRNL_MATCH_DT("brcm,bcm2835-sdhost");
 KRNL_MATCH_DT("sdhci");
 KRNL_MATCH_DT("dw-mmc");
 #include "abi/endian.h"

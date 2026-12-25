@@ -312,6 +312,7 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"allwinner,sun5i-a13-mmc",       abi::kPlatformSunxiMmc},
     {"brcm,bcm2711-emmc2",            abi::kPlatformSdhci},
     {"brcm,bcm2835-sdhci",            abi::kPlatformSdhci},
+    {"brcm,bcm2835-sdhost",           abi::kPlatformBcmSdhost},
     {"arasan,sdhci-8.9a",             abi::kPlatformSdhci},
     {"fsl,esdhc",                     abi::kPlatformSdhci},
     {"rockchip,px30-dw-mshc",         abi::kPlatformDwMmc},

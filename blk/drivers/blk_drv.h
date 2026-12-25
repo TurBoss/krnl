@@ -242,6 +242,7 @@ bool wait_done(abi::IoRing& ring, IrqLine* irq, uint32_t ms, Done done) {
 BlkDev* probe_sunxi_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index);
 BlkDev* probe_sdhci_platform(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 BlkDev* probe_dw_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info);
+BlkDev* probe_bcm_sdhost(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 BlkDev* probe_ingenic_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index);
 BlkDev* probe_ingenic_nand(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index);
 BlkDev* probe_sdhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
