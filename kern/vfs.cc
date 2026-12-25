@@ -2661,6 +2661,21 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 target->caps, target->uid, target->gid, static_cast<int>(target->nice));
         cpuset_hex(affinity(*target), [&](char c) { out += c; });
         out.fmt(" sw=%u rss=%llu", target->switches, static_cast<unsigned long long>(resident_pages(process_of(target))));
+        // What a blocked task waits for, to find a lost wakeup. Owner and root only: the ids reveal layout and IPC.
+        // Kept beside the attach rule of debug_attach (kern/debug.cc): a restriction there belongs here too.
+        const bool may_see = t->uid == 0 || (t->caps & kCapSuper) != 0 || t->uid == target->uid;
+        if (st == 'B' && may_see) {
+            static constexpr const char* kWaits[] = {"none", "pipe", "space", "task", "child", "futex", "service", "debug",
+                                                     "position", "swap", "vcpu"};
+            static_assert(sizeof(kWaits) / sizeof(kWaits[0]) == static_cast<size_t>(WaitOn::kVcpu) + 1u, "WaitOn names");
+            const auto kind = static_cast<size_t>(target->wait_kind);
+            out.fmt(" wait=%s", kind < sizeof(kWaits) / sizeof(kWaits[0]) ? kWaits[kind] : "?"); // read without a lock
+            if (kind != static_cast<size_t>(WaitOn::kNothing)) out.fmt(":%llu", static_cast<unsigned long long>(target->wait_id));
+            out.fmt(" svc=%d req=%u reply=%u tid=%d pipe=%d irq=%d futex=0x%llx", target->blocked_svc_idx,
+                    target->blocked_req_id, target->blocked_needs_reply ? 1u : 0u, target->blocked_wait_tid,
+                    target->blocked_pipe_idx, target->blocked_irq,
+                    static_cast<unsigned long long>(target->blocked_futex_va));
+        }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kVfsDir) {

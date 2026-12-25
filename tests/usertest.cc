@@ -66,6 +66,17 @@ extern "C" int main(int argc, char** argv) {
             if (const int32_t n = read_in_batch(ring, static_cast<uint32_t>(shm), argv[2], abi::kOpenRead); n <= 0) return printf("batch: %d\n", n), 1;
         return shm <= 0;
     }
+    if (argc == 4 && !strcmp(argv[1], "status")) { // <pid> <uid>: opened as root, read with that uid
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        usr::SharedPage page(ring);
+        char path[32];
+        snprintf(path, sizeof(path), "/proc/%s/status", argv[2]);
+        const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
+        if (fd < 0 || setuid(static_cast<uid_t>(strtoul(argv[3], nullptr, 10))) != 0) return 1;
+        const int32_t n = page.read(fd, 0);
+        return printf("%.*s\n", n > 0 ? n : 0, page.data()), n <= 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "umask")) {
         umask(static_cast<mode_t>(strtoul(argv[2], nullptr, 8)));
         return mkdir(argv[3], 0777) != 0;

@@ -94,6 +94,8 @@ Arches without a rivr target (riscv32) build no rivr tools: no `cat`, `test`, `s
 `usr/include` on the image. `test.sh` expects there the core ext2 checks of ext2_rw and `bg FAIL: no such program`
 instead. A test that starts a server for a client must stop it when the client did not run: until 2026-12-25 the
 `httpd --once` of ext2test waited forever for the missing httpget on riscv32, with every task blocked and the CPUs idle.
+A blocked task's `/proc/<pid>/status` names what it waits for (`wait=kind:id`, service and request of a call, child,
+pipe, irq, futex). Only its owner and root see these fields, also through a descriptor kept across a change of user.
 
 The host-side unit tests (GPU compiler, NVIDIA and Intel display simulators, I2C, CPU temperature)
 live untracked in the primary checkout's `tmp/`; `tmp/run_tests.sh` runs the GPU set.

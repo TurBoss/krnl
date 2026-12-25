@@ -247,6 +247,13 @@ def test_files(g):
     g.user("ann", "cat /dev/blk0", False)
     g.user("ann", "echo x > /dev/blk0", False)
     g.user("ann", "cat /proc/cmdline", False)
+    # What a blocked task waits for: its owner and root only, also through a descriptor kept across setuid
+    g.check("cat /proc/0/status", True, " wait=service:")
+    g.user("ann", "cat /proc/0/status", False)
+    out = g.check("usertest status 0 1000", True, "name=init")
+    if " wait=" in out:
+        g.failed += 1
+        print(f"FAIL: wait fields of init after setuid: {out.strip()[-300:]!r}")
     g.user("ann", "cat /dev/drivers > /dev/null", True)
     g.user("ann", "echo stop ext2-srv > /proc/svc", False)
     g.user("ann", "passwd ann", False)
