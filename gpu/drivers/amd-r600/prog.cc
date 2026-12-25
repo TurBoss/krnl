@@ -887,7 +887,9 @@ void emit_ds(Commands& c, const P::State& st, const Frame& f, bool fill, bool r7
 
 // Clip space to window: PA_CL_VPORT_*, PA_CL_VTE_CNTL with W itself (VTX_W0_FMT), the guard band within the
 // rasterizer's range (UNVERIFIED: 16384 of Mesa r600_viewport.c:194)
-void emit_viewport(Commands& c, const P::State& st) {
+// lines: GL clips them to the view volume (GL 4.6 section 13.7), the guard band would rasterise the unclipped
+// segment whose snapped ends differ from those of the clipped one
+void emit_viewport(Commands& c, const P::State& st, bool view_clip) {
     const P::Viewport& v = st.vp;
     const bool half_z = st.rs.flags & abi::kPipeRsClipHalfZ;
     const float sx = v.w * 0.5f, ox = v.x + sx, sy = v.h * 0.5f, oy = v.y + sy;
@@ -902,7 +904,8 @@ void emit_viewport(Commands& c, const P::State& st) {
         const float g = s > 0 ? (kRange - o) / s : 1.0f;
         return g > 1.0f ? g : 1.0f;
     };
-    const uint32_t gb[4] = {f2u(band(sy, oy)), f2u(1.0f), f2u(band(sx, ox)), f2u(1.0f)}; // VERT CLIP/DISC, HORZ
+    const float gv = view_clip ? 1.0f : band(sy, oy), gh = view_clip ? 1.0f : band(sx, ox);
+    const uint32_t gb[4] = {f2u(gv), f2u(1.0f), f2u(gh), f2u(1.0f)}; // VERT CLIP/DISC, HORZ
     c.set(kPaClGbVertClipAdj, gb, 4);
     const float zmin = v.znear < v.zfar ? v.znear : v.zfar, zmax = v.znear < v.zfar ? v.zfar : v.znear;
     c.set(kPaScVportZmin0, f2u(zmin));
@@ -1540,7 +1543,8 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     const uint32_t written = multiwrite ? targets : targets & ((1u << fs->info.color_exports) - 1u);
     emit_blend(c, st, f, multiwrite, d->family != Family::kR600);
     emit_ds(c, st, f, filled(raster_prim(st, draw.prim)), is_r700(d->family));
-    emit_viewport(c, st);
+    const abi::PipePrim rp = raster_prim(st, draw.prim);
+    emit_viewport(c, st, !filled(rp) && rp != abi::PipePrim::kPoints);
     emit_raster(c, st, draw, f, *out, grid);
     emit_msaa(c, f.samples, st.rs.flags & abi::kPipeRsMultisample, st.ms.mask, st.ms.alpha_to_coverage);
     emit_programs(c, d, *out, *fs, written);
