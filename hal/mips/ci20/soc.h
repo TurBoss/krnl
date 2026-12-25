@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
+#ifndef CI20_HOST_TEST // the test has its own
 #include "../common/mips_hal.h"
+#endif
 #include "abi/endian.h"
 #include "abi/platform.h"
 
@@ -58,8 +60,13 @@ constexpr uint32_t kMuxSclkA = 1u, kMuxMpll = 2u, kSclkAApll = 1u, kSclkAExt = 2
 inline hal::MemMap g_mem{kRamLow, kKseg0Base};
 
 // The SoC is little endian; its registers are 32 bits wide.
+#ifdef CI20_HOST_TEST // a model of the registers
+uint32_t reg_r(uint32_t addr);
+void reg_w(uint32_t addr, uint32_t v);
+#else
 inline uint32_t reg_r(uint32_t addr) { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(device_ptr(addr))); }
 inline void reg_w(uint32_t addr, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(device_ptr(addr)) = abi::cpu_to_le32(v); }
+#endif
 inline uint32_t tcu_r(uint32_t reg) { return reg_r(kTcuBase + reg); }
 inline void tcu_w(uint32_t reg, uint32_t v) { reg_w(kTcuBase + reg, v); }
 

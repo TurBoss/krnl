@@ -190,6 +190,15 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
     through the tool interface. UBIFS on it needs its journal replayed, in memory if read only.
   - `tests/host/nand-test` runs the NAND layer and the controller code against models of the chip
     and the registers.
+- **Wi-Fi**: BCM4330 on MSC1 with the `brcmfmac` driver (`net/drivers/brcmfmac`), 4 data lines at up to
+  25 MHz, programmed I/O. `wifi.h` holds the reset (port F 7) low, takes the 32 kHz clock out of the
+  RTC, switches the module on (port B 19), sets LDO6 of the ACT8600 to 1.8 V for the I/O pads and
+  releases the reset 150 ms later. It writes no other register of the ACT8600: those outputs feed the processor
+  and the memory. MSC1 has the clock source of MSC0. The card interrupt comes on DAT1; the host
+  wake pin (port D 9) is an input and not used. The driver reads `brcmfmac4330-sdio.bin` and
+  `brcmfmac4330-sdio.img,ci20.txt` (else `brcmfmac4330-sdio.txt`) from `/nfs/firmware/brcm` or
+  `/lib/firmware/brcm`. linux-firmware has the first file only; the second, the board data (NVRAM),
+  is on the system of the vendor.
 
 Not there yet: USB, sound over HDMI and the PowerVR SGX540.
 

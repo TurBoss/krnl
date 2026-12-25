@@ -7,6 +7,7 @@
 #include "ethernet.h"
 #include "nand.h"
 #include "sd_slot.h"
+#include "wifi.h"
 #include "hal/fdt.h"
 #include "hw/uart16550.h"
 #include "../../common/report.h"
@@ -294,6 +295,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
     add_ethernet();
     add_display(g_cmdline);
     add_nand();
+    add_wifi();
     const uint32_t cpus = cores_init();
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);

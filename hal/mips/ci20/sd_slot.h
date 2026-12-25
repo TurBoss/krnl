@@ -15,18 +15,24 @@ constexpr uint32_t kMsc0Base = 0x13450000u, kMsc0Size = 0x1000u, kMsc0Irq = 37u;
 constexpr uint32_t kMsc0Pins = (1u << 28) | (1u << 29) | (0xFu << 20);         // port E, function 0
 constexpr uint32_t kCardDetectPin = 20u;                                        // port F, low with a card
 
-// Gives MSC0 the fastest clock up to kMscMaxHz from the source the boot loader chose, or the MPLL without one.
-inline uint32_t msc0_clock() {
-    uint32_t cdr = reg_r(kCguBase + kCguMsc0Cdr);
-    if (!mux_hz(cdr >> 30)) cdr = (cdr & 0x3FFFFFFFu) | (pll_hz(kCguMpll) ? kMuxMpll : kMuxSclkA) << 30;
-    const uint32_t parent = mux_hz(cdr >> 30);
-    if (!parent) return 0;
-    uint32_t div = (parent + 2u * kMscMaxHz - 1u) / (2u * kMscMaxHz); // the field counts steps of two
+// Opens the gate of a controller and divides its source to the fastest clock up to `max_hz`.
+inline uint32_t msc_clock(uint32_t cdr_reg, uint32_t gate, uint32_t source_hz, uint32_t max_hz) {
+    if (!source_hz) return 0;
+    uint32_t div = (source_hz + 2u * max_hz - 1u) / (2u * max_hz); // the field counts steps of two
     if (div > kMscCdrDivMask + 1u) div = kMscCdrDivMask + 1u;
-    reg_w(kCguBase + kCguClkgr0, reg_r(kCguBase + kCguClkgr0) & ~kClkgr0Msc0);
-    reg_w(kCguBase + kCguMsc0Cdr, (cdr & ~(kMscCdrDivMask | kMscCdrStop)) | kMscCdrCe | (div - 1u));
-    for (uint32_t spin = 0; spin < 1'000'000u && (reg_r(kCguBase + kCguMsc0Cdr) & kMscCdrBusy); ++spin) {}
-    return parent / (2u * div);
+    const uint32_t cdr = reg_r(kCguBase + cdr_reg) & ~(kMscCdrDivMask | kMscCdrStop);
+    reg_w(kCguBase + kCguClkgr0, reg_r(kCguBase + kCguClkgr0) & ~gate);
+    reg_w(kCguBase + cdr_reg, cdr | kMscCdrCe | (div - 1u));
+    for (uint32_t spin = 0; spin < 1'000'000u && (reg_r(kCguBase + cdr_reg) & kMscCdrBusy); ++spin) {}
+    return source_hz / (2u * div);
+}
+
+// The source the boot loader chose, or the MPLL without one; it is that of all controllers.
+inline uint32_t msc0_clock() {
+    const uint32_t cdr = reg_r(kCguBase + kCguMsc0Cdr);
+    if (!mux_hz(cdr >> 30))
+        reg_w(kCguBase + kCguMsc0Cdr, (cdr & 0x3FFFFFFFu) | (pll_hz(kCguMpll) ? kMuxMpll : kMuxSclkA) << 30);
+    return msc_clock(kCguMsc0Cdr, kClkgr0Msc0, mux_hz(reg_r(kCguBase + kCguMsc0Cdr) >> 30), kMscMaxHz);
 }
 
 inline bool card_present() { return !(reg_r(gpio_reg(kPortF, kGpioPin)) >> kCardDetectPin & 1u); }
