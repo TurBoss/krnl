@@ -967,6 +967,8 @@ Expand* expand_variant(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8
     k.offset = (kind == kExpandTriLines && (r.flags & abi::kPipeRsOffsetLine)) ||
                (kind == kExpandTriPoints && (r.flags & abi::kPipeRsOffsetPoint));
     k.sprite_lower = r.flags & abi::kPipeRsPointSpriteLowerLeft;
+    k.grid = (kind == kExpandPoints || kind == kExpandTriPoints) && !aa && !(r.flags & abi::kPipeRsPointSprite);
+    k.win_lower = k.grid && (r.flags & abi::kPipeRsWindowLowerLeft);
     if (vv.outputs.size() > 64 || vv.outputs.size() != vs.outputs.size() || !k.vin.reserve(vv.outputs.size())) return nullptr;
     for (uint32_t i = 0; i < vv.outputs.size(); ++i) {
         (void)k.vin.push(ExpandIn{vv.outputs[i].sem, vv.outputs[i].index, vs.outputs[i].mask});
@@ -1367,12 +1369,13 @@ bool supported(const Px& p, const P::State& st, const P::Draw& dr) {
         if (st.color[i].valid() && st.color[i].samples != n) return false;
     if ((st.zs.valid() && st.zs.samples != n) || st.ms.alpha_to_one) return false;
     if (n > 1 && !st.zs.valid() && !st.ncolor) return false;
-    // Multisample rasterization of round points (GL 2.1 section 3.3.3: circles over the samples) and of lines the
-    // driver's GS stipples (by pixels, not samples): declined. Smooth lines draw as others there (draw())
+    // Multisample rasterization of round points (GL 2.1 section 3.3.3: circles over the samples, smooth or without
+    // sprite rules) and of lines the driver's GS stipples (by pixels, not samples): declined. Smooth lines draw as others
+    // there (draw())
     const bool msr = n > 1 && (r.flags & abi::kPipeRsMultisample);
     const bool points = rp == abi::PipePrim::kPoints || (tri && (r.poly_front == M::kPoint || r.poly_back == M::kPoint));
     const bool lines = line_prim(rp);
-    if (msr && (((r.flags & abi::kPipeRsPointSmooth) && points) || ((r.flags & abi::kPipeRsLineStipple) && (tri_lines || (lines && !hw_lines(p, r))))))
+    if (msr && (((r.flags & (abi::kPipeRsPointSmooth | abi::kPipeRsPointSprite)) != abi::kPipeRsPointSprite && points) || ((r.flags & abi::kPipeRsLineStipple) && (tri_lines || (lines && !hw_lines(p, r))))))
         return false;
     if (dr.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return false;
     return true;

@@ -157,6 +157,21 @@ struct Gen {
         } else {
             op(Op::kMov, S::rdst(h, 0x1), c(kSm4RowGs + 1, S::swz_rep(2)));
         }
+        if (k.grid) { // GL 2.1 section 3.4.1: odd widths centred at floor(x) + 1/2, even ones at floor(x + 1/2)
+            op(Op::kRound, S::rdst(h, 0x1), S::rsrc(h, S::swz_rep(0)));
+            op(Op::kMax, S::rdst(h, 0x1), S::rsrc(h, S::swz_rep(0)), f1(1.0f));
+            op(Op::kMul, S::rdst(q, 0x1), S::rsrc(h, S::swz_rep(0)), f1(0.5f));
+            op(Op::kFract, S::rdst(q, 0x1), S::rsrc(q, S::swz_rep(0)));
+            op(Op::kSne, S::rdst(q, 0x1), S::rsrc(q, S::swz_rep(0)), f1(0.0f));
+            // rows against GL's y: ceil(y) - 1/2 and ceil(y - 1/2), as -floor(-y) of the same rules
+            if (k.win_lower) op(Op::kMul, S::rdst(win, 0x2), S::rsrc(win), f1(-1.0f));
+            op(Op::kAdd, S::rdst(q, 0x6), S::rsrc(win, S::swz(0, 0, 1, 1)), f1(0.5f));
+            op(Op::kSel, S::rdst(q, 0x6), S::rsrc(q, S::swz_rep(0)), S::rsrc(win, S::swz(0, 0, 1, 1)), S::rsrc(q));
+            op(Op::kFloor, S::rdst(q, 0x6), S::rsrc(q));
+            op(Op::kSel, S::rdst(win, 0x3), S::rsrc(q, S::swz_rep(0)), f1(0.5f), f1(0.0f));
+            op(Op::kAdd, S::rdst(win, 0x3), S::rsrc(win), S::rsrc(q, S::swz(1, 2, 2, 2)));
+            if (k.win_lower) op(Op::kMul, S::rdst(win, 0x2), S::rsrc(win), f1(-1.0f));
+        }
         op(Op::kMul, S::rdst(h, 0x1), S::rsrc(h, S::swz_rep(0)), f1(0.5f));
         if (aa != ~0u) // antialiased: the radius in z; the square holds every pixel centre of nonzero coverage
             op(Op::kMov, S::rdst(h, 0xc), S::rsrc(h, S::swz(0, 0, 0, 3))), op(Op::kMov, S::rdst(h, 0x8), f1(0));
@@ -731,6 +746,7 @@ const char* tris(const ExpandKey& k, S::Module& m) {
 
 bool ExpandKey::same(const ExpandKey& o) const {
     if (kind != o.kind || aa != o.aa || strip != o.strip || prog_size != o.prog_size || sprite != o.sprite || sprite_lower != o.sprite_lower ||
+        grid != o.grid || win_lower != o.win_lower ||
         prim_id != o.prim_id || first != o.first || stipple != o.stipple || offset != o.offset || flat != o.flat ||
         nopersp != o.nopersp || vin.size() != o.vin.size())
         return false;
@@ -741,6 +757,7 @@ bool ExpandKey::same(const ExpandKey& o) const {
 
 bool ExpandKey::copy(const ExpandKey& o) {
     kind = o.kind, prog_size = o.prog_size, sprite = o.sprite, sprite_lower = o.sprite_lower, prim_id = o.prim_id;
+    grid = o.grid, win_lower = o.win_lower;
     first = o.first, stipple = o.stipple, offset = o.offset, flat = o.flat, nopersp = o.nopersp, aa = o.aa;
     strip = o.strip;
     vin.clear();

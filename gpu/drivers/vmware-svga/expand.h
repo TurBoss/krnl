@@ -37,6 +37,8 @@ struct ExpandKey {
     bool prog_size = false;    // points: the size from the VS
     bool sprite = false;       // the FS reads kPointCoord
     bool sprite_lower = false; // its t counted from the bottom
+    bool grid = false;         // points without sprite rules: integer width centred on GL's pixel grid
+    bool win_lower = false;    // GL's window y runs against the target rows
     bool prim_id = false;      // the FS reads kPrimitiveId
     bool first = false;        // lines: flat values of the first vertex
     bool stipple = false;      // lines: the stipple start for the FS

@@ -1384,6 +1384,9 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         if (rng() % 2) s.rs.point_size = frand(rng, 0.5f, 12.0f);
         if (rng() % 2) s.rs.flags |= abi::kPipeRsProgPointSize;
         if (rng() % 2) s.rs.flags |= abi::kPipeRsPointSpriteLowerLeft;
+        // sprite rules where the FS reads kPointCoord (undefined without them), else GL 2.1 points on the pixel grid
+        if (rng() % 2 || (fk & 32)) s.rs.flags |= abi::kPipeRsPointSprite;
+        if (rng() % 2) s.rs.flags |= abi::kPipeRsWindowLowerLeft;
         if (rng() % 2) s.rs.line_width = frand(rng, 0.5f, 9.0f);
         if (rng() % 4 == 0) s.rs.flags |= abi::kPipeRsLineSmooth;
         if (rng() % 4 == 0) s.rs.flags |= abi::kPipeRsPointSmooth;
@@ -2274,6 +2277,78 @@ void test_line_corners(fb::FbDev* b) {
     S::bo_give(d, tbo), S::bo_give(d, zbo), S::bo_give(d, vbo);
 }
 
+// Points without sprite rules (GL 2.1 section 3.4.1): widths 1.25 to 6 from the VS at random centres, with GL's y along
+// and against the rows, and the vertices of triangles in polygon mode point, every byte as the reference's
+void test_point_grid(fb::FbDev* b) {
+    S::SvgaDev& d = S::dev(b);
+    constexpr uint32_t W = 64, H = 32, kBpp = 4, N = 48;
+    P::Texture t;
+    t.fmt = PipeFmt::kR8G8B8A8Unorm, t.width = W, t.height = H, t.driver_layout = true;
+    const uint64_t bytes = b->pipe_tex_size(b, t);
+    S::SysBo* tbo = S::bo_take(d, static_cast<uint32_t>(bytes));
+    S::SysBo* vbo = S::bo_take(d, N * 32);
+    t.mem = {tbo->off, bytes};
+    const size_t tb = size_t{W} * H * kBpp;
+    static constexpr float kWidths[] = {1.25f, 1.5f, 2.0f, 2.4f, 2.5f, 3.0f, 3.5f, 4.0f, 5.2f, 6.0f};
+    std::mt19937 rng(4711);
+    std::vector<float> v;
+    for (uint32_t i = 0; i < N; ++i) { // centres on pixel edges and centres, or off them by more than a sub-pixel
+        float x, y;
+        if (i % 3 == 0) x = static_cast<float>(2 + rng() % (2 * W - 8)) * 0.5f, y = static_cast<float>(2 + rng() % (2 * H - 8)) * 0.5f;
+        else do x = frand(rng, 2.0f, W - 2.0f), y = frand(rng, 2.0f, H - 2.0f);
+            while (std::fabs(x * 2 - std::round(x * 2)) < 0.01f || std::fabs(y * 2 - std::round(y * 2)) < 0.01f);
+        v.insert(v.end(), {x / W * 2 - 1, y / H * 2 - 1, 0, 1, kWidths[i % 10], 0, 0, 1});
+    }
+    check(b->pipe_write(b, vbo->off, v.data(), v.size() * 4), "vertices written");
+    SH::Module vs, fs;
+    vs.stage = SH::Stage::kVertex, fs.stage = SH::Stage::kFragment;
+    const uint32_t ip = vs.input(SH::Sem::kGeneric, 0), is = vs.input(SH::Sem::kGeneric, 1);
+    vs.emit(SH::Op::kMov, SH::odst(vs.output(SH::Sem::kPosition)), SH::isrc(ip));
+    vs.emit(SH::Op::kMov, SH::odst(vs.output(SH::Sem::kPointSize, 0, 1)), SH::isrc(is));
+    fs.emit(SH::Op::kMov, SH::odst(fs.output(SH::Sem::kColor, 0)), SH::msrc(fs.imm_f(0.2f, 0.9f, 0.4f, 1.0f)));
+    P::State st, rs;
+    st.vs = b->pipe_shader_create(b, vs), st.fs = b->pipe_shader_create(b, fs);
+    check(st.vs && st.fs, "shaders of the points");
+    st.vs_ir = rs.vs_ir = &vs, st.fs_ir = rs.fs_ir = &fs;
+    st.ncolor = rs.ncolor = 1;
+    P::Surface& c = st.color[0];
+    c.mem = t.mem, c.width = W, c.height = H, c.fmt = t.fmt, c.tex_width = W, c.tex_height = H;
+    P::Surface& rc = rs.color[0];
+    rc.mem = {0, tb}, rc.width = W, rc.height = H, rc.pitch = W * kBpp, rc.fmt = t.fmt;
+    std::vector<uint8_t> ref(tb), got(tb);
+    const size_t vat = ref.size();
+    ref.insert(ref.end(), reinterpret_cast<const uint8_t*>(v.data()), reinterpret_cast<const uint8_t*>(v.data() + v.size()));
+    for (P::State* s : {&st, &rs}) {
+        s->nattrib = 2, s->attrib[0] = {0, 0, PipeFmt::kR32G32B32A32Float, 0}, s->attrib[1] = {1, 0, PipeFmt::kR32G32B32A32Float, 16};
+        s->vb[0].stride = 32, s->vp = {0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
+        s->rs.flags = abi::kPipeRsProgPointSize | abi::kPipeRsFrontCcw;
+    }
+    st.vb[0].mem = {vbo->off, v.size() * 4}, rs.vb[0].mem = {vat, v.size() * 4};
+    for (uint32_t pass = 0; pass < 4; ++pass) {
+        const bool lower = pass & 1, tris = pass & 2;
+        for (P::State* s : {&st, &rs}) {
+            s->rs.flags = (s->rs.flags & ~abi::kPipeRsWindowLowerLeft) | (lower ? abi::kPipeRsWindowLowerLeft : 0u);
+            s->rs.poly_front = s->rs.poly_back = tris ? abi::PipePolyMode::kPoint : abi::PipePolyMode::kFill;
+        }
+        P::Clear cl;
+        cl.mask = abi::kPipeClearColor;
+        check(b->pipe_clear(b, st, cl), "clear of the point target");
+        check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), rs, cl), "reference clear of the point target");
+        P::Draw dr;
+        dr.prim = tris ? abi::PipePrim::kTriangles : abi::PipePrim::kPoints, dr.count = N;
+        check(b->pipe_draw(b, st, dr), "points without sprites (pass %u)", pass);
+        check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), rs, dr, nullptr, nullptr), "reference of the points (pass %u)", pass);
+        b->hw_wait_idle(b);
+        check(b->pipe_tex_read(b, t, 0, 0, 0, 0, W, H, got.data()), "point target read");
+        uint32_t bad = 0;
+        for (size_t q = 0; q < tb; ++q) bad += got[q] != ref[q];
+        check(!bad, "points without sprites, %s, GL's y %s the rows: %u bytes differ", tris ? "polygon mode point" : "points",
+              lower ? "against" : "along", bad);
+    }
+    b->pipe_shader_destroy(b, st.vs), b->pipe_shader_destroy(b, st.fs);
+    S::bo_give(d, tbo), S::bo_give(d, vbo);
+}
+
 // Cube maps without seamless filtering: a mipmapped cube map, and a cube array with SM4.1, sampled by tex, txb, txl and
 // txd in the FS and tex in the VS over directions through all faces (each a fifth of the target), every byte within 2
 // of the reference
@@ -2500,6 +2575,7 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
     test_int_blend(b);
     test_gs_layers(b);
     if (!hw_lines) test_line_corners(b);
+    test_point_grid(b);
     test_cube_faces(b);
     // Differences come from rounding where the D3D path computes the same values in another order (y flip, depth range,
     // vertex order of split primitives): edge pixels and depth ties

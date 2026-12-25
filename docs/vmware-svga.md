@@ -148,7 +148,8 @@ Done, host-tested, not verified on VMware:
   (`Sm4Key::center`) gives sample index 0 and interpolates sample inputs at the pixel centre, where D3D would still run
   the FS per sample. Shaders fetch from multisampled textures (`ld2dms`, SM4.1, `kPipeFeatTexMs`) through 2D views. Declined:
   alpha to one (D3D has none), multisampled draws without targets (`forcedSampleCount` is SM5), and with multisample
-  rasterization round points (circles over the samples, GL 2.1 section 3.3.3) and lines the driver's GS stipples (by
+  rasterization round points (circles over the samples, GL 2.1 section 3.3.3: smooth points and points without
+  `kPipeRsPointSprite`) and lines the driver's GS stipples (by
   pixels, not samples). Smooth lines draw as other lines there (GL 4.6 section 14.5.4), as the software pipe does.
 - **`pipe_blit_region`:** resolves of multisampled colour (GL 4.6 section 18.3.2: rectangles of one size, unmirrored):
   whole surfaces of one non-integer format with `DX_RESOLVE_COPY` (D:677-683), others by a draw whose FS averages
@@ -244,7 +245,9 @@ word in cb15).
   without `LINE_STIPPLE` (devcaps 88-90) become triangle strips of a GS the driver builds as IR and emits through
   `sm4.cc`, following the rules of the shared software pipe (GL 3.2 sections 3.4 and 3.5): the VS before it passes
   position, clip and cull distances and point size unconverted; the GS clips lines against the view volume, near, far
-  and the enabled clip planes, drops points by their centre, culls by cull distances, builds the square or the
+  and the enabled clip planes, drops points by their centre, culls by cull distances, builds the square (without
+  `kPipeRsPointSprite` of an integer width centred on GL's pixel grid, GL 2.1 section 3.4.1, with GL's y against the rows
+  under `kPipeRsWindowLowerLeft`; points of width 1 stay D3D's, whose square differs only at centres on pixel edges) or the
   parallelogram in window coordinates (lines one sub-pixel back along the major axis), and gives the vertices in D3D's
   clip space over a viewport of the whole target. Values without perspective are taken at the clipped ends' window
   parameter, flat ones from the provoking vertex. Such draws use a rasterizer state without culling, bias or depth
