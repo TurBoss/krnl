@@ -1811,7 +1811,8 @@ template <typename D> struct PipeHooks {
         const bool c40 = curie(dev3d<D>(b));
         c.level = c.hw_level = static_cast<uint32_t>(c40 ? abi::PipeLevel::kSm3 : abi::PipeLevel::kSm2);
         c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatTexCube | abi::kPipeFeatTex3d | abi::kPipeFeatCubeFaces |
-                     abi::kPipeFeatSrgb; // decoded when sampled (TEX_WRAP), no sRGB targets
+                     abi::kPipeFeatSrgb |  // decoded when sampled (TEX_WRAP), no sRGB targets
+                     abi::kPipeFeatShadow; // TEX_WRAP RCOMP (pipe case_shadow)
         if (c40) c.features |= abi::kPipeFeatNpot | abi::kPipeFeatFlowControl | abi::kPipeFeatIndepEnable | abi::kPipeFeatTexFloat |
                               abi::kPipeFeatRtFloat; // FP16 targets blend; fmt_caps leaves FP32 without kFmtCapBlend
         c.max_tex_size = c.max_cube_size = kMaxTexSize, c.max_tex3d_size = kMaxTex3dSize, c.max_layers = 1;
