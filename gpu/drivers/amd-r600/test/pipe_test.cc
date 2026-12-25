@@ -2343,6 +2343,30 @@ void case_gs_limits() {
         sc.draw(PipePrim::kTriangles, 48);
         compare(sc, "24 outputs", 0);
     }
+    {
+        // no outputs: the primitives are only counted
+        g_where = base + ", no outputs";
+        Prog pr;
+        if (!program(pr, kVsGs, "#version 150\nout vec4 c;\nvoid main() { c = vec4(1.0); }\n",
+                     "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 4) out;\n"
+                     "void main() { for (int i = 0; i < 4; ++i) EmitVertex(); }\n"))
+            return;
+        Scene sc;
+        scene(sc, pr);
+        sc.st.rs.flags |= abi::kPipeRsDiscard;
+        P::Query* q = dev()->pipe_query_create(dev(), abi::PipeQueryType::kPrimsGenerated, 0);
+        if (!check(q, "primitive query declined")) return;
+        check(dev()->pipe_query_begin(dev(), q), "query begin");
+        sc.st.count_prims = true;
+        P::PrimCount pc;
+        sc.draw(PipePrim::kTriangles, 48, 0, 1, false, 0, 0, &pc);
+        check(dev()->pipe_query_end(dev(), q), "query end");
+        uint64_t got = ~0ull;
+        check(dev()->pipe_query_result(dev(), q, true, got) == fb::QueryState::kReady, "query result");
+        check(got == pc.stream[0].generated && got == 32, "primitives generated %lu, software %lu", static_cast<unsigned long>(got),
+              static_cast<unsigned long>(pc.stream[0].generated));
+        dev()->pipe_query_destroy(dev(), q);
+    }
     g_where = base;
 }
 

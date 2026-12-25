@@ -310,8 +310,9 @@ private:
         for (const S::Sampler& s : m_.samplers)
             if (s.unit < 32) info_.samplers |= 1u << s.unit;
         if (gs_) {
-            if (m_.outputs.empty()) return "geometry shader without outputs";
-            info_.gs_vert_vec4s = static_cast<uint32_t>(m_.outputs.size()), info_.gs_max_vertices = m_.gs_max_vertices;
+            // without outputs (primitives counted only) a vertex still takes a GSVS ring vec4
+            info_.gs_vert_vec4s = m_.outputs.empty() ? 1u : static_cast<uint32_t>(m_.outputs.size());
+            info_.gs_max_vertices = m_.gs_max_vertices;
         }
         for (const S::Io& io : m_.outputs) {
             if (es_) continue; // only the ring slots the geometry shader reads matter
