@@ -268,15 +268,16 @@ void test_constants() {
     static_assert(fw::kUscHeapBase == fw::kUscExecHeapBase);
     static_assert(fw::kPdsPageOffset == 0x10000ULL);
     static_assert(fw::kPdsPageVa == 0x000000DA00010000ULL);
-    static_assert(fw::kUscEotVa == 0x000000E000010000ULL);
+    static_assert(fw::kUscEotOffset == 0x11000ULL);
+    static_assert(fw::kUscEotVa == 0x000000E000011000ULL);
     static_assert(fw::kPdsPageVa == fw::kPdsHeapBase + fw::kPdsPageOffset);
-    static_assert(fw::kUscEotVa == fw::kUscHeapBase + fw::kPdsPageOffset);
+    static_assert(fw::kUscEotVa == fw::kUscHeapBase + fw::kUscEotOffset);
     static_assert(((fw::kPdsPageVa >> 30) & 0x3FFu) == 0x368u);
     static_assert(((fw::kUscEotVa >> 30) & 0x3FFu) == 0x380u);
     static_assert(((fw::kPdsPageVa >> 21) & 0x1FFu) == 0u);
     static_assert(((fw::kUscEotVa >> 21) & 0x1FFu) == 0u);
     static_assert(((fw::kPdsPageVa >> 12) & 0x1FFu) == 0x10u);
-    static_assert(((fw::kUscEotVa >> 12) & 0x1FFu) == 0x10u);
+    static_assert(((fw::kUscEotVa >> 12) & 0x1FFu) == 0x11u);
     static_assert(fw::kAuxClearUfo == 0x1F004u);
     static_assert(fw::kAuxClearUfo + sizeof(uint32_t) <= fw::kAuxBlockBytes);
     static_assert(fw::kAuxClearUfo >= fw::kAuxKickUfo + sizeof(uint32_t));
@@ -295,7 +296,7 @@ void test_constants() {
     static_assert(fw::kTq3dClearEotCodeWords == 20u);
     static_assert(sizeof(fw::kTq3dClearEotCode) / sizeof(fw::kTq3dClearEotCode[0]) == 20u);
     static_assert(sizeof(fw::kTq3dClearEotNop) / sizeof(fw::kTq3dClearEotNop[0]) == 2u);
-    static_assert(fw::kPdsPageOffset + fw::kTq3dClearEotOffset == 0x10040u);
+    static_assert(fw::kUscEotOffset + fw::kTq3dClearEotOffset == 0x11040u);
 
     static_assert(mmu::kPageSize == 4096u && mmu::kPageMask == 0x000000FFFFFFF000ULL);
     static_assert(mmu::kPcEntries == 1024u && mmu::kPdEntries == 512u && mmu::kPtEntries == 512u);
@@ -414,8 +415,8 @@ void test_shader() {
 void test_phase4() {
     uint32_t pds[fw::kTq3dClearPdsWordCount]{};
     fw::tq3d_clear_pds_words(fw::kClientGpuVaTest, pds);
-    assert(pds[0] == 0x00010040u);
-    assert(pds[0] == fw::kPdsPageOffset + fw::kTq3dClearEotOffset);
+    assert(pds[0] == 0x00011040u);
+    assert(pds[0] == fw::kUscEotOffset + fw::kTq3dClearEotOffset);
     assert(pds[1] == 0u);
     assert(pds[2] == 0x40020000u);
     assert(pds[3] == 0x00082000u);
@@ -439,7 +440,7 @@ void test_phase4() {
     assert(mmu::pd_index(fw::kPdsPageVa) == 0u);
     assert(mmu::pd_index(fw::kUscEotVa) == 0u);
     assert(mmu::pt_index(fw::kPdsPageVa) == 0x10u);
-    assert(mmu::pt_index(fw::kUscEotVa) == 0x10u);
+    assert(mmu::pt_index(fw::kUscEotVa) == 0x11u);
     assert(mmu::pc_index(fw::kPdsPageVa) != mmu::pc_index(fw::kClientGpuVaTest));
     assert(mmu::pc_index(fw::kUscEotVa) != mmu::pc_index(fw::kClientGpuVaTest));
     assert(mmu::pc_index(fw::kPdsPageVa) != mmu::pc_index(fw::kUscEotVa));

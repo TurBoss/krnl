@@ -294,8 +294,9 @@ constexpr uint64_t kTextureHeapBase = 0xF000000000ULL;
 constexpr uint64_t kPdsHeapBase = kPdsExecHeapBase;
 constexpr uint64_t kUscHeapBase = kUscExecHeapBase;
 constexpr uint64_t kPdsPageOffset = 0x10000ULL;
+constexpr uint64_t kUscEotOffset = 0x11000ULL;
 constexpr uint64_t kPdsPageVa = kPdsExecHeapBase + kPdsPageOffset;
-constexpr uint64_t kUscEotVa = kUscExecHeapBase + kPdsPageOffset;
+constexpr uint64_t kUscEotVa = kUscExecHeapBase + kUscEotOffset;
 constexpr uint32_t kClearUfoSentinel = 0xDEADBEEFu;
 constexpr uint32_t kClearUfoExpected = 0x55AA1234u;
 constexpr uint32_t kClearWidth = 16u;
@@ -348,7 +349,7 @@ inline void tq3d_clear_regs(uint64_t dest_va, uint32_t width, uint32_t height,
 
 constexpr void tq3d_clear_pds_words(uint64_t dest_va,
                                     uint32_t (&w)[kTq3dClearPdsWordCount]) {
-    w[0] = 0x00010040u; // EOT address offset (kPdsPageOffset + 0x40)
+    w[0] = static_cast<uint32_t>(kUscEotOffset + 0x40u); // EOT address offset (USC heap relative)
     w[1] = 0u;
     w[2] = static_cast<uint32_t>((dest_va >> 2) & 0xFFFFFFFFu);
     w[3] = static_cast<uint32_t>((dest_va >> 34) & 0x3Fu) | 0x00082000u;

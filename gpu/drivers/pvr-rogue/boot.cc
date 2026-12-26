@@ -72,6 +72,8 @@ struct BootRam {
     DmaBlock mmu_pds_pt{};
     DmaBlock mmu_usc_pd{};
     DmaBlock mmu_usc_pt{};
+    DmaBlock mmu_low_pd{};
+    DmaBlock mmu_low_pt{};
     uint8_t* kccb_ctl = nullptr;
     uint8_t* kccb = nullptr;
     uint8_t* kccb_rtn = nullptr;
@@ -90,6 +92,8 @@ struct BootRam {
 };
 
 BootRam g_ram{};
+uint64_t g_last_reset_fault = 0;
+uint32_t g_last_reset_id = 0;
 
 void put32(uint8_t* p, uint32_t off, uint32_t v) {
     v = abi::cpu_to_le32(v);
@@ -198,6 +202,34 @@ bool alloc_dma(abi::IoRing& ring, DmaBlock& block, uint32_t pages, uint64_t tag)
     block.pages = pages;
     block.bytes = pages * fw::kBlockSize;
     return true;
+}
+
+bool flush_range(abi::IoRing& ring, const void* va, size_t bytes);
+
+bool map_low_alias_impl(abi::IoRing& ring, uint32_t offset, uint64_t pa, uint32_t pages) {
+    if (!g_ram.mmu_pc.va || !pa || (offset & (fw::kBlockSize - 1u)) || !pages ||
+        offset + pages * fw::kBlockSize > 2u * 1024u * 1024u)
+        return false;
+    if (!g_ram.mmu_low_pt.va) {
+        if (!alloc_dma(ring, g_ram.mmu_low_pd, 1u, 0x7190u) ||
+            !alloc_dma(ring, g_ram.mmu_low_pt, 1u, 0x7191u))
+            return false;
+        __builtin_memset(g_ram.mmu_low_pd.va, 0, g_ram.mmu_low_pd.bytes);
+        __builtin_memset(g_ram.mmu_low_pt.va, 0, g_ram.mmu_low_pt.bytes);
+        if (get32(g_ram.mmu_pc.va, 0u) != 0u) return false;
+        put64(g_ram.mmu_low_pd.va, 0u, mmu::pd_entry(g_ram.mmu_low_pt.pa));
+        put32(g_ram.mmu_pc.va, 0u, mmu::pc_entry(g_ram.mmu_low_pd.pa));
+        if (!flush_range(ring, g_ram.mmu_low_pd.va, g_ram.mmu_low_pd.bytes) ||
+            !flush_range(ring, g_ram.mmu_low_pt.va, g_ram.mmu_low_pt.bytes) ||
+            !flush_range(ring, g_ram.mmu_pc.va, g_ram.mmu_pc.bytes))
+            return false;
+    }
+    uint32_t idx = offset / fw::kBlockSize;
+    if (idx + pages > mmu::kPtEntries) return false;
+    for (uint32_t i = 0; i < pages; ++i)
+        put64(g_ram.mmu_low_pt.va, (idx + i) * 8u,
+              mmu::pte_entry(pa + uint64_t{i} * fw::kBlockSize, mmu::kPteSlcBypass));
+    return flush_range(ring, g_ram.mmu_low_pt.va, g_ram.mmu_low_pt.bytes);
 }
 
 bool flush_range(abi::IoRing& ring, const void* va, size_t bytes) {
@@ -518,6 +550,8 @@ void fwccb_drain(abi::IoRing& ring) {
         if (type == fw::kFwccbCmdContextResetNotification) {
             // RGXFWIF_FWCCB_CMD_CONTEXT_RESET_DATA starts at entry+8.
             ++g_ram.fw_reset_count;
+            g_last_reset_id = get32(entry, 8u + 0u);
+            g_last_reset_fault = (uint64_t{get32(entry, 8u + 36u)} << 32) | get32(entry, 8u + 32u);
             usr::KlogLine(ring).s("[pvr-rogue] fwccb ctxreset")
                 .s(" id=").u(get32(entry, 8u + 0u))
                 .s(" reason=").u(get32(entry, 8u + 4u))
@@ -1158,6 +1192,16 @@ void runtime_phase4(abi::IoRing& ring, BootStatus& st) {
           mmu::pd_entry(usc_pt.pa));
     put32(pc, usc_pci * 4u, mmu::pc_entry(usc_pd.pa));
 
+    // Also map the clear PDS and USC EOT pages at their 32-bit heap-relative
+    // offsets (PDS +0x10000, USC +0x11000) so a context switch that clears the
+    // global exec-base registers cannot make the clear job fault at 0x10000.
+    if (!map_low_alias_impl(ring, static_cast<uint32_t>(fw::kPdsPageOffset), pds.pa, 1u) ||
+        !map_low_alias_impl(ring, static_cast<uint32_t>(fw::kUscEotOffset), usc.pa, 1u)) {
+        usr::KlogLine(ring).s("[pvr-rogue] phase4: low alias map failed");
+        log_phase4();
+        return;
+    }
+
     g_ram.pds_buf = pds;
     g_ram.usc_eot = usc;
     g_ram.mmu_pds_pd = pds_pd;
@@ -1759,7 +1803,7 @@ void runtime_phase5(abi::IoRing& ring, BootStatus& st) {
     put32(pds_page, 0x100u, 0x0004B888u); // USC fragment at 0xE00004b888
     put32(pds_page, 0x104u, 0x00000008u);
     put32(pds_page, 0x120u, 0xF4000002u);
-    put32(pds_page, 0x200u, 0x00010040u);
+    put32(pds_page, 0x200u, static_cast<uint32_t>(fw::kUscEotOffset + fw::kTq3dClearEotOffset));
     put32(pds_page, 0x204u, 0u);
     put32(pds_page, 0x208u, static_cast<uint32_t>(fw::kBlitDstVa >> 2));
     put32(pds_page, 0x20Cu,
@@ -2120,6 +2164,10 @@ void runtime_selftest(abi::IoRing& ring) {
 
 } // namespace
 
+bool map_low_alias(abi::IoRing& ring, uint32_t offset, uint64_t pa, uint32_t pages) {
+    return map_low_alias_impl(ring, offset, pa, pages);
+}
+
 const char* boot_phase_name(BootPhase phase) {
     switch (phase) {
         case BootPhase::kNotAttempted: return "not-attempted";
@@ -2134,7 +2182,7 @@ const char* boot_phase_name(BootPhase phase) {
 }
 
 void boot_firmware(abi::IoRing& ring, uintptr_t mmio_va, uint32_t mmio_size,
-                   uint32_t irq, BootStatus& st, const DeviceInfo* dev_info) {
+                   uint32_t irq, BootStatus& st, const DeviceInfo* dev_info, bool selftest) {
     st = BootStatus{};
     g_ram = BootRam{};
     if (!dev_info) dev_info = find_device_info(kExpectedBvnc);
@@ -2685,7 +2733,16 @@ void boot_firmware(abi::IoRing& ring, uintptr_t mmio_va, uint32_t mmio_size,
     runtime_phase4(ring, st);
     runtime_phase5(ring, st);
     fill_rogue_device();
-    runtime_selftest(ring);
+    if (selftest) runtime_selftest(ring);
+}
+
+bool reboot_firmware(abi::IoRing& ring) {
+    const RogueDevice old = g_dev;
+    if (!old.mmio_va || !old.dev_info || !g_ram.booted) return false;
+    (void)rogue_stop(ring);
+    BootStatus st{};
+    boot_firmware(ring, old.mmio_va, old.mmio_size, old.irq, st, old.dev_info, false);
+    return st.phase == BootPhase::kBooted;
 }
 
 // Posts a KCCB command without waiting for the firmware to consume it.
@@ -2737,6 +2794,8 @@ bool rogue_stop(abi::IoRing& ring) {
 }
 
 uint32_t rogue_reset_count() { return g_ram.fw_reset_count; }
+uint64_t rogue_last_reset_fault() { return g_last_reset_fault; }
+uint32_t rogue_last_reset_id() { return g_last_reset_id; }
 uint32_t boot_fw_data32(uint32_t mips_va) {
     if (!g_ram.data.va || mips_va < 0xc0032000u) return 0u;
     const uint32_t off = mips_va - 0xc0032000u;

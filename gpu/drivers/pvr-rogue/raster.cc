@@ -118,7 +118,7 @@ struct Runtime {
     bool hw_lost = false;
     abi::IoRing* ring = nullptr;
     const RogueDevice* dev = nullptr;
-    Dma gen{}, pds{}, usc{}, pdcs{}, usccs{}, halt{}, usc_static{}, pd{}, pt{};
+    Dma gen{}, pds{}, usc{}, pdcs{}, usccs{}, halt{}, usc_static{}, low_static{}, pd{}, pt{};
     Dma vb{}, ib{}, rgn{}, tpc{};
     Dma fl_chunks[3][kFreelistChunks]{};
     uint8_t fl_nchunks[3]{};
@@ -455,7 +455,7 @@ void setup_aux(const RogueDevice& d, const Dma& gen,
 
 void copy_static_per_draw(const RogueDevice& d, const Dma& gen, const Dma& pds,
                           const Dma& usc, const Dma& pdcs, const Dma& usccs,
-                          const Dma& halt, const Dma& usc_static) {
+                          const Dma& halt, const Dma& usc_static, const Dma& low_static) {
     (void)d;
     copy_blob(pds.cpu, 0u, pds.bytes(), cap::kCapPds, cap::kCapPds_size);
     copy_blob(usc.cpu, 0u, kUscFragOff, cap::kCapUsc, cap::kCapUsc_size); // page 1 of the capture is empty
@@ -475,6 +475,15 @@ void copy_static_per_draw(const RogueDevice& d, const Dma& gen, const Dma& pds,
     wr32(halt.cpu, 0x80u, 0xf4000002u);
     wr32(usc_static.cpu, 0x00u, 0x0580a044u);
     wr32(usc_static.cpu, 0x04u, 0xff000000u);
+    // Low-VA alias page (only used when an exec base is cleared): carries both
+    // the USC static words at +0 and the PDS halt words at +0x20/+0x80.
+    if (low_static.cpu) {
+        __builtin_memset(low_static.cpu, 0, low_static.bytes());
+        wr32(low_static.cpu, 0x00u, 0x0580a044u);
+        wr32(low_static.cpu, 0x04u, 0xff000000u);
+        wr32(low_static.cpu, 0x20u, 0xf4000002u);
+        wr32(low_static.cpu, 0x80u, 0xf4000002u);
+    }
 }
 
 // Program at its slot of the PDS page; false when it is empty or exceeds the slot's room
@@ -547,7 +556,7 @@ enum class KickResult { kOk, kReset, kFailed };
 
 KickResult kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_fw,
                          uint32_t cw_off, uint32_t ufo_off, uint32_t ufo_val,
-                         bool is_ta, const char* name) {
+                         bool is_ta, const char* name, uint32_t ctx_id) {
     constexpr uint32_t kCleanupOff = kHwrtOff + 0xc0u;
     (void)flush_range(d.aux + kCleanupOff, 8u);
     const uint32_t cleanup_before = rd32(d.aux, kCleanupOff + 4u);
@@ -601,7 +610,8 @@ KickResult kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_f
     rogue_fwccb_drain(ring);
     const uint64_t pds_after_kick = read_cr64(d, fw::kRegPdsExecBase);
     const uint32_t resets_after = rogue_reset_count();
-    if (resets_after != resets_before || ufo != ufo_val) {
+    const bool own_reset = resets_after != resets_before && rogue_last_reset_id() == ctx_id;
+    if (ufo != ufo_val || own_reset) {
         usr::KlogLine(ring).s("[pvr-rogue] raster ").s(name).s(" failed")
             .s(" slot=").u(slot).s(" rtn=0x").x(rtn)
             .s(" ufo=0x").x(ufo).s(" ms=").u(ms).s(" reset=").u(resets_after - resets_before);
@@ -619,7 +629,7 @@ KickResult kick_and_wait(abi::IoRing& ring, const RogueDevice& d, uint32_t ctx_f
             .s(" usc0=0x").x(static_cast<uint32_t>(read_cr64(d, fw::kRegUscCodeBase0) >> 32))
             .x(static_cast<uint32_t>(read_cr64(d, fw::kRegUscCodeBase0)));
         dump_hwr_diag(ring, d);
-        return resets_after != resets_before ? KickResult::kReset : KickResult::kFailed;
+        return own_reset ? KickResult::kReset : KickResult::kFailed;
     }
     const uint32_t ctl_off = is_ta ? kTaCtlOff : k3dCtlOff;
     bool ctl_done = false;
@@ -928,7 +938,8 @@ bool write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
 
 bool flush_draw_resources(const RogueDevice& d, const Dma& gen, const Dma& vb, const Dma& ib,
                           const Dma& pds, const Dma& usc, const Dma& pdcs, const Dma& usccs,
-                          const Dma& halt, const Dma& usc_static, uint32_t vertex_count, const usc::FragProgram& frag) {
+                          const Dma& halt, const Dma& usc_static, const Dma& low_static,
+                          uint32_t vertex_count, const usc::FragProgram& frag) {
     return flush_range(d.aux + kRenderCtxOff, 0x1B800u - kRenderCtxOff) &&
            flush_range(pds.cpu, pds.bytes()) &&
            flush_range(usc.cpu, kUscFragOff + frag.bytes()) &&
@@ -936,6 +947,7 @@ bool flush_draw_resources(const RogueDevice& d, const Dma& gen, const Dma& vb, c
            flush_range(usccs.cpu, usccs.bytes()) &&
            flush_range(halt.cpu, halt.bytes()) &&
            flush_range(usc_static.cpu, 8u) &&
+           flush_range(low_static.cpu, low_static.bytes()) &&
            flush_range(gen.cpu + 0x2000u, 8u) &&
            flush_range(gen.cpu + kGenVdmOff, 0x40u) &&
            flush_range(gen.cpu + kGenPppOff, kPppBytes) &&
@@ -953,10 +965,15 @@ bool flush_draw_resources(const RogueDevice& d, const Dma& gen, const Dma& vb, c
 bool init(abi::IoRing& ring) {
     if (g_r.ready && !g_r.hw_lost) return true;
     if (g_r.hw_lost) {
-        // Firmware reset the 3D/TA context (e.g. a TA kick timeout).  Drop the
-        // lost state and re-initialise the raster runtime so subsequent draws
-        // can proceed instead of permanently failing.
+        // Firmware reset the 3D/TA context (e.g. a TA kick timeout or page
+        // fault).  The firmware's HWR state leaves the data masters stuck, so
+        // reboot the GPU firmware and reattach the preserved system-BO page
+        // directory before re-initialising the raster runtime.
         log_rt("raster: recovering from hw reset");
+        if (!rt::recover_firmware(ring)) {
+            log_rt("raster: firmware recovery failed");
+            return false;
+        }
     }
     g_r = Runtime{};
     const RogueDevice* const d = rogue_device();
@@ -968,6 +985,9 @@ bool init(abi::IoRing& ring) {
         log_rt("rt not ready");
         return false;
     }
+    // Drop any stale General-heap page-catalog entry from a previous runtime
+    // (e.g. after a context reset recovery) before mapping the fresh tables.
+    rt::release_pc(kPcIndex);
     g_r.ring = &ring;
     g_r.dev = d;
     bool ok = alloc_dma(ring, kGenPages, 0x7420u, g_r.gen) &&
@@ -981,6 +1001,7 @@ bool init(abi::IoRing& ring) {
               alloc_dma(ring, 1u, 0x742au, g_r.usccs) &&
               alloc_dma(ring, 1u, 0x7423u, g_r.halt) &&
               alloc_dma(ring, 1u, 0x742bu, g_r.usc_static) &&
+              alloc_dma(ring, 1u, 0x7427u, g_r.low_static) &&
               alloc_dma(ring, 1u, 0x7424u, g_r.pd) &&
               alloc_dma(ring, 1u, 0x7425u, g_r.pt) &&
               alloc_freelist(ring, kLocalFreelistPages, 0x7430u, g_r.fl_chunks[0], g_r.fl_nchunks[0]) &&
@@ -993,6 +1014,17 @@ bool init(abi::IoRing& ring) {
     if (!map_region(*d, g_r.gen, g_r.vb, g_r.ib, g_r.rgn, g_r.tpc, g_r.pds, g_r.usc,
                     g_r.pdcs, g_r.usccs, g_r.halt, g_r.usc_static, g_r.pd, g_r.pt)) {
         log_rt("mmu map failed");
+        return false;
+    }
+    // Map every PDS/USC execution-heap page at its 32-bit heap-relative
+    // address too, so PDS/USC fetches resolve even if the firmware context
+    // switch clears CR_PDS_EXEC_BASE / CR_USC_CODE_BASE_* after our KICK.
+    if (!map_low_alias(ring, 0x00000u, g_r.low_static.pa, 1u) ||
+        !map_low_alias(ring, 0x04000u, g_r.pds.pa, g_r.pds.pages) ||
+        !map_low_alias(ring, 0x08000u, g_r.pdcs.pa, g_r.pdcs.pages) ||
+        !map_low_alias(ring, 0x18000u, g_r.usc.pa, g_r.usc.pages) ||
+        !map_low_alias(ring, 0x20000u, g_r.usccs.pa, g_r.usccs.pages)) {
+        log_rt("low alias map failed");
         return false;
     }
     // Populate the three PM freelist page tables and flush their backing pages.
@@ -1137,7 +1169,7 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
     constexpr uint32_t kMaxAttempts = 4u;
     for (uint32_t attempt = 0;; ++attempt) {
         copy_static_per_draw(d, g_r.gen, g_r.pds, g_r.usc, g_r.pdcs, g_r.usccs,
-                             g_r.halt, g_r.usc_static);
+                             g_r.halt, g_r.usc_static, g_r.low_static);
         setup_aux(d, g_r.gen, tgt);
         if (!write_ppp(g_r.gen, g_r.pds, g_r.usc, tgt, frag)) return false;
         write_vdm(g_r.gen, vertex_count, frag);
@@ -1151,7 +1183,7 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
             return false;
         }
         if (!flush_draw_resources(d, g_r.gen, g_r.vb, g_r.ib, g_r.pds, g_r.usc, g_r.pdcs, g_r.usccs,
-                                  g_r.halt, g_r.usc_static, vertex_count, frag)) {
+                                  g_r.halt, g_r.usc_static, g_r.low_static, vertex_count, frag)) {
             log_rt("resource flush failed");
             ++g_r.failures;
             g_r.hw_lost = true;
@@ -1172,12 +1204,21 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
             return false;
         }
         const KickResult ta = kick_and_wait(ring, d, aux_fw(kRenderCtxOff), 0x68u,
-                                            kTaUfoOff, kTaUfoVal, true, "ta");
+                                            kTaUfoOff, kTaUfoVal, true, "ta", 2u);
         if (ta != KickResult::kOk) {
+            if (ta == KickResult::kReset && rogue_last_reset_fault() != 0x10000u && rogue_last_reset_fault()) {
+                const uint64_t f = rogue_last_reset_fault();
+                usr::KlogLine(ring).s("[pvr-rogue] raster ta tgt va=0x").x(static_cast<uint32_t>(tgt.gpu_va >> 32)).x(static_cast<uint32_t>(tgt.gpu_va))
+                    .s(" w=").u(tgt.width).s(" h=").u(tgt.height).s(" pitch=").u(tgt.pitch)
+                    .s(" depth=0x").x(static_cast<uint32_t>(tgt.depth_va >> 32)).x(static_cast<uint32_t>(tgt.depth_va))
+                    .s(" dw=").u(tgt.depth_width).s(" dh=").u(tgt.depth_height).s(" fault=0x").x(static_cast<uint32_t>(f >> 32)).x(static_cast<uint32_t>(f));
+                rt::dump_va_state(ring, f);
+            }
             if (ta == KickResult::kReset && attempt + 1u < kMaxAttempts) {
-                ++g_r.retries;
-                usr::sleep_ms(ring, 2u);
-                continue;
+                usr::sleep_ms(ring, 5u);
+                g_r.hw_lost = true;
+                if (init(ring)) continue;
+                return false;
             }
             ++g_r.failures;
             g_r.hw_lost = true;
@@ -1185,12 +1226,26 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
         }
         sync_ta_pm_state(d);
         const KickResult d3 = kick_and_wait(ring, d, aux_fw(kRenderCtxOff + fw::kFwCommonCtxSize),
-                                            0x168u, k3dUfoOff, k3dUfoVal, false, "3d");
+                                            0x168u, k3dUfoOff, k3dUfoVal, false, "3d", 3u);
         if (d3 != KickResult::kOk) {
+            if (d3 == KickResult::kReset && rogue_last_reset_fault() != 0x10000u && rogue_last_reset_fault()) {
+                const uint64_t f = rogue_last_reset_fault();
+                usr::KlogLine(ring).s("[pvr-rogue] raster 3d tgt va=0x").x(static_cast<uint32_t>(tgt.gpu_va >> 32)).x(static_cast<uint32_t>(tgt.gpu_va))
+                    .s(" w=").u(tgt.width).s(" h=").u(tgt.height).s(" pitch=").u(tgt.pitch)
+                    .s(" clip=").u(tgt.clip_x).s(",").u(tgt.clip_y).s(",").u(tgt.clip_w).s(",").u(tgt.clip_h)
+                    .s(" depth=0x").x(static_cast<uint32_t>(tgt.depth_va >> 32)).x(static_cast<uint32_t>(tgt.depth_va))
+                    .s(" dw=").u(tgt.depth_width).s(" dh=").u(tgt.depth_height).s(" fault=0x").x(static_cast<uint32_t>(f >> 32)).x(static_cast<uint32_t>(f));
+                for (uint32_t u = 0; u < usc::kMaxTextureUnits; ++u)
+                    if (tgt.tex[u].enabled)
+                        usr::KlogLine(ring).s("[pvr-rogue] raster 3d tex u=").u(u)
+                            .s(" img1=0x").x(static_cast<uint32_t>(tgt.tex[u].image_word1 >> 32)).x(static_cast<uint32_t>(tgt.tex[u].image_word1));
+                rt::dump_va_state(ring, f);
+            }
             if (d3 == KickResult::kReset && attempt + 1u < kMaxAttempts) {
-                ++g_r.retries;
-                usr::sleep_ms(ring, 2u);
-                continue;
+                usr::sleep_ms(ring, 5u);
+                g_r.hw_lost = true;
+                if (init(ring)) continue;
+                return false;
             }
             ++g_r.failures;
             g_r.hw_lost = true;

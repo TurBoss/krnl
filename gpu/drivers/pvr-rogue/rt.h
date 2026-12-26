@@ -32,6 +32,11 @@ bool mmu_sync_cache();
 bool mmu_pending();
 bool slc_flush_inval();
 void program_bases();
+void release_pc(uint32_t pc_index);
+// Re-boot firmware after a context/lockup reset and re-attach the preserved
+// system-BO mapping page directory to the new firmware context.
+bool recover_firmware(abi::IoRing& ring);
+void dump_va_state(abi::IoRing& ring, uint64_t va);
 
 // Submit a TQ_3D solid clear to a mapped RGBA8 linear target.
 bool submit_clear_rgba8(uint64_t gpu_va, uint32_t width, uint32_t height,

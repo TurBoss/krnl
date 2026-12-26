@@ -81,6 +81,19 @@ struct Runtime {
 
 Runtime g_rt{};
 
+struct MapEvent {
+    uint64_t va = 0, size = 0, off = 0;
+    uint8_t op = 0; // 1=take, 2=give-recycle, 3=give-unmap, 4=allocfail?, 5=map
+};
+constexpr uint32_t kMapHist = 128u;
+MapEvent g_hist[kMapHist]{};
+uint32_t g_hist_n = 0;
+void hist(uint8_t op, uint64_t va, uint64_t size, uint64_t off) {
+    MapEvent& e = g_hist[g_hist_n % kMapHist];
+    e = {va, size, off, op};
+    ++g_hist_n;
+}
+
 uint32_t rd32(const uint8_t* p, uint32_t off) {
     uint32_t v = 0;
     __builtin_memcpy(&v, p + off, sizeof(v));
@@ -387,6 +400,7 @@ bool sys_take(uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
                 g_rt.recycle[g_rt.recycle_count++] = m;
                 return false;
             }
+            hist(1, m.gpu_va, m.size, m.off);
             off = m.off;
             cpu = m.cpu;
             return true;
@@ -465,6 +479,7 @@ bool sys_take(uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
         (void)usr::shm_unmap(ring, static_cast<uint32_t>(id));
         return false;
     }
+    hist(1, m.gpu_va, m.size, m.off);
     off = m.off;
     cpu = m.cpu;
     return true;
@@ -479,12 +494,14 @@ void sys_give(uint64_t off) {
     drop_map(i);
     if (m.size <= Runtime::kRecycleMaxBytes && g_rt.recycle_count < Runtime::kRecycleCap) {
         g_rt.recycle[g_rt.recycle_count++] = m;
+        hist(2, m.gpu_va, m.size, m.off);
         return;
     }
     const uint32_t first = static_cast<uint32_t>(m.off / mmu::kPageSize);
     unmap_pages(first, m.pages);
     (void)usr::shm_unmap(*g_rt.ring, m.shm_id);
     free_va(first, m.pages);
+    hist(3, m.gpu_va, m.size, m.off);
 }
 
 bool sys_map(const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off) {
@@ -574,6 +591,7 @@ bool sys_map_phys(uint64_t bus, uint64_t bytes, uint8_t* cpu, uint64_t& off, uin
         free_va(first, pages);
         return false;
     }
+    hist(5, m.gpu_va, m.size, m.off);
     off = m.off;
     gpu_va = m.gpu_va;
     return true;
@@ -735,6 +753,9 @@ bool issue_clear_job(const ClearJob& job, uint32_t& ufo_val, uint32_t& ccb_end,
         log_error("KICK post failed");
         return false;
     }
+    // The firmware may restore the context's saved (zero) PDS/USC bases right
+    // after our KICK is queued; keep them programmed while the job starts.
+    program_exec_bases(d);
     ++g_rt.submitted;
     ++g_rt.ccb_jobs;
     ccb_end = (tq_off + 0xC8u) & (fw::kAuxClientCcbBytes - 1u);
@@ -754,11 +775,13 @@ bool finish_clear_job(const ClearJob& job, uint32_t ufo_val, uint32_t ccb_end,
     uint32_t elapsed = 0;
     {
         uint64_t t0 = 0, now = 0, last = 0;
+        uint32_t iter = 0;
         (void)abi::vdso_monotonic_us(&t0);
         for (;;) {
             (void)flush_range(ring, d.aux + fw::kAuxClearUfo, 4u);
             ufo = vrd32(d.aux, fw::kAuxClearUfo);
             if (ufo == ufo_val) break;
+            if ((++iter & 15u) == 0u) program_exec_bases(d);
             (void)abi::vdso_monotonic_us(&now);
             if (now - t0 >= 1000000u) { elapsed = 1000u; break; }
             if (now - last >= 100000u) { last = now; usr::still_working(ring); }
@@ -903,6 +926,64 @@ bool wait_pending_clear() {
     if (retry)
         return submit_clear_rgba8(job.gpu_va, job.width, job.height, job.pitch_bytes, job.color_word);
     return false;
+}
+
+void release_pc(uint32_t pc_index) {
+    if (!g_rt.dev || !g_rt.dev->mmu_pc || pc_index >= mmu::kPcEntries) return;
+    wr32(g_rt.dev->mmu_pc, pc_index * 4u, 0u);
+    if (g_rt.ring) (void)flush_range(*g_rt.ring, g_rt.dev->mmu_pc, mmu::kPcBytes);
+    g_rt.mmu_dirty = true;
+}
+
+bool recover_firmware(abi::IoRing& ring) {
+    if (!g_rt.ready || g_rt.pd.pa == 0 || !g_rt.ring) return false;
+    if (!reboot_firmware(ring)) return false;
+    const RogueDevice* const d = rogue_device();
+    if (!d || !d->aux || !d->mmu_pc || !d->kccb_ctl || !d->kccb) return false;
+    g_rt.dev = d;
+    g_rt.ring = &ring;
+    g_rt.cdm_ctx_ready = false;
+    g_rt.clear_pending = false;
+    g_rt.mmu_dirty = true;
+    wr32(d->mmu_pc, kSysPcIndex * 4u, mmu::pc_entry(g_rt.pd.pa));
+    if (!flush_range(ring, d->mmu_pc, mmu::kPcBytes)) return false;
+    if (!sync_mmu()) return false;
+    if (!slc_flush_inval()) return false;
+    return true;
+}
+
+void dump_va_state(abi::IoRing& ring, uint64_t va) {
+    const char* where = "unmapped";
+    if (g_rt.ready) {
+        for (size_t i = 0; i < g_rt.maps.size(); ++i) {
+            const SysMap& m = g_rt.maps[i];
+            if (va >= m.gpu_va && va < m.gpu_va + m.size) {
+                usr::KlogLine(ring).s("[rtva] fault in live map gva=0x").x(static_cast<uint32_t>(m.gpu_va >> 32)).x(static_cast<uint32_t>(m.gpu_va))
+                    .s(" size=0x").x(static_cast<uint32_t>(m.size >> 32)).x(static_cast<uint32_t>(m.size))
+                    .s(" off=0x").x(static_cast<uint32_t>(m.off))
+                    .s(" +0x").x(static_cast<uint32_t>(va - m.gpu_va));
+                where = "live";
+                break;
+            }
+        }
+        for (uint32_t r = 0; r < g_rt.recycle_count; ++r) {
+            const SysMap& m = g_rt.recycle[r];
+            if (va >= m.gpu_va && va < m.gpu_va + m.size)
+                usr::KlogLine(ring).s("[rtva] fault in recycle map gva=0x").x(static_cast<uint32_t>(m.gpu_va >> 32)).x(static_cast<uint32_t>(m.gpu_va))
+                    .s(" size=0x").x(static_cast<uint32_t>(m.size >> 32)).x(static_cast<uint32_t>(m.size));
+        }
+    }
+    if (where[0] == 'u')
+        usr::KlogLine(ring).s("[rtva] fault va=0x").x(static_cast<uint32_t>(va >> 32)).x(static_cast<uint32_t>(va)).s(" not in maps");
+    uint32_t n = g_hist_n < kMapHist ? g_hist_n : kMapHist;
+    if (n > 32u) n = 32u;
+    for (uint32_t j = 0; j < n; ++j) {
+        const MapEvent& e = g_hist[(g_hist_n - n + j) % kMapHist];
+        usr::KlogLine(ring).s("[rthist] ").s(e.op == 1 ? "take" : e.op == 2 ? "recycle" : e.op == 3 ? "unmap" : e.op == 5 ? "phys" : "?")
+            .s(" gva=0x").x(static_cast<uint32_t>(e.va >> 32)).x(static_cast<uint32_t>(e.va))
+            .s(" size=0x").x(static_cast<uint32_t>(e.size >> 32)).x(static_cast<uint32_t>(e.size))
+            .s(" off=0x").x(static_cast<uint32_t>(e.off));
+    }
 }
 
 uint32_t clear_count() { return g_rt.clears; }

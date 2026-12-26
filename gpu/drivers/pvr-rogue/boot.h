@@ -121,7 +121,13 @@ struct BootStatus {
 
 const char* boot_phase_name(BootPhase phase);
 void boot_firmware(abi::IoRing& ring, uintptr_t mmio_va, uint32_t mmio_size, uint32_t irq,
-                   BootStatus& status, const DeviceInfo* dev_info = nullptr);
+                   BootStatus& status, const DeviceInfo* dev_info = nullptr, bool selftest = true);
+// Stop and re-boot the GPU firmware after a hardware/context fault, keeping
+// the caller's DMA allocations intact.  Used by the runtime recovery path.
+bool reboot_firmware(abi::IoRing& ring);
+// Map pages at their 32-bit heap-relative offsets through page-catalogue entry 0
+// so PDS/USC fetches still resolve if a context switch clears the exec bases.
+bool map_low_alias(abi::IoRing& ring, uint32_t offset, uint64_t pa, uint32_t pages);
 
 // Snapshot of the booted device handed to the persistent runtime.
 struct RogueDevice {
@@ -166,6 +172,8 @@ bool rogue_kccb_post(abi::IoRing& ring, const uint8_t* cmd, uint32_t len);
 void rogue_fwccb_drain(abi::IoRing& ring);
 bool rogue_stop(abi::IoRing& ring);
 uint32_t rogue_reset_count();
+uint64_t rogue_last_reset_fault();
+uint32_t rogue_last_reset_id();
 uint32_t boot_fw_data32(uint32_t mips_va);
 bool runtime_self_test_passed();
 

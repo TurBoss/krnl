@@ -251,12 +251,13 @@ The BXE-4-32 DDK has no 2D/TDM fast-render path, so `runtime_phase4()`
 validates the 3D data master with a shader-independent TQ_3D solid-color
 clear:
 
-1. Allocates DMA pages for the PDS program (`0xDA0000010000`), the USC EOT
-   program (`0xE00000010000`), and their page tables; maps the PDS page at
-   `kPdsExecHeapBase + 0x10000` and the USC page at
-   `kUscExecHeapBase + 0x10000` into the client page catalogue built in
-   Phase 2, then cycles the MMU cache sync primitive (`0xFFFFFFF7` to
-   `0xFFFFFFF8`).
+1. Allocates DMA pages for the PDS program and the USC EOT program plus their
+   page tables; maps the PDS page at `kPdsExecHeapBase + 0x10000` and the USC
+   EOT page at `kUscExecHeapBase + 0x11000` into the client page catalogue
+   built in Phase 2, then cycles the MMU cache sync primitive (`0xFFFFFFF7` to
+   `0xFFFFFFF8`).  Both pages are also aliased at their 32-bit heap-relative
+   offsets through page-catalogue entry 0 (see "Firmware context resets and
+   recovery").
 2. Writes a 10-dword PDS clear/EOT kick program and a 20-dword vendor USC EOT
    blob (`kTq3dClearEotCode`) plus NOPs at the USC page.
 3. Appends a 160-byte TQ_3D CCB record at client CCB offset `0x28` (frame
@@ -1527,3 +1528,38 @@ pixels), and `glgears 30/120/400` renders at 56-59.7 fps (`400` frames in
 6.70 s, 59.7 fps, 16.75 ms/frame) with vsync enabled.  Counters over 400
 frames show `flips` advancing by 401, `copies=0`, `pvr_rt_clear_fail=0`,
 `pvr_raster_retry=0` and `timeout=0`.
+
+## Firmware context resets and recovery
+
+A `TQ_3D` clear KICK can race the firmware's post-job context restore, which
+clears the global PDS/USC execution-base registers after the host programmed
+them.  The clear job then faults at `0x10000`, produces a context-reset
+notification and is retried; these resets were the only reset notifications
+seen during long `glgears` runs.  `rt.cc` reprograms the execution bases
+immediately after posting the clear KICK and every 16 polls while waiting for
+its UFO, mirroring the TA/3D kick path, but because the clear is asynchronous
+the firmware restore can still happen before the job starts.  The runtime
+therefore also maps every PDS/USC execution-heap page at its 32-bit
+heap-relative offset through page-catalogue entry 0: the clear PDS page at
+`+0x10000`, the USC EOT page moved to `+0x11000` (formerly also `+0x10000`),
+the raster PDS pages at `+0x4000`, context-switch pages at `+0x8000`, USC
+code pages at `+0x18000`, USC context-switch page at `+0x20000`, and a
+combined PDS-halt/USC-static alias page at `+0`.  If a context restore leaves
+the execution-base registers zero, the relative fetches resolve to the same
+physical pages instead of faulting.  On hardware, `glgears` runs of 40,000
+frames with this change keep `pvr_rt_clear_retry=0`, `pvr_rt_clear_fail=0` and
+emit no context-reset notifications.
+
+When a real 3D page fault does happen, the firmware's HWR path leaves the data
+masters unable to complete new TA/3D kicks (even with fresh server context
+IDs).  Raster recovery therefore reboots the GPU firmware through
+`boot_firmware(..., selftest=false)`, re-attaches the preserved system-BO page
+directory at page-catalogue slot `0x100` in the new firmware page catalogue,
+resynchronises the MMU and SLC caches, releases the old raster General-heap
+page-catalogue slot and maps fresh raster DMA tables.  Existing client BOs
+keep their GPU virtual addresses and contents across the reboot.  This was
+validated with a deliberate unmapped 3D target: one context reset and one
+firmware reboot later, `glgears --verify` still produces the same hashes and
+`verify=PASS frames=3`.  Failure diagnostics record the faulting
+virtual address, the live/recycled mapping that contains it and the recent
+BO map history.
